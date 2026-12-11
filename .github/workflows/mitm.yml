@@ -1,0 +1,36 @@
+name: MITM repeatability
+on:
+  push:
+    branches: [codex/phase2-mitm-repeats]
+permissions:
+  contents: read
+jobs:
+  repeat:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022]
+    defaults:
+      run:
+        shell: bash
+    env:
+      CGO_ENABLED: "1"
+      GOMAXPROCS: "4"
+      MINIREHS_FULL_CORPUS: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.22.12'
+      - name: Compile once and alternate modes on the full MITM workload
+        run: |
+          set -euo pipefail
+          go test -tags minirehs_mvs -c -o phase2.exe .
+          for mode in off on on off off sparse sparse off off on on off; do
+            MINIREHS_PHASE2_MODE="$mode" ./phase2.exe -test.run '^$' -test.bench '^BenchmarkNativePhase2/MITM$' -test.benchtime=2s | tee -a mitm.txt
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mitm-${{ matrix.os }}
+          path: mitm.txt
