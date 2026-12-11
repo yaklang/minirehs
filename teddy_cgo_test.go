@@ -312,6 +312,7 @@ func TestTeddyISAEdges(t *testing.T) {
 				if _, ok := want[h]; !ok {
 					t.Fatal("scalar differs from AC", h)
 				}
+				delete(want, h)
 			}
 			buf := make([]int32, 2*len(scalar))
 			for _, bits := range isa {
