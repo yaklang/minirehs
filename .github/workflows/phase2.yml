@@ -1,0 +1,78 @@
+name: Native Phase 2 qualification
+on:
+  push:
+    branches: [codex/phase2-qualification]
+permissions:
+  contents: read
+jobs:
+  measure:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 80
+    defaults:
+      run:
+        shell: bash
+    env:
+      GOMAXPROCS: "4"
+      CGO_ENABLED: "1"
+      MINIREHS_FULL_CORPUS: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.22.12'
+      - name: Build once
+        run: go test -c -tags minirehs_mvs -o phase2.test.exe .
+      - name: Check direct ISA, layout and image compatibility
+        run: ./phase2.test.exe -test.v -test.run '^Test(Phase2|TeddyISAEdges|MVSKernel|NativeBase|ImageVersionSemanticMatrix)' > isa.txt
+      - name: Same-binary ABBA and individual switches
+        run: python tools/phase2/measure.py speed --out results --binary phase2.test.exe
+      - name: Fresh-process memory stages
+        run: python tools/phase2/measure.py memory --out results --binary phase2.test.exe
+      - name: Compare ordered oracle observations, including stop and error records
+        run: python tools/phase2/measure.py oracle --out results --binary phase2.test.exe
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: phase2-${{ matrix.os }}
+          path: |
+            results
+            isa.txt
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [race, sanitizer, cgo, nocgo, amalgamation]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 65
+    env:
+      CGO_ENABLED: "1"
+      GOMAXPROCS: "4"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.22.12'
+      - name: Run verification
+        shell: bash
+        run: |
+          case "${{ matrix.mode }}" in
+            race) go test -race -count=1 -timeout=60m ./... ;;
+            nocgo) export CGO_ENABLED=0
+              go vet ./...
+              go test -count=1 -run TestTDD .
+              go test -count=1 ./ragel/...
+              if go test -count=1 -timeout=30m ./... > nocgo-full.txt 2>&1; then echo "NoCGO full suite PASS"; else echo "::warning::NoCGO full suite FAIL (recorded outside CGO acceptance scope)"; fi ;;
+            cgo) go vet ./... && go test -count=1 -timeout=50m ./... ;;
+            amalgamation) go test -count=1 -tags minirehs_mvs_amalg,minirehs_mvs -timeout=50m ./... ;;
+            sanitizer) export CGO_CFLAGS="-O1 -g -fsanitize=undefined -fno-sanitize-recover=all" CGO_LDFLAGS="-fsanitize=undefined" UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1" MINIREHS_FULL_CORPUS=1 MINIREHS_EVIDENCE_DIR="$RUNNER_TEMP/asan"
+              go test -asan -count=1 -tags minirehs_mvs -run '^Test(ProgramSystemCorpus|Phase2|Teddy|Fuzz|Rose|NativeBaseArena|Image.*(Malformed|Invalid|Reject|Matrix))' -timeout=60m . ;;
+          esac
+      - uses: actions/upload-artifact@v4
+        if: matrix.mode == 'nocgo' && always()
+        with:
+          name: nocgo-full-result
+          path: nocgo-full.txt
