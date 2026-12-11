@@ -92,6 +92,7 @@ func (b *mvsBackend) compileParsed(patterns []*compiledPattern, cfg *config, par
 		db.gateHead[i] = -1                       // 默认不局部化门复核
 	}
 
+	var plans []chainSpec
 	var withLit []*compiledPattern // 有必需字面量 (nfa 或兜底): 进字面量索引, 命中才验证
 	var mergeMembers []mergeMember // 无字面量且可编入 lean NFA: 合并为单趟 always-on 自动机
 	nfaCount := 0
@@ -152,12 +153,10 @@ func (b *mvsBackend) compileParsed(patterns []*compiledPattern, cfg *config, par
 					}
 				}
 				if analysisExpr != "" {
-					var w litWindow
-					if parsed != nil {
-						w = computeLitWindowTree(parsed, cp.literals)
-					} else {
-						w = computeLitWindow(analysisExpr, cp.literals)
+					if parsed == nil {
+						parsed, _ = parseRegexSyntax(analysisExpr, syntax.Perl)
 					}
+					w := computeLitWindowTree(parsed, cp.literals)
 					if nfa.anchoredStart {
 						w.head = -1 // ^ \A 锚: 匹配必起于偏移 0, 不可左截
 					}
@@ -235,6 +234,14 @@ func (b *mvsBackend) compileParsed(patterns []*compiledPattern, cfg *config, par
 			}
 		}
 		if len(cp.literals) > 0 {
+			if roseChainEnabled && nfa != nil {
+				if parsed == nil {
+					parsed, _ = parseRegexSyntax(analysisExprFor(cp), syntax.Perl)
+				}
+				if plan, ok := extractOrderedChainPlan(parsed, cp, cfg.minLiteralLen); ok {
+					plans = append(plans, plan)
+				}
+			}
 			withLit = append(withLit, cp)
 			continue
 		}
@@ -265,14 +272,15 @@ func (b *mvsBackend) compileParsed(patterns []*compiledPattern, cfg *config, par
 	if len(withLit) > 0 {
 		li := buildLiteralIndex(withLit)
 		db.literals = li.literals
-		db.pf = newPrefilter(li)
 		db.litToPat = li.litToPat
+		db.chains = buildChainIndex(li, plans, db.n)
+		db.pf = newPrefilter(li)
 		// litHead 与 litToPat 同形: 为锚定式 pattern 填该 (litID,pattern) 的 per-literal head; 其余 -1.
 		// litBiHead/litBiTail 同形: 为双向锚定 pattern 填该字面量的前向 headF / 反向 tailR; 其余 -1.
-		db.litHead = make([][]int32, len(li.litToPat))
-		db.litBiHead = make([][]int32, len(li.litToPat))
-		db.litBiTail = make([][]int32, len(li.litToPat))
-		for litID, pats := range li.litToPat {
+		db.litHead = make([][]int32, len(db.litToPat))
+		db.litBiHead = make([][]int32, len(db.litToPat))
+		db.litBiTail = make([][]int32, len(db.litToPat))
+		for litID, pats := range db.litToPat {
 			heads := make([]int32, len(pats))
 			biH := make([]int32, len(pats))
 			biT := make([]int32, len(pats))
@@ -415,7 +423,7 @@ func tryCompileNFAParsed(cp *compiledPattern, parsed *syntax.Regexp) (nfa *mvsNF
 	// RE2-exact pattern: 直接按原 expr 编, NFA 对存在性与定位均权威.
 	if cp.v != nil && cp.v.exact() {
 		if parsed != nil {
-			return compileSyntaxToNFA(parsed), false, false
+			return compileSyntaxToNFA(parsed.Simplify()), false, false
 		}
 		return compileExprToNFA(cp.expr), false, false
 	}
@@ -505,6 +513,7 @@ func compileSyntaxToNFA(s *syntax.Regexp) *mvsNFA {
 }
 
 type mvsDB struct {
+	chains chainIndex
 	// Runtime-only and immutable after publication; never serialized. Small
 	// gate/anchor tasks retain their original result and error replay stages.
 	inlineSmallWorkers bool
@@ -710,6 +719,9 @@ func (d *mvsDB) scan(data []byte, sc *scratch, handler MatchHandler) (stopped bo
 	//    把 per-trigger 成本从 O(record) 降到 O(winW). 窗口不命中时不置 fullDone, 留待其它命中点重试.
 	if d.pf != nil {
 		hits := d.pf.scanHits(data, sc)
+		if len(d.chains.plans) != 0 {
+			sc.chain.collect(&d.chains, hits)
+		}
 		if d.hasLocalizedGates {
 			d.collectGateMinEnds(hits, sc)
 		}
@@ -731,6 +743,14 @@ func (d *mvsDB) scan(data []byte, sc *scratch, handler MatchHandler) (stopped bo
 			for k, idx := range d.litToPat[h.litID] {
 				if sc.fullDone[idx] {
 					continue
+				}
+				var chain *chainResult
+				if len(d.chains.byPattern) != 0 && d.chains.byPattern[idx] != 0 {
+					chain = sc.chain.check(&d.chains, d.chains.byPattern[idx]-1, data)
+					if chain.hi < 0 {
+						sc.fullDone[idx] = true
+						continue
+					}
 				}
 				if !d.reportLoc && d.windowable[idx] {
 					if d.windowExists(int(idx), data, h) {
@@ -792,6 +812,12 @@ func (d *mvsDB) scan(data []byte, sc *scratch, handler MatchHandler) (stopped bo
 				// them here would rescan the full record for every triggered rule.
 				if d.kernel != nil && d.batchable[idx] && !(d.gate[idx] && d.gateHead[idx] >= 0) {
 					lo, hi := d.litSpan(int(idx), int(h.end), n)
+					if chain != nil && d.canClampChain(idx) {
+						if sc.batchSeen[idx] {
+							continue
+						}
+						lo, hi = chainRuneSpan(data, int(chain.lo), int(chain.hi))
+					}
 					if !sc.batchSeen[idx] {
 						sc.batchSeen[idx] = true
 						sc.winLo[idx] = int32(lo)

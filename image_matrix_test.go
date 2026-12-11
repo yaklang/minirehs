@@ -17,7 +17,7 @@ func TestImageVersionSemanticMatrix(t *testing.T) {
 		data []byte
 	}
 	var fixtures []fixture
-	for _, name := range []string{"compile-image-v1.rehs", "compile-image-v2.rehs", "compile-image-v3.rehs", "compile-image-v4.rehs", "compile-image-v4-invalid-utf-exist.rehs", "compile-image-v4-invalid-utf-located.rehs", "compile-image-v5-dfa.rehs"} {
+	for _, name := range []string{"compile-image-v1.rehs", "compile-image-v2.rehs", "compile-image-v3.rehs", "compile-image-v4.rehs", "compile-image-v4-invalid-utf-exist.rehs", "compile-image-v4-invalid-utf-located.rehs", "compile-image-v5-dfa.rehs", "compile-image-v6.rehs"} {
 		data, err := os.ReadFile(filepath.Join("testdata", name))
 		if err != nil {
 			t.Fatal(err)
@@ -39,7 +39,7 @@ func TestImageVersionSemanticMatrix(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			fixtures = append(fixtures, fixture{fmt.Sprintf("v6/loc%v/packed%v/raw", locate, packed), bytes.Clone(raw)}, fixture{fmt.Sprintf("v6/loc%v/packed%v/compressed", locate, packed), bytes.Clone(encoded)})
+			fixtures = append(fixtures, fixture{fmt.Sprintf("current/loc%v/packed%v/raw", locate, packed), bytes.Clone(raw)}, fixture{fmt.Sprintf("current/loc%v/packed%v/compressed", locate, packed), bytes.Clone(encoded)})
 		}
 		db.Close()
 	}
@@ -61,7 +61,7 @@ func TestImageVersionSemanticMatrix(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if strings.HasPrefix(f.name, "v6/") && (h.packed != strings.Contains(f.name, "packedtrue") || h.compressed != strings.HasSuffix(f.name, "/compressed")) {
+			if strings.HasPrefix(f.name, "current/") && (h.packed != strings.Contains(f.name, "packedtrue") || h.compressed != strings.HasSuffix(f.name, "/compressed")) {
 				t.Fatal("current matrix did not reach the named wire/codec representation")
 			}
 			var db Database

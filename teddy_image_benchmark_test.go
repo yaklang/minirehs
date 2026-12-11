@@ -19,8 +19,9 @@ func BenchmarkTeddyGetRequestConfirmation(b *testing.B) {
 	}
 	defer legacy.Close()
 	m := legacy.(*database).imageMVS()
+	li := m.pf.(*cgoPrefilter).li
 	m.pf.(prefilterReleaser).release()
-	pf := newCGOPrefilterWithIndex(&literalIndex{literals: m.literals, litToPat: m.litToPat}, false)
+	pf := newCGOPrefilterWithIndex(li, false)
 	if pf == nil || pf.indexedConfirm() {
 		b.Fatal("legacy confirmation constructor failed")
 	}

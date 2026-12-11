@@ -28,7 +28,7 @@ func concatWidthSides(subs []*syntax.Regexp, storage []int) (prefix, suffix []in
 		if i == 0 || sub != previous {
 			w, bounded := maxByteWidth(sub)
 			if bounded {
-				if w < 0 {
+				if w < 0 || w == maxInt {
 					return nil, nil, false
 				}
 				value = w

@@ -26,7 +26,7 @@ type rosecovAcc struct {
 }
 
 // walk 以"边界有界性"继承属性遍历 AST (镜像 litWindowAcc, 但按出现处分别记录 head/tail 是否有界,
-// 而非全 pattern 取 max). OpStar/OpPlus/OpRepeat 一律置两侧无界 (与 computeLitHeads 同口径, 安全保守).
+// 而非全 pattern 取 max). OpStar/OpPlus 一律置两侧无界 (与 computeLitHeads 同口径, 安全保守).
 func (a *rosecovAcc) walk(re *syntax.Regexp, preB, sufB bool) {
 	switch re.Op {
 	case syntax.OpLiteral:
@@ -49,7 +49,12 @@ func (a *rosecovAcc) walk(re *syntax.Regexp, preB, sufB bool) {
 		for _, sub := range re.Sub {
 			a.walk(sub, preB, sufB)
 		}
-	case syntax.OpStar, syntax.OpPlus, syntax.OpRepeat:
+	case syntax.OpRepeat:
+		if re.Max != 0 && len(re.Sub) == 1 {
+			_, ok := repeatContext(re)
+			a.walk(re.Sub[0], preB && ok, sufB && ok)
+		}
+	case syntax.OpStar, syntax.OpPlus:
 		if len(re.Sub) == 1 {
 			a.walk(re.Sub[0], false, false)
 		}
@@ -147,7 +152,7 @@ func TestMVSRoseCovPotential(t *testing.T) {
 		if perr != nil {
 			continue
 		}
-		re = re.Simplify()
+
 		set := make(map[string]struct{}, len(cp.literals))
 		for _, l := range cp.literals {
 			set[l] = struct{}{}

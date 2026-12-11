@@ -102,6 +102,9 @@ func TestProgramRouteCensus(t *testing.T) {
 				seen := make(map[int32]bool)
 				fanout := 0
 				for _, hit := range hits {
+					if int(hit.litID) >= len(m.litToPat) {
+						continue
+					}
 					members := m.litToPat[hit.litID]
 					fanout += len(members)
 					for _, idx := range members {

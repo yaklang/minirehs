@@ -93,6 +93,9 @@ func newCGOPrefilterWithIndex(li *literalIndex, indexed bool) *cgoPrefilter {
 	indexFlag := C.int32_t(0)
 	if indexed {
 		indexFlag = 1
+		if li.chainPrefixes {
+			indexFlag = 2
+		}
 	}
 	if handle := C.mrehs_pf_new_teddy(C.int32_t(len(li.literals)), litFlatPtr, (*C.int32_t)(unsafe.Pointer(&litOff[0])), indexFlag); handle != nil {
 		return &cgoPrefilter{handle: handle, li: li}

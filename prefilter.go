@@ -3,8 +3,9 @@ package minirehs
 // literalIndex 是字面量预过滤的与后端无关的编译产物: 去重后的字面量集合, 以及每个
 // 字面量到其所属 pattern 下标的映射. NoCGO 与 CGO 两条路径共享它, 只是扫描实现不同.
 type literalIndex struct {
-	literals []string  // 去重、已 ASCII 小写的字面量
-	litToPat [][]int32 // litID -> 该字面量所属的 pattern 下标列表
+	chainPrefixes bool      // specialize native confirmation for augmented dictionaries
+	literals      []string  // 去重、已 ASCII 小写的字面量
+	litToPat      [][]int32 // litID -> 该字面量所属的 pattern 下标列表
 }
 
 // buildLiteralIndex 从已编译 pattern 集合构建字面量索引. 只纳入"有必需字面量"的 pattern;
