@@ -194,7 +194,9 @@ func computeWin24EntropyBuf(seg []byte, f *[256]uint8) float64 {
 			sum += winEntropyCLog2CLUT[c]
 		}
 	}
-	h := winEntropyLog2_24 - sum*(1.0/24.0)
+	// Explicit float64() rounding barrier forbids FMA fusion (Go fuses x*y±z on arm64/ppc64/s390x),
+	// keeping Pure-Go bit-exact with the C99 path compiled with -ffp-contract=off on every GOARCH.
+	h := winEntropyLog2_24 - float64(sum*(1.0/24.0))
 	if h < 0 {
 		h = 0
 	}

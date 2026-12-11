@@ -1,3 +1,5 @@
+//go:build cgo
+
 package minirehs
 
 import (
@@ -173,5 +175,19 @@ func TestPCREExecutionErrorsPropagate(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestProgramOracleKeepsPCRE2LimitErrors(t *testing.T) {
+	re, err := compat.Compile(`(*NO_AUTO_POSSESS)(*NO_START_OPT)^(a+)+$`, compat.None)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := re.SetMatchLimits(10, 10); err != nil {
+		t.Fatal(err)
+	}
+	ok, err := re.MatchString(strings.Repeat("a", 64) + "!")
+	if ok || err == nil || programError(err) == nil {
+		t.Fatalf("bounded resource-limit oracle lost error: matched=%v err=%v", ok, err)
 	}
 }

@@ -6,6 +6,11 @@ import (
 	"github.com/yaklang/minirehs"
 )
 
+type scratchFixed struct {
+	rawFreq   [256]uint32
+	win24Freq [256]uint8
+}
+
 // Scratch holds reusable, zero-allocation per-goroutine buffers and scan results
 // for executing a compiled *Program.
 type Scratch struct {
@@ -40,6 +45,7 @@ type Scratch struct {
 	decTrack        trackRuntime
 	b64Track        trackRuntime
 	normBuf         []byte
+	normSpan        []int32
 	normRawFrom     []int32
 	normRawTo       []int32
 	b64Buf          [512]byte
@@ -49,10 +55,9 @@ type Scratch struct {
 	rawSketch       sketchAccum
 	decSketch       sketchAccum
 	b64Sketch       sketchAccum
-	b64State         b64Tracker
-	actx             ActionCtx
-	rawFreq          [256]uint32
-	win24Freq        [256]uint8
+	b64State        b64Tracker
+	actx            ActionCtx
+	scratchFixed
 	cgo              cgoScratch
 	statsDirtyMorph  bool
 	statsDirtyRoles  bool
@@ -75,12 +80,13 @@ func (p *Program) NewScratch() (*Scratch, error) {
 	}
 	nc := p.numChains
 	ns := p.totalStepSlots
+	normSpan := make([]int32, 2*DefaultMaxDecodeBytes)
 	sc := &Scratch{
 		rehsScratch:      rs,
 		hitBuf:           make([]minirehs.Match, 0, 128),
-		stepLastTo:       make([]int32, ns),
-		stepUnfencedTo:   make([]int32, ns),
-		stepUnfStart:     make([]int32, ns),
+		stepLastTo:       make([]int32, ns*stepHistSlots),
+		stepUnfencedTo:   make([]int32, ns*stepHistSlots),
+		stepUnfStart:     make([]int32, ns*stepHistSlots),
 		maxStepReached:   make([]uint8, nc),
 		maxUnfencedStep:  make([]uint8, nc),
 		lastHitEnd:       make([]int32, nc),
@@ -93,8 +99,9 @@ func (p *Program) NewScratch() (*Scratch, error) {
 		UnfencedSpanFrom: make([]int32, nc),
 		UnfencedSpanTo:   make([]int32, nc),
 		normBuf:          make([]byte, DefaultMaxDecodeBytes),
-		normRawFrom:      make([]int32, DefaultMaxDecodeBytes),
-		normRawTo:        make([]int32, DefaultMaxDecodeBytes),
+		normSpan:         normSpan,
+		normRawFrom:      normSpan[:DefaultMaxDecodeBytes],
+		normRawTo:        normSpan[DefaultMaxDecodeBytes : 2*DefaultMaxDecodeBytes],
 	}
 	sc.rawTrack.init(nc, ns, p)
 	sc.decTrack.init(nc, ns, p)
@@ -122,7 +129,8 @@ func (sc *Scratch) Close() error {
 }
 
 func (sc *Scratch) resetStateOnly(nc, ns int) {
-	for i := 0; i < ns; i++ {
+	nSlots := ns * stepHistSlots
+	for i := 0; i < nSlots; i++ {
 		sc.stepLastTo[i] = -1
 		sc.stepUnfencedTo[i] = -1
 		sc.stepUnfStart[i] = -1
@@ -310,51 +318,42 @@ func (p *Program) evalSortedHits(hits []minirehs.Match, baseOffset, dataLen int3
 			optMask := p.chainOptMask[cid]
 
 			// 3a. Overall progression (fenced or unfenced)
-			prevTo := sc.stepLastTo[base+k-1]
-			if prevTo >= 0 {
-				gap := mFrom - prevTo
-				if unlocated || (gap >= -1 && mTo > prevTo && (adv.maxGap <= 0 || gap <= adv.maxGap)) {
-					reachK := propagateOptionalSteps(sc.stepLastTo, base, k, L, optMask, mTo)
-					if uint8(reachK+1) > sc.maxStepReached[cid] {
-						sc.maxStepReached[cid] = uint8(reachK + 1)
+			if matchPrevStepTo(sc.stepLastTo, base+k-1, mFrom, mTo, adv.maxGap, unlocated) {
+				reachK := propagateOptionalSteps(sc.stepLastTo, base, k, L, optMask, mTo)
+				if uint8(reachK+1) > sc.maxStepReached[cid] {
+					sc.maxStepReached[cid] = uint8(reachK + 1)
+				}
+				if reachK+1 == L && mTo > sc.lastHitEnd[cid] {
+					sc.lastHitEnd[cid] = mTo
+					if sc.ChainHits[cid] < 0xffff {
+						sc.ChainHits[cid]++
 					}
-					if reachK+1 == L && mTo > sc.lastHitEnd[cid] {
-						sc.lastHitEnd[cid] = mTo
-						if sc.ChainHits[cid] < 0xffff {
-							sc.ChainHits[cid]++
-						}
-						if isFenced && sc.FencedHits[cid] < 0xffff {
-							sc.FencedHits[cid]++
-						}
+					if isFenced && sc.FencedHits[cid] < 0xffff {
+						sc.FencedHits[cid]++
 					}
 				}
 			}
 
 			// 3b. Strictly unfenced progression
 			if !isFenced {
-				prevUTo := sc.stepUnfencedTo[base+k-1]
-				if prevUTo >= 0 {
-					gapU := mFrom - prevUTo
-					if unlocated || (gapU >= -1 && mTo > prevUTo && (adv.maxGap <= 0 || gapU <= adv.maxGap)) {
-						origStart := sc.stepUnfStart[base+k-1]
-						if origStart < 0 {
-							origStart = mFrom
-						}
-						reachUK := propagateOptionalStepsWithStart(sc.stepUnfencedTo, sc.stepUnfStart, base, k, L, optMask, mTo, origStart)
-						if uint8(reachUK+1) >= sc.maxUnfencedStep[cid] {
-							if uint8(reachUK+1) > sc.maxUnfencedStep[cid] || sc.UnfencedSpanFrom[cid] < 0 {
-								sc.UnfencedSpanFrom[cid] = origStart
-								sc.UnfencedSpanTo[cid] = mTo
-							}
-							sc.maxUnfencedStep[cid] = uint8(reachUK + 1)
-						}
-						if reachUK+1 == L && mTo > sc.lastUnfencedEnd[cid] {
-							sc.lastUnfencedEnd[cid] = mTo
+				if origStart, ok := matchPrevStepToWithStart(sc.stepUnfencedTo, sc.stepUnfStart, base+k-1, mFrom, mTo, adv.maxGap, unlocated); ok {
+					if origStart < 0 {
+						origStart = mFrom
+					}
+					reachUK := propagateOptionalStepsWithStart(sc.stepUnfencedTo, sc.stepUnfStart, base, k, L, optMask, mTo, origStart)
+					if uint8(reachUK+1) >= sc.maxUnfencedStep[cid] {
+						if uint8(reachUK+1) > sc.maxUnfencedStep[cid] || sc.UnfencedSpanFrom[cid] < 0 {
 							sc.UnfencedSpanFrom[cid] = origStart
 							sc.UnfencedSpanTo[cid] = mTo
-							if sc.UnfencedHits[cid] < 0xffff {
-								sc.UnfencedHits[cid]++
-							}
+						}
+						sc.maxUnfencedStep[cid] = uint8(reachUK + 1)
+					}
+					if reachUK+1 == L && mTo > sc.lastUnfencedEnd[cid] {
+						sc.lastUnfencedEnd[cid] = mTo
+						sc.UnfencedSpanFrom[cid] = origStart
+						sc.UnfencedSpanTo[cid] = mTo
+						if sc.UnfencedHits[cid] < 0xffff {
+							sc.UnfencedHits[cid]++
 						}
 					}
 				}
@@ -388,6 +387,9 @@ func (p *Program) evalSortedHits(hits []minirehs.Match, baseOffset, dataLen int3
 					sc.maxUnfencedStep[cid] = uint8(reachU0 + 1)
 					sc.UnfencedSpanFrom[cid] = mFrom
 					sc.UnfencedSpanTo[cid] = mTo
+				} else if uint8(reachU0+1) == sc.maxUnfencedStep[cid] && sc.maxUnfencedStep[cid] < uint8(L) &&
+					mTo == sc.UnfencedSpanTo[cid] && (sc.UnfencedSpanFrom[cid] < 0 || mFrom < sc.UnfencedSpanFrom[cid]) {
+					sc.UnfencedSpanFrom[cid] = mFrom
 				}
 				if reachU0+1 == L && mTo > sc.lastUnfencedEnd[cid] {
 					sc.lastUnfencedEnd[cid] = mTo
@@ -396,6 +398,8 @@ func (p *Program) evalSortedHits(hits []minirehs.Match, baseOffset, dataLen int3
 					if sc.UnfencedHits[cid] < 0xffff {
 						sc.UnfencedHits[cid]++
 					}
+				} else if reachU0+1 == L && mTo == sc.lastUnfencedEnd[cid] && mTo == sc.UnfencedSpanTo[cid] && mFrom < sc.UnfencedSpanFrom[cid] {
+					sc.UnfencedSpanFrom[cid] = mFrom
 				}
 			}
 		}
@@ -415,34 +419,146 @@ func (p *Program) evalSortedHits(hits []minirehs.Match, baseOffset, dataLen int3
 	return ctx
 }
 
+// stepHistSlots stores up to 4 descending end-offset candidates per chain step:
+//   - slot 0: most recent end offset (hit in O(1) on the first check in >99.9% of cases)
+//   - slot 1: 2nd most recent distinct end offset
+//   - slot 2: stride-thinned (>= 2B older) end offset (survives contiguous 1-byte token runs)
+//   - slot 3: earliest pinned end offset (guarantees unbounded maxGap <= 0 never clobbers)
+const stepHistSlots = 4
+
+func matchPrevStepTo(buf []int32, idx int, mFrom, mTo, maxGap int32, unlocated bool) bool {
+	off := idx << 2
+	if unlocated {
+		return buf[off] >= 0
+	}
+	for s := 0; s < stepHistSlots; s++ {
+		t := buf[off+s]
+		if t < 0 {
+			return false
+		}
+		gap := mFrom - t
+		if gap >= -1 && mTo > t {
+			return maxGap <= 0 || gap <= maxGap
+		}
+	}
+	return false
+}
+
+func matchPrevStepToWithStart(buf, starts []int32, idx int, mFrom, mTo, maxGap int32, unlocated bool) (int32, bool) {
+	off := idx << 2
+	if unlocated {
+		if buf[off] >= 0 {
+			return starts[off], true
+		}
+		return -1, false
+	}
+	for s := 0; s < stepHistSlots; s++ {
+		t := buf[off+s]
+		if t < 0 {
+			return -1, false
+		}
+		gap := mFrom - t
+		if gap >= -1 && mTo > t {
+			if maxGap <= 0 || gap <= maxGap {
+				return starts[off+s], true
+			}
+			return -1, false
+		}
+	}
+	return -1, false
+}
+
+func recordStepTo(buf []int32, idx int, mTo int32) {
+	off := idx << 2
+	t0 := buf[off]
+	if mTo <= t0 {
+		return
+	}
+	if t0 < 0 {
+		buf[off] = mTo
+		return
+	}
+	t1, t2, t3 := buf[off+1], buf[off+2], buf[off+3]
+	if t3 < 0 {
+		if t2 >= 0 {
+			buf[off+3] = t2
+		} else if t1 >= 0 {
+			buf[off+3] = t1
+		} else {
+			buf[off+3] = t0
+		}
+	}
+	if t2 < 0 || mTo-t0 >= 2 {
+		buf[off+2] = t0
+	} else if t1 >= 0 && t0-t1 >= 2 {
+		buf[off+2] = t1
+	}
+	buf[off+1] = t0
+	buf[off] = mTo
+}
+
+func recordStepToWithStart(buf, starts []int32, idx int, mTo, startFrom int32) {
+	off := idx << 2
+	t0 := buf[off]
+	if mTo < t0 {
+		return
+	}
+	if mTo == t0 {
+		if startFrom >= 0 && (starts[off] < 0 || startFrom < starts[off]) {
+			starts[off] = startFrom
+		}
+		return
+	}
+	if t0 < 0 {
+		buf[off] = mTo
+		starts[off] = startFrom
+		return
+	}
+	s0, s1, s2 := starts[off], starts[off+1], starts[off+2]
+	t1, t2, t3 := buf[off+1], buf[off+2], buf[off+3]
+	if t3 < 0 {
+		if t2 >= 0 {
+			buf[off+3] = t2
+			starts[off+3] = s2
+		} else if t1 >= 0 {
+			buf[off+3] = t1
+			starts[off+3] = s1
+		} else {
+			buf[off+3] = t0
+			starts[off+3] = s0
+		}
+	}
+	if t2 < 0 || mTo-t0 >= 2 {
+		buf[off+2] = t0
+		starts[off+2] = s0
+	} else if t1 >= 0 && t0-t1 >= 2 {
+		buf[off+2] = t1
+		starts[off+2] = s1
+	}
+	buf[off+1] = t0
+	starts[off+1] = s0
+	buf[off] = mTo
+	starts[off] = startFrom
+}
+
 // propagateOptionalSteps records mTo at step k and epsilon-propagates across any immediately
 // following optional steps k+1, k+2, ..., returning the highest step index reached.
 func propagateOptionalSteps(buf []int32, base, k, L int, optMask uint32, mTo int32) int {
-	if mTo > buf[base+k] {
-		buf[base+k] = mTo
-	}
+	recordStepTo(buf, base+k, mTo)
 	cur := k
 	for cur+1 < L && (optMask&(1<<uint(cur+1))) != 0 {
 		cur++
-		if mTo > buf[base+cur] {
-			buf[base+cur] = mTo
-		}
+		recordStepTo(buf, base+cur, mTo)
 	}
 	return cur
 }
 
 func propagateOptionalStepsWithStart(buf, starts []int32, base, k, L int, optMask uint32, mTo, startFrom int32) int {
-	if mTo >= buf[base+k] {
-		buf[base+k] = mTo
-		starts[base+k] = startFrom
-	}
+	recordStepToWithStart(buf, starts, base+k, mTo, startFrom)
 	cur := k
 	for cur+1 < L && (optMask&(1<<uint(cur+1))) != 0 {
 		cur++
-		if mTo >= buf[base+cur] {
-			buf[base+cur] = mTo
-			starts[base+cur] = startFrom
-		}
+		recordStepToWithStart(buf, starts, base+cur, mTo, startFrom)
 	}
 	return cur
 }

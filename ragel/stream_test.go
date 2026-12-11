@@ -407,9 +407,9 @@ func TestStreamUTF8DFAAndSketch12AndWindowEntropy(t *testing.T) {
 		[]byte("AB"),
 		[]byte("abc"),
 		[]byte("Hello, 世界 🌍! SELECT 1234567890 aaaaaaaaaaaaaaaaaaaaaaaa xyz123!@#"),
-		{0xc0, 0xaf, 'e', 't', 'c'},       // invalid overlong UTF-8
-		{0xed, 0xa0, 0x80},                 // invalid UTF-16 surrogate
-		{0xe4, 0xb8},                       // truncated 3-byte UTF-8
+		{0xc0, 0xaf, 'e', 't', 'c'}, // invalid overlong UTF-8
+		{0xed, 0xa0, 0x80},          // invalid UTF-16 surrogate
+		{0xe4, 0xb8},                // truncated 3-byte UTF-8
 	}
 	for si, smp := range samples {
 		if _, err := prog.ScanStream(smp, 0, opts, sc); err != nil {
@@ -827,4 +827,3 @@ func TestStreamDeclarativeMergedTrieProductDFAAndTrackState(t *testing.T) {
 		t.Fatalf("merged ScanStream allocated %.2f allocs/op, want 0", allocs)
 	}
 }
-

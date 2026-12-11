@@ -354,7 +354,7 @@ func TestMVSKernelExistsDirect(t *testing.T) {
 		expr   string
 		inputs []string
 	}{
-		{`AKIA[0-9A-Z]{16}`, []string{"AKIA"+"ABCDEFGHIJKLMNOP", "xxAKIA"+"ABCDEFGHIJKLMNOPyy", "AKIAshort"}},
+		{`AKIA[0-9A-Z]{16}`, []string{"AKIA" + "ABCDEFGHIJKLMNOP", "xxAKIA" + "ABCDEFGHIJKLMNOPyy", "AKIAshort"}},
 		{`Druid`, []string{"Druid", "xDruidy", "druid", "Dru"}},
 		{`swagger-ui\.html`, []string{"/swagger-ui.html", "swagger-uiXhtml", "swagger-ui.htm"}},
 		{`[0-9]{3,}`, []string{"12", "123", "99999", "ab123cd"}},
@@ -874,7 +874,7 @@ func TestMVSKernelAnchoredDirect(t *testing.T) {
 		{`token=\w+`, "token=abc zz token=def", []anchorSpan{{0, 6}, {14, 20}}},
 		{`token=\w+`, "no match here", []anchorSpan{{0, 4}}},
 		{`pass[word]?\s*[:=]`, "x password: y", []anchorSpan{{2, 8}}},
-		{`AKIA[0-9A-Z]{16}`, "xxAKIA"+"ABCDEFGHIJKLMNOPyy", []anchorSpan{{2, 7}}},
+		{`AKIA[0-9A-Z]{16}`, "xxAKIA" + "ABCDEFGHIJKLMNOPyy", []anchorSpan{{2, 7}}},
 		{`a[bc]+d`, "xabcbcdy abcd", []anchorSpan{{1, 2}, {9, 10}}},
 		{`https?://[a-z]+`, "visit http://abc or https://xyz", []anchorSpan{{6, 11}, {20, 26}}},
 		{`[0-9]{4,6}`, "code 12345 ok 99", []anchorSpan{{5, 10}}},

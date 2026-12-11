@@ -4,37 +4,34 @@ package ragel
 
 type cgoScratch struct{}
 
-func (p *Program) hasC99Fast() bool { return false }
-func (p *Program) initC99Fast()     {}
-func (p *Program) freeC99Fast()     {}
+func (p *Program) hasC99Fast() bool                    { return false }
+func (p *Program) initC99Fast()                        {}
+func (p *Program) freeC99Fast()                        {}
+func (p *Program) initC99Decoder(_ *Scratch, _, _ int) {}
+func (p *Program) c99NormOut(_ *Scratch) int           { return 0 }
+func (p *Program) stepC99DecoderByte(_ *Scratch, _ []byte, _ int, _ bool, _ *int) int {
+	return 0
+}
+func (p *Program) finishC99Decoder(_ *Scratch, _ bool, _ *int, _ *bool) {}
 
-func (p *Program) runC99RawFast(
-	data []byte,
-	i int,
-	n int,
-	half int,
-	decLimit int,
-	winStep int,
-	nextWinEnd *int,
-	collectMorph bool,
-	roleLUT *[256]uint8,
-	needQuoteBracket bool,
-	opts StreamOptions,
-	sc *Scratch,
-	rawTrimAcc *trimAccum,
-	prevRole *int,
-	prevCase *uint8,
-	utf8State *uint8,
-	roundDepth *int,
-	sqDepth *int,
-	curlyDepth *int,
-	bracketImb *int,
-	rawMaxNest *int,
-	repeatAdj *int,
-	periodicAdj *int,
-	tokenSwitches *int,
-	caseFlips *int,
-	alphaAdj *int,
-) int {
+func (p *Program) marshalC99RawIn(_ *Scratch, _ int, _ StreamOptions, _ *scanLoopVars) uint64 {
+	return 0
+}
+
+func (p *Program) unmarshalC99RawOut(_ *Scratch, startI int, _ StreamOptions, _ *scanLoopVars, _ uint64) int {
+	return startI
+}
+
+func (p *Program) runC99RawFast(_ []byte, i int, _ StreamOptions, _ *Scratch, _ *scanLoopVars) int {
 	return i
+}
+
+func (p *Program) runC99TrackFast(_ []byte, cur, _ int, _ *Scratch, _ *trackRuntime) int {
+	return cur
+}
+
+func (p *Program) runC99Batch8Fast(_ [][]byte, _ []*Scratch, _ []scanLoopVars, _ []uint64, _ StreamOptions) {
+}
+
+func (p *Program) runC99TrackBatch8Fast(_ []*Scratch, _ []scanLoopVars, _ []int) {
 }

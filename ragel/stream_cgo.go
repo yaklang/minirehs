@@ -17,7 +17,7 @@ import (
 
 var c99InitOnce sync.Once
 
-// Compile-time invariants ensuring Go and C99 fixed-array sizes match identically.
+// Compile-time invariants ensuring Go and C99 fixed-array sizes and struct ABIs match identically.
 var (
 	_ [FlagWords - C.RAGEL_FLAG_WORDS]byte
 	_ [C.RAGEL_FLAG_WORDS - FlagWords]byte
@@ -29,13 +29,56 @@ var (
 	_ [C.RAGEL_MAX_REGS - MaxRegs]byte
 	_ [MaxParallelDFAs - C.RAGEL_MAX_PRODS]byte
 	_ [C.RAGEL_MAX_PRODS - MaxParallelDFAs]byte
+	_ [MaxCategories - C.RAGEL_MAX_CATEGORIES]byte
+	_ [C.RAGEL_MAX_CATEGORIES - MaxCategories]byte
+	_ [int(CtxCodeFenceMask) - C.RAGEL_CTX_CODE_FENCE_MASK]byte
+	_ [C.RAGEL_CTX_CODE_FENCE_MASK - int(CtxCodeFenceMask)]byte
+	_ [stepHistSlots - C.RAGEL_STEP_HIST_SLOTS]byte
+	_ [C.RAGEL_STEP_HIST_SLOTS - stepHistSlots]byte
+	_ [DirtyChainWords - C.RAGEL_DIRTY_CHAIN_WORDS]byte
+	_ [C.RAGEL_DIRTY_CHAIN_WORDS - DirtyChainWords]byte
+	_ [int(gateExit) - C.RAGEL_GATE_EXIT]byte
+	_ [C.RAGEL_GATE_EXIT - int(gateExit)]byte
+	_ [decodeStageBufCap - C.RAGEL_DEC_STAGE_CAP]byte
+	_ [C.RAGEL_DEC_STAGE_CAP - decodeStageBufCap]byte
+	_ [decLookaheadLag - C.RAGEL_DEC_LOOKAHEAD_LAG]byte
+	_ [C.RAGEL_DEC_LOOKAHEAD_LAG - decLookaheadLag]byte
+	_ [int(zwBeginLine) - C.RAGEL_ZW_BEGIN_LINE]byte
+	_ [C.RAGEL_ZW_BEGIN_LINE - int(zwBeginLine)]byte
+	_ [int(zwEndLine) - C.RAGEL_ZW_END_LINE]byte
+	_ [C.RAGEL_ZW_END_LINE - int(zwEndLine)]byte
+	_ [int(zwBeginText) - C.RAGEL_ZW_BEGIN_TEXT]byte
+	_ [C.RAGEL_ZW_BEGIN_TEXT - int(zwBeginText)]byte
+	_ [int(zwEndText) - C.RAGEL_ZW_END_TEXT]byte
+	_ [C.RAGEL_ZW_END_TEXT - int(zwEndText)]byte
+	_ [int(zwWordBound) - C.RAGEL_ZW_WORD_BOUND]byte
+	_ [C.RAGEL_ZW_WORD_BOUND - int(zwWordBound)]byte
+	_ [int(zwNoWordBnd) - C.RAGEL_ZW_NO_WORD_BND]byte
+	_ [C.RAGEL_ZW_NO_WORD_BND - int(zwNoWordBnd)]byte
+
+	// Struct size & field offset ABI verification
+	_ [unsafe.Sizeof(glushkovRunner{}) - unsafe.Sizeof(C.ragel_c_runner{})]byte
+	_ [unsafe.Sizeof(C.ragel_c_runner{}) - unsafe.Sizeof(glushkovRunner{})]byte
+	_ [unsafe.Offsetof(glushkovRunner{}.state) - unsafe.Offsetof(C.ragel_c_runner{}.state)]byte
+	_ [unsafe.Offsetof(C.ragel_c_runner{}.state) - unsafe.Offsetof(glushkovRunner{}.state)]byte
+
+	_ [unsafe.Sizeof(trackFixed{}) - unsafe.Sizeof(C.ragel_c_track_fixed{})]byte
+	_ [unsafe.Sizeof(C.ragel_c_track_fixed{}) - unsafe.Sizeof(trackFixed{})]byte
+	_ [unsafe.Offsetof(trackFixed{}.runnerBuf) - unsafe.Offsetof(C.ragel_c_track_fixed{}.runner_buf)]byte
+	_ [unsafe.Offsetof(C.ragel_c_track_fixed{}.runner_buf) - unsafe.Offsetof(trackFixed{}.runnerBuf)]byte
+	_ [unsafe.Offsetof(trackFixed{}.slots) - unsafe.Offsetof(C.ragel_c_track_fixed{}.slots)]byte
+	_ [unsafe.Offsetof(C.ragel_c_track_fixed{}.slots) - unsafe.Offsetof(trackFixed{}.slots)]byte
+	_ [unsafe.Offsetof(trackFixed{}.bigram) - unsafe.Offsetof(C.ragel_c_track_fixed{}.bigram)]byte
+	_ [unsafe.Offsetof(C.ragel_c_track_fixed{}.bigram) - unsafe.Offsetof(trackFixed{}.bigram)]byte
+
+	_ [unsafe.Sizeof(scratchFixed{}) - unsafe.Sizeof(C.ragel_c_scratch_fixed{})]byte
+	_ [unsafe.Sizeof(C.ragel_c_scratch_fixed{}) - unsafe.Sizeof(scratchFixed{})]byte
+	_ [unsafe.Offsetof(scratchFixed{}.win24Freq) - unsafe.Offsetof(C.ragel_c_scratch_fixed{}.win24_freq256)]byte
+	_ [unsafe.Offsetof(C.ragel_c_scratch_fixed{}.win24_freq256) - unsafe.Offsetof(scratchFixed{}.win24Freq)]byte
 )
 
 type cgoScratch struct {
-	st          C.ragel_c_scan_state
-	headRoles64 [6]C.int64_t
-	tailRoles64 [6]C.int64_t
-	trans64     [36]C.int64_t
+	raw C.ragel_c_cgo_scratch
 }
 
 func (p *Program) hasC99Fast() bool {
@@ -43,13 +86,7 @@ func (p *Program) hasC99Fast() bool {
 }
 
 func isPureBinding(b *patBinding) bool {
-	if len(b.actions) > 0 || b.gOp != gateNone || b.primaryCat != 0 {
-		return false
-	}
-	if b.entryStart != b.entryEnd || b.advanceStart != b.advanceEnd {
-		return false
-	}
-	return true
+	return len(b.actions) == 0
 }
 
 func isPureLocalPat(binds []patBinding) bool {
@@ -59,6 +96,20 @@ func isPureLocalPat(binds []patBinding) bool {
 		}
 	}
 	return true
+}
+
+func convertZWSlice(src []glushkovZW) []C.ragel_c_zw_edge {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make([]C.ragel_c_zw_edge, len(src))
+	for k := range src {
+		out[k].req_mask = C.uint8_t(src[k].reqMask)
+		for w := 0; w < 8; w++ {
+			out[k].bits[w] = C.uint64_t(src[k].bits[w])
+		}
+	}
+	return out
 }
 
 func (p *Program) initC99Fast() {
@@ -75,6 +126,7 @@ func (p *Program) initC99Fast() {
 
 	c99InitOnce.Do(func() {
 		C.ragel_c_init_tables(0)
+		C.ragel_c_set_win24_lut(C.double(winEntropyLog2_24), (*C.double)(unsafe.Pointer(&winEntropyCLog2CLUT[0])))
 	})
 
 	cp := C.ragel_c_prog_alloc()
@@ -105,16 +157,16 @@ func (p *Program) initC99Fast() {
 		}
 	}
 
-	// Build flat pure-data AC output tables
 	if ok {
 		var (
-			cOutFlat []C.ragel_c_ac_out
-			cBinds   []C.ragel_c_pure_bind
-			cGuards  []C.ragel_c_guard
-			cFlags   []C.uint16_t
-			cSlots   []C.ragel_c_slot_delta
-			cMasks   []C.uint64_t
-			cRawPool []C.uint8_t
+			cOutFlat   []C.ragel_c_ac_out
+			cBinds     []C.ragel_c_pure_bind
+			cGuards    []C.ragel_c_guard
+			cFlags     []C.uint16_t
+			cSlots     []C.ragel_c_slot_delta
+			cMasks     []C.uint64_t
+			cRawPool   []C.uint8_t
+			cInitWords []C.uint64_t
 		)
 		addMask := func(m [4]uint64) C.uint32_t {
 			idx := C.uint32_t(len(cMasks) >> 2)
@@ -129,125 +181,70 @@ func (p *Program) initC99Fast() {
 			return off
 		}
 
-		cOutFlat = make([]C.ragel_c_ac_out, len(cm.ac.outFlat))
-		for oi := range cm.ac.outFlat {
-			ent := &cm.ac.outFlat[oi]
-			var co C.ragel_c_ac_out
-			co.lit_len = C.uint16_t(ent.litLen)
-			if ent.caseExact {
-				co.case_exact = 1
-				co.raw_off = addRaw(ent.rawBytes)
-			}
-			switch {
-			case ent.isTrimSuffix:
-				co.kind = C.RAGEL_AC_TRIM_SUFFIX
-				co.suffix_bit = C.uint8_t(ent.suffixBit)
-			case ent.isGlushkov:
-				if ent.hasPreClass {
-					co.kind = C.RAGEL_AC_GLUSHKOV_PRECLASS
-					co.pre_mask_idx = addMask(ent.preClass)
-				} else {
-					co.kind = C.RAGEL_AC_YIELD
-				}
-			default:
-				binds := cm.localPatBinds[ent.targetIdx]
-				if isPureLocalPat(binds) {
-					co.kind = C.RAGEL_AC_PURE_LEAF
-					co.bind_start = C.uint32_t(len(cBinds))
-					for bi := range binds {
-						b := &binds[bi]
-						var cb C.ragel_c_pure_bind
-						cb.guard_start = C.uint32_t(len(cGuards))
-						for gi := range b.guards {
-							g := &b.guards[gi]
-							var cg C.ragel_c_guard
-							cg.kind = C.uint8_t(g.kind)
-							cg.arg_byte = C.uint8_t(g.argByte)
-							cg.arg_reg = C.uint16_t(g.argReg)
-							cg.arg_limit = C.int32_t(g.argLimit)
-							if g.kind == guardPrevInSet || g.kind == guardNextInSet || g.kind == guardPrevBoundary || g.kind == guardNextBoundary {
-								cg.mask_idx = addMask(g.argMask)
-							}
-							cGuards = append(cGuards, cg)
-						}
-						cb.guard_end = C.uint32_t(len(cGuards))
-						cb.flag_start = C.uint32_t(len(cFlags))
-						for _, f := range b.flags {
-							cFlags = append(cFlags, C.uint16_t(f))
-						}
-						cb.flag_end = C.uint32_t(len(cFlags))
-						cb.slot_start = C.uint32_t(len(cSlots))
-						for _, sd := range b.slots {
-							cSlots = append(cSlots, C.ragel_c_slot_delta{
-								slot:  C.uint16_t(sd.slot),
-								delta: C.int32_t(sd.delta),
-							})
-						}
-						cb.slot_end = C.uint32_t(len(cSlots))
-						cBinds = append(cBinds, cb)
+		// 1. Pre-build deduplicated pattern binding ranges (including guard specs for impure OnMatch rules)
+		type patBindRange struct {
+			start  C.uint32_t
+			end    C.uint32_t
+			pureOK bool
+		}
+		patRanges := make([]patBindRange, len(cm.localPatBinds))
+		for patIdx := range cm.localPatBinds {
+			binds := cm.localPatBinds[patIdx]
+			pureOK := isPureLocalPat(binds)
+			bs := C.uint32_t(len(cBinds))
+			for bi := range binds {
+				b := &binds[bi]
+				var cb C.ragel_c_pure_bind
+				cb.has_action = boolToU8(len(b.actions) > 0)
+				cb.guard_start = C.uint32_t(len(cGuards))
+				for gi := range b.guards {
+					g := &b.guards[gi]
+					var cg C.ragel_c_guard
+					cg.kind = C.uint8_t(g.kind)
+					cg.arg_byte = C.uint8_t(g.argByte)
+					cg.arg_reg = C.uint16_t(g.argReg)
+					cg.arg_limit = C.int32_t(g.argLimit)
+					if g.kind == guardPrevInSet || g.kind == guardNextInSet || g.kind == guardPrevBoundary || g.kind == guardNextBoundary {
+						cg.mask_idx = addMask(g.argMask)
 					}
-					co.bind_end = C.uint32_t(len(cBinds))
-				} else {
-					co.kind = C.RAGEL_AC_YIELD
+					cGuards = append(cGuards, cg)
 				}
+				cb.guard_end = C.uint32_t(len(cGuards))
+				cb.flag_start = C.uint32_t(len(cFlags))
+				if len(b.actions) == 0 {
+					for _, f := range b.flags {
+						cFlags = append(cFlags, C.uint16_t(f))
+					}
+				}
+				cb.flag_end = C.uint32_t(len(cFlags))
+				cb.slot_start = C.uint32_t(len(cSlots))
+				if len(b.actions) == 0 {
+					for _, sd := range b.slots {
+						cSlots = append(cSlots, C.ragel_c_slot_delta{
+							slot:  C.uint16_t(sd.slot),
+							delta: C.int32_t(sd.delta),
+						})
+					}
+				}
+				cb.slot_end = C.uint32_t(len(cSlots))
+				cb.adv_start = C.uint32_t(b.advanceStart)
+				cb.adv_end = C.uint32_t(b.advanceEnd)
+				cb.ent_start = C.uint32_t(b.entryStart)
+				cb.ent_end = C.uint32_t(b.entryEnd)
+				cb.g_flag = C.uint16_t(b.gFlag)
+				cb.g_op = C.uint8_t(b.gOp)
+				cb.primary_cat = C.uint8_t(b.primaryCat)
+				cBinds = append(cBinds, cb)
 			}
-			cOutFlat[oi] = co
+			patRanges[patIdx] = patBindRange{
+				start:  bs,
+				end:    C.uint32_t(len(cBinds)),
+				pureOK: pureOK,
+			}
 		}
 
-		var (
-			outStartPtr *C.uint32_t
-			outEndPtr   *C.uint32_t
-			outFlatPtr  *C.ragel_c_ac_out
-			bindsPtr    *C.ragel_c_pure_bind
-			guardsPtr   *C.ragel_c_guard
-			flagsPtr    *C.uint16_t
-			slotsPtr    *C.ragel_c_slot_delta
-			masksPtr    *C.uint64_t
-			rawPtr      *C.uint8_t
-		)
-		numStates := len(cm.ac.outStart)
-		if numStates > 0 {
-			outStartPtr = (*C.uint32_t)(unsafe.Pointer(&cm.ac.outStart[0]))
-			outEndPtr = (*C.uint32_t)(unsafe.Pointer(&cm.ac.outEnd[0]))
-		}
-		if len(cOutFlat) > 0 {
-			outFlatPtr = &cOutFlat[0]
-		}
-		if len(cBinds) > 0 {
-			bindsPtr = &cBinds[0]
-		}
-		if len(cGuards) > 0 {
-			guardsPtr = &cGuards[0]
-		}
-		if len(cFlags) > 0 {
-			flagsPtr = &cFlags[0]
-		}
-		if len(cSlots) > 0 {
-			slotsPtr = &cSlots[0]
-		}
-		if len(cMasks) > 0 {
-			masksPtr = &cMasks[0]
-		}
-		if len(cRawPool) > 0 {
-			rawPtr = &cRawPool[0]
-		}
-
-		if C.ragel_c_prog_set_ac_outputs(
-			cp,
-			outStartPtr, outEndPtr, C.uint32_t(numStates),
-			outFlatPtr, C.uint32_t(len(cOutFlat)),
-			bindsPtr, C.uint32_t(len(cBinds)),
-			guardsPtr, C.uint32_t(len(cGuards)),
-			flagsPtr, C.uint32_t(len(cFlags)),
-			slotsPtr, C.uint32_t(len(cSlots)),
-			masksPtr, C.uint32_t(len(cMasks)),
-			rawPtr, C.uint32_t(len(cRawPool)),
-		) != 0 {
-			ok = false
-		}
-	}
-
-	if ok {
+		// 2. Upload all Glushkov NFAs (1:1 g_idx, both starter-triggered and AC-triggered) BEFORE AC outputs
+		// so ragel_c_prog_set_ac_outputs can mark pure AC-Glushkov states in ac_state_pure[s].
 		C.ragel_c_prog_set_starters(
 			cp,
 			(*C.uint64_t)(unsafe.Pointer(&cm.starterMask[0])),
@@ -256,20 +253,12 @@ func (p *Program) initC99Fast() {
 		)
 		var stStart, stEnd [256]C.uint32_t
 		var stFlat []C.ragel_c_starter
-		gMap := make(map[uint16]uint16)
-		var gList []uint16
 		for b := 0; b < 256; b++ {
 			stStart[b] = C.uint32_t(len(stFlat))
 			for si := range cm.starters[b] {
 				s := &cm.starters[b][si]
-				cIdx, exists := gMap[s.gIdx]
-				if !exists {
-					cIdx = uint16(len(gList))
-					gMap[s.gIdx] = cIdx
-					gList = append(gList, s.gIdx)
-				}
 				var cs C.ragel_c_starter
-				cs.g_idx = C.uint16_t(cIdx)
+				cs.g_idx = C.uint16_t(s.gIdx)
 				cs.can_accept1 = boolToU8(s.canAccept1)
 				cs.has_zw = boolToU8(s.hasZW)
 				for w := 0; w < 8; w++ {
@@ -282,31 +271,38 @@ func (p *Program) initC99Fast() {
 			}
 			stEnd[b] = C.uint32_t(len(stFlat))
 		}
-		if len(stFlat) > 0 && len(gList) > 0 {
+		if len(cm.glushkovs) > 0 || len(stFlat) > 0 {
+			var stFlatPtr *C.ragel_c_starter
+			if len(stFlat) > 0 {
+				stFlatPtr = &stFlat[0]
+			}
 			if C.ragel_c_prog_set_starter_nfas(
 				cp,
 				&stStart[0], &stEnd[0],
-				&stFlat[0], C.uint32_t(len(stFlat)),
-				C.uint32_t(len(gList)),
+				stFlatPtr, C.uint32_t(len(stFlat)),
+				C.uint32_t(len(cm.glushkovs)),
 			) != 0 {
 				ok = false
 			}
-			for ci, origIdx := range gList {
+			for gi := range cm.glushkovs {
 				if !ok {
 					break
 				}
-				gp := &cm.glushkovs[origIdx]
+				gp := &cm.glushkovs[gi]
 				nw := gp.nword
-				var ct8, em8, la8 [8]C.uint64_t
+				pr := patRanges[gp.localPat]
+				var first8, ct8, em8, la8 [8]C.uint64_t
+				for w := 0; w < nw && w < 8; w++ {
+					first8[w] = C.uint64_t(gp.first[w])
+					la8[w] = C.uint64_t(gp.lastAny[w])
+				}
 				if gp.single {
 					ct8[0] = C.uint64_t(gp.chainTarget1)
 					em8[0] = C.uint64_t(gp.excMask1)
-					la8[0] = C.uint64_t(gp.lastAny1)
 				} else {
 					for w := 0; w < nw && w < 8; w++ {
 						ct8[w] = C.uint64_t(gp.chainTgt[w])
 						em8[w] = C.uint64_t(gp.excMask[w])
-						la8[w] = C.uint64_t(gp.lastAny[w])
 					}
 				}
 				reachFlat := make([]C.uint64_t, 256*nw)
@@ -340,15 +336,203 @@ func (p *Program) initC99Fast() {
 				if len(excFlat) > 0 {
 					excPtr = &excFlat[0]
 				}
+
+				cFirst := convertZWSlice(gp.condFirst)
+				cAccept := convertZWSlice(gp.condAccept)
+				var cfStart, cfEnd []C.uint32_t
+				var cfFlat []C.ragel_c_zw_edge
+				if len(gp.condFollow) > 0 {
+					cfStart = make([]C.uint32_t, len(gp.condFollow))
+					cfEnd = make([]C.uint32_t, len(gp.condFollow))
+					for pos, edges := range gp.condFollow {
+						cfStart[pos] = C.uint32_t(len(cfFlat))
+						for k := range edges {
+							var ce C.ragel_c_zw_edge
+							ce.req_mask = C.uint8_t(edges[k].reqMask)
+							for w := 0; w < 8; w++ {
+								ce.bits[w] = C.uint64_t(edges[k].bits[w])
+							}
+							cfFlat = append(cfFlat, ce)
+						}
+						cfEnd[pos] = C.uint32_t(len(cfFlat))
+					}
+				}
+				var (
+					cFirstPtr  *C.ragel_c_zw_edge
+					cfStartPtr *C.uint32_t
+					cfEndPtr   *C.uint32_t
+					cfFlatPtr  *C.ragel_c_zw_edge
+					cAcceptPtr *C.ragel_c_zw_edge
+				)
+				if len(cFirst) > 0 {
+					cFirstPtr = &cFirst[0]
+				}
+				if len(cfStart) > 0 && len(cfFlat) > 0 {
+					cfStartPtr = &cfStart[0]
+					cfEndPtr = &cfEnd[0]
+					cfFlatPtr = &cfFlat[0]
+				}
+				if len(cAccept) > 0 {
+					cAcceptPtr = &cAccept[0]
+				}
+
 				if C.ragel_c_prog_set_glushkov(
-					cp, C.uint32_t(ci), C.uint8_t(nw), boolToU8(gp.hasZW),
-					&ct8[0], &em8[0], &la8[0],
+					cp, C.uint32_t(gi), C.uint8_t(nw), boolToU8(gp.hasZW),
+					boolToU8(pr.pureOK), pr.start, pr.end,
+					&first8[0], &ct8[0], &em8[0], &la8[0],
 					&reachFlat[0], C.uint32_t(len(reachFlat)),
 					excPtr, C.uint32_t(excRows),
+					cFirstPtr, C.uint32_t(len(cFirst)),
+					cfStartPtr, cfEndPtr, C.uint32_t(len(cfStart)),
+					cfFlatPtr, C.uint32_t(len(cfFlat)),
+					cAcceptPtr, C.uint32_t(len(cAccept)),
 				) != 0 {
 					ok = false
 					break
 				}
+			}
+		}
+
+		// 3. Build flat AC output table (including full RAGEL_AC_GLUSHKOV triggers)
+		if ok {
+			cOutFlat = make([]C.ragel_c_ac_out, len(cm.ac.outFlat))
+			for oi := range cm.ac.outFlat {
+				ent := &cm.ac.outFlat[oi]
+				var co C.ragel_c_ac_out
+				co.lit_len = C.uint16_t(ent.litLen)
+				if ent.caseExact {
+					co.case_exact = 1
+					co.raw_off = addRaw(ent.rawBytes)
+				}
+				switch {
+				case ent.isTrimSuffix:
+					co.kind = C.RAGEL_AC_TRIM_SUFFIX
+					co.suffix_bit = C.uint8_t(ent.suffixBit)
+				case ent.isGlushkov:
+					co.kind = C.RAGEL_AC_GLUSHKOV
+					co.g_idx = C.uint16_t(ent.targetIdx)
+					co.has_pre_class = boolToU8(ent.hasPreClass)
+					if ent.hasPreClass {
+						co.pre_mask_idx = addMask(ent.preClass)
+					}
+					co.instant_accept = boolToU8(ent.instantAccept)
+					co.has_cond_accept = boolToU8(ent.hasCondAccept)
+					co.can_continue = boolToU8(ent.canContinue)
+					co.lead_zw = C.uint8_t(ent.leadZW)
+					co.nword = C.uint8_t(ent.nword)
+					co.init_words_off = C.uint32_t(len(cInitWords))
+					for w := 0; w < int(ent.nword) && w < 8; w++ {
+						cInitWords = append(cInitWords, C.uint64_t(ent.initWords[w]))
+					}
+				default:
+					pr := patRanges[ent.targetIdx]
+					co.bind_start = pr.start
+					co.bind_end = pr.end
+					if pr.pureOK {
+						co.kind = C.RAGEL_AC_PURE_LEAF
+					} else {
+						co.kind = C.RAGEL_AC_YIELD
+					}
+				}
+				cOutFlat[oi] = co
+			}
+
+			var (
+				outStartPtr  *C.uint32_t
+				outEndPtr    *C.uint32_t
+				outFlatPtr   *C.ragel_c_ac_out
+				bindsPtr     *C.ragel_c_pure_bind
+				guardsPtr    *C.ragel_c_guard
+				flagsPtr     *C.uint16_t
+				slotsPtr     *C.ragel_c_slot_delta
+				masksPtr     *C.uint64_t
+				rawPtr       *C.uint8_t
+				initWordsPtr *C.uint64_t
+			)
+			numStates := len(cm.ac.outStart)
+			if numStates > 0 {
+				outStartPtr = (*C.uint32_t)(unsafe.Pointer(&cm.ac.outStart[0]))
+				outEndPtr = (*C.uint32_t)(unsafe.Pointer(&cm.ac.outEnd[0]))
+			}
+			if len(cOutFlat) > 0 {
+				outFlatPtr = &cOutFlat[0]
+			}
+			if len(cBinds) > 0 {
+				bindsPtr = &cBinds[0]
+			}
+			if len(cGuards) > 0 {
+				guardsPtr = &cGuards[0]
+			}
+			if len(cFlags) > 0 {
+				flagsPtr = &cFlags[0]
+			}
+			if len(cSlots) > 0 {
+				slotsPtr = &cSlots[0]
+			}
+			if len(cMasks) > 0 {
+				masksPtr = &cMasks[0]
+			}
+			if len(cRawPool) > 0 {
+				rawPtr = &cRawPool[0]
+			}
+			if len(cInitWords) > 0 {
+				initWordsPtr = &cInitWords[0]
+			}
+
+			if C.ragel_c_prog_set_ac_outputs(
+				cp,
+				outStartPtr, outEndPtr, C.uint32_t(numStates),
+				outFlatPtr, C.uint32_t(len(cOutFlat)),
+				bindsPtr, C.uint32_t(len(cBinds)),
+				guardsPtr, C.uint32_t(len(cGuards)),
+				flagsPtr, C.uint32_t(len(cFlags)),
+				slotsPtr, C.uint32_t(len(cSlots)),
+				masksPtr, C.uint32_t(len(cMasks)),
+				rawPtr, C.uint32_t(len(cRawPool)),
+				initWordsPtr, C.uint32_t(len(cInitWords)),
+			) != 0 {
+				ok = false
+			}
+		}
+
+		// 4. Upload multi-step chain tables
+		if ok && p.numChains > 0 {
+			cChains := make([]C.ragel_c_chain_meta, p.numChains)
+			for ci := 0; ci < p.numChains; ci++ {
+				cChains[ci] = C.ragel_c_chain_meta{
+					step_base:   C.uint32_t(p.chainStepBase[ci]),
+					opt_mask:    C.uint32_t(p.chainOptMask[ci]),
+					total_steps: C.uint8_t(p.totalSteps[ci]),
+				}
+			}
+			cEntries := make([]C.uint16_t, len(p.entryTable))
+			for ei := range p.entryTable {
+				cEntries[ei] = C.uint16_t(p.entryTable[ei].chainID)
+			}
+			cAdvs := make([]C.ragel_c_advance_edge, len(p.advanceTable))
+			for ai := range p.advanceTable {
+				adv := &p.advanceTable[ai]
+				cAdvs[ai] = C.ragel_c_advance_edge{
+					chain_id: C.uint16_t(adv.chainID),
+					step_idx: C.uint8_t(adv.stepIdx),
+					max_gap:  C.int32_t(adv.maxGap),
+				}
+			}
+			var entPtr *C.uint16_t
+			var advPtr *C.ragel_c_advance_edge
+			if len(cEntries) > 0 {
+				entPtr = &cEntries[0]
+			}
+			if len(cAdvs) > 0 {
+				advPtr = &cAdvs[0]
+			}
+			if C.ragel_c_prog_set_chains(
+				cp,
+				&cChains[0], C.uint32_t(len(cChains)), C.uint32_t(p.totalStepSlots),
+				entPtr, C.uint32_t(len(cEntries)),
+				advPtr, C.uint32_t(len(cAdvs)),
+			) != 0 {
+				ok = false
 			}
 		}
 	}
@@ -477,80 +661,324 @@ func boolToU8(v bool) C.uint8_t {
 	return 0
 }
 
-func (p *Program) runC99RawFast(
-	data []byte,
-	i int,
-	n int,
-	half int,
-	decLimit int,
-	winStep int,
-	nextWinEnd *int,
-	collectMorph bool,
-	roleLUT *[256]uint8,
-	needQuoteBracket bool,
-	opts StreamOptions,
-	sc *Scratch,
-	rawTrimAcc *trimAccum,
-	prevRole *int,
-	prevCase *uint8,
-	utf8State *uint8,
-	roundDepth *int,
-	sqDepth *int,
-	curlyDepth *int,
-	bracketImb *int,
-	rawMaxNest *int,
-	repeatAdj *int,
-	periodicAdj *int,
-	tokenSwitches *int,
-	caseFlips *int,
-	alphaAdj *int,
-) int {
-	tr := &sc.rawTrack
-	st := &sc.cgo.st
-	st.pos = C.int32_t(i)
-	st.n = C.int32_t(n)
-	st.half = C.int32_t(half)
-	st.dec_limit = C.int32_t(decLimit)
-	st.win_step = C.int32_t(winStep)
-	st.next_win_end = C.int32_t(*nextWinEnd)
+func (p *Program) initC99Decoder(sc *Scratch, decLimit, decCap int) {
+	sd := &sc.cgo.raw.sd
+	sd.forked = 0
+	sd.seen_space = 0
+	sd.s0_changed = 0
+	sd.finished = 0
+	sd.has_decoded = 0
+	sd.norm_valid_utf8 = 1
+	sd.s0_next_idx = 0
+	sd.dec_limit = C.int32_t(decLimit)
+	sd.norm_cap = C.int32_t(decCap)
+	sd.norm_out = 0
+	sd.url_enc_bytes = 0
+	sd.html_ent_count = 0
+	sd.hex_uni_esc = 0
+	sd.evasion_unicode_hits = 0
+	sd.comment_hits = 0
+	sd.null_bytes = 0
+	sd.nested_layers = 0
+	sd.dec_sk_cnt = 0
+	sd.dec_sk_b0 = 0
+	sd.dec_sk_b1 = 0
+	sd.dec_sk_g3 = 0
+	for k := 0; k < 12; k++ {
+		sd.dec_sk_acc[k] = 0
+	}
+	sd.s0_query_plus_checked = 0
+	sd.s0_convert_query_plus = 0
+	sd.s0_short_flags_checked = 0
+	sd.s0_strip_json_split = 0
+	sd.s0_strip_shell_dbl_bs = 0
+	sd.s0_strip_shell_empty_q = 0
+	sd.s0_strip_esc_el_braces = 0
+}
 
-	st.collect_morph = boolToU8(collectMorph)
-	st.has_role_lut = boolToU8(roleLUT != nil)
-	st.need_quote_bracket = boolToU8(needQuoteBracket)
+func (p *Program) c99NormOut(sc *Scratch) int {
+	return int(sc.cgo.raw.sd.norm_out)
+}
+
+func (p *Program) stepC99DecoderByte(sc *Scratch, data []byte, i int, enableSk bool, decSketchCur *int) int {
+	sd := &sc.cgo.raw.sd
+	b := data[i]
+	if sd.forked == 0 && !escapeCandLUT[b] {
+		if b == ' ' {
+			sd.seen_space = 1
+		}
+		return int(sd.norm_out)
+	}
+	st := &sc.cgo.raw.st
+	st.dec_sketch_cursor = C.int32_t(*decSketchCur)
+	C.ragel_sd_step_one_and_sketch(
+		sd, st,
+		(*C.uint8_t)(unsafe.Pointer(&data[0])),
+		C.int32_t(i),
+		boolToU8(enableSk),
+		(*C.uint8_t)(unsafe.Pointer(&sc.normBuf[0])),
+		(*C.int32_t)(unsafe.Pointer(&sc.normRawFrom[0])),
+		(*C.int32_t)(unsafe.Pointer(&sc.normRawTo[0])),
+	)
+	*decSketchCur = int(st.dec_sketch_cursor)
+	return int(sd.norm_out)
+}
+
+func (p *Program) finishC99Decoder(sc *Scratch, enableSk bool, decSketchCur *int, decSketchReady *bool) {
+	sd := &sc.cgo.raw.sd
+	if sd.finished == 0 {
+		st := &sc.cgo.raw.st
+		st.dec_sketch_cursor = C.int32_t(*decSketchCur)
+		C.ragel_sd_finish(
+			sd, st,
+			boolToU8(enableSk),
+			(*C.uint8_t)(unsafe.Pointer(&sc.normBuf[0])),
+			(*C.int32_t)(unsafe.Pointer(&sc.normRawFrom[0])),
+			(*C.int32_t)(unsafe.Pointer(&sc.normRawTo[0])),
+		)
+		*decSketchCur = int(st.dec_sketch_cursor)
+	}
+	sc.Stats.URLEncBytes = int(sd.url_enc_bytes)
+	sc.Stats.HTMLEntCount = int(sd.html_ent_count)
+	sc.Stats.HexUniEsc = int(sd.hex_uni_esc)
+	sc.Stats.EvasionUnicodeHits = int(sd.evasion_unicode_hits)
+	sc.Stats.CommentHits = int(sd.comment_hits)
+	sc.Stats.NullBytes = int(sd.null_bytes)
+
+	if sd.has_decoded != 0 {
+		normOut := int(sd.norm_out)
+		sc.Stats.HasDecoded = true
+		sc.statsDirtyNorm = true
+		sc.Stats.NormLen = normOut
+		sc.Stats.NestedLayers = int(sd.nested_layers)
+		sc.Stats.NormValidUTF8 = sd.norm_valid_utf8 != 0
+		sc.Stats.NormDigits = int(sd.norm_digits)
+		sc.Stats.NormAlphas = int(sd.norm_alphas)
+		sc.Stats.NormVowels = int(sd.norm_vowels)
+		sc.Stats.NormBlanks = int(sd.norm_blanks)
+		sc.Stats.NormSpaces = int(sd.norm_spaces)
+		sc.Stats.NormNewlines = int(sd.norm_newlines)
+		sc.Stats.NormSlashes = int(sd.norm_slashes)
+		sc.Stats.NormHighBytes = int(sd.norm_high_bytes)
+		sc.Stats.NormSymbols = int(sd.norm_symbols)
+		for w := 0; w < 4; w++ {
+			sc.Stats.NormByteMask[w] = uint64(sd.norm_byte_mask[w])
+		}
+		ta := trimAccum{
+			firstNonWS:      int(sd.nt_first_non_ws),
+			lastNonWS:       int(sd.nt_last_non_ws),
+			firstByte:       byte(sd.nt_first_byte),
+			lastByte:        byte(sd.nt_last_byte),
+			blanksSeen:      int(sd.nt_blanks_seen),
+			blanksCommitted: int(sd.nt_blanks_committed),
+			nlSeen:          int(sd.nt_nl_seen),
+			nlCommitted:     int(sd.nt_nl_committed),
+		}
+		sc.Stats.NormTrim = ta.finish(normOut)
+		if enableSk {
+			sc.decSketch.cnt = int(sd.dec_sk_cnt)
+			sc.decSketch.b0 = byte(sd.dec_sk_b0)
+			sc.decSketch.b1 = byte(sd.dec_sk_b1)
+			sc.decSketch.g3 = uint64(sd.dec_sk_g3)
+			for k := 0; k < 12; k++ {
+				sc.decSketch.acc[k] = float32(sd.dec_sk_acc[k])
+			}
+			*decSketchCur = normOut
+			*decSketchReady = true
+		}
+	} else {
+		sc.Stats.HasDecoded = false
+		sc.Stats.NormLen = 0
+		sc.Stats.NestedLayers = 0
+		sc.Stats.NormTrim = TrackTrimStats{FirstNonWS: -1, LastNonWS: -1}
+		sc.Stats.NormValidUTF8 = true
+	}
+}
+
+func trackArenaPtrs(tr *trackRuntime) (chainI32 *C.int32_t, chainU16 *C.uint16_t, chainU8 *C.uint8_t) {
+	if len(tr.chainI32) > 0 {
+		chainI32 = (*C.int32_t)(unsafe.Pointer(&tr.chainI32[0]))
+	}
+	if len(tr.chainU16) > 0 {
+		chainU16 = (*C.uint16_t)(unsafe.Pointer(&tr.chainU16[0]))
+	}
+	if len(tr.chainU8) > 0 {
+		chainU8 = (*C.uint8_t)(unsafe.Pointer(&tr.chainU8[0]))
+	}
+	return
+}
+
+func marshalTrackAutomatonIn(st *C.ragel_c_scan_state, tr *trackRuntime) uint64 {
+	st.num_runners = C.uint8_t(len(tr.runners))
+	st.ctx = C.uint16_t(tr.ctx)
+	st.total_fence_toggles = C.uint16_t(tr.totalFenceToggles)
+	st.has_prev_cat = boolToU8(tr.hasPrevCat)
+	st.prev_cat = C.uint8_t(tr.prevCat)
+	st.prev_cat_from = C.int32_t(tr.prevCatFrom)
+	st.dirty_cat_mask = C.uint16_t(tr.dirtyCatMask)
+	st.dirty_bigram_row = C.uint16_t(tr.dirtyBigramRow)
+
+	st.has_pending_trim = boolToU8(tr.hasPendingTrim)
+	st.dirty_flag_words = C.uint32_t(tr.dirtyFlagWords)
+	st.dirty_slot_mask[0] = C.uint64_t(tr.dirtySlotMask[0])
+	st.dirty_slot_mask[1] = C.uint64_t(tr.dirtySlotMask[1])
+	st.dirty_reg_mask[0] = C.uint64_t(tr.dirtyRegMask[0])
+	st.dirty_reg_mask[1] = C.uint64_t(tr.dirtyRegMask[1])
+	for w := 0; w < DirtyChainWords; w++ {
+		st.dirty_chain_mask[w] = C.uint64_t(tr.dirtyChainMask[w])
+	}
+
+	st.ac_state = C.int32_t(tr.acState)
+	st.raw_soi_state = C.uint16_t(tr.rawSOIState)
+	st.trim_soi_state = C.uint16_t(tr.trimSOIState)
+	st.in_lead_trim = boolToU8(tr.inLeadTrim)
+	st.trim_start_idx = C.int32_t(tr.trimStartIdx)
+	st.sol_strict_state = C.uint16_t(tr.solStrictState)
+	st.sol_strict_start = C.int32_t(tr.solStrictStart)
+	st.sol_indent_state = C.uint16_t(tr.solIndentState)
+	st.sol_indent_start = C.int32_t(tr.solIndentStart)
+	st.in_line_indent = boolToU8(tr.inLineIndent)
+	preProdMask := tr.activeProdMask
+	st.active_prod_mask = C.uint64_t(preProdMask)
+	for pm := preProdMask; pm != 0; {
+		pi := bits.TrailingZeros64(pm)
+		pm &= pm - 1
+		st.prod_states[pi] = C.uint16_t(tr.prodStates[pi])
+	}
+	return preProdMask
+}
+
+func marshalTrackAutomatonOut(st *C.ragel_c_scan_state, tr *trackRuntime, preProdMask uint64) {
+	tr.runners = tr.runnerBuf[:int(st.num_runners)]
+	tr.ctx = ContextFlag(st.ctx)
+	tr.totalFenceToggles = uint16(st.total_fence_toggles)
+	tr.hasPrevCat = st.has_prev_cat != 0
+	tr.prevCat = CategoryID(st.prev_cat)
+	tr.prevCatFrom = int32(st.prev_cat_from)
+	tr.dirtyCatMask = uint16(st.dirty_cat_mask)
+	tr.dirtyBigramRow = uint16(st.dirty_bigram_row)
+
+	tr.hasPendingTrim = st.has_pending_trim != 0
+	tr.dirtyFlagWords = uint32(st.dirty_flag_words)
+	tr.dirtySlotMask[0] = uint64(st.dirty_slot_mask[0])
+	tr.dirtySlotMask[1] = uint64(st.dirty_slot_mask[1])
+	tr.dirtyRegMask[0] = uint64(st.dirty_reg_mask[0])
+	tr.dirtyRegMask[1] = uint64(st.dirty_reg_mask[1])
+	for w := 0; w < DirtyChainWords; w++ {
+		tr.dirtyChainMask[w] = uint64(st.dirty_chain_mask[w])
+	}
+
+	tr.acState = int(st.ac_state)
+	tr.rawSOIState = uint16(st.raw_soi_state)
+	tr.trimSOIState = uint16(st.trim_soi_state)
+	tr.inLeadTrim = st.in_lead_trim != 0
+	tr.trimStartIdx = int(st.trim_start_idx)
+	tr.solStrictState = uint16(st.sol_strict_state)
+	tr.solStrictStart = int(st.sol_strict_start)
+	tr.solIndentState = uint16(st.sol_indent_state)
+	tr.solIndentStart = int(st.sol_indent_start)
+	tr.inLineIndent = st.in_line_indent != 0
+	tr.activeProdMask = uint64(st.active_prod_mask)
+	for pm := preProdMask; pm != 0; {
+		pi := bits.TrailingZeros64(pm)
+		pm &= pm - 1
+		tr.prodStates[pi] = uint16(st.prod_states[pi])
+	}
+}
+
+func (p *Program) runC99TrackFast(trackBuf []byte, cur, limit int, sc *Scratch, tr *trackRuntime) int {
+	if limit <= cur || len(trackBuf) == 0 {
+		return cur
+	}
+	st := &sc.cgo.raw.st
+	st.pos = C.int32_t(cur)
+	st.scan_limit = C.int32_t(limit)
+	st.n = C.int32_t(len(trackBuf))
+	st.dec_limit = 0
+	st.next_win_end = -1
+	st.track_only = 1
+	st.collect_morph = 0
+	st.has_role_lut = 0
+	st.need_quote_bracket = 0
+	st.enable_sketch12 = 0
+	st.enable_b64 = 0
+	st.enable_inline_decode = 0
+
+	preProdMask := marshalTrackAutomatonIn(st, tr)
+	chainI32, chainU16, chainU8 := trackArenaPtrs(tr)
+
+	newCur := int(C.ragel_scan_raw_fast(
+		(*C.ragel_c_prog)(p.cProg),
+		nil,
+		(*C.uint8_t)(unsafe.Pointer(&trackBuf[0])),
+		&sc.cgo.raw,
+		(*C.ragel_c_track_fixed)(unsafe.Pointer(&tr.trackFixed)),
+		nil,
+		nil,
+		chainI32, chainU16, chainU8,
+		nil, nil,
+	))
+	if newCur == cur {
+		return cur
+	}
+	marshalTrackAutomatonOut(st, tr, preProdMask)
+	return newCur
+}
+
+const is64BitInt = unsafe.Sizeof(int(0)) == 8
+
+func (p *Program) marshalC99RawIn(sc *Scratch, startI int, opts StreamOptions, lv *scanLoopVars) uint64 {
+	tr := &sc.rawTrack
+	st := &sc.cgo.raw.st
+	st.pos = C.int32_t(startI)
+	st.scan_limit = C.int32_t(lv.n)
+	st.n = C.int32_t(lv.n)
+	st.half = C.int32_t(lv.half)
+	st.dec_limit = C.int32_t(lv.decLimit)
+	st.win_step = C.int32_t(lv.winStep)
+	st.next_win_end = C.int32_t(lv.nextWinEnd)
+	st.dec_sketch_cursor = C.int32_t(lv.decSketchCur)
+	st.dec_track_cursor = C.int32_t(lv.decTrackCur)
+
+	st.track_only = 0
+	st.collect_morph = boolToU8(lv.collectMorph)
+	st.has_role_lut = boolToU8(opts.RoleLUT != nil)
+	st.need_quote_bracket = boolToU8(lv.needQB)
 	st.enable_sketch12 = boolToU8(opts.EnableSketch12)
 	st.enable_b64 = boolToU8(opts.EnableBase64Peek)
 	st.enable_inline_decode = boolToU8(opts.EnableInlineDecode)
-	st.in_fence = boolToU8((tr.ctx & CtxCodeFenceMask) != 0)
-	st.sd_seen_space = boolToU8(sc.sd.seenSpace)
 
-	st.first_non_ws = C.int32_t(rawTrimAcc.firstNonWS)
-	st.last_non_ws = C.int32_t(rawTrimAcc.lastNonWS)
-	st.first_byte = C.uint8_t(rawTrimAcc.firstByte)
-	st.last_byte = C.uint8_t(rawTrimAcc.lastByte)
-	st.blanks_seen = C.int32_t(rawTrimAcc.blanksSeen)
-	st.blanks_committed = C.int32_t(rawTrimAcc.blanksCommitted)
-	st.nl_seen = C.int32_t(rawTrimAcc.nlSeen)
-	st.nl_committed = C.int32_t(rawTrimAcc.nlCommitted)
+	st.first_non_ws = C.int32_t(lv.rawTrimAcc.firstNonWS)
+	st.last_non_ws = C.int32_t(lv.rawTrimAcc.lastNonWS)
+	st.first_byte = C.uint8_t(lv.rawTrimAcc.firstByte)
+	st.last_byte = C.uint8_t(lv.rawTrimAcc.lastByte)
+	st.blanks_seen = C.int32_t(lv.rawTrimAcc.blanksSeen)
+	st.blanks_committed = C.int32_t(lv.rawTrimAcc.blanksCommitted)
+	st.nl_seen = C.int32_t(lv.rawTrimAcc.nlSeen)
+	st.nl_committed = C.int32_t(lv.rawTrimAcc.nlCommitted)
 
-	st.prev_role = C.int32_t(*prevRole)
-	st.prev_case = C.uint8_t(*prevCase)
-	st.utf8_state = C.uint8_t(*utf8State)
+	st.prev_role = C.int32_t(lv.prevRole)
+	st.prev_case = C.uint8_t(lv.prevCase)
+	st.utf8_state = C.uint8_t(lv.utf8State)
 	st.cur_quote_byte = C.uint8_t(sc.curQuoteByte)
 	st.cur_bracket_depth = C.int32_t(sc.curBracketDepth)
-	st.round_depth = C.int32_t(*roundDepth)
-	st.sq_depth = C.int32_t(*sqDepth)
-	st.curly_depth = C.int32_t(*curlyDepth)
-	st.bracket_imb = C.int32_t(*bracketImb)
-	st.raw_max_nest = C.int32_t(*rawMaxNest)
-	st.repeat_adj = C.int32_t(*repeatAdj)
-	st.periodic_adj = C.int32_t(*periodicAdj)
-	st.token_switches = C.int32_t(*tokenSwitches)
-	st.case_flips = C.int32_t(*caseFlips)
-	st.alpha_adj = C.int32_t(*alphaAdj)
+	st.round_depth = C.int32_t(lv.roundDepth)
+	st.sq_depth = C.int32_t(lv.sqDepth)
+	st.curly_depth = C.int32_t(lv.curlyDepth)
+	st.bracket_imb = C.int32_t(lv.bracketImb)
+	st.raw_max_nest = C.int32_t(lv.rawMaxNest)
+	st.repeat_adj = C.int32_t(lv.repeatAdj)
+	st.periodic_adj = C.int32_t(lv.periodicAdj)
+	st.token_switches = C.int32_t(lv.tokenSwitches)
+	st.case_flips = C.int32_t(lv.caseFlips)
+	st.alpha_adj = C.int32_t(lv.alphaAdj)
 
 	st.has_win_entropy = boolToU8(sc.Stats.HasWinEntropy)
 	st.min_win_entropy = C.double(sc.Stats.MinWinEntropy)
 	st.max_win_entropy = C.double(sc.Stats.MaxWinEntropy)
+	for w := 0; w < 4; w++ {
+		st.raw_byte_mask[w] = C.uint64_t(sc.Stats.RawByteMask[w])
+	}
 
 	if opts.EnableSketch12 {
 		st.sk_cnt = C.int32_t(sc.rawSketch.cnt)
@@ -577,121 +1005,70 @@ func (p *Program) runC99RawFast(
 		st.b64_best_in_fence = boolToU8(sc.b64State.bestInFence)
 	}
 
-	st.has_pending_trim = boolToU8(tr.hasPendingTrim)
-	st.dirty_flag_words = C.uint32_t(tr.dirtyFlagWords)
-	st.dirty_slot_mask[0] = C.uint64_t(tr.dirtySlotMask[0])
-	st.dirty_slot_mask[1] = C.uint64_t(tr.dirtySlotMask[1])
-	st.dirty_reg_mask[0] = C.uint64_t(tr.dirtyRegMask[0])
-	st.dirty_reg_mask[1] = C.uint64_t(tr.dirtyRegMask[1])
-
-	st.ac_state = C.int32_t(tr.acState)
-	st.raw_soi_state = C.uint16_t(tr.rawSOIState)
-	st.trim_soi_state = C.uint16_t(tr.trimSOIState)
-	st.in_lead_trim = boolToU8(tr.inLeadTrim)
-	st.trim_start_idx = C.int32_t(tr.trimStartIdx)
-	st.sol_strict_state = C.uint16_t(tr.solStrictState)
-	st.sol_strict_start = C.int32_t(tr.solStrictStart)
-	st.sol_indent_state = C.uint16_t(tr.solIndentState)
-	st.sol_indent_start = C.int32_t(tr.solIndentStart)
-	st.in_line_indent = boolToU8(tr.inLineIndent)
-	preProdMask := tr.activeProdMask
-	st.active_prod_mask = C.uint64_t(preProdMask)
-	for pm := preProdMask; pm != 0; {
-		pi := bits.TrailingZeros64(pm)
-		pm &= pm - 1
-		st.prod_states[pi] = C.uint16_t(tr.prodStates[pi])
-	}
-
-	var rolePtr *C.uint8_t
-	if roleLUT != nil {
-		rolePtr = (*C.uint8_t)(unsafe.Pointer(&roleLUT[0]))
-	}
-	var headPtr, tailPtr, transPtr *C.int64_t
-	const is64BitInt = unsafe.Sizeof(int(0)) == 8
-	if collectMorph && roleLUT != nil {
-		if is64BitInt {
-			headPtr = (*C.int64_t)(unsafe.Pointer(&sc.Stats.HeadRoles[0]))
-			tailPtr = (*C.int64_t)(unsafe.Pointer(&sc.Stats.TailRoles[0]))
-			transPtr = (*C.int64_t)(unsafe.Pointer(&sc.Stats.Trans[0]))
-		} else {
-			for k := 0; k < 6; k++ {
-				sc.cgo.headRoles64[k] = C.int64_t(sc.Stats.HeadRoles[k])
-				sc.cgo.tailRoles64[k] = C.int64_t(sc.Stats.TailRoles[k])
-			}
-			for k := 0; k < 36; k++ {
-				sc.cgo.trans64[k] = C.int64_t(sc.Stats.Trans[k])
-			}
-			headPtr = &sc.cgo.headRoles64[0]
-			tailPtr = &sc.cgo.tailRoles64[0]
-			transPtr = &sc.cgo.trans64[0]
-		}
-	}
-
-	newI := int(C.ragel_scan_raw_fast(
-		(*C.ragel_c_prog)(p.cProg),
-		(*C.uint8_t)(unsafe.Pointer(&data[0])),
-		rolePtr,
-		st,
-		(*C.uint32_t)(unsafe.Pointer(&sc.rawFreq[0])),
-		headPtr,
-		tailPtr,
-		transPtr,
-		(*C.uint8_t)(unsafe.Pointer(&sc.win24Freq[0])),
-		(*C.uint64_t)(unsafe.Pointer(&tr.flags[0])),
-		(*C.uint64_t)(unsafe.Pointer(&tr.unfFlags[0])),
-		(*C.int32_t)(unsafe.Pointer(&tr.slots[0])),
-		(*C.int32_t)(unsafe.Pointer(&tr.regs[0])),
-		(*C.uint64_t)(unsafe.Pointer(&tr.pendingExactFlags[0])),
-		(*C.uint64_t)(unsafe.Pointer(&tr.pendingExactUnf[0])),
-		(*C.uint64_t)(unsafe.Pointer(&tr.pendingSuffixFlags[0])),
-		(*C.uint64_t)(unsafe.Pointer(&tr.pendingSuffixUnf[0])),
-	))
-
-	if newI == i {
-		return i
-	}
-
-	if collectMorph && roleLUT != nil && !is64BitInt {
+	if lv.collectMorph && opts.RoleLUT != nil && !is64BitInt {
 		for k := 0; k < 6; k++ {
-			sc.Stats.HeadRoles[k] = int(sc.cgo.headRoles64[k])
-			sc.Stats.TailRoles[k] = int(sc.cgo.tailRoles64[k])
+			sc.cgo.raw.roles48[k] = C.int64_t(sc.Stats.HeadRoles[k])
+			sc.cgo.raw.roles48[6+k] = C.int64_t(sc.Stats.TailRoles[k])
 		}
 		for k := 0; k < 36; k++ {
-			sc.Stats.Trans[k] = int(sc.cgo.trans64[k])
+			sc.cgo.raw.roles48[12+k] = C.int64_t(sc.Stats.Trans[k])
 		}
 	}
 
-	*nextWinEnd = int(st.next_win_end)
-	sc.sd.seenSpace = st.sd_seen_space != 0
+	return marshalTrackAutomatonIn(st, tr)
+}
 
-	rawTrimAcc.firstNonWS = int(st.first_non_ws)
-	rawTrimAcc.lastNonWS = int(st.last_non_ws)
-	rawTrimAcc.firstByte = byte(st.first_byte)
-	rawTrimAcc.lastByte = byte(st.last_byte)
-	rawTrimAcc.blanksSeen = int(st.blanks_seen)
-	rawTrimAcc.blanksCommitted = int(st.blanks_committed)
-	rawTrimAcc.nlSeen = int(st.nl_seen)
-	rawTrimAcc.nlCommitted = int(st.nl_committed)
+func (p *Program) unmarshalC99RawOut(sc *Scratch, startI int, opts StreamOptions, lv *scanLoopVars, preProdMask uint64) int {
+	st := &sc.cgo.raw.st
+	newI := int(st.pos)
+	if newI == startI {
+		return startI
+	}
 
-	*prevRole = int(st.prev_role)
-	*prevCase = byte(st.prev_case)
-	*utf8State = byte(st.utf8_state)
+	if lv.collectMorph && opts.RoleLUT != nil && !is64BitInt {
+		for k := 0; k < 6; k++ {
+			sc.Stats.HeadRoles[k] = int(sc.cgo.raw.roles48[k])
+			sc.Stats.TailRoles[k] = int(sc.cgo.raw.roles48[6+k])
+		}
+		for k := 0; k < 36; k++ {
+			sc.Stats.Trans[k] = int(sc.cgo.raw.roles48[12+k])
+		}
+	}
+
+	lv.nextWinEnd = int(st.next_win_end)
+	lv.decSketchCur = int(st.dec_sketch_cursor)
+
+	lv.rawTrimAcc.firstNonWS = int(st.first_non_ws)
+	lv.rawTrimAcc.lastNonWS = int(st.last_non_ws)
+	lv.rawTrimAcc.firstByte = byte(st.first_byte)
+	lv.rawTrimAcc.lastByte = byte(st.last_byte)
+	lv.rawTrimAcc.blanksSeen = int(st.blanks_seen)
+	lv.rawTrimAcc.blanksCommitted = int(st.blanks_committed)
+	lv.rawTrimAcc.nlSeen = int(st.nl_seen)
+	lv.rawTrimAcc.nlCommitted = int(st.nl_committed)
+
+	lv.prevRole = int(st.prev_role)
+	lv.prevCase = byte(st.prev_case)
+	lv.utf8State = byte(st.utf8_state)
 	sc.curQuoteByte = byte(st.cur_quote_byte)
 	sc.curBracketDepth = int(st.cur_bracket_depth)
-	*roundDepth = int(st.round_depth)
-	*sqDepth = int(st.sq_depth)
-	*curlyDepth = int(st.curly_depth)
-	*bracketImb = int(st.bracket_imb)
-	*rawMaxNest = int(st.raw_max_nest)
-	*repeatAdj = int(st.repeat_adj)
-	*periodicAdj = int(st.periodic_adj)
-	*tokenSwitches = int(st.token_switches)
-	*caseFlips = int(st.case_flips)
-	*alphaAdj = int(st.alpha_adj)
+	lv.roundDepth = int(st.round_depth)
+	lv.sqDepth = int(st.sq_depth)
+	lv.curlyDepth = int(st.curly_depth)
+	lv.bracketImb = int(st.bracket_imb)
+	lv.rawMaxNest = int(st.raw_max_nest)
+	lv.repeatAdj = int(st.repeat_adj)
+	lv.periodicAdj = int(st.periodic_adj)
+	lv.tokenSwitches = int(st.token_switches)
+	lv.caseFlips = int(st.case_flips)
+	lv.alphaAdj = int(st.alpha_adj)
 
 	sc.Stats.HasWinEntropy = st.has_win_entropy != 0
 	sc.Stats.MinWinEntropy = float64(st.min_win_entropy)
 	sc.Stats.MaxWinEntropy = float64(st.max_win_entropy)
+	for w := 0; w < 4; w++ {
+		sc.Stats.RawByteMask[w] = uint64(st.raw_byte_mask[w])
+	}
 
 	if opts.EnableSketch12 {
 		sc.rawSketch.cnt = int(st.sk_cnt)
@@ -718,29 +1095,182 @@ func (p *Program) runC99RawFast(
 		sc.b64State.bestInFence = st.b64_best_in_fence != 0
 	}
 
-	tr.hasPendingTrim = st.has_pending_trim != 0
-	tr.dirtyFlagWords = uint32(st.dirty_flag_words)
-	tr.dirtySlotMask[0] = uint64(st.dirty_slot_mask[0])
-	tr.dirtySlotMask[1] = uint64(st.dirty_slot_mask[1])
-	tr.dirtyRegMask[0] = uint64(st.dirty_reg_mask[0])
-	tr.dirtyRegMask[1] = uint64(st.dirty_reg_mask[1])
-
-	tr.acState = int(st.ac_state)
-	tr.rawSOIState = uint16(st.raw_soi_state)
-	tr.trimSOIState = uint16(st.trim_soi_state)
-	tr.inLeadTrim = st.in_lead_trim != 0
-	tr.trimStartIdx = int(st.trim_start_idx)
-	tr.solStrictState = uint16(st.sol_strict_state)
-	tr.solStrictStart = int(st.sol_strict_start)
-	tr.solIndentState = uint16(st.sol_indent_state)
-	tr.solIndentStart = int(st.sol_indent_start)
-	tr.inLineIndent = st.in_line_indent != 0
-	tr.activeProdMask = uint64(st.active_prod_mask)
-	for pm := preProdMask; pm != 0; {
-		pi := bits.TrailingZeros64(pm)
-		pm &= pm - 1
-		tr.prodStates[pi] = uint16(st.prod_states[pi])
-	}
-
+	marshalTrackAutomatonOut(st, &sc.rawTrack, preProdMask)
 	return newI
+}
+
+func rawItemPtrs(data []byte, sc *Scratch, collectMorph, hasRoles, enableDec bool) (
+	dataPtr *C.uint8_t,
+	cgoPtr *C.ragel_c_cgo_scratch,
+	tfPtr *C.ragel_c_track_fixed,
+	sfPtr *C.ragel_c_scratch_fixed,
+	rolesPtr *C.int64_t,
+	ciPtr *C.int32_t,
+	cuPtr *C.uint16_t,
+	cbPtr *C.uint8_t,
+	nbPtr *C.uint8_t,
+	nsPtr *C.int32_t,
+) {
+	dataPtr = (*C.uint8_t)(unsafe.Pointer(&data[0]))
+	cgoPtr = &sc.cgo.raw
+	tfPtr = (*C.ragel_c_track_fixed)(unsafe.Pointer(&sc.rawTrack.trackFixed))
+	sfPtr = (*C.ragel_c_scratch_fixed)(unsafe.Pointer(&sc.scratchFixed))
+	if collectMorph && hasRoles {
+		if is64BitInt {
+			rolesPtr = (*C.int64_t)(unsafe.Pointer(&sc.Stats.HeadRoles[0]))
+		} else {
+			rolesPtr = &sc.cgo.raw.roles48[0]
+		}
+	}
+	ciPtr, cuPtr, cbPtr = trackArenaPtrs(&sc.rawTrack)
+	if enableDec && len(sc.normBuf) > 0 {
+		nbPtr = (*C.uint8_t)(unsafe.Pointer(&sc.normBuf[0]))
+		nsPtr = (*C.int32_t)(unsafe.Pointer(&sc.normSpan[0]))
+	}
+	return
+}
+
+func (p *Program) runC99RawFast(data []byte, i int, opts StreamOptions, sc *Scratch, lv *scanLoopVars) int {
+	preProdMask := p.marshalC99RawIn(sc, i, opts, lv)
+	var rolePtr *C.uint8_t
+	if opts.RoleLUT != nil {
+		rolePtr = (*C.uint8_t)(unsafe.Pointer(&opts.RoleLUT[0]))
+	}
+	dP, cgoP, tfP, sfP, rP, ciP, cuP, cbP, nbP, nsP := rawItemPtrs(
+		data, sc, lv.collectMorph, opts.RoleLUT != nil, opts.EnableInlineDecode,
+	)
+	C.ragel_scan_raw_fast(
+		(*C.ragel_c_prog)(p.cProg),
+		rolePtr,
+		dP, cgoP, tfP, sfP, rP, ciP, cuP, cbP, nbP, nsP,
+	)
+	return p.unmarshalC99RawOut(sc, i, opts, lv, preProdMask)
+}
+
+func (p *Program) runC99Batch8Fast(bData [][]byte, bSc []*Scratch, bLV []scanLoopVars, _ []uint64, opts StreamOptions) {
+	cnt := len(bData)
+	if cnt == 0 {
+		return
+	}
+	var rolePtr *C.uint8_t
+	if opts.RoleLUT != nil {
+		rolePtr = (*C.uint8_t)(unsafe.Pointer(&opts.RoleLUT[0]))
+	}
+	if cnt == 1 {
+		d0, cgo0, tf0, sf0, r0, ci0, cu0, cb0, nb0, ns0 := rawItemPtrs(
+			bData[0], bSc[0], bLV[0].collectMorph, opts.RoleLUT != nil, opts.EnableInlineDecode,
+		)
+		C.ragel_scan_raw_fast(
+			(*C.ragel_c_prog)(p.cProg),
+			rolePtr,
+			d0, cgo0, tf0, sf0, r0, ci0, cu0, cb0, nb0, ns0,
+		)
+		return
+	}
+	var (
+		d   [8]*C.uint8_t
+		cgo [8]*C.ragel_c_cgo_scratch
+		tf  [8]*C.ragel_c_track_fixed
+		sf  [8]*C.ragel_c_scratch_fixed
+		r   [8]*C.int64_t
+		ci  [8]*C.int32_t
+		cu  [8]*C.uint16_t
+		cb  [8]*C.uint8_t
+		nb  [8]*C.uint8_t
+		ns  [8]*C.int32_t
+	)
+	hasRoles := opts.RoleLUT != nil
+	for k := 0; k < cnt; k++ {
+		d[k], cgo[k], tf[k], sf[k], r[k], ci[k], cu[k], cb[k], nb[k], ns[k] = rawItemPtrs(
+			bData[k], bSc[k], bLV[k].collectMorph, hasRoles, opts.EnableInlineDecode,
+		)
+	}
+	C.ragel_scan_raw_batch8_fast(
+		(*C.ragel_c_prog)(p.cProg),
+		rolePtr,
+		C.int32_t(cnt),
+		d[0], cgo[0], tf[0], sf[0], r[0], ci[0], cu[0], cb[0], nb[0], ns[0],
+		d[1], cgo[1], tf[1], sf[1], r[1], ci[1], cu[1], cb[1], nb[1], ns[1],
+		d[2], cgo[2], tf[2], sf[2], r[2], ci[2], cu[2], cb[2], nb[2], ns[2],
+		d[3], cgo[3], tf[3], sf[3], r[3], ci[3], cu[3], cb[3], nb[3], ns[3],
+		d[4], cgo[4], tf[4], sf[4], r[4], ci[4], cu[4], cb[4], nb[4], ns[4],
+		d[5], cgo[5], tf[5], sf[5], r[5], ci[5], cu[5], cb[5], nb[5], ns[5],
+		d[6], cgo[6], tf[6], sf[6], r[6], ci[6], cu[6], cb[6], nb[6], ns[6],
+		d[7], cgo[7], tf[7], sf[7], r[7], ci[7], cu[7], cb[7], nb[7], ns[7],
+	)
+}
+
+func (p *Program) runC99TrackBatch8Fast(bSc []*Scratch, bLV []scanLoopVars, decIdx []int) {
+	cnt := len(decIdx)
+	if cnt == 0 {
+		return
+	}
+	if cnt == 1 {
+		idx := decIdx[0]
+		sc := bSc[idx]
+		normView := sc.normBuf[:sc.Stats.NormLen]
+		bLV[idx].decTrackCur = p.runC99TrackFast(normView, bLV[idx].decTrackCur, sc.Stats.NormLen, sc, &sc.decTrack)
+		return
+	}
+	var (
+		d        [8]*C.uint8_t
+		cgo      [8]*C.ragel_c_cgo_scratch
+		tf       [8]*C.ragel_c_track_fixed
+		ci       [8]*C.int32_t
+		cu       [8]*C.uint16_t
+		cb       [8]*C.uint8_t
+		preProdM [8]uint64
+		prevCur  [8]int
+	)
+	for k := 0; k < cnt; k++ {
+		idx := decIdx[k]
+		sc := bSc[idx]
+		tr := &sc.decTrack
+		cur := bLV[idx].decTrackCur
+		limit := sc.Stats.NormLen
+		prevCur[k] = cur
+
+		st := &sc.cgo.raw.st
+		st.pos = C.int32_t(cur)
+		st.scan_limit = C.int32_t(limit)
+		st.n = C.int32_t(limit)
+		st.dec_limit = 0
+		st.next_win_end = -1
+		st.track_only = 1
+		st.collect_morph = 0
+		st.has_role_lut = 0
+		st.need_quote_bracket = 0
+		st.enable_sketch12 = 0
+		st.enable_b64 = 0
+		st.enable_inline_decode = 0
+
+		preProdM[k] = marshalTrackAutomatonIn(st, tr)
+		d[k] = (*C.uint8_t)(unsafe.Pointer(&sc.normBuf[0]))
+		cgo[k] = &sc.cgo.raw
+		tf[k] = (*C.ragel_c_track_fixed)(unsafe.Pointer(&tr.trackFixed))
+		ci[k], cu[k], cb[k] = trackArenaPtrs(tr)
+	}
+	C.ragel_scan_raw_batch8_fast(
+		(*C.ragel_c_prog)(p.cProg),
+		nil,
+		C.int32_t(cnt),
+		d[0], cgo[0], tf[0], nil, nil, ci[0], cu[0], cb[0], nil, nil,
+		d[1], cgo[1], tf[1], nil, nil, ci[1], cu[1], cb[1], nil, nil,
+		d[2], cgo[2], tf[2], nil, nil, ci[2], cu[2], cb[2], nil, nil,
+		d[3], cgo[3], tf[3], nil, nil, ci[3], cu[3], cb[3], nil, nil,
+		d[4], cgo[4], tf[4], nil, nil, ci[4], cu[4], cb[4], nil, nil,
+		d[5], cgo[5], tf[5], nil, nil, ci[5], cu[5], cb[5], nil, nil,
+		d[6], cgo[6], tf[6], nil, nil, ci[6], cu[6], cb[6], nil, nil,
+		d[7], cgo[7], tf[7], nil, nil, ci[7], cu[7], cb[7], nil, nil,
+	)
+	for k := 0; k < cnt; k++ {
+		idx := decIdx[k]
+		sc := bSc[idx]
+		st := &sc.cgo.raw.st
+		newCur := int(st.pos)
+		if newCur > prevCur[k] {
+			marshalTrackAutomatonOut(st, &sc.decTrack, preProdM[k])
+			bLV[idx].decTrackCur = newCur
+		}
+	}
 }

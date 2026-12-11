@@ -10,8 +10,6 @@ import (
 	"sort"
 	"strings"
 	"testing"
-
-	pcre2 "github.com/VillanCh/go-pcre2-lite/regexp2"
 )
 
 // Keep recoverable complete results, including multiplicity and errors. A digest
@@ -184,17 +182,6 @@ func TestProgramOracleKeepsErrors(t *testing.T) {
 	got := programOracle([]Pattern{{ID: 1, Expr: `(`}}, []byte("x"), BackendMVS, false, 0)
 	if got.Error == nil || got.Completed || len(got.Callbacks) != 0 {
 		t.Fatalf("invalid pattern became a successful NoMatch: %+v", got)
-	}
-	re, err := pcre2.Compile(`(*NO_AUTO_POSSESS)(*NO_START_OPT)^(a+)+$`, pcre2.None)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := re.SetMatchLimits(10, 10); err != nil {
-		t.Fatal(err)
-	}
-	ok, err := re.MatchString(strings.Repeat("a", 64) + "!")
-	if ok || err == nil || programError(err) == nil {
-		t.Fatalf("bounded resource-limit oracle lost error: matched=%v err=%v", ok, err)
 	}
 }
 

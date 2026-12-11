@@ -1,0 +1,7 @@
+# Keep C/C++ sources and the committed mvscan amalgamation byte-identical across platforms.
+# Without this, Windows checkouts (core.autocrlf=true) expand committed files to CRLF while
+# tools/amalgamate emits its own LF separators, breaking TestMVSAmalgamationFresh.
+*.c   text eol=lf
+*.h   text eol=lf
+*.inc text eol=lf
+*.go  text eol=lf

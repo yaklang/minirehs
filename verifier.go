@@ -117,20 +117,7 @@ type pcre2Verifier struct {
 
 func (v *pcre2Verifier) exact() bool { return false }
 
-func (v *pcre2Verifier) findAll(data []byte) [][2]int {
-	return v.findAllString(string(data))
-}
-
-func (v *pcre2Verifier) findAllErr(data []byte) ([][2]int, error) {
-	return v.findAllStringErr(string(data))
-}
-
-func (v *pcre2Verifier) findAllString(data string) [][2]int {
-	locs, _ := v.findAllStringErr(data) // only retained for internal legacy tests
-	return locs
-}
-
-func (v *pcre2Verifier) findAllStringErr(data string) ([][2]int, error) {
+func (v *pcre2Verifier) initYak() error {
 	v.once.Do(func() {
 		if v.yak == nil {
 			v.yak = newDualRegexp(v.expr)
@@ -139,8 +126,33 @@ func (v *pcre2Verifier) findAllStringErr(data string) ([][2]int, error) {
 			v.loadErr = &verifierCompileError{Err: fmt.Errorf("stored PCRE2 expression is not compilable")}
 		}
 	})
-	if v.loadErr != nil {
-		return nil, v.loadErr
+	return v.loadErr
+}
+
+func (v *pcre2Verifier) findAll(data []byte) [][2]int {
+	locs, _ := v.findAllErr(data)
+	return locs
+}
+
+func (v *pcre2Verifier) findAllErr(data []byte) ([][2]int, error) {
+	if err := v.initYak(); err != nil {
+		return nil, err
+	}
+	ok, err := v.yak.Match(data)
+	if err != nil || !ok {
+		return nil, err
+	}
+	return [][2]int{{-1, -1}}, nil
+}
+
+func (v *pcre2Verifier) findAllString(data string) [][2]int {
+	locs, _ := v.findAllStringErr(data) // only retained for internal legacy tests
+	return locs
+}
+
+func (v *pcre2Verifier) findAllStringErr(data string) ([][2]int, error) {
+	if err := v.initYak(); err != nil {
+		return nil, err
 	}
 	ok, err := v.yak.MatchString(data)
 	if err != nil || !ok {
@@ -156,50 +168,10 @@ func (e *verifierCompileError) Error() string {
 }
 func (e *verifierCompileError) Unwrap() error { return e.Err }
 
-// findAllInRecord shares subject copies between PCRE2 confirmations of the
-// same record. Copy the first requested window only; geometric growth bounds
-// all later copies by O(record size), without copying a large irrelevant prefix
-// for a single localized match. RE2 continues to consume the original bytes.
-// A scratch belongs to one scan/worker; clearVerifierText ends that lifetime.
-func findAllInRecord(v verifier, data []byte, lo, hi int, sc *scratch) ([][2]int, error) {
-	pcre, ok := v.(*pcre2Verifier)
-	if !ok || sc == nil {
-		return v.findAllErr(data[lo:hi])
-	}
-	if lo == hi {
-		return pcre.findAllStringErr("")
-	}
-	base := sc.verifierTextLo
-	end := base + len(sc.verifierText)
-	if sc.verifierText == "" || lo < base || hi > end {
-		if sc.verifierText == "" {
-			base, end = lo, hi
-		} else {
-			if lo < base {
-				base = lo
-			}
-			if hi > end {
-				end = hi
-			}
-			size := len(sc.verifierText)
-			if size > len(data)/2 {
-				size = len(data)
-			} else {
-				size *= 2
-			}
-			if size < end-base {
-				size = end - base
-			}
-			base = end - size
-			if base < 0 {
-				base = 0
-			}
-			end = base + size
-		}
-		sc.verifierText = string(data[base:end])
-		sc.verifierTextLo = base
-	}
-	return pcre.findAllStringErr(sc.verifierText[lo-base : hi-base])
+// findAllInRecord verifies data[lo:hi] directly in place (zero-copy MatchBytes
+// on valid UTF-8, avoiding subject string copies across PCRE2 confirmations).
+func findAllInRecord(v verifier, data []byte, lo, hi int, _ *scratch) ([][2]int, error) {
+	return v.findAllErr(data[lo:hi])
 }
 
 func (s *scratch) clearVerifierText() {

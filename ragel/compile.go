@@ -74,6 +74,7 @@ type Program struct {
 
 	numSubMachines   int
 	subAutoStartMask uint64
+	subEOFOnlyMask   uint64
 	subFactories     []func() TrackState
 
 	// Flat CSR layout for active per-chain step tracking in Scratch:
@@ -114,6 +115,21 @@ func (p *Program) NumSubMachines() int { return p.numSubMachines }
 
 // Modules returns the ordered list of module names merged into this Program.
 func (p *Program) Modules() []string { return append([]string(nil), p.modules...) }
+
+// HasC99Kernel reports whether the compiled C99 fast streaming kernel is active on p.
+func (p *Program) HasC99Kernel() bool { return p.hasC99Fast() }
+
+// PureGoView returns a concurrency-safe shallow view of p that shares all immutable
+// compiled automata tables while disabling the C99 fast kernel so ScanStream executes
+// exclusively through the pure-Go engine (useful for bit-exact differential testing).
+func (p *Program) PureGoView() *Program {
+	if p == nil {
+		return nil
+	}
+	cp := *p
+	cp.cProg = nil
+	return &cp
+}
 
 // ChainName returns the human-readable name of ChainID.
 func (p *Program) ChainName(id ChainID) string {

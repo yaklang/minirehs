@@ -3,8 +3,6 @@ package minirehs
 import (
 	"errors"
 	"fmt"
-
-	pcrelite "github.com/VillanCh/go-pcre2-lite"
 )
 
 // ErrClosed is returned when a scan or scratch allocation uses a closed database.
@@ -43,24 +41,10 @@ func verifierScanError(cp *compiledPattern, err error) error {
 	if errors.As(err, &initialization) {
 		stage, category = "compile_"+backend, "compile"
 	}
-	switch {
-	case errors.Is(err, pcrelite.ErrMatchLimit):
-		category = "match_limit"
-	case errors.Is(err, pcrelite.ErrDepthLimit):
-		category = "depth_limit"
-	case errors.Is(err, pcrelite.ErrBadUTF):
-		category = "bad_utf"
-	case errors.Is(err, pcrelite.ErrNoMemory):
-		category = "out_of_memory"
-	case errors.Is(err, pcrelite.ErrClosed):
-		category = "closed"
+	if pcreCat, ok := classifyPCREErrorCategory(err); ok {
+		category = pcreCat
 	}
-	var nativeCode *int
-	var native *pcrelite.MatchError
-	if errors.As(err, &native) {
-		code := native.Code
-		nativeCode = &code
-	}
+	nativeCode := extractPCRENativeCode(err)
 	// The binding exposes common limit/UTF failures as sentinels without a
 	// raw code. Keep that field nil rather than inventing a numeric value.
 	return &ScanError{RuleID: cp.id, HasRule: true, Record: -1, Stage: stage,
@@ -76,7 +60,7 @@ func IsExecutionLimit(err error) bool {
 	if err == nil {
 		return false
 	}
-	if errors.Is(err, pcrelite.ErrMatchLimit) || errors.Is(err, pcrelite.ErrDepthLimit) {
+	if isPCREExecutionLimit(err) {
 		return true
 	}
 	var scanErr *ScanError

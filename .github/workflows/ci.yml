@@ -1,0 +1,136 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: Lint (gofmt, go vet CGO & NoCGO)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.23.x"
+          cache: true
+
+      - name: Check gofmt
+        run: |
+          out="$(gofmt -l .)"
+          if [ -n "$out" ]; then
+            echo "The following files are not gofmt-ed:"
+            echo "$out"
+            exit 1
+          fi
+
+      - name: Run go vet (CGO_ENABLED=1)
+        env:
+          CGO_ENABLED: "1"
+        run: go vet ./...
+
+      - name: Run go vet (CGO_ENABLED=0)
+        env:
+          CGO_ENABLED: "0"
+        run: go vet . ./ragel/...
+
+  test:
+    name: Test ${{ matrix.os }} / Go ${{ matrix.go }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        go: ["1.22.x", "1.23.x"]
+        include:
+          - os: ubuntu-24.04-arm
+            go: "1.23.x"
+    env:
+      CGO_ENABLED: "1"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ matrix.go }}
+          cache: true
+
+      - name: Build all packages
+        run: go build ./...
+
+      - name: Run full test suite (MVS + Ragel C99 + TDD)
+        run: go test -count=1 ./...
+
+  race-and-nocgo:
+    name: Race Detector & Pure-Go NoCGO Parity (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.23.x"
+          cache: true
+
+      - name: Run full suite with Race Detector (CGO_ENABLED=1 -race)
+        env:
+          CGO_ENABLED: "1"
+        run: |
+          go test -race -count=1 -timeout 20m ./ragel/... ./examples/...
+          # Heavy full-corpus MVS backend oracles (multi-minute even without -race) are covered
+          # race-free by the regular Test matrix; keep the race detector on concurrency-relevant suites.
+          go test -race -count=1 -timeout 25m -skip "TestMVS.*(Diag|Potential|Dump|Oracle)|TestProgram(Corpus|Baseline|Route|Consumer|System)" .
+
+      - name: Run Pure-Go Fallback Suite (CGO_ENABLED=0)
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          go test -count=1 ./ragel/...
+          go test -count=1 -run "TestTDD" .
+
+  c99-asan-fuzz-and-bench:
+    name: C99 AddressSanitizer, Differential Fuzz & Bench Smoke
+    runs-on: ubuntu-latest
+    env:
+      CGO_ENABLED: "1"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.23.x"
+          cache: true
+
+      - name: Run MVS SIMD & Ragel C99 Kernels under AddressSanitizer (-asan)
+        env:
+          CC: gcc
+        run: |
+          go test -asan -count=1 ./ragel/...
+          go test -asan -count=1 -run "^(TestTDD|TestTeddy|TestCGOPrefilter|TestMVSKernel|TestMVSMerged|TestMVSSpecialized|TestNativeBaseArena|TestSmallWorker)" .
+
+      - name: Run Go Native Differential Fuzz Target (C99 vs Pure-Go)
+        run: go test -run='^$' -fuzz="^FuzzScanStreamC99PureGoParity$" -fuzztime=5s ./ragel/...
+
+      - name: Run Benchmark Smoke Check (1x)
+        run: go test -run='^$' -bench=. -benchtime=1x ./...

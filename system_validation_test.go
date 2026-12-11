@@ -293,7 +293,7 @@ func BenchmarkProgramSystemCorpus(b *testing.B) {
 	patterns, _ := compilableMITMPatterns(b)
 	records, _ := loadCorpusB(b)
 	if len(records) != 1332 {
-		b.Fatal("complete original corpus required; set MINIREHS_FULL_CORPUS=1")
+		b.Skipf("complete original corpus required (got %d records); set MINIREHS_FULL_CORPUS=1", len(records))
 	}
 	var total int64
 	for _, record := range records {

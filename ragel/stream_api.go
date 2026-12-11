@@ -94,6 +94,16 @@ type TrackState interface {
 	OnEOF(ctx *ActionCtx)
 }
 
+// EOFOnlyTrackState is an optional extension of TrackState implemented by
+// sub-machines whose Step() is a no-op (always returning false) and only act
+// via OnMatch callbacks and/or OnEOF(ctx). When autoStart is true, ScanStream
+// records subEnteredMask so Reset() and OnEOF() execute normally while keeping
+// activeSubMask == 0 from byte 0 so the C99 fast kernel runs from index 0.
+type EOFOnlyTrackState interface {
+	TrackState
+	EOFOnly() bool
+}
+
 type trackStateSpec struct {
 	id        SubMachineID
 	name      string
@@ -216,14 +226,14 @@ const (
 
 // DFAEffect describes a single zero-allocation effect attached to a ParallelDFA edge or EOF state.
 type DFAEffect struct {
-	op   dfaEffectOp
-	id   uint16
-	val  int32
-	fn   ActionFunc
+	op  dfaEffectOp
+	id  uint16
+	val int32
+	fn  ActionFunc
 }
 
-func EffectSetFlag(f FlagID) DFAEffect            { return DFAEffect{op: dfaEffSetFlag, id: uint16(f)} }
-func EffectClearFlag(f FlagID) DFAEffect          { return DFAEffect{op: dfaEffClearFlag, id: uint16(f)} }
+func EffectSetFlag(f FlagID) DFAEffect   { return DFAEffect{op: dfaEffSetFlag, id: uint16(f)} }
+func EffectClearFlag(f FlagID) DFAEffect { return DFAEffect{op: dfaEffClearFlag, id: uint16(f)} }
 func EffectAddSlot(s SlotID, delta int32) DFAEffect {
 	return DFAEffect{op: dfaEffAddSlot, id: uint16(s), val: delta}
 }
@@ -242,9 +252,9 @@ func EffectSetRegMax(r RegID, v int32) DFAEffect {
 func EffectAction(fn ActionFunc) DFAEffect {
 	return DFAEffect{op: dfaEffAction, fn: fn}
 }
-func EffectPark() DFAEffect                   { return DFAEffect{op: dfaEffPark} }
-func EffectEnterDFA(id DFAID) DFAEffect       { return DFAEffect{op: dfaEffEnterDFA, id: uint16(id)} }
-func EffectRestartDFA(id DFAID) DFAEffect     { return DFAEffect{op: dfaEffRestartDFA, id: uint16(id)} }
+func EffectPark() DFAEffect                    { return DFAEffect{op: dfaEffPark} }
+func EffectEnterDFA(id DFAID) DFAEffect        { return DFAEffect{op: dfaEffEnterDFA, id: uint16(id)} }
+func EffectRestartDFA(id DFAID) DFAEffect      { return DFAEffect{op: dfaEffRestartDFA, id: uint16(id)} }
 func EffectEnterSub(id SubMachineID) DFAEffect { return DFAEffect{op: dfaEffEnterSub, id: uint16(id)} }
 
 type dfaTransKey struct {
@@ -258,10 +268,10 @@ type dfaEOFEntry struct {
 }
 
 type parallelDFASpec struct {
-	id         DFAID
-	name       string
-	autoStart  bool
-	numStates  uint16
+	id          DFAID
+	name        string
+	autoStart   bool
+	numStates   uint16
 	transTarget map[dfaTransKey]DFAState
 	transEff    map[dfaTransKey][]DFAEffect
 	eofEntries  []dfaEOFEntry
@@ -1045,16 +1055,16 @@ const (
 	jmpRet  uint8 = 3
 )
 
-func (c *ActionCtx) Track() TrackKind     { return c.trackKind }
-func (c *ActionCtx) CurrentByte() byte    { return c.curByte }
-func (c *ActionCtx) MatchStart() int      { return c.mFrom }
-func (c *ActionCtx) MatchEnd() int        { return c.mTo }
-func (c *ActionCtx) RawStart() int        { return c.rawFrom }
-func (c *ActionCtx) RawEnd() int          { return c.rawTo }
-func (c *ActionCtx) RawInput() []byte     { return c.raw }
-func (c *ActionCtx) TrackBytes() []byte   { return c.trackBuf }
-func (c *ActionCtx) Scratch() *Scratch    { return c.sc }
-func (c *ActionCtx) Stats() *StreamStats  { return &c.sc.Stats }
+func (c *ActionCtx) Track() TrackKind    { return c.trackKind }
+func (c *ActionCtx) CurrentByte() byte   { return c.curByte }
+func (c *ActionCtx) MatchStart() int     { return c.mFrom }
+func (c *ActionCtx) MatchEnd() int       { return c.mTo }
+func (c *ActionCtx) RawStart() int       { return c.rawFrom }
+func (c *ActionCtx) RawEnd() int         { return c.rawTo }
+func (c *ActionCtx) RawInput() []byte    { return c.raw }
+func (c *ActionCtx) TrackBytes() []byte  { return c.trackBuf }
+func (c *ActionCtx) Scratch() *Scratch   { return c.sc }
+func (c *ActionCtx) Stats() *StreamStats { return &c.sc.Stats }
 func (c *ActionCtx) MatchedBytes() []byte {
 	if c.mFrom < 0 || c.mTo > len(c.trackBuf) || c.mFrom > c.mTo {
 		return nil
@@ -1554,6 +1564,9 @@ func (sc *Scratch) TrackTotalFenceToggles(tr TrackKind) uint16 {
 	return t.totalFenceToggles
 }
 
+// DirtyChainWords is the number of 64-bit dirty bitmask words tracked per track (up to 256 chains).
+const DirtyChainWords = 4
+
 // TrackActiveChainMask returns a 64-bit mask of ChainIDs (0..63) that recorded any
 // step progression or completion on track tr. When numChains > 64, returns ^uint64(0).
 func (sc *Scratch) TrackActiveChainMask(tr TrackKind) uint64 {
@@ -1563,6 +1576,19 @@ func (sc *Scratch) TrackActiveChainMask(tr TrackKind) uint64 {
 	}
 	if len(t.chainHits) > 64 {
 		return ^uint64(0)
+	}
+	return t.dirtyChainMask[0]
+}
+
+// TrackActiveChainWords returns a 256-bit (4x64) mask of ChainIDs (0..255) that recorded
+// any step progression or completion on track tr. When numChains > 256, returns all ones.
+func (sc *Scratch) TrackActiveChainWords(tr TrackKind) [DirtyChainWords]uint64 {
+	t := sc.trackPtr(tr)
+	if t == nil {
+		return [DirtyChainWords]uint64{}
+	}
+	if len(t.chainHits) > DirtyChainWords*64 {
+		return [DirtyChainWords]uint64{^uint64(0), ^uint64(0), ^uint64(0), ^uint64(0)}
 	}
 	return t.dirtyChainMask
 }

@@ -1,7 +1,6 @@
 package ragel
 
 import (
-	"container/list"
 	"errors"
 	"fmt"
 	"math/bits"
@@ -257,7 +256,6 @@ func (n *gbNode) setByteRange(lo, hi byte) {
 		n.bset[b>>6] |= uint64(1) << (b & 63)
 	}
 }
-
 
 type byteRangeSeg struct {
 	lo, hi byte
@@ -1014,6 +1012,9 @@ func compileGlushkovPattern(expr string, flags minirehs.Flag, localPat uint16) (
 		gp.lastAny1 = gp.lastAny[0]
 		gp.follow1 = make([]uint64, npos)
 		gp.excFollow1 = make([]uint64, npos)
+		if gp.hasZW {
+			gp.excFlw = make([][8]uint64, npos)
+		}
 		for p := 0; p < npos; p++ {
 			flw := gp.follow[p][0]
 			gp.follow1[p] = flw
@@ -1028,8 +1029,13 @@ func compileGlushkovPattern(expr string, flags minirehs.Flag, localPat uint16) (
 			if flw != 0 {
 				gp.excMask1 |= uint64(1) << p
 				gp.excFollow1[p] = flw
+				if gp.hasZW {
+					gp.excFlw[p][0] = flw
+				}
 			}
 		}
+		gp.chainTgt[0] = gp.chainTarget1
+		gp.excMask[0] = gp.excMask1
 	} else {
 		gp.excFlw = make([][8]uint64, npos)
 		for p := 0; p < npos; p++ {
@@ -1726,12 +1732,6 @@ func minRequiredLiteralBytes(re *syntax.Regexp) int {
 
 // ==================== Aho-Corasick Flat Alphabet-Compressed DFA Builder ====================
 
-type acBuilderNode struct {
-	next map[uint8]int
-	fail int
-	outs []acOutEntry
-}
-
 func buildACDFA(items []struct {
 	keyBytes []byte
 	entry    acOutEntry
@@ -1749,7 +1749,9 @@ func buildACDFA(items []struct {
 
 	// Build alphabet compression table folding 'A'..'Z' onto 'a'..'z'
 	var used [256]bool
+	totalKeyBytes := 0
 	for _, it := range items {
+		totalKeyBytes += len(it.keyBytes)
 		for _, b := range it.keyBytes {
 			used[asciiLowerLUT[b]] = true
 		}
@@ -1775,56 +1777,53 @@ func buildACDFA(items []struct {
 	dfa.alphaShift = shift
 	stride := 1 << shift
 
-	// Build trie using compressed class IDs
-	nodes := make([]acBuilderNode, 1, 256)
-	nodes[0].next = make(map[uint8]int, 16)
+	// Build trie directly inside flat state-major transition arena (zero per-node map allocs!)
+	estNodes := totalKeyBytes/2 + 16
+	if estNodes < 64 {
+		estNodes = 64
+	}
+	flatTrans := make([]int, stride, estNodes*stride)
+	nodeOuts := make([][]acOutEntry, 1, estNodes)
+	zeroRow := make([]int, stride)
+	numStates := 1
 	for _, it := range items {
 		cur := 0
 		for _, b := range it.keyBytes {
-			cls := dfa.alphaMap[b]
-			nxt, ok := nodes[cur].next[cls]
-			if !ok {
-				nxt = len(nodes)
-				nodes = append(nodes, acBuilderNode{next: make(map[uint8]int, 4)})
-				nodes[cur].next[cls] = nxt
+			idx := (cur << shift) | int(dfa.alphaMap[b])
+			nxt := flatTrans[idx]
+			if nxt == 0 {
+				nxt = numStates
+				numStates++
+				flatTrans = append(flatTrans, zeroRow...)
+				nodeOuts = append(nodeOuts, nil)
+				flatTrans[idx] = nxt
 			}
 			cur = nxt
 		}
-		nodes[cur].outs = append(nodes[cur].outs, it.entry)
+		nodeOuts[cur] = append(nodeOuts[cur], it.entry)
 	}
 
-	// Build failure links via BFS (Aho-Corasick)
-	q := list.New()
-	for _, child := range nodes[0].next {
-		nodes[child].fail = 0
-		q.PushBack(child)
-	}
-	// Flatten full DFA transition table in state-major order (state << shift | class)
-	// Step 1: BFS order guarantees fail links exist before child failure propagation
-	flatTrans := make([]int, len(nodes)*stride)
-	// First copy state 0 transitions
-	for c := 0; c < stride; c++ {
-		if ch, ok := nodes[0].next[uint8(c)]; ok {
-			flatTrans[c] = ch
-		} else {
-			flatTrans[c] = 0
+	// Build failure links & full DFA transitions in a single flat-slice BFS pass
+	fail := make([]int, numStates)
+	q := make([]int, 0, numStates)
+	for c := 1; c < numClasses; c++ {
+		if ch := flatTrans[c]; ch != 0 {
+			fail[ch] = 0
+			q = append(q, ch)
 		}
 	}
-	for q.Len() > 0 {
-		elem := q.Front()
-		q.Remove(elem)
-		u := elem.Value.(int)
-		f := nodes[u].fail
-		if len(nodes[f].outs) > 0 {
-			nodes[u].outs = append(nodes[u].outs, nodes[f].outs...)
+	for head := 0; head < len(q); head++ {
+		u := q[head]
+		f := fail[u]
+		if len(nodeOuts[f]) > 0 {
+			nodeOuts[u] = append(nodeOuts[u], nodeOuts[f]...)
 		}
-		uBase := u * stride
-		fBase := f * stride
-		for c := 0; c < stride; c++ {
-			if ch, ok := nodes[u].next[uint8(c)]; ok {
-				nodes[ch].fail = flatTrans[fBase+c]
-				flatTrans[uBase+c] = ch
-				q.PushBack(ch)
+		uBase := u << shift
+		fBase := f << shift
+		for c := 1; c < numClasses; c++ {
+			if ch := flatTrans[uBase+c]; ch != 0 {
+				fail[ch] = flatTrans[fBase+c]
+				q = append(q, ch)
 			} else {
 				flatTrans[uBase+c] = flatTrans[fBase+c]
 			}
@@ -1834,12 +1833,11 @@ func buildACDFA(items []struct {
 	// Sort each state's output list canonically:
 	// First non-Glushkov leaf matches (longer litLen first -> earlier mFrom first, then ascending targetIdx),
 	// then Glushkov prefix triggers!
-	numStates := len(nodes)
 	dfa.numStates = numStates
 	dfa.outStart = make([]uint32, numStates)
 	dfa.outEnd = make([]uint32, numStates)
 	for st := 0; st < numStates; st++ {
-		outs := nodes[st].outs
+		outs := nodeOuts[st]
 		if len(outs) > 1 {
 			sort.Slice(outs, func(i, j int) bool {
 				if outs[i].isGlushkov != outs[j].isGlushkov {
@@ -3318,11 +3316,16 @@ func (b *Builder) compileStreaming(opts ...minirehs.Option) (*Program, error) {
 	prodDFAs, standaloneDFAs, dfaAutoStartMask, standaloneAutoMask, dfaToStandalone, prodOfDFA, prodSlotOfDFA := compileParallelAndProductDFAs(b.parallelDFAs)
 
 	subFactories := make([]func() TrackState, len(b.trackStateSpecs))
-	var subAutoStartMask uint64
+	var subAutoStartMask, subEOFOnlyMask uint64
 	for i, spec := range b.trackStateSpecs {
 		subFactories[i] = spec.factory
 		if spec.autoStart {
 			subAutoStartMask |= uint64(1) << i
+		}
+		if spec.factory != nil {
+			if eo, ok := spec.factory().(EOFOnlyTrackState); ok && eo.EOFOnly() {
+				subEOFOnlyMask |= uint64(1) << i
+			}
 		}
 	}
 
@@ -3385,6 +3388,7 @@ func (b *Builder) compileStreaming(opts ...minirehs.Option) (*Program, error) {
 		prodSlotOfDFA:      prodSlotOfDFA,
 		numSubMachines:     len(b.trackStateSpecs),
 		subAutoStartMask:   subAutoStartMask,
+		subEOFOnlyMask:     subEOFOnlyMask,
 		subFactories:       subFactories,
 		patMeta:            cs.metas,
 		entryTable:         entryTable,

@@ -1,5 +1,5 @@
-github.com/VillanCh/go-pcre2-lite v0.1.6 h1:k7ERlXHoVUK+r6pezkZZqeqpRK7GZjn3hENOP0pWf3Y=
-github.com/VillanCh/go-pcre2-lite v0.1.6/go.mod h1:fcKusizuM/3UUfAdqQlK5dX3RfYO/XUq12sCbzThagI=
+github.com/VillanCh/go-pcre2-lite v0.1.7 h1:9LGBgkwMauKBqLcfVVx8W2WQjhY7LYUrvLx/WFhw8+0=
+github.com/VillanCh/go-pcre2-lite v0.1.7/go.mod h1:fcKusizuM/3UUfAdqQlK5dX3RfYO/XUq12sCbzThagI=
 github.com/klauspost/compress v1.17.9 h1:6KIumPrER1LHsvBVuDa0r5xaG0Es51mhhB9BQB2qeMA=
 github.com/klauspost/compress v1.17.9/go.mod h1:Di0epgTjJY877eYKx5yC51cX2A2Vl2ibi7bDH9ttBbw=
 golang.org/x/sys v0.30.0 h1:QjkSwP/36a20jFYWkSue1YwXzLmsV5Gfq7Eiy72C1uc=

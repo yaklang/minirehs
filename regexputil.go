@@ -1,9 +1,12 @@
+//go:build cgo
+
 package minirehs
 
 import (
 	"errors"
 	"regexp"
 	"sync"
+	"unsafe"
 
 	regexp2 "github.com/VillanCh/go-pcre2-lite/regexp2"
 )
@@ -53,7 +56,7 @@ func (d *dualRegexp) Match(b []byte) (bool, error) {
 		return d.re.Match(b), nil
 	}
 	if d.re2 != nil {
-		return d.re2.MatchString(string(b))
+		return d.re2.MatchBytes(b)
 	}
 	return false, errors.New("minirehs: no usable regexp")
 }
@@ -72,6 +75,28 @@ func (d *dualRegexp) MatchString(s string) (bool, error) {
 	return false, errors.New("minirehs: no usable regexp")
 }
 
+func (d *dualRegexp) FindAllByteIndex(b []byte, n int) ([][2]int, error) {
+	if d == nil {
+		return nil, errors.New("minirehs: dualRegexp is nil")
+	}
+	d.init()
+	if d.re != nil {
+		locs := d.re.FindAllIndex(b, n)
+		if len(locs) == 0 {
+			return nil, nil
+		}
+		out := make([][2]int, len(locs))
+		for i, l := range locs {
+			out[i] = [2]int{l[0], l[1]}
+		}
+		return out, nil
+	}
+	if d.re2 == nil {
+		return nil, errors.New("minirehs: no usable regexp")
+	}
+	return d.re2.FindAllByteIndex(b, n)
+}
+
 func (d *dualRegexp) FindAllMatchIndex(s string) ([][]int, error) {
 	if d == nil {
 		return nil, errors.New("minirehs: dualRegexp is nil")
@@ -83,34 +108,17 @@ func (d *dualRegexp) FindAllMatchIndex(s string) ([][]int, error) {
 	if d.re2 == nil {
 		return nil, errors.New("minirehs: no usable regexp")
 	}
-	matchRes, err := d.re2.FindStringMatch(s)
-	if err != nil || matchRes == nil {
+	var view []byte
+	if len(s) > 0 {
+		view = unsafe.Slice(unsafe.StringData(s), len(s))
+	}
+	spans, err := d.re2.FindAllByteIndex(view, -1)
+	if len(spans) == 0 {
 		return nil, err
 	}
-	offsets := make([]int, 0, len(s)+1)
-	for byteIndex := range s {
-		offsets = append(offsets, byteIndex)
+	results := make([][]int, len(spans))
+	for i, sp := range spans {
+		results[i] = []int{sp[0], sp[1]}
 	}
-	offsets = append(offsets, len(s))
-	toByte := func(i int) int {
-		if i < 0 {
-			return -1
-		}
-		if i >= len(offsets) {
-			return len(s)
-		}
-		return offsets[i]
-	}
-	var results [][]int
-	for matchRes != nil {
-		results = append(results, []int{
-			toByte(matchRes.Index),
-			toByte(matchRes.Index + matchRes.Length),
-		})
-		matchRes, err = d.re2.FindNextMatch(matchRes)
-		if err != nil {
-			return results, err
-		}
-	}
-	return results, nil
+	return results, err
 }

@@ -11,12 +11,35 @@
 #define RAGEL_PENDING_WORDS 2
 #define RAGEL_MAX_SLOTS 128
 #define RAGEL_MAX_REGS 128
+#define RAGEL_MAX_CATEGORIES 16
+#define RAGEL_CTX_CODE_FENCE_MASK 0x0003U
+#define RAGEL_STEP_HIST_SLOTS 4
+#define RAGEL_DIRTY_CHAIN_WORDS 4
+#define RAGEL_MAX_RUNNERS 128
+#define RAGEL_DEC_STAGE_CAP 2048
+#define RAGEL_DEC_LOOKAHEAD_LAG 384
+
+enum {
+    RAGEL_ZW_BEGIN_LINE  = 1 << 0,
+    RAGEL_ZW_END_LINE    = 1 << 1,
+    RAGEL_ZW_BEGIN_TEXT  = 1 << 2,
+    RAGEL_ZW_END_TEXT    = 1 << 3,
+    RAGEL_ZW_WORD_BOUND  = 1 << 4,
+    RAGEL_ZW_NO_WORD_BND = 1 << 5
+};
 
 enum {
     RAGEL_AC_YIELD = 0,
-    RAGEL_AC_GLUSHKOV_PRECLASS = 1,
+    RAGEL_AC_GLUSHKOV = 1,
     RAGEL_AC_TRIM_SUFFIX = 2,
     RAGEL_AC_PURE_LEAF = 3
+};
+
+enum {
+    RAGEL_GATE_NONE = 0,
+    RAGEL_GATE_TOGGLE = 1,
+    RAGEL_GATE_ENTER = 2,
+    RAGEL_GATE_EXIT = 3
 };
 
 enum {
@@ -59,23 +82,51 @@ typedef struct {
 } ragel_c_guard;
 
 typedef struct {
+    uint16_t chain_id;
+    uint8_t  step_idx;
+    int32_t  max_gap;
+} ragel_c_advance_edge;
+
+typedef struct {
+    uint32_t step_base;
+    uint32_t opt_mask;
+    uint8_t  total_steps;
+} ragel_c_chain_meta;
+
+typedef struct {
     uint32_t guard_start;
     uint32_t guard_end;
     uint32_t flag_start;
     uint32_t flag_end;
     uint32_t slot_start;
     uint32_t slot_end;
+    uint32_t adv_start;
+    uint32_t adv_end;
+    uint32_t ent_start;
+    uint32_t ent_end;
+    uint16_t g_flag;
+    uint8_t  g_op;
+    uint8_t  primary_cat;
+    uint8_t  has_action;
 } ragel_c_pure_bind;
 
 typedef struct {
     uint8_t  kind;
     uint8_t  case_exact;
     uint8_t  suffix_bit;
+    uint8_t  has_pre_class;
+    uint8_t  instant_accept;
+    uint8_t  has_cond_accept;
+    uint8_t  can_continue;
+    uint8_t  lead_zw;
+    uint8_t  nword;
+    uint16_t g_idx;
     uint16_t lit_len;
     uint32_t raw_off;
     uint32_t bind_start;
     uint32_t bind_end;
     uint32_t pre_mask_idx;
+    uint32_t init_words_off;
 } ragel_c_ac_out;
 
 typedef struct {
@@ -124,16 +175,43 @@ typedef struct {
     uint32_t effects_len;
 } ragel_c_prod;
 
-// Glushkov starter NFA for read-only bounded dead-filter (eliminates false yields like `;\n!`)
+typedef struct {
+    uint8_t  req_mask;
+    uint64_t bits[8];
+} ragel_c_zw_edge;
+
+// Exact ABI match to Go glushkovRunner (72 bytes)
+typedef struct {
+    uint16_t g_idx;
+    uint8_t  nword;
+    uint8_t  pad;
+    int32_t  start;
+    uint64_t state[8];
+} ragel_c_runner;
+
 typedef struct {
     uint8_t  nword;
     uint8_t  has_zw;
+    uint8_t  pure_ok;
+    uint32_t bind_start;
+    uint32_t bind_end;
+    uint64_t first[8];
     uint64_t chain_tgt[8];
     uint64_t exc_mask[8];
     uint64_t last_any[8];
-    uint64_t *reach_flat;   // 256 * nword
-    uint64_t *exc_flw;      // (64*nword) * nword (or npos * nword)
+    uint64_t cond_follow_mask[8];
+    uint64_t *reach_flat;           // 256 * nword
+    uint64_t *exc_flw;              // exc_flw_rows * nword
     uint32_t exc_flw_rows;
+    ragel_c_zw_edge *cond_first;
+    uint32_t cond_first_len;
+    uint32_t *cond_follow_start;    // npos
+    uint32_t *cond_follow_end;      // npos
+    uint32_t cond_follow_npos;
+    ragel_c_zw_edge *cond_follow_flat;
+    uint32_t cond_follow_flat_len;
+    ragel_c_zw_edge *cond_accept;
+    uint32_t cond_accept_len;
 } ragel_c_glushkov;
 
 typedef struct {
@@ -173,6 +251,16 @@ typedef struct {
     uint32_t mask_pool_len;
     uint8_t  *raw_bytes_pool;
     uint32_t raw_bytes_pool_len;
+    uint64_t *init_words_pool;
+    uint32_t init_words_pool_len;
+
+    ragel_c_chain_meta *chains;
+    uint32_t num_chains;
+    uint32_t total_step_slots;
+    uint16_t *entry_pool;
+    uint32_t entry_pool_len;
+    ragel_c_advance_edge *adv_pool;
+    uint32_t adv_pool_len;
 
     uint64_t starter_mask[4];
     uint64_t starter_accept1_mask[4];
@@ -191,22 +279,135 @@ typedef struct {
     ragel_c_prod prods[RAGEL_MAX_PRODS];
 } ragel_c_prog;
 
+// 3-Layer Pipelined Inline Multi-Layer Transducer State (lazily initialized on fork)
+typedef struct {
+    // Hot 64-byte header (only fields zeroed on reset when no escape triggers!)
+    uint8_t  forked;
+    uint8_t  seen_space;
+    uint8_t  s0_changed;
+    uint8_t  finished;
+    uint8_t  has_decoded;
+    uint8_t  norm_valid_utf8;
+    int32_t  s0_next_idx;
+    int32_t  dec_limit;
+    int32_t  norm_cap;
+    int32_t  norm_out;
+
+    // Decode telemetry counters
+    int32_t  url_enc_bytes;
+    int32_t  html_ent_count;
+    int32_t  hex_uni_esc;
+    int32_t  evasion_unicode_hits;
+    int32_t  comment_hits;
+    int32_t  null_bytes;
+    int32_t  nested_layers;
+
+    // Decoded 12-d sketch accumulator
+    int32_t  dec_sk_cnt;
+    uint8_t  dec_sk_b0;
+    uint8_t  dec_sk_b1;
+    uint64_t dec_sk_g3;
+    float    dec_sk_acc[12];
+
+    // Stage-0 / Stage-1 / Stage-2 lazy pipeline state (only initialized when forked transitions 0 -> 1)
+    uint8_t  s0_in_css_hex;
+    int32_t  s0_tag_age;
+    uint8_t  s0_query_plus_checked;
+    uint8_t  s0_convert_query_plus;
+    uint8_t  s0_short_flags_checked;
+    uint8_t  s0_strip_json_split;
+    uint8_t  s0_strip_shell_dbl_bs;
+    uint8_t  s0_strip_shell_empty_q;
+    uint8_t  s0_strip_esc_el_braces;
+
+    uint8_t  s0_trail[10];
+    uint8_t  s0_trail_len;
+    uint8_t  s1_trail[10];
+    uint8_t  s1_trail_len;
+    uint8_t  s2_trail[10];
+    uint8_t  s2_trail_len;
+
+    uint8_t  s1_css_hex_run;
+    int32_t  s1_tag_age;
+    uint8_t  s2_css_hex_run;
+    int32_t  s2_tag_age;
+    uint8_t  s1_flags_checked;
+    uint8_t  s1_strip_json_split;
+    uint8_t  s1_strip_shell_dbl_bs;
+    uint8_t  s1_strip_shell_empty_q;
+    uint8_t  s1_strip_esc_el_braces;
+    uint8_t  s2_flags_checked;
+    uint8_t  s2_strip_json_split;
+    uint8_t  s2_strip_shell_dbl_bs;
+    uint8_t  s2_strip_shell_empty_q;
+    uint8_t  s2_strip_esc_el_braces;
+
+    uint8_t  q2_changed;
+    uint8_t  q3_changed;
+    uint8_t  dec_utf8_state;
+
+    // Norm stats & trim accumulator
+    uint64_t norm_byte_mask[4];
+    int32_t  norm_digits;
+    int32_t  norm_alphas;
+    int32_t  norm_vowels;
+    int32_t  norm_blanks;
+    int32_t  norm_spaces;
+    int32_t  norm_newlines;
+    int32_t  norm_slashes;
+    int32_t  norm_high_bytes;
+    int32_t  norm_symbols;
+
+    int32_t  nt_first_non_ws;
+    int32_t  nt_last_non_ws;
+    uint8_t  nt_first_byte;
+    uint8_t  nt_last_byte;
+    int32_t  nt_blanks_seen;
+    int32_t  nt_blanks_committed;
+    int32_t  nt_nl_seen;
+    int32_t  nt_nl_committed;
+
+    // Ring buffers q1 and q2
+    int32_t  q1_head;
+    int32_t  q1_tail;
+    int32_t  q2_head;
+    int32_t  q2_tail;
+    uint8_t  q1_data[RAGEL_DEC_STAGE_CAP];
+    int32_t  q1_rf[RAGEL_DEC_STAGE_CAP];
+    int32_t  q1_rt[RAGEL_DEC_STAGE_CAP];
+    uint8_t  q2_data[RAGEL_DEC_STAGE_CAP];
+    int32_t  q2_rf[RAGEL_DEC_STAGE_CAP];
+    int32_t  q2_rt[RAGEL_DEC_STAGE_CAP];
+} ragel_c_sd_state;
+
 typedef struct {
     int32_t pos;
+    int32_t scan_limit;
     int32_t n;
     int32_t half;
     int32_t dec_limit;
     int32_t win_step;
     int32_t next_win_end;
+    int32_t dec_sketch_cursor;
+    int32_t dec_track_cursor;
 
-    uint8_t collect_morph;
-    uint8_t has_role_lut;
-    uint8_t need_quote_bracket;
-    uint8_t enable_sketch12;
-    uint8_t enable_b64;
-    uint8_t enable_inline_decode;
-    uint8_t in_fence;
-    uint8_t sd_seen_space;
+    uint8_t  track_only;
+    uint8_t  collect_morph;
+    uint8_t  has_role_lut;
+    uint8_t  need_quote_bracket;
+    uint8_t  enable_sketch12;
+    uint8_t  enable_b64;
+    uint8_t  enable_inline_decode;
+    uint8_t  num_runners;
+    uint16_t ctx;
+    uint16_t total_fence_toggles;
+
+    // 1st-order Category & 2nd-order Bigram state
+    uint8_t  has_prev_cat;
+    uint8_t  prev_cat;
+    int32_t  prev_cat_from;
+    uint16_t dirty_cat_mask;
+    uint16_t dirty_bigram_row;
 
     // Trim accumulator
     int32_t first_non_ws;
@@ -265,6 +466,8 @@ typedef struct {
     uint32_t dirty_flag_words;
     uint64_t dirty_slot_mask[2];
     uint64_t dirty_reg_mask[2];
+    uint64_t dirty_chain_mask[RAGEL_DIRTY_CHAIN_WORDS];
+    uint64_t raw_byte_mask[4];
 
     // Automaton states
     int32_t  ac_state;
@@ -281,7 +484,48 @@ typedef struct {
     uint16_t prod_states[RAGEL_MAX_PRODS];
 } ragel_c_scan_state;
 
+// Exact ABI match to Go trackFixed (ptrdata == 0, 8-byte aligned, zero internal padding)
+typedef struct {
+    uint64_t       flags[RAGEL_FLAG_WORDS];
+    uint64_t       unf_flags[RAGEL_FLAG_WORDS];
+    uint64_t       pend_exact_flags[RAGEL_PENDING_WORDS];
+    uint64_t       pend_exact_unf[RAGEL_PENDING_WORDS];
+    uint64_t       pend_suffix_flags[RAGEL_PENDING_WORDS];
+    uint64_t       pend_suffix_unf[RAGEL_PENDING_WORDS];
+    ragel_c_runner runner_buf[RAGEL_MAX_RUNNERS];
+    int32_t        slots[RAGEL_MAX_SLOTS];
+    int32_t        regs[RAGEL_MAX_REGS];
+    uint16_t       cat_hits[RAGEL_MAX_CATEGORIES];
+    uint16_t       bigram[RAGEL_MAX_CATEGORIES][RAGEL_MAX_CATEGORIES];
+} ragel_c_track_fixed;
+
+// Exact ABI match to Go scratchFixed (ptrdata == 0, zero internal padding)
+typedef struct {
+    uint32_t freq256[256];
+    uint8_t  win24_freq256[256];
+} ragel_c_scratch_fixed;
+
+#define RAGEL_MAX_STEP_ACCEPTS 16
+#define RAGEL_MAX_STARTER_EVENTS 16
+
+typedef struct {
+    uint8_t  is_accept;
+    uint8_t  nword;
+    uint16_t g_idx;
+    uint64_t init[8];
+} ragel_c_starter_evt;
+
+// Per-Scratch CGO state (ptrdata == 0)
+typedef struct {
+    ragel_c_scan_state  st;
+    ragel_c_sd_state    sd;
+    int64_t             roles48[48];
+    ragel_c_runner      scratch_runners[RAGEL_MAX_RUNNERS];
+    ragel_c_starter_evt scratch_evts[RAGEL_MAX_STARTER_EVENTS];
+} ragel_c_cgo_scratch;
+
 int ragel_c_init_tables(int dummy);
+void ragel_c_set_win24_lut(double log2_24, const double *clog2c25);
 ragel_c_prog *ragel_c_prog_alloc(void);
 void ragel_c_prog_free(ragel_c_prog *p);
 
@@ -296,7 +540,14 @@ int ragel_c_prog_set_ac_outputs(
     const uint16_t *flags, uint32_t flags_len,
     const ragel_c_slot_delta *slots, uint32_t slots_len,
     const uint64_t *masks, uint32_t masks_len,
-    const uint8_t *raw_bytes, uint32_t raw_bytes_len
+    const uint8_t *raw_bytes, uint32_t raw_bytes_len,
+    const uint64_t *init_words, uint32_t init_words_len
+);
+int ragel_c_prog_set_chains(
+    ragel_c_prog *p,
+    const ragel_c_chain_meta *chains, uint32_t num_chains, uint32_t total_step_slots,
+    const uint16_t *entries, uint32_t entries_len,
+    const ragel_c_advance_edge *advs, uint32_t advs_len
 );
 void ragel_c_prog_set_starters(ragel_c_prog *p, const uint64_t *mask4, const uint64_t *accept1_4, const uint64_t *union_next_1024);
 int ragel_c_prog_set_starter_nfas(
@@ -307,9 +558,15 @@ int ragel_c_prog_set_starter_nfas(
 );
 int ragel_c_prog_set_glushkov(
     ragel_c_prog *p, uint32_t g_idx, uint8_t nword, uint8_t has_zw,
+    uint8_t pure_ok, uint32_t bind_start, uint32_t bind_end,
+    const uint64_t *first8,
     const uint64_t *chain_tgt8, const uint64_t *exc_mask8, const uint64_t *last_any8,
     const uint64_t *reach_flat, uint32_t reach_len,
-    const uint64_t *exc_flw, uint32_t exc_flw_rows
+    const uint64_t *exc_flw, uint32_t exc_flw_rows,
+    const ragel_c_zw_edge *cond_first, uint32_t cond_first_len,
+    const uint32_t *cond_follow_start, const uint32_t *cond_follow_end, uint32_t cond_follow_npos,
+    const ragel_c_zw_edge *cond_follow_flat, uint32_t cond_follow_flat_len,
+    const ragel_c_zw_edge *cond_accept, uint32_t cond_accept_len
 );
 int ragel_c_prog_set_trie(
     ragel_c_prog *p, int which, uint8_t shift, const uint8_t *alpha_map,
@@ -324,24 +581,60 @@ int ragel_c_prog_add_prod(
     const ragel_c_dfa_eff *effects, uint32_t effects_len
 );
 
+void ragel_sd_step_raw_byte(
+    ragel_c_sd_state *sd,
+    const uint8_t *raw,
+    int32_t i,
+    uint8_t *norm_buf,
+    int32_t *norm_raw_from,
+    int32_t *norm_raw_to
+);
+void ragel_sd_step_one_and_sketch(
+    ragel_c_sd_state *sd,
+    ragel_c_scan_state *st,
+    const uint8_t *raw,
+    int32_t i,
+    uint8_t enable_sk,
+    uint8_t *norm_buf,
+    int32_t *norm_raw_from,
+    int32_t *norm_raw_to
+);
+void ragel_sd_finish(
+    ragel_c_sd_state *sd,
+    ragel_c_scan_state *st,
+    uint8_t enable_sk,
+    uint8_t *norm_buf,
+    int32_t *norm_raw_from,
+    int32_t *norm_raw_to
+);
+
 int32_t ragel_scan_raw_fast(
     const ragel_c_prog *prog,
-    const uint8_t *data,
     const uint8_t *role_lut,
-    ragel_c_scan_state *st,
-    uint32_t *freq256,
-    int64_t *head_roles6,
-    int64_t *tail_roles6,
-    int64_t *trans36,
-    uint8_t *win24_freq256,
-    uint64_t *flags16,
-    uint64_t *unf_flags16,
-    int32_t *slots128,
-    int32_t *regs128,
-    uint64_t *pend_exact_flags,
-    uint64_t *pend_exact_unf,
-    uint64_t *pend_suffix_flags,
-    uint64_t *pend_suffix_unf
+    const uint8_t *data,
+    ragel_c_cgo_scratch *cgo,
+    ragel_c_track_fixed *tf,
+    ragel_c_scratch_fixed *sf,
+    int64_t *roles48,
+    int32_t *chain_i32,
+    uint16_t *chain_u16,
+    uint8_t *chain_u8,
+    uint8_t *norm_buf,
+    int32_t *norm_span
+);
+
+void ragel_scan_raw_batch8_fast(
+    const ragel_c_prog *prog,
+    const uint8_t *role_lut,
+    int32_t count,
+    const uint8_t *d0, ragel_c_cgo_scratch *cgo0, ragel_c_track_fixed *tf0, ragel_c_scratch_fixed *sf0, int64_t *r0, int32_t *ci0, uint16_t *cu0, uint8_t *cb0, uint8_t *nb0, int32_t *ns0,
+    const uint8_t *d1, ragel_c_cgo_scratch *cgo1, ragel_c_track_fixed *tf1, ragel_c_scratch_fixed *sf1, int64_t *r1, int32_t *ci1, uint16_t *cu1, uint8_t *cb1, uint8_t *nb1, int32_t *ns1,
+    const uint8_t *d2, ragel_c_cgo_scratch *cgo2, ragel_c_track_fixed *tf2, ragel_c_scratch_fixed *sf2, int64_t *r2, int32_t *ci2, uint16_t *cu2, uint8_t *cb2, uint8_t *nb2, int32_t *ns2,
+    const uint8_t *d3, ragel_c_cgo_scratch *cgo3, ragel_c_track_fixed *tf3, ragel_c_scratch_fixed *sf3, int64_t *r3, int32_t *ci3, uint16_t *cu3, uint8_t *cb3, uint8_t *nb3, int32_t *ns3,
+    const uint8_t *d4, ragel_c_cgo_scratch *cgo4, ragel_c_track_fixed *tf4, ragel_c_scratch_fixed *sf4, int64_t *r4, int32_t *ci4, uint16_t *cu4, uint8_t *cb4, uint8_t *nb4, int32_t *ns4,
+    const uint8_t *d5, ragel_c_cgo_scratch *cgo5, ragel_c_track_fixed *tf5, ragel_c_scratch_fixed *sf5, int64_t *r5, int32_t *ci5, uint16_t *cu5, uint8_t *cb5, uint8_t *nb5, int32_t *ns5,
+    const uint8_t *d6, ragel_c_cgo_scratch *cgo6, ragel_c_track_fixed *tf6, ragel_c_scratch_fixed *sf6, int64_t *r6, int32_t *ci6, uint16_t *cu6, uint8_t *cb6, uint8_t *nb6, int32_t *ns6,
+    const uint8_t *d7, ragel_c_cgo_scratch *cgo7, ragel_c_track_fixed *tf7, ragel_c_scratch_fixed *sf7, int64_t *r7, int32_t *ci7, uint16_t *cu7, uint8_t *cb7, uint8_t *nb7, int32_t *ns7
 );
 
 #endif

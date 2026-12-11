@@ -262,8 +262,8 @@ func TestComputeBoundariesASCIIFastPath(t *testing.T) {
 		{'a'},
 		{'_'},
 		{'\n'},
-		{0x80},        // 非法 UTF-8 首字节
-		{0xC0, 0xAF},  // 非法 overlong
+		{0x80},       // 非法 UTF-8 首字节
+		{0xC0, 0xAF}, // 非法 overlong
 		[]byte("hello world\nfoo bar"),
 		[]byte("  \t\n\n  "),
 		[]byte("café résumé 日本語"),

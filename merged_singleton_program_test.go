@@ -129,7 +129,7 @@ func BenchmarkProgramMergedSingleton(b *testing.B) {
 			m := db.(*database).imageMVS()
 			corpus, _ := loadCorpus(b)
 			if len(corpus) != 1332 {
-				b.Fatal("full1332 corpus required")
+				b.Skipf("full1332 corpus required (got %d records); skipping merged-singleton runtime bench", len(corpus))
 			}
 			for _, name := range []string{"HTTP912", "Sparse16K", "DenseHTTP16K", "Zero16K", "Corpus1332"} {
 				b.Run(name, func(b *testing.B) {

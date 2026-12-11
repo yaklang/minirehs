@@ -31,14 +31,14 @@ type mvsAssertMergedNFA struct {
 	nword int
 	nsym  int
 
-	first      []uint64         // 无条件 first 位集并集 (每步注入)
-	condFirst  []guardedBits    // 条件 first (按 bpre 门控, 已平移到全局位置)
-	follow     [][]uint64       // 无条件后继 (跨成员无边)
-	condFollow [][]guardedBits  // 每位置的条件后继 (已平移, 按 bpre 门控)
-	lastAny    []uint64         // 命中位置并集 (任意处接受)
-	lastEnd    []uint64         // requireEnd 成员的命中位置并集 (仅末尾接受)
-	condAccept []guardedBits    // 条件接受 (按 bpost 门控, 已平移)
-	posPat     []int32          // 全局位置 -> 成员 idx (仅命中位置有效, 其余 -1)
+	first      []uint64        // 无条件 first 位集并集 (每步注入)
+	condFirst  []guardedBits   // 条件 first (按 bpre 门控, 已平移到全局位置)
+	follow     [][]uint64      // 无条件后继 (跨成员无边)
+	condFollow [][]guardedBits // 每位置的条件后继 (已平移, 按 bpre 门控)
+	lastAny    []uint64        // 命中位置并集 (任意处接受)
+	lastEnd    []uint64        // requireEnd 成员的命中位置并集 (仅末尾接受)
+	condAccept []guardedBits   // 条件接受 (按 bpost 门控, 已平移)
+	posPat     []int32         // 全局位置 -> 成员 idx (仅命中位置有效, 其余 -1)
 
 	// 字母表
 	asciiSym [128]int32
