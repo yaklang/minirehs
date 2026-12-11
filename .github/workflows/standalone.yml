@@ -1,0 +1,22 @@
+name: Standalone C compiler parity
+on:
+  push:
+    branches: [codex/phase2-c-toolchains]
+permissions:
+  contents: read
+jobs:
+  msvc:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test standalone release with cl and clang-cl
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%F in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath`) do set "VSROOT=%%F"
+          call "%VSROOT%\Common7\Tools\VsDevCmd.bat" -arch=x64
+          cl /nologo /std:c11 /O2 /I. /c native\mvscan\amalgamation\mvscan.c /Fomvscan-msvc.obj || exit /b 1
+          cl /nologo /std:c11 /O2 /I. exercise.c /Femsvc.exe || exit /b 1
+          msvc.exe || exit /b 1
+          clang-cl /nologo /std:c11 /O2 /I. /c native\mvscan\amalgamation\mvscan.c /Fomvscan-clang.obj || exit /b 1
+          clang-cl /nologo /std:c11 /O2 /I. exercise.c /Feclang.exe || exit /b 1
+          clang.exe || exit /b 1
