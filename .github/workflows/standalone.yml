@@ -1,0 +1,37 @@
+name: Instrument native C kernels
+on:
+  push:
+    branches: [codex/phase2-c-toolchains]
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      GOMAXPROCS: "4"
+      CGO_ENABLED: "1"
+      CGO_CFLAGS: "-O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all"
+      CGO_LDFLAGS: "-fsanitize=address,undefined"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.22.12'
+      - name: Build the native kernels with both sanitizers and an independent uninstrumented Go oracle
+        run: |
+          go test -tags minirehs_mvs -c -o sanitize.test .
+          ldd ./sanitize.test
+      - name: Check ISA parity, random inputs, malformed images and complete corpus
+        env:
+          MINIREHS_FULL_CORPUS: "1"
+          MINIREHS_EVIDENCE_DIR: evidence
+          UBSAN_OPTIONS: "halt_on_error=1:print_stacktrace=1"
+          ASAN_OPTIONS: "halt_on_error=1"
+        run: |
+          export LD_PRELOAD="$(gcc -print-file-name=libasan.so)"
+          ./sanitize.test -test.v -test.run '^Test(ProgramSystemCorpus|Phase2|Teddy|Fuzz|Rose|NativeBaseArena|Image.*(Malformed|Invalid|Reject|Matrix))' -test.timeout=30m
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sanitized-oracle
+          path: evidence/system-corpus-summary.json
