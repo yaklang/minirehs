@@ -88,23 +88,36 @@ def oracle():
 
 
 def checks():
+    # Preserve every independent result even if one build mode fails.
+    jobs = []
     for cgo in ("0","1"):
         opts = {"CGO_ENABLED": cgo, "MINIREHS_FULL_CORPUS": "0"}
-        for cmd in (["go","vet","./..."], ["go","test","-count=1","-timeout=50m","./..."]):
-            run(cmd,opts)
-    run(["go","test","-tags","minirehs_mvs_amalg,minirehs_mvs","-run","Test(MVSAmalgamation|Native|Phase2|ImageVersionSemanticMatrix|Teddy)","./..."])
+        jobs.append((f"vet-cgo{cgo}", ["go","vet","./..."],opts))
+        jobs.append((f"test-cgo{cgo}", ["go","test","-count=1","-timeout=50m","./..."],opts))
+    jobs.append(("amalgamation", ["go","test","-count=1","-tags","minirehs_mvs_amalg,minirehs_mvs",
+                                  "-timeout=50m","./..."], {"MINIREHS_FULL_CORPUS":"0"}))
     if platform.system() == "Linux":
-        run(["go","test","-race","-count=1","-timeout=60m","./..."],{"MINIREHS_FULL_CORPUS":"0"})
+        jobs.append(("race",["go","test","-race","-count=1","-timeout=60m","./..."],{"MINIREHS_FULL_CORPUS":"0"}))
         flags = "-O1 -g -fsanitize=undefined -fno-sanitize-recover=all"
         opts = {"CGO_CFLAGS": flags, "CGO_LDFLAGS":"-fsanitize=undefined",
-                  "MINIREHS_EVIDENCE_DIR":str(out/"sanitized"), "UBSAN_OPTIONS":"halt_on_error=1"}
-        run(["go","test","-asan","-count=1","-tags","minirehs_mvs","-run",
+                "MINIREHS_EVIDENCE_DIR":str(out/"sanitized"), "UBSAN_OPTIONS":"halt_on_error=1"}
+        jobs.append(("asan-ubsan",["go","test","-asan","-count=1","-tags","minirehs_mvs","-run",
              "^Test(ProgramSystemCorpus|Phase2|Teddy|Fuzz|Rose|NativeBaseArena|Image.*(Malformed|Invalid|Reject|Matrix))",
-             "-timeout=60m","."], opts)
+             "-timeout=60m","."], opts))
+    failures = []
+    for name, command, opts in jobs:
+        try:
+            run(command,opts,name+".txt")
+            print(name,"PASS",flush=True)
+        except subprocess.CalledProcessError:
+            failures.append(name)
+            print(name,"FAIL",flush=True)
+    if failures:
+        raise SystemExit("failed checks (see output directory): " + ", ".join(failures))
 
 
 if not args.binary:
     run(["go","test","-c","-tags","minirehs_mvs","-o",str(binary),"."])
-for label, action in (("checks",checks),("oracle",oracle),("memory",memory),("speed",bench)):
+for label, action in (("oracle",oracle),("memory",memory),("speed",bench),("checks",checks)):
     if args.suite in ("all",label):
         action()
