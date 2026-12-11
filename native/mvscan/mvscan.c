@@ -159,6 +159,8 @@ typedef struct {
     uint64_t *lastAny;         /* [nword] */
     uint64_t *lastEnd;         /* [nword] */
     uint64_t *follow;          /* [npos*nword] */
+    uint32_t *followOff;       /* CSR row offsets, NULL for dense follow. */
+    uint8_t *followCol;        /* word index for each retained word */
     uint64_t *reach;           /* [nsym*nword] */
 
     int32_t *cuts;             /* [nsym+1] */
@@ -212,6 +214,13 @@ typedef struct {
     int32_t *dfaNext;    /* [nstates*256] 转移表: next[state*256 + byte] (-1=死) */
     uint8_t *dfaAccept;  /* [nstates] 接受状态标记 */
 } mvs_nfa;
+
+static inline void sparse_follow_or(const mvs_nfa *a, int p, uint64_t *cand) {
+    for (uint32_t k = a->followOff[p]; k < a->followOff[p+1]; k++)
+        cand[a->followCol[k]] |= a->follow[k];
+}
+
+
 
 struct mvscan_db {
     int32_t  npat;
@@ -565,9 +574,11 @@ static int nfa_find_loc_mw(const mvs_nfa *a, const uint8_t *data, size_t len,
                 for (uint64_t pw = prev[w]; pw; pw &= pw - 1) {
                     int p = (w << 6) + mvs_ctz64(pw);
                     int32_t start = prevStart[p];
-                    const uint64_t *fp = a->follow + (size_t)p * nw;
-                    for (int fw = 0; fw < nw; fw++) {
-                        for (uint64_t fb = fp[fw]; fb; fb &= fb - 1) {
+                    size_t begin = (size_t)p * nw, end = begin + nw;
+                    if (a->followOff) { begin = a->followOff[p]; end = a->followOff[p+1]; }
+                    for (size_t k = begin; k < end; k++) {
+                        int fw = a->followOff ? a->followCol[k] : (int)(k-begin);
+                        for (uint64_t fb = a->follow[k]; fb; fb &= fb - 1) {
                             int q = (fw << 6) + mvs_ctz64(fb);
                             uint64_t bit = UINT64_C(1) << (q & 63);
                             if (!(cand[fw] & bit) || start < candStart[q]) {
@@ -900,7 +911,8 @@ static int nfa_run_assert_mw(const mvs_nfa *a, const uint8_t *data, size_t len,
             while (pw) {
                 int p = (w << 6) + mvs_ctz64(pw);
                 pw &= pw - 1;
-                row_or_v(cand, a->follow + (size_t)p * nword, nword);
+                if (a->followOff) sparse_follow_or(a, p, cand);
+                    else row_or_v(cand, a->follow + (size_t)p * nword, nword);
             }
         }
         /* condFollow: 对有 condFollow 条目的活跃位置展开 (扁平三元组, bits 为 [nword]). */
@@ -992,7 +1004,8 @@ static int nfa_run_assert_mw_online(const mvs_nfa *a, const uint8_t *data, size_
                 while (pw) {
                     int p = (w << 6) + mvs_ctz64(pw);
                     pw &= pw - 1;
-                    row_or_v(cand, a->follow + (size_t)p * nword, nword);
+                    if (a->followOff) sparse_follow_or(a, p, cand);
+                    else row_or_v(cand, a->follow + (size_t)p * nword, nword);
                 }
             }
         }
@@ -1183,7 +1196,7 @@ static int unit_size_mul(size_t a, size_t b, size_t *out) {
     return 1;
 }
 
-static int parse_unit(const uint8_t *blob, size_t blobLen, size_t off, size_t unitLen, mvs_nfa *out) {
+static int parse_unit(const uint8_t *blob, size_t blobLen, size_t off, size_t unitLen, int sparse, mvs_nfa *out) {
     memset(out, 0, sizeof(*out));
     if (off > blobLen || unitLen > blobLen - off || unitLen < 16) return -1;
     const uint8_t *p = blob + off;
@@ -1210,7 +1223,22 @@ static int parse_unit(const uint8_t *blob, size_t blobLen, size_t off, size_t un
         !unit_size_add(u64Bytes, i32Bytes, &arenaBytes) ||
         !unit_size_add(16, arenaBytes, &need) || need > unitLen) return -1;
 
+    /* The wire format stays dense. Choose CSR only if its values, offsets
+     * and column indices together cost less than the original words. */
+    blobLen = off + unitLen;
+    size_t cells = (size_t)npos*nword, stored = cells, packedBytes = 0;
     size_t cur = off + 16;
+    if (sparse && nword > 1 && nword <= 256 && cells <= UINT32_MAX) {
+        const uint8_t *fp = blob + cur + (size_t)4*nword*8;
+        size_t nonzero = 0;
+        for (size_t k = 0; k < cells; k++) nonzero += le_u64(fp + 8*k) != 0;
+        size_t indexBytes = ((size_t)npos+1)*4 + nonzero;
+        if (indexBytes < (cells-nonzero)*8) {
+            stored = nonzero; packedBytes = indexBytes;
+            u64Bytes -= (cells-stored)*8;
+            arenaBytes = u64Bytes + i32Bytes + packedBytes;
+        }
+    }
     out->baseArena = malloc(arenaBytes);
     if (!out->baseArena) return -1;
     /* malloc aligns the u64 area; all i32 tables follow its multiple-of-eight
@@ -1220,12 +1248,16 @@ static int parse_unit(const uint8_t *blob, size_t blobLen, size_t off, size_t un
     out->firstAnchored = words; words += nword;
     out->lastAny = words; words += nword;
     out->lastEnd = words; words += nword;
-    out->follow = words; words += (size_t)npos * nword;
+    out->follow = words; words += stored;
     out->reach = words;
     int32_t *ints = (int32_t *)((uint8_t *)out->baseArena + u64Bytes);
     out->cuts = ints; ints += (size_t)nsym + 1;
     out->asciiSym = ints; ints += 128;
     out->posPat = ints;
+    if (packedBytes) {
+        out->followOff = (uint32_t *)(ints+npos);
+        out->followCol = (uint8_t *)(out->followOff + (size_t)npos+1);
+    }
 
 #define MVS_RD_U64(dst, count)                                     \
     do {                                                           \
@@ -1244,7 +1276,21 @@ static int parse_unit(const uint8_t *blob, size_t blobLen, size_t off, size_t un
     MVS_RD_U64(out->firstAnchored, nword);
     MVS_RD_U64(out->lastAny, nword);
     MVS_RD_U64(out->lastEnd, nword);
-    MVS_RD_U64(out->follow, (size_t)npos * nword);
+    if (out->followOff) {
+        uint32_t k = 0;
+        for (int pidx = 0; pidx < npos; pidx++) {
+            out->followOff[pidx] = k;
+            for (int w = 0; w < nword; w++, cur+=8) {
+                uint64_t word = le_u64(blob+cur);
+                if (!word) continue;
+                out->followCol[k] = (uint8_t)w;
+                out->follow[k++] = word;
+            }
+        }
+        out->followOff[npos] = k;
+    } else {
+        MVS_RD_U64(out->follow, cells);
+    }
     MVS_RD_U64(out->reach, (size_t)nsym * nword);
     MVS_RD_I32(out->cuts, nsym + 1);
     MVS_RD_I32(out->asciiSym, 128);
@@ -1252,6 +1298,12 @@ static int parse_unit(const uint8_t *blob, size_t blobLen, size_t off, size_t un
 
 #undef MVS_RD_U64
 #undef MVS_RD_I32
+
+    for (int b = 0; b < 128; b++)
+        if ((uint32_t)out->asciiSym[b] >= (uint32_t)nsym) return -1;
+    if (out->cuts[0] != 0 || out->cuts[nsym] != 0x110000) return -1;
+    for (int sym = 0; sym < nsym; sym++)
+        if (out->cuts[sym] >= out->cuts[sym+1]) return -1;
 
     /* LimEx 多字扩展 (v3, flags bit3): chainTarget[nword], excMask[nword],
      * excFollow[npos*nword]. 仅 merged unit 写入。 */
@@ -1459,7 +1511,7 @@ static void free_unit(mvs_nfa *u) {
 
 /* db 头布局 (LE): magic[4]="MVS1", u32 version, u32 npat, i32 mergedUnit, u32 nUnits;
  *   i32[npat] slotUnit; u32[nUnits] unitOff; u32[nUnits] unitLen; units... */
-MVSCAN_API mvscan_db *mvscan_db_open(const uint8_t *blob, size_t len) {
+static mvscan_db *mvscan_db_open_layout(const uint8_t *blob, size_t len, int sparse) {
     if (!blob || len < 20) return NULL;
     if (blob[0] != 'M' || blob[1] != 'V' || blob[2] != 'S' || blob[3] != '1') return NULL;
     uint32_t version = le_u32(blob + 4);
@@ -1496,13 +1548,17 @@ MVSCAN_API mvscan_db *mvscan_db_open(const uint8_t *blob, size_t len) {
         uint32_t uoff = le_u32(offTab + (size_t)i * 4);
         uint32_t ulen = le_u32(lenTab + (size_t)i * 4);
         if ((size_t)uoff > len || (size_t)ulen > len - (size_t)uoff ||
-            parse_unit(blob, len, uoff, ulen, &db->units[i]) != 0) {
+            parse_unit(blob, len, uoff, ulen, sparse, &db->units[i]) != 0) {
             mvscan_db_close(db);
             return NULL;
         }
         if (version == 3 && db->units[i].hasDFA) db->units[i].hasDFA = 2;
     }
     return db;
+}
+
+MVSCAN_API mvscan_db *mvscan_db_open(const uint8_t *blob, size_t len) {
+    return mvscan_db_open_layout(blob, len, 1);
 }
 
 MVSCAN_API void mvscan_db_close(mvscan_db *db) {
@@ -1960,7 +2016,8 @@ MVSCAN_API int32_t mvscan_db_combined_scan(const mvscan_db *db,
                     while (pw) {
                         int p = (w << 6) + mvs_ctz64(pw);
                         pw &= pw - 1;
-                        row_or_v(mCand, mu->follow + (size_t)p * mw, mw);
+                        if (mu->followOff) sparse_follow_or(mu, p, mCand);
+                    else row_or_v(mCand, mu->follow + (size_t)p * mw, mw);
                     }
                 }
             }
@@ -2304,3 +2361,9 @@ MVSCAN_API void mvscan_db_nfa_exists_assert_many(const mvscan_db *db,
         out[i] = r;
     }
 }
+
+#define MREHS_API static
+#include "../teddy.c"
+#undef MREHS_API
+#include "mvscan_trigger.h"
+#include "mvscan_trigger.inc"

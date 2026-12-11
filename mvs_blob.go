@@ -84,6 +84,9 @@ type mvsUnit struct {
 // unitFromNFA 把一条 per-pattern NFA 转为 unit. reportedIdx 填入命中位置的 posPat
 // (存在性执行不使用 posPat, 仅为统一结构/可观测).
 func unitFromNFA(nfa *mvsNFA, reportedIdx int, hasLiterals bool) mvsUnit {
+	if nfa.packed != nil {
+		nfa = nfa.materialize()
+	}
 	zero := make([]uint64, nfa.nword)
 	u := mvsUnit{
 		npos:        nfa.npos,

@@ -69,3 +69,11 @@ func (k *mvsKernel) mergedScanErr(data []byte, sc *scratch) ([]int, error) {
 func (k *mvsKernel) combinedScanErr(data []byte, assertIdxs []int32, keepBound bool, sc *scratch) ([]int, []int, error) {
 	return nil, nil, &nativeExecutionError{stage: "combined", index: -1, code: -1}
 }
+
+type triggerPlan struct{ always []int }
+type triggerScratch struct{}
+
+func (*mvsDB) buildTriggerPlan() {}
+func (*mvsDB) scanNativeTriggers([]byte, *scratch, MatchHandler) (bool, bool, error) {
+	return false, false, nil
+}

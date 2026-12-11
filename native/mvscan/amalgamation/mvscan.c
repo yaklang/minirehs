@@ -173,6 +173,8 @@ typedef struct {
     uint64_t *lastAny;         /* [nword] */
     uint64_t *lastEnd;         /* [nword] */
     uint64_t *follow;          /* [npos*nword] */
+    uint32_t *followOff;       /* CSR row offsets, NULL for dense follow. */
+    uint8_t *followCol;        /* word index for each retained word */
     uint64_t *reach;           /* [nsym*nword] */
 
     int32_t *cuts;             /* [nsym+1] */
@@ -226,6 +228,13 @@ typedef struct {
     int32_t *dfaNext;    /* [nstates*256] 转移表: next[state*256 + byte] (-1=死) */
     uint8_t *dfaAccept;  /* [nstates] 接受状态标记 */
 } mvs_nfa;
+
+static inline void sparse_follow_or(const mvs_nfa *a, int p, uint64_t *cand) {
+    for (uint32_t k = a->followOff[p]; k < a->followOff[p+1]; k++)
+        cand[a->followCol[k]] |= a->follow[k];
+}
+
+
 
 struct mvscan_db {
     int32_t  npat;
@@ -488,7 +497,8 @@ static int NFA_RUN_NAME(const mvs_nfa *a, const uint8_t *data, size_t len, int m
                 while (pw) {
                     int p = (w << 6) + mvs_ctz64(pw);
                     pw &= pw - 1;
-                    ROW_OR(cand, a->follow + (size_t)p * nword, nword);
+                    if (a->followOff) sparse_follow_or(a, p, cand);
+                    else ROW_OR(cand, a->follow + (size_t)p * nword, nword);
                 }
             }
         }
@@ -622,7 +632,8 @@ static int NFA_RUN_NAME(const mvs_nfa *a, const uint8_t *data, size_t len, int m
                 while (pw) {
                     int p = (w << 6) + mvs_ctz64(pw);
                     pw &= pw - 1;
-                    ROW_OR(cand, a->follow + (size_t)p * nword, nword);
+                    if (a->followOff) sparse_follow_or(a, p, cand);
+                    else ROW_OR(cand, a->follow + (size_t)p * nword, nword);
                 }
             }
         }
@@ -823,9 +834,11 @@ static int nfa_find_loc_mw(const mvs_nfa *a, const uint8_t *data, size_t len,
                 for (uint64_t pw = prev[w]; pw; pw &= pw - 1) {
                     int p = (w << 6) + mvs_ctz64(pw);
                     int32_t start = prevStart[p];
-                    const uint64_t *fp = a->follow + (size_t)p * nw;
-                    for (int fw = 0; fw < nw; fw++) {
-                        for (uint64_t fb = fp[fw]; fb; fb &= fb - 1) {
+                    size_t begin = (size_t)p * nw, end = begin + nw;
+                    if (a->followOff) { begin = a->followOff[p]; end = a->followOff[p+1]; }
+                    for (size_t k = begin; k < end; k++) {
+                        int fw = a->followOff ? a->followCol[k] : (int)(k-begin);
+                        for (uint64_t fb = a->follow[k]; fb; fb &= fb - 1) {
                             int q = (fw << 6) + mvs_ctz64(fb);
                             uint64_t bit = UINT64_C(1) << (q & 63);
                             if (!(cand[fw] & bit) || start < candStart[q]) {
@@ -1158,7 +1171,8 @@ static int nfa_run_assert_mw(const mvs_nfa *a, const uint8_t *data, size_t len,
             while (pw) {
                 int p = (w << 6) + mvs_ctz64(pw);
                 pw &= pw - 1;
-                row_or_v(cand, a->follow + (size_t)p * nword, nword);
+                if (a->followOff) sparse_follow_or(a, p, cand);
+                    else row_or_v(cand, a->follow + (size_t)p * nword, nword);
             }
         }
         /* condFollow: 对有 condFollow 条目的活跃位置展开 (扁平三元组, bits 为 [nword]). */
@@ -1250,7 +1264,8 @@ static int nfa_run_assert_mw_online(const mvs_nfa *a, const uint8_t *data, size_
                 while (pw) {
                     int p = (w << 6) + mvs_ctz64(pw);
                     pw &= pw - 1;
-                    row_or_v(cand, a->follow + (size_t)p * nword, nword);
+                    if (a->followOff) sparse_follow_or(a, p, cand);
+                    else row_or_v(cand, a->follow + (size_t)p * nword, nword);
                 }
             }
         }
@@ -1367,7 +1382,8 @@ static int NFA_RUN_ANCHORED_NAME(const mvs_nfa *a, const uint8_t *data, size_t l
                 while (pw) {
                     int p = (w << 6) + mvs_ctz64(pw);
                     pw &= pw - 1;
-                    ROW_OR(cand, a->follow + (size_t)p * nword, nword);
+                    if (a->followOff) sparse_follow_or(a, p, cand);
+                    else ROW_OR(cand, a->follow + (size_t)p * nword, nword);
                 }
             }
         }
@@ -1490,7 +1506,8 @@ static int NFA_RUN_ANCHORED_NAME(const mvs_nfa *a, const uint8_t *data, size_t l
                 while (pw) {
                     int p = (w << 6) + mvs_ctz64(pw);
                     pw &= pw - 1;
-                    ROW_OR(cand, a->follow + (size_t)p * nword, nword);
+                    if (a->followOff) sparse_follow_or(a, p, cand);
+                    else ROW_OR(cand, a->follow + (size_t)p * nword, nword);
                 }
             }
         }
@@ -1659,7 +1676,7 @@ static int unit_size_mul(size_t a, size_t b, size_t *out) {
     return 1;
 }
 
-static int parse_unit(const uint8_t *blob, size_t blobLen, size_t off, size_t unitLen, mvs_nfa *out) {
+static int parse_unit(const uint8_t *blob, size_t blobLen, size_t off, size_t unitLen, int sparse, mvs_nfa *out) {
     memset(out, 0, sizeof(*out));
     if (off > blobLen || unitLen > blobLen - off || unitLen < 16) return -1;
     const uint8_t *p = blob + off;
@@ -1686,7 +1703,22 @@ static int parse_unit(const uint8_t *blob, size_t blobLen, size_t off, size_t un
         !unit_size_add(u64Bytes, i32Bytes, &arenaBytes) ||
         !unit_size_add(16, arenaBytes, &need) || need > unitLen) return -1;
 
+    /* The wire format stays dense. Choose CSR only if its values, offsets
+     * and column indices together cost less than the original words. */
+    blobLen = off + unitLen;
+    size_t cells = (size_t)npos*nword, stored = cells, packedBytes = 0;
     size_t cur = off + 16;
+    if (sparse && nword > 1 && nword <= 256 && cells <= UINT32_MAX) {
+        const uint8_t *fp = blob + cur + (size_t)4*nword*8;
+        size_t nonzero = 0;
+        for (size_t k = 0; k < cells; k++) nonzero += le_u64(fp + 8*k) != 0;
+        size_t indexBytes = ((size_t)npos+1)*4 + nonzero;
+        if (indexBytes < (cells-nonzero)*8) {
+            stored = nonzero; packedBytes = indexBytes;
+            u64Bytes -= (cells-stored)*8;
+            arenaBytes = u64Bytes + i32Bytes + packedBytes;
+        }
+    }
     out->baseArena = malloc(arenaBytes);
     if (!out->baseArena) return -1;
     /* malloc aligns the u64 area; all i32 tables follow its multiple-of-eight
@@ -1696,12 +1728,16 @@ static int parse_unit(const uint8_t *blob, size_t blobLen, size_t off, size_t un
     out->firstAnchored = words; words += nword;
     out->lastAny = words; words += nword;
     out->lastEnd = words; words += nword;
-    out->follow = words; words += (size_t)npos * nword;
+    out->follow = words; words += stored;
     out->reach = words;
     int32_t *ints = (int32_t *)((uint8_t *)out->baseArena + u64Bytes);
     out->cuts = ints; ints += (size_t)nsym + 1;
     out->asciiSym = ints; ints += 128;
     out->posPat = ints;
+    if (packedBytes) {
+        out->followOff = (uint32_t *)(ints+npos);
+        out->followCol = (uint8_t *)(out->followOff + (size_t)npos+1);
+    }
 
 #define MVS_RD_U64(dst, count)                                     \
     do {                                                           \
@@ -1720,7 +1756,21 @@ static int parse_unit(const uint8_t *blob, size_t blobLen, size_t off, size_t un
     MVS_RD_U64(out->firstAnchored, nword);
     MVS_RD_U64(out->lastAny, nword);
     MVS_RD_U64(out->lastEnd, nword);
-    MVS_RD_U64(out->follow, (size_t)npos * nword);
+    if (out->followOff) {
+        uint32_t k = 0;
+        for (int pidx = 0; pidx < npos; pidx++) {
+            out->followOff[pidx] = k;
+            for (int w = 0; w < nword; w++, cur+=8) {
+                uint64_t word = le_u64(blob+cur);
+                if (!word) continue;
+                out->followCol[k] = (uint8_t)w;
+                out->follow[k++] = word;
+            }
+        }
+        out->followOff[npos] = k;
+    } else {
+        MVS_RD_U64(out->follow, cells);
+    }
     MVS_RD_U64(out->reach, (size_t)nsym * nword);
     MVS_RD_I32(out->cuts, nsym + 1);
     MVS_RD_I32(out->asciiSym, 128);
@@ -1728,6 +1778,12 @@ static int parse_unit(const uint8_t *blob, size_t blobLen, size_t off, size_t un
 
 #undef MVS_RD_U64
 #undef MVS_RD_I32
+
+    for (int b = 0; b < 128; b++)
+        if ((uint32_t)out->asciiSym[b] >= (uint32_t)nsym) return -1;
+    if (out->cuts[0] != 0 || out->cuts[nsym] != 0x110000) return -1;
+    for (int sym = 0; sym < nsym; sym++)
+        if (out->cuts[sym] >= out->cuts[sym+1]) return -1;
 
     /* LimEx 多字扩展 (v3, flags bit3): chainTarget[nword], excMask[nword],
      * excFollow[npos*nword]. 仅 merged unit 写入。 */
@@ -1935,7 +1991,7 @@ static void free_unit(mvs_nfa *u) {
 
 /* db 头布局 (LE): magic[4]="MVS1", u32 version, u32 npat, i32 mergedUnit, u32 nUnits;
  *   i32[npat] slotUnit; u32[nUnits] unitOff; u32[nUnits] unitLen; units... */
-MVSCAN_API mvscan_db *mvscan_db_open(const uint8_t *blob, size_t len) {
+static mvscan_db *mvscan_db_open_layout(const uint8_t *blob, size_t len, int sparse) {
     if (!blob || len < 20) return NULL;
     if (blob[0] != 'M' || blob[1] != 'V' || blob[2] != 'S' || blob[3] != '1') return NULL;
     uint32_t version = le_u32(blob + 4);
@@ -1972,13 +2028,17 @@ MVSCAN_API mvscan_db *mvscan_db_open(const uint8_t *blob, size_t len) {
         uint32_t uoff = le_u32(offTab + (size_t)i * 4);
         uint32_t ulen = le_u32(lenTab + (size_t)i * 4);
         if ((size_t)uoff > len || (size_t)ulen > len - (size_t)uoff ||
-            parse_unit(blob, len, uoff, ulen, &db->units[i]) != 0) {
+            parse_unit(blob, len, uoff, ulen, sparse, &db->units[i]) != 0) {
             mvscan_db_close(db);
             return NULL;
         }
         if (version == 3 && db->units[i].hasDFA) db->units[i].hasDFA = 2;
     }
     return db;
+}
+
+MVSCAN_API mvscan_db *mvscan_db_open(const uint8_t *blob, size_t len) {
+    return mvscan_db_open_layout(blob, len, 1);
 }
 
 MVSCAN_API void mvscan_db_close(mvscan_db *db) {
@@ -2436,7 +2496,8 @@ MVSCAN_API int32_t mvscan_db_combined_scan(const mvscan_db *db,
                     while (pw) {
                         int p = (w << 6) + mvs_ctz64(pw);
                         pw &= pw - 1;
-                        row_or_v(mCand, mu->follow + (size_t)p * mw, mw);
+                        if (mu->followOff) sparse_follow_or(mu, p, mCand);
+                    else row_or_v(mCand, mu->follow + (size_t)p * mw, mw);
                     }
                 }
             }
@@ -2779,4 +2840,1046 @@ MVSCAN_API void mvscan_db_nfa_exists_assert_many(const mvscan_db *db,
         }
         out[i] = r;
     }
+}
+
+#define MREHS_API static
+#ifndef MREHS_API
+#define MREHS_API
+#endif
+
+/*
+ * teddy.c - minirehs 自带的 SIMD 多字面量预过滤内核 (零外部依赖).
+ *
+ * 两套互补的字面量扫描器, 由 mrehs_pf_scan 在运行期择优分发, 输出契约一致 (end, litID):
+ *
+ *  1) Teddy (主力, 见 build_teddy / teddy_scan_*): 真正的 Teddy 指纹算法. 取每条字面量
+ *     前 M 个字节 (M=min(最短字面量, 4), 要求 >=2) 作"指纹", 把字面量分到 8 个桶, 用 PSHUFB
+ *     (x86 SSSE3) / TBL (arm64 NEON) 对每 16 字节窗口的 lo/hi nibble 做并行成员查表, 一次
+ *     得到 16 个起始位置各自"可能命中的桶位图". 仅在位图非零处做 ASCII 无关大小写的精确确认
+ *     (confirm) 并产出命中. 跨块用"重叠非对齐读"取 M 个偏移向量按位与 (规避跨 lane 移位的进位易错点),
+ *     正确性等价于标量逐位置查表.
+ *
+ *  2) Aho-Corasick + shufti (回退, 见 mrehs_pf_scan 的 ac 分支): 当 Teddy 不适用 (存在长度 1
+ *     的字面量, M<2) 时使用. 复用 Go 侧构建的 AC 转移表, 根状态用 shufti 风格 SIMD 跳过.
+ *
+ * 跨架构: x86_64 走 SSE2 基线 + 运行期探测 SSSE3 (pshufb); arm64 走 NEON; 其它架构走标量孪生.
+ * 各分支用 #if defined 架构宏自我隔离, 任意架构都能编译. 标量孪生 (teddy_scan_scalar /
+ * skip_to_active 标量尾) 既是非 SIMD 架构的实现, 也是 SIMD 路径的差分参照.
+ *
+ * 正确性: 预过滤只产出候选 (允许假阳, 绝无假阴), 真伪由 Go 侧完整正则验证判定. Teddy 的指纹
+ * 过滤是保守的 (匹配指纹才确认), 扫描时只折叠 ASCII A-Z 且 confirm 精确比对, 故与先小写
+ * 整份输入再扫描的 AC 产出同一命中集合，同时避免为每个并发正文分配等长副本.
+ *
+ * 关键词: minirehs, prefilter, Teddy, fingerprint, SIMD, shufti, PSHUFB, NEON, Aho-Corasick
+ */
+
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
+#include <stdint.h>
+#include <stddef.h>
+#include <stdlib.h>
+#include <string.h>
+
+#if defined(__x86_64__) || defined(_M_X64)
+#include <emmintrin.h> /* SSE2 */
+#define MREHS_X86 1
+#if defined(__GNUC__) || defined(__clang__) || defined(_MSC_VER)
+#include <immintrin.h> /* SSSE3 intrinsics (pshufb) */
+#define MREHS_X86_SSSE3 1
+#endif
+#elif defined(__aarch64__) || defined(_M_ARM64)
+#include <arm_neon.h>
+#define MREHS_ARM64 1
+#endif
+
+#define TEDDY_PLANES 2  /* 2 个 8-bit 桶平面 = 16 个桶: 仅占 12 个 NEON/XMM 寄存器, 零栈溢出! */
+#define TEDDY_BUCKETS (TEDDY_PLANES * 8)
+#define TEDDY_MAXM 4    /* 指纹最大长度 */
+#define TEDDY_PREFIX2_WORDS 1024 /* 65536 个双字节前缀的精确位图 (8 KiB) */
+
+typedef struct mrehs_pf {
+    int32_t  *next;     /* AC: numStates * 256 转移表 */
+    int32_t  *outOff;   /* AC: numStates + 1 输出偏移 */
+    int32_t  *outFlat;  /* AC: 压平的命中 litID 列表 */
+    int32_t   numStates;
+    int32_t   numLit;
+    int32_t   numLitWords;
+
+    /* shufti 根跳过表 (AC 回退用). */
+    uint8_t   loMask[16];
+    uint8_t   hiMask[16];
+    uint8_t   active[256];
+
+    /* ---- Teddy ---- */
+    int32_t   useTeddy;       /* 1 表示扫描走 Teddy, 否则走 AC */
+    int32_t   avx2;         /* Immutable ISA selection, made when building the dictionary. */
+    int32_t   teddyM;         /* 指纹长度 1..4 */
+    uint8_t   tLo[TEDDY_PLANES][TEDDY_MAXM][16]; /* tLo[pl][m][nibble] = 平面 pl 第 m 指纹字节低半字节桶位图 */
+    uint8_t   tHi[TEDDY_PLANES][TEDDY_MAXM][16];
+    /*
+     * nibble 指纹允许假阳。低熵输入 (如连续 'a') 可能让每个 lane 都进入
+     * teddy_confirm，即使没有任何字面量以 "aa" 开头。这个精确双字节前缀位图
+     * 在 confirm 前排除该退化路径；Teddy 仅在最短字面量 >=2 时启用，因此真
+     * 命中的前两个字节必在位图中，过滤不会产生假阴。
+     */
+    uint64_t  prefix2[TEDDY_PREFIX2_WORDS];
+    uint64_t  prefix3[TEDDY_PREFIX2_WORDS];
+    uint8_t  *litBytes;       /* 拼接的字面量字节 (已小写) */
+    int32_t  *litOff;         /* numLit+1 偏移; 第 j 条 = litBytes[litOff[j]..litOff[j+1]) */
+    int32_t   bkOff[TEDDY_BUCKETS + 1]; /* 桶 -> bkLit 区间 */
+    int32_t  *bkLit;          /* 按桶分组的字面量 id (长度 numLit) */
+    /* Large rule sets need more selective confirmation than eight buckets.
+     * Group literals by a hash of their first min(length,16) folded bytes;
+     * collisions still pass through the complete exact comparison below. */
+    uint64_t *confirmKeys;
+    int32_t  *confirmHeads;   /* 0 = empty, otherwise litID + 1 */
+    int32_t  *confirmNext;
+    uint32_t  confirmMask;
+    uint32_t  confirmLengths;
+    uint32_t *prefixLengths; /* 1024 hashed two-byte prefixes, one length mask each */
+} mrehs_pf;
+
+#if defined(_MSC_VER) && !defined(__clang__)
+#define TEDDY_TARGET(isa) __declspec(noinline)
+static inline int teddy_ctz32(uint32_t v) { unsigned long n; _BitScanForward(&n,v); return (int)n; }
+static inline int teddy_ctz64(uint64_t v) { unsigned long n; _BitScanForward64(&n,v); return (int)n; }
+#else
+#define TEDDY_TARGET(isa) __attribute__((target(isa)))
+#define teddy_ctz32(v) __builtin_ctz(v)
+#define teddy_ctz64(v) __builtin_ctzll(v)
+#endif
+static inline uint8_t ascii_lower_byte(uint8_t c) {
+    if (c >= (uint8_t)'A' && c <= (uint8_t)'Z') return (uint8_t)(c + ('a' - 'A'));
+    return c;
+}
+
+static inline int ascii_equal_lower(const uint8_t *data, const uint8_t *lower, size_t len) {
+    for (size_t i = 0; i < len; i++) {
+        if (ascii_lower_byte(data[i]) != lower[i]) return 0;
+    }
+    return 1;
+}
+
+#if defined(MREHS_X86_SSSE3)
+TEDDY_TARGET("ssse3")
+static inline __m128i ascii_lower_ssse3(__m128i v) {
+    __m128i afterA = _mm_cmpgt_epi8(v, _mm_set1_epi8('A' - 1));
+    __m128i beforeZ = _mm_cmpgt_epi8(_mm_set1_epi8('Z' + 1), v);
+    __m128i upper = _mm_and_si128(afterA, beforeZ);
+    return _mm_or_si128(v, _mm_and_si128(upper, _mm_set1_epi8(0x20)));
+}
+#endif
+
+#if defined(MREHS_ARM64)
+static inline uint8x16_t ascii_lower_neon(uint8x16_t v) {
+    uint8x16_t upper = vandq_u8(vcgeq_u8(v, vdupq_n_u8('A')),
+                                vcleq_u8(v, vdupq_n_u8('Z')));
+    return vorrq_u8(v, vandq_u8(upper, vdupq_n_u8(0x20)));
+}
+#endif
+
+/* ---- AC 回退的 shufti 根跳过表 ---- */
+static void build_shufti(mrehs_pf *pf) {
+    memset(pf->loMask, 0, sizeof(pf->loMask));
+    memset(pf->hiMask, 0, sizeof(pf->hiMask));
+    memset(pf->active, 0, sizeof(pf->active));
+    int bucket = 0;
+    for (int c = 0; c < 256; c++) {
+        if (pf->next[c] != 0) {
+            pf->active[c] = 1;
+            uint8_t bit = (uint8_t)(1u << (bucket & 7));
+            pf->loMask[c & 0xf] |= bit;
+            pf->hiMask[(c >> 4) & 0xf] |= bit;
+            bucket++;
+        }
+    }
+}
+
+static inline uint64_t confirm_hash_byte(uint64_t h, uint8_t c) {
+    return (h ^ c) * 1099511628211ull;
+}
+
+static inline uint64_t confirm_key(uint64_t h, unsigned length) {
+    return h ^ ((uint64_t)length * 0x9e3779b97f4a7c15ull);
+}
+
+static inline uint32_t confirm_slot(uint64_t key, uint32_t mask) {
+    return (uint32_t)(key ^ (key >> 32)) & mask;
+}
+
+static inline unsigned prefix_length_slot(uint8_t a, uint8_t b) {
+    return ((unsigned)a * 131u + (unsigned)b) & 1023u;
+}
+
+static void build_confirm_index(mrehs_pf *pf, int filterLengths) {
+    if (pf->numLit <= 256 || pf->numLit > (1 << 28)) return;
+    uint32_t size = 1;
+    while (size < (uint32_t)pf->numLit * 2u) size <<= 1;
+    pf->confirmKeys = (uint64_t *)calloc(size, sizeof(uint64_t));
+    pf->confirmHeads = (int32_t *)calloc(size, sizeof(int32_t));
+    pf->confirmNext = (int32_t *)calloc((size_t)pf->numLit, sizeof(int32_t));
+    if (!pf->confirmKeys || !pf->confirmHeads || !pf->confirmNext) {
+        free(pf->confirmKeys); free(pf->confirmHeads); free(pf->confirmNext);
+        pf->confirmKeys = NULL; pf->confirmHeads = NULL; pf->confirmNext = NULL;
+        return; /* Keep the exact bucket-based confirmation on allocation failure. */
+    }
+    pf->confirmMask = size - 1;
+    if (filterLengths) pf->prefixLengths = (uint32_t *)calloc(1024, sizeof(uint32_t));
+    for (int32_t j = 0; j < pf->numLit; j++) {
+        int32_t off = pf->litOff[j], length = pf->litOff[j + 1] - off;
+        if (length > 16) length = 16;
+        uint64_t hash = 14695981039346656037ull;
+        for (int32_t k = 0; k < length; k++) hash = confirm_hash_byte(hash, pf->litBytes[off + k]);
+        uint64_t key = confirm_key(hash, (unsigned)length);
+        uint32_t slot = confirm_slot(key, pf->confirmMask);
+        while (pf->confirmHeads[slot] && pf->confirmKeys[slot] != key)
+            slot = (slot + 1) & pf->confirmMask;
+        pf->confirmKeys[slot] = key;
+        pf->confirmNext[j] = pf->confirmHeads[slot];
+        pf->confirmHeads[slot] = j + 1;
+        pf->confirmLengths |= 1u << length;
+        if (pf->prefixLengths)
+            pf->prefixLengths[prefix_length_slot(pf->litBytes[off], pf->litBytes[off + 1])] |= 1u << length;
+    }
+}
+
+/* ---- Teddy 构建 ---- */
+/* 入参: litFlat 拼接字面量字节, litOff 长度 numLit+1 的偏移表. 成功置 useTeddy=1. */
+static int teddy_has_ssse3(void) {
+#if defined(MREHS_X86_SSSE3) && defined(_MSC_VER)
+    int regs[4]; __cpuidex(regs, 1, 0); return (regs[2] & (1 << 9)) != 0;
+#elif defined(MREHS_X86_SSSE3)
+    return __builtin_cpu_supports("ssse3") != 0;
+#else
+    return 0;
+#endif
+}
+
+static int teddy_has_avx2(void) {
+#if defined(MREHS_X86_SSSE3) && defined(_MSC_VER)
+    int regs[4];
+    __cpuid(regs, 0);
+    if (regs[0] < 7) return 0;
+    __cpuidex(regs, 1, 0);
+    if ((regs[2] & (3 << 27)) != (3 << 27) || (_xgetbv(0) & 6) != 6) return 0;
+    __cpuidex(regs, 7, 0);
+    return (regs[1] & (1 << 5)) != 0;
+#elif defined(MREHS_X86_SSSE3)
+    /* GCC and Clang's CPU dispatcher also checks OS XSAVE YMM state. */
+    return __builtin_cpu_supports("avx2") != 0;
+#else
+    return 0;
+#endif
+}
+
+static void build_teddy(mrehs_pf *pf, const uint8_t *litFlat, const int32_t *litOff,
+                        int32_t numLit) {
+    pf->useTeddy = 0;
+    if (numLit <= 0) return;
+
+    int32_t minLen = 0x7fffffff;
+    for (int32_t j = 0; j < numLit; j++) {
+        int32_t l = litOff[j + 1] - litOff[j];
+        if (l < minLen) minLen = l;
+    }
+    int M = minLen;
+    if (M > TEDDY_MAXM) M = TEDDY_MAXM;
+    if (M < 2) return; /* 存在长度 1 字面量: 交 AC 回退 (Teddy 选择性太差) */
+
+    int32_t total = litOff[numLit];
+    pf->litBytes = (uint8_t *)malloc(total > 0 ? (size_t)total : 1);
+    pf->litOff = (int32_t *)malloc((size_t)(numLit + 1) * sizeof(int32_t));
+    pf->bkLit = (int32_t *)malloc((size_t)numLit * sizeof(int32_t));
+    if (!pf->litBytes || !pf->litOff || !pf->bkLit) {
+        free(pf->litBytes); free(pf->litOff); free(pf->bkLit);
+        pf->litBytes = NULL; pf->litOff = NULL; pf->bkLit = NULL;
+        return;
+    }
+    if (total > 0) memcpy(pf->litBytes, litFlat, (size_t)total);
+    memcpy(pf->litOff, litOff, (size_t)(numLit + 1) * sizeof(int32_t));
+
+    pf->teddyM = M;
+    pf->avx2 = teddy_has_avx2();
+    memset(pf->tLo, 0, sizeof(pf->tLo));
+    memset(pf->tHi, 0, sizeof(pf->tHi));
+    memset(pf->prefix2, 0, sizeof(pf->prefix2));
+    memset(pf->prefix3, 0, sizeof(pf->prefix3));
+
+    /* Prefix-affine bucket assignment: co-locates shared 2-byte prefixes in one bucket
+     * instead of scattering them across all 8 nibble bitmaps via j % 8. */
+    int32_t cnt[TEDDY_BUCKETS] = {0};
+    for (int32_t j = 0; j < numLit; j++) {
+        const uint8_t *p = pf->litBytes + litOff[j];
+        int b = (int)((((uint32_t)p[0] * 31u) ^ ((uint32_t)p[1] * 17u)) & (uint32_t)(TEDDY_BUCKETS - 1));
+        cnt[b]++;
+    }
+    pf->bkOff[0] = 0;
+    for (int b = 0; b < TEDDY_BUCKETS; b++) pf->bkOff[b + 1] = pf->bkOff[b] + cnt[b];
+    int32_t fill[TEDDY_BUCKETS];
+    for (int b = 0; b < TEDDY_BUCKETS; b++) fill[b] = pf->bkOff[b];
+
+    for (int32_t j = 0; j < numLit; j++) {
+        const uint8_t *p = pf->litBytes + litOff[j];
+        int b = (int)((((uint32_t)p[0] * 31u) ^ ((uint32_t)p[1] * 17u)) & (uint32_t)(TEDDY_BUCKETS - 1));
+        pf->bkLit[fill[b]++] = j;
+        uint16_t prefix = (uint16_t)(((uint16_t)p[0] << 8) | p[1]);
+        pf->prefix2[prefix >> 6] |= (uint64_t)1u << (prefix & 63);
+        if (M >= 3) {
+            uint16_t h3 = (uint16_t)((((uint32_t)p[0] * 131u + (uint32_t)p[1]) * 131u + (uint32_t)p[2]) & 0xffffu);
+            pf->prefix3[h3 >> 6] |= (uint64_t)1u << (h3 & 63);
+        }
+        int pl = b >> 3;
+        uint8_t bit = (uint8_t)(1u << (b & 7));
+        for (int m = 0; m < M; m++) {
+            uint8_t by = p[m];
+            pf->tLo[pl][m][by & 0xf] |= bit;
+            pf->tHi[pl][m][(by >> 4) & 0xf] |= bit;
+        }
+    }
+    pf->useTeddy = 1;
+}
+
+/* Teddy does not consult an AC table, including in its scalar CPU fallback.
+ * Build it directly from literals instead of constructing and copying a dense
+ * 256-way DFA which will never be scanned. NULL asks Go to use the AC fallback. */
+MREHS_API mrehs_pf *mrehs_pf_new_teddy(int32_t numLit, const uint8_t *litFlat,
+                            const int32_t *litOff, int32_t indexed) {
+    if (numLit <= 0 || !litFlat || !litOff) return NULL;
+    mrehs_pf *pf = (mrehs_pf *)calloc(1, sizeof(mrehs_pf));
+    if (!pf) return NULL;
+    pf->numLit = numLit;
+    pf->numLitWords = (numLit + 63) / 64;
+    build_teddy(pf, litFlat, litOff, numLit);
+    if (!pf->useTeddy) { free(pf); return NULL; }
+    if (indexed) build_confirm_index(pf, indexed > 1);
+    return pf;
+}
+
+MREHS_API mrehs_pf *mrehs_pf_new(const int32_t *next, int32_t numStates,
+                       const int32_t *outOff, const int32_t *outFlat,
+                       int32_t outFlatLen, int32_t numLit,
+                       const uint8_t *litFlat, const int32_t *litOff) {
+    mrehs_pf *pf = (mrehs_pf *)calloc(1, sizeof(mrehs_pf));
+    if (!pf) return NULL;
+    pf->numStates = numStates;
+    pf->numLit = numLit;
+    pf->numLitWords = (numLit + 63) / 64;
+
+    size_t nextBytes = (size_t)numStates * 256 * sizeof(int32_t);
+    size_t offBytes = (size_t)(numStates + 1) * sizeof(int32_t);
+    size_t flatBytes = (size_t)outFlatLen * sizeof(int32_t);
+
+    pf->next = (int32_t *)malloc(nextBytes);
+    pf->outOff = (int32_t *)malloc(offBytes);
+    pf->outFlat = (int32_t *)malloc(flatBytes > 0 ? flatBytes : 1);
+    if (!pf->next || !pf->outOff || !pf->outFlat) {
+        free(pf->next); free(pf->outOff); free(pf->outFlat);
+        free(pf);
+        return NULL;
+    }
+    memcpy(pf->next, next, nextBytes);
+    memcpy(pf->outOff, outOff, offBytes);
+    if (flatBytes > 0) memcpy(pf->outFlat, outFlat, flatBytes);
+
+    build_shufti(pf);
+    if (litFlat != NULL && litOff != NULL) {
+        build_teddy(pf, litFlat, litOff, numLit);
+        if (pf->useTeddy) build_confirm_index(pf, 0);
+    }
+    return pf;
+}
+
+MREHS_API void mrehs_pf_free(mrehs_pf *pf) {
+    if (!pf) return;
+    free(pf->next);
+    free(pf->outOff);
+    free(pf->outFlat);
+    free(pf->litBytes);
+    free(pf->litOff);
+    free(pf->bkLit);
+    free(pf->confirmKeys);
+    free(pf->confirmHeads);
+    free(pf->confirmNext);
+    free(pf->prefixLengths);
+    free(pf);
+}
+
+/* confirm: 在位置 pos 对 bucketmap (32-bit, 4 planes) 中每个桶的字面量做 ASCII 无关大小写精确比较.
+ * 返回新的 total (可能 > cap, 表示截断). */
+static inline int32_t teddy_confirm(const mrehs_pf *pf, const uint8_t *data, size_t len,
+                                    size_t pos, uint32_t bucketmap,
+                                    int32_t *out, int32_t cap, int32_t total) {
+    uint8_t prefix0 = ascii_lower_byte(data[pos]);
+    uint8_t prefix1 = ascii_lower_byte(data[pos + 1]);
+    uint16_t prefix = (uint16_t)(((uint16_t)prefix0 << 8) | prefix1);
+    if ((pf->prefix2[prefix >> 6] & ((uint64_t)1u << (prefix & 63))) == 0) {
+        return total;
+    }
+    if (pf->teddyM >= 3) {
+        uint8_t prefix2b = ascii_lower_byte(data[pos + 2]);
+        uint16_t h3 = (uint16_t)((((uint32_t)prefix0 * 131u + (uint32_t)prefix1) * 131u + (uint32_t)prefix2b) & 0xffffu);
+        if ((pf->prefix3[h3 >> 6] & ((uint64_t)1u << (h3 & 63))) == 0) {
+            return total;
+        }
+    }
+    if (pf->confirmHeads) {
+        uint64_t hash = 14695981039346656037ull;
+        uint32_t lengths = pf->prefixLengths ? pf->prefixLengths[prefix_length_slot(prefix0, prefix1)] : pf->confirmLengths;
+        size_t maxPrefix = len - pos;
+        if (maxPrefix > 16) maxPrefix = 16;
+        for (unsigned k = 1; k <= maxPrefix; k++) {
+            hash = confirm_hash_byte(hash, ascii_lower_byte(data[pos + k - 1]));
+            if (!(lengths & (1u << k))) continue;
+
+            uint64_t key = confirm_key(hash, k);
+            uint32_t slot = confirm_slot(key, pf->confirmMask);
+            while (pf->confirmHeads[slot] && pf->confirmKeys[slot] != key)
+                slot = (slot + 1) & pf->confirmMask;
+            for (int32_t entry = pf->confirmHeads[slot]; entry; entry = pf->confirmNext[entry - 1]) {
+                int32_t j = entry - 1, off = pf->litOff[j];
+                int32_t length = pf->litOff[j + 1] - off;
+                if (pos + (size_t)length <= len && ascii_equal_lower(data + pos, pf->litBytes + off, (size_t)length)) {
+                    if (total < cap) { out[(size_t)total * 2] = (int32_t)(pos + (size_t)length); out[(size_t)total * 2 + 1] = j; }
+                    total++;
+                }
+            }
+            if (pf->prefixLengths && (lengths >> k) == 1u) break;
+        }
+        return total;
+    }
+    while (bucketmap) {
+        int b = teddy_ctz32(bucketmap);
+        bucketmap &= (bucketmap - 1u);
+        int32_t s = pf->bkOff[b], e = pf->bkOff[b + 1];
+        for (int32_t jj = s; jj < e; jj++) {
+            int32_t j = pf->bkLit[jj];
+            int32_t off = pf->litOff[j];
+            const uint8_t *lp = pf->litBytes + off;
+            if (lp[0] != prefix0 || lp[1] != prefix1) continue;
+            int32_t l = pf->litOff[j + 1] - off;
+            if (pos + (size_t)l <= len && ascii_equal_lower(data + pos + 2, lp + 2, (size_t)(l - 2))) {
+                if (total < cap) {
+                    out[(size_t)total * 2] = (int32_t)(pos + (size_t)l); /* end (exclusive) */
+                    out[(size_t)total * 2 + 1] = j;                      /* litID == 字面量下标 */
+                }
+                total++;
+            }
+        }
+    }
+    return total;
+}
+
+static inline uint32_t teddy_scalar_mask_at(const mrehs_pf *pf, const uint8_t *data, size_t pos, int M) {
+    uint8_t b0 = 0xff, b1 = 0xff;
+    for (int m = 0; m < M; m++) {
+        uint8_t by = ascii_lower_byte(data[pos + (size_t)m]);
+        uint8_t lo = by & 0xf, hi = (by >> 4) & 0xf;
+        b0 &= (uint8_t)(pf->tLo[0][m][lo] & pf->tHi[0][m][hi]);
+        b1 &= (uint8_t)(pf->tLo[1][m][lo] & pf->tHi[1][m][hi]);
+        if ((b0 | b1) == 0) return 0;
+    }
+    return (uint32_t)b0 | ((uint32_t)b1 << 8);
+}
+
+/* Teddy 标量孪生: 逐起始位置查表取 16-桶位图, 非零则确认. 全平台正确, 亦作 SIMD 差分参照. */
+static int32_t teddy_scan_scalar(const mrehs_pf *pf, const uint8_t *data, size_t len,
+                                 int32_t *out, int32_t cap) {
+    int M = pf->teddyM;
+    int32_t total = 0;
+    if (len < (size_t)M) return 0;
+    for (size_t pos = 0; pos + (size_t)M <= len; pos++) {
+        uint32_t bm = teddy_scalar_mask_at(pf, data, pos, M);
+        if (bm) total = teddy_confirm(pf, data, len, pos, bm, out, cap, total);
+    }
+    return total;
+}
+
+#if defined(MREHS_X86_SSSE3)
+TEDDY_TARGET("ssse3")
+static int32_t teddy_scan_ssse3(const mrehs_pf *pf, const uint8_t *data, size_t len,
+                                int32_t *out, int32_t cap) {
+    int M = pf->teddyM;
+    int32_t total = 0;
+    if (len < (size_t)M) return 0;
+    __m128i loV[TEDDY_PLANES][TEDDY_MAXM], hiV[TEDDY_PLANES][TEDDY_MAXM];
+    for (int pl = 0; pl < TEDDY_PLANES; pl++) {
+        for (int m = 0; m < M; m++) {
+            loV[pl][m] = _mm_loadu_si128((const __m128i *)pf->tLo[pl][m]);
+            hiV[pl][m] = _mm_loadu_si128((const __m128i *)pf->tHi[pl][m]);
+        }
+    }
+    __m128i lowNib = _mm_set1_epi8(0x0f);
+    __m128i zero = _mm_setzero_si128();
+    __m128i ones = _mm_set1_epi8((char)0xff);
+
+    size_t i = 0;
+    while (i + 16 + (size_t)(M - 1) <= len) {
+        __m128i c0 = ones, c1 = ones;
+        for (int m = 0; m < M; m++) {
+            __m128i v = ascii_lower_ssse3(_mm_loadu_si128((const __m128i *)(data + i + (size_t)m)));
+            __m128i lo = _mm_and_si128(v, lowNib);
+            __m128i hi = _mm_and_si128(_mm_srli_epi16(v, 4), lowNib);
+            c0 = _mm_and_si128(c0, _mm_and_si128(_mm_shuffle_epi8(loV[0][m], lo), _mm_shuffle_epi8(hiV[0][m], hi)));
+            c1 = _mm_and_si128(c1, _mm_and_si128(_mm_shuffle_epi8(loV[1][m], lo), _mm_shuffle_epi8(hiV[1][m], hi)));
+        }
+        __m128i any = _mm_or_si128(c0, c1);
+        int active = (~_mm_movemask_epi8(_mm_cmpeq_epi8(any, zero))) & 0xffff;
+        if (active) {
+            uint8_t b0[16], b1[16];
+            _mm_storeu_si128((__m128i *)b0, c0);
+            _mm_storeu_si128((__m128i *)b1, c1);
+            while (active) {
+                int k = teddy_ctz32((unsigned)active);
+                active &= active - 1;
+                uint32_t bm = (uint32_t)b0[k] | ((uint32_t)b1[k] << 8);
+                total = teddy_confirm(pf, data, len, i + (size_t)k, bm, out, cap, total);
+            }
+        }
+        i += 16;
+    }
+    for (; i + (size_t)M <= len; i++) {
+        uint32_t bm = teddy_scalar_mask_at(pf, data, i, M);
+        if (bm) total = teddy_confirm(pf, data, len, i, bm, out, cap, total);
+    }
+    return total;
+}
+
+TEDDY_TARGET("avx2")
+static inline __m256i ascii_lower_avx2(__m256i v) {
+    __m256i upper = _mm256_and_si256(_mm256_cmpgt_epi8(v, _mm256_set1_epi8('A' - 1)),
+                                      _mm256_cmpgt_epi8(_mm256_set1_epi8('Z' + 1), v));
+    return _mm256_or_si256(v, _mm256_and_si256(upper, _mm256_set1_epi8(0x20)));
+}
+
+/* Overlapping loads make the two independent PSHUFB lanes see the correct
+ * next M-1 bytes even for candidates at positions 15 and 31. */
+TEDDY_TARGET("avx2")
+static int32_t teddy_scan_avx2(const mrehs_pf *pf, const uint8_t *data, size_t len,
+                                int32_t *out, int32_t cap) {
+    int M = pf->teddyM;
+    int32_t total = 0;
+    if (len < (size_t)M) return 0;
+    __m256i loV[TEDDY_PLANES][TEDDY_MAXM], hiV[TEDDY_PLANES][TEDDY_MAXM];
+    for (int pl = 0; pl < TEDDY_PLANES; pl++) {
+        for (int m = 0; m < M; m++) {
+            loV[pl][m] = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)pf->tLo[pl][m]));
+            hiV[pl][m] = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)pf->tHi[pl][m]));
+        }
+    }
+    __m256i lowNib = _mm256_set1_epi8(0x0f);
+    __m256i zero = _mm256_setzero_si256();
+    __m256i ones = _mm256_set1_epi8((char)0xff);
+
+    size_t i = 0;
+    while (i + 32 + (size_t)(M - 1) <= len) {
+        __m256i c0 = ones, c1 = ones;
+        for (int m = 0; m < M; m++) {
+            __m256i v = ascii_lower_avx2(_mm256_loadu_si256((const __m256i *)(data + i + (size_t)m)));
+            __m256i lo = _mm256_and_si256(v, lowNib);
+            __m256i hi = _mm256_and_si256(_mm256_srli_epi16(v, 4), lowNib);
+            c0 = _mm256_and_si256(c0, _mm256_and_si256(_mm256_shuffle_epi8(loV[0][m], lo), _mm256_shuffle_epi8(hiV[0][m], hi)));
+            c1 = _mm256_and_si256(c1, _mm256_and_si256(_mm256_shuffle_epi8(loV[1][m], lo), _mm256_shuffle_epi8(hiV[1][m], hi)));
+        }
+        __m256i any = _mm256_or_si256(c0, c1);
+        uint32_t active = ~(uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(any, zero));
+        if (active) {
+            uint8_t b0[32], b1[32];
+            _mm256_storeu_si256((__m256i *)b0, c0);
+            _mm256_storeu_si256((__m256i *)b1, c1);
+            while (active) {
+                int k = teddy_ctz32((unsigned)active);
+                active &= active - 1;
+                uint32_t bm = (uint32_t)b0[k] | ((uint32_t)b1[k] << 8);
+                total = teddy_confirm(pf, data, len, i + (size_t)k, bm, out, cap, total);
+            }
+        }
+        i += 32;
+    }
+    for (; i + (size_t)M <= len; i++) {
+        uint32_t bm = teddy_scalar_mask_at(pf, data, i, M);
+        if (bm) total = teddy_confirm(pf, data, len, i, bm, out, cap, total);
+    }
+    return total;
+}
+#endif
+
+#if defined(MREHS_ARM64)
+static int32_t teddy_scan_neon(const mrehs_pf *pf, const uint8_t *data, size_t len,
+                               int32_t *out, int32_t cap) {
+    int M = pf->teddyM;
+    int32_t total = 0;
+    if (len < (size_t)M) return 0;
+    uint8x16_t loV[TEDDY_PLANES][TEDDY_MAXM], hiV[TEDDY_PLANES][TEDDY_MAXM];
+    for (int pl = 0; pl < TEDDY_PLANES; pl++) {
+        for (int m = 0; m < M; m++) {
+            loV[pl][m] = vld1q_u8(pf->tLo[pl][m]);
+            hiV[pl][m] = vld1q_u8(pf->tHi[pl][m]);
+        }
+    }
+    uint8x16_t lowNib = vdupq_n_u8(0x0f);
+
+    size_t i = 0;
+    if (i + 32 <= len) {
+        /* Sliding-window register load: 1 load + 1 lowercase + 1 nibble split per 16 bytes! */
+        uint8x16_t curV = ascii_lower_neon(vld1q_u8(data));
+        uint8x16_t curLo = vandq_u8(curV, lowNib);
+        uint8x16_t curHi = vandq_u8(vshrq_n_u8(curV, 4), lowNib);
+        while (i + 32 <= len) {
+            uint8x16_t nxtV = ascii_lower_neon(vld1q_u8(data + i + 16));
+            uint8x16_t nxtLo = vandq_u8(nxtV, lowNib);
+            uint8x16_t nxtHi = vandq_u8(vshrq_n_u8(nxtV, 4), lowNib);
+
+            uint8x16_t c0 = vandq_u8(vqtbl1q_u8(loV[0][0], curLo), vqtbl1q_u8(hiV[0][0], curHi));
+            uint8x16_t c1 = vandq_u8(vqtbl1q_u8(loV[1][0], curLo), vqtbl1q_u8(hiV[1][0], curHi));
+
+            uint8x16_t lo1 = vextq_u8(curLo, nxtLo, 1);
+            uint8x16_t hi1 = vextq_u8(curHi, nxtHi, 1);
+            c0 = vandq_u8(c0, vandq_u8(vqtbl1q_u8(loV[0][1], lo1), vqtbl1q_u8(hiV[0][1], hi1)));
+            c1 = vandq_u8(c1, vandq_u8(vqtbl1q_u8(loV[1][1], lo1), vqtbl1q_u8(hiV[1][1], hi1)));
+
+            if (M >= 3) {
+                uint8x16_t lo2 = vextq_u8(curLo, nxtLo, 2);
+                uint8x16_t hi2 = vextq_u8(curHi, nxtHi, 2);
+                c0 = vandq_u8(c0, vandq_u8(vqtbl1q_u8(loV[0][2], lo2), vqtbl1q_u8(hiV[0][2], hi2)));
+                c1 = vandq_u8(c1, vandq_u8(vqtbl1q_u8(loV[1][2], lo2), vqtbl1q_u8(hiV[1][2], hi2)));
+            }
+            if (M >= 4) {
+                uint8x16_t lo3 = vextq_u8(curLo, nxtLo, 3);
+                uint8x16_t hi3 = vextq_u8(curHi, nxtHi, 3);
+                c0 = vandq_u8(c0, vandq_u8(vqtbl1q_u8(loV[0][3], lo3), vqtbl1q_u8(hiV[0][3], hi3)));
+                c1 = vandq_u8(c1, vandq_u8(vqtbl1q_u8(loV[1][3], lo3), vqtbl1q_u8(hiV[1][3], hi3)));
+            }
+
+            uint8x16_t any = vorrq_u8(c0, c1);
+            if (vmaxvq_u8(any) != 0) {
+                uint64x2_t a64 = vreinterpretq_u64_u8(any);
+                uint64_t loAny = vgetq_lane_u64(a64, 0);
+                if (loAny) {
+                    uint64_t p0 = vgetq_lane_u64(vreinterpretq_u64_u8(c0), 0);
+                    uint64_t p1 = vgetq_lane_u64(vreinterpretq_u64_u8(c1), 0);
+                    while (loAny) {
+                        int shift = teddy_ctz64(loAny) & ~7;
+                        uint32_t bm = (uint32_t)((p0 >> shift) & 0xffu) |
+                                      ((uint32_t)((p1 >> shift) & 0xffu) << 8);
+                        total = teddy_confirm(pf, data, len, i + (size_t)(shift >> 3), bm, out, cap, total);
+                        loAny &= ~((uint64_t)0xffu << shift);
+                    }
+                }
+                uint64_t hiAny = vgetq_lane_u64(a64, 1);
+                if (hiAny) {
+                    uint64_t p0 = vgetq_lane_u64(vreinterpretq_u64_u8(c0), 1);
+                    uint64_t p1 = vgetq_lane_u64(vreinterpretq_u64_u8(c1), 1);
+                    while (hiAny) {
+                        int shift = teddy_ctz64(hiAny) & ~7;
+                        uint32_t bm = (uint32_t)((p0 >> shift) & 0xffu) |
+                                      ((uint32_t)((p1 >> shift) & 0xffu) << 8);
+                        total = teddy_confirm(pf, data, len, i + 8u + (size_t)(shift >> 3), bm, out, cap, total);
+                        hiAny &= ~((uint64_t)0xffu << shift);
+                    }
+                }
+            }
+            curLo = nxtLo;
+            curHi = nxtHi;
+            i += 16;
+        }
+    }
+    for (; i + (size_t)M <= len; i++) {
+        uint32_t bm = teddy_scalar_mask_at(pf, data, i, M);
+        if (bm) total = teddy_confirm(pf, data, len, i, bm, out, cap, total);
+    }
+    return total;
+}
+#endif
+
+/* Teddy 运行期分发: SSSE3 / NEON / 标量孪生. */
+static inline int32_t teddy_scan(const mrehs_pf *pf, const uint8_t *data, size_t len,
+                                 int32_t *out, int32_t cap) {
+#if defined(MREHS_X86_SSSE3)
+    if (pf->avx2) return teddy_scan_avx2(pf, data, len, out, cap);
+    if (teddy_has_ssse3()) {
+        return teddy_scan_ssse3(pf, data, len, out, cap);
+    }
+    return teddy_scan_scalar(pf, data, len, out, cap);
+#elif defined(MREHS_ARM64)
+    return teddy_scan_neon(pf, data, len, out, cap);
+#else
+    return teddy_scan_scalar(pf, data, len, out, cap);
+#endif
+}
+
+/* ---- AC 回退: 根状态 shufti SIMD 跳过 ---- */
+#if defined(MREHS_X86_SSSE3)
+TEDDY_TARGET("ssse3")
+static size_t skip_to_active_ssse3(const mrehs_pf *pf, const uint8_t *data,
+                                   size_t i, size_t len) {
+    __m128i loV = _mm_loadu_si128((const __m128i *)pf->loMask);
+    __m128i hiV = _mm_loadu_si128((const __m128i *)pf->hiMask);
+    __m128i lowNibMask = _mm_set1_epi8(0x0f);
+    __m128i zero = _mm_setzero_si128();
+    while (i + 16 <= len) {
+        __m128i v = ascii_lower_ssse3(_mm_loadu_si128((const __m128i *)(data + i)));
+        __m128i lo = _mm_and_si128(v, lowNibMask);
+        __m128i hi = _mm_and_si128(_mm_srli_epi16(v, 4), lowNibMask);
+        __m128i a = _mm_shuffle_epi8(loV, lo);
+        __m128i b = _mm_shuffle_epi8(hiV, hi);
+        __m128i r = _mm_and_si128(a, b);
+        __m128i eqz = _mm_cmpeq_epi8(r, zero);
+        int mask = _mm_movemask_epi8(eqz);
+        if (mask != 0xffff) {
+            for (int k = 0; k < 16; k++) {
+                if (pf->active[ascii_lower_byte(data[i + k])]) return i + k;
+            }
+        }
+        i += 16;
+    }
+    while (i < len) {
+        if (pf->active[ascii_lower_byte(data[i])]) return i;
+        i++;
+    }
+    return len;
+}
+#endif
+
+static inline size_t skip_to_active(const mrehs_pf *pf, const uint8_t *data,
+                                    size_t i, size_t len) {
+#if defined(MREHS_X86_SSSE3)
+    if (teddy_has_ssse3()) {
+        return skip_to_active_ssse3(pf, data, i, len);
+    }
+    while (i < len) {
+        if (pf->active[ascii_lower_byte(data[i])]) return i;
+        i++;
+    }
+    return len;
+#elif defined(MREHS_X86)
+    while (i < len) {
+        if (pf->active[ascii_lower_byte(data[i])]) return i;
+        i++;
+    }
+    return len;
+#elif defined(MREHS_ARM64)
+    uint8x16_t loV = vld1q_u8(pf->loMask);
+    uint8x16_t hiV = vld1q_u8(pf->hiMask);
+    uint8x16_t lowNib = vdupq_n_u8(0x0f);
+    while (i + 16 <= len) {
+        uint8x16_t v = ascii_lower_neon(vld1q_u8(data + i));
+        uint8x16_t lo = vandq_u8(v, lowNib);
+        uint8x16_t hi = vandq_u8(vshrq_n_u8(v, 4), lowNib);
+        uint8x16_t a = vqtbl1q_u8(loV, lo);
+        uint8x16_t b = vqtbl1q_u8(hiV, hi);
+        uint8x16_t r = vandq_u8(a, b);
+        if (vmaxvq_u8(r) != 0) {
+            for (int k = 0; k < 16; k++) {
+                if (pf->active[ascii_lower_byte(data[i + k])]) return i + k;
+            }
+        }
+        i += 16;
+    }
+#endif
+    while (i < len) {
+        if (pf->active[ascii_lower_byte(data[i])]) return i;
+        i++;
+    }
+    return len;
+}
+
+static int32_t ac_scan(const mrehs_pf *pf, const uint8_t *data, size_t len,
+                       int32_t *outPairs, int32_t capPairs) {
+    const int32_t *next = pf->next;
+    const int32_t *outOff = pf->outOff;
+    const int32_t *outFlat = pf->outFlat;
+    int32_t state = 0;
+    int32_t total = 0;
+    size_t i = 0;
+    while (i < len) {
+        if (state == 0) {
+            i = skip_to_active(pf, data, i, len);
+            if (i >= len) break;
+        }
+        state = next[(state << 8) | ascii_lower_byte(data[i])];
+        int32_t off = outOff[state];
+        int32_t end = outOff[state + 1];
+        for (; off < end; off++) {
+            if (total < capPairs) {
+                outPairs[(size_t)total * 2] = (int32_t)(i + 1);
+                outPairs[(size_t)total * 2 + 1] = outFlat[off];
+            }
+            total++;
+        }
+        i++;
+    }
+    return total;
+}
+
+/*
+ * 扫描 data, 把每个字面量命中作为 (end, litID) 对写入 outPairs (容量 capPairs 对).
+ * 返回命中总对数 (可能 > capPairs, 表示截断, 调用方扩容重扫). Teddy 适用则走 Teddy, 否则 AC.
+ */
+MREHS_API int32_t mrehs_pf_scan(const mrehs_pf *pf, const uint8_t *data, size_t len,
+                      int32_t *outPairs, int32_t capPairs) {
+    if (pf->useTeddy) {
+        return teddy_scan(pf, data, len, outPairs, capPairs);
+    }
+    return ac_scan(pf, data, len, outPairs, capPairs);
+}
+
+/* 强制走标量孪生 (Teddy 标量 / AC). 供差分测试对照 SIMD 分发结果, 二者命中集合必须逐项一致. */
+MREHS_API int32_t mrehs_pf_scan_scalar(const mrehs_pf *pf, const uint8_t *data, size_t len,
+                             int32_t *outPairs, int32_t capPairs) {
+    if (pf->useTeddy) {
+        return teddy_scan_scalar(pf, data, len, outPairs, capPairs);
+    }
+    return ac_scan(pf, data, len, outPairs, capPairs);
+}
+
+/* 可观测: 报告是否启用 Teddy 及指纹长度 (供测试/日志). */
+MREHS_API int32_t mrehs_pf_use_teddy(const mrehs_pf *pf) { return pf->useTeddy; }
+MREHS_API int32_t mrehs_pf_teddy_m(const mrehs_pf *pf) { return pf->teddyM; }
+MREHS_API int32_t mrehs_pf_indexed_confirm(const mrehs_pf *pf) { return pf->confirmHeads != NULL; }
+#undef MREHS_API
+/* Private, pointer-free host/runtime records. All indices address immutable
+ * database slices or scratch-local storage for this invocation only. */
+#ifndef MVSCAN_TRIGGER_H
+#define MVSCAN_TRIGGER_H
+#include <stdint.h>
+enum { TR_BATCH, TR_WINDOW, TR_ANCHOR, TR_BI, TR_GO, TR_ASSERT_ANCHOR };
+enum { TR_HIT, TR_VERIFY, TR_DEFER, TR_REVERSE, TR_ASSERT, TR_ERROR, TR_ANCHOR_ERROR };
+typedef struct {
+    int32_t route, width, head, tail, gateHead, chain, clamp, wide;
+} tr_rule;
+typedef struct {
+    int32_t start, slot;
+} tr_literal;
+typedef struct {
+    int32_t idx, head, tail;
+} tr_edge;
+typedef struct {
+    int32_t start, split, count, minGap, maxGap, head, tail, prefix;
+} tr_chain;
+typedef struct {
+    uint32_t gen;
+    int32_t lo, hi, revLo, revHi, done, chainLo, chainHi;
+} tr_state;
+typedef struct {
+    uint32_t gen;
+    int32_t first, last;
+} tr_history;
+typedef struct {
+    int32_t idx, kind, lo, hi;
+} tr_event;
+#endif
+/* Ordered joins use per-literal, forward hit lists. Teddy emits starts in
+ * ascending order, so the ends of any one literal are also sorted. */
+typedef struct {
+    const tr_literal *lits;
+    const int32_t *pairs, *next, *offset, *slots;
+    const uint8_t *text, *data;
+    const tr_history *history;
+    uint32_t gen;
+    int32_t len;
+} tr_input;
+
+static int32_t tr_low(int32_t end, int32_t width) { return width < 0 || width > end ? 0 : end - width; }
+static int32_t tr_high(int32_t end, int32_t width, int32_t len) {
+    return width < 0 || width > len - end ? len : end + width;
+}
+static int32_t tr_rune_edge(const tr_input *in, int32_t cut, int upper) {
+    if (cut > 0 && cut < in->len && (in->data[cut] & 192) == 128) {
+        for (int32_t j = cut - 1; j >= 0 && cut - j <= 3; j--) {
+            if ((in->data[j] & 192) != 128) {
+                int32_t rune;
+                int32_t end = j + mvs_decode_rune(in->data + j, (size_t)(in->len - j), &rune);
+                if (end > cut)
+                    return upper ? end : j;
+                break;
+            }
+        }
+    }
+    return cut;
+}
+static void tr_union(int32_t *lo, int32_t *hi, int32_t a, int32_t b) {
+    if (a < *lo)
+        *lo = a;
+    if (b > *hi)
+        *hi = b;
+}
+static int32_t tr_end(const tr_input *in, int32_t hit) { return in->pairs[(size_t)hit * 2]; }
+
+static void tr_join(const tr_input *in, const tr_chain *plan, tr_state *st) {
+    st->chainLo = in->len;
+    st->chainHi = -1;
+    const int32_t *slots = in->slots + plan->start;
+    for (int a = 0; a < plan->split; a++) {
+        int slot = slots[a], off = in->offset[slot], width = in->offset[slot + 1] - off;
+        const tr_history *left = &in->history[slot];
+        if (plan->prefix) {
+            if (width > in->len || !ascii_equal_lower(in->data, in->text + off, (size_t)width))
+                continue;
+        } else if (left->gen != in->gen)
+            continue;
+        for (int b = plan->split; b < plan->count; b++) {
+            int rs = slots[b], rw = in->offset[rs + 1] - in->offset[rs];
+            const tr_history *right = &in->history[rs];
+            if (right->gen != in->gen)
+                continue;
+            int32_t first = plan->prefix ? width : tr_end(in, left->first), last = tr_end(in, right->last);
+            if ((int64_t)last - rw - first < plan->minGap)
+                continue;
+            if (plan->maxGap >= 0) {
+                int32_t i = plan->prefix ? -1 : left->first;
+                first = -1;
+                last = -1;
+                for (int32_t j = right->first; j >= 0; j = in->next[j]) {
+                    int32_t end = tr_end(in, j), start = end - rw;
+                    while (i >= 0 && (int64_t)start - tr_end(in, i) > plan->maxGap)
+                        i = in->next[i];
+                    if (i < 0 && !plan->prefix)
+                        break;
+                    int32_t le = plan->prefix ? width : tr_end(in, i);
+                    int64_t gap = (int64_t)start - le;
+                    if (gap < plan->minGap || gap > plan->maxGap)
+                        continue;
+                    if (first < 0)
+                        first = le;
+                    last = end;
+                }
+                if (last < 0)
+                    continue;
+            }
+            tr_union(&st->chainLo, &st->chainHi, tr_low(first - width, plan->head),
+                     tr_high(last, plan->tail, in->len));
+        }
+    }
+}
+
+/* No pointers escape. On a cold hit-buffer overflow, publish only the
+ * required capacity. Each pattern produces at most one replay event. */
+static int32_t tr_scan(const mvscan_db *db, const mrehs_pf *pf, const uint8_t *data, int32_t len,
+                       const tr_rule *rules, const tr_literal *lits, const tr_edge *edges,
+                       const tr_chain *chains, const int32_t *slots, const uint8_t *text,
+                       const int32_t *offset, tr_state *state, tr_history *history, uint32_t gen,
+                       int32_t *pairs, int32_t capacity, int32_t *next, int32_t *queues, tr_event *out,
+                       int deferred, int32_t *required) {
+    int32_t hits = mrehs_pf_scan(pf, data, (size_t)len, pairs, capacity);
+    if (hits > capacity) {
+        *required = hits;
+        return -1;
+    }
+    tr_input in = {lits, pairs, next, offset, slots, text, data, history, gen, len};
+    for (int32_t i = 0; i < hits; i++) {
+        int slot = lits[pairs[(size_t)i * 2 + 1]].slot - 1;
+        if (slot < 0)
+            continue;
+        tr_history *h = &history[slot];
+        if (h->gen != gen) {
+            h->gen = gen;
+            h->first = i;
+        } else
+            next[h->last] = i;
+        h->last = i;
+        next[i] = -1;
+    }
+    /* Queues retain first encounter order independently at each original
+     * replay stage: immediate, batch, anchored, bidirectional, deferred. */
+    int32_t *batch = queues, *anchor = batch + db->npat, *bi = anchor + db->npat, *gates = bi + db->npat;
+    int32_t nb = 0, na = 0, ni = 0, ng = 0, no = 0;
+    for (int32_t i = 0; i < hits; i++) {
+        int32_t end = tr_end(&in, i), lit = pairs[(size_t)i * 2 + 1];
+        for (int32_t j = lits[lit].start; j < lits[lit + 1].start; j++) {
+            const tr_edge *edge = &edges[j];
+            int32_t idx = edge->idx;
+            const tr_rule *r = &rules[idx];
+            tr_state *s = &state[idx];
+            int fresh = s->gen != gen;
+            if (fresh) {
+                *s = (tr_state){.gen = gen, .lo = len, .hi = -1, .revLo = len, .revHi = -1};
+                if (r->chain > 0) {
+                    tr_join(&in, &chains[r->chain - 1], s);
+                    if (s->chainHi < 0)
+                        s->done = 1;
+                }
+            }
+            if (s->done)
+                continue;
+            if (r->wide)
+                return -2; /* use original large-unit workspace */
+            switch (r->route) {
+            case TR_WINDOW: {
+                int32_t lo = tr_low(end, r->width), hi = tr_high(end, r->width, len);
+                int rc = mvscan_db_nfa_exists(db, idx, data + lo, (size_t)(hi - lo));
+                if (rc < 0)
+                    return -2;
+                if (rc) {
+                    out[no++] = (tr_event){idx, TR_HIT, 0, 0};
+                    s->done = 1;
+                }
+                break;
+            }
+            case TR_BATCH:
+                if (fresh)
+                    batch[nb++] = idx;
+                if (r->chain > 0 && r->clamp) {
+                    s->lo = tr_rune_edge(&in, s->chainLo, 0);
+                    s->hi = tr_rune_edge(&in, s->chainHi, 1);
+                    s->done = 1;
+                } else
+                    tr_union(&s->lo, &s->hi, tr_low(end, r->head), tr_high(end, r->tail, len));
+                break;
+            case TR_ANCHOR:
+            case TR_ASSERT_ANCHOR:
+            case TR_BI:
+                if (fresh) {
+                    if (r->route == TR_BI)
+                        bi[ni++] = idx;
+                    else
+                        anchor[na++] = idx;
+                }
+                if (r->route != TR_BI || edge->head >= 0)
+                    tr_union(&s->lo, &s->hi, tr_low(end, edge->head), end);
+                if (r->route == TR_BI && edge->tail >= 0)
+                    tr_union(&s->revLo, &s->revHi, end, tr_high(end, edge->tail, len));
+                break;
+            case TR_GO:
+                if (end < s->lo)
+                    s->lo = end;
+                if (fresh) {
+                    if (deferred)
+                        gates[ng++] = idx;
+                    else
+                        out[no++] = (tr_event){idx, TR_VERIFY, 0, 0};
+                }
+                break;
+            }
+        }
+    }
+    for (int32_t j = 0; j < nb; j++) {
+        int32_t idx = batch[j];
+        const tr_state *s = &state[idx];
+        int rc = mvscan_db_nfa_exists(db, idx, data + s->lo, (size_t)(s->hi - s->lo));
+        if (rc)
+            out[no++] = (tr_event){idx, rc < 0 ? TR_ERROR : TR_HIT, rc, 0};
+    }
+    for (int phase = 0; phase < 2; phase++) {
+        int32_t *queue = phase ? bi : anchor, count = phase ? ni : na;
+        for (int32_t j = 0; j < count; j++) {
+            int32_t idx = queue[j];
+            const tr_state *s = &state[idx];
+            if (rules[idx].route == TR_ASSERT_ANCHOR) {
+                out[no++] = (tr_event){idx, TR_ASSERT, s->lo, s->hi};
+                continue;
+            }
+            /* A convex hull adds only legal injection sites for the same
+             * full-language NFA. False candidates cannot become matches. */
+            int rc =
+                s->hi < 0 ? 0 : mvscan_db_nfa_exists_anchored(db, idx, data, (size_t)len, &s->lo, &s->hi, 1);
+            if (rc)
+                out[no++] = (tr_event){idx, rc < 0 ? TR_ANCHOR_ERROR : TR_HIT, rc, 0};
+            else if (phase && s->revHi >= 0)
+                out[no++] = (tr_event){idx, TR_REVERSE, s->revLo, s->revHi};
+        }
+    }
+    for (int32_t j = 0; j < ng; j++)
+        out[no++] = (tr_event){gates[j], TR_DEFER, 0, 0};
+    return no;
 }

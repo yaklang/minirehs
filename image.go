@@ -515,6 +515,7 @@ func loadUncompressedImage(data []byte, h compilationImageHeader, encoded []byte
 	if nl > 0 {
 		d.pf = newPrefilter(li)
 	}
+	d.prepareNativeRoutes()
 	info := DatabaseInfo{Backend: BackendMVS, Tier: (&mvsBackend{}).tier(), NumPatterns: d.n, NumAlwaysOn: d.numAlwaysOn(), Reports: reports}
 	return &database{primary: newCompositeDB(d, nil), info: info}, nil
 }
