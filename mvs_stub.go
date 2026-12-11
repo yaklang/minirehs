@@ -77,3 +77,5 @@ func (*mvsDB) buildTriggerPlan() {}
 func (*mvsDB) scanNativeTriggers([]byte, *scratch, MatchHandler) (bool, bool, error) {
 	return false, false, nil
 }
+
+func (*triggerScratch) hitBufferBytes() uint64 { return 0 }

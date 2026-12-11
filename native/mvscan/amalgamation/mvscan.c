@@ -1676,6 +1676,18 @@ static int unit_size_mul(size_t a, size_t b, size_t *out) {
     return 1;
 }
 
+/* A set padding bit could be consumed as a follow-row index by either
+ * layout. Validate on the wire so standalone C callers get the same bound
+ * as LoadImage, before allocating an arena or deriving a lookup table. */
+static int valid_word_rows(const uint8_t *p, size_t rows, int nw, int np) {
+    if (!(np & 63)) return 1;
+    uint64_t invalid = UINT64_MAX << (np & 63);
+    for (size_t row=0; row<rows; row++) {
+        if (le_u64(p + ((row+1)*(size_t)nw-1)*8) & invalid) return 0;
+    }
+    return 1;
+}
+
 static int parse_unit(const uint8_t *blob, size_t blobLen, size_t off, size_t unitLen, int sparse, mvs_nfa *out) {
     memset(out, 0, sizeof(*out));
     if (off > blobLen || unitLen > blobLen - off || unitLen < 16) return -1;
@@ -1708,6 +1720,7 @@ static int parse_unit(const uint8_t *blob, size_t blobLen, size_t off, size_t un
     blobLen = off + unitLen;
     size_t cells = (size_t)npos*nword, stored = cells, packedBytes = 0;
     size_t cur = off + 16;
+    if (!valid_word_rows(blob+cur,rows,nword,npos)) return -1;
     if (sparse && nword > 1 && nword <= 256 && cells <= UINT32_MAX) {
         const uint8_t *fp = blob + cur + (size_t)4*nword*8;
         size_t nonzero = 0;
@@ -1790,7 +1803,7 @@ static int parse_unit(const uint8_t *blob, size_t blobLen, size_t off, size_t un
     out->hasLimEx = (flags & 0x8u) ? 1 : 0;
     if (out->hasLimEx) {
         size_t limexU64 = (size_t)nword * 2 + (size_t)npos * nword;
-        if (cur + limexU64 * 8 > off + unitLen || cur + limexU64 * 8 > blobLen) return -1;
+        if (limexU64 > (blobLen-cur)/8 || !valid_word_rows(blob+cur,2+(size_t)npos,nword,npos)) return -1;
         out->chainTarget = (uint64_t *)malloc((size_t)nword * 8);
         out->excMask = (uint64_t *)malloc((size_t)nword * 8);
         out->excFollow = (uint64_t *)malloc((size_t)npos * nword * 8);
@@ -1812,7 +1825,7 @@ static int parse_unit(const uint8_t *blob, size_t blobLen, size_t off, size_t un
         /* 计算剩余所需字节数. */
         size_t assertU64 = 3 + (size_t)npos; /* chainTarget1, excMask1, condFollowMask1 + excFollow1Flat[npos] */
         /* 先读固定头部 (chainTarget1, excMask1, excFollow1Flat, condFollowMask1) */
-        if (cur + assertU64 * 8 > blobLen) return -1;
+        if (assertU64 > (blobLen-cur)/8 || (nword==1 && !valid_word_rows(blob+cur,assertU64,1,npos))) return -1;
         out->chainTarget1 = le_u64(blob + cur); cur += 8;
         out->excMask1 = le_u64(blob + cur); cur += 8;
         out->excFollow1Flat = (uint64_t *)malloc((size_t)npos * 8);
@@ -1821,31 +1834,32 @@ static int parse_unit(const uint8_t *blob, size_t blobLen, size_t off, size_t un
         out->condFollowMask1 = le_u64(blob + cur); cur += 8;
 
         /* condFirst: 每个 guard 条目的 bits 为 nword 个 uint64 */
-        if (cur + 4 > blobLen) return -1;
+        if (blobLen-cur < 4) return -1;
         out->nCondFirst = (int32_t)le_i32(blob + cur); cur += 4;
+        if (out->nCondFirst < 0 || (size_t)out->nCondFirst > (blobLen-cur)/(1 + (size_t)nword*8)) return -1;
         if (out->nCondFirst > 0) {
             size_t guardBytes = (size_t)out->nCondFirst;
             size_t bitsBytes = (size_t)out->nCondFirst * (size_t)nword * 8;
-            if (cur + guardBytes + bitsBytes > blobLen) return -1;
+            if (!valid_word_rows(blob+cur+guardBytes,(size_t)out->nCondFirst,nword,npos)) return -1;
             out->condFirstGuard = (uint8_t *)malloc(guardBytes);
             out->condFirstBits = (uint64_t *)malloc(bitsBytes);
             if (!out->condFirstGuard || !out->condFirstBits) return -1;
             for (int _i = 0; _i < out->nCondFirst; _i++) { out->condFirstGuard[_i] = blob[cur + _i]; }
             cur += guardBytes;
-            for (int _i = 0; _i < out->nCondFirst * nword; _i++) { out->condFirstBits[_i] = le_u64(blob + cur + (size_t)_i * 8); }
+            for (size_t _i = 0; _i < bitsBytes/8; _i++) { out->condFirstBits[_i] = le_u64(blob + cur + (size_t)_i * 8); }
             cur += bitsBytes;
         }
 
         /* condFollow (扁平三元组: pos, guard, bits[nword]) */
-        if (cur + 4 > blobLen) return -1;
+        if (blobLen-cur < 4) return -1;
         out->nCondFollow = (int32_t)le_i32(blob + cur); cur += 4;
-        if (out->nCondFollow < 0) return -1;
+        if (out->nCondFollow < 0 || (size_t)out->nCondFollow > (blobLen-cur)/(5 + (size_t)nword*8)) return -1;
         uint64_t conditionalSources1 = 0;
         if (out->nCondFollow > 0) {
             size_t posBytes = (size_t)out->nCondFollow * 4;
             size_t guardBytes = (size_t)out->nCondFollow;
             size_t bitsBytes = (size_t)out->nCondFollow * (size_t)nword * 8;
-            if (cur + posBytes + guardBytes + bitsBytes > blobLen) return -1;
+            if (!valid_word_rows(blob+cur+posBytes+guardBytes,(size_t)out->nCondFollow,nword,npos)) return -1;
             out->condFollowPos = (int32_t *)malloc(posBytes);
             out->condFollowGuard = (uint8_t *)malloc(guardBytes);
             out->condFollowBits = (uint64_t *)malloc(bitsBytes);
@@ -1859,7 +1873,7 @@ static int parse_unit(const uint8_t *blob, size_t blobLen, size_t off, size_t un
             cur += posBytes;
             for (int _i = 0; _i < out->nCondFollow; _i++) { out->condFollowGuard[_i] = blob[cur + _i]; }
             cur += guardBytes;
-            for (int _i = 0; _i < out->nCondFollow * nword; _i++) { out->condFollowBits[_i] = le_u64(blob + cur + (size_t)_i * 8); }
+            for (size_t _i = 0; _i < bitsBytes/8; _i++) { out->condFollowBits[_i] = le_u64(blob + cur + (size_t)_i * 8); }
             cur += bitsBytes;
         }
         /* Every reader indexes the derived table only through this mask.
@@ -1867,23 +1881,24 @@ static int parse_unit(const uint8_t *blob, size_t blobLen, size_t off, size_t un
         if (nword == 1 && out->condFollowMask1 != conditionalSources1) return -1;
 
         /* condAccept: 每个 guard 条目的 bits 为 nword 个 uint64 */
-        if (cur + 4 > blobLen) return -1;
+        if (blobLen-cur < 4) return -1;
         out->nCondAccept = (int32_t)le_i32(blob + cur); cur += 4;
+        if (out->nCondAccept < 0 || (size_t)out->nCondAccept > (blobLen-cur)/(1 + (size_t)nword*8)) return -1;
         if (out->nCondAccept > 0) {
             size_t guardBytes = (size_t)out->nCondAccept;
             size_t bitsBytes = (size_t)out->nCondAccept * (size_t)nword * 8;
-            if (cur + guardBytes + bitsBytes > blobLen) return -1;
+            if (!valid_word_rows(blob+cur+guardBytes,(size_t)out->nCondAccept,nword,npos)) return -1;
             out->condAcceptGuard = (uint8_t *)malloc(guardBytes);
             out->condAcceptBits = (uint64_t *)malloc(bitsBytes);
             if (!out->condAcceptGuard || !out->condAcceptBits) return -1;
             for (int _i = 0; _i < out->nCondAccept; _i++) { out->condAcceptGuard[_i] = blob[cur + _i]; }
             cur += guardBytes;
-            for (int _i = 0; _i < out->nCondAccept * nword; _i++) { out->condAcceptBits[_i] = le_u64(blob + cur + (size_t)_i * 8); }
+            for (size_t _i = 0; _i < bitsBytes/8; _i++) { out->condAcceptBits[_i] = le_u64(blob + cur + (size_t)_i * 8); }
             cur += bitsBytes;
         }
 
         /* 必要条件预过滤字段 (4 个 i32: necMinRunLen, necRunClass, necRequiredByte, necRequiredCount). */
-        if (cur + 16 > blobLen) return -1;
+        if (blobLen-cur < 16) return -1;
         out->necMinRunLen = (int32_t)le_i32(blob + cur); cur += 4;
         out->necRunClass = (int32_t)le_i32(blob + cur); cur += 4;
         out->necRequiredByte = (int32_t)le_i32(blob + cur); cur += 4;
@@ -1946,25 +1961,27 @@ static int parse_unit(const uint8_t *blob, size_t blobLen, size_t off, size_t un
      * 布局: i32 dfaNstates, {i32[nstates*256] next, u8[nstates] accept}. */
     out->hasDFA = (flags & 0x4u) ? 1 : 0;
     if (out->hasDFA) {
-        if (cur + 4 > blobLen) return -1;
+        if (blobLen-cur < 4) return -1;
         out->dfaNstates = (int32_t)le_i32(blob + cur); cur += 4;
         if (out->dfaNstates <= 0 || out->dfaNstates > 512) return -1;
         size_t nextBytes = (size_t)out->dfaNstates * 256 * 4;
         size_t acceptBytes = (size_t)out->dfaNstates;
-        if (cur + nextBytes + acceptBytes > blobLen) return -1;
+        if (nextBytes + acceptBytes > blobLen-cur) return -1;
         out->dfaNext = (int32_t *)malloc(nextBytes);
         out->dfaAccept = (uint8_t *)malloc(acceptBytes);
         if (!out->dfaNext || !out->dfaAccept) return -1;
         for (int _i = 0; _i < out->dfaNstates * 256; _i++) {
             out->dfaNext[_i] = (int32_t)le_i32(blob + cur + (size_t)_i * 4);
+            if (out->dfaNext[_i] < -1 || out->dfaNext[_i]>=out->dfaNstates) return -1;
         }
         cur += nextBytes;
         for (int _i = 0; _i < out->dfaNstates; _i++) {
             out->dfaAccept[_i] = blob[cur + _i];
+            if (out->dfaAccept[_i]>1) return -1;
         }
         cur += acceptBytes;
     }
-    return 0;
+    return cur == blobLen ? 0 : -1;
 }
 
 static void free_unit(mvs_nfa *u) {
@@ -1999,7 +2016,7 @@ static mvscan_db *mvscan_db_open_layout(const uint8_t *blob, size_t len, int spa
     int32_t npat = (int32_t)le_u32(blob + 8);
     int32_t mergedUnit = (int32_t)le_u32(blob + 12);
     int32_t nUnits = (int32_t)le_u32(blob + 16);
-    if (npat < 0 || nUnits < 0) return NULL;
+    if (npat < 0 || nUnits < 0 || mergedUnit < -1 || mergedUnit >= nUnits) return NULL;
 
     size_t headFixed = 20;
     size_t slotBytes, offBytes, lenBytes, headerBytes, unitsBytes;
@@ -2937,6 +2954,7 @@ typedef struct mrehs_pf {
     int32_t  *confirmNext;
     uint32_t  confirmMask;
     uint32_t  confirmLengths;
+    uint32_t *triggerLengths; /* four-byte prefix -> possible confirmation lengths >=4 */
     uint32_t *prefixLengths; /* 1024 hashed two-byte prefixes, one length mask each */
 } mrehs_pf;
 
@@ -3041,6 +3059,27 @@ static void build_confirm_index(mrehs_pf *pf, int filterLengths) {
         pf->confirmLengths |= 1u << length;
         if (pf->prefixLengths)
             pf->prefixLengths[prefix_length_slot(pf->litBytes[off], pf->litBytes[off + 1])] |= 1u << length;
+    }
+}
+
+/* Independent of the fingerprint width. In a mixed dictionary a two-byte
+ * literal sets M=2 for every rule. The four-byte table avoids rolling up to
+ * sixteen FNV steps for unrelated longer literals sharing its first bytes.
+ * Hash collisions union lengths; exact confirmation and event order are unchanged. */
+#define TEDDY_TRIGGER_SLOTS 16384
+static inline uint32_t teddy_trigger_slot(uint8_t a, uint8_t b, uint8_t c, uint8_t d) {
+    uint32_t key=(uint32_t)a | ((uint32_t)b<<8) | ((uint32_t)c<<16) | ((uint32_t)d<<24);
+    return ((key ^ (key>>16)) * UINT32_C(2654435761)) >> 18;
+}
+static void teddy_prepare_triggers(mrehs_pf *pf) {
+    if (!pf->confirmHeads || pf->triggerLengths) return;
+    pf->triggerLengths=(uint32_t *)calloc(TEDDY_TRIGGER_SLOTS,sizeof(uint32_t));
+    if (!pf->triggerLengths) return;
+    for (int32_t j=0;j<pf->numLit;j++) {
+        int32_t off=pf->litOff[j], n=pf->litOff[j+1]-off;
+        if (n<4) continue;
+        const uint8_t *s=pf->litBytes+off;
+        pf->triggerLengths[teddy_trigger_slot(s[0],s[1],s[2],s[3])] |= 1u<<(n>16?16:n);
     }
 }
 
@@ -3202,6 +3241,7 @@ MREHS_API void mrehs_pf_free(mrehs_pf *pf) {
     free(pf->confirmHeads);
     free(pf->confirmNext);
     free(pf->prefixLengths);
+    free(pf->triggerLengths);
     free(pf);
 }
 
@@ -3227,6 +3267,11 @@ static inline int32_t teddy_confirm(const mrehs_pf *pf, const uint8_t *data, siz
         uint64_t hash = 14695981039346656037ull;
         uint32_t lengths = pf->prefixLengths ? pf->prefixLengths[prefix_length_slot(prefix0, prefix1)] : pf->confirmLengths;
         size_t maxPrefix = len - pos;
+        if (pf->triggerLengths && maxPrefix >= 4) {
+            uint32_t slot=teddy_trigger_slot(prefix0,prefix1,ascii_lower_byte(data[pos+2]),ascii_lower_byte(data[pos+3]));
+            lengths &= 15u | pf->triggerLengths[slot];
+            if (!lengths) return total;
+        }
         if (maxPrefix > 16) maxPrefix = 16;
         for (unsigned k = 1; k <= maxPrefix; k++) {
             hash = confirm_hash_byte(hash, ascii_lower_byte(data[pos + k - 1]));
@@ -3672,7 +3717,6 @@ typedef struct {
 /* Ordered joins use per-literal, forward hit lists. Teddy emits starts in
  * ascending order, so the ends of any one literal are also sorted. */
 typedef struct {
-    const tr_literal *lits;
     const int32_t *pairs, *next, *offset, *slots;
     const uint8_t *text, *data;
     const tr_history *history;
@@ -3705,6 +3749,17 @@ static void tr_union(int32_t *lo, int32_t *hi, int32_t a, int32_t b) {
         *hi = b;
 }
 static int32_t tr_end(const tr_input *in, int32_t hit) { return in->pairs[(size_t)hit * 2]; }
+
+/* Match alignRuneStart used by the localized PCRE2 verifier, including
+ * its conservative leftward adjustment on malformed UTF-8. */
+static int32_t tr_gate_start(const uint8_t *data, int32_t end, int32_t head) {
+    if (head < 0)
+        return -1;
+    int32_t lo = end <= head ? 0 : end - head - 1;
+    while (lo > 0 && (data[lo] & 192) == 128)
+        lo--;
+    return lo;
+}
 
 static void tr_join(const tr_input *in, const tr_chain *plan, tr_state *st) {
     st->chainLo = in->len;
@@ -3766,7 +3821,7 @@ static int32_t tr_scan(const mvscan_db *db, const mrehs_pf *pf, const uint8_t *d
         *required = hits;
         return -1;
     }
-    tr_input in = {lits, pairs, next, offset, slots, text, data, history, gen, len};
+    tr_input in = {pairs, next, offset, slots, text, data, history, gen, len};
     for (int32_t i = 0; i < hits; i++) {
         int slot = lits[pairs[(size_t)i * 2 + 1]].slot - 1;
         if (slot < 0)
@@ -3853,6 +3908,13 @@ static int32_t tr_scan(const mvscan_db *db, const mrehs_pf *pf, const uint8_t *d
             }
         }
     }
+    if (!deferred) {
+        for (int32_t j = 0; j < no; j++) {
+            tr_event *e = &out[j];
+            if (e->kind == TR_VERIFY)
+                e->lo = tr_gate_start(data, state[e->idx].lo, rules[e->idx].gateHead);
+        }
+    }
     for (int32_t j = 0; j < nb; j++) {
         int32_t idx = batch[j];
         const tr_state *s = &state[idx];
@@ -3879,7 +3941,9 @@ static int32_t tr_scan(const mvscan_db *db, const mrehs_pf *pf, const uint8_t *d
                 out[no++] = (tr_event){idx, TR_REVERSE, s->revLo, s->revHi};
         }
     }
-    for (int32_t j = 0; j < ng; j++)
-        out[no++] = (tr_event){gates[j], TR_DEFER, 0, 0};
+    for (int32_t j = 0; j < ng; j++) {
+        int32_t idx = gates[j];
+        out[no++] = (tr_event){idx, TR_DEFER, tr_gate_start(data, state[idx].lo, rules[idx].gateHead), 0};
+    }
     return no;
 }

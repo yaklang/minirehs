@@ -54,7 +54,7 @@ func TestNativeBaseArenaInvalidSizes(t *testing.T) {
 		value uint32
 	}{
 		{28, 16}, {28, ^uint32(0)}, {24, ^uint32(0)},
-		{unitOff, 0x7fffffff}, {unitOff + 4, 0x7fffffff},
+		{unitOff + 16 + 4, 0x80000000}, {unitOff, 0x7fffffff}, {unitOff + 4, 0x7fffffff},
 		{unitOff + 8, 0}, {unitOff + 8, 0x7fffffff}, {unitOff + 12, 16},
 	} {
 		bad := bytes.Clone(blob)

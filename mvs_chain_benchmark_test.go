@@ -53,7 +53,7 @@ func benchmarkNativeCorpus(b *testing.B, names []string, phase2 bool) {
 				records = short
 			}
 			if phase2 && (name == "GetRequest" || name == "MITM") && len(records) != 1332 {
-				b.Fatal("set MINIREHS_FULL_CORPUS=1")
+				b.Skip("set MINIREHS_FULL_CORPUS=1")
 			}
 			var size int64
 			for _, data := range records {
@@ -153,6 +153,9 @@ func roseIndexBytes(m *mvsDB) uintptr {
 		}
 		if h.confirmHeads != nil {
 			size += uintptr(h.confirmMask+1)*12 + uintptr(len(li.literals))*4
+		}
+		if h.triggerLengths != nil {
+			size += 16384 * 4
 		}
 		if h.prefixLengths != nil {
 			size += 1024 * 4

@@ -33,6 +33,11 @@ func (d *mvsDB) buildTriggerPlan() {
 		return
 	}
 	c := &d.chains
+	// Small dictionaries made entirely of ordered chains usually stop at
+	// the Go gate. Native staging cost more in the Missing/Infix ABBA runs.
+	if d.n <= 32 && len(c.plans) == d.n && !pf.indexedConfirm() {
+		return
+	}
 	p := &triggerPlan{rules: make([]C.tr_rule, d.n), slots: c.slots}
 	p.text, p.offset = flattenLiterals(c.literals)
 	for _, chain := range c.plans {
@@ -101,6 +106,7 @@ func (d *mvsDB) buildTriggerPlan() {
 		}
 	}
 	p.lits = append(p.lits, C.tr_literal{start: C.int32_t(len(p.edges))})
+	pf.prepareTriggers()
 	d.fusion = p
 }
 
@@ -135,7 +141,8 @@ func (d *mvsDB) scanNativeTriggers(data []byte, sc *scratch, handler MatchHandle
 	}
 	for _, e := range t.out[:count] {
 		idx := int(e.idx)
-		stop, err := false, error(nil)
+		var stop bool
+		var err error
 		switch e.kind {
 		case C.TR_HIT:
 			stop, err = d.finalizeHit(idx, data, sc, handler)
@@ -157,10 +164,7 @@ func (d *mvsDB) scanNativeTriggers(data []byte, sc *scratch, handler MatchHandle
 				stop, err = d.finalizeHit(idx, data, sc, handler)
 			}
 		case C.TR_VERIFY, C.TR_DEFER:
-			winLo := -1
-			if gh := d.gateHead[idx]; gh >= 0 {
-				winLo = alignRuneStart(data, max(0, int(t.state[idx].lo)-int(gh)-1))
-			}
+			winLo := int(e.lo)
 			if e.kind == C.TR_DEFER {
 				var hit bool
 				hit, err = d.existsNoReport(idx, data, winLo, sc)
@@ -178,4 +182,8 @@ func (d *mvsDB) scanNativeTriggers(data []byte, sc *scratch, handler MatchHandle
 		}
 	}
 	return true, false, nil
+}
+
+func (t *triggerScratch) hitBufferBytes() uint64 {
+	return 4 * (uint64(cap(t.pairs)) + uint64(cap(t.next)))
 }

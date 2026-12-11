@@ -1,7 +1,6 @@
 /* Ordered joins use per-literal, forward hit lists. Teddy emits starts in
  * ascending order, so the ends of any one literal are also sorted. */
 typedef struct {
-    const tr_literal *lits;
     const int32_t *pairs, *next, *offset, *slots;
     const uint8_t *text, *data;
     const tr_history *history;
@@ -34,6 +33,17 @@ static void tr_union(int32_t *lo, int32_t *hi, int32_t a, int32_t b) {
         *hi = b;
 }
 static int32_t tr_end(const tr_input *in, int32_t hit) { return in->pairs[(size_t)hit * 2]; }
+
+/* Match alignRuneStart used by the localized PCRE2 verifier, including
+ * its conservative leftward adjustment on malformed UTF-8. */
+static int32_t tr_gate_start(const uint8_t *data, int32_t end, int32_t head) {
+    if (head < 0)
+        return -1;
+    int32_t lo = end <= head ? 0 : end - head - 1;
+    while (lo > 0 && (data[lo] & 192) == 128)
+        lo--;
+    return lo;
+}
 
 static void tr_join(const tr_input *in, const tr_chain *plan, tr_state *st) {
     st->chainLo = in->len;
@@ -95,7 +105,7 @@ static int32_t tr_scan(const mvscan_db *db, const mrehs_pf *pf, const uint8_t *d
         *required = hits;
         return -1;
     }
-    tr_input in = {lits, pairs, next, offset, slots, text, data, history, gen, len};
+    tr_input in = {pairs, next, offset, slots, text, data, history, gen, len};
     for (int32_t i = 0; i < hits; i++) {
         int slot = lits[pairs[(size_t)i * 2 + 1]].slot - 1;
         if (slot < 0)
@@ -182,6 +192,13 @@ static int32_t tr_scan(const mvscan_db *db, const mrehs_pf *pf, const uint8_t *d
             }
         }
     }
+    if (!deferred) {
+        for (int32_t j = 0; j < no; j++) {
+            tr_event *e = &out[j];
+            if (e->kind == TR_VERIFY)
+                e->lo = tr_gate_start(data, state[e->idx].lo, rules[e->idx].gateHead);
+        }
+    }
     for (int32_t j = 0; j < nb; j++) {
         int32_t idx = batch[j];
         const tr_state *s = &state[idx];
@@ -208,7 +225,9 @@ static int32_t tr_scan(const mvscan_db *db, const mrehs_pf *pf, const uint8_t *d
                 out[no++] = (tr_event){idx, TR_REVERSE, s->revLo, s->revHi};
         }
     }
-    for (int32_t j = 0; j < ng; j++)
-        out[no++] = (tr_event){gates[j], TR_DEFER, 0, 0};
+    for (int32_t j = 0; j < ng; j++) {
+        int32_t idx = gates[j];
+        out[no++] = (tr_event){idx, TR_DEFER, tr_gate_start(data, state[idx].lo, rules[idx].gateHead), 0};
+    }
     return no;
 }

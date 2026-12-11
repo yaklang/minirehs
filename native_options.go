@@ -28,7 +28,7 @@ func (d *mvsDB) prepareNativeRoutes() {
 	offsets := 20 + 4*d.n
 	lengths := offsets + 4*word(16)
 	for idx, n := range d.nfas {
-		if n == nil || n.hasAssert || !d.batchable[idx] || d.windowable[idx] || d.anchorable[idx] || d.biAnchorable[idx] {
+		if n == nil || n.packed != nil || n.hasAssert || !d.nativeOnlyRule(idx) {
 			continue
 		}
 		slot := word(20 + idx*4)
@@ -44,4 +44,10 @@ func (n *mvsNFA) materialize() *mvsNFA {
 		panic("minirehs: invalid owned NFA unit")
 	}
 	return nfaFromImageUnit(u)
+}
+
+// Always-on singleton qualification and the Go anchor/window executors
+// inspect their row views. Other triggered lean rules execute entirely in C.
+func (d *mvsDB) nativeOnlyRule(idx int) bool {
+	return d.hasLiterals[idx] && d.batchable[idx] && !d.windowable[idx] && !d.anchorable[idx] && !d.biAnchorable[idx]
 }

@@ -279,3 +279,5 @@ func (p *cgoPrefilter) scanISA(bits int, data []byte, pairs []int32) int {
 	return int(C.teddy_scan_isa(C.int(bits), p.handle, (*C.uint8_t)(unsafe.Pointer(unsafe.SliceData(data))), C.size_t(len(data)),
 		(*C.int32_t)(unsafe.Pointer(unsafe.SliceData(pairs))), C.int32_t(len(pairs)/2)))
 }
+
+func (p *cgoPrefilter) prepareTriggers() { C.teddy_prepare_triggers(p.handle) }

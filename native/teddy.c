@@ -92,6 +92,7 @@ typedef struct mrehs_pf {
     int32_t  *confirmNext;
     uint32_t  confirmMask;
     uint32_t  confirmLengths;
+    uint32_t *triggerLengths; /* four-byte prefix -> possible confirmation lengths >=4 */
     uint32_t *prefixLengths; /* 1024 hashed two-byte prefixes, one length mask each */
 } mrehs_pf;
 
@@ -196,6 +197,27 @@ static void build_confirm_index(mrehs_pf *pf, int filterLengths) {
         pf->confirmLengths |= 1u << length;
         if (pf->prefixLengths)
             pf->prefixLengths[prefix_length_slot(pf->litBytes[off], pf->litBytes[off + 1])] |= 1u << length;
+    }
+}
+
+/* Independent of the fingerprint width. In a mixed dictionary a two-byte
+ * literal sets M=2 for every rule. The four-byte table avoids rolling up to
+ * sixteen FNV steps for unrelated longer literals sharing its first bytes.
+ * Hash collisions union lengths; exact confirmation and event order are unchanged. */
+#define TEDDY_TRIGGER_SLOTS 16384
+static inline uint32_t teddy_trigger_slot(uint8_t a, uint8_t b, uint8_t c, uint8_t d) {
+    uint32_t key=(uint32_t)a | ((uint32_t)b<<8) | ((uint32_t)c<<16) | ((uint32_t)d<<24);
+    return ((key ^ (key>>16)) * UINT32_C(2654435761)) >> 18;
+}
+static void teddy_prepare_triggers(mrehs_pf *pf) {
+    if (!pf->confirmHeads || pf->triggerLengths) return;
+    pf->triggerLengths=(uint32_t *)calloc(TEDDY_TRIGGER_SLOTS,sizeof(uint32_t));
+    if (!pf->triggerLengths) return;
+    for (int32_t j=0;j<pf->numLit;j++) {
+        int32_t off=pf->litOff[j], n=pf->litOff[j+1]-off;
+        if (n<4) continue;
+        const uint8_t *s=pf->litBytes+off;
+        pf->triggerLengths[teddy_trigger_slot(s[0],s[1],s[2],s[3])] |= 1u<<(n>16?16:n);
     }
 }
 
@@ -357,6 +379,7 @@ MREHS_API void mrehs_pf_free(mrehs_pf *pf) {
     free(pf->confirmHeads);
     free(pf->confirmNext);
     free(pf->prefixLengths);
+    free(pf->triggerLengths);
     free(pf);
 }
 
@@ -382,6 +405,11 @@ static inline int32_t teddy_confirm(const mrehs_pf *pf, const uint8_t *data, siz
         uint64_t hash = 14695981039346656037ull;
         uint32_t lengths = pf->prefixLengths ? pf->prefixLengths[prefix_length_slot(prefix0, prefix1)] : pf->confirmLengths;
         size_t maxPrefix = len - pos;
+        if (pf->triggerLengths && maxPrefix >= 4) {
+            uint32_t slot=teddy_trigger_slot(prefix0,prefix1,ascii_lower_byte(data[pos+2]),ascii_lower_byte(data[pos+3]));
+            lengths &= 15u | pf->triggerLengths[slot];
+            if (!lengths) return total;
+        }
         if (maxPrefix > 16) maxPrefix = 16;
         for (unsigned k = 1; k <= maxPrefix; k++) {
             hash = confirm_hash_byte(hash, ascii_lower_byte(data[pos + k - 1]));
