@@ -22,7 +22,7 @@ func (s *scratch) groupPoolBufferBytes() uint64 {
 	// Sizeof is a compile-time size query, with no unsafe borrowing or alias.
 	retained := (uint64(cap(s.cpairs))+uint64(cap(s.cLocs))+uint64(cap(s.anchorSpansLo))+uint64(cap(s.anchorSpansHi)))*4 +
 		uint64(cap(s.hits))*uint64(unsafe.Sizeof(litHit{})) +
-		uint64(cap(s.lower)) + uint64(cap(s.assertBound)) + uint64(cap(s.gateBound))
+		s.chain.endCapacity*4 + uint64(cap(s.lower)) + uint64(cap(s.assertBound)) + uint64(cap(s.gateBound))
 	for i := range s.batchResults {
 		retained += uint64(cap(s.batchResults[i])) * uint64(unsafe.Sizeof(batchMatch{}))
 	}

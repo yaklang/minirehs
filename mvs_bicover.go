@@ -12,7 +12,7 @@ import "regexp/syntax"
 // 零假阴论证 (核心): 任一匹配 M 必含某必需字面量出现处 O. 若 O 头有界 (<=headF) => 前向锚定覆盖
 // (M.start>=hit.end-headF); 若 O 尾有界 (<=tailR) => 反向锚定覆盖 (M.end<=hit.end+tailR). 故当某
 // pattern 的每个必需字面量都 ok 时, 前向 ∪ 反向 = 全部匹配, 绝不漏报. 与 computeLitWindow/Heads 同源
-// (同一 sumWidthRange 宽度口径与 OpStar/OpPlus/OpRepeat 无界保守约定), 仅改为按出现处分别记录两侧界.
+// (同一 sumWidthRange 宽度口径与 OpStar/OpPlus 无界保守约定), 仅改为按出现处分别记录两侧界.
 //
 // 关键词: Rose-lite, 双向锚定可救性, per-occurrence 边界, headF, tailR, 零假阴
 
@@ -34,7 +34,6 @@ func computeLitBiCover(expr string, lits []string) map[string]litBiCover {
 	if err != nil {
 		return out
 	}
-	re = re.Simplify()
 	set := make(map[string]struct{}, len(lits))
 	for _, l := range lits {
 		set[l] = struct{}{}
@@ -59,7 +58,7 @@ func (a *biCoverAcc) record(lit string, litLen, pre int, preB bool, suf int, suf
 		c = &litBiCover{headF: -1, tailR: -1, ok: true}
 		a.out[lit] = c
 	}
-	headB := preB && pre+litLen <= litWindowCap
+	headB := preB && addSat(pre, litLen) <= litWindowCap
 	tailB := sufB && suf <= litWindowCap
 	if headB {
 		if h := int32(pre + litLen); h > c.headF {
@@ -77,7 +76,7 @@ func (a *biCoverAcc) record(lit string, litLen, pre int, preB bool, suf int, suf
 }
 
 // walk 与 litWindowAcc.walk 完全同构 (同一宽度/有界性继承), 仅把"全 pattern 取 max"换成"按出现处
-// 分别 record". OpStar/OpPlus/OpRepeat 一律两侧无界 (与 computeLitWindow 同保守口径).
+// 分别 record". OpStar/OpPlus 一律两侧无界 (与 computeLitWindow 同保守口径).
 func (a *biCoverAcc) walk(re *syntax.Regexp, pre int, preB bool, suf int, sufB bool) {
 	switch re.Op {
 	case syntax.OpLiteral:
@@ -104,7 +103,12 @@ func (a *biCoverAcc) walk(re *syntax.Regexp, pre int, preB bool, suf int, sufB b
 		if len(re.Sub) == 1 {
 			a.walk(re.Sub[0], pre, preB, suf, sufB)
 		}
-	case syntax.OpStar, syntax.OpPlus, syntax.OpRepeat:
+	case syntax.OpRepeat:
+		if re.Max != 0 && len(re.Sub) == 1 {
+			extra, ok := repeatContext(re)
+			a.walk(re.Sub[0], addSat(pre, extra), preB && ok, addSat(suf, extra), sufB && ok)
+		}
+	case syntax.OpStar, syntax.OpPlus:
 		if len(re.Sub) == 1 {
 			a.walk(re.Sub[0], pre, false, suf, false)
 		}

@@ -15,9 +15,8 @@ var (
 	ErrCorruptImage      = errors.New("minirehs: corrupt compilation image")
 )
 
-// Version 6 refreshes caches with canonical DFA initial states (native blob4).
-// Old images remain readable; their blob3 DFA tables safely use NFA execution.
-const imageVersion uint32 = 6
+// Version 7 appends ordered chain plans. Older images retain their primary OR index.
+const imageVersion uint32 = 7
 const imageHeaderSize = 32
 
 const (
@@ -234,6 +233,7 @@ func (d *database) marshalCompilationImage(packed bool) ([]byte, error) {
 		}
 	}
 	b = imagePutBytes(b, preconditions)
+	b = appendImageChains(b, tables, &m.chains)
 	if uint64(len(b)) > 0x7ffffffb {
 		return nil, ErrUnsupportedImage
 	}
@@ -243,7 +243,10 @@ func (d *database) marshalCompilationImage(packed bool) ([]byte, error) {
 // Reserve the whole image, including routing metadata, before appending the
 // large native blob. Growing a blob-sized slice here would copy tens of MiB.
 func imageEncodedSize(m *mvsDB, reverse [][]byte) uint64 {
-	n := uint64(len(m.blob)) + 76
+	n := uint64(len(m.blob)) + 80 + uint64(len(m.chains.plans))*22
+	for _, id := range m.chains.slots {
+		n += 5 + uint64(len(m.chains.literals[id]))
+	}
 	for _, cp := range m.all {
 		n += 38 + uint64(len(cp.expr))
 		for _, lit := range cp.literals {
@@ -463,11 +466,23 @@ func loadUncompressedImage(data []byte, h compilationImageHeader, encoded []byte
 		}
 	}
 	preconditions := r.bytes()
+	var chains []chainSpec
+	if h.version >= 7 {
+		chains, err = readImageChains(r, d)
+		if err != nil {
+			return nil, err
+		}
+	}
 	if !r.done() {
 		return nil, ErrCorruptImage
 	}
 	if err = decodeImageBlob(d.blob, d); err != nil {
 		return nil, err
+	}
+	for _, plan := range chains {
+		if d.nfas[plan.pattern] == nil {
+			return nil, ErrCorruptImage
+		}
 	}
 	if err = validateImageRoutes(d, kinds); err != nil {
 		return nil, err
@@ -485,6 +500,11 @@ func loadUncompressedImage(data []byte, h compilationImageHeader, encoded []byte
 	if err = decodeImagePreconditions(preconditions, d); err != nil {
 		return nil, err
 	}
+	li := &literalIndex{literals: d.literals, litToPat: d.litToPat}
+	d.chains = buildChainIndex(li, chains, d.n)
+	if len(d.chains.plans) != len(chains) {
+		return nil, ErrCorruptImage
+	}
 	if mvsKernelAvailable() {
 		d.kernel = openMVSKernel(d.blob, d.n)
 		if d.kernel == nil {
@@ -493,7 +513,7 @@ func loadUncompressedImage(data []byte, h compilationImageHeader, encoded []byte
 		d.kernel.configureMergedSingleton(d)
 	}
 	if nl > 0 {
-		d.pf = newPrefilter(&literalIndex{literals: d.literals, litToPat: d.litToPat})
+		d.pf = newPrefilter(li)
 	}
 	info := DatabaseInfo{Backend: BackendMVS, Tier: (&mvsBackend{}).tier(), NumPatterns: d.n, NumAlwaysOn: d.numAlwaysOn(), Reports: reports}
 	return &database{primary: newCompositeDB(d, nil), info: info}, nil

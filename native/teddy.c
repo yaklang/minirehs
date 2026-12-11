@@ -88,6 +88,7 @@ typedef struct mrehs_pf {
     int32_t  *confirmNext;
     uint32_t  confirmMask;
     uint32_t  confirmLengths;
+    uint32_t *prefixLengths; /* 1024 hashed two-byte prefixes, one length mask each */
 } mrehs_pf;
 
 static inline uint8_t ascii_lower_byte(uint8_t c) {
@@ -149,7 +150,11 @@ static inline uint32_t confirm_slot(uint64_t key, uint32_t mask) {
     return (uint32_t)(key ^ (key >> 32)) & mask;
 }
 
-static void build_confirm_index(mrehs_pf *pf) {
+static inline unsigned prefix_length_slot(uint8_t a, uint8_t b) {
+    return ((unsigned)a * 131u + (unsigned)b) & 1023u;
+}
+
+static void build_confirm_index(mrehs_pf *pf, int filterLengths) {
     if (pf->numLit <= 256 || pf->numLit > (1 << 28)) return;
     uint32_t size = 1;
     while (size < (uint32_t)pf->numLit * 2u) size <<= 1;
@@ -162,6 +167,7 @@ static void build_confirm_index(mrehs_pf *pf) {
         return; /* Keep the exact bucket-based confirmation on allocation failure. */
     }
     pf->confirmMask = size - 1;
+    if (filterLengths) pf->prefixLengths = (uint32_t *)calloc(1024, sizeof(uint32_t));
     for (int32_t j = 0; j < pf->numLit; j++) {
         int32_t off = pf->litOff[j], length = pf->litOff[j + 1] - off;
         if (length > 16) length = 16;
@@ -175,6 +181,8 @@ static void build_confirm_index(mrehs_pf *pf) {
         pf->confirmNext[j] = pf->confirmHeads[slot];
         pf->confirmHeads[slot] = j + 1;
         pf->confirmLengths |= 1u << length;
+        if (pf->prefixLengths)
+            pf->prefixLengths[prefix_length_slot(pf->litBytes[off], pf->litBytes[off + 1])] |= 1u << length;
     }
 }
 
@@ -258,7 +266,7 @@ MREHS_API mrehs_pf *mrehs_pf_new_teddy(int32_t numLit, const uint8_t *litFlat,
     pf->numLitWords = (numLit + 63) / 64;
     build_teddy(pf, litFlat, litOff, numLit);
     if (!pf->useTeddy) { free(pf); return NULL; }
-    if (indexed) build_confirm_index(pf);
+    if (indexed) build_confirm_index(pf, indexed > 1);
     return pf;
 }
 
@@ -291,7 +299,7 @@ MREHS_API mrehs_pf *mrehs_pf_new(const int32_t *next, int32_t numStates,
     build_shufti(pf);
     if (litFlat != NULL && litOff != NULL) {
         build_teddy(pf, litFlat, litOff, numLit);
-        if (pf->useTeddy) build_confirm_index(pf);
+        if (pf->useTeddy) build_confirm_index(pf, 0);
     }
     return pf;
 }
@@ -307,6 +315,7 @@ MREHS_API void mrehs_pf_free(mrehs_pf *pf) {
     free(pf->confirmKeys);
     free(pf->confirmHeads);
     free(pf->confirmNext);
+    free(pf->prefixLengths);
     free(pf);
 }
 
@@ -330,11 +339,13 @@ static inline int32_t teddy_confirm(const mrehs_pf *pf, const uint8_t *data, siz
     }
     if (pf->confirmHeads) {
         uint64_t hash = 14695981039346656037ull;
+        uint32_t lengths = pf->prefixLengths ? pf->prefixLengths[prefix_length_slot(prefix0, prefix1)] : pf->confirmLengths;
         size_t maxPrefix = len - pos;
         if (maxPrefix > 16) maxPrefix = 16;
         for (unsigned k = 1; k <= maxPrefix; k++) {
             hash = confirm_hash_byte(hash, ascii_lower_byte(data[pos + k - 1]));
-            if (!(pf->confirmLengths & (1u << k))) continue;
+            if (!(lengths & (1u << k))) continue;
+
             uint64_t key = confirm_key(hash, k);
             uint32_t slot = confirm_slot(key, pf->confirmMask);
             while (pf->confirmHeads[slot] && pf->confirmKeys[slot] != key)
@@ -347,6 +358,7 @@ static inline int32_t teddy_confirm(const mrehs_pf *pf, const uint8_t *data, siz
                     total++;
                 }
             }
+            if (pf->prefixLengths && (lengths >> k) == 1u) break;
         }
         return total;
     }

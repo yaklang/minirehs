@@ -24,7 +24,7 @@ func executionCounter(proc *syscall.LazyProc, dst *int64) {
 	runtime.KeepAlive(dst)
 }
 
-func executionProcessCPU(t *testing.T) uint64 {
+func executionProcessCPU(t testing.TB) uint64 {
 	t.Helper()
 	var created, exited, kernel, user syscall.Filetime
 	if err := syscall.GetProcessTimes(syscall.Handle(^uintptr(0)), &created, &exited, &kernel, &user); err != nil {

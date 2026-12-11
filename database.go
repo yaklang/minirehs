@@ -49,6 +49,7 @@ type batchMatch struct {
 
 // scratch 是 Scratch 的内部实现, 持有可复用缓冲区.
 type scratch struct {
+	chain          chainScratch
 	verifierText   string // Immutable subject window, shared by one record's verification worker.
 	verifierTextLo int    // Absolute start of verifierText in the record.
 	// allow, when non-nil, is indexed by PatternID. False entries are not
@@ -356,9 +357,10 @@ func compileWithConfig(patterns []Pattern, cfg *config) (Database, error) {
 			if parsedPatterns != nil {
 				parsedPatterns[cp] = parsed
 			}
-			cp.literals = extractRequiredLiterals(parsed, cfg.minLiteralLen)
+			simplified := parsed.Simplify()
+			cp.literals = extractRequiredLiterals(simplified, cfg.minLiteralLen)
 			if len(cp.literals) > 0 {
-				if w, ok := windowVerifiable(parsed); ok {
+				if w, ok := windowVerifiable(simplified); ok {
 					cp.windowed = true
 					cp.winW = w
 				}
@@ -437,12 +439,16 @@ func (d *database) NewScratch() (Scratch, error) {
 	if d == nil || d.closed.Load() {
 		return nil, ErrClosed
 	}
-	return &scratch{
+	sc := &scratch{
 		lower:    make([]byte, 0, 4096),
 		hits:     make([]litHit, 0, 256),
 		dedup:    make(map[matchKey]struct{}, 64),
 		fullDone: make([]bool, d.info.NumPatterns),
-	}, nil
+	}
+	if m := d.imageMVS(); m != nil {
+		sc.chain.reserve(&m.chains)
+	}
+	return sc, nil
 }
 
 func (d *database) Scan(data []byte, s Scratch, handler MatchHandler) error {
@@ -635,7 +641,7 @@ func compileAndParse(expr string) (*regexp.Regexp, *syntax.Regexp, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	return re, parsed.Simplify(), nil
+	return re, parsed, nil
 }
 
 func effectivePolicy(p, def UnsupportedPolicy) UnsupportedPolicy {

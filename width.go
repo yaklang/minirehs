@@ -1,6 +1,7 @@
 package minirehs
 
 import (
+	"math"
 	"regexp/syntax"
 	"strings"
 	"unicode"
@@ -53,6 +54,9 @@ func maxByteWidth(re *syntax.Regexp) (w int, bounded bool) {
 		if !ok {
 			return 0, false
 		}
+		if re.Max > 0 && sw > math.MaxInt/re.Max {
+			return math.MaxInt, true
+		}
 		return sw * re.Max, true
 
 	case syntax.OpConcat:
@@ -61,6 +65,9 @@ func maxByteWidth(re *syntax.Regexp) (w int, bounded bool) {
 			sw, ok := maxByteWidth(sub)
 			if !ok {
 				return 0, false
+			}
+			if sw > math.MaxInt-total {
+				return math.MaxInt, true
 			}
 			total += sw
 		}

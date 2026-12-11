@@ -42,7 +42,7 @@ func computeLitWindow(expr string, lits []string) litWindow {
 	if err != nil {
 		return w
 	}
-	return computeLitWindowTree(re.Simplify(), lits)
+	return computeLitWindowTree(re, lits)
 }
 
 func computeLitWindowTree(re *syntax.Regexp, lits []string) litWindow {
@@ -82,7 +82,7 @@ type litWindowAcc struct {
 func (a *litWindowAcc) record(litLen, pre int, preB bool, suf int, sufB bool) {
 	a.found = true
 	// head = pre (match-start 到字面量起点) + litLen (字面量本身)。
-	h := pre + litLen
+	h := addSat(pre, litLen)
 	if !preB {
 		a.headBounded = false
 	} else if h > a.head {
@@ -137,9 +137,9 @@ func (a *litWindowAcc) walk(re *syntax.Regexp, pre int, preB bool, suf int, sufB
 		}
 
 	case syntax.OpRepeat:
-		// {n,m}: 保守按无界处理 (即便有上界, 多副本环绕宽度难精确, 退回不收窄, 安全)。
-		if len(re.Sub) == 1 {
-			a.walk(re.Sub[0], pre, false, suf, false)
+		if re.Max != 0 && len(re.Sub) == 1 {
+			extra, ok := repeatContext(re)
+			a.walk(re.Sub[0], addSat(pre, extra), preB && ok, addSat(suf, extra), sufB && ok)
 		}
 
 		// 其它 (OpCharClass/OpAnyChar/锚点/Empty 等) 不含字面量子, 无需下行。
@@ -163,7 +163,6 @@ func computeLitHeads(expr string, lits []string) map[string]int32 {
 	if err != nil {
 		return out
 	}
-	re = re.Simplify()
 	set := make(map[string]struct{}, len(lits))
 	for _, l := range lits {
 		set[l] = struct{}{}
@@ -181,7 +180,7 @@ type litHeadAcc struct {
 func (a *litHeadAcc) record(lit string, litLen, pre int, preB bool) {
 	h := int32(-1)
 	if preB {
-		if hh := pre + litLen; hh <= litWindowCap {
+		if hh := addSat(pre, litLen); hh <= litWindowCap {
 			h = int32(hh)
 		}
 	}
@@ -236,7 +235,12 @@ func (a *litHeadAcc) walk(re *syntax.Regexp, pre int, preB bool) {
 		if len(re.Sub) == 1 {
 			a.walk(re.Sub[0], pre, preB)
 		}
-	case syntax.OpStar, syntax.OpPlus, syntax.OpRepeat:
+	case syntax.OpRepeat:
+		if re.Max != 0 && len(re.Sub) == 1 {
+			extra, ok := repeatContext(re)
+			a.walk(re.Sub[0], addSat(pre, extra), preB && ok)
+		}
+	case syntax.OpStar, syntax.OpPlus:
 		if len(re.Sub) == 1 {
 			a.walk(re.Sub[0], pre, false)
 		}
@@ -262,4 +266,20 @@ func addSat(a, b int) int {
 		return litWindowCap + 1
 	}
 	return s
+}
+
+// An occurrence in copy i has at most Max-1 other copies on either side.
+// Check before multiplying, including on 32-bit targets.
+func repeatContext(re *syntax.Regexp) (int, bool) {
+	if re.Max < 1 {
+		return 0, false
+	}
+	if re.Max == 1 {
+		return 0, true
+	}
+	w, ok := maxByteWidth(re.Sub[0])
+	if !ok || w < 0 || w > litWindowCap/(re.Max-1) {
+		return 0, false
+	}
+	return w * (re.Max - 1), true
 }

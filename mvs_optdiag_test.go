@@ -87,6 +87,9 @@ func TestMVSOptDiag(t *testing.T) {
 			break
 		}
 		hits := d.pf.scanHits(data, sc)
+		if len(d.chains.plans) > 0 {
+			sc.chain.collect(&d.chains, hits)
+		}
 		for i := range triggeredThisRec {
 			triggeredThisRec[i] = false
 		}
@@ -99,11 +102,20 @@ func TestMVSOptDiag(t *testing.T) {
 			}
 			for _, idx32 := range d.litToPat[h.litID] {
 				idx := int(idx32)
+				lo, hi := d.litSpan(idx, int(h.end), n)
+				if len(d.chains.plans) > 0 && d.chains.byPattern[idx] > 0 {
+					chain := sc.chain.check(&d.chains, d.chains.byPattern[idx]-1, data)
+					if chain.hi < 0 {
+						continue
+					}
+					if !d.windowable[idx] && !d.anchorable[idx] && !d.biAnchorable[idx] && d.canClampChain(idx32) {
+						lo, hi = chainRuneSpan(data, int(chain.lo), int(chain.hi))
+					}
+				}
 				if !triggeredThisRec[idx] {
 					triggeredThisRec[idx] = true
 					stats[idx].triggerRecords++
 				}
-				lo, hi := d.litSpan(idx, int(h.end), n)
 				if cur, ok := winLo[idx]; !ok || lo < cur {
 					winLo[idx] = lo
 				}
