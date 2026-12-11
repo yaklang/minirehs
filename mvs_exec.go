@@ -16,6 +16,9 @@ import (
 //
 // 关键词: mvscan, bit-parallel NFA, existence scan, rune decode, RuneError
 func (nfa *mvsNFA) existsIn(data []byte) bool {
+	if nfa.packed != nil {
+		return nfa.materialize().existsIn(data)
+	}
 	if nfa.hasAssert {
 		return nfa.existsInAssert(data)
 	}
@@ -96,6 +99,10 @@ func (nfa *mvsNFA) existsIn(data []byte) bool {
 //
 // 关键词: mvscan, match location, leftmost-longest, 匹配定位, 匹配内容
 func (nfa *mvsNFA) findAllLoc(data []byte, sc *scratch, emit func(from, to int) bool) {
+	if nfa.packed != nil {
+		nfa.materialize().findAllLoc(data, sc, emit)
+		return
+	}
 	pos := 0
 	n := len(data)
 	for pos <= n {

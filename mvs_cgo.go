@@ -50,7 +50,7 @@ static int mvs_base_arena_layout(const mvscan_db *db, int32_t idx, uint64_t *out
     const uint64_t *words[] = {a->firstUnanchored, a->firstAnchored, a->lastAny,
         a->lastEnd, a->follow, a->reach};
     const size_t sizes[] = {a->nword, a->nword, a->nword, a->nword,
-        (size_t)a->npos*a->nword, (size_t)a->nsym*a->nword};
+        a->followOff ? a->followOff[a->npos] : (size_t)a->npos*a->nword, (size_t)a->nsym*a->nword};
     for (int i = 0; i < 6; i++) {
         if (cur % 8 || (uintptr_t)words[i] != cur) return 0;
         cur += sizes[i]*8;
@@ -61,6 +61,12 @@ static int mvs_base_arena_layout(const mvscan_db *db, int32_t idx, uint64_t *out
     cur += 128*4;
     if ((uintptr_t)a->posPat != cur) return 0;
     cur += (size_t)a->npos*4;
+    if (a->followOff) {
+        if ((uintptr_t)a->followOff != cur) return 0;
+        cur += ((size_t)a->npos+1)*4;
+        if ((uintptr_t)a->followCol != cur) return 0;
+        cur += a->followOff[a->npos];
+    }
     out[0] = sizeof(mvs_nfa); out[1] = cur-start;
     return 1;
 }
@@ -169,7 +175,11 @@ func openMVSKernel(blob []byte, npat int) *mvsKernel {
 	if len(blob) == 0 {
 		return nil
 	}
-	h := C.mvscan_db_open((*C.uint8_t)(unsafe.Pointer(&blob[0])), C.size_t(len(blob)))
+	var sparse C.int
+	if nativeSparseFollowEnabled {
+		sparse = 1
+	}
+	h := C.mvscan_db_open_layout((*C.uint8_t)(unsafe.Pointer(&blob[0])), C.size_t(len(blob)), sparse)
 	if h == nil {
 		return nil
 	}
@@ -918,4 +928,17 @@ func (k *mvsKernel) combinedScan(data []byte, assertIdxs []int32, keepBound bool
 		panic(err)
 	}
 	return m, a
+}
+
+// The native call borrows pointer-free Go backing arrays for this invocation.
+// Native state contains indices only, so GC can move or reclaim a closed DB.
+func (p *triggerPlan) run(k *mvsKernel, pf *cgoPrefilter, data []byte, t *triggerScratch, deferred int) (int, int) {
+	t.required = 0
+	rc := C.tr_scan(k.db, pf.handle, (*C.uint8_t)(unsafe.Pointer(unsafe.SliceData(data))), C.int32_t(len(data)),
+		unsafe.SliceData(p.rules), unsafe.SliceData(p.lits), unsafe.SliceData(p.edges), unsafe.SliceData(p.chains),
+		(*C.int32_t)(unsafe.Pointer(unsafe.SliceData(p.slots))), (*C.uint8_t)(unsafe.Pointer(unsafe.SliceData(p.text))), (*C.int32_t)(unsafe.Pointer(unsafe.SliceData(p.offset))),
+		unsafe.SliceData(t.state), unsafe.SliceData(t.history), C.uint32_t(t.gen),
+		(*C.int32_t)(unsafe.Pointer(unsafe.SliceData(t.pairs))), C.int32_t(len(t.next)), (*C.int32_t)(unsafe.Pointer(unsafe.SliceData(t.next))),
+		(*C.int32_t)(unsafe.Pointer(unsafe.SliceData(t.queues))), unsafe.SliceData(t.out), C.int(deferred), &t.required)
+	return int(rc), int(t.required)
 }

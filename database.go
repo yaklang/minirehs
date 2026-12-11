@@ -49,6 +49,7 @@ type batchMatch struct {
 
 // scratch 是 Scratch 的内部实现, 持有可复用缓冲区.
 type scratch struct {
+	trigger        triggerScratch
 	chain          chainScratch
 	verifierText   string // Immutable subject window, shared by one record's verification worker.
 	verifierTextLo int    // Absolute start of verifierText in the record.

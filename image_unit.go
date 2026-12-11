@@ -199,6 +199,9 @@ func decodeImageBlob(blob []byte, d *mvsDB) error {
 	if r.err != nil {
 		return r.err
 	}
+	// A standalone blob decode has no image routing metadata and materializes
+	// the full Go executor. Only an owned, routed database can borrow units.
+	keepPacked := d.blob != nil && nativeLeanTablesEnabled && mvsKernelAvailable() && !d.reportLoc && !d.legacyFold && !d.legacyInvalidUTF
 	next := 0
 	for idx, s := range slots {
 		if s == -1 {
@@ -219,7 +222,14 @@ func decodeImageBlob(blob []byte, d *mvsDB) error {
 		if u.hasAnchored && !bsIsZero(u.firstUnanchored) || !u.hasAnchored && !bsIsZero(u.firstAnchored) {
 			return ErrCorruptImage
 		}
-		d.nfas[idx] = nfaFromImageUnit(u)
+		if keepPacked && !u.hasAssert && d.nativeOnlyRule(idx) {
+			// Every wire field above has been validated. A failed native open
+			// rejects this image before publication; keep only its owned range.
+			end := r.off
+			d.nfas[idx] = &mvsNFA{npos: u.npos, nword: u.nword, nsym: u.nsym, single: u.nword == 1, anchoredStart: u.hasAnchored, requireEnd: !bsIsZero(u.lastEnd), packed: blob[int(offs[next]):end:end]}
+		} else {
+			d.nfas[idx] = nfaFromImageUnit(u)
+		}
 		d.nfaCount++
 		if u.hasAssert {
 			nf := necFactor{minRunLen: int(u.necMinRunLen), runClass: byteClass(u.necRunClass)}

@@ -25,7 +25,7 @@ func TestNativeBaseArena(t *testing.T) {
 		}
 		structSize, base, ok := m.kernel.baseArenaLayout(idx)
 		want := uint64((4+n.npos+n.nsym)*n.nword*8 + (n.nsym+129+n.npos)*4)
-		if !ok || structSize == 0 || base != want {
+		if !ok || structSize == 0 || base > want || n.nword == 1 && base != want {
 			t.Fatalf("rule%d arena ownership/alignment/size: %d/%d/%v want%d", idx, structSize, base, ok, want)
 		}
 	}
@@ -54,7 +54,7 @@ func TestNativeBaseArenaInvalidSizes(t *testing.T) {
 		value uint32
 	}{
 		{28, 16}, {28, ^uint32(0)}, {24, ^uint32(0)},
-		{unitOff, 0x7fffffff}, {unitOff + 4, 0x7fffffff},
+		{unitOff + 16 + 4, 0x80000000}, {unitOff, 0x7fffffff}, {unitOff + 4, 0x7fffffff},
 		{unitOff + 8, 0}, {unitOff + 8, 0x7fffffff}, {unitOff + 12, 16},
 	} {
 		bad := bytes.Clone(blob)

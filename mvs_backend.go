@@ -388,6 +388,7 @@ func (b *mvsBackend) compileParsed(patterns []*compiledPattern, cfg *config, par
 	// blob, 交纯 C99 运行期内核执行存在性扫描 (与纯 Go 参考执行器逐位一致). 非该构建返回 nil,
 	// 自动退化为纯 Go existsIn / scanExist. 定位 (findAllLoc) 始终走已验证的 Go 路径.
 	db.kernel = newMVSKernel(db)
+	db.prepareNativeRoutes()
 	anchorCount, biAnchorCount := 0, 0
 	for i := 0; i < db.n; i++ {
 		if db.anchorable[i] {
@@ -514,6 +515,7 @@ func compileSyntaxToNFA(s *syntax.Regexp) *mvsNFA {
 }
 
 type mvsDB struct {
+	fusion *triggerPlan
 	chains chainIndex
 	// Runtime-only and immutable after publication; never serialized. Small
 	// gate/anchor tasks retain their original result and error replay stages.
@@ -718,7 +720,14 @@ func (d *mvsDB) scan(data []byte, sc *scratch, handler MatchHandler) (stopped bo
 	//    存在性快门档 (!reportLoc) 下, 有界宽 lean NFA 走"邻域窗口"验证: 任一匹配必含必需字面量,
 	//    且宽度 <= winW, 故匹配必落在 [h.end-2winW, h.end+2winW]; 在该窗口上 existsIn 即可判定,
 	//    把 per-trigger 成本从 O(record) 降到 O(winW). 窗口不命中时不置 fullDone, 留待其它命中点重试.
-	if d.pf != nil {
+	if used, stop, err := d.scanNativeTriggers(data, sc, handler); used {
+		if stop || err != nil {
+			return stop, err
+		}
+	} else if d.pf != nil {
+		if d.fusion != nil {
+			clear(sc.fullDone)
+		}
 		hits := d.pf.scanHits(data, sc)
 		chainByPattern := d.chains.byPattern
 		// Native literal events carry int32 offsets. Chain windows also need
@@ -1818,7 +1827,14 @@ func (d *mvsDB) reportViaVerifier(cp *compiledPattern, data []byte, lo int, sc *
 
 func (d *mvsDB) resetScratch(sc *scratch) {
 	sc.clearVerifierText()
-	sc.fullDone = resetBoolBuf(sc.fullDone, d.n)
+	if d.fusion != nil && cap(sc.fullDone) >= d.n {
+		sc.fullDone = sc.fullDone[:d.n]
+		for _, idx := range d.fusion.always {
+			sc.fullDone[idx] = false
+		}
+	} else {
+		sc.fullDone = resetBoolBuf(sc.fullDone, d.n)
+	}
 	sc.assertBoundReady = false
 	sc.winLo = ensureInt32(sc.winLo, d.n)
 	sc.winHi = ensureInt32(sc.winHi, d.n)

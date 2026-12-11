@@ -77,6 +77,8 @@ func TestSmallWorkerPlansEquivalent(t *testing.T) {
 }
 
 func TestSmallWorkerDispatchBoundary(t *testing.T) {
+	// This fixture exercises the split Go worker dispatcher.
+	phase2Mode(t, "off")
 	prior := runtime.GOMAXPROCS(4)
 	defer runtime.GOMAXPROCS(prior)
 	db, err := Compile([]Pattern{{ID: 0, Expr: `token[0-9]+`}, {ID: 1, Expr: `abc(?=!)`}}, WithBackend(BackendMVS), WithReportLocation(false), WithLogger(silentLogger{}))

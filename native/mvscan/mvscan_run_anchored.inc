@@ -66,7 +66,8 @@ static int NFA_RUN_ANCHORED_NAME(const mvs_nfa *a, const uint8_t *data, size_t l
                 while (pw) {
                     int p = (w << 6) + mvs_ctz64(pw);
                     pw &= pw - 1;
-                    ROW_OR(cand, a->follow + (size_t)p * nword, nword);
+                    if (a->followOff) sparse_follow_or(a, p, cand);
+                    else ROW_OR(cand, a->follow + (size_t)p * nword, nword);
                 }
             }
         }
