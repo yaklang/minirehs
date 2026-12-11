@@ -209,3 +209,52 @@ func TestRepeatContextBounds(t *testing.T) {
 		t.Fatal("oversized repeat admitted")
 	}
 }
+
+func TestRoseChainUnboundedGapRetainsOnlyExtrema(t *testing.T) {
+	db, err := Compile([]Pattern{{ID: 1, Expr: ".*alpha.*omega.*"}}, WithBackend(BackendMVS), WithReportLocation(false), WithLogger(silentLogger{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	m := db.(*database).imageMVS()
+	c := &m.chains
+	if len(c.plans) != 1 || c.histories != 0 {
+		t.Fatal("expected an extrema-only plan")
+	}
+	sc, err := db.NewScratch()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sc.Close()
+	s := &sc.(*scratch).chain
+	var hits []litHit
+	data := bytes.Repeat([]byte{'x'}, 8192)
+	for i := 8000; i > 20; i-- {
+		hits = append(hits, litHit{litID: 0, end: int32(i)}, litHit{litID: 1, end: int32(i - 5)})
+	}
+	hits = append(hits, litHit{litID: -1}, litHit{litID: 2000})
+	// Both literals have length five; distinguish the slot order from the
+	// primary/auxiliary index order to check the exact envelope.
+	left, right := int32(0), int32(1)
+	if c.byLiteral[left] != c.slots[0]+1 {
+		left, right = right, left
+	}
+	earliest, latest := int32(len(data)), int32(0)
+	for _, h := range hits {
+		if h.litID == left {
+			earliest = min(earliest, h.end-5)
+		}
+		if h.litID == right {
+			latest = max(latest, h.end)
+		}
+	}
+	if allocs := testing.AllocsPerRun(30, func() {
+		s.collect(c, hits)
+		r := s.check(c, 0, data)
+		if r.lo != earliest || r.hi != latest {
+			t.Fatalf("got %d..%d, want %d..%d", r.lo, r.hi, earliest, latest)
+		}
+	}); allocs != 0 || s.endCapacity != 0 {
+		t.Fatalf("extrema-only gate allocated: %g allocs/op, capacity %d", allocs, s.endCapacity)
+	}
+}

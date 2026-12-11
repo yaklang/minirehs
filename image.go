@@ -479,6 +479,11 @@ func loadUncompressedImage(data []byte, h compilationImageHeader, encoded []byte
 	if err = decodeImageBlob(d.blob, d); err != nil {
 		return nil, err
 	}
+	for _, plan := range chains {
+		if d.nfas[plan.pattern] == nil {
+			return nil, ErrCorruptImage
+		}
+	}
 	if err = validateImageRoutes(d, kinds); err != nil {
 		return nil, err
 	}

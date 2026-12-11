@@ -95,10 +95,10 @@ func BenchmarkRoseChain(b *testing.B) {
 					c := &m.chains
 					s := &sc.(*scratch).chain
 					b.ReportMetric(float64(len(c.plans)), "plans")
-					dbBytes := uintptr(cap(c.plans))*unsafe.Sizeof(chainPlan{}) + uintptr(cap(c.byPattern)+cap(c.byLiteral)+cap(c.slots))*4 + uintptr(cap(c.literals))*unsafe.Sizeof("")
+					dbBytes := uintptr(cap(c.plans))*unsafe.Sizeof(chainPlan{}) + uintptr(cap(c.byPattern)+cap(c.byLiteral)+cap(c.slots)+cap(c.historyFor))*4 + uintptr(cap(c.literals))*unsafe.Sizeof("")
 					b.ReportMetric(float64(dbBytes), "chain-table-B")
 					b.ReportMetric(float64(dbBytes+roseIndexBytes(m)), "routing-index-B")
-					scratchBytes := uintptr(cap(s.results))*unsafe.Sizeof(chainResult{}) + uintptr(cap(s.lists))*unsafe.Sizeof(chainEnds{}) + uintptr(s.endCapacity)*4
+					scratchBytes := uintptr(cap(s.ranges))*unsafe.Sizeof(chainHitRange{}) + uintptr(cap(s.results))*unsafe.Sizeof(chainResult{}) + uintptr(cap(s.lists))*unsafe.Sizeof(chainEnds{}) + uintptr(s.endCapacity)*4
 					b.ReportMetric(float64(scratchBytes), "chain-scratch-B")
 				})
 			}

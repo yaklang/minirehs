@@ -167,6 +167,8 @@ type chainPlan struct {
 }
 type chainIndex struct {
 	slots                []int32
+	historyFor           []int32 // one-based only for literals used by finite-gap joins
+	histories            int
 	plans                []chainPlan
 	byPattern, byLiteral []int32  // one-based, zero = no chain/unused literal
 	literals             []string // only participating literals
@@ -228,6 +230,7 @@ func buildChainIndex(li *literalIndex, specs []chainSpec, n int) chainIndex {
 				if !ok {
 					slot = int32(len(c.literals))
 					c.literals = append(c.literals, lit)
+					c.historyFor = append(c.historyFor, 0)
 					slots[lit] = slot
 				}
 				if k != 0 || !spec.prefix {
@@ -240,6 +243,10 @@ func buildChainIndex(li *literalIndex, specs []chainSpec, n int) chainIndex {
 						c.byLiteral = append(c.byLiteral, 0)
 					}
 					c.byLiteral[id] = slot + 1
+					if p.maxGap >= 0 && c.historyFor[slot] == 0 {
+						c.histories++
+						c.historyFor[slot] = int32(c.histories)
+					}
 				}
 				c.slots = append(c.slots, slot)
 				p.count++
@@ -252,8 +259,12 @@ func buildChainIndex(li *literalIndex, specs []chainSpec, n int) chainIndex {
 	return c
 }
 
+type chainHitRange struct {
+	gen    uint32
+	bounds [2]int32
+}
+
 type chainEnds struct {
-	gen       uint32
 	unordered bool
 	ends      []int32
 }
@@ -264,13 +275,17 @@ type chainResult struct {
 type chainScratch struct {
 	endCapacity uint64
 	gen         uint32
+	ranges      []chainHitRange
 	lists       []chainEnds
 	results     []chainResult
 }
 
 func (s *chainScratch) reserve(c *chainIndex) {
-	if len(s.lists) < len(c.literals) {
-		s.lists = make([]chainEnds, len(c.literals))
+	if len(s.ranges) < len(c.literals) {
+		s.ranges = make([]chainHitRange, len(c.literals))
+	}
+	if len(s.lists) < c.histories {
+		s.lists = make([]chainEnds, c.histories)
 		s.endCapacity = 0
 	}
 	if len(s.results) < len(c.plans) {
@@ -282,20 +297,37 @@ func (s *chainScratch) collect(c *chainIndex, hits []litHit) {
 	s.reserve(c)
 	s.gen++
 	if s.gen == 0 {
-		for i := range s.lists {
-			s.lists[i].gen = 0
-		}
+		clear(s.ranges)
 		clear(s.results)
 		s.gen = 1
 	}
 	for _, h := range hits {
+		if uint(h.litID) >= uint(len(c.byLiteral)) {
+			continue
+		}
 		id := c.byLiteral[h.litID]
 		if id == 0 {
 			continue
 		}
-		l := &s.lists[id-1]
-		if l.gen != s.gen {
-			l.gen, l.unordered = s.gen, false
+		slot := id - 1
+		r := &s.ranges[slot]
+		fresh := r.gen != s.gen
+		r.gen = s.gen
+		history := c.historyFor[slot]
+		if history == 0 {
+			// With no upper gap bound, the earliest left and latest right
+			// are a witness exactly when any feasible pair exists.
+			if fresh {
+				r.bounds = [2]int32{h.end, h.end}
+			} else {
+				r.bounds[0] = min(r.bounds[0], h.end)
+				r.bounds[1] = max(r.bounds[1], h.end)
+			}
+			continue
+		}
+		l := &s.lists[history-1]
+		if fresh {
+			l.unordered = false
 			l.ends = l.ends[:0]
 		}
 		if n := len(l.ends); n > 0 && h.end < l.ends[n-1] {
@@ -307,7 +339,12 @@ func (s *chainScratch) collect(c *chainIndex, hits []litHit) {
 	}
 }
 
-func (l *chainEnds) sorted() []int32 {
+func (s *chainScratch) positions(c *chainIndex, slot int32) []int32 {
+	history := c.historyFor[slot]
+	if history == 0 {
+		return s.ranges[slot].bounds[:]
+	}
+	l := &s.lists[history-1]
 	if l.unordered {
 		slices.Sort(l.ends)
 		l.unordered = false
@@ -328,7 +365,7 @@ func (s *chainScratch) check(c *chainIndex, id int32, data []byte) *chainResult 
 	p := &c.plans[id]
 	slots := c.slots[p.start:][:p.count]
 	for _, a := range slots[:p.split] {
-		left := &s.lists[a]
+		left := &s.ranges[a]
 		var fixed [1]int32
 		if p.prefix {
 			lit := c.literals[a]
@@ -340,7 +377,7 @@ func (s *chainScratch) check(c *chainIndex, id int32, data []byte) *chainResult 
 			continue
 		}
 		for _, b := range slots[p.split:] {
-			right := &s.lists[b]
+			right := &s.ranges[b]
 			if right.gen != s.gen {
 				continue
 			}
@@ -348,9 +385,9 @@ func (s *chainScratch) check(c *chainIndex, id int32, data []byte) *chainResult 
 			if p.prefix {
 				ends = fixed[:]
 			} else {
-				ends = left.sorted()
+				ends = s.positions(c, a)
 			}
-			first, last, ok := chainPair(ends, right.sorted(), len(c.literals[b]), p.minGap, p.maxGap)
+			first, last, ok := chainPair(ends, s.positions(c, b), len(c.literals[b]), p.minGap, p.maxGap)
 			if !ok {
 				continue
 			}

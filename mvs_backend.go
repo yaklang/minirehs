@@ -3,6 +3,7 @@ package minirehs
 import (
 	"bytes"
 	"fmt"
+	"math"
 	"regexp/syntax"
 	"runtime"
 	"strings"
@@ -719,7 +720,13 @@ func (d *mvsDB) scan(data []byte, sc *scratch, handler MatchHandler) (stopped bo
 	//    把 per-trigger 成本从 O(record) 降到 O(winW). 窗口不命中时不置 fullDone, 留待其它命中点重试.
 	if d.pf != nil {
 		hits := d.pf.scanHits(data, sc)
-		if len(d.chains.plans) != 0 {
+		chainByPattern := d.chains.byPattern
+		// Native literal events carry int32 offsets. Chain windows also need
+		// a representable end of subject, even if all hits are near its start.
+		if len(data) > math.MaxInt32 {
+			chainByPattern = nil
+		}
+		if len(chainByPattern) != 0 {
 			sc.chain.collect(&d.chains, hits)
 		}
 		if d.hasLocalizedGates {
@@ -737,7 +744,7 @@ func (d *mvsDB) scan(data []byte, sc *scratch, handler MatchHandler) (stopped bo
 			sc.biSeen = resetBoolBuf(sc.biSeen, d.n)
 		}
 		for _, h := range hits {
-			if int(h.litID) >= len(d.litToPat) {
+			if uint(h.litID) >= uint(len(d.litToPat)) {
 				continue
 			}
 			for k, idx := range d.litToPat[h.litID] {
@@ -745,8 +752,8 @@ func (d *mvsDB) scan(data []byte, sc *scratch, handler MatchHandler) (stopped bo
 					continue
 				}
 				var chain *chainResult
-				if len(d.chains.byPattern) != 0 && d.chains.byPattern[idx] != 0 {
-					chain = sc.chain.check(&d.chains, d.chains.byPattern[idx]-1, data)
+				if len(chainByPattern) != 0 && chainByPattern[idx] != 0 {
+					chain = sc.chain.check(&d.chains, chainByPattern[idx]-1, data)
 					if chain.hi < 0 {
 						sc.fullDone[idx] = true
 						continue
@@ -1377,7 +1384,7 @@ func (d *mvsDB) collectGateMinEnds(hits []litHit, sc *scratch) {
 	sc.gateTouched = sc.gateTouched[:0]
 	sc.gateMinEnd = ensureInt32(sc.gateMinEnd, d.n)
 	for _, hit := range hits {
-		if int(hit.litID) >= len(d.litToPat) {
+		if uint(hit.litID) >= uint(len(d.litToPat)) {
 			continue
 		}
 		for _, idx := range d.litToPat[hit.litID] {
