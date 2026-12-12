@@ -385,7 +385,9 @@ func (tr *trackRuntime) reset(nc, ns int, initCtx ContextFlag, p *Program, skipS
 			tr.trimSOIState = uint16(DeadDFAState)
 			tr.inLeadTrim = false
 		}
-		if cm0.solStrictTrie.enabled {
+		// An after-break-only trie is dormant until CR or LF. C99
+		// receives the same initial state and needs no callback at SOI.
+		if cm0.solStrictTrie.enabled && !cm0.solStrictTrie.afterBreakOnly {
 			tr.solStrictState = 0
 		} else {
 			tr.solStrictState = uint16(DeadDFAState)
@@ -916,6 +918,9 @@ func (p *Program) fireTrieOutputs(
 	isFenced := (tr.ctx & CtxCodeFenceMask) != 0
 	for oi := os; oi < oe; oi++ {
 		ent := &trie.outFlat[oi]
+		if ent.afterBreak && startIdx == 0 { // shared trie with ordinary prefixes
+			continue
+		}
 		if isExactSOI && ent.exactTrim {
 			w := ent.exactBit >> 6
 			bit := uint64(1) << (ent.exactBit & 63)
@@ -2571,22 +2576,7 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 					}
 				}
 			} else if needQuoteBracket {
-				if mb := morphByteLUT[b]; mb >= 3 {
-					switch mb {
-					case 9:
-						if sc.curQuoteByte == 0 {
-							sc.curQuoteByte = b
-						} else if sc.curQuoteByte == b {
-							sc.curQuoteByte = 0
-						}
-					case 3, 5, 7:
-						sc.curBracketDepth++
-					case 4, 6, 8:
-						if sc.curBracketDepth > 0 {
-							sc.curBracketDepth--
-						}
-					}
-				}
+				sc.updateQuoteBracket(b)
 			}
 
 			// 2. Online 24-B sliding window entropy
@@ -2889,6 +2879,71 @@ func (p *Program) finishAndTailScanStream(data []byte, startI int, initCtx Conte
 	p.finishDecodedAndB64Stage(data, initCtx, opts, sc, lv)
 }
 
+func (sc *Scratch) updateQuoteBracket(b byte) {
+	if mb := morphByteLUT[b]; mb >= 3 {
+		switch mb {
+		case 9:
+			if sc.curQuoteByte == 0 {
+				sc.curQuoteByte = b
+			} else if sc.curQuoteByte == b {
+				sc.curQuoteByte = 0
+			}
+		case 3, 5, 7:
+			sc.curBracketDepth++
+		case 4, 6, 8:
+			if sc.curBracketDepth > 0 {
+				sc.curBracketDepth--
+			}
+		}
+	}
+}
+
+// A single AC-triggered machine can run its DFA directly over raw input.
+// This also handles guards, chains and callbacks by using the same
+// output dispatcher as the general loop. Do not bypass a pending
+// suffix, an anchored trie or an independent runner starter.
+func (p *Program) rawACMachine(opts StreamOptions) bool {
+	if len(p.machines) != 1 || p.numSubMachines != 0 || p.numParallelDFAs != 0 ||
+		opts.EnableInlineDecode || opts.EnableBase64Peek || opts.CollectMorphology ||
+		opts.EnableSketch12 || opts.EnableWindowEntropy || opts.EnableSyntaxWindow {
+		return false
+	}
+	m := &p.machines[0]
+	return !m.ac.use32 && m.onAnyByte == nil && m.starterMask == [4]uint64{} && !m.hasTrimSuffixes &&
+		!m.rawSOITrie.enabled && !m.trimSOITrie.enabled && !m.solIndentTrie.enabled && !m.solStrictTrie.enabled
+}
+
+func (p *Program) scanRawAC(data []byte, sc *Scratch, lv *scanLoopVars) {
+	m, tr := &p.machines[0], &sc.rawTrack
+	ac := &m.ac
+	trans, shift := ac.trans16, ac.alphaShift
+	state := tr.acState
+	for i, b := range data {
+		lv.rawTrimAcc.step(i, b)
+		if lv.needQB {
+			sc.updateQuoteBracket(b)
+		}
+		if len(tr.runners) > 0 {
+			tr.acState = state
+			p.stepTrackByteSlow(sc, tr, TrackRaw, data, data, i, 0)
+			state = tr.acState
+			continue
+		}
+		next := trans[(state<<shift)|int(ac.alphaMap[b])]
+		state = int(next & 0x7fff)
+		if next >= 0x8000 {
+			tr.acState = state
+			var zw uint8
+			var hasZW bool
+			if p.fireACOutputs(sc, tr, TrackRaw, data, data, m, i, &zw, &hasZW) {
+				p.stepTrackByteSlow(sc, tr, TrackRaw, data, data, i, 1)
+			}
+			state = tr.acState
+		}
+	}
+	tr.acState = state
+}
+
 // ScanStream executes the complete Ragel-style single-pass engine over data:
 //   - Optional online byte morphology, UTF-8 validity, sliding window entropy, and 12-d N-gram sketches
 //   - Causal TrackRaw pattern/chain/flag/slot/callback/sub-machine state transitions
@@ -2916,7 +2971,12 @@ func (p *Program) ScanStream(data []byte, initCtx ContextFlag, opts StreamOption
 		return sc.rawTrack.ctx, nil
 	}
 
-	p.finishAndTailScanStream(data, 0, initCtx, opts, sc, &lv)
+	start := 0
+	if p.rawACMachine(opts) {
+		p.scanRawAC(data, sc, &lv)
+		start = len(data)
+	}
+	p.finishAndTailScanStream(data, start, initCtx, opts, sc, &lv)
 	return sc.rawTrack.ctx, nil
 }
 
@@ -2932,7 +2992,7 @@ func (p *Program) ScanStreamBatch(inputs [][]byte, initCtx ContextFlag, opts Str
 	if len(inputs) == 0 {
 		return nil
 	}
-	if p == nil || len(p.machines) == 0 || !p.hasC99Fast() {
+	if p == nil || len(p.machines) == 0 || !p.hasC99Fast() || p.rawACMachine(opts) {
 		for k, data := range inputs {
 			if _, err := p.ScanStream(data, initCtx, opts, scratches[k]); err != nil {
 				return err

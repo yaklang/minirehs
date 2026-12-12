@@ -192,6 +192,7 @@ type prefixRuleSpec struct {
 }
 
 type linePrefixRuleSpec struct {
+	afterBreak     bool
 	allowLeadingWS bool
 	caseless       bool
 	hasFlag        bool
@@ -725,6 +726,14 @@ func (b *Builder) OnLinePrefix(allowLeadingWS bool, caseless bool, fn ActionFunc
 	(&MachineBuilder{b: b, m: &b.machines[MachineMain]}).OnLinePrefix(allowLeadingWS, caseless, fn, lits...)
 }
 
+// OnLinePrefixAfterBreak invokes fn only for strict line prefixes
+// immediately after CR or LF. The start of a track is not a line break.
+// The match excludes the delimiter and uses offsets in the current track.
+func (b *Builder) OnLinePrefixAfterBreak(caseless bool, fn ActionFunc, lits ...string) {
+	b.ensureMachine(MachineMain)
+	(&MachineBuilder{b: b, m: &b.machines[MachineMain]}).OnLinePrefixAfterBreak(caseless, fn, lits...)
+}
+
 // TrimSuffixFlag registers declarative suffix literals in MachineMain equivalent to HasSuffix(TrimSpace(b), lit).
 func (b *Builder) TrimSuffixFlag(caseless bool, flag FlagID, lits ...string) {
 	b.ensureMachine(MachineMain)
@@ -819,15 +828,24 @@ func (mb *MachineBuilder) LinePrefixFlag(allowLeadingWS bool, caseless bool, fla
 
 // OnLinePrefix compiles lits into the line-start prefix-tree DFA and invokes fn(ctx) on match.
 func (mb *MachineBuilder) OnLinePrefix(allowLeadingWS bool, caseless bool, fn ActionFunc, lits ...string) {
+	mb.onLinePrefix(allowLeadingWS, false, caseless, fn, lits)
+}
+func (mb *MachineBuilder) onLinePrefix(allowLeadingWS, afterBreak, caseless bool, fn ActionFunc, lits []string) {
 	if len(lits) == 0 || fn == nil {
 		return
 	}
 	mb.m.lineStarts = append(mb.m.lineStarts, linePrefixRuleSpec{
+		afterBreak:     afterBreak,
 		allowLeadingWS: allowLeadingWS,
 		caseless:       caseless,
 		fn:             fn,
 		lits:           append([]string(nil), lits...),
 	})
+}
+
+// OnLinePrefixAfterBreak is the sub-machine version of Builder.OnLinePrefixAfterBreak.
+func (mb *MachineBuilder) OnLinePrefixAfterBreak(caseless bool, fn ActionFunc, lits ...string) {
+	mb.onLinePrefix(false, true, caseless, fn, lits)
 }
 
 // TrimSuffixFlag compiles lits into this sub-machine's Aho-Corasick DFA as trailing-whitespace-tolerant

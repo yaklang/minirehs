@@ -131,25 +131,27 @@ type acDFA struct {
 }
 
 type trieOutEntry struct {
-	exactTrim bool
-	exactBit  uint8
-	hasFlag   bool
-	flag      FlagID
-	fn        ActionFunc
-	litLen    uint16
+	afterBreak bool
+	exactTrim  bool
+	exactBit   uint8
+	hasFlag    bool
+	flag       FlagID
+	fn         ActionFunc
+	litLen     uint16
 }
 
 // pureTrieDFA is a deterministic compressed anchored trie DFA (0 = root, DeadDFAState = sink).
 // Bit 31 (0x80000000) in trans marks accepting destinations; DeadDFAState (0x0000ffff) has bit 31 == 0.
 type pureTrieDFA struct {
-	enabled    bool
-	alphaMap   [256]uint8
-	alphaShift uint8
-	numStates  int
-	trans      []uint32
-	outStart   []uint32
-	outEnd     []uint32
-	outFlat    []trieOutEntry
+	afterBreakOnly bool
+	enabled        bool
+	alphaMap       [256]uint8
+	alphaShift     uint8
+	numStates      int
+	trans          []uint32
+	outStart       []uint32
+	outEnd         []uint32
+	outFlat        []trieOutEntry
 }
 
 type compiledDFAEffect struct {
@@ -3334,11 +3336,13 @@ func (b *Builder) compileStreaming(opts ...minirehs.Option) (*Program, error) {
 
 		if len(ms.lineStarts) > 0 {
 			var solStrictItems, solIndentItems []trieBuildItem
+			afterBreakOnly := true
 			for _, ls := range ms.lineStarts {
 				out := trieOutEntry{
-					hasFlag: ls.hasFlag,
-					flag:    ls.flag,
-					fn:      ls.fn,
+					afterBreak: ls.afterBreak,
+					hasFlag:    ls.hasFlag,
+					flag:       ls.flag,
+					fn:         ls.fn,
 				}
 				for _, lit := range ls.lits {
 					if lit == "" {
@@ -3349,12 +3353,14 @@ func (b *Builder) compileStreaming(opts ...minirehs.Option) (*Program, error) {
 						solIndentItems = append(solIndentItems, item)
 					} else {
 						solStrictItems = append(solStrictItems, item)
+						afterBreakOnly = afterBreakOnly && ls.afterBreak
 					}
 				}
 			}
 			var errTrie error
 			if len(solStrictItems) > 0 {
 				cm.solStrictTrie, errTrie = buildPureTrieDFA(solStrictItems)
+				cm.solStrictTrie.afterBreakOnly = afterBreakOnly
 				if errTrie != nil {
 					return nil, errTrie
 				}
