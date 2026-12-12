@@ -235,6 +235,7 @@ type glushkovProg struct {
 
 	// Trigger wiring: if acTriggered==false, dormant starter bits in compiledMachine.starterStarters[b] wake this NFA.
 	acTriggered bool
+	runePrefix  *runePrefix
 }
 
 type starterTrigger struct {
@@ -292,11 +293,12 @@ const (
 )
 
 type gbNode struct {
-	op   gbOp
-	zw   uint8
-	bset [4]uint64
-	pos  int
-	subs []*gbNode
+	op         gbOp
+	zw         uint8
+	bset       [4]uint64
+	pos        int
+	subs       []*gbNode
+	runePrefix *runePrefix
 }
 
 func (n *gbNode) setByte(b byte) {
@@ -515,7 +517,13 @@ func buildCharClassGBNode(pairs []rune, fold bool) *gbNode {
 	if len(alts) == 1 {
 		return alts[0]
 	}
-	return &gbNode{op: gbAlt, subs: alts}
+	node := &gbNode{op: gbAlt, subs: alts}
+	// Keep the compiler's exact UTF-8 expansion available as a bounded
+	// lookbehind. The ASCII alternative already fits in one class mask.
+	if len(boxes) > 0 && len(boxes) <= 32 && alts[0].op == gbByteClass {
+		node.runePrefix = &runePrefix{boxes: boxes, widths: boxLens}
+	}
+	return node
 }
 
 func foldASCIIOrUnicodeRuneNode(r rune, fold bool) *gbNode {
@@ -1372,49 +1380,51 @@ type glushkovPrefTrigger struct {
 	canContinue   bool
 }
 
+// singleTriggerByte reports the literal byte, whether it needs an exact case
+// check and whether the byte set represents one literal.
+func singleTriggerByte(bset [4]uint64) (byte, bool, bool) {
+	cnt := bits.OnesCount64(bset[0]) + bits.OnesCount64(bset[1]) + bits.OnesCount64(bset[2]) + bits.OnesCount64(bset[3])
+	if cnt == 1 {
+		for w := 0; w < 4; w++ {
+			if bset[w] != 0 {
+				b := byte(w*64 + bits.TrailingZeros64(bset[w]))
+				exact := (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+				return b, exact, true
+			}
+		}
+	}
+	if cnt == 2 {
+		// Check if exact ASCII case pair ('a' and 'A')
+		var bs [2]byte
+		idx := 0
+		for w := 0; w < 4; w++ {
+			m := bset[w]
+			for m != 0 {
+				bit := bits.TrailingZeros64(m)
+				m &= m - 1
+				bs[idx] = byte(w*64 + bit)
+				idx++
+			}
+		}
+		if (bs[0] >= 'A' && bs[0] <= 'Z' && bs[0]+('a'-'A') == bs[1]) ||
+			(bs[1] >= 'A' && bs[1] <= 'Z' && bs[1]+('a'-'A') == bs[0]) {
+			b := bs[0]
+			if b >= 'A' && b <= 'Z' {
+				b += 'a' - 'A'
+			}
+			return b, false, true
+		}
+	}
+	return 0, false, false
+}
+
 // extractGlushkovPrefTriggers tries to extract >=2B literal prefixes (or 1-byte preClass + >=2B literal,
 // with optional leading zero-width assertions) covering all entry paths of root so Glushkov can sleep
 // in acDFA until triggered.
-func extractGlushkovPrefTriggers(root *gbNode, gp *glushkovProg) ([]glushkovPrefTrigger, bool) {
+func extractGlushkovPrefTriggers(root *gbNode, gp *glushkovProg, runePrefixes bool) ([]glushkovPrefTrigger, bool) {
 	if root == nil {
 		return nil, false
 	}
-	singleByteOf := func(bset [4]uint64) (byte, bool, bool) {
-		cnt := bits.OnesCount64(bset[0]) + bits.OnesCount64(bset[1]) + bits.OnesCount64(bset[2]) + bits.OnesCount64(bset[3])
-		if cnt == 1 {
-			for w := 0; w < 4; w++ {
-				if bset[w] != 0 {
-					b := byte(w*64 + bits.TrailingZeros64(bset[w]))
-					exact := (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
-					return b, exact, true
-				}
-			}
-		}
-		if cnt == 2 {
-			// Check if exact ASCII case pair ('a' and 'A')
-			var bs [2]byte
-			idx := 0
-			for w := 0; w < 4; w++ {
-				m := bset[w]
-				for m != 0 {
-					bit := bits.TrailingZeros64(m)
-					m &= m - 1
-					bs[idx] = byte(w*64 + bit)
-					idx++
-				}
-			}
-			if (bs[0] >= 'A' && bs[0] <= 'Z' && bs[0]+('a'-'A') == bs[1]) ||
-				(bs[1] >= 'A' && bs[1] <= 'Z' && bs[1]+('a'-'A') == bs[0]) {
-				b := bs[0]
-				if b >= 'A' && b <= 'Z' {
-					b += 'a' - 'A'
-				}
-				return b, false, true
-			}
-		}
-		return 0, false, false
-	}
-
 	type branchPref struct {
 		leadZW     uint8
 		hasPre     bool
@@ -1439,7 +1449,7 @@ func extractGlushkovPrefTriggers(root *gbNode, gp *glushkovProg) ([]glushkovPref
 		case gbStar, gbQuest:
 			return nil, false
 		case gbByteClass:
-			if b, exact, ok := singleByteOf(n.bset); ok {
+			if b, exact, ok := singleTriggerByte(n.bset); ok {
 				var bp branchPref
 				bp.lit = []byte{b}
 				if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') {
@@ -1564,6 +1574,11 @@ func extractGlushkovPrefTriggers(root *gbNode, gp *glushkovProg) ([]glushkovPref
 		return nil, false
 	}
 
+	if runePrefixes {
+		if trigger, ok := runeLiteralPrefix(root, gp); ok {
+			return []glushkovPrefTrigger{trigger}, true
+		}
+	}
 	prefs, ok := extract(root, 0)
 	if !ok || len(prefs) == 0 {
 		return nil, false
@@ -3118,7 +3133,7 @@ func (b *Builder) compileStreaming(opts ...minirehs.Option) (*Program, error) {
 				break
 			}
 			gIdx := uint16(len(cm.glushkovs))
-			if prefs, prefOK := extractGlushkovPrefTriggers(root, &gp); prefOK {
+			if prefs, prefOK := extractGlushkovPrefTriggers(root, &gp, b.runePrefixes); prefOK {
 				gp.acTriggered = true
 				for _, pr := range prefs {
 					acItems = append(acItems, struct {

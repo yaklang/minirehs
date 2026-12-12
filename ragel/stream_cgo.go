@@ -384,9 +384,22 @@ func (p *Program) initC99Fast() {
 					cAcceptPtr = &cAccept[0]
 				}
 
+				// One copy per pattern. Each box contains a length and
+				// one inclusive byte range for each byte of the rune.
+				var prefix C.uint32_t
+				if r := gp.runePrefix; r != nil {
+					prefix = C.uint32_t(len(cRawPool)) + 1
+					cRawPool = append(cRawPool, C.uint8_t(len(r.boxes)))
+					for i, box := range r.boxes {
+						cRawPool = append(cRawPool, C.uint8_t(r.widths[i]))
+						for _, segment := range box[:r.widths[i]] {
+							cRawPool = append(cRawPool, C.uint8_t(segment.lo), C.uint8_t(segment.hi))
+						}
+					}
+				}
 				if C.ragel_c_prog_set_glushkov(
 					cp, C.uint32_t(gi), C.uint8_t(nw), boolToU8(gp.hasZW),
-					boolToU8(pr.pureOK), pr.start, pr.end,
+					boolToU8(pr.pureOK), pr.start, pr.end, prefix,
 					&first8[0], &ct8[0], &em8[0], &la8[0],
 					&reachFlat[0], C.uint32_t(len(reachFlat)),
 					excPtr, C.uint32_t(excRows),

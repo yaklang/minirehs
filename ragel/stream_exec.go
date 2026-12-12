@@ -1318,14 +1318,11 @@ func (p *Program) fireACOutputs(
 			}
 		} else {
 			if ent.hasPreClass {
-				if mFrom <= 0 {
+				width := ent.prefixWidth(cm, trackBuf[:mFrom])
+				if width == 0 {
 					continue
 				}
-				preB := trackBuf[mFrom-1]
-				if (ent.preClass[preB>>6] & (uint64(1) << (preB & 63))) == 0 {
-					continue
-				}
-				mFrom--
+				mFrom -= width
 			}
 			if ent.leadZW != 0 {
 				mFromZW := computeZWFlags(trackBuf, mFrom)
@@ -2210,14 +2207,11 @@ func (p *Program) collectAllMatchesStream(data []byte, sc *Scratch) {
 					sc.hitBuf = append(sc.hitBuf, minirehs.Match{ID: pid, From: mFrom, To: i + 1})
 				} else {
 					if ent.hasPreClass {
-						if mFrom <= 0 {
+						width := ent.prefixWidth(cm, data[:mFrom])
+						if width == 0 {
 							continue
 						}
-						preB := data[mFrom-1]
-						if (ent.preClass[preB>>6] & (uint64(1) << (preB & 63))) == 0 {
-							continue
-						}
-						mFrom--
+						mFrom -= width
 					}
 					if ent.leadZW != 0 {
 						mFromZW := computeZWFlags(data, mFrom)

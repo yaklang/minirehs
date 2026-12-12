@@ -200,6 +200,7 @@ typedef struct {
     uint8_t  pure_ok;
     uint32_t bind_start;
     uint32_t bind_end;
+    uint32_t rune_prefix; // One-based offset in raw_bytes_pool, or zero.
     uint64_t first[8];
     uint64_t chain_tgt[8];
     uint64_t exc_mask[8];
@@ -608,7 +609,7 @@ int ragel_c_prog_set_starter_nfas(
 );
 int ragel_c_prog_set_glushkov(
     ragel_c_prog *p, uint32_t g_idx, uint8_t nword, uint8_t has_zw,
-    uint8_t pure_ok, uint32_t bind_start, uint32_t bind_end,
+    uint8_t pure_ok, uint32_t bind_start, uint32_t bind_end, uint32_t rune_prefix,
     const uint64_t *first8,
     const uint64_t *chain_tgt8, const uint64_t *exc_mask8, const uint64_t *last_any8,
     const uint64_t *reach_flat, uint32_t reach_len,

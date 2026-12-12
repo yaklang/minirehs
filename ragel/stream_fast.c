@@ -367,7 +367,7 @@ int ragel_c_prog_set_starter_nfas(
 
 int ragel_c_prog_set_glushkov(
     ragel_c_prog *p, uint32_t g_idx, uint8_t nword, uint8_t has_zw,
-    uint8_t pure_ok, uint32_t bind_start, uint32_t bind_end,
+    uint8_t pure_ok, uint32_t bind_start, uint32_t bind_end, uint32_t rune_prefix,
     const uint64_t *first8,
     const uint64_t *chain_tgt8, const uint64_t *exc_mask8, const uint64_t *last_any8,
     const uint64_t *reach_flat, uint32_t reach_len,
@@ -384,6 +384,7 @@ int ragel_c_prog_set_glushkov(
     g->pure_ok = pure_ok;
     g->bind_start = bind_start;
     g->bind_end = bind_end;
+    g->rune_prefix = rune_prefix;
     if (first8) memcpy(g->first, first8, 8 * sizeof(uint64_t));
     memcpy(g->chain_tgt, chain_tgt8, 8 * sizeof(uint64_t));
     memcpy(g->exc_mask, exc_mask8, 8 * sizeof(uint64_t));
@@ -936,6 +937,37 @@ static RAGEL_NOINLINE int ragel_eval_c_guards(
     return 1;
 }
 
+// Use the compiler's own aligned UTF-8 byte ranges. A failed prefix must
+// skip the trigger on both the speculative and committing paths.
+static inline int ragel_prefix_width(
+    const ragel_c_prog *prog, const ragel_c_ac_out *ent,
+    const uint8_t *data, int32_t pos
+) {
+    if (pos <= 0) return 0;
+    uint8_t b = data[pos - 1];
+    const uint64_t *pm = prog->mask_pool + ((size_t)ent->pre_mask_idx << 2);
+    if ((pm[b >> 6] >> (b & 63)) & 1ULL) return 1;
+    if (b < 128) return 0;
+    uint32_t off = prog->glushkovs[ent->g_idx].rune_prefix;
+    if (!off) return 0;
+    const uint8_t *p = prog->raw_bytes_pool + (off - 1);
+    int count = *p++;
+    for (int j = 0; j < count; j++) {
+        int width = *p++;
+        if (width <= pos) {
+            int k = 0;
+            while (k < width) {
+                uint8_t x = data[pos - width + k];
+                if (x < p[2*k] || x > p[2*k+1]) break;
+                k++;
+            }
+            if (k == width) return width;
+        }
+        p += width * 2;
+    }
+    return 0;
+}
+
 static RAGEL_NOINLINE int ragel_ac_check_yield(
     const ragel_c_prog *prog, const uint8_t *data, int32_t i, int32_t n, int32_t next_ac, const int32_t *regs128
 ) {
@@ -975,11 +1007,9 @@ static RAGEL_NOINLINE int ragel_ac_check_yield(
             const ragel_c_glushkov *gp = &prog->glushkovs[ent->g_idx];
             if (gp->pure_ok) continue;
             if (ent->has_pre_class) {
-                if (m_from <= 0) continue;
-                uint8_t pb = data[m_from - 1];
-                const uint64_t *pm = prog->mask_pool + ((size_t)ent->pre_mask_idx << 2);
-                if (((pm[pb >> 6] >> (pb & 63)) & 1ULL) == 0) continue;
-                m_from--;
+                int width = ragel_prefix_width(prog, ent, data, m_from);
+                if (!width) continue;
+                m_from -= width;
             }
             if (ent->lead_zw != 0) {
                 uint8_t m_zw = ragel_compute_zw_flags(data, n, m_from);
@@ -1359,11 +1389,9 @@ static RAGEL_NOINLINE void ragel_ac_commit(
         }
         if (ent->kind == RAGEL_AC_GLUSHKOV) {
             if (ent->has_pre_class) {
-                if (m_from <= 0) continue;
-                uint8_t pb = data[m_from - 1];
-                const uint64_t *pm = prog->mask_pool + ((size_t)ent->pre_mask_idx << 2);
-                if (((pm[pb >> 6] >> (pb & 63)) & 1ULL) == 0) continue;
-                m_from--;
+                int width = ragel_prefix_width(prog, ent, data, m_from);
+                if (!width) continue;
+                m_from -= width;
             }
             if (ent->lead_zw != 0) {
                 uint8_t m_zw = ragel_compute_zw_flags(data, n, m_from);
