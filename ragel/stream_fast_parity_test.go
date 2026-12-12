@@ -66,6 +66,20 @@ func TestDecoderAndProductParity(t *testing.T) {
 			}
 		}
 	}
+	// Exercise specialized and general modes on the same scratch.
+	var roles [256]uint8
+	for i := range roles {
+		roles[i] = uint8(i % 6)
+	}
+	opts.EnableBase64Peek = true
+	opts.RoleLUT = &roles
+	for _, n := range []int{1080, 2044, 2047, 2048, 2050, 4100, 8200} {
+		pad := strings.Repeat("z", n)
+		check(fmt.Sprintf("queue-tail-%d", n), []byte("%20"+pad+"a%09b"+pad+"http%2509s:abc%252520resume"))
+		check(fmt.Sprintf("queue-compact-%d", n), []byte("%20"+pad+"/*!"+strings.Repeat("5", 2048)+"*/x%20resume"))
+	}
+	opts.RoleLUT = nil
+	opts.EnableBase64Peek = false
 	for i := 0; i < 256; i++ {
 		check(fmt.Sprintf("byte-%02x", i), []byte("a%20X+ABC"+string([]byte{byte(i)})+"20resume%2526tail"))
 	}
@@ -156,6 +170,76 @@ func BenchmarkStreamDecode(b *testing.B) {
 					}
 				}
 			})
+		}
+	}
+}
+
+// Force four separate products, then retire them one by one. A scalar
+// byte with an effect must commit earlier and later transitions exactly
+// once, regardless of which product produces it or where C yields.
+func TestSmallProductCommitParity(t *testing.T) {
+	b := NewBuilder()
+	seen := b.Slot("touch")
+	last := b.Reg("order")
+	b.OnMatch(b.Lit("resume"), func(c *ActionCtx) { c.AddSlot(seen, 11) })
+	for idx, period := range []int{23, 29, 31, 37} {
+		idx, period := idx, period
+		b.DefineParallelDFA(fmt.Sprintf("ring%d", idx), true, func(d *ParallelDFABuilder) {
+			ring := make([]DFAState, period)
+			ring[0] = d.Start()
+			for i := 1; i < len(ring); i++ {
+				ring[i] = d.NewState("")
+			}
+			for i, state := range ring {
+				next := ring[(i+1)%len(ring)]
+				d.OnByte(state, byte('A'+idx), DeadDFAState)
+				d.OnByte(state, '!', next, EffectAddSlot(seen, int32(i+1)), EffectSetReg(last, int32(idx*100+i)))
+				d.OnDefault(state, next)
+			}
+		})
+	}
+	p, e := b.Compile()
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer p.Close()
+	if len(p.prodDFAs) < 4 {
+		t.Fatalf("expected independent rings, got %d products", len(p.prodDFAs))
+	}
+	ref := p.PureGoView()
+	a, e := p.NewScratch()
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer a.Close()
+	z, e := ref.NewScratch()
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer z.Close()
+	var roles [256]uint8
+	for i := range roles {
+		roles[i] = uint8(i % 6)
+	}
+	full := StreamOptions{CollectMorphology: true, RoleLUT: &roles, EnableWindowEntropy: true, EnableSketch12: true, EnableInlineDecode: true, EnableSyntaxWindow: true, EnableBase64Peek: true, MaxDecodeBytes: 128 << 10}
+	for _, order := range []string{"DCBA", "CADB", "ACBD", "ABCD", "DCAB"} {
+		var s strings.Builder
+		for _, c := range order {
+			s.WriteString("%25" + strings.Repeat("91sample", 13) + "!resume!" + string(c) + "!%2520")
+		}
+		input := []byte(s.String())
+		for _, opts := range []StreamOptions{full, {}, full} {
+			ctx, e := p.ScanStream(input, 0, opts, a)
+			if e != nil {
+				t.Fatal(e)
+			}
+			want, e := ref.ScanStream(input, 0, opts, z)
+			if e != nil {
+				t.Fatal(e)
+			}
+			if ctx != want || a.Stats != z.Stats || a.Reg(last) != z.Reg(last) || a.Slot(seen) != z.Slot(seen) || !bytes.Equal(a.NormBytes(), z.NormBytes()) {
+				t.Fatalf("state or effects differ in order %s", order)
+			}
 		}
 	}
 }

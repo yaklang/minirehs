@@ -327,10 +327,6 @@ typedef struct {
     uint8_t  s0_strip_shell_empty_q;
     uint8_t  s0_strip_esc_el_braces;
 
-    uint8_t  s0_trail[10];
-    uint8_t  s0_trail_len;
-    uint8_t  s1_trail[10];
-    uint8_t  s1_trail_len;
     uint8_t  s2_trail[10];
     uint8_t  s2_trail_len;
 

@@ -3,10 +3,12 @@
 #include <string.h>
 
 #if defined(__GNUC__) || defined(__clang__)
+#define RAGEL_FORCEINLINE __attribute__((always_inline))
 #define RAGEL_NOINLINE __attribute__((noinline))
 #define RAGEL_UNLIKELY(x) __builtin_expect(!!(x), 0)
 #define RAGEL_LIKELY(x)   __builtin_expect(!!(x), 1)
 #else
+#define RAGEL_FORCEINLINE
 #define RAGEL_NOINLINE
 #define RAGEL_UNLIKELY(x) (x)
 #define RAGEL_LIKELY(x)   (x)
@@ -1650,6 +1652,34 @@ static RAGEL_NOINLINE uint64_t ragel_prods_commit(
     return active_prod;
 }
 
+static inline RAGEL_FORCEINLINE uint64_t ragel_prods_step(
+    const ragel_c_prog *prog, ragel_c_scan_state *st, uint64_t active_prod, uint8_t b,
+    uint8_t in_fence, uint64_t *flags16, uint64_t *unf_flags16, int32_t *slots128, int32_t *regs128
+) {
+    /* Small sets of product machines dominate the raw stream. Read all
+     * their candidate states before mutating any. Effects take the
+     * original ordered commit path from an unmodified start state. */
+    if (RAGEL_LIKELY(active_prod <= 7)) {
+        uint32_t next[3] = {0, 0, 0};
+        for (unsigned pi = 0; pi < 3; ++pi) {
+            if (active_prod & (1U << pi)) {
+                const ragel_c_prod *pr = &prog->prods[pi];
+                next[pi] = pr->trans[((uint32_t)st->prod_states[pi] << pr->alpha_shift) | pr->alpha_map[b]];
+            }
+        }
+        if (RAGEL_LIKELY(((next[0] | next[1] | next[2]) >> 31) == 0)) {
+            for (unsigned pi = 0; pi < 3; ++pi) {
+                if (active_prod & (1U << pi)) {
+                    st->prod_states[pi] = (uint16_t)next[pi];
+                    if (next[pi] == prog->prods[pi].dead_state) active_prod &= ~(1ULL << pi);
+                }
+            }
+            return active_prod;
+        }
+    }
+    return ragel_prods_commit(prog, st, active_prod, b, in_fence, flags16, unf_flags16, slots128, regs128);
+}
+
 static RAGEL_NOINLINE double ragel_win24_entropy(const uint8_t *seg, uint8_t *f) {
     uint8_t touched[24];
     int nt = 0;
@@ -1875,7 +1905,12 @@ static inline void ragel_sd_dec_sketch_push_inline(ragel_c_sd_state *sd, uint8_t
     }
 }
 
-int32_t ragel_scan_raw_fast(
+// Constants keep the hot variants branch free without duplicating the
+// transition logic or exposing a different C ABI to Go.
+enum ragel_stream_mode { STREAM_GENERAL, STREAM_FULL, STREAM_TRACK };
+
+static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
+    enum ragel_stream_mode mode,
     const ragel_c_prog *restrict prog,
     const uint8_t *restrict role_lut,
     const uint8_t *restrict data,
@@ -1947,15 +1982,15 @@ int32_t ragel_scan_raw_fast(
     const int32_t scan_limit = st->scan_limit;
     const int32_t n = st->n;
     const int32_t dec_limit = st->dec_limit;
-    const uint8_t track_only = st->track_only;
-    const uint8_t collect_morph = st->collect_morph;
-    const uint8_t has_role_lut = st->has_role_lut && (role_lut != NULL);
+    const uint8_t track_only = mode == STREAM_TRACK || (mode == STREAM_GENERAL && st->track_only);
+    const uint8_t collect_morph = mode == STREAM_FULL || (st->collect_morph);
+    const uint8_t has_role_lut = mode == STREAM_FULL || (st->has_role_lut && (role_lut != NULL));
     const uint8_t need_qb = st->need_quote_bracket;
-    const uint8_t enable_sk = st->enable_sketch12;
-    const uint8_t enable_b64 = st->enable_b64;
-    const uint8_t enable_dec = st->enable_inline_decode && (norm_buf != NULL);
+    const uint8_t enable_sk = mode == STREAM_FULL || (st->enable_sketch12);
+    const uint8_t enable_b64 = mode == STREAM_FULL || (st->enable_b64);
+    const uint8_t enable_dec = mode == STREAM_FULL || (st->enable_inline_decode && (norm_buf != NULL));
 
-    const uint8_t ac_use32 = prog->ac_use32;
+    const uint8_t ac_use32 = mode == STREAM_GENERAL && prog->ac_use32;
     const uint8_t ac_shift = prog->ac_alpha_shift;
     const uint8_t *restrict ac_amap = prog->ac_alpha_map;
     const uint16_t *restrict ac_t16 = prog->ac_trans16;
@@ -2099,7 +2134,7 @@ int32_t ragel_scan_raw_fast(
         uint8_t post_fence = (st->ctx & RAGEL_CTX_CODE_FENCE_MASK) != 0;
 
         if (RAGEL_UNLIKELY(active_prod != 0)) {
-            active_prod = ragel_prods_commit(prog, st, active_prod, b, post_fence,
+            active_prod = ragel_prods_step(prog, st, active_prod, b, post_fence,
                                              flags16, unf_flags16, slots128, regs128);
         }
 
@@ -2174,7 +2209,7 @@ int32_t ragel_scan_raw_fast(
         }
 
         // Two packed 32-byte blocks. Go finishes the partial window at EOF.
-        if (st->enable_syntax) {
+        if (mode == STREAM_FULL || st->enable_syntax) {
             st->syntax_cur += ragel_syntax_lut[b];
             if ((i & 31) == 31) {
                 uint64_t w = st->syntax_prev + st->syntax_cur;
@@ -2247,6 +2282,31 @@ int32_t ragel_scan_raw_fast(
     st->active_prod_mask = active_prod;
 
     return i;
+}
+
+int32_t ragel_scan_raw_fast(
+    const ragel_c_prog *restrict prog,
+    const uint8_t *restrict role_lut,
+    const uint8_t *restrict data,
+    ragel_c_cgo_scratch *restrict cgo,
+    ragel_c_track_fixed *restrict tf,
+    ragel_c_scratch_fixed *restrict sf,
+    int64_t *restrict roles48,
+    int32_t *restrict chain_i32,
+    uint16_t *restrict chain_u16,
+    uint8_t *restrict chain_u8,
+    uint8_t *restrict norm_buf,
+    int32_t *restrict norm_span
+) {
+    const ragel_c_scan_state *st = &cgo->st;
+#define SCAN(mode) ragel_scan_core(mode, prog, role_lut, data, cgo, tf, sf, roles48, chain_i32, chain_u16, chain_u8, norm_buf, norm_span)
+    if (!prog->ac_use32) {
+        if (st->track_only) return SCAN(STREAM_TRACK);
+        if (st->collect_morph && st->has_role_lut && role_lut && st->enable_inline_decode && norm_buf &&
+            st->enable_syntax && st->enable_sketch12 && st->enable_b64) return SCAN(STREAM_FULL);
+    }
+    return SCAN(STREAM_GENERAL);
+#undef SCAN
 }
 
 void ragel_scan_raw_batch8_fast(
