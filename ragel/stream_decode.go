@@ -516,7 +516,11 @@ func isSplitURISchemeAt(prevBytes []byte, src []byte) bool {
 	if !foundColon {
 		return false
 	}
-	return bytes.Equal(word[:wl], []byte("javascript")) || bytes.Equal(word[:wl], []byte("vbscript"))
+	switch string(word[:wl]) {
+	case "javascript", "vbscript", "http", "https", "data", "file", "ftp", "gopher", "ldap", "ldaps", "jar", "rmi", "dict", "php":
+		return true
+	}
+	return false
 }
 
 func cssHexEscapeAt(src []byte) (byte, int, bool) {
@@ -1021,18 +1025,12 @@ func decodeOneStep(
 				stats.NullBytes++
 				dec = ' '
 			}
-			if (dec == '\t' || dec == '\r' || dec == '\n') && hasLast && isAlphaASCII(lastByte) && n > 3 {
-				nx := src[3]
-				if dec == '\t' && (isAlphaASCII(nx) || nx == ':' || nx == '&' || nx == '%') {
-					res.consumed = 3
-					res.changed = true
-					return res
-				}
-				if nx == ':' || (len(prevTrail) >= 4 && bytes.HasSuffix(prevTrail, []byte("java")) && hasPrefixFoldBytes(src[3:], "script")) {
-					res.consumed = 3
-					res.changed = true
-					return res
-				}
+			// A decoded tab usually separates tokens (including a tag and
+			// its attributes). Only fold controls inside a known URI scheme.
+			if (dec == '\t' || dec == '\r' || dec == '\n') && n > 3 && isSplitURISchemeAt(prevTrail, src[3:]) {
+				res.consumed = 3
+				res.changed = true
+				return res
 			}
 			res.consumed = 3
 			res.emitLen = 1

@@ -264,8 +264,18 @@ static int sd_is_split_uri_scheme_at(const uint8_t *prev_bytes, int32_t prev_len
         break;
     }
     if (!found_colon) return 0;
-    return (wl == 10 && memcmp(word, "javascript", 10) == 0) ||
-           (wl == 8 && memcmp(word, "vbscript", 8) == 0);
+    switch (wl) {
+        case 3: return !memcmp(word, "ftp", 3) || !memcmp(word, "jar", 3) ||
+                       !memcmp(word, "rmi", 3) || !memcmp(word, "php", 3);
+        case 4: return !memcmp(word, "http", 4) || !memcmp(word, "data", 4) ||
+                       !memcmp(word, "file", 4) || !memcmp(word, "ldap", 4) ||
+                       !memcmp(word, "dict", 4);
+        case 5: return !memcmp(word, "https", 5) || !memcmp(word, "ldaps", 5);
+        case 6: return !memcmp(word, "gopher", 6);
+        case 8: return !memcmp(word, "vbscript", 8);
+        case 10: return !memcmp(word, "javascript", 10);
+        default: return 0;
+    }
 }
 
 static int sd_css_hex_escape_at(const uint8_t *src, int32_t n, uint8_t *out_val, int32_t *out_adv) {
@@ -684,18 +694,12 @@ static sd_step_res sd_decode_one_step(
                 cnt->null_bytes++;
                 dec = ' ';
             }
-            if ((dec == '\t' || dec == '\r' || dec == '\n') && has_last && sd_is_alpha(last_byte) && n > 3) {
-                uint8_t nx = src[3];
-                if (dec == '\t' && (sd_is_alpha(nx) || nx == ':' || nx == '&' || nx == '%')) {
-                    res.consumed = 3;
-                    res.changed = 1;
-                    return res;
-                }
-                if (nx == ':' || (prev_len >= 4 && memcmp(prev_trail + prev_len - 4, "java", 4) == 0 && sd_has_prefix_fold(src + 3, n - 3, "script", 6))) {
-                    res.consumed = 3;
-                    res.changed = 1;
-                    return res;
-                }
+            /* Preserve token separators except inside a recognized URI scheme. */
+            if ((dec == '\t' || dec == '\r' || dec == '\n') && n > 3 &&
+                sd_is_split_uri_scheme_at(prev_trail, prev_len, src + 3, n - 3)) {
+                res.consumed = 3;
+                res.changed = 1;
+                return res;
             }
             res.consumed = 3;
             res.emit_len = 1;
