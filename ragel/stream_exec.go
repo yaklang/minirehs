@@ -3062,6 +3062,7 @@ func (sc *Scratch) resetStats(bytesTotal int, opts StreamOptions) {
 		st.HTMLEntCount = 0
 		st.HexUniEsc = 0
 		st.EvasionUnicodeHits = 0
+		st.BidiMarkHits = 0
 		st.CommentHits = 0
 		st.NullBytes = 0
 		st.NestedLayers = 0

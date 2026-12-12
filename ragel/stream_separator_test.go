@@ -59,3 +59,39 @@ func TestDecodedTokenBoundaries(t *testing.T) {
 		s.Close()
 	}
 }
+
+func TestBidiMarkHitsAreASubsetOfUnicodeHits(t *testing.T) {
+	b := ragel.NewBuilder()
+	b.RuleFlag(b.Flag("word"), b.LitI("word"))
+	p, err := b.Compile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	for _, engine := range []*ragel.Program{p, p.PureGoView()} {
+		sc, err := engine.NewScratch()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, c := range []struct {
+			in           string
+			marks, total int
+		}{
+			{"label:1\u200e2\u200f3", 2, 2},
+			{"label:1%E2%80%8E2%E2%80%8F3", 2, 2},
+			{"label:1%25E2%2580%258E2%E2%80%AE3", 1, 2},
+			{"label:1\u200b2\u202e3", 0, 2},
+			{"label:1\u200e2%EF%BC%8F3", 1, 2},
+			{"label:سلام\u200fسلام", 0, 0},
+			{"label:normal data", 0, 0},
+			{strings.Repeat("label:1\u200e2", 350), 350, 350},
+			{"plain", 0, 0},
+		} {
+			_, err = engine.ScanStream([]byte(c.in), 0, ragel.StreamOptions{EnableInlineDecode: true}, sc)
+			if err != nil || sc.Stats.EvasionUnicodeHits != c.total || sc.Stats.BidiMarkHits != c.marks {
+				t.Fatalf("length %d: marks/total %d/%d, want %d/%d, err %v", len(c.in), sc.Stats.BidiMarkHits, sc.Stats.EvasionUnicodeHits, c.marks, c.total, err)
+			}
+		}
+		sc.Close()
+	}
+}

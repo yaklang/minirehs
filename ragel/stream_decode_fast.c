@@ -398,6 +398,7 @@ typedef struct {
     int32_t html_ent_count;
     int32_t hex_uni_esc;
     int32_t evasion_unicode_hits;
+    int32_t bidi_mark_hits;
     int32_t comment_hits;
     int32_t null_bytes;
 } sd_counters;
@@ -501,6 +502,7 @@ static RAGEL_SD_NOINLINE sd_step_res sd_decode_special(
         if (ascii_neighbor) {
             cnt->hex_uni_esc++;
             cnt->evasion_unicode_hits++;
+            if (src[2] == 0x8e || src[2] == 0x8f) cnt->bidi_mark_hits++;
         }
         res.consumed = 3;
         res.changed = 1;
@@ -1081,6 +1083,7 @@ static inline sd_counters sd_load_counters(const ragel_c_sd_state *sd) {
     c.html_ent_count = sd->html_ent_count;
     c.hex_uni_esc = sd->hex_uni_esc;
     c.evasion_unicode_hits = sd->evasion_unicode_hits;
+    c.bidi_mark_hits = sd->bidi_mark_hits;
     c.comment_hits = sd->comment_hits;
     c.null_bytes = sd->null_bytes;
     return c;
@@ -1091,6 +1094,7 @@ static inline void sd_store_counters(ragel_c_sd_state *sd, const sd_counters *c)
     sd->html_ent_count = c->html_ent_count;
     sd->hex_uni_esc = c->hex_uni_esc;
     sd->evasion_unicode_hits = c->evasion_unicode_hits;
+    sd->bidi_mark_hits = c->bidi_mark_hits;
     sd->comment_hits = c->comment_hits;
     sd->null_bytes = c->null_bytes;
 }

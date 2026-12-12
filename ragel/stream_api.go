@@ -922,6 +922,7 @@ type StreamStats struct {
 	HTMLEntCount       int
 	HexUniEsc          int
 	EvasionUnicodeHits int
+	BidiMarkHits       int // Subset of EvasionUnicodeHits due to U+200E (LRM) and U+200F (RLM).
 	CommentHits        int
 	NullBytes          int
 	NestedLayers       int

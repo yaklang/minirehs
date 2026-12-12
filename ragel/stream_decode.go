@@ -791,6 +791,9 @@ func decodeOneStep(
 		if asciiNeighbor {
 			stats.HexUniEsc++
 			stats.EvasionUnicodeHits++
+			if src[2] == 0x8e || src[2] == 0x8f {
+				stats.BidiMarkHits++
+			}
 		}
 		res.consumed = 3
 		res.changed = true

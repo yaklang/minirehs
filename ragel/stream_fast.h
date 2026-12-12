@@ -304,6 +304,7 @@ typedef struct {
     int32_t  html_ent_count;
     int32_t  hex_uni_esc;
     int32_t  evasion_unicode_hits;
+    int32_t  bidi_mark_hits;
     int32_t  comment_hits;
     int32_t  null_bytes;
     int32_t  nested_layers;
