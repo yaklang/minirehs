@@ -861,6 +861,7 @@ type StreamOptions struct {
 	EnableBase64Peek      bool
 	CollectMorphology     bool
 	RoleLUT               *[256]uint8
+	EnableSyntaxWindow    bool // track the densest raw punctuation window
 	EnableWindowEntropy   bool
 	EnableSketch12        bool
 	SkipSubMachines       uint64
@@ -871,11 +872,12 @@ type StreamOptions struct {
 // sliding-window entropy, inline decoding telemetry, and 12d N-gram sketches collected
 // during Program.ScanStream.
 type StreamStats struct {
-	BytesTotal int
-	Freq       [256]uint16
-	HeadRoles  [6]int
-	TailRoles  [6]int
-	Trans      [36]int
+	SyntaxWindow SyntaxWindow
+	BytesTotal   int
+	Freq         [256]uint16
+	HeadRoles    [6]int
+	TailRoles    [6]int
+	Trans        [36]int
 
 	Digits        int
 	Alphas        int

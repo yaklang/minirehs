@@ -436,6 +436,9 @@ typedef struct {
     int32_t case_flips;
     int32_t alpha_adj;
 
+    uint64_t syntax_prev, syntax_cur, syntax_best;
+    int32_t syntax_end;
+    uint8_t enable_syntax;
     uint8_t has_win_entropy;
     double  min_win_entropy;
     double  max_win_entropy;
@@ -524,7 +527,7 @@ typedef struct {
     ragel_c_starter_evt scratch_evts[RAGEL_MAX_STARTER_EVENTS];
 } ragel_c_cgo_scratch;
 
-int ragel_c_init_tables(int dummy);
+int ragel_c_init_tables(const uint64_t *syntax_table);
 void ragel_c_set_win24_lut(double log2_24, const double *clog2c25);
 ragel_c_prog *ragel_c_prog_alloc(void);
 void ragel_c_prog_free(ragel_c_prog *p);

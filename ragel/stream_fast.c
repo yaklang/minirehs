@@ -81,13 +81,15 @@ static uint8_t ragel_hex_lut[256];
 static uint8_t ragel_alpha_lut[256];
 static uint8_t ragel_word_lut[256];
 
-int ragel_c_init_tables(int dummy) {
-    (void)dummy;
+static uint64_t ragel_syntax_lut[256];
+
+int ragel_c_init_tables(const uint64_t *syntax_table) {
     if (ragel_tables_ready) {
         return 0;
     }
     for (int i = 0; i < 256; i++) {
         uint8_t b = (uint8_t)i;
+        ragel_syntax_lut[i] = syntax_table[i];
         ragel_lower_lut[i] = (b >= 'A' && b <= 'Z') ? (uint8_t)(b + ('a' - 'A')) : b;
         ragel_trim_ws_lut[i] = (b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\v' || b == '\f') ? 1 : 0;
         ragel_morph_lut[i] = 0;
@@ -2224,6 +2226,20 @@ int32_t ragel_scan_raw_fast(
                 } else {
                     if (st->cur_bracket_depth > 0) st->cur_bracket_depth--;
                 }
+            }
+        }
+
+        // Two packed 32-byte blocks. Go finishes the partial window at EOF.
+        if (st->enable_syntax) {
+            st->syntax_cur += ragel_syntax_lut[b];
+            if ((i & 31) == 31) {
+                uint64_t w = st->syntax_prev + st->syntax_cur;
+                if (i >= 63 && (st->syntax_end == 0 || (w >> 56) > (st->syntax_best >> 56))) {
+                    st->syntax_best = w;
+                    st->syntax_end = i + 1;
+                }
+                st->syntax_prev = st->syntax_cur;
+                st->syntax_cur = 0;
             }
         }
 

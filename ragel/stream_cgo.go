@@ -125,7 +125,7 @@ func (p *Program) initC99Fast() {
 	}
 
 	c99InitOnce.Do(func() {
-		C.ragel_c_init_tables(0)
+		C.ragel_c_init_tables((*C.uint64_t)(unsafe.Pointer(&syntaxWindowTable[0])))
 		C.ragel_c_set_win24_lut(C.double(winEntropyLog2_24), (*C.double)(unsafe.Pointer(&winEntropyCLog2CLUT[0])))
 	})
 
@@ -937,6 +937,13 @@ func (p *Program) marshalC99RawIn(sc *Scratch, startI int, opts StreamOptions, l
 	st.dec_limit = C.int32_t(lv.decLimit)
 	st.win_step = C.int32_t(lv.winStep)
 	st.next_win_end = C.int32_t(lv.nextWinEnd)
+	st.enable_syntax = boolToU8(opts.EnableSyntaxWindow)
+	if opts.EnableSyntaxWindow {
+		st.syntax_prev = C.uint64_t(lv.syntax.prev)
+		st.syntax_cur = C.uint64_t(lv.syntax.cur)
+		st.syntax_best = C.uint64_t(lv.syntax.best)
+		st.syntax_end = C.int32_t(lv.syntax.end)
+	}
 	st.dec_sketch_cursor = C.int32_t(lv.decSketchCur)
 	st.dec_track_cursor = C.int32_t(lv.decTrackCur)
 
@@ -1036,6 +1043,12 @@ func (p *Program) unmarshalC99RawOut(sc *Scratch, startI int, opts StreamOptions
 	}
 
 	lv.nextWinEnd = int(st.next_win_end)
+	if opts.EnableSyntaxWindow {
+		lv.syntax.prev = uint64(st.syntax_prev)
+		lv.syntax.cur = uint64(st.syntax_cur)
+		lv.syntax.best = uint64(st.syntax_best)
+		lv.syntax.end = int(st.syntax_end)
+	}
 	lv.decSketchCur = int(st.dec_sketch_cursor)
 
 	lv.rawTrimAcc.firstNonWS = int(st.first_non_ws)

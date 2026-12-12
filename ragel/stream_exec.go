@@ -2316,6 +2316,7 @@ type scanLoopVars struct {
 	caseFlips      int
 	alphaAdj       int
 	rawTrimAcc     trimAccum
+	syntax         syntaxWindowAccum
 	decSketchCur   int
 	decTrackCur    int
 	decTrackReady  bool
@@ -2464,6 +2465,9 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 
 			b := data[i]
 			lv.rawTrimAcc.step(i, b)
+			if opts.EnableSyntaxWindow {
+				lv.syntax.push(i, b)
+			}
 
 			// 1. Optional online morphology, UTF-8 DFA, roles, and bracket/quote state
 			if collectMorph {
@@ -2710,6 +2714,9 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 	}
 
 	sc.Stats.RawTrim = lv.rawTrimAcc.finish(n)
+	if opts.EnableSyntaxWindow {
+		sc.Stats.SyntaxWindow = lv.syntax.finish(n)
+	}
 
 	// EOF finalization: sparse morphology reduction over non-zero RawByteMask buckets + RawTrack
 	if lv.collectMorph {
@@ -2988,6 +2995,7 @@ func (p *Program) ScanStreamBatch(inputs [][]byte, initCtx ContextFlag, opts Str
 func (sc *Scratch) resetStats(bytesTotal int, opts StreamOptions) {
 	st := &sc.Stats
 	st.BytesTotal = bytesTotal
+	st.SyntaxWindow = SyntaxWindow{}
 	if sc.statsDirtyMorph {
 		for w := 0; w < 4; w++ {
 			base := w << 6

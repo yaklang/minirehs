@@ -161,6 +161,11 @@ db, _ := minirehs.Compile(patterns,
 `RegionTopK` 可单独使用。只设置 `MaxK` 可固定上限，同时设置 `MinK` 和 `ExpandAt` 可按得分调整保留量。
 同分时优先保留较小的字段编号。完整示例见 [ExampleRegionScanner](ragel/regions_test.go)。
 
+启用 `StreamOptions.EnableSyntaxWindow` 后，`StreamStats.SyntaxWindow` 记录原文中 ASCII 标点最多的窗口。
+窗口宽度 64 字节，步长 32 字节，末尾不足一窗也参与比较，同分保留最早区间。
+`Start` 和 `End` 表示左闭右开的字节范围。窗口内的引号、括号、转义标记等计数来自同一段原文。
+Go 和 C99 在主扫描循环里累加计数，独立于内联解码。关闭时返回零值。
+
 ## 测试与基准复现
 
 测试数据在 `testdata/`:
