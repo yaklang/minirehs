@@ -482,6 +482,13 @@ func buildCharClassGBNode(pairs []rune, fold bool) *gbNode {
 		if hi-lo <= 512 {
 			for r := lo; r <= hi; r++ {
 				for f := unicode.SimpleFold(r); f != r; f = unicode.SimpleFold(f) {
+					// regexp/syntax supplies sorted disjoint [lo,hi] pairs.
+					// A boundary or an insertion point between lo and hi is
+					// already covered. Expanding it again can turn a small
+					// class into hundreds of redundant UTF-8 positions.
+					if at, exact := slices.BinarySearch(pairs, f); exact || at&1 != 0 {
+						continue
+					}
 					appendUTF8BoxesForRuneRange(f, f, &asciiMask, &boxes, &boxLens)
 				}
 			}
