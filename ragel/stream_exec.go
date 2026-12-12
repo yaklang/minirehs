@@ -2689,6 +2689,8 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 							sc.sd.stepRawByte(data, i, sc.normBuf, sc.normRawFrom, sc.normRawTo, &sc.Stats)
 						} else if b == ' ' {
 							sc.sd.seenSpace = true
+						} else if b == '+' {
+							sc.sd.seenPlus = true
 						}
 					} else {
 						sc.sd.stepRawByte(data, i, sc.normBuf, sc.normRawFrom, sc.normRawTo, &sc.Stats)

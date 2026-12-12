@@ -76,7 +76,6 @@ static uint8_t ragel_lower_lut[256];
 static uint8_t ragel_trim_ws_lut[256];
 static uint8_t ragel_morph_lut[256];
 static uint8_t ragel_b64_body_lut[256];
-static uint8_t ragel_escape_cand_lut[256];
 static uint8_t ragel_hex_lut[256];
 static uint8_t ragel_alpha_lut[256];
 static uint8_t ragel_word_lut[256];
@@ -112,16 +111,6 @@ int ragel_c_init_tables(const uint64_t *syntax_table) {
         if ((b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') ||
             b == '+' || b == '/' || b == '-' || b == '_') {
             ragel_b64_body_lut[i] = 1;
-        }
-        switch (b) {
-            case 0: case '%': case '\\': case '&': case '/': case '$': case '<':
-            case 0xc0: case 0xc1: case 0xc4: case 0xe0: case 0xe2: case 0xe5: case 0xef: case 0xf0:
-            case '0': case '\'': case '"':
-                ragel_escape_cand_lut[i] = 1;
-                break;
-            default:
-                ragel_escape_cand_lut[i] = 0;
-                break;
         }
     }
     ragel_morph_lut['('] = 3;
@@ -463,6 +452,11 @@ int ragel_c_prog_add_prod(
     const ragel_c_dfa_eff *effects, uint32_t effects_len
 ) {
     if (!p || !alpha_map || !trans || trans_len == 0 || p->num_prods >= RAGEL_MAX_PRODS) return -1;
+    /* Product compilation excludes Go callbacks and control transfers.
+     * Enforce that contract here so the commit loop never needs to roll back. */
+    for (uint32_t i = 0; i < eff_table_len; ++i) {
+        if (!eff_table[i].pure_ok) return -1;
+    }
     ragel_c_prod *pr = &p->prods[p->num_prods++];
     pr->trans = (uint32_t *)ragel_dup_buf(trans, (size_t)trans_len * sizeof(uint32_t));
     if (!pr->trans) return -1;
@@ -1579,57 +1573,22 @@ static RAGEL_NOINLINE void ragel_tries_commit(
     }
 }
 
-typedef struct {
-    uint64_t next_active;
-    uint64_t eff_mask;
-    uint16_t next_states[RAGEL_MAX_PRODS];
-    uint32_t eff_idx[RAGEL_MAX_PRODS];
-} ragel_prod_step_res;
-
-static RAGEL_NOINLINE int ragel_prods_precheck(
-    const ragel_c_prog *prog, const ragel_c_scan_state *st, uint64_t active_prod, uint8_t b,
-    ragel_prod_step_res *out
+/* Only pure transitions reach this loop. Apply each active product once,
+ * in index order, after the byte's trie, runner, AC and fence effects. */
+static RAGEL_NOINLINE uint64_t ragel_prods_commit(
+    const ragel_c_prog *prog, ragel_c_scan_state *st, uint64_t active_prod, uint8_t b,
+    uint8_t in_fence, uint64_t *flags16, uint64_t *unf_flags16, int32_t *slots128, int32_t *regs128
 ) {
-    uint64_t next_active = active_prod;
-    uint64_t eff_mask = 0;
     uint64_t pm = active_prod;
     while (pm != 0) {
         int pi = __builtin_ctzll(pm);
         pm &= pm - 1;
         const ragel_c_prod *pr = &prog->prods[pi];
         uint32_t v = pr->trans[((uint32_t)st->prod_states[pi] << pr->alpha_shift) | pr->alpha_map[b]];
-        uint16_t ns;
+        uint16_t ns = (uint16_t)v;
         if (RAGEL_UNLIKELY(v & 0x80000000U)) {
-            uint32_t eidx = v & 0x7fffffffU;
-            const ragel_c_dfa_trans_eff *ed = &pr->eff_table[eidx];
-            if (!ed->pure_ok) return 1;
+            const ragel_c_dfa_trans_eff *ed = &pr->eff_table[v & 0x7fffffffU];
             ns = ed->next_state;
-            out->eff_idx[pi] = eidx;
-            eff_mask |= 1ULL << pi;
-        } else {
-            ns = (uint16_t)v;
-        }
-        out->next_states[pi] = ns;
-        if (ns == pr->dead_state) {
-            next_active &= ~(1ULL << pi);
-        }
-    }
-    out->next_active = next_active;
-    out->eff_mask = eff_mask;
-    return 0;
-}
-
-static RAGEL_NOINLINE void ragel_prods_commit(
-    const ragel_c_prog *prog, ragel_c_scan_state *st, uint64_t active_prod, const ragel_prod_step_res *pres,
-    uint8_t in_fence, uint64_t *flags16, uint64_t *unf_flags16, int32_t *slots128, int32_t *regs128
-) {
-    if (RAGEL_UNLIKELY(pres->eff_mask != 0)) {
-        uint64_t pm = pres->eff_mask;
-        while (pm != 0) {
-            int pi = __builtin_ctzll(pm);
-            pm &= pm - 1;
-            const ragel_c_prod *pr = &prog->prods[pi];
-            const ragel_c_dfa_trans_eff *ed = &pr->eff_table[pres->eff_idx[pi]];
             for (uint32_t ei = ed->eff_start; ei < ed->eff_end; ei++) {
                 const ragel_c_dfa_eff *eff = &pr->effects[ei];
                 switch (eff->op) {
@@ -1685,14 +1644,10 @@ static RAGEL_NOINLINE void ragel_prods_commit(
                 }
             }
         }
+        st->prod_states[pi] = ns;
+        if (ns == pr->dead_state) active_prod &= ~(1ULL << pi);
     }
-    uint64_t pm = active_prod;
-    while (pm != 0) {
-        int pi = __builtin_ctzll(pm);
-        pm &= pm - 1;
-        st->prod_states[pi] = pres->next_states[pi];
-    }
-    st->active_prod_mask = pres->next_active;
+    return active_prod;
 }
 
 static RAGEL_NOINLINE double ragel_win24_entropy(const uint8_t *seg, uint8_t *f) {
@@ -1700,19 +1655,16 @@ static RAGEL_NOINLINE double ragel_win24_entropy(const uint8_t *seg, uint8_t *f)
     int nt = 0;
     for (int j = 0; j < 24; j++) {
         uint8_t b = seg[j];
-        if (f[b] == 0) {
-            touched[nt++] = b;
-        }
-        f[b]++;
+        /* nt <= j < 24. Keep first-occurrence order without a data-dependent branch. */
+        touched[nt] = b;
+        nt += f[b]++ == 0;
     }
     double sum = 0.0;
     for (int k = 0; k < nt; k++) {
         uint8_t b = touched[k];
         int c = (int)f[b];
         f[b] = 0;
-        if (c > 1) {
-            sum += ragel_win24_clog2c[c];
-        }
+        sum += ragel_win24_clog2c[c]; /* 1 * log2(1) == 0 */
     }
     /* volatile rounding barrier: forbid FMA contraction (GCC defaults to -ffp-contract=fast on
      * arm64), keeping C99 bit-exact with the Pure-Go float64() barrier on every GOARCH. */
@@ -2077,14 +2029,6 @@ int32_t ragel_scan_raw_fast(
             }
         }
 
-        // 5. Speculative ProductDFA check
-        ragel_prod_step_res pres;
-        if (RAGEL_UNLIKELY(active_prod != 0)) {
-            if (RAGEL_UNLIKELY(ragel_prods_precheck(prog, st, active_prod, b, &pres))) {
-                break;
-            }
-        }
-
         // ==================== COMMIT BYTE i IN C99 (EXACT CAUSAL ORDER) ====================
 
         if (RAGEL_UNLIKELY(st->has_pending_trim) && !ragel_trim_ws_lut[b]) {
@@ -2155,8 +2099,8 @@ int32_t ragel_scan_raw_fast(
         uint8_t post_fence = (st->ctx & RAGEL_CTX_CODE_FENCE_MASK) != 0;
 
         if (RAGEL_UNLIKELY(active_prod != 0)) {
-            ragel_prods_commit(prog, st, active_prod, &pres, post_fence, flags16, unf_flags16, slots128, regs128);
-            active_prod = pres.next_active;
+            active_prod = ragel_prods_commit(prog, st, active_prod, b, post_fence,
+                                             flags16, unf_flags16, slots128, regs128);
         }
 
         if (track_only) {
@@ -2269,10 +2213,12 @@ int32_t ragel_scan_raw_fast(
         // Inline 3-layer pipelined streaming decoder + 12-d decoded sketch
         if (enable_dec && i < dec_limit) {
             if (RAGEL_LIKELY(!sd->forked)) {
-                if (RAGEL_UNLIKELY(ragel_escape_cand_lut[b])) {
+                if (RAGEL_UNLIKELY(ragel_sd_lead[b] == RAGEL_SD_FORK)) {
                     ragel_sd_step_raw_byte(sd, data, i, norm_buf, norm_raw_from, norm_raw_to);
                 } else if (b == ' ') {
                     sd->seen_space = 1;
+                } else if (b == '+') {
+                    sd->seen_plus = 1;
                 }
             } else if (i == sd->s0_next_idx) {
                 ragel_sd_step_raw_byte(sd, data, i, norm_buf, norm_raw_from, norm_raw_to);

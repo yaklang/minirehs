@@ -665,6 +665,7 @@ func (p *Program) initC99Decoder(sc *Scratch, decLimit, decCap int) {
 	sd := &sc.cgo.raw.sd
 	sd.forked = 0
 	sd.seen_space = 0
+	sd.seen_plus = 0
 	sd.s0_changed = 0
 	sd.finished = 0
 	sd.has_decoded = 0
@@ -706,6 +707,8 @@ func (p *Program) stepC99DecoderByte(sc *Scratch, data []byte, i int, enableSk b
 	if sd.forked == 0 && !escapeCandLUT[b] {
 		if b == ' ' {
 			sd.seen_space = 1
+		} else if b == '+' {
+			sd.seen_plus = 1
 		}
 		return int(sd.norm_out)
 	}

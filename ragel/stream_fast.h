@@ -19,6 +19,11 @@
 #define RAGEL_DEC_STAGE_CAP 2048
 #define RAGEL_DEC_LOOKAHEAD_LAG 384
 
+/* A lead can start a fork, continue a previously forked decode or
+ * represent a form space only at the first stage. */
+enum { RAGEL_SD_FORK = 1, RAGEL_SD_CONTINUE, RAGEL_SD_PLUS };
+extern const uint8_t ragel_sd_lead[256];
+
 enum {
     RAGEL_ZW_BEGIN_LINE  = 1 << 0,
     RAGEL_ZW_END_LINE    = 1 << 1,
@@ -284,6 +289,7 @@ typedef struct {
     // Hot 64-byte header (only fields zeroed on reset when no escape triggers!)
     uint8_t  forked;
     uint8_t  seen_space;
+    uint8_t  seen_plus;
     uint8_t  s0_changed;
     uint8_t  finished;
     uint8_t  has_decoded;
@@ -342,6 +348,7 @@ typedef struct {
     uint8_t  s2_strip_shell_empty_q;
     uint8_t  s2_strip_esc_el_braces;
 
+    uint8_t  q1_may_decode;
     uint8_t  q2_changed;
     uint8_t  q3_changed;
     uint8_t  dec_utf8_state;

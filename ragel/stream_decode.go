@@ -1692,6 +1692,7 @@ func accumNormByteStats(b byte, idx int, sd *streamDecoder, stats *StreamStats) 
 type streamDecoder struct {
 	forked    bool
 	seenSpace bool
+	seenPlus  bool
 	s0Changed bool
 	s0NextIdx int
 	decLimit  int
@@ -1732,6 +1733,7 @@ type streamDecoder struct {
 func (sd *streamDecoder) reset(decLimit int) {
 	sd.forked = false
 	sd.seenSpace = false
+	sd.seenPlus = false
 	sd.s0Changed = false
 	sd.s0NextIdx = 0
 	sd.decLimit = decLimit
@@ -1931,15 +1933,8 @@ func (sd *streamDecoder) stepRawByte(raw []byte, i int, normBuf []byte, normRawF
 			if startT < 0 {
 				startT = 0
 			}
-			hasPrePlus := false
-			if sd.s0.convertQueryPlus {
-				for k := 0; k < i; k++ {
-					if raw[k] == '+' {
-						hasPrePlus = true
-						break
-					}
-				}
-			}
+			// A rejected probe must never walk the entire prefix again.
+			hasPrePlus := sd.s0.convertQueryPlus && sd.seenPlus
 			for k := startT; k < i; k++ {
 				ch := asciiLowerLUT[raw[k]]
 				if sd.s0.convertQueryPlus && ch == '+' {
@@ -1998,6 +1993,8 @@ func (sd *streamDecoder) stepRawByte(raw []byte, i int, normBuf []byte, normRawF
 		} else {
 			if b == ' ' {
 				sd.seenSpace = true
+			} else if b == '+' {
+				sd.seenPlus = true
 			}
 			return
 		}
