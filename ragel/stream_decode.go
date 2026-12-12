@@ -859,6 +859,7 @@ func decodeOneStep(
 		return res
 	}
 	if convertQueryPlus && b == '+' {
+		stats.QueryPlusDecoded = true
 		res.consumed = 1
 		res.emitLen = 1
 		res.emit[0] = ' '
@@ -1976,6 +1977,7 @@ func (sd *streamDecoder) stepRawByte(raw []byte, i int, normBuf []byte, normRawF
 			for k := 0; k < i; k++ {
 				outB := asciiLowerLUT[raw[k]]
 				if sd.s0.convertQueryPlus && raw[k] == '+' {
+					stats.QueryPlusDecoded = true
 					outB = ' '
 					sd.s0Changed = true
 				}

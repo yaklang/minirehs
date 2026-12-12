@@ -2330,7 +2330,7 @@ type scanLoopVars struct {
 	useC99         bool
 }
 
-func (p *Program) prepareScanStream(data []byte, initCtx ContextFlag, opts StreamOptions, sc *Scratch, lv *scanLoopVars, forceC99 bool) {
+func (p *Program) prepareScanStream(data []byte, initCtx ContextFlag, opts StreamOptions, sc *Scratch, lv *scanLoopVars, forceC99, literalPlus bool) {
 	n := len(data)
 	sc.resetStats(n, opts)
 	sc.curQuoteByte = 0
@@ -2363,9 +2363,10 @@ func (p *Program) prepareScanStream(data []byte, initCtx ContextFlag, opts Strea
 		}
 		ensureStreamDecodeBufs(sc, decCap)
 		if useC99 {
-			p.initC99Decoder(sc, decLimit, decCap)
+			p.initC99Decoder(sc, decLimit, decCap, literalPlus)
 		} else {
 			sc.sd.reset(decLimit)
+			sc.sd.s0.queryPlusChecked = literalPlus
 		}
 	}
 	if opts.EnableBase64Peek {
@@ -2952,6 +2953,10 @@ func (p *Program) scanRawAC(data []byte, sc *Scratch, lv *scanLoopVars) {
 //
 // Zero heap allocations when Scratch is reused and MaxDecodeBytes <= DefaultMaxDecodeBytes.
 func (p *Program) ScanStream(data []byte, initCtx ContextFlag, opts StreamOptions, sc *Scratch) (ContextFlag, error) {
+	return p.scanStream(data, initCtx, opts, sc, false)
+}
+
+func (p *Program) scanStream(data []byte, initCtx ContextFlag, opts StreamOptions, sc *Scratch, literalPlus bool) (ContextFlag, error) {
 	if p == nil || len(p.machines) == 0 {
 		// Fallback gracefully if Program fell back to p.db
 		if p != nil && p.db != nil {
@@ -2962,7 +2967,7 @@ func (p *Program) ScanStream(data []byte, initCtx ContextFlag, opts StreamOption
 	}
 
 	var lv scanLoopVars
-	p.prepareScanStream(data, initCtx, opts, sc, &lv, false)
+	p.prepareScanStream(data, initCtx, opts, sc, &lv, false, literalPlus)
 	if lv.n == 0 {
 		p.finalizeTrackEOF(sc, &sc.rawTrack, TrackRaw, data, data)
 		if !opts.SkipLegacyMaterialize {
@@ -2986,6 +2991,12 @@ func (p *Program) ScanStream(data []byte, initCtx ContextFlag, opts StreamOption
 // Produces bit-exact identical Scratch state and StreamStats to calling ScanStream individually,
 // with zero heap allocations when scratches are reused.
 func (p *Program) ScanStreamBatch(inputs [][]byte, initCtx ContextFlag, opts StreamOptions, scratches []*Scratch) error {
+	return p.scanStreamBatch(inputs, initCtx, opts, scratches, 0)
+}
+
+// Only RegionScanner (up to eight inputs at a time) specifies a mask.
+// Select by input index before compacting or reordering scratch buffers.
+func (p *Program) scanStreamBatch(inputs [][]byte, initCtx ContextFlag, opts StreamOptions, scratches []*Scratch, literalPlus uint8) error {
 	if len(scratches) < len(inputs) {
 		return errors.New("ragel.ScanStreamBatch: len(scratches) < len(inputs)")
 	}
@@ -2994,7 +3005,7 @@ func (p *Program) ScanStreamBatch(inputs [][]byte, initCtx ContextFlag, opts Str
 	}
 	if p == nil || len(p.machines) == 0 || !p.hasC99Fast() || p.rawACMachine(opts) {
 		for k, data := range inputs {
-			if _, err := p.ScanStream(data, initCtx, opts, scratches[k]); err != nil {
+			if _, err := p.scanStream(data, initCtx, opts, scratches[k], literalPlus&(1<<k) != 0); err != nil {
 				return err
 			}
 		}
@@ -3040,12 +3051,12 @@ func (p *Program) ScanStreamBatch(inputs [][]byte, initCtx ContextFlag, opts Str
 	for idx, data := range inputs {
 		sc := scratches[idx]
 		if len(data) == 0 || len(data) > 0x7fffffff {
-			if _, err := p.ScanStream(data, initCtx, opts, sc); err != nil {
+			if _, err := p.scanStream(data, initCtx, opts, sc, literalPlus&(1<<idx) != 0); err != nil {
 				return err
 			}
 			continue
 		}
-		p.prepareScanStream(data, initCtx, opts, sc, &bLV[bCount], true)
+		p.prepareScanStream(data, initCtx, opts, sc, &bLV[bCount], true, literalPlus&(1<<idx) != 0)
 		if sc.rawTrack.curMachine != MachineMain || sc.rawTrack.activeDFAMask != 0 || sc.rawTrack.activeSubMask != 0 {
 			p.finishAndTailScanStream(data, 0, initCtx, opts, sc, &bLV[bCount])
 			continue
@@ -3065,6 +3076,7 @@ func (p *Program) ScanStreamBatch(inputs [][]byte, initCtx ContextFlag, opts Str
 func (sc *Scratch) resetStats(bytesTotal int, opts StreamOptions) {
 	st := &sc.Stats
 	st.BytesTotal = bytesTotal
+	st.QueryPlusDecoded = false
 	st.SyntaxWindow = SyntaxWindow{}
 	if sc.statsDirtyMorph {
 		for w := 0; w < 4; w++ {

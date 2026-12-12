@@ -935,6 +935,7 @@ type StreamStats struct {
 	MaxWinEntropy float64
 
 	HasDecoded         bool
+	QueryPlusDecoded   bool // At least one raw '+' was inferred to be a query space.
 	NormLen            int
 	URLEncBytes        int
 	HTMLEntCount       int

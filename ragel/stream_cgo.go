@@ -661,11 +661,12 @@ func boolToU8(v bool) C.uint8_t {
 	return 0
 }
 
-func (p *Program) initC99Decoder(sc *Scratch, decLimit, decCap int) {
+func (p *Program) initC99Decoder(sc *Scratch, decLimit, decCap int, literalPlus bool) {
 	sd := &sc.cgo.raw.sd
 	sd.forked = 0
 	sd.seen_space = 0
 	sd.seen_plus = 0
+	sd.used_query_plus = 0
 	sd.s0_changed = 0
 	sd.finished = 0
 	sd.has_decoded = 0
@@ -689,7 +690,7 @@ func (p *Program) initC99Decoder(sc *Scratch, decLimit, decCap int) {
 	for k := 0; k < 12; k++ {
 		sd.dec_sk_acc[k] = 0
 	}
-	sd.s0_query_plus_checked = 0
+	sd.s0_query_plus_checked = boolToU8(literalPlus)
 	sd.s0_convert_query_plus = 0
 	sd.s0_short_flags_checked = 0
 	sd.s0_strip_json_split = 0
@@ -743,6 +744,7 @@ func (p *Program) finishC99Decoder(sc *Scratch, enableSk bool, decSketchCur *int
 		*decSketchCur = int(st.dec_sketch_cursor)
 	}
 	sc.Stats.URLEncBytes = int(sd.url_enc_bytes)
+	sc.Stats.QueryPlusDecoded = sd.used_query_plus != 0
 	sc.Stats.HTMLEntCount = int(sd.html_ent_count)
 	sc.Stats.HexUniEsc = int(sd.hex_uni_esc)
 	sc.Stats.EvasionUnicodeHits = int(sd.evasion_unicode_hits)

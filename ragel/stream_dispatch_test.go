@@ -117,7 +117,7 @@ func TestRawACMachineParity(t *testing.T) {
 			t.Fatal(err)
 		}
 		var lv scanLoopVars
-		ref.prepareScanStream(buf, ctx, o, bsc, &lv, false)
+		ref.prepareScanStream(buf, ctx, o, bsc, &lv, false, false)
 		ref.finishAndTailScanStream(buf, 0, ctx, o, bsc, &lv)
 		if a.Stats != bsc.Stats || a.Reg(order) != bsc.Reg(order) || a.Slot(hits) != bsc.Slot(hits) || a.HasFlag(flag) != bsc.HasFlag(flag) ||
 			a.rawTrack.acState != bsc.rawTrack.acState || a.rawTrack.ctx != bsc.rawTrack.ctx || a.curQuoteByte != bsc.curQuoteByte || a.curBracketDepth != bsc.curBracketDepth {

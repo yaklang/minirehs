@@ -1366,6 +1366,7 @@ RAGEL_SD_NOINLINE void ragel_sd_step_raw_byte(
             for (int32_t k = 0; k < i; k++) {
                 uint8_t out_b = sd_lower(raw[k]);
                 if (sd->s0_convert_query_plus && raw[k] == '+') {
+                    sd->used_query_plus = 1;
                     out_b = ' ';
                     sd->s0_changed = 1;
                 }
@@ -1413,6 +1414,7 @@ RAGEL_SD_NOINLINE void ragel_sd_step_raw_byte(
         if (res.consumed <= 0) res.consumed = 1;
         if (i + res.consumed > sd->dec_limit) res.consumed = sd->dec_limit - i;
         sd->s0_in_css_hex = res.in_css_hex;
+        if (b == '+' && sd->s0_convert_query_plus) sd->used_query_plus = 1;
         if (res.changed) {
             sd->s0_changed = 1;
             if (sd->s0_tag_age >= 0) sd->s0_tag_age += res.emit_len;

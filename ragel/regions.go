@@ -29,16 +29,17 @@ type RegionVisitor func(index int, data []byte, sc *Scratch)
 // to each region, never propagated across boundaries. Use one scanner per
 // goroutine. A scanner must not be copied after first use.
 type RegionScanner struct {
-	program *Program
-	ctx     ContextFlag
-	opts    StreamOptions
-	limits  RegionLimits
-	visit   RegionVisitor
-	stats   RegionStats
-	pending int
-	data    [8][]byte
-	ids     [8]int
-	lanes   [8]*Scratch
+	program     *Program
+	ctx         ContextFlag
+	opts        StreamOptions
+	limits      RegionLimits
+	visit       RegionVisitor
+	stats       RegionStats
+	pending     int
+	literalPlus uint8
+	data        [8][]byte
+	ids         [8]int
+	lanes       [8]*Scratch
 }
 
 var (
@@ -73,6 +74,18 @@ func (s *RegionScanner) Begin(ctx ContextFlag, opts StreamOptions, limits Region
 // immutable until its visit or the next Flush/Finish. A false result without
 // an error indicates a budget skip. Empty regions count toward MaxRegions.
 func (s *RegionScanner) Push(index int, data []byte) (bool, error) {
+	return s.push(index, data, false)
+}
+
+// PushLiteralPlus is Push for a region whose '+' characters are data.
+// It also applies after a form parser has translated its separators.
+// Inline percent decoding stays enabled, but the decoder need not
+// infer query syntax from other bytes in this region.
+func (s *RegionScanner) PushLiteralPlus(index int, data []byte) (bool, error) {
+	return s.push(index, data, true)
+}
+
+func (s *RegionScanner) push(index int, data []byte, literalPlus bool) (bool, error) {
 	if s.visit == nil {
 		return false, errRegionState
 	}
@@ -83,6 +96,9 @@ func (s *RegionScanner) Push(index int, data []byte) (bool, error) {
 		return false, nil
 	}
 	s.stats.Bytes += len(data)
+	if literalPlus {
+		s.literalPlus |= 1 << s.pending
+	}
 	s.ids[s.pending], s.data[s.pending] = index, data
 	s.pending++
 	if s.pending == len(s.data) {
@@ -127,7 +143,7 @@ func (s *RegionScanner) Flush() error {
 			}
 		}
 	}
-	if err := s.program.ScanStreamBatch(s.data[:n], s.ctx, s.opts, lanes); err != nil {
+	if err := s.program.scanStreamBatch(s.data[:n], s.ctx, s.opts, lanes, s.literalPlus); err != nil {
 		s.abort()
 		return err
 	}
@@ -140,6 +156,7 @@ func (s *RegionScanner) Flush() error {
 		s.stats.Scanned++
 	}
 	clear(s.data[:n])
+	s.literalPlus = 0
 	s.pending = 0
 	return nil
 }
@@ -176,6 +193,7 @@ func (s *RegionScanner) placeLongLanes(out *[8]*Scratch, first int) {
 
 func (s *RegionScanner) abort() {
 	clear(s.data[:s.pending])
+	s.literalPlus = 0
 	s.pending = 0
 	s.visit = nil
 	s.opts = StreamOptions{}

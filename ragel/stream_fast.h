@@ -294,6 +294,7 @@ typedef struct {
     uint8_t  finished;
     uint8_t  has_decoded;
     uint8_t  norm_valid_utf8;
+    uint8_t  used_query_plus;
     int32_t  s0_next_idx;
     int32_t  dec_limit;
     int32_t  norm_cap;

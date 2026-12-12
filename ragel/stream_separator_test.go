@@ -95,3 +95,75 @@ func TestBidiMarkHitsAreASubsetOfUnicodeHits(t *testing.T) {
 		sc.Close()
 	}
 }
+
+func TestRegionPlusByInput(t *testing.T) {
+	b := ragel.NewBuilder()
+	plus := b.Flag("literal_plus")
+	b.RuleFlag(plus, b.Lit("first+second+tail+end"))
+	p, err := b.Compile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	const in = "first+second%2btail+end"
+	for _, engine := range []*ragel.Program{p, p.PureGoView()} {
+		s, err := engine.NewRegionScanner()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+		for pass := 0; pass < 2; pass++ {
+			opts := ragel.StreamOptions{EnableInlineDecode: true, CollectMorphology: true, EnableSketch12: true, MaxDecodeBytes: 2 * ragel.DefaultMaxDecodeBytes}
+			literal := func(i int) bool { return (pass+i/8+i)%2 == 0 }
+			next := 0
+			err = s.Begin(0, opts, ragel.RegionLimits{}, func(i int, data []byte, sc *ragel.Scratch) {
+				if next != i {
+					t.Fatalf("input order: %d != %d", i, next)
+				}
+				next++
+				if sc.Stats.QueryPlusDecoded != (len(data) != 0 && !literal(i)) {
+					t.Fatalf("wrong conversion at input %d pass %d", i, pass)
+				}
+				if len(data) == 0 {
+					return
+				}
+				want := "first second+tail end"
+				if literal(i) {
+					want = "first+second+tail+end"
+				}
+				if !strings.HasPrefix(string(sc.NormBytes()), want) || sc.TrackHasFlag(ragel.TrackDecoded, plus) != literal(i) || sc.TrackHasFlag(ragel.TrackRaw, plus) {
+					t.Fatalf("lane %d literal=%v got %.22q", i, literal(i), sc.NormBytes())
+				}
+				for _, span := range [][3]int{{5, 5, 6}, {12, 12, 15}, {17, 19, 20}} {
+					lo, hi := sc.NormRawRange(span[0], span[0]+1)
+					if lo != span[1] || hi != span[2] {
+						t.Fatalf("source %v got %d:%d", span, lo, hi)
+					}
+				}
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i := 0; i < 19; i++ {
+				v := in
+				if i%8 == 1 {
+					v = ""
+				}
+				if i == 5 || i == 10 {
+					v += strings.Repeat("a", ragel.DefaultMaxDecodeBytes)
+				}
+				push := s.Push
+				if literal(i) {
+					push = s.PushLiteralPlus
+				}
+				if ok, err := push(i, []byte(v)); !ok || err != nil {
+					t.Fatal("push", i, err)
+				}
+			}
+			stats, err := s.Finish()
+			if err != nil || next != 19 || stats.Batches != 3 {
+				t.Fatal(stats, err)
+			}
+		}
+	}
+}
