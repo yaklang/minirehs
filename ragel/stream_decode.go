@@ -1387,6 +1387,42 @@ func (bt *b64Tracker) step(b byte, i int, inFence bool) {
 	}
 }
 
+const (
+	b64Upper byte = 1 << iota
+	b64Other
+	b64Punct
+	b64URL
+	b64Std
+)
+
+// Classify a bounded candidate once, including its alphabet. In particular
+// a padded token uses the URL alphabet if '-' or '_' occurs, while an
+// unpadded one uses standard encoding if '+' or '/' occurs.
+var tokenClass = func() (table [256]byte) {
+	for i := range table {
+		switch c := byte(i); {
+		case c >= 'A' && c <= 'Z':
+			table[i] = b64Upper
+		case c >= 'a' && c <= 'z' || c >= '0' && c <= '9':
+			table[i] = b64Other
+		case c == '-' || c == '_':
+			table[i] = b64Other | b64Punct | b64URL
+		case c == '+' || c == '/':
+			table[i] = b64Other | b64Punct | b64Std
+		case c == '=':
+			table[i] = b64Other | b64Punct
+		}
+	}
+	return
+}()
+
+func tokenClasses(seg []byte) (classes byte) {
+	for _, b := range seg {
+		classes |= tokenClass[b]
+	}
+	return
+}
+
 func (bt *b64Tracker) finish(raw []byte, limit int, b64Buf *[512]byte, stats *StreamStats) bool {
 	if limit > len(raw) {
 		limit = len(raw)
@@ -1412,7 +1448,8 @@ func (bt *b64Tracker) finish(raw []byte, limit int, b64Buf *[512]byte, stats *St
 	wroteJWT := false
 	wroteBest := false
 	if bt.jwtMatched {
-		nextPos := appendDecodedB64TokenInto(raw[bt.jwtStart:bt.jwtEnd], b64Buf, writePos, false, stats)
+		seg := raw[bt.jwtStart:bt.jwtEnd]
+		nextPos := appendDecodedB64TokenInto(seg, b64Buf, writePos, false, tokenClasses(seg), stats)
 		wroteJWT = nextPos > writePos
 		writePos = nextPos
 	}
@@ -1424,30 +1461,12 @@ func (bt *b64Tracker) finish(raw []byte, limit int, b64Buf *[512]byte, stats *St
 		bestLen = 680
 	}
 	seg := raw[bt.bestFrom : bt.bestFrom+bestLen]
-	hasUpper, hasLower, hasDigitOrPad, hasB64Punct := false, false, false, false
-	for _, b := range seg {
-		switch {
-		case b >= 'A' && b <= 'Z':
-			hasUpper = true
-		case b >= 'a' && b <= 'z':
-			hasLower = true
-		case b >= '0' && b <= '9':
-			hasDigitOrPad = true
-		case b == '=' || b == '+' || b == '/' || b == '-' || b == '_':
-			hasDigitOrPad = true
-			hasB64Punct = true
-		}
-	}
-	if !hasB64Punct && len(seg) < 24 {
+	classes := tokenClasses(seg)
+	plain := classes&b64Punct == 0
+	if plain && bestLen < 24 || classes&(b64Upper|b64Other) != b64Upper|b64Other {
 		return wroteJWT && bt.jwtInFence
 	}
-	if bestLen < 20 && !hasB64Punct {
-		return wroteJWT && bt.jwtInFence
-	}
-	if !(hasUpper && (hasLower || hasDigitOrPad)) {
-		return wroteJWT && bt.jwtInFence
-	}
-	nextPos := appendDecodedB64TokenInto(seg, b64Buf, writePos, !hasB64Punct, stats)
+	nextPos := appendDecodedB64TokenInto(seg, b64Buf, writePos, plain, classes, stats)
 	wroteBest = nextPos > writePos
 	if !wroteJWT && !wroteBest {
 		return false
@@ -1461,49 +1480,46 @@ func (bt *b64Tracker) finish(raw []byte, limit int, b64Buf *[512]byte, stats *St
 	return true
 }
 
-func appendDecodedB64TokenInto(seg []byte, dst *[512]byte, writePos int, requireSpaceOrOp bool, stats *StreamStats) int {
+// There are at most 510 decoded bytes. Two 16-bit lanes count printable
+// bytes and operator/space hits without a branch per byte or any carries.
+var decodedClass = func() (table [256]uint32) {
+	for i := range table {
+		if i >= 0x20 && i < 0x7f || i == '\n' || i == '\r' || i == '\t' {
+			table[i] = 1
+		}
+	}
+	for _, b := range []byte(" '\"<>()=;/:$") {
+		table[b] |= 1 << 16
+	}
+	return
+}()
+
+func appendDecodedB64TokenInto(seg []byte, dst *[512]byte, writePos int, requireSpaceOrOp bool, classes byte, stats *StreamStats) int {
 	if writePos+8 >= len(dst) {
 		return writePos
 	}
 	var decBuf [512]byte
 	enc := base64.StdEncoding
-	for _, b := range seg {
-		if b == '-' || b == '_' {
-			enc = base64.URLEncoding
-			break
-		}
-	}
-	trimmed := seg
-	if len(trimmed) > 680 {
-		trimmed = trimmed[:680]
-	}
+	trimmed := seg[:min(len(seg), 680)]
 	if len(trimmed)%4 != 0 {
 		trimmed = bytes.TrimRight(trimmed, "=")
 		enc = base64.RawURLEncoding
-		for _, b := range trimmed {
-			if b == '+' || b == '/' {
-				enc = base64.RawStdEncoding
-				break
-			}
+		if classes&b64Std != 0 {
+			enc = base64.RawStdEncoding
 		}
+	} else if classes&b64URL != 0 {
+		enc = base64.URLEncoding
 	}
 	n, err := enc.Decode(decBuf[:], trimmed)
 	if err != nil || n < 4 {
 		return writePos
 	}
-	printable := 0
-	hasSpaceOrOp := false
-	for i := 0; i < n; i++ {
-		c := decBuf[i]
-		if (c >= 0x20 && c < 0x7f) || c == '\n' || c == '\r' || c == '\t' {
-			printable++
-		}
-		switch c {
-		case ' ', '\'', '"', '<', '>', '(', ')', '=', ';', '/', ':', '$':
-			hasSpaceOrOp = true
-		}
+	var counts uint32
+	for i, c := range decBuf[:n] {
+		counts += decodedClass[c]
 		decBuf[i] = asciiLowerLUT[c]
 	}
+	printable, hasSpaceOrOp := counts&0xffff, counts>>16 != 0
 	isJavaMagic := n >= 4 && decBuf[0] == 0xac && decBuf[1] == 0xed
 	minPrintable := 0.72
 	if requireSpaceOrOp {
@@ -1667,6 +1683,9 @@ func accumNormByteStats(b byte, idx int, sd *streamDecoder, stats *StreamStats) 
 		stats.NormSymbols++
 	case b >= 0x80:
 		stats.NormHighBytes++
+		if b&0xfe == 0xc0 {
+			stats.NormOverlongLeads++
+		}
 	case b >= 0x20 && b != 0x7f:
 		stats.NormSymbols++
 	}

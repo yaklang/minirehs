@@ -760,6 +760,7 @@ func (p *Program) finishC99Decoder(sc *Scratch, enableSk bool, decSketchCur *int
 		sc.Stats.NormNewlines = int(sd.norm_newlines)
 		sc.Stats.NormSlashes = int(sd.norm_slashes)
 		sc.Stats.NormHighBytes = int(sd.norm_high_bytes)
+		sc.Stats.NormOverlongLeads = int(sd.norm_overlong_leads)
 		sc.Stats.NormSymbols = int(sd.norm_symbols)
 		for w := 0; w < 4; w++ {
 			sc.Stats.NormByteMask[w] = uint64(sd.norm_byte_mask[w])

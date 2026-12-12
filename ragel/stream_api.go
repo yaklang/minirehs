@@ -930,16 +930,17 @@ type StreamStats struct {
 	RawTrim  TrackTrimStats
 	NormTrim TrackTrimStats
 
-	NormDigits    int
-	NormAlphas    int
-	NormVowels    int
-	NormBlanks    int
-	NormSpaces    int
-	NormNewlines  int
-	NormSlashes   int
-	NormHighBytes int
-	NormSymbols   int
-	NormValidUTF8 bool
+	NormDigits        int
+	NormAlphas        int
+	NormVowels        int
+	NormBlanks        int
+	NormSpaces        int
+	NormNewlines      int
+	NormSlashes       int
+	NormHighBytes     int
+	NormOverlongLeads int // illegal two-byte UTF-8 lead bytes (C0, C1) in the normalized stream
+	NormSymbols       int
+	NormValidUTF8     bool
 
 	RawSketch12  [12]float32
 	NormSketch12 [12]float32

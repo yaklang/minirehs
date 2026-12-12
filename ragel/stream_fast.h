@@ -356,6 +356,7 @@ typedef struct {
     int32_t  norm_newlines;
     int32_t  norm_slashes;
     int32_t  norm_high_bytes;
+    int32_t  norm_overlong_leads;
     int32_t  norm_symbols;
 
     int32_t  nt_first_non_ws;

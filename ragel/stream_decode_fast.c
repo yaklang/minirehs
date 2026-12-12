@@ -991,6 +991,7 @@ static inline void sd_accum_norm_byte_stats(ragel_c_sd_state *sd, uint8_t b, int
         sd->norm_symbols++;
     } else if (b >= 0x80) {
         sd->norm_high_bytes++;
+        sd->norm_overlong_leads += (b & 0xfe) == 0xc0;
     } else if (b >= 0x20 && b != 0x7f) {
         sd->norm_symbols++;
     }
@@ -1212,6 +1213,7 @@ static void sd_lazy_init_pipeline(ragel_c_sd_state *sd) {
     sd->norm_newlines = 0;
     sd->norm_slashes = 0;
     sd->norm_high_bytes = 0;
+    sd->norm_overlong_leads = 0;
     sd->norm_symbols = 0;
     sd->nt_first_non_ws = -1;
     sd->nt_last_non_ws = -1;

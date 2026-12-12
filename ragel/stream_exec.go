@@ -2298,7 +2298,6 @@ func (p *Program) stepTrackSlice(sc *Scratch, tr *trackRuntime, trackKind TrackK
 type scanLoopVars struct {
 	n              int
 	half           int
-	decCap         int
 	decLimit       int
 	winStep        int
 	nextWinEnd     int
@@ -2347,6 +2346,16 @@ func (p *Program) prepareScanStream(data []byte, initCtx ContextFlag, opts Strea
 
 	useC99 := p.hasC99Fast() && (forceC99 || n >= c99MinBytes) && n >= 1 && n <= 0x7fffffff
 	if opts.EnableInlineDecode {
+		// Each canonicalization step emits at most one byte per input byte.
+		// Grow large lanes geometrically only when the actual input needs
+		// the space. Keep a nonempty buffer for the batch ABI even at EOF.
+		if decCap > DefaultMaxDecodeBytes {
+			size := DefaultMaxDecodeBytes
+			if decLimit > size {
+				size = 1 << bits.Len(uint(decLimit-1))
+			}
+			decCap = min(decCap, size)
+		}
 		ensureStreamDecodeBufs(sc, decCap)
 		if useC99 {
 			p.initC99Decoder(sc, decLimit, decCap)
@@ -2384,7 +2393,6 @@ func (p *Program) prepareScanStream(data []byte, initCtx ContextFlag, opts Strea
 	*lv = scanLoopVars{
 		n:            n,
 		half:         n / 2,
-		decCap:       decCap,
 		decLimit:     decLimit,
 		winStep:      winStep,
 		nextWinEnd:   nextWinEnd,
@@ -3063,6 +3071,7 @@ func (sc *Scratch) resetStats(bytesTotal int, opts StreamOptions) {
 		st.NormNewlines = 0
 		st.NormSlashes = 0
 		st.NormHighBytes = 0
+		st.NormOverlongLeads = 0
 		st.NormSymbols = 0
 		st.NormByteMask = [4]uint64{}
 		st.NormTrim = TrackTrimStats{FirstNonWS: -1, LastNonWS: -1}
