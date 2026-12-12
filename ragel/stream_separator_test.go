@@ -60,6 +60,43 @@ func TestDecodedTokenBoundaries(t *testing.T) {
 	}
 }
 
+func TestFoldedLettersKeepCanonicalEvidence(t *testing.T) {
+	b := ragel.NewBuilder()
+	b.RuleFlag(b.Flag("word"), b.LitI("word"))
+	p, err := b.Compile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	for _, engine := range []*ragel.Program{p, p.PureGoView()} {
+		sc, err := engine.NewScratch()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range []struct {
+			input                           string
+			total, letter, interior, cr, lf int
+		}{
+			{"čaj kočka", 2, 2, 1, 2, 0},
+			{"%C4%8Daj ko%C4%8Dka", 2, 2, 1, 2, 0},
+			{"p%C4%8Aq", 1, 1, 1, 0, 1},
+			{"xčĊyz", 2, 2, 0, 1, 1},
+			{"-č.Ċ/", 2, 0, 0, 1, 1},
+			{"čaj%0D%0A", 1, 1, 0, 2, 1},
+			{strings.Repeat("kočka ", 400), 400, 400, 400, 400, 0},
+			{"simple", 0, 0, 0, 0, 0},
+		} {
+			_, err := engine.ScanStream([]byte(tc.input), 0, ragel.StreamOptions{EnableInlineDecode: true}, sc)
+			s := &sc.Stats
+			if err != nil || s.EvasionUnicodeHits != tc.total || s.LatinFoldHits != tc.letter || s.LatinInfixHits != tc.interior ||
+				strings.Count(string(sc.NormBytes()), "\r") != tc.cr || strings.Count(string(sc.NormBytes()), "\n") != tc.lf {
+				t.Fatalf("length %d: total=%d letter=%d interior=%d cr=%d lf=%d err=%v", len(tc.input), s.EvasionUnicodeHits, s.LatinFoldHits, s.LatinInfixHits, strings.Count(string(sc.NormBytes()), "\r"), strings.Count(string(sc.NormBytes()), "\n"), err)
+			}
+		}
+		sc.Close()
+	}
+}
+
 func TestBidiMarkHitsAreASubsetOfUnicodeHits(t *testing.T) {
 	b := ragel.NewBuilder()
 	b.RuleFlag(b.Flag("word"), b.LitI("word"))

@@ -689,6 +689,8 @@ func (p *Program) initC99Decoder(sc *Scratch, decLimit, decCap int, literalPlus 
 	sd.hex_uni_esc = 0
 	sd.evasion_unicode_hits = 0
 	sd.bidi_mark_hits = 0
+	sd.latin_fold_hits = 0
+	sd.latin_infix_hits = 0
 	sd.comment_hits = 0
 	sd.null_bytes = 0
 	sd.nested_layers = 0
@@ -758,6 +760,8 @@ func (p *Program) finishC99Decoder(sc *Scratch, enableSk bool, decSketchCur *int
 	sc.Stats.HexUniEsc = int(sd.hex_uni_esc)
 	sc.Stats.EvasionUnicodeHits = int(sd.evasion_unicode_hits)
 	sc.Stats.BidiMarkHits = int(sd.bidi_mark_hits)
+	sc.Stats.LatinFoldHits = int(sd.latin_fold_hits)
+	sc.Stats.LatinInfixHits = int(sd.latin_infix_hits)
 	sc.Stats.CommentHits = int(sd.comment_hits)
 	sc.Stats.NullBytes = int(sd.null_bytes)
 

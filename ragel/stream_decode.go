@@ -756,6 +756,14 @@ func decodeOneStep(
 	if b == 0xc4 && n > 1 && (src[1] == 0x8a || src[1] == 0x8d) {
 		stats.HexUniEsc++
 		stats.EvasionUnicodeHits++
+		left := hasLast && (lastByte|32)-'a' < 26
+		right := n > 2 && (src[2]|32)-'a' < 26
+		if left || right {
+			stats.LatinFoldHits++
+			if left && right {
+				stats.LatinInfixHits++
+			}
+		}
 		res.consumed = 2
 		res.emitLen = 1
 		if src[1] == 0x8a {

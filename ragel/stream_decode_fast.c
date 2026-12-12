@@ -399,6 +399,8 @@ typedef struct {
     int32_t hex_uni_esc;
     int32_t evasion_unicode_hits;
     int32_t bidi_mark_hits;
+    int32_t latin_fold_hits;
+    int32_t latin_infix_hits;
     int32_t comment_hits;
     int32_t null_bytes;
 } sd_counters;
@@ -482,6 +484,10 @@ static RAGEL_SD_NOINLINE sd_step_res sd_decode_special(
     if (b == 0xc4 && n > 1 && (src[1] == 0x8a || src[1] == 0x8d)) {
         cnt->hex_uni_esc++;
         cnt->evasion_unicode_hits++;
+        int left = has_last && (uint8_t)((last_byte | 32u) - 'a') < 26;
+        int right = n > 2 && (uint8_t)((src[2] | 32u) - 'a') < 26;
+        cnt->latin_fold_hits += left || right;
+        cnt->latin_infix_hits += left && right;
         res.consumed = 2;
         res.emit_len = 1;
         res.emit[0] = (src[1] == 0x8a) ? '\n' : '\r';
@@ -1095,6 +1101,8 @@ static inline sd_counters sd_load_counters(const ragel_c_sd_state *sd) {
     c.hex_uni_esc = sd->hex_uni_esc;
     c.evasion_unicode_hits = sd->evasion_unicode_hits;
     c.bidi_mark_hits = sd->bidi_mark_hits;
+    c.latin_fold_hits = sd->latin_fold_hits;
+    c.latin_infix_hits = sd->latin_infix_hits;
     c.comment_hits = sd->comment_hits;
     c.null_bytes = sd->null_bytes;
     return c;
@@ -1106,6 +1114,8 @@ static inline void sd_store_counters(ragel_c_sd_state *sd, const sd_counters *c)
     sd->hex_uni_esc = c->hex_uni_esc;
     sd->evasion_unicode_hits = c->evasion_unicode_hits;
     sd->bidi_mark_hits = c->bidi_mark_hits;
+    sd->latin_fold_hits = c->latin_fold_hits;
+    sd->latin_infix_hits = c->latin_infix_hits;
     sd->comment_hits = c->comment_hits;
     sd->null_bytes = c->null_bytes;
 }

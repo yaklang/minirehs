@@ -946,10 +946,15 @@ type StreamStats struct {
 	HexUniEsc          int
 	EvasionUnicodeHits int
 	BidiMarkHits       int // Subset of EvasionUnicodeHits due to U+200E (LRM) and U+200F (RLM).
-	CommentHits        int
-	NullBytes          int
-	NestedLayers       int
-	B64Len             int
+	// LatinFoldHits counts U+010A and U+010D folded to LF and CR next
+	// to an ASCII letter on the same decoder stage. LatinInfixHits is
+	// the subset between two letters. Both are observations only. The
+	// canonical track and EvasionUnicodeHits still include every fold.
+	LatinFoldHits, LatinInfixHits int
+	CommentHits                   int
+	NullBytes                     int
+	NestedLayers                  int
+	B64Len                        int
 
 	RawTrim  TrackTrimStats
 	NormTrim TrackTrimStats

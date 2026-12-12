@@ -173,7 +173,7 @@ func FuzzContentParity(f *testing.F) {
 	q := p.PureGoView()
 	a, b := newContentScratch(f, p), newContentScratch(f, q)
 	opt := contentOptions()
-	for _, seed := range []string{"a2B_c", "é中文𠀀", "a+b%20%252F", "fn(pause) != nil", "\x00\xfc", "", "foo%2bbar+%5c", "&#65;"} {
+	for _, seed := range []string{"a2B_c", "é中文𠀀", "a+b%20%252F", "fn(pause) != nil", "\x00\xfc", "", "foo%2bbar+%5c", "&#65;", "čaj ko%C4%8Dka", "xčĊyz%0d"} {
 		f.Add([]byte(seed))
 	}
 	f.Fuzz(func(t *testing.T, raw []byte) {
