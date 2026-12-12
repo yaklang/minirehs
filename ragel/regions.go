@@ -113,13 +113,27 @@ func (s *RegionScanner) Flush() error {
 			s.lanes[i] = sc
 		}
 	}
-	if err := s.program.ScanStreamBatch(s.data[:n], s.ctx, s.opts, s.lanes[:n]); err != nil {
+	// A single large field can arrive at a different position in every
+	// batch. Assign long fields to the same scratches without reordering
+	// the inputs, actions or callbacks. The normal path only uses s.lanes.
+	lanes := s.lanes[:n]
+	var ordered [8]*Scratch
+	if s.opts.EnableInlineDecode && s.opts.MaxDecodeBytes > DefaultMaxDecodeBytes && n > 1 {
+		for i, data := range s.data[:n] {
+			if len(data) > DefaultMaxDecodeBytes {
+				s.placeLongLanes(&ordered, i)
+				lanes = ordered[:n]
+				break
+			}
+		}
+	}
+	if err := s.program.ScanStreamBatch(s.data[:n], s.ctx, s.opts, lanes); err != nil {
 		s.abort()
 		return err
 	}
 	s.stats.Batches++
 	for i := 0; i < n; i++ {
-		sc := s.lanes[i]
+		sc := lanes[i]
 		s.visit(s.ids[i], s.data[i], sc)
 		// The last streaming action may otherwise pin the entire message.
 		sc.actx.raw, sc.actx.trackBuf = nil, nil
@@ -128,6 +142,36 @@ func (s *RegionScanner) Flush() error {
 	clear(s.data[:n])
 	s.pending = 0
 	return nil
+}
+
+// Place the longest input in lane zero, the next largest in lane one,
+// and so on. Short fields can use any remaining lane. Only lengths are
+// consulted. Eight lanes bound the insertion sort.
+func (s *RegionScanner) placeLongLanes(out *[8]*Scratch, first int) {
+	var indices [8]int
+	n := 0
+	for i := first; i < s.pending; i++ {
+		size := len(s.data[i])
+		if size <= DefaultMaxDecodeBytes {
+			continue
+		}
+		j := n
+		for j > 0 && len(s.data[indices[j-1]]) < size {
+			indices[j] = indices[j-1]
+			j--
+		}
+		indices[j] = i
+		n++
+	}
+	for lane, index := range indices[:n] {
+		out[index] = s.lanes[lane]
+	}
+	for i := 0; i < s.pending; i++ {
+		if out[i] == nil {
+			out[i] = s.lanes[n]
+			n++
+		}
+	}
 }
 
 func (s *RegionScanner) abort() {

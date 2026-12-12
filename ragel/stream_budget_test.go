@@ -85,3 +85,70 @@ func TestPeekTokenAlphabetAndPrintability(t *testing.T) {
 		}
 	}
 }
+
+func TestRegionScannerReusesLongLanesInSubmissionOrder(t *testing.T) {
+	b := NewBuilder()
+	b.RuleFlag(b.Flag("end"), b.LitI("end"))
+	p, err := b.Compile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	s, err := p.NewRegionScanner()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	opts := StreamOptions{EnableInlineDecode: true, CollectMorphology: true, MaxDecodeBytes: 128 << 10}
+	long := []byte(strings.Repeat("a", 9000) + "%65nd")
+	longest := []byte(strings.Repeat("b", 20000) + "%65nd")
+	for pos := 0; pos < 8; pos++ {
+		var batch [8][]byte
+		for i := range batch {
+			batch[i] = []byte{byte('a' + i), '%', '2', '0'}
+		}
+		batch[pos], batch[(pos+3)%8] = longest, long
+		seen := 0
+		if err := s.Begin(0, opts, RegionLimits{}, func(id int, data []byte, sc *Scratch) {
+			if id != seen || !bytes.Equal(data, batch[seen]) {
+				t.Fatalf("callback %d, want %d", id, seen)
+			}
+			seen++
+			switch len(data) {
+			case len(longest), len(long):
+				lane := 0
+				if len(data) == len(long) {
+					lane = 1
+				}
+				if sc != s.lanes[lane] || len(sc.NormBytes()) != len(data)-2 || !bytes.HasSuffix(sc.NormBytes(), []byte("end")) {
+					t.Fatalf("unexpected decode for position %d lane %d", id, lane)
+				}
+			default:
+				if !bytes.Equal([]byte{data[0], ' '}, sc.NormBytes()) {
+					t.Fatalf("stale result %d", id)
+				}
+			}
+		}); err != nil {
+			t.Fatal(err)
+		}
+		for i, v := range batch {
+			if ok, err := s.Push(i, v); !ok || err != nil {
+				t.Fatal(i, err)
+			}
+		}
+		if stats, err := s.Finish(); err != nil || stats.Scanned != len(batch) || seen != len(batch) {
+			t.Fatal(stats, err, seen)
+		}
+		for i, sc := range s.lanes {
+			want := DefaultMaxDecodeBytes
+			if i == 0 {
+				want = 32768
+			} else if i == 1 {
+				want = 16384
+			}
+			if cap(sc.normBuf) != want {
+				t.Fatalf("lane %d grew to %d, want %d", i, cap(sc.normBuf), want)
+			}
+		}
+	}
+}
