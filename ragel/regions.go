@@ -1,0 +1,163 @@
+package ragel
+
+import "errors"
+
+// RegionLimits bounds the payloads submitted to a RegionScanner. Zero means
+// unlimited. An oversized region is skipped whole, leaving capacity for later
+// regions. These limits apply to input, independently of MaxDecodeBytes.
+type RegionLimits struct {
+	MaxRegions int
+	MaxBytes   int
+}
+
+// RegionStats accounts for an entire sequence, including the tail batch.
+// After a successful Finish, Seen == Scanned + Skipped.
+type RegionStats struct {
+	Seen, Scanned, Skipped int
+	Bytes, Batches         int
+}
+
+// RegionVisitor receives a completed, independent scan in submission order.
+// The input and scratch (including raw/decoded tracks) are borrowed for the
+// duration of this call. Copy only the features needed beyond the callback.
+// Do not call back into the same scanner.
+type RegionVisitor func(index int, data []byte, sc *Scratch)
+
+// RegionScanner streams a dynamically sized sequence of complete regions into
+// up to eight reusable scan lanes. The caller controls framing. A region can
+// be a subslice of a larger message. Flags, decoder state and EOF are local
+// to each region, never propagated across boundaries. Use one scanner per
+// goroutine. A scanner must not be copied after first use.
+type RegionScanner struct {
+	program *Program
+	ctx     ContextFlag
+	opts    StreamOptions
+	limits  RegionLimits
+	visit   RegionVisitor
+	stats   RegionStats
+	pending int
+	data    [8][]byte
+	ids     [8]int
+	lanes   [8]*Scratch
+}
+
+var (
+	errRegionState  = errors.New("ragel: invalid region scanner state")
+	errRegionConfig = errors.New("ragel: invalid region scanner configuration")
+)
+
+// NewRegionScanner binds a scanner to this program. Lanes are allocated
+// lazily, independently of the region count. Close it before closing p.
+func (p *Program) NewRegionScanner() (*RegionScanner, error) {
+	if p == nil || (p.db == nil && len(p.machines) == 0) {
+		return nil, errRegionConfig
+	}
+	return &RegionScanner{program: p}, nil
+}
+
+// Begin starts a message. Finish the preceding message before beginning
+// another one. The same context is used to initialize every region.
+func (s *RegionScanner) Begin(ctx ContextFlag, opts StreamOptions, limits RegionLimits, visit RegionVisitor) error {
+	if s.program == nil || s.visit != nil {
+		return errRegionState
+	}
+	if limits.MaxRegions < 0 || limits.MaxBytes < 0 || visit == nil {
+		return errRegionConfig
+	}
+	s.ctx, s.opts, s.limits, s.visit = ctx, opts, limits, visit
+	s.stats = RegionStats{}
+	return nil
+}
+
+// Push submits a complete region with a caller-defined identifier. Keep data
+// immutable until its visit or the next Flush/Finish. A false result without
+// an error indicates a budget skip. Empty regions count toward MaxRegions.
+func (s *RegionScanner) Push(index int, data []byte) (bool, error) {
+	if s.visit == nil {
+		return false, errRegionState
+	}
+	s.stats.Seen++
+	if (s.limits.MaxRegions > 0 && s.stats.Scanned+s.pending >= s.limits.MaxRegions) ||
+		(s.limits.MaxBytes > 0 && len(data) > s.limits.MaxBytes-s.stats.Bytes) {
+		s.stats.Skipped++
+		return false, nil
+	}
+	s.stats.Bytes += len(data)
+	s.ids[s.pending], s.data[s.pending] = index, data
+	s.pending++
+	if s.pending == len(s.data) {
+		if err := s.Flush(); err != nil {
+			return false, err
+		}
+	}
+	return true, nil
+}
+
+// Flush completes all pending regions. It may be used to release borrowed
+// buffers without ending the sequence. An error aborts the current message.
+func (s *RegionScanner) Flush() error {
+	if s.visit == nil {
+		return errRegionState
+	}
+	n := s.pending
+	if n == 0 {
+		return nil
+	}
+	for i := 0; i < n; i++ {
+		if s.lanes[i] == nil {
+			sc, err := s.program.NewScratch()
+			if err != nil {
+				s.abort()
+				return err
+			}
+			s.lanes[i] = sc
+		}
+	}
+	if err := s.program.ScanStreamBatch(s.data[:n], s.ctx, s.opts, s.lanes[:n]); err != nil {
+		s.abort()
+		return err
+	}
+	s.stats.Batches++
+	for i := 0; i < n; i++ {
+		sc := s.lanes[i]
+		s.visit(s.ids[i], s.data[i], sc)
+		// The last streaming action may otherwise pin the entire message.
+		sc.actx.raw, sc.actx.trackBuf = nil, nil
+		s.stats.Scanned++
+	}
+	clear(s.data[:n])
+	s.pending = 0
+	return nil
+}
+
+func (s *RegionScanner) abort() {
+	clear(s.data[:s.pending])
+	s.pending = 0
+	s.visit = nil
+	s.opts = StreamOptions{}
+}
+
+// Finish flushes the tail and releases the visitor, retaining the lanes.
+func (s *RegionScanner) Finish() (RegionStats, error) {
+	if err := s.Flush(); err != nil {
+		return s.stats, err
+	}
+	s.abort()
+	return s.stats, nil
+}
+
+// Close discards any pending input and releases all native scratch resources.
+func (s *RegionScanner) Close() error {
+	s.abort()
+	s.program = nil
+	var err error
+	for i, sc := range s.lanes {
+		if sc != nil {
+			if e := sc.Close(); e != nil {
+				err = errors.Join(err, e)
+			}
+			s.lanes[i] = nil
+		}
+	}
+	return err
+}
