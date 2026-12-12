@@ -324,9 +324,21 @@ int ragel_c_prog_set_chains(
 
 void ragel_c_prog_set_starters(ragel_c_prog *p, const uint64_t *mask4, const uint64_t *accept1_4, const uint64_t *union_next_1024) {
     if (!p) return;
-    memcpy(p->starter_mask, mask4, 4 * sizeof(uint64_t));
-    memcpy(p->starter_accept1_mask, accept1_4, 4 * sizeof(uint64_t));
-    memcpy(p->starter_union_next, union_next_1024, 256 * 4 * sizeof(uint64_t));
+    // Encode the exact 1-or-2 byte prefilter once. Impossible
+    // starters have no followers, and single-byte starters accept
+    // every follower. Only the final byte needs its own bit test.
+    for (unsigned w = 0; w < 4; ++w)
+        p->starter_accept1_mask[w] = mask4[w] & accept1_4[w];
+    for (unsigned b = 0; b < 256; ++b) {
+        uint64_t *row = p->starter_union_next[b];
+        uint64_t bit = 1ULL << (b & 63);
+        if (!(mask4[b >> 6] & bit))
+            memset(row, 0, 4 * sizeof(*row));
+        else if (accept1_4[b >> 6] & bit)
+            memset(row, 0xff, 4 * sizeof(*row));
+        else
+            memcpy(row, union_next_1024 + 4 * b, 4 * sizeof(*row));
+    }
 }
 
 int ragel_c_prog_set_starter_nfas(
@@ -1412,6 +1424,14 @@ static inline int ragel_trie_state_pure(const ragel_c_trie *t, uint16_t state) {
     return 1;
 }
 
+// A dead prefix trie cannot become active between line boundaries.
+// Recompute liveness only on entry and after an actual trie transition.
+static inline int ragel_trie_live(const ragel_c_scan_state *st) {
+    return st->in_lead_trim || st->in_line_indent ||
+        (uint16_t)(st->raw_soi_state & st->trim_soi_state &
+                   st->sol_strict_state & st->sol_indent_state) != RAGEL_DEAD_DFA_STATE;
+}
+
 static RAGEL_NOINLINE int ragel_tries_precheck(
     const ragel_c_prog *prog, const ragel_c_scan_state *st, uint8_t b, int32_t i,
     ragel_trie_step_res *out
@@ -1652,6 +1672,10 @@ static RAGEL_NOINLINE uint64_t ragel_prods_commit(
     return active_prod;
 }
 
+static inline uint32_t ragel_prod_next(const ragel_c_prod *pr, uint16_t state, uint8_t b) {
+    return pr->trans[((uint32_t)state << pr->alpha_shift) | pr->alpha_map[b]];
+}
+
 static inline RAGEL_FORCEINLINE uint64_t ragel_prods_step(
     const ragel_c_prog *prog, ragel_c_scan_state *st, uint64_t active_prod, uint8_t b,
     uint8_t in_fence, uint64_t *flags16, uint64_t *unf_flags16, int32_t *slots128, int32_t *regs128
@@ -1659,12 +1683,23 @@ static inline RAGEL_FORCEINLINE uint64_t ragel_prods_step(
     /* Small sets of product machines dominate the raw stream. Read all
      * their candidate states before mutating any. Effects take the
      * original ordered commit path from an unmodified start state. */
-    if (RAGEL_LIKELY(active_prod <= 7)) {
+    if (RAGEL_LIKELY(active_prod == 7)) {
+        // All three live. Their pure transitions are independent.
+        const ragel_c_prod *p = prog->prods;
+        uint32_t x = ragel_prod_next(&p[0], st->prod_states[0], b);
+        uint32_t y = ragel_prod_next(&p[1], st->prod_states[1], b);
+        uint32_t z = ragel_prod_next(&p[2], st->prod_states[2], b);
+        if (RAGEL_LIKELY(((x | y | z) >> 31) == 0)) {
+            st->prod_states[0] = (uint16_t)x;
+            st->prod_states[1] = (uint16_t)y;
+            st->prod_states[2] = (uint16_t)z;
+            return (x != p[0].dead_state) | ((y != p[1].dead_state) << 1) | ((z != p[2].dead_state) << 2);
+        }
+    } else if (active_prod <= 7) {
         uint32_t next[3] = {0, 0, 0};
         for (unsigned pi = 0; pi < 3; ++pi) {
             if (active_prod & (1U << pi)) {
-                const ragel_c_prod *pr = &prog->prods[pi];
-                next[pi] = pr->trans[((uint32_t)st->prod_states[pi] << pr->alpha_shift) | pr->alpha_map[b]];
+                next[pi] = ragel_prod_next(&prog->prods[pi], st->prod_states[pi], b);
             }
         }
         if (RAGEL_LIKELY(((next[0] | next[1] | next[2]) >> 31) == 0)) {
@@ -2077,7 +2112,7 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
     const uint16_t *restrict ac_t16 = prog->ac_trans16;
     const uint32_t *restrict ac_t32 = prog->ac_trans32;
     const uint8_t *restrict ac_pure = prog->ac_state_pure;
-    const uint8_t any_trie = prog->any_trie_enabled;
+    int trie_live = prog->any_trie_enabled && ragel_trie_live(st);
     const uint8_t any_sol = prog->any_sol_trie;
 
     int32_t ac_state = st->ac_state;
@@ -2098,8 +2133,7 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
         uint8_t b = data[i];
 
         // 1. Speculative 4-trie precheck
-        int tries_active = any_trie && (st->in_lead_trim || st->in_line_indent || ((b == '\n' || b == '\r') && any_sol) ||
-                         ((uint16_t)(st->raw_soi_state & st->trim_soi_state & st->sol_strict_state & st->sol_indent_state) != RAGEL_DEAD_DFA_STATE));
+        int tries_active = trie_live || (any_sol && (b == '\n' || b == '\r'));
         ragel_trie_step_res tres;
         if (RAGEL_UNLIKELY(tries_active)) {
             if (RAGEL_UNLIKELY(ragel_tries_precheck(prog, st, b, i, &tres))) {
@@ -2115,22 +2149,17 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
             }
         }
 
-        // 3. Dormant Glushkov starter precheck (inline 2-byte union filter avoids call on 90%+ of spaces/delimiters!)
-        int starter_hit = ((prog->starter_mask[b >> 6] >> (b & 63)) & 1ULL) != 0;
-        if (RAGEL_UNLIKELY(starter_hit)) {
-            if (((prog->starter_accept1_mask[b >> 6] >> (b & 63)) & 1ULL) == 0) {
-                if (i + 1 >= n) {
-                    starter_hit = 0;
-                } else {
-                    uint8_t bn = data[i + 1];
-                    starter_hit = ((prog->starter_union_next[b][bn >> 6] >> (bn & 63)) & 1ULL) != 0;
-                }
-            }
-            if (RAGEL_UNLIKELY(starter_hit)) {
-                if (RAGEL_UNLIKELY(ragel_starters_precheck(prog, data, i, n, b, cgo->scratch_evts, &starter_evt_cnt))) {
-                    break;
-                }
-            }
+        // 3. Dormant Glushkov starter precheck.
+        int starter_hit;
+        if (RAGEL_LIKELY(i + 1 < n)) {
+            uint8_t bn = data[i + 1];
+            starter_hit = (prog->starter_union_next[b][bn >> 6] >> (bn & 63)) & 1u;
+        } else {
+            starter_hit = (prog->starter_accept1_mask[b >> 6] >> (b & 63)) & 1u;
+        }
+        if (RAGEL_UNLIKELY(starter_hit) &&
+            ragel_starters_precheck(prog, data, i, n, b, cgo->scratch_evts, &starter_evt_cnt)) {
+            break;
         }
 
         // 4. AC DFA transition (pure states — including pure AC-Glushkov — skip yield check completely!)
@@ -2162,6 +2191,7 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
         if (RAGEL_UNLIKELY(tries_active)) {
             uint8_t pre_fence = (st->ctx & RAGEL_CTX_CODE_FENCE_MASK) != 0;
             ragel_tries_commit(prog, &tres, pre_fence, st, flags16, unf_flags16, pend_exact_flags, pend_exact_unf);
+            trie_live = ragel_trie_live(st);
         }
 
         if (RAGEL_UNLIKELY(had_runners != 0)) {
@@ -2359,6 +2389,11 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
         if (enable_dec && i < dec_limit) {
             if (RAGEL_LIKELY(!sd->forked)) {
                 if (RAGEL_UNLIKELY(ragel_sd_lead[b] == RAGEL_SD_FORK)) {
+                    // Reject only impossible prefixes of the compound
+                    // triggers in sd_has_escape_trigger_at.
+                    if ((b == '0' && (dec_limit - i < 8 || (data[i + 1] | 32) != 'x')) ||
+                        (b == '/' && (dec_limit - i < 4 || data[i + 1] != '*')) ||
+                        ((b == '\'' || b == '"') && (i + 1 == dec_limit || data[i + 1] != b))) continue;
                     ragel_sd_step_raw_byte(sd, data, i, norm_buf, norm_raw_from, norm_raw_to);
                 } else if (b == ' ') {
                     sd->seen_space = 1;
@@ -2366,6 +2401,13 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
                     sd->seen_plus = 1;
                 }
             } else if (i == sd->s0_next_idx) {
+                // A plain byte with queue and lookahead space cannot
+                // drain, emit normalized bytes or wake another track.
+                if (!ragel_sd_lead[b] && sd->q1_tail < RAGEL_DEC_STAGE_CAP - 4 &&
+                    sd->q1_tail - sd->q1_head < RAGEL_SD_LOOKAHEAD) {
+                    ragel_sd_plain_byte(sd, ragel_lower_lut[b], i);
+                    continue;
+                }
                 ragel_sd_step_raw_byte(sd, data, i, norm_buf, norm_raw_from, norm_raw_to);
             }
             if (RAGEL_UNLIKELY(sd->norm_out > st->dec_sketch_cursor)) {

@@ -73,6 +73,13 @@ func TestDecoderAndProductParity(t *testing.T) {
 	}
 	opts.EnableBase64Peek = true
 	opts.RoleLUT = &roles
+	for _, suffix := range []string{"0", "0x", "0x2e0x2e", "/", "/*", "/**/", "'", "''", "\"", "\"\""} {
+		check("trigger-at-end", []byte("plain"+suffix))
+		check("trigger-before-fork", []byte("plain"+suffix+"resume%20<item\ntext>"))
+	}
+	for b := range 256 {
+		check(fmt.Sprintf("post-fork-%02x", b), append([]byte("a%20<item"), byte(b), 'a', 'Z', '>'))
+	}
 	for _, n := range []int{1080, 2044, 2047, 2048, 2050, 4100, 8200} {
 		pad := strings.Repeat("z", n)
 		check(fmt.Sprintf("queue-tail-%d", n), []byte("%20"+pad+"a%09b"+pad+"http%2509s:abc%252520resume"))
@@ -95,6 +102,42 @@ func TestDecoderAndProductParity(t *testing.T) {
 		"a%20bc/*" + strings.Repeat("1", 1022) + "*/d", "%20name%09attr%0D%0Atail",
 	} {
 		check(fmt.Sprintf("strip-%d", i), []byte(s))
+	}
+}
+
+func TestStarterPairParity(t *testing.T) {
+	b := NewBuilder()
+	one, pair := b.Slot("one"), b.Slot("pair")
+	b.RuleCount(one, 1, b.Re(`[!?][xy]?`, 0))
+	b.RuleCount(pair, 1, b.Re(`[!:][a-z][0-9]?`, 0))
+	p, err := b.Compile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	cm := &p.machines[0]
+	if cm.starterAccept1Mask[0]&(1<<'!') == 0 || cm.starterUnionNext[':'][1]&(1<<('a'-64)) == 0 {
+		t.Fatal("need both single and paired dormant starters")
+	}
+	q := p.PureGoView()
+	got, ref := newContentScratch(t, p), newContentScratch(t, q)
+	for _, start := range []byte("!?:.") {
+		for next := -1; next < 256; next++ {
+			raw := []byte("a long enough prefix ")
+			raw = append(raw, start)
+			if next >= 0 {
+				raw = append(raw, byte(next))
+			}
+			if _, err := p.ScanStream(raw, 0, contentOptions(), got); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := q.ScanStream(raw, 0, contentOptions(), ref); err != nil {
+				t.Fatal(err)
+			}
+			if got.Slot(one) != ref.Slot(one) || got.Slot(pair) != ref.Slot(pair) {
+				t.Fatalf("starter %q followed by %d changed the accepted set", start, next)
+			}
+		}
 	}
 }
 

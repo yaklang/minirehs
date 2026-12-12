@@ -948,12 +948,6 @@ static inline sd_step_res sd_decode_one_step(
                              strip_esc_el_braces, in_css_hex_run, tag_open_age, cnt);
 }
 
-static inline int32_t sd_update_tag_age(int32_t cur_age, uint8_t out_b) {
-    if (out_b == '<') return 0;
-    if (out_b == '>' || out_b == ' ' || out_b == '\n') return -1;
-    return (cur_age >= 0) ? (cur_age + 1) : -1;
-}
-
 static inline void sd_push_trail(uint8_t *trail, uint8_t *tlen, uint8_t b) {
     if (*tlen < 10) {
         trail[*tlen] = b;
@@ -967,7 +961,7 @@ static inline void sd_push_trail(uint8_t *trail, uint8_t *tlen, uint8_t b) {
 /* The producer needs only its last ten output bytes at the next
  * escape. Use the queue suffix as immutable history, including when
  * the consumer drained the queue at a compaction boundary. */
-enum { SD_TRAIL = 10, SD_LOOKAHEAD = 1080 };
+enum { SD_TRAIL = 10 };
 
 static inline void sd_q_push(
     uint8_t *qdata, int32_t *qrf, int32_t *qrt, int32_t *head, int32_t *tail,
@@ -1024,31 +1018,22 @@ static inline void sd_accum_norm_byte_stats(ragel_c_sd_state *sd, uint8_t b, int
             sd->dec_utf8_state = sd_utf8_trans[sd->dec_utf8_state + sd_utf8_class[b]];
         }
     }
-    if (b >= '0' && b <= '9') {
-        sd->norm_digits++;
-    } else if (b >= 'a' && b <= 'z') {
-        sd->norm_alphas++;
-        if (b == 'a' || b == 'e' || b == 'i' || b == 'o' || b == 'u') sd->norm_vowels++;
-    } else if (b >= 'A' && b <= 'Z') {
-        sd->norm_alphas++;
-        if (b == 'A' || b == 'E' || b == 'I' || b == 'O' || b == 'U') sd->norm_vowels++;
-    } else if (b == ' ') {
-        sd->norm_blanks++;
-        sd->norm_spaces++;
-    } else if (b == '\t' || b == '\r' || b == '\v' || b == '\f') {
-        sd->norm_spaces++;
-    } else if (b == '\n') {
-        sd->norm_spaces++;
-        sd->norm_newlines++;
-    } else if (b == '/') {
-        sd->norm_slashes++;
-        sd->norm_symbols++;
-    } else if (b >= 0x80) {
-        sd->norm_high_bytes++;
-        sd->norm_overlong_leads += (b & 0xfe) == 0xc0;
-    } else if (b >= 0x20 && b != 0x7f) {
-        sd->norm_symbols++;
-    }
+    // Fold ASCII for classification only. The five set bits in the
+    // vowel mask correspond to a, e, i, o and u. Mask the shift even
+    // for nonletters, which can be arbitrary binary input.
+    unsigned letter = (b | 32u) - 'a';
+    unsigned digit = b - (unsigned)'0' < 10;
+    unsigned alpha = letter < 26;
+    sd->norm_digits += digit;
+    sd->norm_alphas += alpha;
+    sd->norm_vowels += alpha & (0x104111u >> (letter & 31));
+    sd->norm_symbols += ((unsigned)b - 33u < 94) & !(alpha | digit);
+    sd->norm_blanks += b == ' ';
+    sd->norm_spaces += sd_is_trim_ws(b);
+    sd->norm_newlines += b == '\n';
+    sd->norm_slashes += b == '/';
+    sd->norm_high_bytes += b >= 0x80;
+    sd->norm_overlong_leads += (b & 0xfe) == 0xc0;
 }
 
 static inline void sd_push_norm_byte(
@@ -1124,7 +1109,7 @@ static void sd_drain_q2(
     ragel_c_sd_state *sd, int at_eof,
     uint8_t *norm_buf, int32_t *norm_raw_from, int32_t *norm_raw_to
 ) {
-    int32_t min_keep = at_eof ? 0 : SD_LOOKAHEAD;
+    int32_t min_keep = at_eof ? 0 : RAGEL_SD_LOOKAHEAD;
     if (!sd->s2_flags_checked && sd->q2_tail - sd->q2_head > min_keep) {
         sd->s2_flags_checked = 1;
         uint8_t js, dbs, eq, el;
@@ -1194,7 +1179,7 @@ static void sd_drain_q1(
                          sd->q1_tail, norm_buf, norm_raw_from, norm_raw_to);
         return;
     }
-    int32_t min_keep = at_eof ? 0 : SD_LOOKAHEAD;
+    int32_t min_keep = at_eof ? 0 : RAGEL_SD_LOOKAHEAD;
     if (!sd->s1_flags_checked && sd->q1_tail - sd->q1_head > min_keep) {
         sd->s1_flags_checked = 1;
         uint8_t js, dbs, eq, el;
@@ -1401,14 +1386,8 @@ RAGEL_SD_NOINLINE void ragel_sd_step_raw_byte(
 
     if (i == sd->s0_next_idx) {
         if (!ragel_sd_lead[b] && sd->q1_tail < RAGEL_DEC_STAGE_CAP - 4) {
-            int32_t pos = sd->q1_tail++;
-            sd->q1_data[pos] = sd_lower(b);
-            sd->q1_rf[pos] = i;
-            sd->q1_rt[pos] = i + 1;
-            sd->s0_next_idx = i + 1;
-            sd->s0_in_css_hex = 0;
-            sd->s0_tag_age = sd_update_tag_age(sd->s0_tag_age, b);
-            if (sd->q1_tail - sd->q1_head > SD_LOOKAHEAD) {
+            ragel_sd_plain_byte(sd, sd_lower(b), i);
+            if (sd->q1_tail - sd->q1_head > RAGEL_SD_LOOKAHEAD) {
                 sd_drain_q1(sd, 0, norm_buf, norm_raw_from, norm_raw_to);
             }
             return;
@@ -1446,7 +1425,7 @@ RAGEL_SD_NOINLINE void ragel_sd_step_raw_byte(
             sd->q1_may_decode |= ragel_sd_lead[out_b];
         }
         sd->s0_next_idx = i + res.consumed;
-        if (sd->q1_tail - sd->q1_head >= SD_LOOKAHEAD) {
+        if (sd->q1_tail - sd->q1_head >= RAGEL_SD_LOOKAHEAD) {
             sd_drain_q1(sd, 0, norm_buf, norm_raw_from, norm_raw_to);
         }
     }

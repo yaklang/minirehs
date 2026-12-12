@@ -267,7 +267,6 @@ typedef struct {
     ragel_c_advance_edge *adv_pool;
     uint32_t adv_pool_len;
 
-    uint64_t starter_mask[4];
     uint64_t starter_accept1_mask[4];
     uint64_t starter_union_next[256][4];
     uint32_t starter_start[256];
@@ -389,6 +388,26 @@ typedef struct {
     uint32_t content_enabled;
     uint32_t norm_freq[256];
 } ragel_c_sd_state;
+
+enum { RAGEL_SD_LOOKAHEAD = 1080 };
+
+static inline int32_t sd_update_tag_age(int32_t cur_age, uint8_t out_b) {
+    if (out_b == '<') return 0;
+    if (out_b == '>' || out_b == ' ' || out_b == '\n') return -1;
+    return (cur_age >= 0) ? (cur_age + 1) : -1;
+}
+
+// The caller has ruled out decoder leads and reserved queue capacity.
+// Keep the raw interval even when this byte needs only case folding.
+static inline void ragel_sd_plain_byte(ragel_c_sd_state *sd, uint8_t lower, int32_t i) {
+    int32_t pos = sd->q1_tail++;
+    sd->q1_data[pos] = lower;
+    sd->q1_rf[pos] = i;
+    sd->q1_rt[pos] = i + 1;
+    sd->s0_next_idx = i + 1;
+    sd->s0_in_css_hex = 0;
+    sd->s0_tag_age = sd_update_tag_age(sd->s0_tag_age, lower);
+}
 
 typedef struct {
     int32_t pos;
