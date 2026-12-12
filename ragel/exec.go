@@ -167,6 +167,8 @@ func (p *Program) Scan(data []byte, sc *Scratch) error {
 // ScanAllMatches runs the underlying SIMD/MVS database ONCE across an entire multi-segment
 // document buffer, returning all raw matches sorted in canonical progression order (zero allocs).
 // Callers can then slice matches per segment and evaluate each non-empty segment via EvalSegmentMatches.
+// Raw matches bypass streaming guards and actions. Use ScanStream when
+// checkpoint conditions or action vetoes are part of the decision.
 func (p *Program) ScanAllMatches(data []byte, sc *Scratch) ([]minirehs.Match, error) {
 	if p == nil || (p.db == nil && len(p.machines) == 0) {
 		return nil, errors.New("ragel.ScanAllMatches: nil Program")

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math/bits"
 	"regexp/syntax"
+	"slices"
 	"sort"
 	"strings"
 	"unicode"
@@ -44,6 +45,55 @@ type patBinding struct {
 	entryEnd     uint32
 	advanceStart uint32
 	advanceEnd   uint32
+}
+
+// orderCheckpointBindings keeps the existing compact unguarded path.
+// Only shared patterns with a conditional advance need extra scheduling.
+// Run gates first, advance in descending step order, then enter chains.
+// Standalone actions retain their registration order.
+func orderCheckpointBindings(binds []patBinding, table []advanceEdge) []patBinding {
+	if len(binds) < 2 {
+		return binds
+	}
+	needsOrder := false
+	for i := range binds {
+		b := &binds[i]
+		if (b.gOp != gateNone && i > 0) || (b.advanceEnd > b.advanceStart && (len(b.guards) != 0 || len(b.actions) != 0)) {
+			needsOrder = true
+			break
+		}
+	}
+	if !needsOrder {
+		return binds
+	}
+	// The default binding can route one physical match to many chains.
+	// Split only its transitions, never its category, flag or slot effects.
+	first := binds[0]
+	if len(first.guards) == 0 && len(first.actions) == 0 {
+		// A gate sharing this literal must run ahead of every step.
+		binds[0].advanceStart, binds[0].advanceEnd = 0, 0
+		if first.gOp != gateNone && first.entryStart != first.entryEnd {
+			binds[0].entryStart, binds[0].entryEnd = 0, 0
+			binds = append(binds, patBinding{entryStart: first.entryStart, entryEnd: first.entryEnd})
+		}
+		for i := first.advanceStart; i < first.advanceEnd; i++ {
+			binds = append(binds, patBinding{advanceStart: i, advanceEnd: i + 1})
+		}
+	}
+	order := func(b *patBinding) int {
+		switch {
+		case b.gOp != gateNone:
+			return 32
+		case b.advanceStart != b.advanceEnd:
+			return int(table[b.advanceStart].stepIdx)
+		case b.entryStart != b.entryEnd:
+			return 0
+		default:
+			return -1
+		}
+	}
+	sort.SliceStable(binds, func(i, j int) bool { return order(&binds[i]) > order(&binds[j]) })
+	return binds
 }
 
 // acOutEntry describes a leaf match, a TrimSuffixFlag match, or a dormant Glushkov prefix wake-up stored in acDFA.outFlat.
@@ -2607,6 +2657,8 @@ func (b *Builder) compileStreaming(opts ...minirehs.Option) (*Program, error) {
 		binding patBinding
 	}
 	var bindTasks []rawBindTask
+	var entryTable []entryEdge
+	var advanceTable []advanceEdge
 
 	// Recursively compile a checkpoint/gate/standalone rule expression into physical patterns + bindings
 	var compileExprInto func(mid MachineID, e Expr, inheritedCat int, gOp gateOp, gFlag ContextFlag, accProps unwrappedRuleProps) ([]minirehs.PatternID, error)
@@ -2651,6 +2703,16 @@ func (b *Builder) compileStreaming(opts ...minirehs.Option) (*Program, error) {
 		// Compile leaf node (Lit, Re, or fusible Seq)
 		var pid minirehs.PatternID
 		var err error
+		// The same physical match can serve independent guarded and
+		// unguarded rules. Only unconditional effects belong to its default
+		// binding. A vetoable action has the same ownership as a guard.
+		conditional := len(merged.guards) > 0 || len(merged.actions) > 0
+		intern := func(expr string, flags minirehs.Flag, category int) (minirehs.PatternID, error) {
+			if conditional {
+				return cs.intern(expr, flags, -1, gateNone, 0)
+			}
+			return cs.intern(expr, flags, category, gOp, gFlag)
+		}
 		switch x := core.(type) {
 		case *litAtomExpr:
 			expr, err2 := buildFactoredLiteralRegex(x.lits)
@@ -2661,9 +2723,9 @@ func (b *Builder) compileStreaming(opts ...minirehs.Option) (*Program, error) {
 			if x.caseless {
 				fl |= minirehs.FlagCaseless
 			}
-			pid, err = cs.intern(expr, fl, cat, gOp, gFlag)
+			pid, err = intern(expr, fl, cat)
 		case *regexAtomExpr:
-			pid, err = cs.intern(x.expr, x.flags, cat, gOp, gFlag)
+			pid, err = intern(x.expr, x.flags, cat)
 		case *seqCombExpr:
 			fused, fl, fusedCat, ok := fuseSubgraphRegex(x, cat)
 			if !ok || !canCompileStreamingPattern(fused, fl) {
@@ -2705,7 +2767,7 @@ func (b *Builder) compileStreaming(opts ...minirehs.Option) (*Program, error) {
 			return nil, err
 		}
 
-		if mid != MachineMain || len(merged.guards) > 0 || len(merged.actions) > 0 || len(merged.flags) > 0 || len(merged.slots) > 0 {
+		if mid != MachineMain || conditional || len(merged.flags) > 0 || len(merged.slots) > 0 {
 			var pb patBinding
 			pb.guards = merged.guards
 			pb.actions = merged.actions
@@ -2718,16 +2780,21 @@ func (b *Builder) compileStreaming(opts ...minirehs.Option) (*Program, error) {
 			}
 			bindTasks = append(bindTasks, rawBindTask{mid: mid, pid: pid, binding: pb})
 		}
+		if conditional {
+			// Do not also install an unconditional edge for this branch.
+			return nil, nil
+		}
 		return []minirehs.PatternID{pid}, nil
 	}
 
 	// 1. Gates (in MachineMain)
 	for _, g := range b.gates {
+		first := len(bindTasks)
 		pids, err := compileExprInto(MachineMain, g.expr, -1, g.op, g.flag, unwrappedRuleProps{cat: -1})
 		if err != nil {
 			return nil, fmt.Errorf("ragel.Compile gate(flag=0x%x): %w", g.flag, err)
 		}
-		if len(pids) == 0 {
+		if len(pids) == 0 && first == len(bindTasks) {
 			return nil, fmt.Errorf("ragel.Compile gate(flag=0x%x): produced 0 patterns", g.flag)
 		}
 	}
@@ -2772,16 +2839,34 @@ func (b *Builder) compileStreaming(opts ...minirehs.Option) (*Program, error) {
 					target = st.inner
 				}
 			}
+			first := len(bindTasks)
 			pids, err := compileExprInto(MachineMain, target, -1, gateNone, 0, unwrappedRuleProps{cat: -1})
 			if err != nil {
 				return nil, fmt.Errorf("ragel.Compile chain %q: %w", ch.name, err)
 			}
-			if len(pids) == 0 {
+			if len(pids) == 0 && first == len(bindTasks) {
 				continue
 			}
 			gap := pendingGap
 			if len(steps) == 0 && !hasExplicitGap {
 				gap = 0
+			}
+			// A guarded alternative owns its own slice of the transition
+			// table. Other alternatives can still use the shared fast path.
+			for j := first; j < len(bindTasks); j++ {
+				binding := &bindTasks[j].binding
+				if len(binding.guards) == 0 && len(binding.actions) == 0 {
+					continue
+				}
+				if len(steps) == 0 {
+					binding.entryStart = uint32(len(entryTable))
+					entryTable = append(entryTable, entryEdge{chainID: ChainID(ci)})
+					binding.entryEnd = uint32(len(entryTable))
+				} else {
+					binding.advanceStart = uint32(len(advanceTable))
+					advanceTable = append(advanceTable, advanceEdge{chainID: ChainID(ci), stepIdx: uint8(len(steps)), maxGap: gap})
+					binding.advanceEnd = uint32(len(advanceTable))
+				}
 			}
 			steps = append(steps, compiledStep{pids: pids, maxGap: gap, optional: isOpt})
 			pendingGap = DefaultMaxGap
@@ -2840,9 +2925,7 @@ func (b *Builder) compileStreaming(opts ...minirehs.Option) (*Program, error) {
 			}
 		}
 	}
-	var entryTable []entryEdge
-	var advanceTable []advanceEdge
-	for pid := 0; pid < numPats; pid++ {
+	appendRanges := func(pid int) {
 		ents := perPatEntries[pid]
 		advs := perPatAdvances[pid]
 		sort.Slice(advs, func(i, j int) bool {
@@ -2857,6 +2940,10 @@ func (b *Builder) compileStreaming(opts ...minirehs.Option) (*Program, error) {
 		cs.metas[pid].advanceStart = uint32(len(advanceTable))
 		advanceTable = append(advanceTable, advs...)
 		cs.metas[pid].advanceEnd = uint32(len(advanceTable))
+	}
+
+	for pid := range cs.metas {
+		appendRanges(pid)
 	}
 
 	// Attempt to compile ALL machines natively via pure-Go AC DFA + Glushkov NFAs!
@@ -2893,7 +2980,7 @@ func (b *Builder) compileStreaming(opts ...minirehs.Option) (*Program, error) {
 		return lidx
 	}
 
-	// Ensure EVERY MachineMain chain/gate pattern has a default guardless binding on MachineMain
+	// Unconditional effects share a single default binding.
 	for pid := 0; pid < numPats; pid++ {
 		pm := cs.metas[pid]
 		hasMainChainOrGate := pm.gOp != gateNone || pm.primaryCat != 0 || pm.entryEnd > pm.entryStart || pm.advanceEnd > pm.advanceStart
@@ -2926,6 +3013,49 @@ func (b *Builder) compileStreaming(opts ...minirehs.Option) (*Program, error) {
 			}
 		}
 		perMachineBinds[bt.mid][lidx] = append(perMachineBinds[bt.mid][lidx], bt.binding)
+	}
+
+	// When a literal occurs at several checkpoints the old frontier
+	// must be advanced before an earlier step can overwrite it.
+	for i, binds := range perMachineBinds[MachineMain] {
+		perMachineBinds[MachineMain][i] = orderCheckpointBindings(binds, advanceTable)
+	}
+
+	// ScanAllMatches and EvalSegmentMatches intentionally expose raw
+	// physical matches. Preserve their original unfiltered transition
+	// ranges separately from the guarded streaming bindings above.
+	rawEdges := make([]bool, numPats)
+	for _, bt := range bindTasks {
+		pb := bt.binding
+		if bt.mid != MachineMain || (len(pb.guards) == 0 && len(pb.actions) == 0) {
+			continue
+		}
+		pm := &cs.metas[bt.pid]
+		if pb.primaryCat != 0 {
+			pm.catMask |= 1 << (pb.primaryCat - 1)
+			if pm.primaryCat == 0 {
+				pm.primaryCat = pb.primaryCat
+			}
+		}
+		if pb.gOp != gateNone {
+			pm.gOp = pb.gOp
+			pm.gFlag |= pb.gFlag
+		}
+		if pb.entryStart == pb.entryEnd && pb.advanceStart == pb.advanceEnd {
+			continue
+		}
+		pid := int(bt.pid)
+		rawEdges[pid] = true
+		if pb.entryStart != pb.entryEnd {
+			perPatEntries[pid] = appendUniqueEntry(perPatEntries[pid], entryTable[pb.entryStart])
+		} else if adv := advanceTable[pb.advanceStart]; !slices.Contains(perPatAdvances[pid], adv) {
+			perPatAdvances[pid] = append(perPatAdvances[pid], adv)
+		}
+	}
+	for pid, changed := range rawEdges {
+		if changed {
+			appendRanges(pid)
+		}
 	}
 
 	// Build AC DFA + Glushkov NFA table for each machine
