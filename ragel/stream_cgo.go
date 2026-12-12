@@ -75,10 +75,18 @@ var (
 	_ [unsafe.Sizeof(C.ragel_c_scratch_fixed{}) - unsafe.Sizeof(scratchFixed{})]byte
 	_ [unsafe.Offsetof(scratchFixed{}.win24Freq) - unsafe.Offsetof(C.ragel_c_scratch_fixed{}.win24_freq256)]byte
 	_ [unsafe.Offsetof(C.ragel_c_scratch_fixed{}.win24_freq256) - unsafe.Offsetof(scratchFixed{}.win24Freq)]byte
+	_ [unsafe.Offsetof(contentAccum{}.word) - unsafe.Offsetof(C.ragel_c_content{}.word)]byte
+	_ [unsafe.Offsetof(C.ragel_c_content{}.word) - unsafe.Offsetof(contentAccum{}.word)]byte
+	_ [unsafe.Offsetof(contentAccum{}.rem) - unsafe.Offsetof(C.ragel_c_content{}.rem)]byte
+	_ [unsafe.Offsetof(C.ragel_c_content{}.rem) - unsafe.Offsetof(contentAccum{}.rem)]byte
 )
 
 type cgoScratch struct {
 	raw C.ragel_c_cgo_scratch
+}
+
+func (sc *Scratch) normHistogram() *[256]uint32 {
+	return (*[256]uint32)(unsafe.Pointer(&sc.cgo.raw.sd.norm_freq))
 }
 
 func (p *Program) hasC99Fast() bool {
@@ -663,6 +671,7 @@ func boolToU8(v bool) C.uint8_t {
 
 func (p *Program) initC99Decoder(sc *Scratch, decLimit, decCap int, literalPlus bool) {
 	sd := &sc.cgo.raw.sd
+	sd.content_enabled = C.uint32_t(sc.content.enabled)
 	sd.forked = 0
 	sd.seen_space = 0
 	sd.seen_plus = 0

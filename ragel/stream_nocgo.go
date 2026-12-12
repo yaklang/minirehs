@@ -2,7 +2,9 @@
 
 package ragel
 
-type cgoScratch struct{}
+type cgoScratch struct{ normFreq [256]uint32 }
+
+func (sc *Scratch) normHistogram() *[256]uint32 { return &sc.cgo.normFreq }
 
 func (p *Program) hasC99Fast() bool                            { return false }
 func (p *Program) initC99Fast()                                {}

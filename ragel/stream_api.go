@@ -884,6 +884,10 @@ type StreamOptions struct {
 	EnableSketch12        bool
 	SkipSubMachines       uint64
 	SkipLegacyMaterialize bool
+	// ContentMinBytes enables extra raw run statistics and exact byte
+	// histograms for inputs at least this long. Zero disables collection.
+	// See Scratch.ContentStats. No second scan is made at selection time.
+	ContentMinBytes int
 }
 
 // StreamStats holds zero-allocation morphology, lexical balance, UTF-8 validity,

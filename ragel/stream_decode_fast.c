@@ -990,6 +990,10 @@ static inline void sd_q_push(
 }
 
 static inline void sd_accum_norm_byte_stats(ragel_c_sd_state *sd, uint8_t b, int32_t idx) {
+    if (sd->content_enabled) {
+        if (idx == 0) memset(sd->norm_freq, 0, sizeof(sd->norm_freq));
+        sd->norm_freq[b]++;
+    }
     sd->norm_byte_mask[b >> 6] |= 1ULL << (b & 63);
     if (sd_is_trim_ws(b)) {
         if (sd->nt_first_non_ws >= 0) {

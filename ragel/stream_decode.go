@@ -1648,6 +1648,12 @@ func (ta *trimAccum) finish(totalLen int) TrackTrimStats {
 }
 
 func accumNormByteStats(b byte, idx int, sd *streamDecoder, stats *StreamStats) {
+	if f := sd.contentFreq; f != nil {
+		if idx == 0 {
+			clear(f[:])
+		}
+		f[b]++
+	}
 	stats.NormByteMask[b>>6] |= uint64(1) << (b & 63)
 	sd.normTrimAcc.step(idx, b)
 	if b >= 0x80 || sd.decUTF8State != 0 {
@@ -1688,12 +1694,13 @@ func accumNormByteStats(b byte, idx int, sd *streamDecoder, stats *StreamStats) 
 }
 
 type streamDecoder struct {
-	forked    bool
-	seenSpace bool
-	seenPlus  bool
-	s0Changed bool
-	s0NextIdx int
-	decLimit  int
+	contentFreq *[256]uint32
+	forked      bool
+	seenSpace   bool
+	seenPlus    bool
+	s0Changed   bool
+	s0NextIdx   int
+	decLimit    int
 
 	s0 stage0State
 	q1 decodeStageBuf
@@ -1729,6 +1736,7 @@ type streamDecoder struct {
 }
 
 func (sd *streamDecoder) reset(decLimit int) {
+	sd.contentFreq = nil
 	sd.forked = false
 	sd.seenSpace = false
 	sd.seenPlus = false

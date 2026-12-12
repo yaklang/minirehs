@@ -384,6 +384,8 @@ typedef struct {
     uint8_t  q2_data[RAGEL_DEC_STAGE_CAP];
     int32_t  q2_rf[RAGEL_DEC_STAGE_CAP];
     int32_t  q2_rt[RAGEL_DEC_STAGE_CAP];
+    uint32_t content_enabled;
+    uint32_t norm_freq[256];
 } ragel_c_sd_state;
 
 typedef struct {
@@ -508,10 +510,26 @@ typedef struct {
     uint16_t       bigram[RAGEL_MAX_CATEGORIES][RAGEL_MAX_CATEGORIES];
 } ragel_c_track_fixed;
 
+// Same layout as contentAccum in content.go. This state survives a
+// hand-off between the native loop and a Go action on any byte.
+typedef struct {
+    uint64_t word_squares, window_squares;
+    uint32_t word_lengths[8];
+    uint32_t words, max_word;
+    uint32_t non_ascii, latin_extended, han, max_han;
+    uint32_t sentence_marks, wide_punctuation;
+    uint32_t alpha_digit, camel, underscore, call_starts;
+    uint32_t operator_pairs, comment_pairs, indented, quoted;
+    uint32_t windows, window_sum, first_window, last_window;
+    uint32_t word, han_run, scalar, enabled;
+    uint8_t rem, prev, quote, escaped, pad[4];
+} ragel_c_content;
+
 // Exact ABI match to Go scratchFixed (ptrdata == 0, zero internal padding)
 typedef struct {
     uint32_t freq256[256];
     uint8_t  win24_freq256[256];
+    ragel_c_content content;
 } ragel_c_scratch_fixed;
 
 #define RAGEL_MAX_STEP_ACCEPTS 16

@@ -9,6 +9,7 @@ import (
 type scratchFixed struct {
 	rawFreq   [256]uint32
 	win24Freq [256]uint8
+	content   contentAccum
 }
 
 // Scratch holds reusable, zero-allocation per-goroutine buffers and scan results

@@ -2333,6 +2333,10 @@ type scanLoopVars struct {
 func (p *Program) prepareScanStream(data []byte, initCtx ContextFlag, opts StreamOptions, sc *Scratch, lv *scanLoopVars, forceC99, literalPlus bool) {
 	n := len(data)
 	sc.resetStats(n, opts)
+	sc.content.enabled = 0
+	if opts.ContentMinBytes > 0 && n >= opts.ContentMinBytes && n <= 0x7fffffff {
+		sc.content = contentAccum{enabled: 1}
+	}
 	sc.curQuoteByte = 0
 	sc.curBracketDepth = 0
 
@@ -2366,6 +2370,9 @@ func (p *Program) prepareScanStream(data []byte, initCtx ContextFlag, opts Strea
 			p.initC99Decoder(sc, decLimit, decCap, literalPlus)
 		} else {
 			sc.sd.reset(decLimit)
+			if sc.content.enabled != 0 {
+				sc.sd.contentFreq = sc.normHistogram()
+			}
 			sc.sd.s0.queryPlusChecked = literalPlus
 		}
 	}
@@ -2377,7 +2384,7 @@ func (p *Program) prepareScanStream(data []byte, initCtx ContextFlag, opts Strea
 		sc.statsDirtySketch = true
 	}
 
-	collectMorph := opts.CollectMorphology
+	collectMorph := opts.CollectMorphology || sc.content.enabled != 0
 	if collectMorph && n > 0 {
 		sc.statsDirtyMorph = true
 		if opts.RoleLUT != nil {
@@ -2479,6 +2486,9 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 
 			b := data[i]
 			lv.rawTrimAcc.step(i, b)
+			if sc.content.enabled != 0 {
+				sc.content.push(b)
+			}
 			if opts.EnableSyntaxWindow {
 				lv.syntax.push(i, b)
 			}
@@ -2583,6 +2593,9 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 			// 2. Online 24-B sliding window entropy
 			if i == lv.nextWinEnd {
 				h := computeWin24EntropyBuf(data[i-23:i+1], &sc.win24Freq)
+				if sc.content.enabled != 0 {
+					sc.content.window(h)
+				}
 				if h < sc.Stats.MinWinEntropy {
 					sc.Stats.MinWinEntropy = h
 				}
@@ -2715,6 +2728,9 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 	}
 
 	sc.Stats.RawTrim = lv.rawTrimAcc.finish(n)
+	if sc.content.enabled != 0 {
+		sc.content.finishWord()
+	}
 	if opts.EnableSyntaxWindow {
 		sc.Stats.SyntaxWindow = lv.syntax.finish(n)
 	}
@@ -2728,7 +2744,6 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 				m &= m - 1
 				c := base | bit
 				cnt := int(freq[c])
-				freq[c] = 0
 				if cnt > 0xffff {
 					sc.Stats.Freq[c] = 0xffff
 				} else {
@@ -2796,6 +2811,12 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 		sc.Stats.AlphaAdj = lv.alphaAdj
 		sc.Stats.RawMaxBracketNest = lv.rawMaxNest
 		sc.Stats.ValidUTF8 = lv.utf8State == 0
+		if sc.content.enabled != 0 && !sc.Stats.ValidUTF8 {
+			c := &sc.content
+			c.NonASCII, c.LatinExtended, c.Han, c.MaxHan = 0, 0, 0, 0
+			c.WidePunctuation = 0
+			c.SentenceMarks = sc.rawFreq['.'] + sc.rawFreq['!'] + sc.rawFreq['?']
+		}
 		sc.Stats.RawBracketImb = lv.bracketImb + lv.roundDepth + lv.sqDepth + lv.curlyDepth
 		sc.Stats.LexUnclosedQuote = (sc.Stats.QuotesSingle&1) == 1 || (sc.Stats.QuotesDouble&1) == 1 || (sc.Stats.QuotesTick&1) == 1
 		sc.Stats.LexBracketImb = sc.Stats.RawBracketImb
@@ -2906,7 +2927,7 @@ func (sc *Scratch) updateQuoteBracket(b byte) {
 func (p *Program) rawACMachine(opts StreamOptions) bool {
 	if len(p.machines) != 1 || p.numSubMachines != 0 || p.numParallelDFAs != 0 ||
 		opts.EnableInlineDecode || opts.EnableBase64Peek || opts.CollectMorphology ||
-		opts.EnableSketch12 || opts.EnableWindowEntropy || opts.EnableSyntaxWindow {
+		opts.EnableSketch12 || opts.EnableWindowEntropy || opts.EnableSyntaxWindow || opts.ContentMinBytes > 0 {
 		return false
 	}
 	m := &p.machines[0]
@@ -2961,6 +2982,7 @@ func (p *Program) scanStream(data []byte, initCtx ContextFlag, opts StreamOption
 		// Fallback gracefully if Program fell back to p.db
 		if p != nil && p.db != nil {
 			sc.Stats = StreamStats{BytesTotal: len(data), ValidUTF8: true}
+			sc.content.enabled = 0
 			return p.ScanWithContext(data, initCtx, sc)
 		}
 		return initCtx, nil
@@ -3085,6 +3107,8 @@ func (sc *Scratch) resetStats(bytesTotal int, opts StreamOptions) {
 				bit := bits.TrailingZeros64(m)
 				m &= m - 1
 				st.Freq[base|bit] = 0
+				// Keep full-width counts available through the lane callback.
+				sc.rawFreq[base|bit] = 0
 			}
 		}
 		if !opts.CollectMorphology || bytesTotal == 0 {

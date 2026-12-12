@@ -1905,9 +1905,88 @@ static inline void ragel_sd_dec_sketch_push_inline(ragel_c_sd_state *sd, uint8_t
     }
 }
 
+static inline void content_finish_word(ragel_c_content *a) {
+    uint32_t n = a->word;
+    if (!n) return;
+    a->word = 0;
+    a->words++;
+    a->word_squares += (uint64_t)n * n;
+    if (n > a->max_word) a->max_word = n;
+    int i = n > 15 ? 7 : n > 9 ? 6 : n > 6 ? 5 : n > 4 ? 4 : (int)n - 1;
+    a->word_lengths[i]++;
+}
+
+static inline void content_unicode(ragel_c_content *a, uint8_t b) {
+    if (b >= 0xc0) {
+        a->rem = b >= 0xf0 ? 3 : b >= 0xe0 ? 2 : 1;
+        a->scalar = b & (63u >> a->rem);
+        return;
+    }
+    if (a->rem == 0) return;
+    a->scalar = (a->scalar << 6) | (b & 63);
+    if (--a->rem != 0) return;
+    uint32_t c = a->scalar;
+    a->non_ascii++;
+    if ((c >= 0x3400 && c <= 0x4dbf) || (c >= 0x4e00 && c <= 0x9fff) ||
+        (c >= 0x20000 && c <= 0x2ee5f) || (c >= 0x30000 && c <= 0x3347f)) {
+        a->han++;
+        a->han_run++;
+        if (a->han_run > a->max_han) a->max_han = a->han_run;
+        return;
+    }
+    a->han_run = 0;
+    if ((c >= 0xc0 && c <= 0x24f && c != 0xd7 && c != 0xf7) ||
+        (c >= 0x1e00 && c <= 0x1eff)) a->latin_extended++;
+    if (c == 0x3002 || c == 0xff01 || c == 0xff1f || c == 0x61f) a->sentence_marks++;
+    if ((c >= 0x3001 && c <= 0x3003) || (c >= 0x3008 && c <= 0x301f) ||
+        c == 0xff0c || c == 0xff1a || c == 0xff1b || c == 0x60c) a->wide_punctuation++;
+}
+
+static inline void content_push(ragel_c_content *a, uint8_t b) {
+    uint8_t p = a->prev;
+    a->prev = b;
+    if (a->quote) {
+        if (a->escaped) {
+            a->escaped = 0;
+            a->quoted++;
+        } else if (b == a->quote) {
+            a->quote = 0;
+        } else {
+            a->escaped = b == '\\';
+            a->quoted++;
+        }
+    } else if (b == '\'' || b == '"' || b == 96) {
+        a->quote = b;
+    }
+    if (b >= 128) {
+        content_finish_word(a);
+        content_unicode(a, b);
+        return;
+    }
+    a->han_run = 0;
+    if ((b | 32) >= 'a' && (b | 32) <= 'z') {
+        a->word++;
+        if (p >= 'a' && p <= 'z' && b <= 'Z') a->camel++;
+        if (p >= '0' && p <= '9') a->alpha_digit++;
+        if (p == '_') a->underscore++;
+        return;
+    }
+    if (a->word) {
+        if (b >= '0' && b <= '9') a->alpha_digit++;
+        if (b == '(') a->call_starts++;
+        content_finish_word(a);
+    }
+    if (b == '.' || b == '?' || b == '!') a->sentence_marks++;
+    if (p == '\n' && (b == ' ' || b == '\t')) a->indented++;
+    if ((b == '=' && (p == '=' || p == '!' || p == '<' || p == '>' || p == ':')) ||
+        (b == '>' && (p == '=' || p == '-')) || (p == b && (b == '|' || b == '&'))) a->operator_pairs++;
+    if ((p == '/' && (b == '/' || b == '*')) || (p == '*' && b == '/') ||
+        (p == '-' && b == '-')) a->comment_pairs++;
+}
+
 // Constants keep the hot variants branch free without duplicating the
 // transition logic or exposing a different C ABI to Go.
-enum ragel_stream_mode { STREAM_GENERAL, STREAM_FULL, STREAM_TRACK };
+enum ragel_stream_mode { STREAM_GENERAL, STREAM_FULL, STREAM_TRACK, STREAM_CONTENT };
 
 static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
     enum ragel_stream_mode mode,
@@ -1983,12 +2062,14 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
     const int32_t n = st->n;
     const int32_t dec_limit = st->dec_limit;
     const uint8_t track_only = mode == STREAM_TRACK || (mode == STREAM_GENERAL && st->track_only);
-    const uint8_t collect_morph = mode == STREAM_FULL || (st->collect_morph);
-    const uint8_t has_role_lut = mode == STREAM_FULL || (st->has_role_lut && (role_lut != NULL));
+    const uint8_t full = mode == STREAM_FULL || mode == STREAM_CONTENT;
+    const uint8_t content = mode == STREAM_CONTENT || (mode == STREAM_GENERAL && !track_only && sf->content.enabled);
+    const uint8_t collect_morph = full || (st->collect_morph);
+    const uint8_t has_role_lut = full || (st->has_role_lut && (role_lut != NULL));
     const uint8_t need_qb = st->need_quote_bracket;
-    const uint8_t enable_sk = mode == STREAM_FULL || (st->enable_sketch12);
-    const uint8_t enable_b64 = mode == STREAM_FULL || (st->enable_b64);
-    const uint8_t enable_dec = mode == STREAM_FULL || (st->enable_inline_decode && (norm_buf != NULL));
+    const uint8_t enable_sk = full || (st->enable_sketch12);
+    const uint8_t enable_b64 = full || (st->enable_b64);
+    const uint8_t enable_dec = full || (st->enable_inline_decode && (norm_buf != NULL));
 
     const uint8_t ac_use32 = mode == STREAM_GENERAL && prog->ac_use32;
     const uint8_t ac_shift = prog->ac_alpha_shift;
@@ -2142,6 +2223,8 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
             continue;
         }
 
+        if (content) content_push(&sf->content, b);
+
         // Trim accumulator
         if (RAGEL_UNLIKELY(ragel_trim_ws_lut[b])) {
             if (st->first_non_ws >= 0) {
@@ -2225,6 +2308,15 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
         // Window 24-byte entropy
         if (RAGEL_UNLIKELY(i == st->next_win_end)) {
             double h = ragel_win24_entropy(data + (i - 23), win24_freq256);
+            if (content) {
+                ragel_c_content *a = &sf->content;
+                uint32_t q = (uint32_t)(h * 4096 + 0.5);
+                if (!a->windows) a->first_window = q;
+                a->windows++;
+                a->last_window = q;
+                a->window_sum += q;
+                a->window_squares += (uint64_t)q * q;
+            }
             if (h < st->min_win_entropy) st->min_win_entropy = h;
             if (h > st->max_win_entropy) st->max_win_entropy = h;
             st->has_win_entropy = 1;
@@ -2303,7 +2395,10 @@ int32_t ragel_scan_raw_fast(
     if (!prog->ac_use32) {
         if (st->track_only) return SCAN(STREAM_TRACK);
         if (st->collect_morph && st->has_role_lut && role_lut && st->enable_inline_decode && norm_buf &&
-            st->enable_syntax && st->enable_sketch12 && st->enable_b64) return SCAN(STREAM_FULL);
+            st->enable_sketch12 && st->enable_b64) {
+            if (sf->content.enabled) return SCAN(STREAM_CONTENT);
+            if (st->enable_syntax) return SCAN(STREAM_FULL);
+        }
     }
     return SCAN(STREAM_GENERAL);
 #undef SCAN
