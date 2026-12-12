@@ -2743,73 +2743,7 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 
 	// EOF finalization: sparse morphology reduction over non-zero RawByteMask buckets + RawTrack
 	if lv.collectMorph {
-		for w := 0; w < 4; w++ {
-			base := w << 6
-			for m := sc.Stats.RawByteMask[w]; m != 0; {
-				bit := bits.TrailingZeros64(m)
-				m &= m - 1
-				c := base | bit
-				cnt := int(freq[c])
-				if cnt > 0xffff {
-					sc.Stats.Freq[c] = 0xffff
-				} else {
-					sc.Stats.Freq[c] = uint16(cnt)
-				}
-				switch {
-				case c >= '0' && c <= '9':
-					sc.Stats.Digits += cnt
-					sc.Stats.HexChars += cnt
-					sc.Stats.B64Chars += cnt
-				case c >= 'a' && c <= 'z':
-					sc.Stats.Alphas += cnt
-					sc.Stats.Lowers += cnt
-					if c <= 'f' {
-						sc.Stats.HexChars += cnt
-					}
-					sc.Stats.B64Chars += cnt
-					if c == 'a' || c == 'e' || c == 'i' || c == 'o' || c == 'u' {
-						sc.Stats.Vowels += cnt
-					}
-				case c >= 'A' && c <= 'Z':
-					sc.Stats.Alphas += cnt
-					sc.Stats.Uppers += cnt
-					if c <= 'F' {
-						sc.Stats.HexChars += cnt
-					}
-					sc.Stats.B64Chars += cnt
-					if c == 'A' || c == 'E' || c == 'I' || c == 'O' || c == 'U' {
-						sc.Stats.Vowels += cnt
-					}
-				case c == ' ':
-					sc.Stats.Spaces += cnt
-				case c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f':
-					sc.Stats.Spaces += cnt
-					sc.Stats.WeirdSpaces += cnt
-				case c < 0x20 || c == 0x7f:
-					sc.Stats.Ctrls += cnt
-				case c >= 0x80:
-					sc.Stats.HighBytes += cnt
-				default:
-					sc.Stats.Symbols += cnt
-					sc.Stats.DistinctSyms++
-					switch c {
-					case '+', '=', '-', '_':
-						sc.Stats.B64Chars += cnt
-					case '/':
-						sc.Stats.B64Chars += cnt
-						sc.Stats.Slashes += cnt
-					case '\\':
-						sc.Stats.Backslashes += cnt
-					case '\'':
-						sc.Stats.QuotesSingle += cnt
-					case '"':
-						sc.Stats.QuotesDouble += cnt
-					case '`':
-						sc.Stats.QuotesTick += cnt
-					}
-				}
-			}
-		}
+		sc.finishHistogram(n)
 		sc.Stats.RepeatAdj = lv.repeatAdj
 		sc.Stats.PeriodicAdj = lv.periodicAdj
 		sc.Stats.TokenSwitches = lv.tokenSwitches

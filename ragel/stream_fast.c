@@ -2083,6 +2083,14 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
     int32_t ac_state = st->ac_state;
     uint64_t active_prod = st->active_prod_mask;
 
+    // Three 9-bit slots retain the previous bytes. 256 is distinct
+    // from every input byte, including NUL. Resume from a Go callback
+    // with at most three bytes of bounded look-behind.
+    uint32_t history = 0x04020100u;
+    if (!track_only && collect_morph && i > 0) {
+        for (int32_t j = i > 3 ? i - 3 : 0; j < i; ++j)
+            history = (history << 9) | data[j];
+    }
     ragel_runner_step_res rres;
     uint8_t starter_evt_cnt = 0;
 
@@ -2256,12 +2264,14 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
                 int32_t pr = st->prev_role;
                 if (RAGEL_LIKELY(pr >= 0)) {
                     trans36[pr * 6 + role]++;
-                    if (role != pr) st->token_switches++;
+                    st->token_switches += role != pr;
                 }
                 st->prev_role = role;
             }
-            if (i > 0 && b == data[i - 1]) st->repeat_adj++;
-            if (i >= 2 && ((i >= 3 && b == data[i - 3]) || (b == data[i - 2] && (b == '/' || b == '.')))) st->periodic_adj++;
+            st->repeat_adj += (history & 511u) == b;
+            st->periodic_adj += (((history >> 18) & 511u) == b) |
+                ((((history >> 9) & 511u) == b) & ((b | 1) == '/'));
+            history = (history << 9) | b;
             if (RAGEL_UNLIKELY(b >= 0x80 || st->utf8_state != 0)) {
                 // Measure the gaps on the uncommon path. No new counter
                 // update for ordinary ASCII. Include the final gap in Go.
@@ -2276,10 +2286,11 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
             }
             uint8_t mb = ragel_morph_lut[b];
             if (RAGEL_LIKELY(mb <= 2)) {
-                if (mb != 0 && st->prev_case != 0) {
-                    st->alpha_adj++;
-                    if (mb != st->prev_case) st->case_flips++;
-                }
+                // For two letter classes (1, 2) only mixed-case
+                // neighbours have product 2. Nonletters have class 0.
+                int pair = mb * st->prev_case;
+                st->alpha_adj += pair != 0;
+                st->case_flips += pair == 2;
                 st->prev_case = mb;
             } else {
                 ragel_morph_bracket_quote(st, mb, b);
