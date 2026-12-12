@@ -90,6 +90,20 @@ func TestRoleComplexity(t *testing.T) {
 
 func checkContent(t testing.TB, raw []byte, got, ref *Scratch, opt StreamOptions) {
 	t.Helper()
+	best, run := 0, 0
+	if opt.CollectMorphology || opt.ContentMinBytes > 0 && len(raw) >= opt.ContentMinBytes {
+		for _, c := range raw {
+			if c >= 0x80 {
+				run = 0
+				continue
+			}
+			run++
+			best = max(best, run)
+		}
+	}
+	if got.LongestASCIIRun() != best || ref.LongestASCIIRun() != best {
+		t.Fatalf("longest ASCII run %d vs %d, expected %d", got.LongestASCIIRun(), ref.LongestASCIIRun(), best)
+	}
 	if got.Stats != ref.Stats || !bytes.Equal(got.NormBytes(), ref.NormBytes()) {
 		t.Fatalf("legacy track divergence at %d bytes", len(raw))
 	}

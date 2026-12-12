@@ -2263,6 +2263,13 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
             if (i > 0 && b == data[i - 1]) st->repeat_adj++;
             if (i >= 2 && ((i >= 3 && b == data[i - 3]) || (b == data[i - 2] && (b == '/' || b == '.')))) st->periodic_adj++;
             if (RAGEL_UNLIKELY(b >= 0x80 || st->utf8_state != 0)) {
+                // Measure the gaps on the uncommon path. No new counter
+                // update for ordinary ASCII. Include the final gap in Go.
+                if (b >= 0x80) {
+                    int32_t run = i - st->ascii_start;
+                    if (run > st->longest_ascii) st->longest_ascii = run;
+                    st->ascii_start = i + 1;
+                }
                 if (st->utf8_state != 12) {
                     st->utf8_state = ragel_utf8_trans[st->utf8_state + ragel_utf8_class[b]];
                 }

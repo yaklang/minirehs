@@ -1,5 +1,12 @@
 package ragel
 
+// LongestASCIIRun reports the longest contiguous interval of raw bytes
+// below 0x80, including ASCII controls. This conservative upper bound on
+// embedded text is available with morphology, even after a UTF-8 error.
+// Read it after ScanStream or in the lane callback. Otherwise it is zero
+// for streams scanned without morphology.
+func (sc *Scratch) LongestASCIIRun() int { return sc.longestASCII }
+
 // ContentStats is descriptive, independent of match evidence. Words are
 // maximal ASCII letter runs. Length bins end at 1, 2, 3, 4, 6, 9, 15 and
 // infinity. Unicode counts are scalar counts (only for valid UTF-8); the

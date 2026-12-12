@@ -2309,6 +2309,8 @@ type scanLoopVars struct {
 	prevRole       int
 	prevCase       uint8
 	utf8State      uint8
+	asciiStart     int
+	longestASCII   int
 	roundDepth     int
 	sqDepth        int
 	curlyDepth     int
@@ -2519,6 +2521,10 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 					lv.periodicAdj++
 				}
 				if b >= 0x80 || lv.utf8State != 0 {
+					if b >= 0x80 {
+						lv.longestASCII = max(lv.longestASCII, i-lv.asciiStart)
+						lv.asciiStart = i + 1
+					}
 					lv.utf8State = stepUTF8State(lv.utf8State, b)
 				}
 				mb := morphByteLUT[b]
@@ -2811,6 +2817,7 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 		sc.Stats.AlphaAdj = lv.alphaAdj
 		sc.Stats.RawMaxBracketNest = lv.rawMaxNest
 		sc.Stats.ValidUTF8 = lv.utf8State == 0
+		sc.longestASCII = max(lv.longestASCII, n-lv.asciiStart)
 		if sc.content.enabled != 0 && !sc.Stats.ValidUTF8 {
 			c := &sc.content
 			c.NonASCII, c.LatinExtended, c.Han, c.MaxHan = 0, 0, 0, 0
@@ -3098,6 +3105,7 @@ func (p *Program) scanStreamBatch(inputs [][]byte, initCtx ContextFlag, opts Str
 func (sc *Scratch) resetStats(bytesTotal int, opts StreamOptions) {
 	st := &sc.Stats
 	st.BytesTotal = bytesTotal
+	sc.longestASCII = 0
 	st.QueryPlusDecoded = false
 	st.SyntaxWindow = SyntaxWindow{}
 	if sc.statsDirtyMorph {

@@ -64,6 +64,7 @@ type Scratch struct {
 	statsDirtyRoles  bool
 	statsDirtyNorm   bool
 	statsDirtySketch bool
+	longestASCII     int
 }
 
 // NewScratch allocates a reusable per-goroutine Scratch bound to this Program.

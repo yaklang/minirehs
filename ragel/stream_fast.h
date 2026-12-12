@@ -442,6 +442,8 @@ typedef struct {
     int32_t raw_max_nest;
     int32_t repeat_adj;
     int32_t periodic_adj;
+    int32_t ascii_start;
+    int32_t longest_ascii;
     int32_t token_switches;
     int32_t case_flips;
     int32_t alpha_adj;
