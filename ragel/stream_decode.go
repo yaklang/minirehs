@@ -80,6 +80,12 @@ func (sa *sketchAccum) pushWarmup(lb byte) {
 	}
 }
 
+// A hash bit selects the sign of a positive gram weight. Avoid two
+// unpredictable branches per input byte in the pure Go accumulator.
+func signedGram(weight float32, bit uint64) float32 {
+	return math.Float32frombits(math.Float32bits(weight) | uint32(bit)<<31)
+}
+
 func (sa *sketchAccum) push(rawByte byte) {
 	lb := asciiLowerLUT[rawByte]
 	if sa.cnt < 3 {
@@ -92,20 +98,12 @@ func (sa *sketchAccum) push(rawByte byte) {
 	h *= 0x94d049bb133111eb
 	h ^= h >> 31
 	bucket := int(h % 12)
-	if (h>>5)&1 == 0 {
-		sa.acc[bucket] += 1.0
-	} else {
-		sa.acc[bucket] -= 1.0
-	}
+	sa.acc[bucket] += signedGram(1.0, h>>5)
 	g4 := (g3 << 8) | uint64(lb)
 	h4 := (g4 ^ 0x9e3779b97f4a7c15) * 0x94d049bb133111eb
 	h4 ^= h4 >> 29
 	b4 := int(h4 % 12)
-	if (h4>>6)&1 == 0 {
-		sa.acc[b4] += 0.75
-	} else {
-		sa.acc[b4] -= 0.75
-	}
+	sa.acc[b4] += signedGram(0.75, h4>>6)
 	sa.g3 = g4 & 0xffffff
 	sa.cnt++
 }
@@ -136,11 +134,7 @@ func (sa *sketchAccum) finish(dst *[12]float32) {
 	h *= 0x94d049bb133111eb
 	h ^= h >> 31
 	bucket := int(h % 12)
-	if (h>>5)&1 == 0 {
-		acc[bucket] += 1.0
-	} else {
-		acc[bucket] -= 1.0
-	}
+	acc[bucket] += signedGram(1.0, h>>5)
 	var sq float64
 	for i := 0; i < 12; i++ {
 		x := acc[i]
