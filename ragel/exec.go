@@ -134,6 +134,7 @@ func (sc *Scratch) Close() error {
 
 func (sc *Scratch) resetStateOnly(nc, ns int) {
 	sc.layout.enabled = 0
+	sc.rawTrack.lexer.limit = 0
 	nSlots := ns * stepHistSlots
 	for i := 0; i < nSlots; i++ {
 		sc.stepLastTo[i] = -1
@@ -182,6 +183,7 @@ func (p *Program) ScanAllMatches(data []byte, sc *Scratch) ([]minirehs.Match, er
 		return nil, errors.New("ragel.ScanAllMatches: nil Scratch")
 	}
 	sc.layout.enabled = 0
+	sc.rawTrack.lexer.limit = 0
 	sc.hitBuf = sc.hitBuf[:0]
 	if len(data) == 0 {
 		return nil, nil

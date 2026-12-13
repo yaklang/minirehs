@@ -530,6 +530,28 @@ typedef struct {
     uint32_t count, chosen, state;
 } ragel_c_positions;
 
+typedef struct {
+    uint64_t key;
+    uint32_t start, limit;
+    uint16_t hint;
+} ragel_c_syntax_lexer;
+
+typedef struct {
+    ragel_c_syntax_lexer lexer;
+    uint32_t pos, from;
+    uint16_t value, high;
+    uint8_t mode, state, bits, pad;
+    uint32_t units;
+} ragel_c_field_lexer;
+
+typedef struct {
+    uint64_t key;
+    uint32_t from, to;
+    uint16_t hint;
+} ragel_c_syntax_token;
+
+#define RAGEL_SYNTAX_BATCH 32
+
 // Exact ABI match to Go trackFixed (ptrdata == 0, 8-byte aligned, zero internal padding)
 typedef struct {
     uint64_t       flags[RAGEL_FLAG_WORDS];
@@ -544,6 +566,8 @@ typedef struct {
     uint16_t       cat_hits[RAGEL_MAX_CATEGORIES];
     uint16_t       bigram[RAGEL_MAX_CATEGORIES][RAGEL_MAX_CATEGORIES];
     ragel_c_positions positions;
+    ragel_c_syntax_lexer lexer;
+    ragel_c_field_lexer field_lex;
 } ragel_c_track_fixed;
 
 // Same layout as contentAccum in content.go. This state survives a
@@ -592,6 +616,8 @@ typedef struct {
     int64_t             roles48[48];
     ragel_c_runner      scratch_runners[RAGEL_MAX_RUNNERS];
     ragel_c_starter_evt scratch_evts[RAGEL_MAX_STARTER_EVENTS];
+    ragel_c_syntax_token tokens[RAGEL_SYNTAX_BATCH];
+    uint32_t token_count;
 } ragel_c_cgo_scratch;
 
 int ragel_c_init_tables(const uint64_t *syntax_table);

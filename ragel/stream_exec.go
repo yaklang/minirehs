@@ -54,6 +54,8 @@ type trackFixed struct {
 	catHits            [MaxCategories]uint16
 	bigram             [MaxCategories][MaxCategories]uint16
 	positions          chainPositions
+	lexer              syntaxLexer
+	fieldLex           fieldLexer
 }
 
 type trackRuntime struct {
@@ -64,6 +66,7 @@ type trackRuntime struct {
 	callStack  [MaxCallStack]callFrame
 
 	trackFixed
+	grammar *SyntaxState
 
 	prodStates     []uint16
 	activeProdMask uint64
@@ -195,6 +198,9 @@ func (tr *trackRuntime) init(nc, ns int, p *Program) {
 }
 
 func (tr *trackRuntime) reset(nc, ns int, initCtx ContextFlag, p *Program, skipSubMask uint64) {
+	if tr.grammar != nil {
+		tr.beginSyntax()
+	}
 	tr.prog = p
 	tr.ctx = initCtx
 	tr.curMachine = MachineMain
@@ -1797,6 +1803,12 @@ func (p *Program) stepTrackByteSlow(
 }
 
 func (p *Program) finalizeTrackEOF(sc *Scratch, tr *trackRuntime, trackKind TrackKind, raw, trackBuf []byte) {
+	if trackKind == TrackRaw && tr.lexer.limit != 0 {
+		tr.grammar.finish(&tr.lexer, uint64(len(trackBuf)), false)
+		if tr.fieldLex.mode != FieldIdentity {
+			tr.grammar.finishField(&tr.fieldLex, len(trackBuf) > int(tr.lexer.limit))
+		}
+	}
 	cm := &p.machines[tr.curMachine]
 
 	// 1. Commit pending ExactTrimFlag and TrimSuffixFlag bits (only whitespace followed until EOF).
@@ -2320,6 +2332,9 @@ func (p *Program) stepTrackSlice(sc *Scratch, tr *trackRuntime, trackKind TrackK
 			}
 		}
 		p.stepTrackByte(sc, tr, trackKind, raw, trackBuf, cur)
+		if cur < int(tr.lexer.limit) {
+			tr.lexer.push(trackBuf[cur], uint32(cur), tr.grammar)
+		}
 		cur++
 	}
 	return cur
@@ -2524,6 +2539,12 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 
 			b := data[i]
 			lv.rawTrimAcc.step(i, b)
+			if i < int(sc.rawTrack.lexer.limit) {
+				if sc.rawTrack.fieldLex.mode != FieldIdentity {
+					sc.rawTrack.fieldLex.push(b, uint32(i), &sc.rawTrack.lexer, sc.rawTrack.grammar)
+				}
+				sc.rawTrack.lexer.push(b, uint32(i), sc.rawTrack.grammar)
+			}
 			if sc.layout.enabled != 0 {
 				sc.layout.push(i, b)
 			}
@@ -2843,6 +2864,9 @@ func (p *Program) finishDecodedAndB64Stage(data []byte, initCtx ContextFlag, opt
 	if opts.EnableInlineDecode && sc.Stats.HasDecoded {
 		normView := sc.normBuf[:sc.Stats.NormLen]
 		lv.decTrackCur = p.stepTrackSlice(sc, &sc.decTrack, TrackDecoded, data, normView, lv.decTrackCur, sc.Stats.NormLen)
+		if sc.decTrack.lexer.limit != 0 {
+			sc.decTrack.grammar.finish(&sc.decTrack.lexer, uint64(len(normView)), lv.decLimit < lv.n)
+		}
 		p.finalizeTrackEOF(sc, &sc.decTrack, TrackDecoded, data, normView)
 		if sc.decTrack.totalFenceToggles > 0 || (sc.decTrack.ctx&CtxCodeFenceMask) != 0 {
 			sc.Stats.HasFences = true
@@ -2868,6 +2892,9 @@ func (p *Program) finishDecodedAndB64Stage(data []byte, initCtx ContextFlag, opt
 				sc.b64Sketch.finish(&sc.Stats.B64Sketch12)
 			}
 			p.stepTrackSlice(sc, &sc.b64Track, TrackBase64, data, b64Slice, 0, len(b64Slice))
+			if sc.b64Track.lexer.limit != 0 {
+				sc.b64Track.grammar.finish(&sc.b64Track.lexer, uint64(len(b64Slice)), lv.decLimit < lv.n || len(b64Slice) == len(sc.b64Buf))
+			}
 			p.finalizeTrackEOF(sc, &sc.b64Track, TrackBase64, data, b64Slice)
 		}
 	}
@@ -2964,6 +2991,7 @@ func (p *Program) scanStream(data []byte, initCtx ContextFlag, opts StreamOption
 		// expose a prior scan as the result of an unsupported operation.
 		if sc != nil {
 			sc.layout.enabled = 0
+			sc.rawTrack.lexer.limit = 0
 			sc.rawTrack.positions.reset(false)
 			sc.decTrack.positions.reset(false)
 			sc.b64Track.positions.reset(false)
@@ -2988,7 +3016,7 @@ func (p *Program) scanStream(data []byte, initCtx ContextFlag, opts StreamOption
 	}
 
 	start := 0
-	if p.rawACMachine(opts) {
+	if p.rawACMachine(opts) && sc.rawTrack.lexer.limit == 0 {
 		p.scanRawAC(data, sc, &lv)
 		start = len(data)
 	}

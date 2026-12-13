@@ -40,6 +40,7 @@ type RegionScanner struct {
 	data     [8][]byte
 	ids      [8]int
 	lanes    [8]*Scratch
+	syntax   regionSyntax
 }
 
 // Two bits per input in an eight-region submission. Resolve the mode
@@ -163,6 +164,12 @@ func (s *RegionScanner) Flush() error {
 			}
 		}
 	}
+	if s.syntax.active() {
+		if err := s.selectSyntax(lanes); err != nil {
+			s.abort()
+			return err
+		}
+	}
 	if err := s.program.scanStreamBatch(s.data[:n], s.ctx, s.opts, lanes, s.decoding); err != nil {
 		s.abort()
 		return err
@@ -231,6 +238,7 @@ func (s *RegionScanner) Finish() (RegionStats, error) {
 // Close discards any pending input and releases all native scratch resources.
 func (s *RegionScanner) Close() error {
 	s.abort()
+	s.syntax = regionSyntax{}
 	s.program = nil
 	var err error
 	for i, sc := range s.lanes {

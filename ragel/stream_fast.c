@@ -2120,9 +2120,190 @@ static inline void layout_push(ragel_c_layout *a, int32_t i, uint8_t b) {
     }
 }
 
+// Same short-word key as syntaxLexer.push. No lookbehind or reread, and
+// at most a pending word and a punctuation token for one committed byte.
+static inline void syntax_push(ragel_c_syntax_lexer *l, uint8_t b, uint32_t i,
+                               uint32_t lane, ragel_c_cgo_scratch *out) {
+    const uint64_t number = UINT64_C(1) << 62;
+    const int letter = (unsigned)((b | 32) - 'a') < 26;
+    const int digit = (unsigned)(b - '0') < 10;
+    if (letter || digit || b == '_' || b >= 0x80) {
+        if (!l->key) {
+            l->start = i;
+            l->hint = b;
+            l->key = digit ? number : 1;
+            if (digit) return;
+        } else {
+            enum { BAD_HEX = 256, EXPONENT = 512, NEEDS_DIGITS = 1024, LEADING_ZERO = 2048,
+                   DURATION = 4096, MINUTES = 8192 };
+            if (i - l->start <= 4 && !digit && (unsigned)((b | 32) - 'a') >= 6) l->hint |= BAD_HEX;
+            if (l->key == number) {
+                if (digit) {
+                    if ((uint8_t)l->hint == '0') l->hint |= LEADING_ZERO;
+                    return;
+                }
+                if ((b | 32) == 'e') l->hint |= EXPONENT | NEEDS_DIGITS;
+                switch (b) {
+                case 'm': l->hint |= MINUTES | DURATION; break;
+                case 's': case 'h': case 'd': case 'w': case 'y': l->hint |= DURATION; break;
+                }
+            } else if (l->hint & DURATION) {
+                if (b != 's' || !(l->hint & MINUTES)) l->hint &= ~DURATION;
+                l->hint &= ~MINUTES;
+            } else if (l->hint & EXPONENT) {
+                l->hint &= ~NEEDS_DIGITS;
+                if (!digit) l->hint &= ~EXPONENT;
+            }
+        }
+        if (b >= 128) l->hint |= 16384;
+        if (!letter || l->key >= number || i - l->start >= 10) {
+            const uint64_t upper = ((UINT64_C(1) << 60) - 1) / 63 * 32;
+            const uint64_t marker = UINT64_C(1) << 61;
+            uint64_t event = l->key & marker;
+            if (l->key < number && i - l->start == 10 &&
+                ((l->key & ~upper) >> 48) == ((1 << 12) | (15 << 6) | 14))
+                event = marker;
+            l->key = (number + 1) | event |
+                (((l->key ^ b) * UINT64_C(1099511628211)) & (marker - 1));
+        } else {
+            l->key = (l->key << 6) | ((b ^ 32) & 63);
+        }
+        return;
+    }
+    if (l->key) {
+        out->tokens[out->token_count++] = (ragel_c_syntax_token){
+            l->key | (UINT64_C(1) << 63), l->start | lane, i, l->hint
+        };
+        l->key = 0;
+    }
+    if (b != ' ' && b != '\t')
+        out->tokens[out->token_count++] = (ragel_c_syntax_token){ b, i | lane, i + 1, 0 };
+}
+
+// The top two bits of "from" distinguish raw tokens (00), a one-time
+// fork (01), derived tokens (10) and source edits (11). Byte offsets
+// are bounded by MaxSyntaxBytes. No input bytes cross the ABI.
+static inline void syntax_field_edit(ragel_c_cgo_scratch *out, uint32_t pos,
+                                     unsigned in, unsigned width) {
+    out->tokens[out->token_count++] = (ragel_c_syntax_token){
+        (in << 8) | width, 3u << 30, pos, 0
+    };
+}
+
+static inline void syntax_field_push(ragel_c_track_fixed *tf, uint8_t b, uint32_t i,
+                                     ragel_c_cgo_scratch *out) {
+    // State and encoding numbers match fieldLexer in syntax_field.go.
+    enum { PREFIX, TEXT, ESCAPE, HEX1, HEX2, HEX3, HEX4, LOW_SLASH, LOW_U, FAILED };
+    ragel_c_field_lexer *l = &tf->field_lex;
+    const int json = l->mode == 3;
+    if (l->state == FAILED) return;
+    if (l->state == PREFIX) {
+        if (json ? b != '\\' && b != '"' && b >= 0x20
+                 : l->mode != 4 && b != '%' && (l->mode != 2 || b != '+')) return;
+        out->tokens[out->token_count++] = (ragel_c_syntax_token){0, 1u << 30, 0, 0};
+        l->lexer = tf->lexer;
+        l->pos = i;
+        l->state = TEXT;
+    }
+    switch (l->state) {
+    case TEXT:
+        l->from = i;
+        if (json) {
+            if (b == '\\') { l->from = i; l->state = ESCAPE; return; }
+            if (b == '"' || b < 0x20) { l->from = i; l->state = FAILED; return; }
+        } else if (b == '%') {
+            l->from = i;
+            l->state = HEX3;
+            l->value = 0;
+            return;
+        } else if (l->mode == 2 && b == '+') {
+            syntax_field_edit(out, l->pos, 1, 1);
+            b = ' ';
+        }
+        break;
+    case LOW_SLASH:
+        l->state = b == '\\' ? LOW_U : FAILED;
+        return;
+    case LOW_U:
+        l->state = b == 'u' ? HEX1 : FAILED;
+        l->value = 0;
+        return;
+    case ESCAPE:
+        switch (b) {
+        case 'u': l->state = HEX1; l->value = 0; return;
+        case '\\': case '/': case '"': break;
+        case 'b': b = '\b'; break;
+        case 'f': b = '\f'; break;
+        case 'n': b = '\n'; break;
+        case 'r': b = '\r'; break;
+        case 't': b = '\t'; break;
+        default: l->state = FAILED; return;
+        }
+        syntax_field_edit(out, l->pos, 2, 1);
+        l->state = TEXT;
+        break;
+    default: {
+        int x;
+        if ((unsigned)(b - '0') < 10) x = b - '0';
+        else if ((unsigned)((b | 32) - 'a') < 6) x = (b | 32) - 'a' + 10;
+        else { l->state = FAILED; return; }
+        l->value = (uint16_t)((l->value << 4) | x);
+        if (l->state != HEX4) { l->state++; return; }
+        l->state = TEXT;
+        if (!json) {
+            syntax_field_edit(out, l->mode == 4 ? l->units : l->pos, 3, 1);
+            b = (uint8_t)l->value;
+            break;
+        }
+        uint32_t u = l->value;
+        if (l->high) {
+            if (u < 0xdc00 || u > 0xdfff) { l->state = FAILED; return; }
+            u = 0x10000 + ((l->high - 0xd800) << 10) + (u - 0xdc00);
+            l->high = 0;
+        } else if (u >= 0xd800 && u <= 0xdbff) {
+            l->high = l->value;
+            l->state = LOW_SLASH;
+            return;
+        } else if (u >= 0xdc00 && u <= 0xdfff) { l->state = FAILED; return; }
+        unsigned n = u < 0x80 ? 1 : u < 0x800 ? 2 : u < 0x10000 ? 3 : 4;
+        syntax_field_edit(out, l->pos, i - l->from + 1, n);
+        if (n == 1) { b = (uint8_t)u; break; }
+        // UTF-8 multibyte units all continue the same identifier and
+        // cannot emit punctuation. At most two tokens per lane per step.
+        uint8_t first = (uint8_t)((n == 2 ? 0xc0 : n == 3 ? 0xe0 : 0xf0)
+                                  | (u >> (6 * (n - 1))));
+        syntax_push(&l->lexer, first, l->pos++, 2u << 30, out);
+        for (int shift = 6 * ((int)n - 2); shift >= 0; shift -= 6)
+            syntax_push(&l->lexer, 0x80 | ((u >> shift) & 63), l->pos++, 2u << 30, out);
+        return;
+    }
+    }
+    if (l->mode == 4) {
+        const uint32_t k = l->units & 3;
+        uint8_t v;
+        if (b == '=') {
+            if (k < 2 || l->bits || l->pad == 2) l->state = FAILED;
+            else { l->pad = (uint8_t)(k - 1); l->units++; }
+            return;
+        }
+        if (l->pad) { l->state = FAILED; return; }
+        if ((unsigned)(b - 'A') < 26) v = b - 'A';
+        else if ((unsigned)(b - 'a') < 26) v = b - 'a' + 26;
+        else if ((unsigned)(b - '0') < 10) v = b - '0' + 52;
+        else if (b == '+') v = 62;
+        else if (b == '/') v = 63;
+        else { l->state = FAILED; return; }
+        l->units++;
+        b = l->bits | (v >> (6 - 2 * k));
+        l->bits = (uint8_t)(v << (2 + 2 * k));
+        if (!k) return;
+    }
+    syntax_push(&l->lexer, b, l->pos++, 2u << 30, out);
+}
+
 // Constants keep the hot variants branch free without duplicating the
 // transition logic or exposing a different C ABI to Go.
-enum ragel_stream_mode { STREAM_GENERAL, STREAM_FULL, STREAM_TRACK, STREAM_CONTENT, STREAM_LAYOUT };
+enum ragel_stream_mode { STREAM_GENERAL, STREAM_FULL, STREAM_TRACK, STREAM_CONTENT, STREAM_LAYOUT, STREAM_STRUCTURAL };
 
 static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
     enum ragel_stream_mode mode,
@@ -2197,9 +2378,10 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
     const int32_t scan_limit = st->scan_limit;
     const int32_t n = st->n;
     const int32_t dec_limit = st->dec_limit;
-    const uint8_t track_only = mode == STREAM_TRACK || (mode == STREAM_GENERAL && st->track_only);
+    const uint8_t general = mode == STREAM_GENERAL || mode == STREAM_STRUCTURAL;
+    const uint8_t track_only = mode == STREAM_TRACK || (general && st->track_only);
     const uint8_t full = mode == STREAM_FULL || mode == STREAM_CONTENT || mode == STREAM_LAYOUT;
-    const uint8_t content = mode == STREAM_CONTENT || (mode == STREAM_GENERAL && !track_only && sf->content.enabled);
+    const uint8_t content = mode == STREAM_CONTENT || (general && !track_only && sf->content.enabled);
     const uint8_t collect_morph = full || (st->collect_morph);
     const uint8_t has_role_lut = full || (st->has_role_lut && (role_lut != NULL));
     const uint8_t need_qb = st->need_quote_bracket;
@@ -2207,7 +2389,7 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
     const uint8_t enable_b64 = full || (st->enable_b64);
     const uint8_t enable_dec = full || (st->enable_inline_decode && (norm_buf != NULL));
 
-    const uint8_t ac_use32 = mode == STREAM_GENERAL && prog->ac_use32;
+    const uint8_t ac_use32 = general && prog->ac_use32;
     const uint8_t ac_shift = prog->ac_alpha_shift;
     const uint8_t *restrict ac_amap = prog->ac_alpha_map;
     const uint16_t *restrict ac_t16 = prog->ac_trans16;
@@ -2230,7 +2412,12 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
     ragel_runner_step_res rres;
     uint8_t starter_evt_cnt = 0;
 
+    if (mode == STREAM_STRUCTURAL) cgo->token_count = 0;
     for (; i < scan_limit; i++) {
+        // Yield before any speculative lexical action. Go drains these
+        // events in order and resumes with exactly the same lexer state.
+        if (mode == STREAM_STRUCTURAL &&
+            cgo->token_count > RAGEL_SYNTAX_BATCH - (tf->field_lex.mode ? 6u : 2u)) break;
         uint8_t b = data[i];
 
         // 1. Speculative 4-trie precheck
@@ -2358,11 +2545,15 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
                                              flags16, unf_flags16, slots128, regs128);
         }
 
+        if (mode == STREAM_STRUCTURAL && (uint32_t)i < tf->lexer.limit) {
+            if (tf->field_lex.mode) syntax_field_push(tf, b, (uint32_t)i, cgo);
+            syntax_push(&tf->lexer, b, (uint32_t)i, 0, cgo);
+        }
         if (track_only) {
             continue;
         }
 
-        if ((mode == STREAM_LAYOUT || mode == STREAM_GENERAL) && sf->layout.enabled)
+        if ((mode == STREAM_LAYOUT || general) && sf->layout.enabled)
             layout_push(&sf->layout, i, b);
         if (content) content_push(&sf->content, b);
 
@@ -2555,6 +2746,7 @@ int32_t ragel_scan_raw_fast(
 ) {
     const ragel_c_scan_state *st = &cgo->st;
 #define SCAN(mode) ragel_scan_core(mode, prog, role_lut, data, cgo, tf, sf, roles48, chain_i32, chain_u16, chain_u8, norm_buf, norm_span)
+    if (tf->lexer.limit) return SCAN(STREAM_STRUCTURAL);
     if (!prog->ac_use32) {
         if (st->track_only) return SCAN(STREAM_TRACK);
         if (st->collect_morph && st->has_role_lut && role_lut && st->enable_inline_decode && norm_buf &&

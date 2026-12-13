@@ -75,6 +75,14 @@ var (
 	_ [unsafe.Offsetof(C.ragel_c_track_fixed{}.positions) - unsafe.Offsetof(trackFixed{}.positions)]byte
 	_ [unsafe.Sizeof(chainPositions{}) - unsafe.Sizeof(C.ragel_c_positions{})]byte
 	_ [unsafe.Sizeof(C.ragel_c_positions{}) - unsafe.Sizeof(chainPositions{})]byte
+	_ [unsafe.Offsetof(trackFixed{}.lexer) - unsafe.Offsetof(C.ragel_c_track_fixed{}.lexer)]byte
+	_ [unsafe.Offsetof(C.ragel_c_track_fixed{}.lexer) - unsafe.Offsetof(trackFixed{}.lexer)]byte
+	_ [unsafe.Offsetof(trackFixed{}.fieldLex) - unsafe.Offsetof(C.ragel_c_track_fixed{}.field_lex)]byte
+	_ [unsafe.Offsetof(C.ragel_c_track_fixed{}.field_lex) - unsafe.Offsetof(trackFixed{}.fieldLex)]byte
+	_ [unsafe.Sizeof(fieldLexer{}) - unsafe.Sizeof(C.ragel_c_field_lexer{})]byte
+	_ [unsafe.Sizeof(C.ragel_c_field_lexer{}) - unsafe.Sizeof(fieldLexer{})]byte
+	_ [unsafe.Sizeof(syntaxToken{}) - unsafe.Sizeof(C.ragel_c_syntax_token{})]byte
+	_ [unsafe.Sizeof(C.ragel_c_syntax_token{}) - unsafe.Sizeof(syntaxToken{})]byte
 	_ [unsafe.Offsetof(chainPositions{}.count) - unsafe.Offsetof(C.ragel_c_positions{}.count)]byte
 	_ [unsafe.Offsetof(C.ragel_c_positions{}.count) - unsafe.Offsetof(chainPositions{}.count)]byte
 
@@ -941,6 +949,24 @@ func marshalTrackAutomatonOut(st *C.ragel_c_scan_state, tr *trackRuntime, prePro
 	}
 }
 
+func (tr *trackRuntime) consumeSyntax(sc *Scratch) {
+	b := &sc.cgo.raw
+	items := (*[C.RAGEL_SYNTAX_BATCH]syntaxToken)(unsafe.Pointer(&b.tokens[0]))
+	for _, t := range items[:b.token_count] {
+		switch t.from >> 30 {
+		case 0:
+			tr.grammar.token(t)
+		case 1:
+			tr.grammar.forkField()
+		case 2:
+			t.from &^= 1 << 31
+			tr.grammar.field.dst.token(t)
+		case 3:
+			tr.grammar.field.view.edit(t.to, uint8(t.key>>8), uint8(t.key))
+		}
+	}
+}
+
 func (p *Program) runC99TrackFast(trackBuf []byte, cur, limit int, sc *Scratch, tr *trackRuntime) int {
 	if limit <= cur || len(trackBuf) == 0 {
 		return cur
@@ -973,6 +999,9 @@ func (p *Program) runC99TrackFast(trackBuf []byte, cur, limit int, sc *Scratch, 
 		chainI32, chainU16, chainU8,
 		nil, nil,
 	))
+	if tr.lexer.limit != 0 {
+		tr.consumeSyntax(sc)
+	}
 	if newCur == cur {
 		return cur
 	}
@@ -1083,6 +1112,9 @@ func (p *Program) marshalC99RawIn(sc *Scratch, startI int, opts StreamOptions, l
 }
 
 func (p *Program) unmarshalC99RawOut(sc *Scratch, startI int, opts StreamOptions, lv *scanLoopVars, preProdMask uint64) int {
+	if sc.rawTrack.lexer.limit != 0 {
+		sc.rawTrack.consumeSyntax(sc)
+	}
 	st := &sc.cgo.raw.st
 	newI := int(st.pos)
 	if newI == startI {
@@ -1340,6 +1372,9 @@ func (p *Program) runC99TrackBatch8Fast(bSc []*Scratch, bLV []scanLoopVars, decI
 		sc := bSc[idx]
 		st := &sc.cgo.raw.st
 		newCur := int(st.pos)
+		if sc.decTrack.lexer.limit != 0 {
+			sc.decTrack.consumeSyntax(sc)
+		}
 		if newCur > prevCur[k] {
 			marshalTrackAutomatonOut(st, &sc.decTrack, preProdM[k])
 			bLV[idx].decTrackCur = newCur
