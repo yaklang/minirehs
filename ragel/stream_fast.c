@@ -922,6 +922,9 @@ static RAGEL_NOINLINE int ragel_eval_c_guards(
                     if (((m[nb >> 6] >> (nb & 63)) & 1ULL) == 0) return 0;
                 }
                 break;
+            case RAGEL_GUARD_MIN_REMAINING:
+                if (n - m_to < g->arg_limit) return 0;
+                break;
             case RAGEL_GUARD_OFFSET_BELOW_REG: {
                 int32_t lim = g->arg_limit;
                 if (g->arg_reg < RAGEL_MAX_REGS && regs128[g->arg_reg] > 0) {

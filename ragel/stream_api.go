@@ -146,6 +146,7 @@ const (
 	guardNextBoundary
 	guardNextNot
 	guardOffsetBelowReg
+	guardMinRemaining
 )
 
 type flagWrapExpr struct {
@@ -628,6 +629,23 @@ func (b *Builder) GuardNextBoundary(mask [4]uint64, e Expr) Expr {
 		return nil
 	}
 	return &guardWrapExpr{kind: guardNextBoundary, argMask: mask, inner: e}
+}
+
+// GuardOffsetBelow accepts matches whose start offset on this track is
+// strictly below limit. A nonpositive limit excludes all matches.
+func (b *Builder) GuardOffsetBelow(limit int32, e Expr) Expr {
+	// MaxRegs cannot name a live register. Use the constant limit in both backends.
+	return b.GuardOffsetBelowReg(MaxRegs, limit, e)
+}
+
+// GuardMinRemaining requires n bytes of lookahead after the match in
+// the current track buffer. As with ActionCtx.Lookahead, a streaming
+// decoded track may still be a prefix. A nonpositive n has no effect.
+func (b *Builder) GuardMinRemaining(n int32, e Expr) Expr {
+	if e == nil || n <= 0 {
+		return e
+	}
+	return &guardWrapExpr{kind: guardMinRemaining, argLimit: n, inner: e}
 }
 
 // GuardOffsetBelowReg constrains e to match only when MatchStart() < limit, where limit is

@@ -542,6 +542,10 @@ func evalGuards(guards []guardSpec, buf []byte, regs *[MaxRegs]int32, mFrom, mTo
 					return false
 				}
 			}
+		case guardMinRemaining:
+			if len(buf)-mTo < int(g.argLimit) {
+				return false
+			}
 		case guardOffsetBelowReg:
 			lim := int(g.argLimit)
 			if int(g.argReg) < MaxRegs && regs != nil && regs[g.argReg] > 0 {
