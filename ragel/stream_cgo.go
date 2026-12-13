@@ -70,6 +70,12 @@ var (
 	_ [unsafe.Offsetof(C.ragel_c_track_fixed{}.slots) - unsafe.Offsetof(trackFixed{}.slots)]byte
 	_ [unsafe.Offsetof(trackFixed{}.bigram) - unsafe.Offsetof(C.ragel_c_track_fixed{}.bigram)]byte
 	_ [unsafe.Offsetof(C.ragel_c_track_fixed{}.bigram) - unsafe.Offsetof(trackFixed{}.bigram)]byte
+	_ [unsafe.Offsetof(trackFixed{}.positions) - unsafe.Offsetof(C.ragel_c_track_fixed{}.positions)]byte
+	_ [unsafe.Offsetof(C.ragel_c_track_fixed{}.positions) - unsafe.Offsetof(trackFixed{}.positions)]byte
+	_ [unsafe.Sizeof(chainPositions{}) - unsafe.Sizeof(C.ragel_c_positions{})]byte
+	_ [unsafe.Sizeof(C.ragel_c_positions{}) - unsafe.Sizeof(chainPositions{})]byte
+	_ [unsafe.Offsetof(chainPositions{}.count) - unsafe.Offsetof(C.ragel_c_positions{}.count)]byte
+	_ [unsafe.Offsetof(C.ragel_c_positions{}.count) - unsafe.Offsetof(chainPositions{}.count)]byte
 
 	_ [unsafe.Sizeof(scratchFixed{}) - unsafe.Sizeof(C.ragel_c_scratch_fixed{})]byte
 	_ [unsafe.Sizeof(C.ragel_c_scratch_fixed{}) - unsafe.Sizeof(scratchFixed{})]byte

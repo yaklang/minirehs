@@ -53,6 +53,7 @@ type trackFixed struct {
 	regs               [MaxRegs]int32
 	catHits            [MaxCategories]uint16
 	bigram             [MaxCategories][MaxCategories]uint16
+	positions          chainPositions
 }
 
 type trackRuntime struct {
@@ -739,6 +740,9 @@ func (p *Program) applyBindingEffects(tr *trackRuntime, b *patBinding, mFrom, mT
 					tr.lastUnfencedEnd[cid] = mTo
 					tr.unfencedSpanFrom[cid] = origStart
 					tr.unfencedSpanTo[cid] = mTo
+					if tr.positions.state == positionsOn {
+						tr.positions.add(origStart, mTo)
+					}
 					if tr.unfencedHits[cid] < 0xffff {
 						tr.unfencedHits[cid]++
 					}
@@ -785,11 +789,17 @@ func (p *Program) applyBindingEffects(tr *trackRuntime, b *patBinding, mFrom, mT
 				tr.lastUnfencedEnd[cid] = mTo
 				tr.unfencedSpanFrom[cid] = mFrom
 				tr.unfencedSpanTo[cid] = mTo
+				if tr.positions.state == positionsOn {
+					tr.positions.add(mFrom, mTo)
+				}
 				if tr.unfencedHits[cid] < 0xffff {
 					tr.unfencedHits[cid]++
 				}
 			} else if reachU0+1 == L && mTo == tr.lastUnfencedEnd[cid] && mTo == tr.unfencedSpanTo[cid] && mFrom < tr.unfencedSpanFrom[cid] {
 				tr.unfencedSpanFrom[cid] = mFrom
+				if tr.positions.state == positionsOn {
+					tr.positions.add(mFrom, mTo)
+				}
 			}
 		}
 	}
@@ -2342,6 +2352,9 @@ func (p *Program) prepareScanStream(data []byte, initCtx ContextFlag, opts Strea
 	nc := p.numChains
 	ns := p.totalStepSlots
 	sc.rawTrack.reset(nc, ns, initCtx, p, opts.SkipSubMachines)
+	sc.rawTrack.positions.reset(opts.CollectChainPositions)
+	sc.decTrack.positions.reset(opts.CollectChainPositions)
+	sc.b64Track.positions.reset(opts.CollectChainPositions)
 
 	decCap := opts.MaxDecodeBytes
 	if decCap <= 0 {
@@ -2918,6 +2931,13 @@ func (p *Program) ScanStream(data []byte, initCtx ContextFlag, opts StreamOption
 
 func (p *Program) scanStream(data []byte, initCtx ContextFlag, opts StreamOptions, sc *Scratch, literalPlus bool) (ContextFlag, error) {
 	if p == nil || len(p.machines) == 0 {
+		// The legacy database has no per-track chain events. Do not
+		// expose a prior scan as the result of an unsupported operation.
+		if sc != nil {
+			sc.rawTrack.positions.reset(false)
+			sc.decTrack.positions.reset(false)
+			sc.b64Track.positions.reset(false)
+		}
 		// Fallback gracefully if Program fell back to p.db
 		if p != nil && p.db != nil {
 			sc.Stats = StreamStats{BytesTotal: len(data), ValidUTF8: true}

@@ -519,6 +519,12 @@ typedef struct {
     uint16_t prod_states[RAGEL_MAX_PRODS];
 } ragel_c_scan_state;
 
+typedef struct {
+    uint64_t sum, distance, squares;
+    int32_t first_from, first_to, last_from, last_to, free_at;
+    uint32_t count, chosen, state;
+} ragel_c_positions;
+
 // Exact ABI match to Go trackFixed (ptrdata == 0, 8-byte aligned, zero internal padding)
 typedef struct {
     uint64_t       flags[RAGEL_FLAG_WORDS];
@@ -532,6 +538,7 @@ typedef struct {
     int32_t        regs[RAGEL_MAX_REGS];
     uint16_t       cat_hits[RAGEL_MAX_CATEGORIES];
     uint16_t       bigram[RAGEL_MAX_CATEGORIES][RAGEL_MAX_CATEGORIES];
+    ragel_c_positions positions;
 } ragel_c_track_fixed;
 
 // Same layout as contentAccum in content.go. This state survives a

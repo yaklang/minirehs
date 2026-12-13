@@ -1165,6 +1165,48 @@ static inline uint32_t ragel_propagate_opt_steps_with_start(
     return cur;
 }
 
+// Same recurrence, cap and delayed interval selection as chainPositions.add.
+// The scan may hand the track back to Go between any two completions.
+static inline void ragel_record_position(ragel_c_positions *p, int32_t from, int32_t to) {
+    if (p->state != 1) return;
+    if (from < 0 || to <= from || (p->count && to < p->last_to)) {
+        p->state = 2;
+        return;
+    }
+    if (!p->count) {
+        p->sum = (uint64_t)to;
+        p->distance = p->squares = 0;
+        p->first_from = p->last_from = from;
+        p->first_to = p->last_to = to;
+        p->free_at = 0;
+        p->count = 1;
+        p->chosen = 0;
+        return;
+    }
+    if (to == p->last_to) {
+        if (from < p->last_from) {
+            p->last_from = from;
+            if (p->count == 1) p->first_from = from;
+        }
+        return;
+    }
+    if (p->count == 0xffffU) {
+        p->state = 2;
+        return;
+    }
+    if (p->last_from >= p->free_at) {
+        p->free_at = p->last_to;
+        p->chosen++;
+    }
+    uint64_t gap = (uint64_t)(to - p->last_to);
+    p->distance += (uint64_t)p->count * (uint64_t)to - p->sum;
+    p->sum += (uint64_t)to;
+    p->squares += gap * gap;
+    p->count++;
+    p->last_from = from;
+    p->last_to = to;
+}
+
 static RAGEL_NOINLINE void ragel_apply_pure_binds(
     const ragel_c_prog *prog, const uint8_t *data, int32_t n,
     uint32_t bind_start, uint32_t bind_end,
@@ -1177,7 +1219,7 @@ static RAGEL_NOINLINE void ragel_apply_pure_binds(
     uint8_t *max_step_reached, uint8_t *max_unfenced_step,
     int32_t *last_hit_end, int32_t *last_unfenced_end,
     uint16_t *chain_hits, uint16_t *unfenced_hits, uint16_t *fenced_hits,
-    int32_t *unfenced_span_from, int32_t *unfenced_span_to
+    int32_t *unfenced_span_from, int32_t *unfenced_span_to, ragel_c_positions *positions
 ) {
     for (uint32_t bi = bind_start; bi < bind_end; bi++) {
         const ragel_c_pure_bind *pb = &prog->pure_binds[bi];
@@ -1302,6 +1344,7 @@ static RAGEL_NOINLINE void ragel_apply_pure_binds(
                         last_unfenced_end[cid] = m_to;
                         unfenced_span_from[cid] = orig_start;
                         unfenced_span_to[cid] = m_to;
+                        ragel_record_position(positions, orig_start, m_to);
                         if (unfenced_hits[cid] < 0xffffU) unfenced_hits[cid]++;
                     }
                 }
@@ -1344,9 +1387,11 @@ static RAGEL_NOINLINE void ragel_apply_pure_binds(
                     last_unfenced_end[cid] = m_to;
                     unfenced_span_from[cid] = m_from;
                     unfenced_span_to[cid] = m_to;
+                    ragel_record_position(positions, m_from, m_to);
                     if (unfenced_hits[cid] < 0xffffU) unfenced_hits[cid]++;
                 } else if (reach_u0 + 1 == L && m_to == last_unfenced_end[cid] && m_to == unfenced_span_to[cid] && m_from < unfenced_span_from[cid]) {
                     unfenced_span_from[cid] = m_from;
+                    ragel_record_position(positions, m_from, m_to);
                 }
             }
         }
@@ -1365,7 +1410,7 @@ static RAGEL_NOINLINE void ragel_ac_commit(
     uint8_t *max_step_reached, uint8_t *max_unfenced_step,
     int32_t *last_hit_end, int32_t *last_unfenced_end,
     uint16_t *chain_hits, uint16_t *unfenced_hits, uint16_t *fenced_hits,
-    int32_t *unfenced_span_from, int32_t *unfenced_span_to
+    int32_t *unfenced_span_from, int32_t *unfenced_span_to, ragel_c_positions *positions
 ) {
     uint32_t os = prog->ac_out_start[ac_state];
     uint32_t oe = prog->ac_out_end[ac_state];
@@ -1416,7 +1461,7 @@ static RAGEL_NOINLINE void ragel_ac_commit(
                     max_step_reached, max_unfenced_step,
                     last_hit_end, last_unfenced_end,
                     chain_hits, unfenced_hits, fenced_hits,
-                    unfenced_span_from, unfenced_span_to
+                    unfenced_span_from, unfenced_span_to, positions
                 );
             } else if (ent->can_continue) {
                 ragel_spawn_runner(runners, &st->num_runners, ent->g_idx, ent->nword, m_from, iw);
@@ -1431,7 +1476,7 @@ static RAGEL_NOINLINE void ragel_ac_commit(
             max_step_reached, max_unfenced_step,
             last_hit_end, last_unfenced_end,
             chain_hits, unfenced_hits, fenced_hits,
-            unfenced_span_from, unfenced_span_to
+            unfenced_span_from, unfenced_span_to, positions
         );
     }
 }
@@ -2237,7 +2282,7 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
                     max_step_reached, max_unfenced_step,
                     last_hit_end, last_unfenced_end,
                     chain_hits, unfenced_hits, fenced_hits,
-                    unfenced_span_from, unfenced_span_to
+                    unfenced_span_from, unfenced_span_to, &tf->positions
                 );
             }
         }
@@ -2257,7 +2302,7 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
                         max_step_reached, max_unfenced_step,
                         last_hit_end, last_unfenced_end,
                         chain_hits, unfenced_hits, fenced_hits,
-                        unfenced_span_from, unfenced_span_to
+                        unfenced_span_from, unfenced_span_to, &tf->positions
                     );
                 }
             }
@@ -2274,7 +2319,7 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
                 max_step_reached, max_unfenced_step,
                 last_hit_end, last_unfenced_end,
                 chain_hits, unfenced_hits, fenced_hits,
-                unfenced_span_from, unfenced_span_to
+                unfenced_span_from, unfenced_span_to, &tf->positions
             );
         }
 

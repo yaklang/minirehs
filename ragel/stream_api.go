@@ -888,6 +888,9 @@ type StreamOptions struct {
 	// histograms for inputs at least this long. Zero disables collection.
 	// See Scratch.ContentStats. No second scan is made at selection time.
 	ContentMinBytes int
+	// CollectChainPositions tracks distinct unfenced completion ends.
+	// See Scratch.TrackChainPositions. This does not retain input bytes.
+	CollectChainPositions bool
 }
 
 // StreamStats holds zero-allocation morphology, lexical balance, UTF-8 validity,
