@@ -10,6 +10,7 @@ type scratchFixed struct {
 	rawFreq   [256]uint32
 	win24Freq [256]uint8
 	content   contentAccum
+	layout    layoutAccum
 }
 
 // Scratch holds reusable, zero-allocation per-goroutine buffers and scan results
@@ -131,6 +132,7 @@ func (sc *Scratch) Close() error {
 }
 
 func (sc *Scratch) resetStateOnly(nc, ns int) {
+	sc.layout.enabled = 0
 	nSlots := ns * stepHistSlots
 	for i := 0; i < nSlots; i++ {
 		sc.stepLastTo[i] = -1
@@ -178,6 +180,7 @@ func (p *Program) ScanAllMatches(data []byte, sc *Scratch) ([]minirehs.Match, er
 	if sc == nil {
 		return nil, errors.New("ragel.ScanAllMatches: nil Scratch")
 	}
+	sc.layout.enabled = 0
 	sc.hitBuf = sc.hitBuf[:0]
 	if len(data) == 0 {
 		return nil, nil

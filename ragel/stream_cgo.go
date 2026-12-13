@@ -86,6 +86,10 @@ var (
 	_ [unsafe.Offsetof(C.ragel_c_content{}.word) - unsafe.Offsetof(contentAccum{}.word)]byte
 	_ [unsafe.Offsetof(contentAccum{}.rem) - unsafe.Offsetof(C.ragel_c_content{}.rem)]byte
 	_ [unsafe.Offsetof(C.ragel_c_content{}.rem) - unsafe.Offsetof(contentAccum{}.rem)]byte
+	_ [unsafe.Offsetof(scratchFixed{}.layout) - unsafe.Offsetof(C.ragel_c_scratch_fixed{}.layout)]byte
+	_ [unsafe.Offsetof(C.ragel_c_scratch_fixed{}.layout) - unsafe.Offsetof(scratchFixed{}.layout)]byte
+	_ [unsafe.Offsetof(layoutAccum{}.enabled) - unsafe.Offsetof(C.ragel_c_layout{}.enabled)]byte
+	_ [unsafe.Offsetof(C.ragel_c_layout{}.enabled) - unsafe.Offsetof(layoutAccum{}.enabled)]byte
 )
 
 type cgoScratch struct {

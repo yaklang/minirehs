@@ -2350,6 +2350,10 @@ type scanLoopVars struct {
 func (p *Program) prepareScanStream(data []byte, initCtx ContextFlag, opts StreamOptions, sc *Scratch, lv *scanLoopVars, forceC99, literalPlus bool) {
 	n := len(data)
 	sc.resetStats(n, opts)
+	sc.layout.enabled = 0
+	if opts.CollectRawLayout && n > 0 && n <= MaxLayoutBytes {
+		sc.layout = layoutAccum{enabled: 1}
+	}
 	sc.content.enabled = 0
 	if opts.ContentMinBytes > 0 && n >= opts.ContentMinBytes && n <= 0x7fffffff {
 		sc.content = contentAccum{enabled: 1}
@@ -2509,6 +2513,9 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 
 			b := data[i]
 			lv.rawTrimAcc.step(i, b)
+			if sc.layout.enabled != 0 {
+				sc.layout.push(i, b)
+			}
 			if sc.content.enabled != 0 {
 				sc.content.push(b)
 			}
@@ -2890,7 +2897,7 @@ func (sc *Scratch) updateQuoteBracket(b byte) {
 func (p *Program) rawACMachine(opts StreamOptions) bool {
 	if len(p.machines) != 1 || p.numSubMachines != 0 || p.numParallelDFAs != 0 ||
 		opts.EnableInlineDecode || opts.EnableBase64Peek || opts.CollectMorphology ||
-		opts.EnableSketch12 || opts.EnableWindowEntropy || opts.EnableSyntaxWindow || opts.ContentMinBytes > 0 {
+		opts.EnableSketch12 || opts.EnableWindowEntropy || opts.EnableSyntaxWindow || opts.ContentMinBytes > 0 || opts.CollectRawLayout {
 		return false
 	}
 	m := &p.machines[0]
@@ -2945,6 +2952,7 @@ func (p *Program) scanStream(data []byte, initCtx ContextFlag, opts StreamOption
 		// The legacy database has no per-track chain events. Do not
 		// expose a prior scan as the result of an unsupported operation.
 		if sc != nil {
+			sc.layout.enabled = 0
 			sc.rawTrack.positions.reset(false)
 			sc.decTrack.positions.reset(false)
 			sc.b64Track.positions.reset(false)

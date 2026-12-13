@@ -2101,9 +2101,25 @@ static inline void content_push(ragel_c_content *a, uint8_t b) {
         (p == '-' && b == '-')) a->comment_pairs++;
 }
 
+// Mirrors layoutAccum.push. Overflow invalidates the entire observation.
+static inline void layout_push(ragel_c_layout *a, int32_t i, uint8_t b) {
+    if ((uint8_t)(b - '0') < 10) {
+        a->digits++;
+    } else if ((uint8_t)((b | 32) - 'a') >= 26) {
+        uint8_t k = a->count;
+        if (k == sizeof(a->offsets)) {
+            a->enabled = 0;
+            return;
+        }
+        a->offsets[k] = (uint8_t)i;
+        a->digits_before[k] = a->digits;
+        a->count = k + 1;
+    }
+}
+
 // Constants keep the hot variants branch free without duplicating the
 // transition logic or exposing a different C ABI to Go.
-enum ragel_stream_mode { STREAM_GENERAL, STREAM_FULL, STREAM_TRACK, STREAM_CONTENT };
+enum ragel_stream_mode { STREAM_GENERAL, STREAM_FULL, STREAM_TRACK, STREAM_CONTENT, STREAM_LAYOUT };
 
 static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
     enum ragel_stream_mode mode,
@@ -2179,7 +2195,7 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
     const int32_t n = st->n;
     const int32_t dec_limit = st->dec_limit;
     const uint8_t track_only = mode == STREAM_TRACK || (mode == STREAM_GENERAL && st->track_only);
-    const uint8_t full = mode == STREAM_FULL || mode == STREAM_CONTENT;
+    const uint8_t full = mode == STREAM_FULL || mode == STREAM_CONTENT || mode == STREAM_LAYOUT;
     const uint8_t content = mode == STREAM_CONTENT || (mode == STREAM_GENERAL && !track_only && sf->content.enabled);
     const uint8_t collect_morph = full || (st->collect_morph);
     const uint8_t has_role_lut = full || (st->has_role_lut && (role_lut != NULL));
@@ -2343,6 +2359,8 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
             continue;
         }
 
+        if ((mode == STREAM_LAYOUT || mode == STREAM_GENERAL) && sf->layout.enabled)
+            layout_push(&sf->layout, i, b);
         if (content) content_push(&sf->content, b);
 
         // Trim accumulator
@@ -2538,6 +2556,10 @@ int32_t ragel_scan_raw_fast(
         if (st->track_only) return SCAN(STREAM_TRACK);
         if (st->collect_morph && st->has_role_lut && role_lut && st->enable_inline_decode && norm_buf &&
             st->enable_sketch12 && st->enable_b64) {
+            if (sf->layout.enabled) {
+                if (sf->content.enabled) return SCAN(STREAM_GENERAL);
+                return SCAN(STREAM_LAYOUT);
+            }
             if (sf->content.enabled) return SCAN(STREAM_CONTENT);
             if (st->enable_syntax) return SCAN(STREAM_FULL);
         }

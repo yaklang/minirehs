@@ -891,6 +891,9 @@ type StreamOptions struct {
 	// CollectChainPositions tracks distinct unfenced completion ends.
 	// See Scratch.TrackChainPositions. This does not retain input bytes.
 	CollectChainPositions bool
+	// CollectRawLayout indexes the separators of short raw inputs.
+	// See Scratch.RawLayout for the exact bounds and overflow behavior.
+	CollectRawLayout bool
 }
 
 // StreamStats holds zero-allocation morphology, lexical balance, UTF-8 validity,

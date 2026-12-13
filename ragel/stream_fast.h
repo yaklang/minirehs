@@ -559,11 +559,18 @@ typedef struct {
     uint8_t rem, prev, quote, escaped, pad[4];
 } ragel_c_content;
 
+// Raw byte offsets and cumulative digit counts. No decoded lane writes here.
+typedef struct {
+    uint8_t offsets[16], digits_before[16];
+    uint8_t digits, count, enabled, pad[5];
+} ragel_c_layout;
+
 // Exact ABI match to Go scratchFixed (ptrdata == 0, zero internal padding)
 typedef struct {
     uint32_t freq256[256];
     uint8_t  win24_freq256[256];
     ragel_c_content content;
+    ragel_c_layout layout;
 } ragel_c_scratch_fixed;
 
 #define RAGEL_MAX_STEP_ACCEPTS 16
