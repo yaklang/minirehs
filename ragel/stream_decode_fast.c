@@ -989,6 +989,16 @@ static inline void sd_q_push(
     *tail = t + 1;
 }
 
+/* One read-only bit per Unicode code point, shared across all lanes.
+ * Initialized by c99InitOnce before the first native program is published. */
+static uint64_t sd_letters[0x110000 / 64];
+
+void ragel_sd_add_letter_range(uint32_t lo, uint32_t hi, uint32_t stride) {
+    if (!stride || stride > 0x110000 || hi >= 0x110000) return;
+    for (uint32_t r = lo; r <= hi; r += stride)
+        sd_letters[r >> 6] |= UINT64_C(1) << (r & 63);
+}
+
 static inline void sd_accum_norm_byte_stats(ragel_c_sd_state *sd, uint8_t b, int32_t idx) {
     if (sd->content_enabled) {
         if (idx == 0) memset(sd->norm_freq, 0, sizeof(sd->norm_freq));
@@ -1015,7 +1025,13 @@ static inline void sd_accum_norm_byte_stats(ragel_c_sd_state *sd, uint8_t b, int
     }
     if (b >= 0x80 || sd->dec_utf8_state != 0) {
         if (sd->dec_utf8_state != 12) {
+            uint32_t r = sd->dec_utf8_state ? (sd->dec_rune << 6) | (b & 63u) :
+                         b & (31u >> ((b >= 0xe0) + (b >= 0xf0)));
+            sd->dec_rune = r;
             sd->dec_utf8_state = sd_utf8_trans[sd->dec_utf8_state + sd_utf8_class[b]];
+            if (!sd->dec_utf8_state && r < 0x110000 &&
+                (sd_letters[r >> 6] & (UINT64_C(1) << (r & 63))))
+                sd->norm_letter_bytes += 2 + (r >= 0x800) + (r >= 0x10000);
         }
     }
     // Fold ASCII for classification only. The five set bits in the
@@ -1320,6 +1336,7 @@ static void sd_lazy_init_pipeline(ragel_c_sd_state *sd) {
     sd->norm_newlines = 0;
     sd->norm_slashes = 0;
     sd->norm_high_bytes = 0;
+    sd->norm_letter_bytes = 0;
     sd->norm_overlong_leads = 0;
     sd->norm_symbols = 0;
     sd->nt_first_non_ws = -1;

@@ -364,6 +364,8 @@ typedef struct {
     int32_t  norm_newlines;
     int32_t  norm_slashes;
     int32_t  norm_high_bytes;
+    uint32_t dec_rune;
+    int32_t  norm_letter_bytes;
     int32_t  norm_overlong_leads;
     int32_t  norm_symbols;
 
@@ -584,6 +586,7 @@ typedef struct {
 } ragel_c_cgo_scratch;
 
 int ragel_c_init_tables(const uint64_t *syntax_table);
+void ragel_sd_add_letter_range(uint32_t lo, uint32_t hi, uint32_t stride);
 void ragel_c_set_win24_lut(double log2_24, const double *clog2c25);
 ragel_c_prog *ragel_c_prog_alloc(void);
 void ragel_c_prog_free(ragel_c_prog *p);

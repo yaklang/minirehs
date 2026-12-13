@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"encoding/base64"
 	"math"
+	"unicode"
+	"unicode/utf8"
 )
 
 const (
@@ -1664,8 +1666,23 @@ func accumNormByteStats(b byte, idx int, sd *streamDecoder, stats *StreamStats) 
 	}
 	stats.NormByteMask[b>>6] |= uint64(1) << (b & 63)
 	sd.normTrimAcc.step(idx, b)
-	if b >= 0x80 || sd.decUTF8State != 0 {
+	if sd.decUTF8State != 12 && (b >= 0x80 || sd.decUTF8State != 0) {
+		if sd.decUTF8State == 0 {
+			switch {
+			case b < 0xe0:
+				sd.decRune = rune(b & 31)
+			case b < 0xf0:
+				sd.decRune = rune(b & 15)
+			default:
+				sd.decRune = rune(b & 7)
+			}
+		} else {
+			sd.decRune = sd.decRune<<6 | rune(b&63)
+		}
 		sd.decUTF8State = stepUTF8State(sd.decUTF8State, b)
+		if sd.decUTF8State == 0 && unicode.IsLetter(sd.decRune) {
+			stats.NormLetterBytes += utf8.RuneLen(sd.decRune)
+		}
 	}
 	switch {
 	case b >= '0' && b <= '9':
@@ -1740,6 +1757,7 @@ type streamDecoder struct {
 	q3Changed    bool
 	normOut      int
 	decUTF8State uint8
+	decRune      rune
 	normTrimAcc  trimAccum
 }
 

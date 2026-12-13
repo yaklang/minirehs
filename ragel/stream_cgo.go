@@ -12,6 +12,7 @@ import (
 	"math/bits"
 	"runtime"
 	"sync"
+	"unicode"
 	"unsafe"
 )
 
@@ -139,6 +140,13 @@ func (p *Program) initC99Fast() {
 	}
 
 	c99InitOnce.Do(func() {
+		// Seed C classification from the same Go Unicode version once.
+		for _, r := range unicode.Letter.R16 {
+			C.ragel_sd_add_letter_range(C.uint32_t(r.Lo), C.uint32_t(r.Hi), C.uint32_t(r.Stride))
+		}
+		for _, r := range unicode.Letter.R32 {
+			C.ragel_sd_add_letter_range(C.uint32_t(r.Lo), C.uint32_t(r.Hi), C.uint32_t(r.Stride))
+		}
 		C.ragel_c_init_tables((*C.uint64_t)(unsafe.Pointer(&syntaxWindowTable[0])))
 		C.ragel_c_set_win24_lut(C.double(winEntropyLog2_24), (*C.double)(unsafe.Pointer(&winEntropyCLog2CLUT[0])))
 	})
@@ -800,6 +808,7 @@ func (p *Program) finishC99Decoder(sc *Scratch, enableSk bool, decSketchCur *int
 		sc.Stats.NormNewlines = int(sd.norm_newlines)
 		sc.Stats.NormSlashes = int(sd.norm_slashes)
 		sc.Stats.NormHighBytes = int(sd.norm_high_bytes)
+		sc.Stats.NormLetterBytes = int(sd.norm_letter_bytes)
 		sc.Stats.NormOverlongLeads = int(sd.norm_overlong_leads)
 		sc.Stats.NormSymbols = int(sd.norm_symbols)
 		for w := 0; w < 4; w++ {

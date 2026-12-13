@@ -3143,6 +3143,7 @@ func (sc *Scratch) resetStats(bytesTotal int, opts StreamOptions) {
 		st.NormNewlines = 0
 		st.NormSlashes = 0
 		st.NormHighBytes = 0
+		st.NormLetterBytes = 0
 		st.NormOverlongLeads = 0
 		st.NormSymbols = 0
 		st.NormByteMask = [4]uint64{}
