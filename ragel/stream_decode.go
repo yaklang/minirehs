@@ -82,10 +82,11 @@ func (sa *sketchAccum) pushWarmup(lb byte) {
 	}
 }
 
-// A hash bit selects the sign of a positive gram weight. Avoid two
-// unpredictable branches per input byte in the pure Go accumulator.
+// The only factors are +1 and -1, so both gram weights remain exact.
+// Keep the choice branchless. Reinterpreting float bits here forces
+// per-gram heap escapes under Go 1.23 address instrumentation.
 func signedGram(weight float32, bit uint64) float32 {
-	return math.Float32frombits(math.Float32bits(weight) | uint32(bit)<<31)
+	return weight * float32(1-2*int32(bit&1))
 }
 
 func (sa *sketchAccum) push(rawByte byte) {
