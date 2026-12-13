@@ -2920,7 +2920,8 @@ func (p *Program) finishDecodedAndB64Stage(data []byte, initCtx ContextFlag, opt
 			}
 			p.stepTrackSlice(sc, &sc.b64Track, TrackBase64, data, b64Slice, 0, len(b64Slice))
 			if sc.b64Track.lexer.limit != 0 {
-				sc.b64Track.grammar.finish(&sc.b64Track.lexer, uint64(len(b64Slice)), lv.decLimit < lv.n || len(b64Slice) == len(sc.b64Buf))
+				partial := lv.decLimit < lv.n || sc.b64State.bestCut || len(b64Slice) == len(sc.b64Buf)
+				sc.b64Track.grammar.finish(&sc.b64Track.lexer, uint64(len(b64Slice)), partial)
 			}
 			p.finalizeTrackEOF(sc, &sc.b64Track, TrackBase64, data, b64Slice)
 		}

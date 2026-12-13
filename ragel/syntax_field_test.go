@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"html"
 	"net/url"
 	"strings"
 	"testing"
@@ -84,6 +85,18 @@ func checkFieldSyntax(t testing.TB, p *Program, o SyntaxOptions, raw []byte, spl
 			x, e = url.QueryUnescape(string(raw))
 		case FieldPercent:
 			x, e = url.PathUnescape(string(raw))
+		case FieldDoublePercent:
+			x, e = url.PathUnescape(string(raw))
+			if e == nil {
+				x, e = url.PathUnescape(x)
+			}
+		case FieldHTMLReferences:
+			// The standard library recovers unsupported and malformed
+			// references. Compare only the supported subset here.
+			if want.ErrorAt != -1 {
+				return
+			}
+			x = html.UnescapeString(string(raw))
 		case FieldJSONString:
 			if !json.Valid(append(append([]byte{'"'}, raw...), '"')) {
 				return
@@ -136,6 +149,13 @@ func TestSyntaxFieldReference(t *testing.T) {
 		{FieldPercentBase64, "Zg="},
 		{FieldPercentBase64, "Zh=="},
 		{FieldPercentBase64, "YQ%3D%3Dabc"},
+		{FieldDoublePercent, "A%2520B+%25%34%31%20%25%32f%252541"},
+		{FieldDoublePercent, strings.Repeat("AS%2520", 28)},
+		{FieldDoublePercent, "%25%3"},
+		{FieldHTMLReferences, "&lt;p&gt;&#x4E16;&#30028;&#X1f642;&lt;/p&gt; 100%"},
+		{FieldHTMLReferences, "AS&amp;lt; &quot;a&apos;b&quot; &#9;&#00000010;"},
+		{FieldHTMLReferences, strings.Repeat("a&#37;AS&amp;", 12)},
+		{FieldHTMLReferences, "AS&#x;"},
 		{FieldPercent, "item%2g"},
 		{FieldPercent, ""},
 	} {
@@ -257,6 +277,8 @@ func TestSyntaxFieldStrides(t *testing.T) {
 func FuzzSyntaxIntervals(f *testing.F) {
 	for _, seed := range [][]byte{{0, 1, 2, 3, 4, 5, 0, 2, 2, 0, 1, 5}, bytes.Repeat([]byte{3, 0, 1}, 128), bytes.Repeat([]byte{5, 0, 0, 5, 1}, 80)} {
 		f.Add(seed, uint16(3))
+		f.Add(seed, uint16(4))
+		f.Add(seed, uint16(5))
 	}
 	f.Fuzz(func(t *testing.T, plan []byte, cut uint16) {
 		if len(plan) > 512 {
@@ -267,6 +289,15 @@ func FuzzSyntaxIntervals(f *testing.F) {
 			width int
 		}
 		atoms := [...]unit{{"a", 1}, {" ", 1}, {`\u0041`, 1}, {`\u00e9`, 2}, {`\u4e16`, 3}, {`\ud83d\ude42`, 4}, {`\\`, 1}}
+		mode := FieldJSONString
+		switch cut % 3 {
+		case 1:
+			mode = FieldDoublePercent
+			atoms = [...]unit{{"a", 1}, {"+", 1}, {"%41", 1}, {"%2541", 1}, {"%25%341", 1}, {"%254%31", 1}, {"%25%34%31", 1}}
+		case 2:
+			mode = FieldHTMLReferences
+			atoms = [...]unit{{"a", 1}, {" ", 1}, {"&amp;", 1}, {"&#128506;", 4}, {"&#x4E16;", 3}, {"&#233;", 2}, {"&#X00000041;", 1}}
+		}
 		var raw []byte
 		var ref [][2]uint32
 		for _, k := range plan {
@@ -277,7 +308,7 @@ func FuzzSyntaxIntervals(f *testing.F) {
 				ref = append(ref, [2]uint32{start, uint32(len(raw))})
 			}
 		}
-		s, _ := NewSyntaxState(SyntaxOptions{Languages: SyntaxTokens, Field: FieldJSONString, MaxTokens: 8192}, nil)
+		s, _ := NewSyntaxState(SyntaxOptions{Languages: SyntaxTokens, Field: mode, MaxTokens: 8192}, nil)
 		j := int(cut) % (len(raw) + 1)
 		s.Push(raw[:j])
 		s.Push(raw[j:])
@@ -295,18 +326,105 @@ func FuzzSyntaxIntervals(f *testing.F) {
 	})
 }
 
+func TestSyntaxFieldComposedOffsets(t *testing.T) {
+	for _, tc := range []struct {
+		mode  FieldEncoding
+		steps [][2]string
+	}{
+		{FieldDoublePercent, [][2]string{
+			{"p", "p"}, {"%25%32%30", " "}, {"%252%46", "/"}, {"%2525", "%"}, {"+", "+"}, {"%20", " "}, {"y", "y"},
+		}},
+		{FieldHTMLReferences, [][2]string{
+			{"p", "p"}, {"&#9;", "\t"}, {"&#X1F642;", "🙂"}, {"&amp;", "&"}, {"&#30028;", "界"}, {"%", "%"}, {"t", "t"},
+		}},
+	} {
+		var raw, want string
+		var starts, ends []uint32
+		for _, item := range tc.steps {
+			for i := 0; i < len(item[1]); i++ {
+				starts = append(starts, uint32(len(raw)))
+				ends = append(ends, uint32(len(raw)+len(item[0])))
+			}
+			raw += item[0]
+			want += item[1]
+		}
+		s, _ := NewSyntaxState(SyntaxOptions{Languages: SyntaxAll, Field: tc.mode}, nil)
+		for i := 0; i < len(raw); i++ {
+			s.Push([]byte{raw[i]})
+		}
+		s.Finish()
+		v := s.FieldSyntax()
+		if v.ErrorAt != -1 || v.MapLimited || int(v.Mapped) != len(want) || v.Changes != 4 {
+			t.Fatalf("mode %d error %d mapped %d changes %d", tc.mode, v.ErrorAt, v.Mapped, v.Changes)
+		}
+		for i := range starts {
+			for j := i + 1; j <= len(starts); j++ {
+				a, b, ok := v.RawRange(uint32(i), uint32(j))
+				if !ok || a != starts[i] || b != ends[j-1] {
+					t.Fatal(tc.mode, i, j, a, b)
+				}
+			}
+		}
+	}
+}
+
+func TestSyntaxFieldComposedFailure(t *testing.T) {
+	p := syntaxProgram(t)
+	defer p.Close()
+	for _, tc := range []struct {
+		mode FieldEncoding
+		bad  []string
+	}{
+		{FieldDoublePercent, []string{"%25", "%25%", "%252", "%25%30", "%25%3g", "%25k0", "%25%25", "%25%41g"}},
+		{FieldHTMLReferences, []string{"&", "&#", "&#;", "&#x;", "&amp", "&unknown;", "&#0;", "&#xD800;", "&#X110000;", "&#x80;", "&#000000041;", "&#1a;"}},
+	} {
+		for _, bad := range tc.bad {
+			const prefix = "prefix "
+			opts := SyntaxOptions{Languages: SyntaxAll, Field: tc.mode}
+			raw := []byte(prefix + bad)
+			checkFieldSyntax(t, p, opts, raw, len(raw)-1)
+			s, _ := NewSyntaxState(opts, nil)
+			s.Push(raw)
+			all := s.Finish()
+			v := s.FieldSyntax()
+			if v.ErrorAt != len(prefix) || int(v.Mapped) != len(prefix) || int(all.Processed) != len(raw) || v.Summary.Status&SyntaxTruncated == 0 {
+				t.Fatalf("%q error %d mapped %d status %d", bad, v.ErrorAt, v.Mapped, v.Summary.Status)
+			}
+		}
+	}
+	for _, raw := range []string{"a%2520b", "a&#x40;b"} {
+		mode := FieldDoublePercent
+		if raw[1] == '&' {
+			mode = FieldHTMLReferences
+		}
+		for i := 2; i < len(raw)-1; i++ {
+			opts := SyntaxOptions{Languages: SyntaxTokens, Field: mode, MaxBytes: i}
+			checkFieldSyntax(t, p, opts, []byte(raw), i)
+			s, _ := NewSyntaxState(opts, nil)
+			s.Push([]byte(raw))
+			all := s.Finish()
+			v := s.FieldSyntax()
+			if v.ErrorAt != -1 || v.Mapped != 1 || all.Status&SyntaxByteLimit == 0 || v.Summary.Status&SyntaxTruncated == 0 {
+				t.Fatal(raw, i, v.ErrorAt, v.Mapped, v.Summary.Status)
+			}
+		}
+	}
+}
+
 func FuzzSyntaxField(f *testing.F) {
 	p := syntaxProgram(f)
 	defer p.Close()
 	for _, k := range []string{"", "AS%20AS%2f%00", "name+a+q", "AS\\u0041S\\ud83d\\ude01", "a\\uD800\\", "\\n\\t\\u0000", "word%GG", strings.Repeat("a%2B", 52)} {
-		for n := uint8(0); n < 4; n++ {
+		for n := uint8(0); n < uint8(FieldHTMLReferences); n++ {
 			f.Add([]byte(k), n, uint16(0), uint8(0))
 		}
 	}
+	f.Add([]byte("foo%25%34%31%2520x+%25g"), uint8(FieldDoublePercent-1), uint16(0), uint8(0))
+	f.Add([]byte("a&#X1F603;b&amp;lt;&#10;&gt;&#x;"), uint8(FieldHTMLReferences-1), uint16(0), uint8(0))
 	f.Fuzz(func(t *testing.T, raw []byte, mode uint8, n uint16, k uint8) {
 		if len(raw) > 4096 {
 			t.Skip()
 		}
-		checkFieldSyntax(t, p, SyntaxOptions{Languages: SyntaxAll, Field: 1 + FieldEncoding(mode%4), MaxBytes: int(n), MaxTokens: int(k)}, raw, int(n)%(len(raw)+1))
+		checkFieldSyntax(t, p, SyntaxOptions{Languages: SyntaxAll, Field: 1 + FieldEncoding(mode)%FieldHTMLReferences, MaxBytes: int(n), MaxTokens: int(k)}, raw, int(n)%(len(raw)+1))
 	})
 }

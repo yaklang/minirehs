@@ -326,7 +326,7 @@ func FuzzTokenReducer(f *testing.F) {
 		if mode&4 != 0 {
 			languages = SyntaxTokens
 		}
-		cfg := SyntaxOptions{Languages: languages, Field: FieldEncoding(mode%4 + 1), IncludeBase64: true, MaxTokens: int(budget), MaxBytes: int(cut)}
+		cfg := SyntaxOptions{Languages: languages, Field: 1 + FieldEncoding(mode)%FieldHTMLReferences, IncludeBase64: true, MaxTokens: int(budget), MaxBytes: int(cut)}
 		checkTokenParity(t, p, data, cfg, int(cut)%(len(data)+1))
 	})
 }

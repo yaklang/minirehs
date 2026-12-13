@@ -3,8 +3,8 @@ package ragel
 import "math"
 
 // ChainPositions summarizes full, unfenced chain matches in one track.
-// Intervals are half open, in that track's byte coordinates. Use NormRawRange
-// before comparing decoded and raw evidence. A partial chain contributes
+// Intervals are half open, in that track's byte coordinates. Use TrackRawRange
+// before comparing evidence across tracks. A partial chain contributes
 // nothing, even when TrackUnfencedSpan reports progress.
 //
 // All chains completing at the same byte are one observation, with the

@@ -17,6 +17,15 @@ const (
 	// padded Base64 value after percent decoding. No URL-safe alphabet,
 	// whitespace folding or heuristic substring selection is applied.
 	FieldPercentBase64
+	// FieldDoublePercent applies exactly two strict percent decoders.
+	// Plus remains literal. A nested triplet takes one source edit.
+	FieldDoublePercent
+	// FieldHTMLReferences expects every ampersand to start a terminated
+	// reference. It accepts amp, lt, gt, quot, apos and decimal or hex
+	// Unicode scalars with at most eight digits. NUL and the C1 range
+	// require HTML error recovery and stop the field. No entity lookup
+	// or recursive substitution is performed.
+	FieldHTMLReferences
 )
 
 // MaxSyntaxEdits bounds the number of edit runs, independent of input
@@ -33,7 +42,7 @@ type FieldSyntax struct {
 	// ErrorAt is the zero-based input start of an invalid or unfinished
 	// escape, the EOF offset for a short Base64 quartet, or -1.
 	ErrorAt    int
-	Changes    uint32 // explicit escape substitutions before any Base64 step
+	Changes    uint32 // source substitutions after composing escapes, before any Base64 step
 	Mapped     uint32 // number of prefix bytes with known raw coordinates
 	MapLimited bool
 	count      uint8
@@ -156,6 +165,7 @@ const (
 	fieldLowSlash
 	fieldLowU
 	fieldFailed
+	fieldReference
 )
 
 // FieldSyntax returns nil if the layer was disabled or has not finished.
@@ -220,7 +230,7 @@ func (s *SyntaxState) finishField(l *fieldLexer, partial bool) {
 		v.Mapped = uint32(min(s.out.Bytes, uint64(s.opts.MaxBytes)))
 		return
 	}
-	if l.state != fieldText {
+	if l.state != fieldText || l.mode == FieldDoublePercent && l.bits != 0 {
 		if !partial || l.state == fieldFailed {
 			v.ErrorAt = int(l.from)
 		}
@@ -250,6 +260,10 @@ func (l *fieldLexer) push(b byte, i uint32, raw *syntaxLexer, s *SyntaxState) {
 			if b != '\\' && b != '"' && b >= 0x20 {
 				return
 			}
+		} else if l.mode == FieldHTMLReferences {
+			if b != '&' {
+				return
+			}
 		} else if l.mode != FieldPercentBase64 && b != '%' && (l.mode != FieldForm || b != '+') {
 			return
 		}
@@ -257,9 +271,26 @@ func (l *fieldLexer) push(b byte, i uint32, raw *syntaxLexer, s *SyntaxState) {
 		l.lex, l.pos, l.state = *raw, i, fieldText
 	}
 	d := s.fieldTarget()
+	if l.mode == FieldHTMLReferences {
+		if l.state == fieldReference {
+			if u := l.reference(b); u >= 0 {
+				l.emitRune(s, i, u)
+			}
+			return
+		}
+		if b == '&' {
+			l.from, l.state, l.units, l.bits, l.pad = i, fieldReference, 0, 0, 0
+			return
+		}
+		l.lex.push(b, l.pos, d)
+		l.pos++
+		return
+	}
 	switch l.state {
 	case fieldText:
-		l.from = i
+		if l.mode != FieldDoublePercent || l.bits == 0 {
+			l.from = i
+		}
 		if json {
 			if b == '\\' {
 				l.from, l.state = i, fieldEscape
@@ -270,7 +301,7 @@ func (l *fieldLexer) push(b byte, i uint32, raw *syntaxLexer, s *SyntaxState) {
 				return
 			}
 		} else if b == '%' {
-			l.from, l.state, l.value = i, fieldHex3, 0
+			l.state, l.value = fieldHex3, 0
 			return
 		} else if b == '+' && l.mode == FieldForm {
 			s.field.view.edit(l.pos, 1, 1)
@@ -341,23 +372,38 @@ func (l *fieldLexer) push(b byte, i uint32, raw *syntaxLexer, s *SyntaxState) {
 				l.state = fieldFailed
 				return
 			}
-			var buf [utf8.UTFMax]byte
-			n := utf8.EncodeRune(buf[:], u)
-			s.field.view.edit(l.pos, uint8(i-l.from+1), uint8(n))
-			for _, c := range buf[:n] {
-				l.lex.push(c, l.pos, d)
-				l.pos++
-			}
+			l.emitRune(s, i, u)
 			return
 		}
-		at := l.pos
 		if l.mode == FieldPercentBase64 {
-			at = l.units
+			s.field.view.edit(l.units, 3, 1)
+		} else if l.mode != FieldDoublePercent {
+			s.field.view.edit(l.pos, 3, 1)
 		}
-		s.field.view.edit(at, 3, 1)
 		b = byte(l.value)
 	}
-	if l.mode == FieldPercentBase64 {
+	if l.mode == FieldDoublePercent {
+		// Keep the first raw offset while the inner decoder is waiting.
+		// Each of its three input bytes can itself be an outer escape.
+		if l.bits != 0 {
+			x := unhexByte(b)
+			if x < 0 {
+				l.state = fieldFailed
+				return
+			}
+			if l.bits == 1 {
+				l.bits, l.pad = 2, byte(x)<<4
+				return
+			}
+			l.bits, b = 0, l.pad|byte(x)
+		} else if b == '%' {
+			l.bits = 1
+			return
+		}
+		if i != l.from {
+			s.field.view.edit(l.pos, uint8(i-l.from+1), 1)
+		}
+	} else if l.mode == FieldPercentBase64 {
 		var ok bool
 		b, ok = l.sextet(b)
 		if !ok {
@@ -366,6 +412,74 @@ func (l *fieldLexer) push(b byte, i uint32, raw *syntaxLexer, s *SyntaxState) {
 	}
 	l.lex.push(b, l.pos, d)
 	l.pos++
+}
+
+func (l *fieldLexer) emitRune(s *SyntaxState, i uint32, u rune) {
+	var buf [utf8.UTFMax]byte
+	n := utf8.EncodeRune(buf[:], u)
+	s.field.view.edit(l.pos, uint8(i-l.from+1), uint8(n))
+	d := s.fieldTarget()
+	for _, c := range buf[:n] {
+		l.lex.push(c, l.pos, d)
+		l.pos++
+	}
+}
+
+// Reuse the Base64 carry and counter for the mutually exclusive reference
+// decoder. bits holds the radix (0 for a name, 1 just after '#'), pad
+// counts digits and units accumulates either a scalar or a short name.
+func (l *fieldLexer) reference(b byte) rune {
+	if b == ';' {
+		l.state = fieldText
+		u := rune(l.units)
+		if l.bits == 0 {
+			switch l.units {
+			case 'a'<<16 | 'm'<<8 | 'p':
+				return '&'
+			case 'l'<<8 | 't':
+				return '<'
+			case 'g'<<8 | 't':
+				return '>'
+			case 'q'<<24 | 'u'<<16 | 'o'<<8 | 't':
+				return '"'
+			case 'a'<<24 | 'p'<<16 | 'o'<<8 | 's':
+				return '\''
+			}
+		} else if u != 0 && utf8.ValidRune(u) && (u < 0x80 || u > 0x9f) {
+			return u
+		}
+		l.state = fieldFailed
+		return -1
+	}
+	if l.bits == 0 {
+		if b == '#' && l.pad == 0 {
+			l.bits = 1
+		} else if b >= 'a' && b <= 'z' && l.pad < 4 {
+			l.units = l.units<<8 | uint32(b)
+			l.pad++
+		} else {
+			l.state = fieldFailed
+		}
+		return -1
+	}
+	if l.bits == 1 {
+		if b == 'x' || b == 'X' {
+			l.bits = 16
+			return -1
+		}
+		l.bits = 10
+	}
+	x := unhexByte(b)
+	if x < 0 || byte(x) >= l.bits || l.pad >= 8 {
+		l.state = fieldFailed
+		return -1
+	}
+	l.pad++
+	l.units = l.units*uint32(l.bits) + uint32(x)
+	if l.units > utf8.MaxRune {
+		l.state = fieldFailed
+	}
+	return -1
 }
 
 // sextet carries only the unused low bits into the following byte.

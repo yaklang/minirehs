@@ -46,6 +46,7 @@ func TestFieldTokenPlan(t *testing.T) {
 		nil, []byte("title AS name"), []byte("AS%20name"), []byte("item+AS+item"),
 		[]byte(`title\u0020AS\u0020item\uD83D\uDC26`), []byte("a%2"), []byte("AA%3D%3D"),
 		[]byte(base64.StdEncoding.EncodeToString([]byte("select title AS name from catalog"))),
+		[]byte("AS%25%34%31%2520name"), []byte("AS&#x26;&lt;title&gt;"),
 		[]byte("AS%2Q"), []byte(`left\uD801\wrong`), bytes.Repeat([]byte("AS%20token%3B"), 150),
 	}
 	for _, engine := range []*Program{p, p.PureGoView()} {
@@ -62,7 +63,7 @@ func TestFieldTokenPlan(t *testing.T) {
 		for pass := 0; pass < 6; pass++ {
 			only := pass%3 != 1
 			plan := func(i int) (SyntaxOptions, TokenReducer) {
-				o := SyntaxOptions{Languages: SyntaxAll, Field: FieldEncoding((i + pass/3) % 5)}
+				o := SyntaxOptions{Languages: SyntaxAll, Field: FieldEncoding((i + pass/3) % (1 + int(FieldHTMLReferences)))}
 				switch i % 7 {
 				case 1:
 					o.Languages = SyntaxTokens
@@ -251,7 +252,7 @@ func FuzzSyntaxProjection(f *testing.F) {
 		if len(b) > 4096 {
 			return
 		}
-		cfg := SyntaxOptions{Languages: SyntaxAll, Field: 1 + FieldEncoding(enc%4)}
+		cfg := SyntaxOptions{Languages: SyntaxAll, Field: 1 + FieldEncoding(enc)%FieldHTMLReferences}
 		if enc&8 != 0 {
 			cfg.Languages = SyntaxTokens
 		}

@@ -40,7 +40,7 @@ const (
 var errSyntaxLimits = errors.New("ragel: invalid syntax languages or budget")
 
 func (o SyntaxOptions) limits() (SyntaxOptions, error) {
-	if o.Languages&^SyntaxAll != 0 && o.Languages != SyntaxTokens || o.Field > FieldPercentBase64 || o.MaxBytes < 0 || o.MaxTokens < 0 || o.MaxDepth < 0 || o.MaxBytes > MaxSyntaxBytes || o.MaxTokens > MaxSyntaxTokens || o.MaxDepth > MaxSyntaxDepth {
+	if o.Languages&^SyntaxAll != 0 && o.Languages != SyntaxTokens || o.Field > FieldHTMLReferences || o.MaxBytes < 0 || o.MaxTokens < 0 || o.MaxDepth < 0 || o.MaxBytes > MaxSyntaxBytes || o.MaxTokens > MaxSyntaxTokens || o.MaxDepth > MaxSyntaxDepth {
 		return SyntaxOptions{}, errSyntaxLimits
 	}
 	if o.MaxBytes == 0 {

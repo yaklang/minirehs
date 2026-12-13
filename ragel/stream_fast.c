@@ -2210,33 +2210,109 @@ static inline void syntax_field_edit(ragel_c_cgo_scratch *out, uint32_t pos,
     };
 }
 
+static inline int syntax_hex(uint8_t b) {
+    if ((unsigned)(b - '0') < 10) return b - '0';
+    if ((unsigned)((b | 32) - 'a') < 6) return (b | 32) - 'a' + 10;
+    return -1;
+}
+
+// An edit plus at most two field tokens. Multibyte UTF-8 units all
+// continue the same word and cannot emit punctuation.
+static inline void syntax_field_rune(ragel_c_field_lexer *l, uint32_t i, uint32_t u,
+                                     ragel_c_cgo_scratch *out) {
+    unsigned n = u < 0x80 ? 1 : u < 0x800 ? 2 : u < 0x10000 ? 3 : 4;
+    syntax_field_edit(out, l->pos, i - l->from + 1, n);
+    if (n == 1) {
+        syntax_push(&l->lexer, (uint8_t)u, l->pos++, 2u << 30, out);
+        return;
+    }
+    uint8_t first = (uint8_t)((n == 2 ? 0xc0 : n == 3 ? 0xe0 : 0xf0)
+                              | (u >> (6 * (n - 1))));
+    syntax_push(&l->lexer, first, l->pos++, 2u << 30, out);
+    for (int shift = 6 * ((int)n - 2); shift >= 0; shift -= 6)
+        syntax_push(&l->lexer, 0x80 | ((u >> shift) & 63), l->pos++, 2u << 30, out);
+}
+
+// A negative result rejects the reference, zero waits for more bytes.
+// See fieldLexer.reference for the shared carry layout.
+static inline int32_t syntax_reference(ragel_c_field_lexer *l, uint8_t b) {
+    if (b == ';') {
+        uint32_t u = l->units;
+        if (l->bits == 0) {
+            switch (u) {
+            case ('a' << 16) | ('m' << 8) | 'p': return '&';
+            case ('l' << 8) | 't': return '<';
+            case ('g' << 8) | 't': return '>';
+            case ('q' << 24) | ('u' << 16) | ('o' << 8) | 't': return '"';
+            case ('a' << 24) | ('p' << 16) | ('o' << 8) | 's': return '\'';
+            default: return -1;
+            }
+        }
+        if (u == 0 || (u >= 0x80 && u <= 0x9f) || (u >= 0xd800 && u <= 0xdfff)) return -1;
+        return (int32_t)u;
+    }
+    if (l->bits == 0) {
+        if (b == '#' && !l->pad) l->bits = 1;
+        else if (b >= 'a' && b <= 'z' && l->pad < 4) {
+            l->units = (l->units << 8) | b;
+            l->pad++;
+        } else return -1;
+        return 0;
+    }
+    if (l->bits == 1) {
+        if (b == 'x' || b == 'X') { l->bits = 16; return 0; }
+        l->bits = 10;
+    }
+    int x = syntax_hex(b);
+    if (x < 0 || x >= l->bits || l->pad >= 8) return -1;
+    l->pad++;
+    l->units = l->units * l->bits + (uint32_t)x;
+    return l->units > 0x10ffff ? -1 : 0;
+}
+
 static inline void syntax_field_push(ragel_c_track_fixed *tf, uint8_t b, uint32_t i,
                                      ragel_c_cgo_scratch *out) {
     // State and encoding numbers match fieldLexer in syntax_field.go.
-    enum { PREFIX, TEXT, ESCAPE, HEX1, HEX2, HEX3, HEX4, LOW_SLASH, LOW_U, FAILED };
+    enum { PREFIX, TEXT, ESCAPE, HEX1, HEX2, HEX3, HEX4, LOW_SLASH, LOW_U, FAILED, REFERENCE };
+    enum { FORM = 2, JSON_STRING, PERCENT_BASE64, DOUBLE_PERCENT, HTML_REFERENCES };
     ragel_c_field_lexer *l = &tf->field_lex;
-    const int json = l->mode == 3;
+    const int json = l->mode == JSON_STRING;
     if (l->state == FAILED) return;
     if (l->state == PREFIX) {
         if (json ? b != '\\' && b != '"' && b >= 0x20
-                 : l->mode != 4 && b != '%' && (l->mode != 2 || b != '+')) return;
+                 : l->mode == HTML_REFERENCES ? b != '&'
+                 : l->mode != PERCENT_BASE64 && b != '%' && (l->mode != FORM || b != '+')) return;
         out->tokens[out->token_count++] = (ragel_c_syntax_token){0, 1u << 30, 0, 0, 0};
         l->lexer = tf->lexer;
         l->pos = i;
         l->state = TEXT;
     }
+    if (l->mode == HTML_REFERENCES) {
+        if (l->state == REFERENCE) {
+            int32_t u = syntax_reference(l, b);
+            if (u < 0) l->state = FAILED;
+            if (u > 0) {
+                l->state = TEXT;
+                syntax_field_rune(l, i, (uint32_t)u, out);
+            }
+        } else if (b == '&') {
+            l->from = i;
+            l->state = REFERENCE;
+            l->units = l->bits = l->pad = 0;
+        } else syntax_push(&l->lexer, b, l->pos++, 2u << 30, out);
+        return;
+    }
     switch (l->state) {
     case TEXT:
-        l->from = i;
+        if (l->mode != DOUBLE_PERCENT || !l->bits) l->from = i;
         if (json) {
             if (b == '\\') { l->from = i; l->state = ESCAPE; return; }
             if (b == '"' || b < 0x20) { l->from = i; l->state = FAILED; return; }
         } else if (b == '%') {
-            l->from = i;
             l->state = HEX3;
             l->value = 0;
             return;
-        } else if (l->mode == 2 && b == '+') {
+        } else if (l->mode == FORM && b == '+') {
             syntax_field_edit(out, l->pos, 1, 1);
             b = ' ';
         }
@@ -2263,15 +2339,14 @@ static inline void syntax_field_push(ragel_c_track_fixed *tf, uint8_t b, uint32_
         l->state = TEXT;
         break;
     default: {
-        int x;
-        if ((unsigned)(b - '0') < 10) x = b - '0';
-        else if ((unsigned)((b | 32) - 'a') < 6) x = (b | 32) - 'a' + 10;
-        else { l->state = FAILED; return; }
+        int x = syntax_hex(b);
+        if (x < 0) { l->state = FAILED; return; }
         l->value = (uint16_t)((l->value << 4) | x);
         if (l->state != HEX4) { l->state++; return; }
         l->state = TEXT;
         if (!json) {
-            syntax_field_edit(out, l->mode == 4 ? l->units : l->pos, 3, 1);
+            if (l->mode != DOUBLE_PERCENT)
+                syntax_field_edit(out, l->mode == PERCENT_BASE64 ? l->units : l->pos, 3, 1);
             b = (uint8_t)l->value;
             break;
         }
@@ -2285,20 +2360,27 @@ static inline void syntax_field_push(ragel_c_track_fixed *tf, uint8_t b, uint32_
             l->state = LOW_SLASH;
             return;
         } else if (u >= 0xdc00 && u <= 0xdfff) { l->state = FAILED; return; }
-        unsigned n = u < 0x80 ? 1 : u < 0x800 ? 2 : u < 0x10000 ? 3 : 4;
-        syntax_field_edit(out, l->pos, i - l->from + 1, n);
-        if (n == 1) { b = (uint8_t)u; break; }
-        // UTF-8 multibyte units all continue the same identifier and
-        // cannot emit punctuation. At most two tokens per lane per step.
-        uint8_t first = (uint8_t)((n == 2 ? 0xc0 : n == 3 ? 0xe0 : 0xf0)
-                                  | (u >> (6 * (n - 1))));
-        syntax_push(&l->lexer, first, l->pos++, 2u << 30, out);
-        for (int shift = 6 * ((int)n - 2); shift >= 0; shift -= 6)
-            syntax_push(&l->lexer, 0x80 | ((u >> shift) & 63), l->pos++, 2u << 30, out);
+        syntax_field_rune(l, i, u, out);
         return;
     }
     }
-    if (l->mode == 4) {
+    if (l->mode == DOUBLE_PERCENT) {
+        if (l->bits) {
+            int x = syntax_hex(b);
+            if (x < 0) { l->state = FAILED; return; }
+            if (l->bits == 1) {
+                l->bits = 2;
+                l->pad = (uint8_t)(x << 4);
+                return;
+            }
+            l->bits = 0;
+            b = (uint8_t)(l->pad | x);
+        } else if (b == '%') {
+            l->bits = 1;
+            return;
+        }
+        if (i != l->from) syntax_field_edit(out, l->pos, i - l->from + 1, 1);
+    } else if (l->mode == PERCENT_BASE64) {
         const uint32_t k = l->units & 3;
         uint8_t v;
         if (b == '=') {

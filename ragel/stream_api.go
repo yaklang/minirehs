@@ -1436,6 +1436,71 @@ func (sc *Scratch) B64Bytes() []byte {
 	return sc.b64Buf[:sc.Stats.B64Len]
 }
 
+// Base64Boundary reports the offset of the synthetic space when two
+// candidates contributed to B64Bytes. Zero means no join. Repeated is
+// true only when both projections use the same source sextets, regardless
+// of padding. Two tokens with identical text at different offsets are
+// separate sources.
+func (sc *Scratch) Base64Boundary() (offset int, repeated bool) {
+	if sc == nil {
+		return 0, false
+	}
+	bt := &sc.b64State
+	n := int(bt.jwtBytes)
+	if n == 0 || n+1 >= sc.Stats.B64Len {
+		return 0, false
+	}
+	return n, bt.jwtStart == bt.bestFrom && n*2+1 == sc.Stats.B64Len
+}
+
+// TrackRawRange projects a nonempty half-open interval from one completed
+// track into the current input. Invalid ranges and ranges containing the
+// synthetic space between two Base64 candidates have no single source.
+// A successful projection says nothing about coverage outside the interval.
+// Use FieldSyntax.RawRange for a context-specific field transformation.
+func (sc *Scratch) TrackRawRange(track TrackKind, from, to int) (int, int, bool) {
+	if sc == nil || from < 0 || from >= to {
+		return 0, 0, false
+	}
+	switch track {
+	case TrackRaw:
+		// Already in source coordinates.
+	case TrackDecoded:
+		if to > sc.Stats.NormLen {
+			return 0, 0, false
+		}
+		from, to = sc.NormRawRange(from, to)
+	case TrackBase64:
+		if to > sc.Stats.B64Len {
+			return 0, 0, false
+		}
+		bt := &sc.b64State
+		start, split := bt.bestFrom, int(bt.jwtBytes)
+		if split > 0 {
+			switch {
+			case to <= split:
+				start = bt.jwtStart
+			case from > split:
+				from -= split + 1
+				to -= split + 1
+			default:
+				return 0, 0, false
+			}
+		}
+		// Each output byte depends on two consecutive input sextets.
+		// Never include padding or round to an enclosing quartet.
+		last := to - 1
+		from = start + from + from/3
+		to = start + last + last/3 + 2
+	default:
+		return 0, 0, false
+	}
+	if from < 0 || from >= to || to > sc.Stats.BytesTotal {
+		return 0, 0, false
+	}
+	return from, to, true
+}
+
 func (sc *Scratch) trackPtr(tr TrackKind) *trackRuntime {
 	switch tr {
 	case TrackDecoded:

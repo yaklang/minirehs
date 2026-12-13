@@ -109,3 +109,61 @@ func BenchmarkSyntaxObserver(b *testing.B) {
 		}
 	}
 }
+
+// Measure the marginal cost against the identical input with just a raw
+// syntax observer. The optional projection shares the unescaped prefix.
+func BenchmarkSyntaxField(b *testing.B) {
+	p := syntaxProgram(b)
+	defer p.Close()
+	for _, tc := range []struct {
+		name string
+		mode FieldEncoding
+		raw  string
+	}{
+		{"percent", FieldPercent, "select%20title%20from%20books"},
+		{"form", FieldForm, "select+title+from+books"},
+		{"json", FieldJSONString, `select\u0020title\u0020from\u0020books`},
+		{"percent_base64", FieldPercentBase64, "c2VsZWN0IHRpdGxlIGZyb20gYm9va3M%3D"},
+		{"double_percent", FieldDoublePercent, "select%2520title%2520from%2520books"},
+		{"html", FieldHTMLReferences, "select&#x20;title&#x20;from&#x20;books"},
+	} {
+		for _, mode := range []FieldEncoding{FieldIdentity, tc.mode} {
+			name := tc.name + "/raw"
+			if mode != FieldIdentity {
+				name = tc.name + "/dual"
+			}
+			b.Run(name, func(b *testing.B) {
+				sc, err := p.NewScratch()
+				if err != nil {
+					b.Fatal(err)
+				}
+				defer sc.Close()
+				if err = sc.SetSyntax(SyntaxOptions{Languages: SyntaxSQL, Field: mode}); err != nil {
+					b.Fatal(err)
+				}
+				data := []byte(tc.raw)
+				o := StreamOptions{SkipLegacyMaterialize: true}
+				scan := func() {
+					if _, err := p.ScanStream(data, 0, o, sc); err != nil {
+						b.Fatal(err)
+					}
+				}
+				scan()
+				if mode != FieldIdentity {
+					v := sc.FieldSyntax()
+					if v == nil || v.ErrorAt >= 0 || v.Summary.Bytes != uint64(len("select title from books")) || v.Summary.Languages&SyntaxSQL == 0 {
+						b.Fatal("incomplete observer")
+					}
+				}
+				b.ReportAllocs()
+				b.SetBytes(int64(len(data)))
+				b.ResetTimer()
+				for i := 0; i < b.N; i++ {
+					scan()
+				}
+				b.StopTimer()
+				b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(len(data)*b.N), "ns/byte")
+			})
+		}
+	}
+}

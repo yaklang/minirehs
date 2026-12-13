@@ -1286,6 +1286,8 @@ type b64Tracker struct {
 	jwtMatched bool
 	jwtActive  bool
 	jwtInFence bool
+	jwtBytes   uint16 // emitted prefix length, excluding the synthetic separator
+	bestCut    bool   // emitted bytes from a candidate capped at 680 source bytes
 
 	curStart    int
 	curPad      int
@@ -1302,6 +1304,8 @@ func (bt *b64Tracker) reset() {
 	bt.jwtMatched = false
 	bt.jwtActive = false
 	bt.jwtInFence = false
+	bt.jwtBytes = 0
+	bt.bestCut = false
 	bt.curStart = -1
 	bt.curPad = 0
 	bt.curInFence = false
@@ -1463,6 +1467,7 @@ func (bt *b64Tracker) finish(raw []byte, limit int, b64Buf *[512]byte, stats *St
 		seg := raw[bt.jwtStart:bt.jwtEnd]
 		nextPos := appendDecodedB64TokenInto(seg, b64Buf, writePos, false, tokenClasses(seg), stats)
 		wroteJWT = nextPos > writePos
+		bt.jwtBytes = uint16(nextPos)
 		writePos = nextPos
 	}
 	bestLen := bt.bestTo - bt.bestFrom
@@ -1480,6 +1485,7 @@ func (bt *b64Tracker) finish(raw []byte, limit int, b64Buf *[512]byte, stats *St
 	}
 	nextPos := appendDecodedB64TokenInto(seg, b64Buf, writePos, plain, classes, stats)
 	wroteBest = nextPos > writePos
+	bt.bestCut = wroteBest && bt.bestTo-bt.bestFrom > bestLen
 	if !wroteJWT && !wroteBest {
 		return false
 	}
