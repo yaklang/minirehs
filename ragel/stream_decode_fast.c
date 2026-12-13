@@ -1395,7 +1395,10 @@ RAGEL_SD_NOINLINE void ragel_sd_step_raw_byte(
     if (i >= sd->dec_limit) return;
     uint8_t b = raw[i];
     if (!sd->forked) {
-        if (ragel_sd_lead[b] == RAGEL_SD_FORK && sd_has_escape_trigger_at(raw, i, sd->dec_limit)) {
+        if (ragel_sd_lead[b] == RAGEL_SD_FORK &&
+            ((sd->json_string && b == '\\' && i + 1 < sd->dec_limit &&
+              (raw[i + 1] == '"' || raw[i + 1] == '/')) ||
+             sd_has_escape_trigger_at(raw, i, sd->dec_limit))) {
             if (!sd->s0_query_plus_checked) {
                 sd->s0_query_plus_checked = 1;
                 sd->s0_convert_query_plus = !sd->seen_space &&

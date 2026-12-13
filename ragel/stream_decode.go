@@ -1721,6 +1721,7 @@ func accumNormByteStats(b byte, idx int, sd *streamDecoder, stats *StreamStats) 
 type streamDecoder struct {
 	contentFreq *[256]uint32
 	forked      bool
+	jsonString  bool
 	seenSpace   bool
 	seenPlus    bool
 	s0Changed   bool
@@ -1764,6 +1765,7 @@ type streamDecoder struct {
 func (sd *streamDecoder) reset(decLimit int) {
 	sd.contentFreq = nil
 	sd.forked = false
+	sd.jsonString = false
 	sd.seenSpace = false
 	sd.seenPlus = false
 	sd.s0Changed = false
@@ -1961,7 +1963,11 @@ func (sd *streamDecoder) stepRawByte(raw []byte, i int, normBuf []byte, normRawF
 	}
 	b := raw[i]
 	if !sd.forked {
-		if escapeCandLUT[b] && hasEscapeTriggerAt(raw, i, sd.decLimit) {
+		// The heuristic for unframed text deliberately skips ordinary
+		// quotes. In a known string this would leave a partly escaped
+		// prefix if a later delimiter were the first decoder trigger.
+		if escapeCandLUT[b] && (sd.jsonString && b == '\\' && i+1 < sd.decLimit &&
+			(raw[i+1] == '"' || raw[i+1] == '/') || hasEscapeTriggerAt(raw, i, sd.decLimit)) {
 			if !sd.s0.queryPlusChecked {
 				sd.s0.queryPlusChecked = true
 				sd.s0.convertQueryPlus = !sd.seenSpace && bytes.IndexByte(raw[i:sd.decLimit], ' ') < 0 && hasPctHexIn(raw[i:sd.decLimit])

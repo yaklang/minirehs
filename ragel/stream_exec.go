@@ -2357,7 +2357,7 @@ type scanLoopVars struct {
 	useC99         bool
 }
 
-func (p *Program) prepareScanStream(data []byte, initCtx ContextFlag, opts StreamOptions, sc *Scratch, lv *scanLoopVars, forceC99, literalPlus bool) {
+func (p *Program) prepareScanStream(data []byte, initCtx ContextFlag, opts StreamOptions, sc *Scratch, lv *scanLoopVars, forceC99 bool, mode regionMode) {
 	n := len(data)
 	sc.resetStats(n, opts)
 	sc.layout.enabled = 0
@@ -2404,13 +2404,14 @@ func (p *Program) prepareScanStream(data []byte, initCtx ContextFlag, opts Strea
 		}
 		ensureStreamDecodeBufs(sc, decCap, opts.CompactLargeOffsets)
 		if useC99 {
-			p.initC99Decoder(sc, decLimit, decCap, literalPlus)
+			p.initC99Decoder(sc, decLimit, decCap, mode)
 		} else {
 			sc.sd.reset(decLimit)
 			if sc.content.enabled != 0 {
 				sc.sd.contentFreq = sc.normHistogram()
 			}
-			sc.sd.s0.queryPlusChecked = literalPlus
+			sc.sd.s0.queryPlusChecked = mode != regionAuto
+			sc.sd.jsonString = mode == regionJSONString
 		}
 	}
 	if opts.EnableBase64Peek {
@@ -2954,10 +2955,10 @@ func (p *Program) scanRawAC(data []byte, sc *Scratch, lv *scanLoopVars) {
 //
 // Zero heap allocations when Scratch is reused and MaxDecodeBytes <= DefaultMaxDecodeBytes.
 func (p *Program) ScanStream(data []byte, initCtx ContextFlag, opts StreamOptions, sc *Scratch) (ContextFlag, error) {
-	return p.scanStream(data, initCtx, opts, sc, false)
+	return p.scanStream(data, initCtx, opts, sc, regionAuto)
 }
 
-func (p *Program) scanStream(data []byte, initCtx ContextFlag, opts StreamOptions, sc *Scratch, literalPlus bool) (ContextFlag, error) {
+func (p *Program) scanStream(data []byte, initCtx ContextFlag, opts StreamOptions, sc *Scratch, mode regionMode) (ContextFlag, error) {
 	if p == nil || len(p.machines) == 0 {
 		// The legacy database has no per-track chain events. Do not
 		// expose a prior scan as the result of an unsupported operation.
@@ -2977,7 +2978,7 @@ func (p *Program) scanStream(data []byte, initCtx ContextFlag, opts StreamOption
 	}
 
 	var lv scanLoopVars
-	p.prepareScanStream(data, initCtx, opts, sc, &lv, false, literalPlus)
+	p.prepareScanStream(data, initCtx, opts, sc, &lv, false, mode)
 	if lv.n == 0 {
 		p.finalizeTrackEOF(sc, &sc.rawTrack, TrackRaw, data, data)
 		if !opts.SkipLegacyMaterialize {
@@ -3006,7 +3007,7 @@ func (p *Program) ScanStreamBatch(inputs [][]byte, initCtx ContextFlag, opts Str
 
 // Only RegionScanner (up to eight inputs at a time) specifies a mask.
 // Select by input index before compacting or reordering scratch buffers.
-func (p *Program) scanStreamBatch(inputs [][]byte, initCtx ContextFlag, opts StreamOptions, scratches []*Scratch, literalPlus uint8) error {
+func (p *Program) scanStreamBatch(inputs [][]byte, initCtx ContextFlag, opts StreamOptions, scratches []*Scratch, modes regionModes) error {
 	if len(scratches) < len(inputs) {
 		return errors.New("ragel.ScanStreamBatch: len(scratches) < len(inputs)")
 	}
@@ -3015,7 +3016,7 @@ func (p *Program) scanStreamBatch(inputs [][]byte, initCtx ContextFlag, opts Str
 	}
 	if p == nil || len(p.machines) == 0 || !p.hasC99Fast() || p.rawACMachine(opts) {
 		for k, data := range inputs {
-			if _, err := p.scanStream(data, initCtx, opts, scratches[k], literalPlus&(1<<k) != 0); err != nil {
+			if _, err := p.scanStream(data, initCtx, opts, scratches[k], modes.at(k)); err != nil {
 				return err
 			}
 		}
@@ -3061,12 +3062,12 @@ func (p *Program) scanStreamBatch(inputs [][]byte, initCtx ContextFlag, opts Str
 	for idx, data := range inputs {
 		sc := scratches[idx]
 		if len(data) == 0 || len(data) > 0x7fffffff {
-			if _, err := p.scanStream(data, initCtx, opts, sc, literalPlus&(1<<idx) != 0); err != nil {
+			if _, err := p.scanStream(data, initCtx, opts, sc, modes.at(idx)); err != nil {
 				return err
 			}
 			continue
 		}
-		p.prepareScanStream(data, initCtx, opts, sc, &bLV[bCount], true, literalPlus&(1<<idx) != 0)
+		p.prepareScanStream(data, initCtx, opts, sc, &bLV[bCount], true, modes.at(idx))
 		if sc.rawTrack.curMachine != MachineMain || sc.rawTrack.activeDFAMask != 0 || sc.rawTrack.activeSubMask != 0 {
 			p.finishAndTailScanStream(data, 0, initCtx, opts, sc, &bLV[bCount])
 			continue

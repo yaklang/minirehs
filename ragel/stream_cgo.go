@@ -700,7 +700,7 @@ func boolToU8(v bool) C.uint8_t {
 	return 0
 }
 
-func (p *Program) initC99Decoder(sc *Scratch, decLimit, decCap int, literalPlus bool) {
+func (p *Program) initC99Decoder(sc *Scratch, decLimit, decCap int, mode regionMode) {
 	sd := &sc.cgo.raw.sd
 	sd.content_enabled = C.uint32_t(sc.content.enabled)
 	sd.forked = 0
@@ -733,7 +733,8 @@ func (p *Program) initC99Decoder(sc *Scratch, decLimit, decCap int, literalPlus 
 	for k := 0; k < 12; k++ {
 		sd.dec_sk_acc[k] = 0
 	}
-	sd.s0_query_plus_checked = boolToU8(literalPlus)
+	sd.s0_query_plus_checked = boolToU8(mode != regionAuto)
+	sd.json_string = boolToU8(mode == regionJSONString)
 	sd.s0_convert_query_plus = 0
 	sd.s0_short_flags_checked = 0
 	sd.s0_strip_json_split = 0

@@ -321,6 +321,7 @@ typedef struct {
     uint64_t dec_sk_g3;
     float    dec_sk_acc[12];
 
+    uint8_t  json_string;
     // Stage-0 / Stage-1 / Stage-2 lazy pipeline state (only initialized when forked transitions 0 -> 1)
     uint8_t  s0_in_css_hex;
     int32_t  s0_tag_age;
