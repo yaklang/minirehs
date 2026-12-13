@@ -1756,7 +1756,16 @@ static inline RAGEL_FORCEINLINE uint64_t ragel_prods_step(
     /* Small sets of product machines dominate the raw stream. Read all
      * their candidate states before mutating any. Effects take the
      * original ordered commit path from an unmodified start state. */
-    if (RAGEL_LIKELY(active_prod == 7)) {
+    if (RAGEL_LIKELY(active_prod == 3)) {
+        const ragel_c_prod *p = prog->prods;
+        uint32_t x = ragel_prod_next(&p[0], st->prod_states[0], b);
+        uint32_t y = ragel_prod_next(&p[1], st->prod_states[1], b);
+        if (RAGEL_LIKELY(((x | y) >> 31) == 0)) {
+            st->prod_states[0] = (uint16_t)x;
+            st->prod_states[1] = (uint16_t)y;
+            return (x != p[0].dead_state) | ((y != p[1].dead_state) << 1);
+        }
+    } else if (RAGEL_LIKELY(active_prod == 7)) {
         // All three live. Their pure transitions are independent.
         const ragel_c_prod *p = prog->prods;
         uint32_t x = ragel_prod_next(&p[0], st->prod_states[0], b);
