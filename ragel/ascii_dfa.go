@@ -17,6 +17,24 @@ import (
 // reachable states (1..1024, excluding the dead state). Errors leave the
 // builder unchanged. The scan uses ordinary parallel DFA tables.
 func (b *Builder) DefineASCIIDFA(name string, autoStart bool, expr string, maxStates int, effects ...DFAEffect) (DFAID, error) {
+	return b.asciiDFA(name, autoStart, expr, maxStates, false, effects)
+}
+
+// DefineASCIIPrefixDFA recognizes a prefix starting at activation. The
+// first accepting byte runs effects once and parks the machine, even if
+// the expression could also match a longer prefix. Later bytes cannot
+// undo acceptance. Explicit reactivation starts a new match. Use
+// autoStart=false for machines activated from ActionCtx callbacks, so
+// they retain individual state instead of joining an auto-start product.
+//
+// This uses the same expression syntax and limits as DefineASCIIDFA but
+// rejects expressions matching the empty string. High bytes before the
+// first acceptance reject the prefix.
+func (b *Builder) DefineASCIIPrefixDFA(name string, autoStart bool, expr string, maxStates int, effects ...DFAEffect) (DFAID, error) {
+	return b.asciiDFA(name, autoStart, expr, maxStates, true, effects)
+}
+
+func (b *Builder) asciiDFA(name string, autoStart bool, expr string, maxStates int, prefix bool, effects []DFAEffect) (DFAID, error) {
 	if maxStates < 1 || maxStates > 1024 || len(expr) > 8192 {
 		return 0, errors.New("ragel: invalid ASCII DFA state budget or expression length")
 	}
@@ -39,7 +57,7 @@ func (b *Builder) DefineASCIIDFA(name string, autoStart bool, expr string, maxSt
 			return 0, errors.New("ragel: unsupported zero-width assertion in ASCII DFA")
 		}
 	}
-	states, err := asciiSubsets(p, maxStates)
+	states, err := asciiSubsets(p, maxStates, prefix)
 	if err != nil {
 		return 0, err
 	}
@@ -49,10 +67,18 @@ func (b *Builder) DefineASCIIDFA(name string, autoStart bool, expr string, maxSt
 		}
 		for i, s := range states {
 			if s.accept {
+				if prefix {
+					continue
+				}
 				d.OnEOFState(DFAState(i), effects...)
 			}
 			for ch, to := range s.next {
-				if to != DeadDFAState {
+				if to == DeadDFAState {
+					continue
+				}
+				if prefix && states[to].accept {
+					d.OnByte(DFAState(i), byte(ch), DeadDFAState, effects...)
+				} else {
 					d.OnByte(DFAState(i), byte(ch), to)
 				}
 			}
@@ -65,6 +91,11 @@ func (mb *MachineBuilder) DefineASCIIDFA(name string, autoStart bool, expr strin
 	return mb.b.DefineASCIIDFA(name, autoStart, expr, maxStates, effects...)
 }
 
+// DefineASCIIPrefixDFA registers a first-accept recognizer with the parent Builder.
+func (mb *MachineBuilder) DefineASCIIPrefixDFA(name string, autoStart bool, expr string, maxStates int, effects ...DFAEffect) (DFAID, error) {
+	return mb.b.DefineASCIIPrefixDFA(name, autoStart, expr, maxStates, effects...)
+}
+
 type asciiSubset struct {
 	live   []uint32
 	next   [128]DFAState
@@ -73,7 +104,7 @@ type asciiSubset struct {
 
 // Epsilon closure is bounded by the program, including empty cycles.
 // Only consuming instructions and acceptance affect the subset key.
-func asciiSubsets(p *syntax.Prog, limit int) ([]*asciiSubset, error) {
+func asciiSubsets(p *syntax.Prog, limit int, prefix bool) ([]*asciiSubset, error) {
 	seen := make([]bool, len(p.Inst))
 	key := make([]byte, (len(p.Inst)+7)/8)
 	pending := make([]uint32, 0, len(p.Inst))
@@ -135,6 +166,14 @@ func asciiSubsets(p *syntax.Prog, limit int) ([]*asciiSubset, error) {
 	}
 	for i := 0; i < len(states); i++ {
 		s := states[i]
+		if prefix && s.accept {
+			if i == 0 {
+				return nil, errors.New("ragel: ASCII prefix DFA cannot accept empty input")
+			}
+			// Acceptance is terminal. Do not spend the state budget
+			// exploring suffixes the scanner cannot visit.
+			continue
+		}
 		for ch := range s.next {
 			for _, pc := range s.live {
 				op := &p.Inst[pc]

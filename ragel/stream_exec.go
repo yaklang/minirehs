@@ -70,6 +70,7 @@ type trackRuntime struct {
 	dfaStates      [MaxParallelDFAs]DFAState
 	activeDFAMask  uint64
 	dfaEnteredMask uint64
+	dfaStartedMask uint64 // activations on this byte, including restarts
 
 	subs           []TrackState
 	activeSubMask  uint64
@@ -1131,17 +1132,12 @@ func (p *Program) applyDFAEffects(
 			if int(eff.id) < MaxParallelDFAs {
 				bit := uint64(1) << eff.id
 				if (tr.activeDFAMask & bit) == 0 {
-					tr.activeDFAMask |= bit
-					tr.dfaEnteredMask |= bit
-					tr.dfaStates[eff.id] = DFAStart
+					tr.startDFA(DFAID(eff.id))
 				}
 			}
 		case dfaEffRestartDFA:
 			if int(eff.id) < MaxParallelDFAs {
-				bit := uint64(1) << eff.id
-				tr.activeDFAMask |= bit
-				tr.dfaEnteredMask |= bit
-				tr.dfaStates[eff.id] = DFAStart
+				tr.startDFA(DFAID(eff.id))
 			}
 		case dfaEffEnterSub:
 			if int(eff.id) < len(tr.subs) {
@@ -1218,6 +1214,12 @@ func (p *Program) stepTrackExtras(
 		for dm != 0 {
 			id := bits.TrailingZeros64(dm)
 			dm &= dm - 1
+			// A prefix action or an earlier transition may have parked
+			// or restarted this DFA since the pre-byte snapshot.
+			bit := uint64(1) << id
+			if tr.activeDFAMask&^tr.dfaStartedMask&bit == 0 {
+				continue
+			}
 			sIdx := p.dfaToStandalone[id]
 			if sIdx < 0 {
 				continue
@@ -1239,7 +1241,7 @@ func (p *Program) stepTrackExtras(
 				tr.dfaStates[id] = DFAState(nextState)
 				p.applyDFAEffects(sc, tr, trackKind, raw, trackBuf, i, DFAID(id), dfa.effects[ed.effStart:ed.effEnd])
 			}
-			if nextState == uint16(DeadDFAState) {
+			if nextState == uint16(DeadDFAState) && tr.dfaStartedMask&bit == 0 {
 				tr.activeDFAMask &^= uint64(1) << id
 			}
 		}
@@ -1379,6 +1381,7 @@ func (p *Program) stepTrackByte(
 ) {
 	b := trackBuf[i]
 	preDFAMask := tr.activeDFAMask
+	tr.dfaStartedMask = 0
 	preSubMask := tr.activeSubMask
 	if !trimWSLUT[b] && tr.hasPendingTrim {
 		tr.clearPendingTrim()
@@ -2613,6 +2616,7 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 
 			// 4. Causal TrackRaw tries + AC + Glushkov + Product/Parallel DFAs + TrackStates
 			preDFAMask := sc.rawTrack.activeDFAMask
+			sc.rawTrack.dfaStartedMask = 0
 			preSubMask := sc.rawTrack.activeSubMask
 			if sc.rawTrack.hasPendingTrim && !trimWSLUT[b] {
 				sc.rawTrack.clearPendingTrim()

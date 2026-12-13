@@ -1244,28 +1244,33 @@ func (c *ActionCtx) SetRegMax(r RegID, val int32) {
 	}
 }
 
+func (tr *trackRuntime) startDFA(id DFAID) {
+	bit := uint64(1) << id
+	tr.activeDFAMask |= bit
+	tr.dfaEnteredMask |= bit
+	tr.dfaStartedMask |= bit
+	tr.dfaStates[id] = DFAStart
+}
+
 // EnterDFA activates dormant ParallelDFA id at DFAStart (no-op if already active).
+// The first transition consumes the byte after the activating match.
 func (c *ActionCtx) EnterDFA(id DFAID) {
 	if int(id) >= MaxParallelDFAs {
 		return
 	}
 	bit := uint64(1) << id
 	if (c.tr.activeDFAMask & bit) == 0 {
-		c.tr.activeDFAMask |= bit
-		c.tr.dfaEnteredMask |= bit
-		c.tr.dfaStates[id] = DFAStart
+		c.tr.startDFA(id)
 	}
 }
 
 // RestartDFA forces ParallelDFA id active at DFAStart even if already running.
+// As with EnterDFA, the new run starts on the following byte.
 func (c *ActionCtx) RestartDFA(id DFAID) {
 	if int(id) >= MaxParallelDFAs {
 		return
 	}
-	bit := uint64(1) << id
-	c.tr.activeDFAMask |= bit
-	c.tr.dfaEnteredMask |= bit
-	c.tr.dfaStates[id] = DFAStart
+	c.tr.startDFA(id)
 }
 
 // ParkDFA suspends ParallelDFA id so it consumes zero transitions until re-entered.
