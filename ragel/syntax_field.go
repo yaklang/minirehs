@@ -19,6 +19,9 @@ const (
 	FieldPercentBase64
 )
 
+// MaxSyntaxEdits bounds the number of edit runs, independent of input
+// length. Adjacent substitutions and substitutions with a constant gap
+// of unchanged bytes share the same entry.
 const MaxSyntaxEdits = 64
 
 // FieldSyntax is borrowed until the next scan. The prefix before the first
@@ -40,6 +43,7 @@ type FieldSyntax struct {
 type syntaxEdit struct {
 	start, count uint32
 	in, out      uint8
+	gap          uint16
 }
 
 // RawRange projects a nonempty half-open interval back into this field's
@@ -65,14 +69,26 @@ func (p *FieldSyntax) offset(i uint32, last bool) uint32 {
 		if i < e.start {
 			break
 		}
-		a, b := uint32(e.in), uint32(e.out)
-		if k := (i - e.start) / b; k < e.count {
-			if last {
-				k++
-			}
-			return e.start + delta + k*a
+		a, b, gap := uint32(e.in), uint32(e.out), uint32(e.gap)
+		stride := b + gap
+		d := i - e.start
+		// There is no implicit gap after the last edit. A new run
+		// can start immediately after its final substitution.
+		if d >= e.count*stride-gap {
+			delta += e.count * (a - b)
+			continue
 		}
-		delta += e.count * (a - b)
+		k := d / stride
+		if d-k*stride < b {
+			offset := e.start + delta + k*(a+gap)
+			if last {
+				offset += a
+			}
+			return offset
+		}
+		// An unchanged byte between the k-th and (k+1)-st edits.
+		delta += (k + 1) * (a - b)
+		break
 	}
 	if last {
 		i++
@@ -87,9 +103,18 @@ func (p *FieldSyntax) edit(pos uint32, in, out uint8) {
 	}
 	if p.count != 0 {
 		x := &p.edits[p.count-1]
-		if x.in == in && x.out == out && x.start+x.count*uint32(out) == pos {
-			x.count++
-			return
+		if x.in == in && x.out == out {
+			if x.count == 1 {
+				gap := pos - x.start - uint32(out)
+				if gap <= 1<<16-1 {
+					x.gap = uint16(gap)
+					x.count++
+					return
+				}
+			} else if x.start+x.count*(uint32(out)+uint32(x.gap)) == pos {
+				x.count++
+				return
+			}
 		}
 	}
 	if int(p.count) == len(p.edits) {
@@ -97,12 +122,12 @@ func (p *FieldSyntax) edit(pos uint32, in, out uint8) {
 		p.Mapped = pos
 		return
 	}
-	p.edits[p.count] = syntaxEdit{pos, 1, in, out}
+	p.edits[p.count] = syntaxEdit{start: pos, count: 1, in: in, out: out}
 	p.count++
 }
 
 type syntaxFieldState struct {
-	dst     SyntaxState
+	dst     *SyntaxState // second grammar only when the raw view is retained
 	view    FieldSyntax
 	decoder fieldLexer // independent incremental input
 }
@@ -117,6 +142,7 @@ type fieldLexer struct {
 	state       uint8
 	bits, pad   uint8
 	units       uint32
+	only        uint8
 }
 
 const (
@@ -155,6 +181,9 @@ func (s *SyntaxState) prepareField() {
 		s.field = new(syntaxFieldState)
 	}
 	p := s.field
+	if !s.fieldOnly && p.dst == nil {
+		p.dst = new(SyntaxState)
+	}
 	p.decoder = fieldLexer{mode: s.opts.Field}
 	p.view.Summary = nil
 	p.view.Encoding = s.opts.Field
@@ -162,10 +191,23 @@ func (s *SyntaxState) prepareField() {
 	p.view.count, p.view.Changes, p.view.Mapped, p.view.MapLimited = 0, 0, 0, false
 }
 
+// A single-view plan hands the existing parser and unfinished token
+// to the field decoder at its first change. A dual-view plan continues
+// both parsers from the common prefix.
+func (s *SyntaxState) fieldTarget() *SyntaxState {
+	if s.fieldOnly {
+		return s
+	}
+	return s.field.dst
+}
+
 func (s *SyntaxState) forkField() {
 	// Only once per transformed field. The raw observer is never called a
 	// second time for the derived stream. All stacks are value types.
-	d := &s.field.dst
+	if s.fieldOnly {
+		return
+	}
+	d := s.field.dst
 	*d = *s
 	d.observe, d.field = nil, nil
 	d.opts.Field = FieldIdentity
@@ -193,7 +235,7 @@ func (s *SyntaxState) finishField(l *fieldLexer, partial bool) {
 	} else if l.mode == FieldPercentBase64 {
 		v.Mapped = min(l.pos, v.Mapped*3/4)
 	}
-	v.Summary = s.field.dst.finish(&l.lex, uint64(l.pos), partial)
+	v.Summary = s.fieldTarget().finish(&l.lex, uint64(l.pos), partial)
 }
 
 // Push the projected byte(s) directly to the second lexer. No field
@@ -214,7 +256,7 @@ func (l *fieldLexer) push(b byte, i uint32, raw *syntaxLexer, s *SyntaxState) {
 		s.forkField()
 		l.lex, l.pos, l.state = *raw, i, fieldText
 	}
-	d := &s.field.dst
+	d := s.fieldTarget()
 	switch l.state {
 	case fieldText:
 		l.from = i

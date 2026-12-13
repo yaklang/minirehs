@@ -3,7 +3,8 @@ package ragel
 import "math/bits"
 
 // SyntaxRelations measures consecutive structural completions within
-// each language. A parent contains the previous interval strictly. A
+// each language and scope. Relations do not join a recognized HTTP head
+// to its body. A parent contains the previous interval strictly. A
 // sibling follows it without overlap. These are local measurements,
 // independent of a particular full parser's choice of intermediate nodes.
 // Gap moments use only sibling pairs, including touching intervals.

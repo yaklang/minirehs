@@ -12,8 +12,13 @@ type JavaScriptSyntax struct {
 	Calls, Members, Arguments, Groups, Blocks, Arrays, Expressions, Statements                      uint16
 	Objects, Pairs, Methods, PropertyWrites                                                         uint16
 	Operators, Assignments, Arrows, Escapes, Comments, Recoveries                                   uint16
-	Longest                                                                                         uint32
-	Anchors                                                                                         SyntaxPositions
+	// NestedCalls counts completed invocations with at least one
+	// completed invocation in their arguments. ArgumentCall is the
+	// last one inside LastCall, or zero when it has none.
+	NestedCalls            uint16
+	LastCall, ArgumentCall CallSite
+	Longest                uint32
+	Anchors                SyntaxPositions
 }
 
 type scriptFrame struct {
@@ -30,7 +35,7 @@ type scriptParser struct {
 	end, quoteStart, fragment, escapeAt, dollar, commentAt                                 uint32
 	depth, quote, comment                                                                  byte
 	active, embedded, escaped, star, strong, called, property, operator, terminal, partial bool
-	method, propertyWrite, stringArg, interpolation                                        bool
+	method, propertyWrite, stringArg, interpolation, object                                bool
 }
 
 const (
@@ -212,6 +217,10 @@ func (p *scriptParser) pop(s *SyntaxState, t syntaxToken) {
 		role = RoleCall
 		p.called = true
 		v.Calls++
+		v.call(start, open, t.to)
+		if p.embedded {
+			s.markup.addCall(s, start, open, t.to, p.depth)
+		}
 		p.emit(s, RoleArguments, open, t.to)
 	case jsIndex:
 		role = RoleMember
@@ -223,6 +232,7 @@ func (p *scriptParser) pop(s *SyntaxState, t syntaxToken) {
 	case jsObject:
 		role = RoleObject
 		v.Objects++
+		p.object = true
 	case jsArray:
 		role = RoleArray
 		v.Arrays++
@@ -261,7 +271,7 @@ func (p *scriptParser) stringToken(s *SyntaxState, t syntaxToken) {
 		p.dollar = 0
 		if c == '{' && t.from == prev {
 			p.emit(s, RoleLiteral, p.fragment, prev-1)
-			p.push(s, syntaxToken{c, prev - 1, t.to, 0}, jsInterpolation, '}')
+			p.push(s, syntaxToken{key: c, from: prev - 1, to: t.to}, jsInterpolation, '}')
 			p.quote = 0
 			return
 		}
@@ -488,7 +498,7 @@ func (p *scriptParser) finish(s *SyntaxState, end uint32, complete bool) {
 		v.EmbeddedRelations++
 	}
 	switch {
-	case p.embedded && relation, p.strong && (relation || p.terminal || p.partial || v.Objects > 0),
+	case p.embedded && relation, p.strong && (relation || p.terminal || p.partial || p.object),
 		p.method, p.called && p.terminal && p.stringArg, p.propertyWrite && p.terminal, p.interpolation:
 		s.out.Languages |= SyntaxJavaScript
 	case relation || p.strong || p.embedded || p.member || p.depth != 0:

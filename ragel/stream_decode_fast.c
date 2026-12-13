@@ -397,6 +397,8 @@ typedef struct {
     int32_t url_enc_bytes;
     int32_t html_ent_count;
     int32_t hex_uni_esc;
+    int32_t json_ascii_escapes;
+    int32_t html_numeric_ascii;
     int32_t evasion_unicode_hits;
     int32_t bidi_mark_hits;
     int32_t latin_fold_hits;
@@ -812,6 +814,7 @@ static RAGEL_SD_NOINLINE sd_step_res sd_decode_special(
                 int h1 = sd_unhex(src[2]), h2 = sd_unhex(src[3]), h3 = sd_unhex(src[4]), h4 = sd_unhex(src[5]);
                 if (h1 == 0 && h2 == 0 && h3 >= 0 && h4 >= 0) {
                     cnt->hex_uni_esc++;
+                    cnt->json_ascii_escapes += nx == 'u' && h3 >= 2 && ((h3 << 4) | h4) < 127;
                     res.consumed = 6;
                     res.emit_len = 1;
                     res.emit[0] = sd_lower((uint8_t)((h3 << 4) | h4));
@@ -846,6 +849,7 @@ static RAGEL_SD_NOINLINE sd_step_res sd_decode_special(
         int32_t adv = sd_decode_html_entity(src, n, &dec);
         if (adv > 0) {
             cnt->html_ent_count++;
+            cnt->html_numeric_ascii += src[1] == '#' && src[adv - 1] == ';' && dec >= 32 && dec < 127;
             if (dec < 0x20 && has_last && sd_is_alpha(last_byte)) {
                 res.consumed = adv;
                 res.changed = 1;
@@ -1159,6 +1163,8 @@ static inline sd_counters sd_load_counters(const ragel_c_sd_state *sd) {
     c.url_enc_bytes = sd->url_enc_bytes;
     c.html_ent_count = sd->html_ent_count;
     c.hex_uni_esc = sd->hex_uni_esc;
+    c.json_ascii_escapes = sd->json_ascii_escapes;
+    c.html_numeric_ascii = sd->html_numeric_ascii;
     c.evasion_unicode_hits = sd->evasion_unicode_hits;
     c.bidi_mark_hits = sd->bidi_mark_hits;
     c.latin_fold_hits = sd->latin_fold_hits;
@@ -1172,6 +1178,8 @@ static inline void sd_store_counters(ragel_c_sd_state *sd, const sd_counters *c)
     sd->url_enc_bytes = c->url_enc_bytes;
     sd->html_ent_count = c->html_ent_count;
     sd->hex_uni_esc = c->hex_uni_esc;
+    sd->json_ascii_escapes = c->json_ascii_escapes;
+    sd->html_numeric_ascii = c->html_numeric_ascii;
     sd->evasion_unicode_hits = c->evasion_unicode_hits;
     sd->bidi_mark_hits = c->bidi_mark_hits;
     sd->latin_fold_hits = c->latin_fold_hits;

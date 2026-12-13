@@ -23,6 +23,8 @@ type MarkupSyntax struct {
 	Tags                                                                 SyntaxPositions
 	LeafCount                                                            uint16
 	LeafBody                                                             [4][2]uint32
+	Bindings                                                             CallBindings
+	ScriptURIs                                                           uint16
 }
 
 type markupFrame struct {
@@ -38,6 +40,8 @@ type markupParser struct {
 	self, closing, dataScript, numeric, opaque, xml                        bool
 	child                                                                  SyntaxLanguage
 	childFrom                                                              uint32
+	childCalls                                                             uint16
+	scheme                                                                 bool
 	rawName                                                                uint64
 	jsonScript                                                             bool
 	rawPrefix                                                              uint8
@@ -249,6 +253,9 @@ func (p *markupParser) childStart(s *SyntaxState, lang SyntaxLanguage, from uint
 }
 func (p *markupParser) childEnd(s *SyntaxState, end uint32, complete bool) {
 	if p.child != 0 {
+		if p.childCalls != 0 {
+			p.endCalls(s, end, complete)
+		}
 		s.out.Markup.EmbeddedBytes += end - p.childFrom
 		s.endEmbedded(p.child, end, complete)
 	}
@@ -276,6 +283,7 @@ func (p *markupParser) startValue(s *SyntaxState, t syntaxToken) {
 		p.childStart(s, SyntaxCSS, p.valueFrom)
 	case attrResource:
 		v.URIAttrs++
+		p.scheme = false
 	}
 }
 
@@ -283,6 +291,16 @@ func (p *markupParser) valueToken(s *SyntaxState, t syntaxToken) {
 	p.span(s, t)
 	first := p.valueEnd == p.valueFrom
 	p.numeric = first && t.number()
+	if p.attrKind == attrResource && p.child == 0 {
+		if p.scheme && t.key == ':' && t.from == p.valueEnd {
+			p.scheme = false
+			s.out.Markup.ScriptURIs++
+			p.childStart(s, SyntaxJavaScript, t.to)
+			p.valueEnd = t.to
+			return
+		}
+		p.scheme = first && (t.word("javascript") || t.word("livescript"))
+	}
 	if p.tagKind == htmlScript && p.attrKind == attrType && (t.word("json") || t.word("ld") || t.word("template") || t.word("plain")) {
 		p.dataScript = true
 		if t.word("json") {
@@ -624,7 +642,7 @@ func (p *markupParser) advance(s *SyntaxState, t syntaxToken) bool {
 		}
 		// A '<' separated from the next token may be a comparison.
 		if p.depth == 0 {
-			s.stepStandalone(syntaxToken{'<', p.from, p.from + 1, 0})
+			s.stepStandalone(syntaxToken{key: '<', from: p.from, to: p.from + 1})
 		}
 		p.mode = markText
 	case markBang, markDash:
@@ -731,7 +749,8 @@ func (p *markupParser) finish(s *SyntaxState) {
 		case markAttribute:
 			p.attrNameEnd(s)
 		case markText:
-			if p.entity == 3 && p.entityFrom == 0 && p.entityEnd == s.out.Processed && p.entityEnd >= 3 && p.entityEnd <= 33 && p.lang(s) == SyntaxHTML {
+			if p.entity == 3 && p.entityFrom == s.out.Request.HeadEnd && p.entityEnd == s.out.Processed &&
+				p.entityEnd-p.entityFrom >= 3 && p.entityEnd-p.entityFrom <= 33 && p.lang(s) == SyntaxHTML {
 				// A stand-alone "&name" can be a legacy named reference or
 				// an unfinished identifier. Do not certify a complete entity.
 				v.OpenEntities++
@@ -745,7 +764,7 @@ func (p *markupParser) finish(s *SyntaxState) {
 			}
 		case markLess:
 			if p.depth == 0 {
-				s.stepStandalone(syntaxToken{'<', p.from, p.from + 1, 0})
+				s.stepStandalone(syntaxToken{key: '<', from: p.from, to: p.from + 1})
 			}
 		}
 	}

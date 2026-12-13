@@ -97,22 +97,40 @@ func (s *SyntaxState) end() {
 	if s.opts.Languages&SyntaxPromQL != 0 {
 		s.metrics.finish(s)
 	}
-	v.disambiguate(s.opts.Languages)
+	v.disambiguate(s.opts.Languages, s.upperHead, s.terminated)
 }
 
 // Cross-language evidence is local to a field. An explicit embedded
 // language is never vetoed by the surrounding grammar. A conflicting
 // but weaker interpretation stays observable through Alternatives.
-func (v *SyntaxSummary) disambiguate(mask SyntaxLanguage) {
+func (v *SyntaxSummary) disambiguate(mask SyntaxLanguage, upperHead, terminated bool) {
 	q, j, c := &v.SQL, &v.JavaScript, &v.CSS
 	if v.PromQL.Status == SyntaxComplete {
 		v.Alternatives |= v.Languages & (SyntaxSQL | SyntaxJavaScript | SyntaxCSS)
 	}
 	sql := q.Projections != 0 || q.LinkedClauses != 0 || q.Casts != 0 || q.PrefixClauses != 0
 	js := j.Arrows != 0 || j.Keywords != 0 && (j.Blocks != 0 || j.Assignments != 0) || j.Methods != 0
+	// An association inside a projection can look like an arrow. A
+	// qualified SQL function can likewise resemble a method. Give a
+	// leading statement precedence only over a local ambiguous call.
+	one := q.Terminators == 0 || q.Terminators == 1 && terminated
+	anchored := one && q.PrefixClauses != 0 && (q.Projections != 0 || q.Bindings.Mutations != 0 && q.Statements != 0) &&
+		j.Keywords == 0 && j.Substitutions == 0 && j.PropertyWrites == 0
 	if v.Languages&SyntaxJavaScript != 0 && j.Embedded == 0 && sql && v.Languages&SyntaxSQL != 0 &&
-		(!js || q.LinkedClauses != 0 && j.Keywords == 0 && j.Arrows == 0) {
+		(!js || anchored || q.LinkedClauses != 0 && j.Keywords == 0 && j.Arrows == 0) {
 		v.Alternatives |= SyntaxJavaScript
+	}
+	// Both grammars accept a single unqualified function with a string
+	// argument and a terminator. SQL naming conventions alone are not
+	// a language proof. Preserve both interpretations and the call site.
+	if upperHead && terminated && mask&SyntaxSQL != 0 && v.Languages&SyntaxJavaScript != 0 &&
+		j.Embedded == 0 && !js && j.Keywords == 0 && j.PropertyWrites == 0 && j.Substitutions == 0 &&
+		j.Statements == 1 && j.Strings != 0 && j.Calls != 0 && j.LastCall.From == v.Request.HeadEnd &&
+		q.Calls == j.Calls && q.Terminators == 1 && q.Clauses == 0 && q.Recoveries == 0 && !v.Status.Incomplete() {
+		v.Alternatives |= SyntaxJavaScript
+		if v.Languages&SyntaxSQL == 0 {
+			v.Alternatives |= SyntaxSQL
+		}
 	}
 	if v.Languages&SyntaxSQL != 0 && !sql && (js || j.EmbeddedRelations != 0) {
 		v.Alternatives |= SyntaxSQL

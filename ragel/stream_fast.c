@@ -1823,6 +1823,15 @@ static RAGEL_NOINLINE double ragel_win24_entropy(const uint8_t *seg, uint8_t *f)
     return h < 0.0 ? 0.0 : h;
 }
 
+/* Outside a run, non-body bytes have no effect. Inside a run, a body
+ * byte extends it implicitly through its position. Padding and partial
+ * JWT prefixes require a transition for either input class (0 or 1).
+ * Recompute this local cache on every return from the Go slow path. */
+static inline uint8_t ragel_b64_skip_class(const ragel_c_scan_state *st) {
+    if (st->b64_cur_pad | st->b64_jwt_active | st->b64_jwt_pos) return 2;
+    return (uint8_t)(st->b64_cur_start >= 0);
+}
+
 static RAGEL_NOINLINE void ragel_b64_step(ragel_c_scan_state *st, uint8_t b, int32_t i, uint8_t in_fence) {
     if (!st->b64_jwt_matched) {
         if (st->b64_jwt_active) {
@@ -2106,7 +2115,9 @@ static inline void content_push(ragel_c_content *a, uint8_t b) {
 
 // Mirrors layoutAccum.push. Overflow invalidates the entire observation.
 static inline void layout_push(ragel_c_layout *a, int32_t i, uint8_t b) {
-    if ((uint8_t)(b - '0') < 10) {
+    if (i >= UINT8_MAX) {
+        a->enabled = 0;
+    } else if ((uint8_t)(b - '0') < 10) {
         a->digits++;
     } else if ((uint8_t)((b | 32) - 'a') >= 26) {
         uint8_t k = a->count;
@@ -2131,12 +2142,18 @@ static inline void syntax_push(ragel_c_syntax_lexer *l, uint8_t b, uint32_t i,
         if (!l->key) {
             l->start = i;
             l->hint = b;
+            l->unit = 0;
             l->key = digit ? number : 1;
             if (digit) return;
         } else {
             enum { BAD_HEX = 256, EXPONENT = 512, NEEDS_DIGITS = 1024, LEADING_ZERO = 2048,
                    DURATION = 4096, MINUTES = 8192 };
-            if (i - l->start <= 4 && !digit && (unsigned)((b | 32) - 'a') >= 6) l->hint |= BAD_HEX;
+            if (i - l->start <= 4) {
+                if (!digit && (unsigned)((b | 32) - 'a') >= 6)
+                    l->hint |= BAD_HEX;
+                else if ((uint8_t)l->hint == 'u')
+                    l->unit = (uint16_t)((l->unit << 4) | (digit ? b - '0' : (b | 32) - 'a' + 10));
+            }
             if (l->key == number) {
                 if (digit) {
                     if ((uint8_t)l->hint == '0') l->hint |= LEADING_ZERO;
@@ -2156,6 +2173,7 @@ static inline void syntax_push(ragel_c_syntax_lexer *l, uint8_t b, uint32_t i,
             }
         }
         if (b >= 128) l->hint |= 16384;
+        else if ((unsigned)(b - 'a') < 26) l->hint |= 32768;
         if (!letter || l->key >= number || i - l->start >= 10) {
             const uint64_t upper = ((UINT64_C(1) << 60) - 1) / 63 * 32;
             const uint64_t marker = UINT64_C(1) << 61;
@@ -2172,12 +2190,14 @@ static inline void syntax_push(ragel_c_syntax_lexer *l, uint8_t b, uint32_t i,
     }
     if (l->key) {
         out->tokens[out->token_count++] = (ragel_c_syntax_token){
-            l->key | (UINT64_C(1) << 63), l->start | lane, i, l->hint
+            l->key | (UINT64_C(1) << 63), l->start | lane, i, l->hint, l->unit
         };
         l->key = 0;
     }
-    if (b != ' ' && b != '\t')
-        out->tokens[out->token_count++] = (ragel_c_syntax_token){ b, i | lane, i + 1, 0 };
+    if (b == '\t')
+        l->tabs++;
+    else if (b != ' ')
+        out->tokens[out->token_count++] = (ragel_c_syntax_token){ b, i | lane, i + 1, 0, 0 };
 }
 
 // The top two bits of "from" distinguish raw tokens (00), a one-time
@@ -2186,7 +2206,7 @@ static inline void syntax_push(ragel_c_syntax_lexer *l, uint8_t b, uint32_t i,
 static inline void syntax_field_edit(ragel_c_cgo_scratch *out, uint32_t pos,
                                      unsigned in, unsigned width) {
     out->tokens[out->token_count++] = (ragel_c_syntax_token){
-        (in << 8) | width, 3u << 30, pos, 0
+        (in << 8) | width, 3u << 30, pos, 0, 0
     };
 }
 
@@ -2200,7 +2220,7 @@ static inline void syntax_field_push(ragel_c_track_fixed *tf, uint8_t b, uint32_
     if (l->state == PREFIX) {
         if (json ? b != '\\' && b != '"' && b >= 0x20
                  : l->mode != 4 && b != '%' && (l->mode != 2 || b != '+')) return;
-        out->tokens[out->token_count++] = (ragel_c_syntax_token){0, 1u << 30, 0, 0};
+        out->tokens[out->token_count++] = (ragel_c_syntax_token){0, 1u << 30, 0, 0, 0};
         l->lexer = tf->lexer;
         l->pos = i;
         l->state = TEXT;
@@ -2411,6 +2431,8 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
     }
     ragel_runner_step_res rres;
     uint8_t starter_evt_cnt = 0;
+    uint8_t b64_class = 0;
+    if (!track_only && enable_b64) b64_class = ragel_b64_skip_class(st);
 
     if (mode == STREAM_STRUCTURAL) cgo->token_count = 0;
     for (; i < scan_limit; i++) {
@@ -2547,14 +2569,13 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
 
         if (mode == STREAM_STRUCTURAL && (uint32_t)i < tf->lexer.limit) {
             if (tf->field_lex.mode) syntax_field_push(tf, b, (uint32_t)i, cgo);
-            syntax_push(&tf->lexer, b, (uint32_t)i, 0, cgo);
+            if (!tf->field_lex.only || !tf->field_lex.state)
+                syntax_push(&tf->lexer, b, (uint32_t)i, 0, cgo);
         }
-        if (track_only) {
-            continue;
-        }
+        if ((mode == STREAM_LAYOUT || general) && tf->layout.enabled)
+            layout_push(&tf->layout, i, b);
+        if (track_only) continue;
 
-        if ((mode == STREAM_LAYOUT || general) && sf->layout.enabled)
-            layout_push(&sf->layout, i, b);
         if (content) content_push(&sf->content, b);
 
         // Trim accumulator
@@ -2670,13 +2691,12 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
             ragel_sketch_push_fast(st, b);
         }
 
-        // Base64 / JWT tracker
-        if (enable_b64 && i < dec_limit) {
-            if (!(ragel_b64_body_lut[b] && st->b64_cur_start >= 0 && st->b64_cur_pad == 0 &&
-                  !st->b64_jwt_active && st->b64_jwt_pos == 0 &&
-                  (b != 'e' || i + 2 >= dec_limit || data[i + 1] != 'y' || data[i + 2] != 'J'))) {
-                ragel_b64_step(st, b, i, post_fence);
-            }
+        // A JWT can begin inside a body run. Look ahead only within the decode budget.
+        if (enable_b64 && i < dec_limit &&
+            (ragel_b64_body_lut[b] != b64_class ||
+             (b == 'e' && dec_limit - i > 2 && data[i + 1] == 'y' && data[i + 2] == 'J'))) {
+            ragel_b64_step(st, b, i, post_fence);
+            b64_class = ragel_b64_skip_class(st);
         }
 
         // Inline 3-layer pipelined streaming decoder + 12-d decoded sketch
@@ -2748,10 +2768,13 @@ int32_t ragel_scan_raw_fast(
 #define SCAN(mode) ragel_scan_core(mode, prog, role_lut, data, cgo, tf, sf, roles48, chain_i32, chain_u16, chain_u8, norm_buf, norm_span)
     if (tf->lexer.limit) return SCAN(STREAM_STRUCTURAL);
     if (!prog->ac_use32) {
-        if (st->track_only) return SCAN(STREAM_TRACK);
+        if (st->track_only) {
+            if (tf->layout.enabled) return SCAN(STREAM_GENERAL);
+            return SCAN(STREAM_TRACK);
+        }
         if (st->collect_morph && st->has_role_lut && role_lut && st->enable_inline_decode && norm_buf &&
             st->enable_sketch12 && st->enable_b64) {
-            if (sf->layout.enabled) {
+            if (tf->layout.enabled) {
                 if (sf->content.enabled) return SCAN(STREAM_GENERAL);
                 return SCAN(STREAM_LAYOUT);
             }

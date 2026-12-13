@@ -150,7 +150,7 @@ func TestSyntaxFieldReference(t *testing.T) {
 			checkFieldSyntax(t, p, SyntaxOptions{Languages: SyntaxAll, Field: mode, MaxTokens: limit, MaxBytes: limit}, raw, len(raw)/3)
 		}
 	}
-	t.Logf("auxiliary field state=%d bytes", unsafe.Sizeof(syntaxFieldState{}))
+	t.Logf("auxiliary field state=%d bytes, second parser for dual views=%d bytes", unsafe.Sizeof(syntaxFieldState{}), unsafe.Sizeof(SyntaxState{}))
 }
 
 func TestSyntaxFieldSourceCoordinates(t *testing.T) {
@@ -171,10 +171,23 @@ func TestSyntaxFieldSourceCoordinates(t *testing.T) {
 	s.Push(bytes.Repeat([]byte("%41x"), 80))
 	s.Finish()
 	v = s.FieldSyntax()
-	if !v.MapLimited || v.Mapped != 128 || v.Changes != 80 || v.Summary.Bytes != 160 {
+	if v.MapLimited || v.Mapped != 160 || v.Changes != 80 || v.count != 1 || v.edits[0].gap != 1 {
+		t.Fatal("periodic edits", v.Mapped)
+	}
+	for i := uint32(0); i < 160; i++ {
+		start := i/2*4 + i%2*3
+		if a, b, ok := v.RawRange(i, i+1); !ok || a != start || b != start+3-2*(i%2) {
+			t.Fatal(i, a, b, ok)
+		}
+	}
+	s.Reset()
+	s.Push(bytes.Repeat([]byte("%41x%42xx"), 80))
+	s.Finish()
+	v = s.FieldSyntax()
+	if !v.MapLimited || v.Mapped != 320 || v.Changes != 160 || v.Summary.Bytes != 400 {
 		t.Fatal("map cap", v.Mapped)
 	}
-	if _, _, ok := v.RawRange(128, 129); ok {
+	if _, _, ok := v.RawRange(320, 321); ok {
 		t.Fatal("fabricated coordinate after cap")
 	}
 	s.Reset()
@@ -188,6 +201,100 @@ func TestSyntaxFieldSourceCoordinates(t *testing.T) {
 		t.Fatal("per-field allocation", n)
 	}
 }
+func TestSyntaxFieldStrides(t *testing.T) {
+	p := syntaxProgram(t)
+	defer p.Close()
+	for _, tc := range []struct {
+		mode FieldEncoding
+		atom string
+	}{
+		{FieldForm, "%41x+"},
+		{FieldPercent, "item%20"},
+		{FieldJSONString, `\u4e16AB`},
+		{FieldJSONString, `\ud83d\ude42Z`},
+		{FieldPercentBase64, "Q%55JD"},
+	} {
+		data := bytes.Repeat([]byte(tc.atom), 176)
+		o := SyntaxOptions{Languages: SyntaxTokens, Field: tc.mode, MaxTokens: 4096}
+		checkFieldSyntax(t, p, o, data, 1)
+		s, _ := NewSyntaxState(o, nil)
+		for i := range data {
+			s.Push(data[i : i+1])
+		}
+		s.Finish()
+		v := s.FieldSyntax()
+		if v.count != 1 || v.ErrorAt >= 0 || v.MapLimited || uint64(v.Mapped) != v.Summary.Bytes {
+			t.Fatal("periodic", tc.mode, v.count, v.ErrorAt)
+		}
+		if tc.mode == FieldPercentBase64 {
+			for i := uint32(0); i < v.Mapped; i++ {
+				base := i / 3 * 6
+				gotA, gotB, ok := v.RawRange(i, i+1)
+				if !ok || gotA != base+[3]uint32{0, 1, 4}[i%3] || gotB != base+[3]uint32{4, 5, 6}[i%3] {
+					t.Fatal(i, gotA, gotB)
+				}
+			}
+		}
+	}
+	// A gap wider than can be represented must start a separate run.
+	s, _ := NewSyntaxState(SyntaxOptions{Languages: SyntaxTokens, Field: FieldPercent, MaxBytes: 1 << 18}, nil)
+	for _, gap := range []int{1<<16 - 1, 1 << 16} {
+		s.Reset()
+		b := []byte("%41" + strings.Repeat("x", gap) + "%42")
+		s.Push(b)
+		s.Finish()
+		v := s.FieldSyntax()
+		left, right, ok := v.RawRange(v.Mapped-1, v.Mapped)
+		if !ok || int(left) != len(b)-3 || int(right) != len(b) || (gap < 1<<16) != (v.count == 1) {
+			t.Fatal(gap, v.count, left, right)
+		}
+	}
+}
+
+// Compare compressed intervals to a deliberately uncompressed per-byte
+// reference. Include equal strides, a new run before the prior stride's
+// next edit, and partial UTF-8 scalar coverage.
+func FuzzSyntaxIntervals(f *testing.F) {
+	for _, seed := range [][]byte{{0, 1, 2, 3, 4, 5, 0, 2, 2, 0, 1, 5}, bytes.Repeat([]byte{3, 0, 1}, 128), bytes.Repeat([]byte{5, 0, 0, 5, 1}, 80)} {
+		f.Add(seed, uint16(3))
+	}
+	f.Fuzz(func(t *testing.T, plan []byte, cut uint16) {
+		if len(plan) > 512 {
+			t.Skip()
+		}
+		type unit struct {
+			raw   string
+			width int
+		}
+		atoms := [...]unit{{"a", 1}, {" ", 1}, {`\u0041`, 1}, {`\u00e9`, 2}, {`\u4e16`, 3}, {`\ud83d\ude42`, 4}, {`\\`, 1}}
+		var raw []byte
+		var ref [][2]uint32
+		for _, k := range plan {
+			u := atoms[int(k)%len(atoms)]
+			start := uint32(len(raw))
+			raw = append(raw, u.raw...)
+			for i := 0; i < u.width; i++ {
+				ref = append(ref, [2]uint32{start, uint32(len(raw))})
+			}
+		}
+		s, _ := NewSyntaxState(SyntaxOptions{Languages: SyntaxTokens, Field: FieldJSONString, MaxTokens: 8192}, nil)
+		j := int(cut) % (len(raw) + 1)
+		s.Push(raw[:j])
+		s.Push(raw[j:])
+		s.Finish()
+		v := s.FieldSyntax()
+		if v.ErrorAt >= 0 || int(v.Summary.Bytes) != len(ref) || int(v.Mapped) > len(ref) || v.MapLimited != (int(v.Mapped) < len(ref)) {
+			t.Fatal("extent", v.ErrorAt, v.Mapped, len(ref))
+		}
+		for i := uint32(0); i < v.Mapped; i++ {
+			a, b, ok := v.RawRange(i, i+1)
+			if !ok || [2]uint32{a, b} != ref[i] {
+				t.Fatal(i, a, b, ref[i])
+			}
+		}
+	})
+}
+
 func FuzzSyntaxField(f *testing.F) {
 	p := syntaxProgram(f)
 	defer p.Close()

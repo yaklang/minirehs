@@ -912,6 +912,9 @@ type StreamOptions struct {
 	// CollectRawLayout indexes the separators of short raw inputs.
 	// See Scratch.RawLayout for the exact bounds and overflow behavior.
 	CollectRawLayout bool
+	// CollectDecodedLayout indexes each short decoded track independently.
+	// It does not turn on decoding. See Scratch.TrackLayout.
+	CollectDecodedLayout bool
 	// CompactLargeOffsets reduces the growth of the offset tables for
 	// long decoded inputs from about 3 to 0.69 bytes per byte of decoder
 	// capacity. The tables retain their high-water mark and enough space
@@ -968,14 +971,19 @@ type StreamStats struct {
 	MinWinEntropy float64
 	MaxWinEntropy float64
 
-	HasDecoded         bool
-	QueryPlusDecoded   bool // At least one raw '+' was inferred to be a query space.
-	NormLen            int
-	URLEncBytes        int
-	HTMLEntCount       int
-	HexUniEsc          int
-	EvasionUnicodeHits int
-	BidiMarkHits       int // Subset of EvasionUnicodeHits due to U+200E (LRM) and U+200F (RLM).
+	HasDecoded       bool
+	QueryPlusDecoded bool // At least one raw '+' was inferred to be a query space.
+	NormLen          int
+	URLEncBytes      int
+	HTMLEntCount     int
+	HexUniEsc        int
+	// Subsets of HexUniEsc and HTMLEntCount across all decoding layers.
+	// Count only lower-case \u00HH and semicolon-terminated numeric
+	// references for printable ASCII. These do not imply a JSON or HTML
+	// container, or that the entire input was decoded.
+	JSONASCIIEscapes, HTMLNumericASCII int
+	EvasionUnicodeHits                 int
+	BidiMarkHits                       int // Subset of EvasionUnicodeHits due to U+200E (LRM) and U+200F (RLM).
 	// LatinFoldHits counts U+010A and U+010D folded to LF and CR next
 	// to an ASCII letter on the same decoder stage. LatinInfixHits is
 	// the subset between two letters. Both are observations only. The

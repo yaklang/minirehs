@@ -6,17 +6,18 @@ package ragel
 type syntaxLexer struct {
 	key          uint64
 	start, limit uint32
-	hint         uint16
+	hint, unit   uint16
+	tabs         uint32
 }
 
 type syntaxToken struct {
-	key      uint64
-	from, to uint32
-	hint     uint16
+	key        uint64
+	from, to   uint32
+	hint, unit uint16
 }
 
-// Keep only the first byte and the few prefix facts needed to
-// recognize escapes and exponential numbers inside a mixed word.
+// Keep the first byte, a possible uXXXX code unit and the few prefix
+// facts needed to recognize escapes and numbers inside a mixed word.
 const (
 	hintBadHex uint16 = 1 << (iota + 8)
 	hintExponent
@@ -25,6 +26,7 @@ const (
 	hintDuration
 	hintMinutes
 	hintNonASCII
+	hintLowerCase
 )
 
 // Ten six-bit letters plus a leading one fit in 61 bits. Keep case
@@ -60,7 +62,7 @@ func (t syntaxToken) word(s string) bool {
 }
 
 func (l *syntaxLexer) finish(i uint32) syntaxToken {
-	t := syntaxToken{l.key | lexWord, l.start, i, l.hint}
+	t := syntaxToken{l.key | lexWord, l.start, i, l.hint, l.unit}
 	l.key = 0
 	return t
 }
@@ -75,14 +77,23 @@ func (l *syntaxLexer) push(b byte, i uint32, s *SyntaxState) {
 		if l.key == 0 {
 			l.start = i
 			l.hint = uint16(b)
+			l.unit = 0
 			if digit {
 				l.key = lexNumber
 				return
 			}
 			l.key = 1
 		} else {
-			if i-l.start <= 4 && !digit && (b|32)-'a' >= 6 {
-				l.hint |= hintBadHex
+			if i-l.start <= 4 {
+				if !digit && (b|32)-'a' >= 6 {
+					l.hint |= hintBadHex
+				} else if byte(l.hint) == 'u' {
+					x := b - '0'
+					if !digit {
+						x = (b | 32) - 'a' + 10
+					}
+					l.unit = l.unit<<4 | uint16(x)
+				}
 			}
 			if l.key == lexNumber {
 				if digit {
@@ -114,6 +125,8 @@ func (l *syntaxLexer) push(b byte, i uint32, s *SyntaxState) {
 		}
 		if b >= 0x80 {
 			l.hint |= hintNonASCII
+		} else if b-'a' < 26 {
+			l.hint |= hintLowerCase
 		}
 		if !letter || l.key >= lexNumber || i-l.start >= 10 {
 			event := l.key & lexLongEvent
@@ -129,8 +142,10 @@ func (l *syntaxLexer) push(b byte, i uint32, s *SyntaxState) {
 	if l.key != 0 {
 		s.token(l.finish(i))
 	}
-	if b != ' ' && b != '\t' {
-		s.token(syntaxToken{uint64(b), i, i + 1, 0})
+	if b == '\t' {
+		l.tabs++
+	} else if b != ' ' {
+		s.token(syntaxToken{key: uint64(b), from: i, to: i + 1})
 	}
 }
 

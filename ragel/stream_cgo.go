@@ -81,6 +81,8 @@ var (
 	_ [unsafe.Offsetof(C.ragel_c_track_fixed{}.field_lex) - unsafe.Offsetof(trackFixed{}.fieldLex)]byte
 	_ [unsafe.Sizeof(fieldLexer{}) - unsafe.Sizeof(C.ragel_c_field_lexer{})]byte
 	_ [unsafe.Sizeof(C.ragel_c_field_lexer{}) - unsafe.Sizeof(fieldLexer{})]byte
+	_ [unsafe.Offsetof(fieldLexer{}.only) - unsafe.Offsetof(C.ragel_c_field_lexer{}.only)]byte
+	_ [unsafe.Offsetof(C.ragel_c_field_lexer{}.only) - unsafe.Offsetof(fieldLexer{}.only)]byte
 	_ [unsafe.Sizeof(syntaxToken{}) - unsafe.Sizeof(C.ragel_c_syntax_token{})]byte
 	_ [unsafe.Sizeof(C.ragel_c_syntax_token{}) - unsafe.Sizeof(syntaxToken{})]byte
 	_ [unsafe.Offsetof(chainPositions{}.count) - unsafe.Offsetof(C.ragel_c_positions{}.count)]byte
@@ -94,8 +96,8 @@ var (
 	_ [unsafe.Offsetof(C.ragel_c_content{}.word) - unsafe.Offsetof(contentAccum{}.word)]byte
 	_ [unsafe.Offsetof(contentAccum{}.rem) - unsafe.Offsetof(C.ragel_c_content{}.rem)]byte
 	_ [unsafe.Offsetof(C.ragel_c_content{}.rem) - unsafe.Offsetof(contentAccum{}.rem)]byte
-	_ [unsafe.Offsetof(scratchFixed{}.layout) - unsafe.Offsetof(C.ragel_c_scratch_fixed{}.layout)]byte
-	_ [unsafe.Offsetof(C.ragel_c_scratch_fixed{}.layout) - unsafe.Offsetof(scratchFixed{}.layout)]byte
+	_ [unsafe.Offsetof(trackFixed{}.layout) - unsafe.Offsetof(C.ragel_c_track_fixed{}.layout)]byte
+	_ [unsafe.Offsetof(C.ragel_c_track_fixed{}.layout) - unsafe.Offsetof(trackFixed{}.layout)]byte
 	_ [unsafe.Offsetof(layoutAccum{}.enabled) - unsafe.Offsetof(C.ragel_c_layout{}.enabled)]byte
 	_ [unsafe.Offsetof(C.ragel_c_layout{}.enabled) - unsafe.Offsetof(layoutAccum{}.enabled)]byte
 )
@@ -727,6 +729,8 @@ func (p *Program) initC99Decoder(sc *Scratch, decLimit, decCap int, mode regionM
 	sd.url_enc_bytes = 0
 	sd.html_ent_count = 0
 	sd.hex_uni_esc = 0
+	sd.json_ascii_escapes = 0
+	sd.html_numeric_ascii = 0
 	sd.evasion_unicode_hits = 0
 	sd.bidi_mark_hits = 0
 	sd.latin_fold_hits = 0
@@ -799,6 +803,8 @@ func (p *Program) finishC99Decoder(sc *Scratch, enableSk bool, decSketchCur *int
 	sc.Stats.QueryPlusDecoded = sd.used_query_plus != 0
 	sc.Stats.HTMLEntCount = int(sd.html_ent_count)
 	sc.Stats.HexUniEsc = int(sd.hex_uni_esc)
+	sc.Stats.JSONASCIIEscapes = int(sd.json_ascii_escapes)
+	sc.Stats.HTMLNumericASCII = int(sd.html_numeric_ascii)
 	sc.Stats.EvasionUnicodeHits = int(sd.evasion_unicode_hits)
 	sc.Stats.BidiMarkHits = int(sd.bidi_mark_hits)
 	sc.Stats.LatinFoldHits = int(sd.latin_fold_hits)
@@ -960,7 +966,7 @@ func (tr *trackRuntime) consumeSyntax(sc *Scratch) {
 			tr.grammar.forkField()
 		case 2:
 			t.from &^= 1 << 31
-			tr.grammar.field.dst.token(t)
+			tr.grammar.fieldTarget().token(t)
 		case 3:
 			tr.grammar.field.view.edit(t.to, uint8(t.key>>8), uint8(t.key))
 		}

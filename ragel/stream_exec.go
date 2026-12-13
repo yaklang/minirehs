@@ -56,6 +56,7 @@ type trackFixed struct {
 	positions          chainPositions
 	lexer              syntaxLexer
 	fieldLex           fieldLexer
+	layout             layoutAccum
 }
 
 type trackRuntime struct {
@@ -1804,7 +1805,13 @@ func (p *Program) stepTrackByteSlow(
 
 func (p *Program) finalizeTrackEOF(sc *Scratch, tr *trackRuntime, trackKind TrackKind, raw, trackBuf []byte) {
 	if trackKind == TrackRaw && tr.lexer.limit != 0 {
-		tr.grammar.finish(&tr.lexer, uint64(len(trackBuf)), false)
+		if tr.fieldLex.only != 0 && tr.fieldLex.state != fieldPrefix {
+			// finishField needs the raw length for errors at EOF. Its
+			// lexer now owns the parser, including the last partial word.
+			tr.grammar.out.Bytes = uint64(len(trackBuf))
+		} else {
+			tr.grammar.finish(&tr.lexer, uint64(len(trackBuf)), false)
+		}
 		if tr.fieldLex.mode != FieldIdentity {
 			tr.grammar.finishField(&tr.fieldLex, len(trackBuf) > int(tr.lexer.limit))
 		}
@@ -2332,6 +2339,9 @@ func (p *Program) stepTrackSlice(sc *Scratch, tr *trackRuntime, trackKind TrackK
 			}
 		}
 		p.stepTrackByte(sc, tr, trackKind, raw, trackBuf, cur)
+		if tr.layout.enabled != 0 {
+			tr.layout.push(cur, trackBuf[cur])
+		}
 		if cur < int(tr.lexer.limit) {
 			tr.lexer.push(trackBuf[cur], uint32(cur), tr.grammar)
 		}
@@ -2370,14 +2380,15 @@ type scanLoopVars struct {
 	collectMorph   bool
 	needQB         bool
 	useC99         bool
+	batchStarted   bool
 }
 
 func (p *Program) prepareScanStream(data []byte, initCtx ContextFlag, opts StreamOptions, sc *Scratch, lv *scanLoopVars, forceC99 bool, mode regionMode) {
 	n := len(data)
 	sc.resetStats(n, opts)
-	sc.layout.enabled = 0
+	sc.clearLayouts()
 	if opts.CollectRawLayout && n > 0 && n <= MaxLayoutBytes {
-		sc.layout = layoutAccum{enabled: 1}
+		sc.rawTrack.layout = layoutAccum{enabled: 1}
 	}
 	sc.content.enabled = 0
 	if opts.ContentMinBytes > 0 && n >= opts.ContentMinBytes && n <= 0x7fffffff {
@@ -2400,6 +2411,14 @@ func (p *Program) prepareScanStream(data []byte, initCtx ContextFlag, opts Strea
 	decLimit := n
 	if decLimit > decCap {
 		decLimit = decCap
+	}
+	if opts.CollectDecodedLayout && decLimit == n && n > 0 {
+		if opts.EnableInlineDecode {
+			sc.decTrack.layout = layoutAccum{enabled: 1}
+		}
+		if opts.EnableBase64Peek {
+			sc.b64Track.layout = layoutAccum{enabled: 1}
+		}
 	}
 
 	useC99 := p.hasC99Fast() && (forceC99 || n >= c99MinBytes) && n >= 1 && n <= 0x7fffffff
@@ -2499,6 +2518,12 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 		needQuoteBracket := lv.needQB
 		useC99 := lv.useC99
 		c99SkipUntil := startI
+		// A partial batch has already attempted this position. Let Go
+		// handle the first uncommitted byte before resuming the kernel.
+		// A syntax queue can yield solely to flush committed events.
+		if lv.batchStarted && sc.rawTrack.lexer.limit == 0 {
+			c99SkipUntil++
+		}
 		cm := &p.machines[sc.rawTrack.curMachine]
 		curMach := sc.rawTrack.curMachine
 		sc.actx.sc = sc
@@ -2543,10 +2568,12 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 				if sc.rawTrack.fieldLex.mode != FieldIdentity {
 					sc.rawTrack.fieldLex.push(b, uint32(i), &sc.rawTrack.lexer, sc.rawTrack.grammar)
 				}
-				sc.rawTrack.lexer.push(b, uint32(i), sc.rawTrack.grammar)
+				if sc.rawTrack.fieldLex.only == 0 || sc.rawTrack.fieldLex.state == fieldPrefix {
+					sc.rawTrack.lexer.push(b, uint32(i), sc.rawTrack.grammar)
+				}
 			}
-			if sc.layout.enabled != 0 {
-				sc.layout.push(i, b)
+			if sc.rawTrack.layout.enabled != 0 {
+				sc.rawTrack.layout.push(i, b)
 			}
 			if sc.content.enabled != 0 {
 				sc.content.push(b)
@@ -2990,7 +3017,7 @@ func (p *Program) scanStream(data []byte, initCtx ContextFlag, opts StreamOption
 		// The legacy database has no per-track chain events. Do not
 		// expose a prior scan as the result of an unsupported operation.
 		if sc != nil {
-			sc.layout.enabled = 0
+			sc.clearLayouts()
 			sc.rawTrack.lexer.limit = 0
 			sc.rawTrack.positions.reset(false)
 			sc.decTrack.positions.reset(false)
@@ -3070,6 +3097,7 @@ func (p *Program) scanStreamBatch(inputs [][]byte, initCtx ContextFlag, opts Str
 			sc := bSc[k]
 			lv := &bLV[k]
 			newI := p.unmarshalC99RawOut(sc, 0, opts, lv, bProdM[k])
+			lv.batchStarted = true
 			p.finishRawAndDecodeStage(bData[k], newI, initCtx, opts, sc, lv)
 			if opts.EnableInlineDecode && sc.Stats.HasDecoded && lv.decTrackCur < sc.Stats.NormLen &&
 				sc.decTrack.curMachine == MachineMain && len(sc.decTrack.runners) <= 128 &&
@@ -3119,14 +3147,12 @@ func (sc *Scratch) resetStats(bytesTotal int, opts StreamOptions) {
 	st.QueryPlusDecoded = false
 	st.SyntaxWindow = SyntaxWindow{}
 	if sc.statsDirtyMorph {
-		for w := 0; w < 4; w++ {
-			base := w << 6
-			for m := st.RawByteMask[w]; m != 0; {
-				bit := bits.TrailingZeros64(m)
-				m &= m - 1
-				st.Freq[base|bit] = 0
+		for w, m := range st.RawByteMask {
+			for ; m != 0; m &= m - 1 {
+				b := uint8(w<<6 | bits.TrailingZeros64(m))
+				st.Freq[b] = 0
 				// Keep full-width counts available through the lane callback.
-				sc.rawFreq[base|bit] = 0
+				sc.rawFreq[b] = 0
 			}
 		}
 		if !opts.CollectMorphology || bytesTotal == 0 {
@@ -3175,6 +3201,7 @@ func (sc *Scratch) resetStats(bytesTotal int, opts StreamOptions) {
 		st.URLEncBytes = 0
 		st.HTMLEntCount = 0
 		st.HexUniEsc = 0
+		st.JSONASCIIEscapes, st.HTMLNumericASCII = 0, 0
 		st.EvasionUnicodeHits = 0
 		st.BidiMarkHits = 0
 		st.LatinFoldHits = 0

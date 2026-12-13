@@ -15,17 +15,20 @@ type SQLSyntax struct {
 	Projections, Aliases, Casts, TypedCalls, PrefixClauses, BrokenScopes       uint16
 	Longest                                                                    uint32
 	Positions, Anchors                                                         SyntaxPositions
+	Bindings                                                                   SQLBindings
 }
 
 // Save the containing operand and comparison while reducing a nested
 // expression. All offsets are in this one field, in this one track.
 type sqlFrame struct {
-	start, clauseAt, statementAt, termAt, exprAt, left, comparisonAt  uint32
-	kind                                                              SyntaxRole
-	clause, previous                                                  byte
-	hasOperand, expect, compared, hasTerm, hasExpr, statement, linked bool
-	alias, casting                                                    bool
-	sourceAt, sourceEnd                                               uint32
+	start, clauseAt, statementAt, termAt, exprAt, left, comparisonAt uint32
+	kind                                                             SyntaxRole
+	clause, previous, statement                                      byte
+	hasOperand, expect, compared, hasTerm, hasExpr, linked           bool
+	alias, casting                                                   bool
+	function, facts                                                  byte
+	nested, literalLeft                                              bool
+	sourceAt, sourceEnd                                              uint32
 }
 
 type sqlParser struct {
@@ -38,6 +41,8 @@ type sqlParser struct {
 	run                       uint32
 	role                      SyntaxRole
 	callClass                 byte
+	callRole, sigil           byte
+	sigEnd                    uint32
 }
 
 const (
@@ -107,6 +112,10 @@ func (p *sqlParser) emit(s *SyntaxState, role SyntaxRole, a, b uint32) {
 func (p *sqlParser) closeTerm(s *SyntaxState) {
 	if p.compared && !p.expect {
 		s.out.SQL.Comparisons++
+		p.compareOperands(&s.out.SQL.Bindings)
+		if p.literalLeft && p.role == RoleLiteral {
+			s.out.SQL.Bindings.LiteralComparisons++
+		}
 		s.out.SQL.Status |= SyntaxComplete
 		p.emit(s, RoleExpression, p.comparisonAt, p.end)
 		p.linked = true
@@ -127,6 +136,7 @@ func (p *sqlParser) closeTerm(s *SyntaxState) {
 		}
 	}
 	p.hasTerm = false
+	p.facts &^= sqlTermFacts
 }
 
 func (p *sqlParser) closeClause(s *SyntaxState) {
@@ -177,7 +187,7 @@ func (p *sqlParser) closeSource(s *SyntaxState) {
 func (p *sqlParser) closeStatement(s *SyntaxState) {
 	p.closeClause(s)
 	p.closeSource(s)
-	if p.statement && p.previous != 0 && !p.expect {
+	if p.statement != 0 && p.previous != 0 && !p.expect {
 		p.emit(s, RoleStatement, p.statementAt, p.end)
 		s.out.SQL.Statements++
 	}
@@ -197,6 +207,7 @@ func (p *sqlParser) lex(s *SyntaxState, role SyntaxRole, start, end uint32) {
 	}
 	p.role, p.end = role, end
 	p.callClass = 0
+	p.callRole = 0
 	v.Longest = max(v.Longest, end-p.run)
 }
 
@@ -215,6 +226,9 @@ func (p *sqlParser) accept(start uint32) {
 
 func (p *sqlParser) operand(s *SyntaxState, role SyntaxRole, start, end uint32) {
 	v := &s.out.SQL
+	if p.compared && !p.expect {
+		p.literalLeft = false
+	}
 	if p.alias {
 		if role == RoleIdentifier {
 			if p.casting {
@@ -234,6 +248,9 @@ func (p *sqlParser) operand(s *SyntaxState, role SyntaxRole, start, end uint32) 
 	if p.role == RoleMember && role == RoleIdentifier {
 		at = p.left
 		v.QualifiedNames++
+		if p.clause == sqlSource || p.clause == sqlJoin {
+			v.Bindings.QualifiedSources++
+		}
 		p.emit(s, RoleMember, at, end)
 	}
 	p.accept(at)
@@ -262,6 +279,9 @@ func (p *sqlParser) flushQuote(s *SyntaxState) {
 func (p *sqlParser) operator(s *SyntaxState, t syntaxToken, comparison bool) {
 	v := &s.out.SQL
 	v.Operators++
+	if !comparison {
+		p.literalLeft = false
+	}
 	switch p.role {
 	case RoleIdentifier, RoleLiteral, RoleParameter, RoleCall, RoleExpression:
 		if comparison {
@@ -270,6 +290,7 @@ func (p *sqlParser) operator(s *SyntaxState, t syntaxToken, comparison bool) {
 			}
 			p.comparisonAt = p.left
 			p.compared = true
+			p.literalLeft = p.role == RoleLiteral && p.hasTerm && p.left == p.termAt
 		}
 		p.expect = true
 	default:
@@ -332,6 +353,9 @@ func (p *sqlParser) step(s *SyntaxState, t syntaxToken) {
 			}
 		}
 	}
+	if c == '@' || p.sigil != 0 {
+		p.variable(&v.Bindings, t)
+	}
 	if x := p.pending; x.key != 0 {
 		p.pending = syntaxToken{}
 		if x.to == t.from {
@@ -381,17 +405,18 @@ func (p *sqlParser) step(s *SyntaxState, t syntaxToken) {
 		}
 		kind, start := RoleExpression, t.from
 		cast := p.callClass == sqlCast
-		if p.role == RoleIdentifier || cast {
+		if p.role == RoleIdentifier || cast || p.role == RoleKeyword && p.callRole == sqlSliceFn {
 			kind, start = RoleCall, p.left
 			if p.callClass != 0 {
 				v.TypedCalls++
 			}
 		}
+		function := p.callRole
 		p.lex(s, RoleDelimiter, t.from, t.to)
 		s.sqlStack[p.depth] = p.sqlFrame
 		p.depth++
 		v.Depth = max(v.Depth, p.depth)
-		p.sqlFrame = sqlFrame{kind: kind, start: start, casting: cast}
+		p.sqlFrame = sqlFrame{kind: kind, start: start, casting: cast, function: function}
 		return
 	case ')':
 		if p.depth == 0 {
@@ -406,11 +431,17 @@ func (p *sqlParser) step(s *SyntaxState, t syntaxToken) {
 		}
 		start, kind := p.start, p.kind
 		valid := !p.expect && (p.hasOperand || kind == RoleCall)
+		if valid && kind == RoleCall {
+			p.closeCall(&v.Bindings)
+		}
+		facts, nested := p.resultFacts(), p.nested || kind == RoleCall
 		p.closeStatement(s)
 		p.lex(s, RoleDelimiter, t.from, t.to)
 		p.depth--
 		p.sqlFrame = s.sqlStack[p.depth]
 		if valid {
+			p.facts |= facts
+			p.nested = p.nested || nested
 			p.accept(start)
 			v.Groups++
 			if kind == RoleCall {
@@ -458,13 +489,15 @@ func (p *sqlParser) step(s *SyntaxState, t syntaxToken) {
 		p.expect, p.compared = false, false
 		return
 	}
-	kind := sqlWords[t.folded()]
+	word := t.folded()
+	kind := sqlWords[word]
 	if p.role == RoleMember {
 		kind = 0
 	}
 	switch kind {
 	case 0:
 		p.operand(s, RoleIdentifier, t.from, t.to)
+		p.callRole = sqlRoles[word]
 	case sqlFunction, sqlCast:
 		if kind == sqlCast {
 			p.accept(t.from)
@@ -474,6 +507,7 @@ func (p *sqlParser) step(s *SyntaxState, t syntaxToken) {
 			p.operand(s, RoleIdentifier, t.from, t.to)
 		}
 		p.callClass = kind
+		p.callRole = sqlRoles[word]
 	case sqlLiteral:
 		p.operand(s, RoleLiteral, t.from, t.to)
 	case sqlLogical:
@@ -487,8 +521,22 @@ func (p *sqlParser) step(s *SyntaxState, t syntaxToken) {
 		p.operator(s, t, true)
 	default:
 		if kind != sqlModifier {
-			if kind == sqlSelect {
+			switch kind {
+			case sqlSelect:
 				v.Projections++
+				if p.depth > 0 {
+					v.Bindings.Subqueries++
+				}
+			case sqlMutation:
+				v.Bindings.Mutations++
+			case sqlCombine:
+				v.Bindings.Sets++
+			case sqlSource:
+				if t.word("into") {
+					v.Bindings.Targets++
+				} else {
+					v.Bindings.Sources++
+				}
 			}
 			if v.Positions.Count == 0 && (kind == sqlSelect || kind == sqlMutation || kind == sqlSource || kind == sqlPredicate || kind == sqlJoin) {
 				v.PrefixClauses++
@@ -497,8 +545,8 @@ func (p *sqlParser) step(s *SyntaxState, t syntaxToken) {
 			if kind == sqlCombine || kind == sqlMutation || kind == sqlSource || kind == sqlSelect {
 				p.closeSource(s)
 			}
-			if !p.statement && (kind == sqlSelect || kind == sqlMutation) {
-				p.statementAt, p.statement = t.from, true
+			if p.statement == 0 && (kind == sqlSelect || kind == sqlMutation) {
+				p.statementAt, p.statement = t.from, kind
 			}
 			p.clause, p.clauseAt = kind, t.from
 			p.hasOperand = kind == sqlCombine
@@ -509,6 +557,10 @@ func (p *sqlParser) step(s *SyntaxState, t syntaxToken) {
 		}
 		v.Keywords++
 		p.lex(s, RoleKeyword, t.from, t.to)
+		if kind == sqlModifier && (t.word("left") || t.word("right")) {
+			p.left = t.from
+			p.callRole = sqlSliceFn
+		}
 	}
 }
 

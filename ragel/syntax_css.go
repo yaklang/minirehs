@@ -240,6 +240,9 @@ func (p *styleParser) step(s *SyntaxState, t syntaxToken) {
 		p.emit(s, RoleDelimiter, t.from, t.to)
 		if frame.from < frame.open {
 			v.Functions++
+			if p.embedded {
+				s.markup.addCall(s, frame.from, frame.open, t.to, p.depth)
+			}
 			p.emit(s, RoleArguments, frame.open, t.to)
 			p.emit(s, RoleCall, frame.from, t.to)
 		}

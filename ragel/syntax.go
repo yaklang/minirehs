@@ -14,6 +14,9 @@ const (
 	SyntaxXML
 	SyntaxJSON
 	SyntaxPromQL
+	// SyntaxTokens selects the shared lexer alone. SyntaxAll selects
+	// every grammar. Both can feed the same token reducer.
+	SyntaxTokens
 	SyntaxAll = SyntaxSQL | SyntaxHTML | SyntaxJavaScript | SyntaxCSS | SyntaxXML | SyntaxJSON | SyntaxPromQL
 )
 
@@ -37,7 +40,7 @@ const (
 var errSyntaxLimits = errors.New("ragel: invalid syntax languages or budget")
 
 func (o SyntaxOptions) limits() (SyntaxOptions, error) {
-	if o.Languages&^SyntaxAll != 0 || o.Field > FieldPercentBase64 || o.MaxBytes < 0 || o.MaxTokens < 0 || o.MaxDepth < 0 || o.MaxBytes > MaxSyntaxBytes || o.MaxTokens > MaxSyntaxTokens || o.MaxDepth > MaxSyntaxDepth {
+	if o.Languages&^SyntaxAll != 0 && o.Languages != SyntaxTokens || o.Field > FieldPercentBase64 || o.MaxBytes < 0 || o.MaxTokens < 0 || o.MaxDepth < 0 || o.MaxBytes > MaxSyntaxBytes || o.MaxTokens > MaxSyntaxTokens || o.MaxDepth > MaxSyntaxDepth {
 		return SyntaxOptions{}, errSyntaxLimits
 	}
 	if o.MaxBytes == 0 {
@@ -149,8 +152,9 @@ type SyntaxSummary struct {
 	// roles and counts remain available for downstream projection.
 	Alternatives SyntaxLanguage
 	Depth        uint8
-	Events       uint32
 	Retained     uint8
+	Events       uint32
+	Tabs         uint32 // horizontal tabs within the byte budget, zero on token exhaustion
 	Evidence     [MaxSyntaxEvidence]SyntaxEvent
 	Roles        [SyntaxRoles]uint32
 	Positions    SyntaxPositions
@@ -161,28 +165,34 @@ type SyntaxSummary struct {
 	CSS          CSSSyntax
 	JSON         JSONSyntax
 	PromQL       PromQLSyntax
+	Request      RequestHint
 }
 
 type SyntaxState struct {
-	opts        SyntaxOptions
-	field       *syntaxFieldState
-	observe     func(SyntaxEvent)
-	lex         syntaxLexer
-	bytes       uint64
-	done        bool
-	out         SyntaxSummary
-	previous    [7]SyntaxEvent
-	metrics     metricParser
-	sql         sqlParser
-	markup      markupParser
-	js          scriptParser
-	css         styleParser
-	json        jsonParser
-	containers  [MaxSyntaxDepth]jsonLevel
-	elements    [MaxSyntaxDepth]markupFrame
-	scriptStack [MaxSyntaxDepth]scriptFrame
-	styleStack  [MaxSyntaxDepth]styleFrame
-	sqlStack    [MaxSyntaxDepth]sqlFrame
+	opts                  SyntaxOptions
+	field                 *syntaxFieldState
+	observe               func(SyntaxEvent)
+	reduce                TokenReducer
+	registers             TokenRegisters
+	lex                   syntaxLexer
+	bytes                 uint64
+	done                  bool
+	fieldOnly             bool
+	upperHead, terminated bool
+	request               requestPrefix
+	out                   SyntaxSummary
+	previous              [7]SyntaxEvent
+	metrics               metricParser
+	sql                   sqlParser
+	markup                markupParser
+	js                    scriptParser
+	css                   styleParser
+	json                  jsonParser
+	containers            [MaxSyntaxDepth]jsonLevel
+	elements              [MaxSyntaxDepth]markupFrame
+	scriptStack           [MaxSyntaxDepth]scriptFrame
+	styleStack            [MaxSyntaxDepth]styleFrame
+	sqlStack              [MaxSyntaxDepth]sqlFrame
 }
 
 // NewSyntaxState creates an independent, chunkable observer for one
@@ -203,9 +213,18 @@ func (s *SyntaxState) Reset() {
 	// A push initializes its entire stack entry. No level is reachable
 	// after the parser's depth is reset, so do not clear dormant stacks.
 	s.lex = syntaxLexer{limit: uint32(s.opts.MaxBytes)}
+	if s.reduce != nil {
+		s.registers = TokenRegisters{}
+	}
 	s.prepareField()
 	s.bytes, s.done = 0, false
+	s.upperHead, s.terminated = false, false
+	s.request = requestPrefix{}
 	s.out = SyntaxSummary{}
+	s.resetParsers()
+}
+
+func (s *SyntaxState) resetParsers() {
 	s.previous = [7]SyntaxEvent{}
 	s.metrics = metricParser{}
 	s.sql = sqlParser{}
@@ -225,6 +244,17 @@ func (s *SyntaxState) token(t syntaxToken) {
 	}
 	v.Tokens++
 	v.Processed = t.to
+	if v.Tokens == 1 {
+		s.upperHead = SyntaxToken(t).UpperIdentifier()
+		if s.opts.Languages == SyntaxAll {
+			s.request.start(t)
+		}
+	} else if s.request.state == reqBody {
+		s.startRequestBody(t)
+	}
+	if t.key != '\r' && t.key != '\n' {
+		s.terminated = t.key == ';'
+	}
 	switch {
 	case t.name():
 		v.Words++
@@ -236,7 +266,15 @@ func (s *SyntaxState) token(t syntaxToken) {
 		v.Separators++
 	}
 	v.Positions.add(t.from, t.to)
-	s.consume(t)
+	if s.reduce != nil {
+		s.reduce(&s.registers, SyntaxToken(t))
+	}
+	if s.opts.Languages != SyntaxTokens {
+		s.consume(t)
+		if s.request.state != 0 && v.Tokens > 1 && s.request.advance(t) {
+			s.closeRequestHead(t.to)
+		}
+	}
 }
 
 func (s *SyntaxState) finish(l *syntaxLexer, n uint64, partial bool) *SyntaxSummary {
@@ -257,9 +295,14 @@ func (s *SyntaxState) finish(l *syntaxLexer, n uint64, partial bool) *SyntaxSumm
 	}
 	l.key = 0
 	if !s.full() {
+		v.Tabs = l.tabs
 		v.Processed = min(uint32(min(n, uint64(MaxSyntaxBytes))), l.limit)
 	}
-	s.end()
+	if v.Request.HeadEnd == 0 {
+		s.end()
+	} else {
+		s.endRequest()
+	}
 	return v
 }
 

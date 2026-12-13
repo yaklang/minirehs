@@ -305,6 +305,8 @@ typedef struct {
     int32_t  url_enc_bytes;
     int32_t  html_ent_count;
     int32_t  hex_uni_esc;
+    int32_t  json_ascii_escapes;
+    int32_t  html_numeric_ascii;
     int32_t  evasion_unicode_hits;
     int32_t  bidi_mark_hits;
     int32_t  latin_fold_hits;
@@ -533,7 +535,8 @@ typedef struct {
 typedef struct {
     uint64_t key;
     uint32_t start, limit;
-    uint16_t hint;
+    uint16_t hint, unit;
+    uint32_t tabs;
 } ragel_c_syntax_lexer;
 
 typedef struct {
@@ -542,15 +545,22 @@ typedef struct {
     uint16_t value, high;
     uint8_t mode, state, bits, pad;
     uint32_t units;
+    uint8_t only;
 } ragel_c_field_lexer;
 
 typedef struct {
     uint64_t key;
     uint32_t from, to;
-    uint16_t hint;
+    uint16_t hint, unit;
 } ragel_c_syntax_token;
 
 #define RAGEL_SYNTAX_BATCH 32
+
+// Per-track byte offsets and cumulative digit counts.
+typedef struct {
+    uint8_t offsets[16], digits_before[16];
+    uint8_t digits, count, enabled, pad[5];
+} ragel_c_layout;
 
 // Exact ABI match to Go trackFixed (ptrdata == 0, 8-byte aligned, zero internal padding)
 typedef struct {
@@ -568,6 +578,7 @@ typedef struct {
     ragel_c_positions positions;
     ragel_c_syntax_lexer lexer;
     ragel_c_field_lexer field_lex;
+    ragel_c_layout layout;
 } ragel_c_track_fixed;
 
 // Same layout as contentAccum in content.go. This state survives a
@@ -585,18 +596,11 @@ typedef struct {
     uint8_t rem, prev, quote, escaped, pad[4];
 } ragel_c_content;
 
-// Raw byte offsets and cumulative digit counts. No decoded lane writes here.
-typedef struct {
-    uint8_t offsets[16], digits_before[16];
-    uint8_t digits, count, enabled, pad[5];
-} ragel_c_layout;
-
 // Exact ABI match to Go scratchFixed (ptrdata == 0, zero internal padding)
 typedef struct {
     uint32_t freq256[256];
     uint8_t  win24_freq256[256];
     ragel_c_content content;
-    ragel_c_layout layout;
 } ragel_c_scratch_fixed;
 
 #define RAGEL_MAX_STEP_ACCEPTS 16

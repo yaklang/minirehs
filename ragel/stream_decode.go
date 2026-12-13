@@ -1148,6 +1148,9 @@ func decodeOneStep(
 				h1, h2, h3, h4 := unhexByte(src[2]), unhexByte(src[3]), unhexByte(src[4]), unhexByte(src[5])
 				if h1 == 0 && h2 == 0 && h3 >= 0 && h4 >= 0 {
 					stats.HexUniEsc++
+					if nx == 'u' && h3 >= 2 && (h3<<4|h4) < 127 {
+						stats.JSONASCIIEscapes++
+					}
 					res.consumed = 6
 					res.emitLen = 1
 					res.emit[0] = asciiLowerLUT[byte((h3<<4)|h4)]
@@ -1180,6 +1183,9 @@ func decodeOneStep(
 	if b == '&' && n >= 4 {
 		if dec, adv := decodeHTMLEntity(src); adv > 0 {
 			stats.HTMLEntCount++
+			if src[1] == '#' && src[adv-1] == ';' && dec >= 32 && dec < 127 {
+				stats.HTMLNumericASCII++
+			}
 			if dec < 0x20 && hasLast && isAlphaASCII(lastByte) {
 				res.consumed = adv
 				res.changed = true

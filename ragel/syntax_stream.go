@@ -5,6 +5,12 @@ package ragel
 // A zero configuration disables observation. Storage is local to this
 // scratch and is reused across fields. Configure only between scans.
 func (sc *Scratch) SetSyntax(opts SyntaxOptions) error {
+	return sc.SetSyntaxReducer(opts, nil)
+}
+
+// SetSyntaxReducer also installs a reducer on every enabled track.
+// A call to SetSyntax clears the previous reducer.
+func (sc *Scratch) SetSyntaxReducer(opts SyntaxOptions, reduce TokenReducer) error {
 	o, err := opts.limits()
 	if err != nil {
 		return err
@@ -12,24 +18,32 @@ func (sc *Scratch) SetSyntax(opts SyntaxOptions) error {
 	if sc == nil {
 		return errRegionState
 	}
-	sc.configureSyntax(o)
+	sc.configureSyntax(o, reduce)
 	return nil
 }
 
-func (sc *Scratch) configureSyntax(o SyntaxOptions) {
+func (sc *Scratch) configureSyntax(o SyntaxOptions, reduce TokenReducer) {
+	sc.configurePlan(o, reduce, false)
+}
+
+func (sc *Scratch) configurePlan(o SyntaxOptions, reduce TokenReducer, fieldOnly bool) {
 	if o.Languages == 0 {
 		o.Field = FieldIdentity
+		fieldOnly = false
 	}
-	sc.rawTrack.configureSyntax(o)
+	sc.rawTrack.configureSyntax(o, reduce, fieldOnly)
 	o.Field = FieldIdentity
-	sc.decTrack.configureSyntax(o)
+	if fieldOnly {
+		o.Languages = 0
+	}
+	sc.decTrack.configureSyntax(o, reduce, false)
 	if !o.IncludeBase64 {
 		o.Languages = 0
 	}
-	sc.b64Track.configureSyntax(o)
+	sc.b64Track.configureSyntax(o, reduce, false)
 }
 
-func (tr *trackRuntime) configureSyntax(o SyntaxOptions) {
+func (tr *trackRuntime) configureSyntax(o SyntaxOptions, reduce TokenReducer, fieldOnly bool) {
 	tr.lexer = syntaxLexer{}
 	tr.fieldLex = fieldLexer{}
 	if tr.grammar == nil {
@@ -39,6 +53,14 @@ func (tr *trackRuntime) configureSyntax(o SyntaxOptions) {
 		tr.grammar = new(SyntaxState)
 	}
 	tr.grammar.opts = o
+	tr.grammar.fieldOnly = fieldOnly
+	if o.Languages == 0 {
+		reduce = nil
+	}
+	tr.grammar.reduce = reduce
+	if tr.grammar.field != nil && tr.grammar.field.dst != nil {
+		tr.grammar.field.dst.reduce = nil
+	}
 	tr.grammar.prepareField()
 	tr.grammar.done = false
 }
@@ -49,6 +71,9 @@ func (tr *trackRuntime) beginSyntax() {
 		s.Reset()
 		tr.lexer = s.lex
 		tr.fieldLex = fieldLexer{mode: s.opts.Field}
+		if s.fieldOnly && s.opts.Field != FieldIdentity {
+			tr.fieldLex.only = 1
+		}
 	}
 }
 
@@ -61,7 +86,7 @@ func (sc *Scratch) TrackSyntax(track TrackKind) *SyntaxSummary {
 		return nil
 	}
 	tr := sc.trackPtr(track)
-	if tr == nil || tr.lexer.limit == 0 || tr.grammar == nil || !tr.grammar.done {
+	if tr == nil || tr.lexer.limit == 0 || tr.grammar == nil || !tr.grammar.done || tr.fieldLex.only != 0 {
 		return nil
 	}
 	return &tr.grammar.out
@@ -71,9 +96,13 @@ type regionSyntax struct {
 	opts         SyntaxOptions
 	selectRegion func(index int) bool
 	plan         func(index int) SyntaxOptions
+	tokenPlan    func(index int) (SyntaxOptions, TokenReducer)
+	fieldOnly    bool
 }
 
-func (r *regionSyntax) active() bool { return r.opts.Languages != 0 || r.plan != nil }
+func (r *regionSyntax) active() bool {
+	return r.opts.Languages != 0 || r.plan != nil || r.tokenPlan != nil
+}
 
 // SetSyntax enables the same observer on selected regions. A nil selector
 // observes all fields. The selector runs once per admitted input in its
@@ -91,7 +120,7 @@ func (s *RegionScanner) SetSyntax(opts SyntaxOptions, selector func(int) bool) e
 		if s.syntax.active() {
 			for _, sc := range s.lanes {
 				if sc != nil {
-					sc.configureSyntax(o)
+					sc.configureSyntax(o, nil)
 				}
 			}
 		}
@@ -117,14 +146,51 @@ func (s *RegionScanner) SetSyntaxPlan(plan func(index int) SyntaxOptions) error 
 	return nil
 }
 
+// SetTokenPlan selects a syntax budget and an optional token reducer per
+// region. It replaces SetSyntaxPlan and follows its ordering and lifetime
+// rules. Use SyntaxTokens to collect only lexical relations.
+func (s *RegionScanner) SetTokenPlan(plan func(index int) (SyntaxOptions, TokenReducer)) error {
+	if plan == nil {
+		return s.SetSyntaxPlan(nil)
+	}
+	if s == nil || s.program == nil || s.visit != nil {
+		return errRegionState
+	}
+	s.syntax = regionSyntax{tokenPlan: plan}
+	return nil
+}
+
+// SetFieldTokenPlan runs one grammar and reducer per selected field.
+// For FieldIdentity, use TrackSyntax(TrackRaw) and TrackReduction(TrackRaw).
+// For any field encoding, use FieldSyntax and FieldReduction instead, even
+// if no byte changed. A malformed field yields the same partial projection
+// as SetTokenPlan. The raw, normalized and Base64 lexical scans are unchanged.
+// IncludeBase64 is invalid for this plan. A nil plan disables collection.
+func (s *RegionScanner) SetFieldTokenPlan(plan func(index int) (SyntaxOptions, TokenReducer)) error {
+	if err := s.SetTokenPlan(plan); err != nil {
+		return err
+	}
+	s.syntax.fieldOnly = plan != nil
+	return nil
+}
+
 func (s *RegionScanner) selectSyntax(lanes []*Scratch) error {
 	for i, sc := range lanes {
 		o := s.syntax.opts
-		if plan := s.syntax.plan; plan != nil {
+		var reduce TokenReducer
+		if s.syntax.plan != nil || s.syntax.tokenPlan != nil {
+			if s.syntax.tokenPlan != nil {
+				o, reduce = s.syntax.tokenPlan(s.ids[i])
+			} else {
+				o = s.syntax.plan(s.ids[i])
+			}
 			var err error
-			o, err = plan(s.ids[i]).limits()
+			o, err = o.limits()
 			if err != nil {
 				return err
+			}
+			if s.syntax.fieldOnly && o.IncludeBase64 {
+				return errSyntaxLimits
 			}
 		} else if selectRegion := s.syntax.selectRegion; selectRegion != nil && !selectRegion(s.ids[i]) {
 			o.Languages = 0
@@ -133,10 +199,10 @@ func (s *RegionScanner) selectSyntax(lanes []*Scratch) error {
 			if sc.rawTrack.grammar == nil || sc.rawTrack.grammar.opts.Languages == 0 {
 				continue
 			}
-		} else if st := sc.rawTrack.grammar; st != nil && st.opts == o {
+		} else if st := sc.rawTrack.grammar; st != nil && st.opts == o && st.fieldOnly == s.syntax.fieldOnly && reduce == nil && st.reduce == nil {
 			continue
 		}
-		sc.configureSyntax(o)
+		sc.configurePlan(o, reduce, s.syntax.fieldOnly)
 	}
 	return nil
 }
