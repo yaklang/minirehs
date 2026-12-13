@@ -2163,7 +2163,7 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
     }
 
     int32_t *restrict norm_raw_from = norm_span;
-    int32_t *restrict norm_raw_to = (norm_span != NULL) ? (norm_span + sd->norm_cap) : NULL;
+    int32_t *restrict norm_raw_to = (norm_span != NULL) ? (norm_span + sd->norm_stride) : NULL;
 
     int32_t i = st->pos;
     const int32_t scan_limit = st->scan_limit;

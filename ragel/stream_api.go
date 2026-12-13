@@ -1373,8 +1373,14 @@ func (sc *Scratch) NormRawRange(from, to int) (rawFrom, rawTo int) {
 	if to > sc.Stats.NormLen {
 		to = sc.Stats.NormLen
 	}
-	rf := int(sc.normRawFrom[from])
-	rt := int(sc.normRawTo[to-1])
+	var rf, rt int
+	if len(sc.normBuf) > denseNormLimit {
+		rf = int(normEndpoint(sc.normRawFrom, from))
+		rt = int(normEndpoint(sc.normRawTo, to-1))
+	} else {
+		rf = int(sc.normRawFrom[from])
+		rt = int(sc.normRawTo[to-1])
+	}
 	if rt < rf {
 		rt = rf
 	}

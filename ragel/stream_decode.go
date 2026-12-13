@@ -1786,8 +1786,13 @@ func (sd *streamDecoder) pushNormByte(b byte, rf, rt int32, normBuf []byte, norm
 	}
 	idx := sd.normOut
 	normBuf[idx] = b
-	normRawFrom[idx] = rf
-	normRawTo[idx] = rt
+	if len(normBuf) > denseNormLimit {
+		putNormEndpoint(normRawFrom, len(normBuf), idx, rf)
+		putNormEndpoint(normRawTo, len(normBuf), idx, rt)
+	} else {
+		normRawFrom[idx] = rf
+		normRawTo[idx] = rt
+	}
 	accumNormByteStats(b, idx, sd, stats)
 	sd.normOut = idx + 1
 	stats.NormLen = sd.normOut
@@ -1910,8 +1915,15 @@ func (sd *streamDecoder) drainQ1(atEOF bool, normBuf []byte, normRawFrom, normRa
 				rem = avail
 			}
 			copy(normBuf[sd.normOut:sd.normOut+rem], sd.q2.data[sd.q2.head:sd.q2.head+rem])
-			copy(normRawFrom[sd.normOut:sd.normOut+rem], sd.q2.rawFrom[sd.q2.head:sd.q2.head+rem])
-			copy(normRawTo[sd.normOut:sd.normOut+rem], sd.q2.rawTo[sd.q2.head:sd.q2.head+rem])
+			if len(normBuf) > denseNormLimit {
+				for k := 0; k < rem; k++ {
+					putNormEndpoint(normRawFrom, len(normBuf), sd.normOut+k, sd.q2.rawFrom[sd.q2.head+k])
+					putNormEndpoint(normRawTo, len(normBuf), sd.normOut+k, sd.q2.rawTo[sd.q2.head+k])
+				}
+			} else {
+				copy(normRawFrom[sd.normOut:sd.normOut+rem], sd.q2.rawFrom[sd.q2.head:sd.q2.head+rem])
+				copy(normRawTo[sd.normOut:sd.normOut+rem], sd.q2.rawTo[sd.q2.head:sd.q2.head+rem])
+			}
 			for k := 0; k < rem; k++ {
 				idx := sd.normOut + k
 				accumNormByteStats(normBuf[idx], idx, sd, stats)

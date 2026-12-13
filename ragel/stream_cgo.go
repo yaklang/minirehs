@@ -702,6 +702,7 @@ func (p *Program) initC99Decoder(sc *Scratch, decLimit, decCap int, literalPlus 
 	sd.s0_next_idx = 0
 	sd.dec_limit = C.int32_t(decLimit)
 	sd.norm_cap = C.int32_t(decCap)
+	sd.norm_stride = C.int32_t(len(sc.normRawFrom))
 	sd.norm_out = 0
 	sd.url_enc_bytes = 0
 	sd.html_ent_count = 0

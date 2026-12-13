@@ -1036,6 +1036,36 @@ static inline void sd_accum_norm_byte_stats(ragel_c_sd_state *sd, uint8_t b, int
     sd->norm_overlong_leads += (b & 0xfe) == 0xc0;
 }
 
+/* Compact monotone endpoints. The layout and bounded spill proof are in
+ * norm_offsets.go. Shift unsigned words so both backends agree on all CPUs. */
+static inline void sd_put_endpoint(int32_t *table, int32_t limit, int32_t i, int32_t v) {
+    int32_t *block = table + 5 * (i >> 4);
+    int32_t j = i & 15;
+    if (j == 0) block[0] = v;
+    int32_t base = block[0];
+    if (RAGEL_SD_UNLIKELY(base < 0)) {
+        table[(~base) + j] = v;
+        return;
+    }
+    uint32_t delta = (uint32_t)v - (uint32_t)base;
+    if (RAGEL_SD_UNLIKELY(delta >= 256)) {
+        /* Every endpoint is derived from consumed raw bytes, never a
+         * decoded length. Bound the bucket address before writing to Go. */
+        if (v < 256 || v > limit) return;
+        int32_t spill = 5 * (((limit - 1) >> 4) + 1) + 16 * ((v >> 8) - 1);
+        for (int32_t k = 0; k < j; ++k) {
+            uint32_t word = (uint32_t)block[1 + (k >> 2)];
+            table[spill + k] = base + (int32_t)((word >> (8 * (k & 3))) & 255u);
+        }
+        block[0] = ~spill;
+        table[spill + j] = v;
+        return;
+    }
+    int32_t *word = block + 1 + (j >> 2);
+    if (!(j & 3)) *word = (int32_t)delta;
+    else *word = (int32_t)((uint32_t)*word | (delta << (8 * (j & 3))));
+}
+
 static inline void sd_push_norm_byte(
     ragel_c_sd_state *sd, uint8_t b, int32_t rf, int32_t rt,
     uint8_t *norm_buf, int32_t *norm_raw_from, int32_t *norm_raw_to
@@ -1043,8 +1073,13 @@ static inline void sd_push_norm_byte(
     if (sd->norm_out >= sd->norm_cap) return;
     int32_t idx = sd->norm_out;
     norm_buf[idx] = b;
-    norm_raw_from[idx] = rf;
-    norm_raw_to[idx] = rt;
+    if (RAGEL_SD_UNLIKELY(sd->norm_stride != sd->norm_cap)) {
+        sd_put_endpoint(norm_raw_from, sd->norm_cap, idx, rf);
+        sd_put_endpoint(norm_raw_to, sd->norm_cap, idx, rt);
+    } else {
+        norm_raw_from[idx] = rf;
+        norm_raw_to[idx] = rt;
+    }
     sd_accum_norm_byte_stats(sd, b, idx);
     sd->norm_out = idx + 1;
 }
@@ -1161,8 +1196,15 @@ static inline void sd_finish_stable(
     if (n > sd->norm_cap) n = sd->norm_cap;
     if (n <= 0) return;
     memcpy(buf, data + *head, (size_t)n);
-    memcpy(from, rf + *head, (size_t)n * sizeof(int32_t));
-    memcpy(to, rt + *head, (size_t)n * sizeof(int32_t));
+    if (RAGEL_SD_UNLIKELY(sd->norm_stride != sd->norm_cap)) {
+        for (int32_t i = 0; i < n; ++i) {
+            sd_put_endpoint(from, sd->norm_cap, i, rf[*head + i]);
+            sd_put_endpoint(to, sd->norm_cap, i, rt[*head + i]);
+        }
+    } else {
+        memcpy(from, rf + *head, (size_t)n * sizeof(int32_t));
+        memcpy(to, rt + *head, (size_t)n * sizeof(int32_t));
+    }
     for (int32_t i = 0; i < n; ++i) sd_accum_norm_byte_stats(sd, buf[i], i);
     sd->norm_out = n;
     *head += n;

@@ -311,6 +311,7 @@ typedef struct {
     int32_t  comment_hits;
     int32_t  null_bytes;
     int32_t  nested_layers;
+    int32_t  norm_stride;   /* words per endpoint table supplied by Go */
 
     // Decoded 12-d sketch accumulator
     int32_t  dec_sk_cnt;

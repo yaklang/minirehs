@@ -2268,14 +2268,17 @@ func (p *Program) collectAllMatchesStream(data []byte, sc *Scratch) {
 // ==================== Program.ScanStream & ScanStreamBatch Engine ====================
 
 func ensureStreamDecodeBufs(sc *Scratch, decCap int) {
-	if cap(sc.normBuf) < decCap || cap(sc.normSpan) < 2*decCap {
+	if cap(sc.normBuf) < decCap {
 		sc.normBuf = make([]byte, decCap)
-		sc.normSpan = make([]int32, 2*decCap)
+	}
+	words := normEndpointWords(decCap)
+	if cap(sc.normSpan) < 2*words {
+		sc.normSpan = make([]int32, 2*max(words, min(denseNormLimit, decCap)))
 	}
 	sc.normBuf = sc.normBuf[:decCap]
-	sc.normSpan = sc.normSpan[:2*decCap]
-	sc.normRawFrom = sc.normSpan[:decCap]
-	sc.normRawTo = sc.normSpan[decCap : 2*decCap]
+	sc.normSpan = sc.normSpan[:2*words]
+	sc.normRawFrom = sc.normSpan[:words:words]
+	sc.normRawTo = sc.normSpan[words : 2*words]
 }
 
 var (
@@ -2285,6 +2288,11 @@ var (
 )
 
 func (p *Program) stepTrackSlice(sc *Scratch, tr *trackRuntime, trackKind TrackKind, raw, trackBuf []byte, cur, limit int) int {
+	// The C decoder can hand off a prefix before finishC99Decoder publishes
+	// its final statistics. Callbacks already need NormRawRange on it.
+	if trackKind == TrackDecoded {
+		sc.Stats.NormLen = len(trackBuf)
+	}
 	useC99 := p.hasC99Fast() && limit-cur >= c99MinChunk && len(trackBuf) <= 0x7fffffff
 	skipUntil := cur
 	for cur < limit {
@@ -2372,7 +2380,10 @@ func (p *Program) prepareScanStream(data []byte, initCtx ContextFlag, opts Strea
 		// the space. Keep a nonempty buffer for the batch ABI even at EOF.
 		if decCap > DefaultMaxDecodeBytes {
 			size := DefaultMaxDecodeBytes
-			if decLimit > size {
+			if decLimit > 1<<30 {
+				// The next power of two no longer fits the int32 C ABI.
+				size = decLimit
+			} else if decLimit > size {
 				size = 1 << bits.Len(uint(decLimit-1))
 			}
 			decCap = min(decCap, size)
