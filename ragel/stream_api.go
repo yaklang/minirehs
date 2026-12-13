@@ -1463,6 +1463,36 @@ func (sc *Scratch) HasUnfencedFlag(f FlagID) bool {
 	return false
 }
 
+// BuildFlagMask compiles a group of flags of the same program for
+// TrackHasAnyFlag. Repeated and out-of-range IDs have no additional effect.
+func BuildFlagMask(flags ...FlagID) (mask [FlagWords]uint64) {
+	for _, f := range flags {
+		if f < MaxFlags {
+			mask[f>>6] |= uint64(1) << (f & 63)
+		}
+	}
+	return
+}
+
+// TrackHasAnyFlag tests for a match in one track without copying its
+// flags or checking availability separately for each ID. An unavailable
+// track or nil mask never matches.
+func (sc *Scratch) TrackHasAnyFlag(tr TrackKind, mask *[FlagWords]uint64) bool {
+	if sc == nil || mask == nil {
+		return false
+	}
+	t := sc.trackPtr(tr)
+	if t == nil {
+		return false
+	}
+	for j, bits := range mask {
+		if t.flags[j]&bits != 0 {
+			return true
+		}
+	}
+	return false
+}
+
 func (sc *Scratch) TrackHasFlag(tr TrackKind, f FlagID) bool {
 	if int(f) >= MaxFlags {
 		return false
