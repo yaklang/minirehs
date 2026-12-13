@@ -45,6 +45,30 @@ func testReduce(r *TokenRegisters, t SyntaxToken) {
 }
 func testReduceOther(r *TokenRegisters, t SyntaxToken) { r[11]++ }
 
+func TestTokenASCIIName(t *testing.T) {
+	s, _ := NewSyntaxState(SyntaxOptions{Languages: SyntaxTokens}, nil)
+	for _, tc := range []struct {
+		input string
+		ok    bool
+	}{
+		{"x", true}, {"A2", true}, {"Z_total_13", true},
+		{"measure_2026_east", true}, {"4q", false}, {"_name", false},
+		{"9", false}, {"abc月", false}, {"?", false},
+	} {
+		s.SetTokenReducer(func(_ *TokenRegisters, tok SyntaxToken) {
+			if tok.ASCIIName() != tc.ok {
+				t.Errorf("name of %q", tc.input)
+			}
+		})
+		for i := 0; i < len(tc.input); i++ {
+			s.Push([]byte(tc.input[i : i+1]))
+		}
+		if s.Finish().Tokens != 1 {
+			t.Fatal(tc.input)
+		}
+	}
+}
+
 func TestTokenUpperIdentifier(t *testing.T) {
 	s, _ := NewSyntaxState(SyntaxOptions{Languages: SyntaxTokens}, nil)
 	for _, tc := range []struct {

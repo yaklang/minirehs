@@ -182,6 +182,8 @@ func FuzzSyntaxParity(f *testing.F) {
 	defer p.Close()
 	f.Add([]byte(`avg(rate(reads{tag=~"2.."}[25ms])) by (zone)`), uint16(52), uint8(45))
 	for _, sql := range []string{
+		"SELECT avg(price) AS amount, sum(x.units) FROM orders x GROUP BY x.category",
+		"SELECT sum(total) OVER (ORDER BY occurred), count(*) FROM entries",
 		"SELECT x.*, y.id FROM x LEFT JOIN y ON x.id=y.key",
 		"WITH a AS (SELECT 1) SELECT CAST(x AS DECIMAL(10,2)) FROM a",
 		"CREATE TABLE items (id int, name varchar(32)); INSERT INTO items (id) VALUES (5)",
