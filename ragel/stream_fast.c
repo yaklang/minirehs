@@ -2116,17 +2116,23 @@ static inline void content_push(ragel_c_content *a, uint8_t b) {
 // Mirrors layoutAccum.push. Overflow invalidates the entire observation.
 static inline void layout_push(ragel_c_layout *a, int32_t i, uint8_t b) {
     if (i >= UINT8_MAX) {
-        a->enabled = 0;
+        a->limit = 0;
     } else if ((uint8_t)(b - '0') < 10) {
         a->digits++;
     } else if ((uint8_t)((b | 32) - 'a') >= 26) {
         uint8_t k = a->count;
-        if (k == sizeof(a->offsets)) {
-            a->enabled = 0;
+        if (k == a->limit) {
+            a->limit = 0;
             return;
         }
-        a->offsets[k] = (uint8_t)i;
-        a->digits_before[k] = a->digits;
+        if (k < sizeof(a->offsets)) {
+            a->offsets[k] = (uint8_t)i;
+            a->digits_before[k] = a->digits;
+        } else {
+            size_t j = k - sizeof(a->offsets);
+            a->extra_offsets[j] = (uint8_t)i;
+            a->extra_digits[j] = a->digits;
+        }
         a->count = k + 1;
     }
 }
@@ -2151,7 +2157,7 @@ static inline void syntax_push(ragel_c_syntax_lexer *l, uint8_t b, uint32_t i,
             if (i - l->start <= 4) {
                 if (!digit && (unsigned)((b | 32) - 'a') >= 6)
                     l->hint |= BAD_HEX;
-                else if ((uint8_t)l->hint == 'u')
+                else if ((uint8_t)l->hint == 'u' || ((uint8_t)l->hint | 32) == 'x' || l->key == number)
                     l->unit = (uint16_t)((l->unit << 4) | (digit ? b - '0' : (b | 32) - 'a' + 10));
             }
             if (l->key == number) {
@@ -2654,7 +2660,7 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
             if (!tf->field_lex.only || !tf->field_lex.state)
                 syntax_push(&tf->lexer, b, (uint32_t)i, 0, cgo);
         }
-        if ((mode == STREAM_LAYOUT || general) && tf->layout.enabled)
+        if ((mode == STREAM_LAYOUT || general) && tf->layout.limit)
             layout_push(&tf->layout, i, b);
         if (track_only) continue;
 
@@ -2851,12 +2857,12 @@ int32_t ragel_scan_raw_fast(
     if (tf->lexer.limit) return SCAN(STREAM_STRUCTURAL);
     if (!prog->ac_use32) {
         if (st->track_only) {
-            if (tf->layout.enabled) return SCAN(STREAM_GENERAL);
+            if (tf->layout.limit) return SCAN(STREAM_GENERAL);
             return SCAN(STREAM_TRACK);
         }
         if (st->collect_morph && st->has_role_lut && role_lut && st->enable_inline_decode && norm_buf &&
             st->enable_sketch12 && st->enable_b64) {
-            if (tf->layout.enabled) {
+            if (tf->layout.limit) {
                 if (sf->content.enabled) return SCAN(STREAM_GENERAL);
                 return SCAN(STREAM_LAYOUT);
             }

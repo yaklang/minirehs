@@ -16,7 +16,8 @@ type syntaxToken struct {
 	hint, unit uint16
 }
 
-// Keep the first byte, a possible uXXXX code unit and the few prefix
+// Keep the first byte, up to four hex digits after u, x or an
+// initial digit (JSON escapes and numeric references), and prefix
 // facts needed to recognize escapes and numbers inside a mixed word.
 const (
 	hintBadHex uint16 = 1 << (iota + 8)
@@ -87,7 +88,7 @@ func (l *syntaxLexer) push(b byte, i uint32, s *SyntaxState) {
 			if i-l.start <= 4 {
 				if !digit && (b|32)-'a' >= 6 {
 					l.hint |= hintBadHex
-				} else if byte(l.hint) == 'u' {
+				} else if byte(l.hint) == 'u' || byte(l.hint)|32 == 'x' || l.key == lexNumber {
 					x := b - '0'
 					if !digit {
 						x = (b | 32) - 'a' + 10

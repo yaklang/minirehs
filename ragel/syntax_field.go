@@ -194,6 +194,9 @@ func (s *SyntaxState) prepareField() {
 	if !s.fieldOnly && p.dst == nil {
 		p.dst = new(SyntaxState)
 	}
+	if !s.fieldOnly {
+		p.dst.prepareInner(s.opts)
+	}
 	p.decoder = fieldLexer{mode: s.opts.Field}
 	p.view.Summary = nil
 	p.view.Encoding = s.opts.Field
@@ -218,7 +221,14 @@ func (s *SyntaxState) forkField() {
 		return
 	}
 	d := s.field.dst
+	inner := d.inner
 	*d = *s
+	d.inner = inner
+	if s.opts.InnerLanguages != 0 {
+		// The prefix may end inside a string. Keep both child stacks
+		// independent after the first decoding change.
+		*d.inner = *s.inner
+	}
 	d.observe, d.field = nil, nil
 	d.opts.Field = FieldIdentity
 }

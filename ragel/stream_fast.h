@@ -559,7 +559,8 @@ typedef struct {
 // Per-track byte offsets and cumulative digit counts.
 typedef struct {
     uint8_t offsets[16], digits_before[16];
-    uint8_t digits, count, enabled, pad[5];
+    uint8_t digits, count, limit;
+    uint8_t extra_offsets[48], extra_digits[48], pad[5];
 } ragel_c_layout;
 
 // Exact ABI match to Go trackFixed (ptrdata == 0, 8-byte aligned, zero internal padding)

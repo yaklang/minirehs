@@ -24,9 +24,13 @@ const (
 // of 8192 bytes, 1024 tokens and 16 levels per track. The limits affect
 // the optional grammar only, never the program's other matches.
 type SyntaxOptions struct {
-	Languages                     SyntaxLanguage
-	IncludeBase64                 bool
-	Field                         FieldEncoding
+	Languages     SyntaxLanguage
+	IncludeBase64 bool
+	Field         FieldEncoding
+	// InnerLanguages optionally projects local structure inside bounded
+	// container values. See SyntaxState.InnerSyntax. Parent events and
+	// language decisions are unchanged. Zero disables this observer.
+	InnerLanguages                SyntaxLanguage
 	MaxBytes, MaxTokens, MaxDepth int
 }
 
@@ -40,6 +44,9 @@ const (
 var errSyntaxLimits = errors.New("ragel: invalid syntax languages or budget")
 
 func (o SyntaxOptions) limits() (SyntaxOptions, error) {
+	if o.InnerLanguages&^SyntaxAll != 0 || o.InnerLanguages != 0 && (o.Languages == 0 || o.Languages == SyntaxTokens) {
+		return SyntaxOptions{}, errSyntaxLimits
+	}
 	if o.Languages&^SyntaxAll != 0 && o.Languages != SyntaxTokens || o.Field > FieldHTMLReferences || o.MaxBytes < 0 || o.MaxTokens < 0 || o.MaxDepth < 0 || o.MaxBytes > MaxSyntaxBytes || o.MaxTokens > MaxSyntaxTokens || o.MaxDepth > MaxSyntaxDepth {
 		return SyntaxOptions{}, errSyntaxLimits
 	}
@@ -171,6 +178,7 @@ type SyntaxSummary struct {
 type SyntaxState struct {
 	opts                  SyntaxOptions
 	field                 *syntaxFieldState
+	inner                 *innerState
 	observe               func(SyntaxEvent)
 	reduce                TokenReducer
 	registers             TokenRegisters
@@ -204,6 +212,7 @@ func NewSyntaxState(opts SyntaxOptions, observe func(SyntaxEvent)) (*SyntaxState
 		return nil, errSyntaxLimits
 	}
 	s := &SyntaxState{opts: o, observe: observe}
+	s.prepareInner(o)
 	s.Reset()
 	return s, nil
 }
@@ -217,6 +226,9 @@ func (s *SyntaxState) Reset() {
 		s.registers = TokenRegisters{}
 	}
 	s.prepareField()
+	if s.opts.InnerLanguages != 0 {
+		s.inner.reset()
+	}
 	s.bytes, s.done = 0, false
 	s.upperHead, s.terminated = false, false
 	s.request = requestPrefix{}
@@ -270,6 +282,9 @@ func (s *SyntaxState) token(t syntaxToken) {
 		s.reduce(&s.registers, SyntaxToken(t))
 	}
 	if s.opts.Languages != SyntaxTokens {
+		if s.opts.InnerLanguages != 0 {
+			s.inner.observe(s, t)
+		}
 		s.consume(t)
 		if s.request.state != 0 && v.Tokens > 1 && s.request.advance(t) {
 			s.closeRequestHead(t.to)

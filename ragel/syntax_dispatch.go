@@ -68,6 +68,9 @@ func (s *SyntaxState) endEmbedded(lang SyntaxLanguage, end uint32, complete bool
 	}
 }
 func (s *SyntaxState) end() {
+	if s.opts.InnerLanguages != 0 {
+		s.inner.finish(s)
+	}
 	if s.opts.Languages&SyntaxSQL != 0 {
 		s.sql.finish(s)
 	}

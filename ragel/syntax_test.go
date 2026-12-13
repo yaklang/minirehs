@@ -181,6 +181,13 @@ func FuzzSyntaxParity(f *testing.F) {
 	p := syntaxProgram(f)
 	defer p.Close()
 	f.Add([]byte(`avg(rate(reads{tag=~"2.."}[25ms])) by (zone)`), uint16(52), uint8(45))
+	for _, sql := range []string{
+		"SELECT x.*, y.id FROM x LEFT JOIN y ON x.id=y.key",
+		"WITH a AS (SELECT 1) SELECT CAST(x AS DECIMAL(10,2)) FROM a",
+		"CREATE TABLE items (id int, name varchar(32)); INSERT INTO items (id) VALUES (5)",
+	} {
+		f.Add([]byte(sql), uint16(len(sql)+7), uint8(200))
+	}
 	for _, x := range []string{`<p title="a" style="color: teal">Tea &amp; milk</p>`, `{"k":["\u00f1",0.4E+3]}`, `.panel { color: rgb(1,2,3) }`, "const x = `a ${v.get('b')} c`;", `<!-- a --><script>if (x<y) note.say("ok");</script>`, `<n><!-- --><![CDATA[x]]></n>`, `<?xml version="1.0"?><Q k="value"/>`} {
 		f.Add([]byte(x), uint16(len(x)+1), uint8(210))
 	}

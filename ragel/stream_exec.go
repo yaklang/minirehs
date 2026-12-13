@@ -2339,7 +2339,7 @@ func (p *Program) stepTrackSlice(sc *Scratch, tr *trackRuntime, trackKind TrackK
 			}
 		}
 		p.stepTrackByte(sc, tr, trackKind, raw, trackBuf, cur)
-		if tr.layout.enabled != 0 {
+		if tr.layout.limit != 0 {
 			tr.layout.push(cur, trackBuf[cur])
 		}
 		if cur < int(tr.lexer.limit) {
@@ -2388,7 +2388,7 @@ func (p *Program) prepareScanStream(data []byte, initCtx ContextFlag, opts Strea
 	sc.resetStats(n, opts)
 	sc.clearLayouts()
 	if opts.CollectRawLayout && n > 0 && n <= MaxLayoutBytes {
-		sc.rawTrack.layout = layoutAccum{enabled: 1}
+		sc.rawTrack.layout.begin(opts.ExtendedLayout)
 	}
 	sc.content.enabled = 0
 	if opts.ContentMinBytes > 0 && n >= opts.ContentMinBytes && n <= 0x7fffffff {
@@ -2414,10 +2414,10 @@ func (p *Program) prepareScanStream(data []byte, initCtx ContextFlag, opts Strea
 	}
 	if opts.CollectDecodedLayout && decLimit == n && n > 0 {
 		if opts.EnableInlineDecode {
-			sc.decTrack.layout = layoutAccum{enabled: 1}
+			sc.decTrack.layout.begin(opts.ExtendedLayout)
 		}
 		if opts.EnableBase64Peek {
-			sc.b64Track.layout = layoutAccum{enabled: 1}
+			sc.b64Track.layout.begin(opts.ExtendedLayout)
 		}
 	}
 
@@ -2572,7 +2572,7 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 					sc.rawTrack.lexer.push(b, uint32(i), sc.rawTrack.grammar)
 				}
 			}
-			if sc.rawTrack.layout.enabled != 0 {
+			if sc.rawTrack.layout.limit != 0 {
 				sc.rawTrack.layout.push(i, b)
 			}
 			if sc.content.enabled != 0 {

@@ -37,7 +37,7 @@ func checkRawLayout(t testing.TB, raw []byte, got *RawLayout) {
 }
 
 func TestRawLayoutLimits(t *testing.T) {
-	if unsafe.Sizeof(layoutAccum{}) != 40 || (*Scratch)(nil).RawLayout() != nil {
+	if unsafe.Sizeof(layoutAccum{}) != 136 || (*Scratch)(nil).RawLayout() != nil {
 		t.Fatal("unexpected layout state")
 	}
 	p := contentProgram(t)

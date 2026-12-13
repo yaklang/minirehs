@@ -43,6 +43,8 @@ type sqlParser struct {
 	callClass                 byte
 	callRole, sigil           byte
 	sigEnd                    uint32
+	joinAt, beforeJoin        uint32
+	implicitName              bool
 }
 
 const (
@@ -59,6 +61,7 @@ const (
 	sqlLiteral
 	sqlFunction
 	sqlCast
+	sqlWith
 )
 
 // Only words representable by the shared lexer can be table keys.
@@ -127,7 +130,7 @@ func (p *sqlParser) closeTerm(s *SyntaxState) {
 			p.emit(s, RoleTerm, p.termAt, p.end)
 		case p.clause == sqlSource || p.clause == sqlJoin:
 			// A qualified or aliased relation spans all of its names.
-			if p.termAt < p.left || p.role == RoleExpression {
+			if (p.termAt < p.left || p.role == RoleExpression) && !p.target() {
 				p.emit(s, RoleReference, p.termAt, p.end)
 			}
 		case p.kind == RoleCall:
@@ -156,9 +159,15 @@ func (p *sqlParser) closeClause(s *SyntaxState) {
 		}
 		// A source can own subsequent joins, filters and ordering
 		// clauses. Keep one pending span at this scope.
-		if p.clause == sqlSource {
+		switch {
+		case p.clause == sqlMutation && (p.statement == sqlTable || p.statement == sqlView || p.statement == sqlDDL):
+			p.emit(s, RoleDeclaration, p.clauseAt, p.end)
+		case p.target(), p.clause == sqlMutation && (p.statement == sqlInsert || p.statement == sqlUpdate):
+			// The operation owns the target and the following values
+			// or query. Its end is known only at statement close.
+		case p.clause == sqlSource:
 			p.sourceAt, p.sourceEnd = p.clauseAt, p.end
-		} else {
+		default:
 			p.emit(s, RoleClause, p.clauseAt, p.end)
 			if p.sourceEnd != 0 && (p.clause == sqlJoin || p.clause == sqlPredicate || p.clause == sqlList) {
 				p.sourceEnd = p.end
@@ -187,7 +196,21 @@ func (p *sqlParser) closeSource(s *SyntaxState) {
 func (p *sqlParser) closeStatement(s *SyntaxState) {
 	p.closeClause(s)
 	p.closeSource(s)
+	if p.statement == sqlWith {
+		// A finished subquery supplies local evidence, but a WITH clause
+		// ending there still lacks its outer statement. Do not classify a
+		// sentence starting with "with" as a broken query.
+		if p.alias && p.role == RoleExpression {
+			s.out.SQL.Status |= SyntaxPartial
+			s.out.SQL.Recoveries++
+			p.emit(s, RoleRecovery, p.statementAt, p.end)
+		}
+		return
+	}
 	if p.statement != 0 && p.previous != 0 && !p.expect {
+		if p.statement == sqlInsert || p.statement == sqlUpdate {
+			p.emit(s, RoleClause, p.statementAt, p.end)
+		}
 		p.emit(s, RoleStatement, p.statementAt, p.end)
 		s.out.SQL.Statements++
 	}
@@ -208,6 +231,8 @@ func (p *sqlParser) lex(s *SyntaxState, role SyntaxRole, start, end uint32) {
 	p.role, p.end = role, end
 	p.callClass = 0
 	p.callRole = 0
+	p.beforeJoin = 0
+	p.implicitName = false
 	v.Longest = max(v.Longest, end-p.run)
 }
 
@@ -229,6 +254,18 @@ func (p *sqlParser) operand(s *SyntaxState, role SyntaxRole, start, end uint32) 
 	if p.compared && !p.expect {
 		p.literalLeft = false
 	}
+	// In a projection or a source, a name following an operand can
+	// introduce a binding. Keep its lexical span and the containing
+	// term, but don't claim another field read for the binding name.
+	implicit := false
+	if role == RoleIdentifier && p.hasTerm && !p.expect &&
+		(p.clause == sqlSelect || p.clause == sqlSource || p.clause == sqlJoin) {
+		switch p.role {
+		case RoleIdentifier, RoleCall, RoleLiteral, RoleParameter, RoleExpression:
+			implicit = true
+		}
+	}
+	binding := p.alias && !p.casting
 	if p.alias {
 		if role == RoleIdentifier {
 			if p.casting {
@@ -259,9 +296,12 @@ func (p *sqlParser) operand(s *SyntaxState, role SyntaxRole, start, end uint32) 
 		v.Literals++
 	case RoleIdentifier:
 		v.Identifiers++
-		p.emit(s, RoleReference, at, end)
+		if !binding && !implicit && p.statement != sqlWith && p.kind != RoleDeclaration {
+			p.emit(s, RoleReference, at, end)
+		}
 	}
 	p.lex(s, role, start, end)
+	p.implicitName = implicit
 }
 
 func (p *sqlParser) flushQuote(s *SyntaxState) {
@@ -299,6 +339,40 @@ func (p *sqlParser) operator(s *SyntaxState, t syntaxToken, comparison bool) {
 		}
 	}
 	p.lex(s, RoleOperator, t.from, t.to)
+}
+
+// A join modifier may also be a function name. Defer its boundary
+// until JOIN. An intervening token clears the pending start in lex.
+func (p *sqlParser) joinWord(s *SyntaxState, t syntaxToken, kind byte) bool {
+	if !p.hasOperand || p.expect || (p.clause != sqlSource && p.clause != sqlJoin && p.clause != sqlPredicate) {
+		return false
+	}
+	switch {
+	case kind == sqlJoin && p.role == RoleKeyword && p.beforeJoin != 0:
+		// Close the preceding source just before the first modifier.
+		p.end = p.beforeJoin
+		return false
+	case kind == sqlModifier && (t.word("left") || t.word("right") || t.word("inner") || t.word("outer") || t.word("cross")),
+		kind == 0 && (t.word("full") || t.word("natural")):
+		from, end := p.joinAt, p.beforeJoin
+		if p.role != RoleKeyword || end == 0 {
+			from, end = t.from, p.end
+		}
+		s.out.SQL.Keywords++
+		p.lex(s, RoleKeyword, t.from, t.to)
+		p.joinAt, p.beforeJoin = from, end
+		return true
+	case p.clause == sqlJoin && (t.word("on") || t.word("using")):
+		// A join owns its predicate. End the relation now and keep the
+		// outer span through the final condition or USING list.
+		p.closeTerm(s)
+		p.clause = sqlPredicate
+		p.hasOperand, p.hasExpr, p.alias, p.linked = false, false, false, false
+		s.out.SQL.Keywords++
+		p.lex(s, RoleKeyword, t.from, t.to)
+		return true
+	}
+	return false
 }
 
 func (p *sqlParser) step(s *SyntaxState, t syntaxToken) {
@@ -391,9 +465,15 @@ func (p *sqlParser) step(s *SyntaxState, t syntaxToken) {
 		return
 	case '*':
 		if (p.clause == sqlSelect || p.kind == RoleCall) && !p.hasTerm || p.role == RoleMember {
-			p.emit(s, RoleReference, t.from, t.to)
+			start := t.from
+			if p.role == RoleMember {
+				start = p.left
+				v.QualifiedNames++
+			}
+			p.emit(s, RoleReference, start, t.to)
 			v.Operators++
 			p.operand(s, RoleOperator, t.from, t.to)
+			p.left = start
 		} else {
 			p.operator(s, t, false)
 		}
@@ -405,8 +485,15 @@ func (p *sqlParser) step(s *SyntaxState, t syntaxToken) {
 		}
 		kind, start := RoleExpression, t.from
 		cast := p.callClass == sqlCast
-		if p.role == RoleIdentifier || cast || p.role == RoleKeyword && p.callRole == sqlSliceFn {
+		if p.definitionList() {
+			kind = RoleDeclaration
+		} else if p.role == RoleIdentifier || cast || p.role == RoleKeyword && p.callRole == sqlSliceFn {
 			kind, start = RoleCall, p.left
+			if p.implicitName {
+				// An opening parenthesis resolves a possible bare alias
+				// as a callee (for example, a lateral table function).
+				p.emit(s, RoleReference, start, p.end)
+			}
 			if p.callClass != 0 {
 				v.TypedCalls++
 			}
@@ -493,6 +580,8 @@ func (p *sqlParser) step(s *SyntaxState, t syntaxToken) {
 	kind := sqlWords[word]
 	if p.role == RoleMember {
 		kind = 0
+	} else if p.definition(s, t, word) || p.joinWord(s, t, kind) {
+		return
 	}
 	switch kind {
 	case 0:
@@ -523,6 +612,11 @@ func (p *sqlParser) step(s *SyntaxState, t syntaxToken) {
 		if kind != sqlModifier {
 			switch kind {
 			case sqlSelect:
+				// AS introduces a query for a table or view. An unfinished
+				// AS still reports partial until the SELECT actually arrives.
+				if p.clause == sqlMutation && (p.statement == sqlView || p.statement == sqlTable) && p.alias {
+					p.expect, p.alias = false, false
+				}
 				v.Projections++
 				if p.depth > 0 {
 					v.Bindings.Subqueries++
@@ -532,6 +626,12 @@ func (p *sqlParser) step(s *SyntaxState, t syntaxToken) {
 			case sqlCombine:
 				v.Bindings.Sets++
 			case sqlSource:
+				// INSERT INTO and DELETE FROM have no operand between
+				// the two keywords. The following source still needs one.
+				if p.clause == sqlMutation &&
+					(p.statement == sqlInsert && t.word("into") || p.statement == sqlDelete && t.word("from")) {
+					p.hasOperand = true
+				}
 				if t.word("into") {
 					v.Bindings.Targets++
 				} else {
@@ -545,12 +645,24 @@ func (p *sqlParser) step(s *SyntaxState, t syntaxToken) {
 			if kind == sqlCombine || kind == sqlMutation || kind == sqlSource || kind == sqlSelect {
 				p.closeSource(s)
 			}
-			if p.statement == 0 && (kind == sqlSelect || kind == sqlMutation) {
-				p.statementAt, p.statement = t.from, kind
+			if (p.statement == 0 || p.statement == sqlWith) && (kind == sqlSelect || kind == sqlMutation) {
+				if p.statement == 0 {
+					p.statementAt = t.from
+				}
+				p.statement = sqlStatement(kind, t)
+				p.hasExpr = false
+				p.alias = false
 			}
 			p.clause, p.clauseAt = kind, t.from
+			if kind == sqlJoin && p.role == RoleKeyword && p.beforeJoin != 0 {
+				p.clauseAt = p.joinAt
+			}
 			p.hasOperand = kind == sqlCombine
 			p.expect = false
+		} else if t.word("with") && p.role == RoleUnknown && p.statement == 0 && p.clause == 0 {
+			// Retain the prefix in this frame. A contained query has its
+			// own statement start. WITH alone doesn't make a statement.
+			p.statement, p.statementAt = sqlWith, t.from
 		} else if t.word("as") && p.hasOperand && !p.expect {
 			p.alias = true
 			p.expect = true

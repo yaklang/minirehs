@@ -48,6 +48,7 @@ func TestFieldTokenPlan(t *testing.T) {
 		[]byte(base64.StdEncoding.EncodeToString([]byte("select title AS name from catalog"))),
 		[]byte("AS%25%34%31%2520name"), []byte("AS&#x26;&lt;title&gt;"),
 		[]byte("AS%2Q"), []byte(`left\uD801\wrong`), bytes.Repeat([]byte("AS%20token%3B"), 150),
+		[]byte(`{"data":"SELECT id%20FROM%20data"}`), []byte(`<pre>{&quot;item&quot;:true}</pre>`),
 	}
 	for _, engine := range []*Program{p, p.PureGoView()} {
 		reg, err := engine.NewRegionScanner()
@@ -64,6 +65,9 @@ func TestFieldTokenPlan(t *testing.T) {
 			only := pass%3 != 1
 			plan := func(i int) (SyntaxOptions, TokenReducer) {
 				o := SyntaxOptions{Languages: SyntaxAll, Field: FieldEncoding((i + pass/3) % (1 + int(FieldHTMLReferences)))}
+				if i%7 != 1 && pass != 2 {
+					o.InnerLanguages = SyntaxAll
+				}
 				switch i % 7 {
 				case 1:
 					o.Languages = SyntaxTokens
@@ -102,6 +106,13 @@ func TestFieldTokenPlan(t *testing.T) {
 					t.Fatal(err)
 				}
 				checkProjectedLane(t, ref, sc, o, only)
+				a, bInner := ref.FieldInnerSyntax(), sc.FieldInnerSyntax()
+				if (a == nil) != (bInner == nil) || a != nil && *a != *bInner {
+					t.Fatal("field child changed", i, pass)
+				}
+				if only && o.Field != FieldIdentity && sc.InnerSyntax(TrackRaw) != nil {
+					t.Fatal("single-view plan leaked raw child", i, pass)
+				}
 				if pass == 0 && sc.rawTrack.grammar != nil && sc.rawTrack.grammar.field != nil && sc.rawTrack.grammar.field.dst != nil {
 					t.Fatal("unrequested second parser")
 				}

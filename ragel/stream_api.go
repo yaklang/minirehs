@@ -915,6 +915,10 @@ type StreamOptions struct {
 	// CollectDecodedLayout indexes each short decoded track independently.
 	// It does not turn on decoding. See Scratch.TrackLayout.
 	CollectDecodedLayout bool
+	// ExtendedLayout raises the separator limit to MaxRunSeparators on
+	// tracks selected above. Use Scratch.TrackRuns for the wider index.
+	// The existing RawLayout and TrackLayout views keep their short limit.
+	ExtendedLayout bool
 	// CompactLargeOffsets reduces the growth of the offset tables for
 	// long decoded inputs from about 3 to 0.69 bytes per byte of decoder
 	// capacity. The tables retain their high-water mark and enough space
