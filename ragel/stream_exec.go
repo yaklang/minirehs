@@ -2267,11 +2267,17 @@ func (p *Program) collectAllMatchesStream(data []byte, sc *Scratch) {
 
 // ==================== Program.ScanStream & ScanStreamBatch Engine ====================
 
-func ensureStreamDecodeBufs(sc *Scratch, decCap int) {
+func ensureStreamDecodeBufs(sc *Scratch, decCap int, compact bool) {
 	if cap(sc.normBuf) < decCap {
 		sc.normBuf = make([]byte, decCap)
 	}
 	words := normEndpointWords(decCap)
+	// Below the retained capacity for shorter dense lanes there is no
+	// memory saving. Keep the faster random-access representation there.
+	sc.bitmapNorm = compact && words > denseNormLimit
+	if sc.bitmapNorm {
+		words = bitmapEndpointWords(decCap)
+	}
 	if cap(sc.normSpan) < 2*words {
 		sc.normSpan = make([]int32, 2*max(words, min(denseNormLimit, decCap)))
 	}
@@ -2392,7 +2398,7 @@ func (p *Program) prepareScanStream(data []byte, initCtx ContextFlag, opts Strea
 			}
 			decCap = min(decCap, size)
 		}
-		ensureStreamDecodeBufs(sc, decCap)
+		ensureStreamDecodeBufs(sc, decCap, opts.CompactLargeOffsets)
 		if useC99 {
 			p.initC99Decoder(sc, decLimit, decCap, literalPlus)
 		} else {

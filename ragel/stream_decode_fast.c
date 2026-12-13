@@ -1052,9 +1052,33 @@ static inline void sd_accum_norm_byte_stats(ragel_c_sd_state *sd, uint8_t b, int
     sd->norm_overlong_leads += (b & 0xfe) == 0xc0;
 }
 
+/* Append a bit at v+i and a page count. Reuse storage while keeping
+ * prefixes readable across pauses. See norm_offsets.go for the bounds. */
+static inline void sd_put_bitmap_endpoint(int32_t *table, int32_t limit, int32_t stride, int32_t i, int32_t v) {
+    if (RAGEL_SD_UNLIKELY((uint32_t)v > (uint32_t)limit)) return;
+    uint32_t x = (uint32_t)i + (uint32_t)v;
+    int32_t page = (int32_t)(x >> 8);
+    int32_t start = 1 + 9 * page;
+    if (RAGEL_SD_UNLIKELY(i == 0 || table[0] != page)) {
+        int32_t prev = i == 0 ? -1 : table[0];
+        for (int32_t j = prev + 1; j < page; j++) table[1 + 9 * j] = i;
+        memset(table + start + 1, 0, 8 * sizeof(int32_t));
+        table[0] = page;
+    }
+    table[start] = i + 1;
+    int32_t *word = table + start + 1 + ((x >> 5) & 7);
+    *word = (int32_t)((uint32_t)*word | (1u << (x & 31)));
+    if (!(i & 63)) table[stride - 1 - (i >> 6)] = page;
+}
+
 /* Compact monotone endpoints. The layout and bounded spill proof are in
  * norm_offsets.go. Shift unsigned words so both backends agree on all CPUs. */
-static inline void sd_put_endpoint(int32_t *table, int32_t limit, int32_t i, int32_t v) {
+static inline void sd_put_endpoint(int32_t *table, int32_t limit, int32_t stride, int32_t i, int32_t v) {
+    /* Above the dense limit only a bitmap can have this stride. */
+    if (stride < limit / 4) {
+        sd_put_bitmap_endpoint(table, limit, stride, i, v);
+        return;
+    }
     int32_t *block = table + 5 * (i >> 4);
     int32_t j = i & 15;
     if (j == 0) block[0] = v;
@@ -1090,8 +1114,8 @@ static inline void sd_push_norm_byte(
     int32_t idx = sd->norm_out;
     norm_buf[idx] = b;
     if (RAGEL_SD_UNLIKELY(sd->norm_stride != sd->norm_cap)) {
-        sd_put_endpoint(norm_raw_from, sd->norm_cap, idx, rf);
-        sd_put_endpoint(norm_raw_to, sd->norm_cap, idx, rt);
+        sd_put_endpoint(norm_raw_from, sd->norm_cap, sd->norm_stride, idx, rf);
+        sd_put_endpoint(norm_raw_to, sd->norm_cap, sd->norm_stride, idx, rt);
     } else {
         norm_raw_from[idx] = rf;
         norm_raw_to[idx] = rt;
@@ -1214,8 +1238,8 @@ static inline void sd_finish_stable(
     memcpy(buf, data + *head, (size_t)n);
     if (RAGEL_SD_UNLIKELY(sd->norm_stride != sd->norm_cap)) {
         for (int32_t i = 0; i < n; ++i) {
-            sd_put_endpoint(from, sd->norm_cap, i, rf[*head + i]);
-            sd_put_endpoint(to, sd->norm_cap, i, rt[*head + i]);
+            sd_put_endpoint(from, sd->norm_cap, sd->norm_stride, i, rf[*head + i]);
+            sd_put_endpoint(to, sd->norm_cap, sd->norm_stride, i, rt[*head + i]);
         }
     } else {
         memcpy(from, rf + *head, (size_t)n * sizeof(int32_t));

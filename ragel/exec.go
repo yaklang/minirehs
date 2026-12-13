@@ -65,6 +65,7 @@ type Scratch struct {
 	statsDirtyRoles  bool
 	statsDirtyNorm   bool
 	statsDirtySketch bool
+	bitmapNorm       bool
 	longestASCII     int
 }
 

@@ -894,6 +894,12 @@ type StreamOptions struct {
 	// CollectRawLayout indexes the separators of short raw inputs.
 	// See Scratch.RawLayout for the exact bounds and overflow behavior.
 	CollectRawLayout bool
+	// CompactLargeOffsets reduces the growth of the offset tables for
+	// long decoded inputs from about 3 to 0.69 bytes per byte of decoder
+	// capacity. The tables retain their high-water mark and enough space
+	// for shorter lanes. Use this for sparse evidence lookups. Leave it
+	// disabled for frequent per-byte NormRawRange calls.
+	CompactLargeOffsets bool
 }
 
 // StreamStats holds zero-allocation morphology, lexical balance, UTF-8 validity,
@@ -1381,7 +1387,10 @@ func (sc *Scratch) NormRawRange(from, to int) (rawFrom, rawTo int) {
 		to = sc.Stats.NormLen
 	}
 	var rf, rt int
-	if len(sc.normBuf) > denseNormLimit {
+	if sc.bitmapNorm {
+		rf = int(bitmapEndpoint(sc.normRawFrom, from))
+		rt = int(bitmapEndpoint(sc.normRawTo, to-1))
+	} else if len(sc.normBuf) > denseNormLimit {
 		rf = int(normEndpoint(sc.normRawFrom, from))
 		rt = int(normEndpoint(sc.normRawTo, to-1))
 	} else {
