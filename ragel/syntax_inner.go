@@ -91,11 +91,17 @@ type innerState struct {
 }
 
 func (s *SyntaxState) prepareObservers(opts SyntaxOptions) {
+	if opts.Sequence && opts.Languages != 0 && s.sequence == nil {
+		s.sequence = new(sequenceState)
+	}
 	if opts.SQLRelations && opts.Languages&SyntaxSQL != 0 && s.relations == nil {
 		s.relations = new(sqlRelationState)
 	}
 	if opts.XMLContent && opts.Languages == SyntaxXML && s.xmlContent == nil {
 		s.xmlContent = new(xmlContentState)
+	}
+	if opts.HTMLAttributes && opts.Languages&SyntaxHTML != 0 && s.htmlAttributes == nil {
+		s.htmlAttributes = new(htmlAttributeState)
 	}
 	if opts.InnerLanguages == 0 || opts.Languages == 0 {
 		return
@@ -107,6 +113,8 @@ func (s *SyntaxState) prepareObservers(opts SyntaxOptions) {
 	opts.Field, opts.IncludeBase64, opts.XMLAttributes = FieldIdentity, false, false
 	opts.SQLRelations = false
 	opts.XMLContent = false
+	opts.HTMLAttributes = false
+	opts.Sequence = false
 	s.inner.child.opts = opts
 }
 

@@ -38,9 +38,15 @@ type SyntaxOptions struct {
 	// XMLContent records direct text leaves and CDATA sections in an
 	// explicit SyntaxXML track. It does not run a nested grammar.
 	XMLContent bool
+	// HTMLAttributes links valued attributes to their opening tags and
+	// embedded calls. Only the HTML dialect produces these ranges.
+	HTMLAttributes bool
 	// SQLRelations retains bounded operator, operand and scope ranges
 	// for the SQL grammar. It does not apply to InnerLanguages.
-	SQLRelations                  bool
+	SQLRelations bool
+	// Sequence collects token and role transitions on each outer
+	// track. It does not enable any additional grammar.
+	Sequence                      bool
 	MaxBytes, MaxTokens, MaxDepth int
 }
 
@@ -55,6 +61,7 @@ var errSyntaxLimits = errors.New("ragel: invalid syntax languages or budget")
 
 func (o SyntaxOptions) limits() (SyntaxOptions, error) {
 	o.XMLContent = o.XMLContent && o.Languages == SyntaxXML
+	o.HTMLAttributes = o.HTMLAttributes && o.Languages&SyntaxHTML != 0
 	if o.SQLRelations && o.Languages&SyntaxSQL == 0 {
 		return SyntaxOptions{}, errSyntaxLimits
 	}
@@ -195,6 +202,8 @@ type SyntaxState struct {
 	inner                 *innerState
 	relations             *sqlRelationState
 	xmlContent            *xmlContentState
+	htmlAttributes        *htmlAttributeState
+	sequence              *sequenceState
 	observe               func(SyntaxEvent)
 	reduce                TokenReducer
 	registers             TokenRegisters
@@ -249,6 +258,9 @@ func (s *SyntaxState) Reset() {
 	s.upperHead, s.terminated = false, false
 	s.request = requestPrefix{}
 	s.out = SyntaxSummary{}
+	if s.opts.Sequence {
+		*s.sequence = sequenceState{}
+	}
 	s.resetParsers()
 }
 
@@ -260,6 +272,9 @@ func (s *SyntaxState) resetParsers() {
 	}
 	if s.opts.XMLContent {
 		s.xmlContent.out = XMLContentSet{}
+	}
+	if s.opts.HTMLAttributes {
+		s.htmlAttributes.reset()
 	}
 	s.previous = [7]SyntaxEvent{}
 	s.metrics = metricParser{}
@@ -287,6 +302,9 @@ func (s *SyntaxState) token(t syntaxToken) {
 		}
 	} else if s.request.state == reqBody {
 		s.startRequestBody(t)
+	}
+	if s.opts.Sequence {
+		s.sequence.token(t)
 	}
 	if t.key != '\r' && t.key != '\n' {
 		s.terminated = t.key == ';'
@@ -356,6 +374,9 @@ func (s *SyntaxState) event(lang SyntaxLanguage, role SyntaxRole, from, to uint3
 	e := SyntaxEvent{From: from, To: to, Role: role, Language: lang, Depth: depth}
 	v.Events++
 	v.Roles[role]++
+	if s.opts.Sequence {
+		s.sequence.event(e)
+	}
 	structural := structuralRole(role)
 	if structural && role != RoleRecovery {
 		s.relate(e)

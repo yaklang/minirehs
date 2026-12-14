@@ -225,6 +225,9 @@ func (p *markupParser) beginTag(s *SyntaxState, t syntaxToken) {
 
 func (p *markupParser) nameEnd(s *SyntaxState) {
 	p.emit(s, RoleTagName, p.nameFrom, p.last)
+	if s.opts.HTMLAttributes && !p.closing && p.lang(s) == SyntaxHTML {
+		s.htmlAttributes.beginTag(p, &s.out.Markup)
+	}
 	if s.opts.XMLContent && !p.closing && p.depth < MaxSyntaxDepth {
 		s.xmlContent.frames[p.depth] = xmlContentFrame{
 			nameEnd: p.last, recoveries: s.out.Markup.Recoveries, ambiguous: p.opaque || p.tag&lexNumber != 0,
@@ -271,6 +274,9 @@ func (p *markupParser) startValue(s *SyntaxState, t syntaxToken) {
 	v := &s.out.Markup
 	nameEnd := p.valueEnd
 	p.valueFrom, p.valueEnd = t.from, t.from
+	if s.opts.HTMLAttributes && p.lang(s) == SyntaxHTML {
+		s.htmlAttributes.beginValue(p, nameEnd)
+	}
 	p.mode = markBare
 	p.quote = 0
 	p.numeric = false
@@ -306,6 +312,9 @@ func (p *markupParser) valueToken(s *SyntaxState, t syntaxToken) {
 		if p.scheme && t.key == ':' && t.from == p.valueEnd {
 			p.scheme = false
 			s.out.Markup.ScriptURIs++
+			if s.opts.HTMLAttributes {
+				s.htmlAttributes.current.Kind = HTMLAttributeScriptURI
+			}
 			p.childStart(s, SyntaxJavaScript, t.to)
 			p.valueEnd = t.to
 			return
@@ -326,6 +335,9 @@ func (p *markupParser) valueToken(s *SyntaxState, t syntaxToken) {
 
 func (p *markupParser) endValue(s *SyntaxState, end uint32) {
 	v := &s.out.Markup
+	if s.opts.HTMLAttributes && p.lang(s) == SyntaxHTML {
+		s.htmlAttributes.endValue(p, end)
+	}
 	p.childEnd(s, end, true)
 	v.Valued++
 	if p.numeric && p.valueEnd == end {
@@ -359,6 +371,9 @@ func (p *markupParser) finishTag(s *SyntaxState, t syntaxToken) {
 	tag := p.tag
 	v.Tags.add(p.from, t.to)
 	v.Language = p.lang(s)
+	if s.opts.HTMLAttributes && !p.closing && v.Language == SyntaxHTML {
+		s.htmlAttributes.finishTag(v, t.to)
+	}
 	if p.opaque {
 		v.Status |= SyntaxAmbiguous
 	}

@@ -29,6 +29,9 @@ func (s *SyntaxState) stepStandalone(t syntaxToken) {
 }
 
 func (s *SyntaxState) startEmbedded(lang SyntaxLanguage, attr bool) {
+	if s.opts.Sequence {
+		s.sequence.breakLanguage(lang)
+	}
 	switch lang {
 	case SyntaxJSON:
 		s.json = jsonParser{begun: true, embedded: true, startErrors: s.out.JSON.Recoveries, startPairs: s.out.JSON.Pairs}
@@ -65,6 +68,9 @@ func (s *SyntaxState) endEmbedded(lang SyntaxLanguage, end uint32, complete bool
 	case SyntaxCSS:
 		s.css.finish(s, end, complete)
 		s.css = styleParser{}
+	}
+	if s.opts.Sequence {
+		s.sequence.breakLanguage(lang)
 	}
 }
 func (s *SyntaxState) end() {

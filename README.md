@@ -171,10 +171,23 @@ Go 和 C99 在主扫描循环里累加计数，独立于内联解码。关闭时
 `SyntaxOptions` 可以在同一条词法流上观察局部语法关系。`SyntaxSummary.SQL.Flow` 统计投影中列、调用和数据源之间的关系，
 `SQL.Pairs` 区分两侧直接操作数的类型，并统计谓词作用域和相邻的逻辑连接。计数只描述语法，无法证明表达式成立。
 
+`SyntaxOptions.Sequence` 开启词元与语法角色的有序计数。`Sequence()`、`TrackSequence` 和 `FieldSequence()`
+读取各自轨道上的结果，生命周期与语法摘要一致。角色按语言分别计数，作用域恢复、切换嵌入语言、
+从请求头进入正文时不会把前一段的角色接到下一段。`Complexity()` 根据计数计算以比特为单位的熵和条件熵。
+竞争语法可能都贡献角色事件。检查语法状态与处理上限后再使用这些统计量。
+
 对调用方明确指定的 `SyntaxXML`，设置 `InnerLanguages` 并可选开启 `XMLAttributes`，即可从 `InnerSyntax()`
 同时读取元素正文和带引号属性内的局部语法。`Attributes.Count` 包含空值与没有匹配语法的值。
 `Attributes.Spans` 最多保留前 3 个和最后 1 个已闭合属性，名字与值的区间均使用当前轨道的字节坐标。
 属性值不含两侧引号。观察器不会读取外部实体。使用前检查容器状态、`Partial`、`Unsupported` 和处理上限。
+
+对 `SyntaxHTML`，在 `SyntaxOptions` 开启 `HTMLAttributes` 后，可在 `Finish` 后读取 `HTMLAttributes()`。
+需要嵌套调用时同时启用 `SyntaxJavaScript` 或 `SyntaxCSS`。`Seen` 统计开始读取的属性值，
+`Count` 只统计开始标签已闭合的属性值，重复名称分别计数。`Spans[:min(Count, MaxHTMLAttributes)]`
+按原顺序保留最多 32 项，优先保留带有已闭合调用的值。`FirstCall` 可能是先闭合的内层调用。
+检查 `Recovered`、`AmbiguousName` 与各语法状态。属性名和调用关系本身无法证明浏览器会执行代码。
+`FieldHTMLAttributes()` 使用字段解码后的坐标，非空区间可经 `FieldSyntax.RawRange` 投影回原始字段。
+返回值借用当前扫描状态，重置前需复制要保留的信息。
 
 ## 测试与基准复现
 

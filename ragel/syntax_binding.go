@@ -59,6 +59,9 @@ func (p *markupParser) addCall(s *SyntaxState, from, open, to uint32, depth uint
 		return
 	}
 	v := &s.out.Markup.Bindings
+	if s.opts.HTMLAttributes && p.mode != markRaw && p.childCalls == 0 {
+		s.htmlAttributes.current.FirstCall = CallSite{from, open, to}
+	}
 	i := int(v.Count) + int(p.childCalls)
 	if i < len(v.Calls) {
 		v.Calls[i] = EmbeddedCall{From: from, Open: open, To: to, ParentFrom: p.childFrom, Depth: depth}
