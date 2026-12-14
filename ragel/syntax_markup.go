@@ -264,6 +264,7 @@ func (p *markupParser) childEnd(s *SyntaxState, end uint32, complete bool) {
 
 func (p *markupParser) startValue(s *SyntaxState, t syntaxToken) {
 	v := &s.out.Markup
+	nameEnd := p.valueEnd
 	p.valueFrom, p.valueEnd = t.from, t.from
 	p.mode = markBare
 	p.quote = 0
@@ -273,6 +274,11 @@ func (p *markupParser) startValue(s *SyntaxState, t syntaxToken) {
 		p.valueFrom, p.valueEnd = t.to, t.to
 		p.mode = markQuoted
 		p.emit(s, RoleDelimiter, t.from, t.to)
+		if s.opts.XMLAttributes && s.opts.Languages == SyntaxXML &&
+			s.opts.InnerLanguages != 0 && s.inner.kind == 0 {
+			s.inner.begin(InnerXMLAttribute, t.to)
+			s.inner.attribute = XMLAttributeSpan{TagFrom: p.from, NameFrom: p.attrFrom, NameTo: nameEnd, From: t.to, Depth: p.depth + 1}
+		}
 	}
 	switch p.attrKind {
 	case attrHandler:

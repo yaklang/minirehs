@@ -18,9 +18,20 @@ func checkInnerBounds(t testing.TB, p *SyntaxSummary, x *InnerSummary) {
 	}
 	var end uint32
 	for _, a := range x.Evidence[:x.Retained] {
-		if a.From >= a.To || a.From < end || a.To > p.Processed || a.Kind < InnerJSONString || a.Kind > InnerXMLText ||
+		if a.From >= a.To || a.From < end || a.To > p.Processed || a.Kind < InnerJSONString || a.Kind > InnerXMLAttribute ||
 			x.Carriers&(1<<a.Kind) == 0 || a.Languages == 0 || a.Languages&^x.Languages != 0 || a.Tokens == 0 {
 			t.Fatalf("invalid inner span %+v at %d", a, p.Processed)
+		}
+		end = a.To
+	}
+	end = 0
+	if x.Attributes.Count > x.Regions {
+		t.Fatal("more attribute ranges than child scopes")
+	}
+	for _, a := range x.Attributes.Spans[:min(x.Attributes.Count, MaxInnerEvidence)] {
+		if a.TagFrom >= a.NameFrom || a.NameFrom < end || a.NameFrom >= a.NameTo ||
+			a.NameTo >= a.From || a.From > a.To || a.To >= p.Processed || a.Depth == 0 || a.Depth > MaxSyntaxDepth+1 {
+			t.Fatalf("invalid XML attribute %+v", a)
 		}
 		end = a.To
 	}
@@ -340,6 +351,7 @@ func FuzzInnerSyntax(f *testing.F) {
 	p := syntaxProgram(f)
 	defer p.Close()
 	f.Add([]byte(`<x><q>SELECT avg(a) FROM items</q><v>[1,2]</v></x>`), uint16(121), uint8(101))
+	f.Add([]byte(`<row q ="SELECT%20count(id) FROM t" data='{&quot;id&quot;:1}'>[1]</row>`), uint16(123), uint8(107))
 	for _, v := range []string{`{"view":"SELECT value FROM table1"}`, `{"a":"hello","b":"const x=1;\nshow(\"x\")"}`, `<n><![CDATA[[1,2,3]]]></n>`, `<pre>{&#34;k&#x22;:true}</pre>`, "```text\nSELECT key FROM tab\n```\n", "~~~~\r\nvalue\r\n~~~x\r\n~~~~", `{"a":"SELECT x%20FROM%20t"}`} {
 		f.Add([]byte(v), uint16(120), uint8(121))
 	}
@@ -355,6 +367,7 @@ func FuzzInnerSyntax(f *testing.F) {
 		cfg := SyntaxOptions{Languages: SyntaxAll, InnerLanguages: SyntaxAll, MaxBytes: int(n), MaxTokens: int(m), Field: FieldPercent}
 		if n&1 != 0 {
 			cfg.Languages = SyntaxXML
+			cfg.XMLAttributes = n&2 != 0
 		}
 		s, _ := NewSyntaxState(cfg, nil)
 		i := int(m) % (len(b) + 1)

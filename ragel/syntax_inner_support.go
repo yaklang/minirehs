@@ -71,6 +71,10 @@ func referenceMark(t syntaxToken, numeric bool) byte {
 }
 
 func (x *innerState) flushReference() {
+	if x.kind == InnerXMLAttribute && x.held != 0 {
+		// A dangling or malformed reference cannot be projected.
+		x.lossy = true
+	}
 	for _, t := range x.reference[:x.held] {
 		x.push(t)
 	}
@@ -90,6 +94,9 @@ func (x *innerState) codeText(t syntaxToken) {
 				return
 			case t.key == ';' && x.held >= 2 && prev.key&lexWord != 0:
 				c := referenceMark(prev, x.held == 3)
+				if x.kind == InnerXMLAttribute && x.held == 3 && byte(prev.hint) == 'X' {
+					c = 0 // XML's hexadecimal marker is lowercase.
+				}
 				x.held = 0
 				x.escapes++
 				if c == 0 {

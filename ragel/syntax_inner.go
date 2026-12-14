@@ -11,9 +11,29 @@ const (
 	InnerCodeFence
 	// InnerXMLText is a direct text leaf in an explicit XML container.
 	InnerXMLText
+	// InnerXMLAttribute is a quoted value in an explicit XML container.
+	InnerXMLAttribute
 )
 
 const MaxInnerEvidence = 4
+
+// XMLAttributeSpan locates the opening '<', the attribute name and its
+// quoted contents on one enclosing track. Both ranges are half open,
+// excluding quotes. Depth starts at 1. A completed quote establishes a
+// lexical boundary only. It does not certify the tag or the document.
+type XMLAttributeSpan struct {
+	TagFrom, NameFrom, NameTo uint32
+	From, To                  uint32
+	Depth                     uint8
+}
+
+// XMLAttributeSet records quoted fields even when they have no detected
+// language. Keep the first three and most recent at capacity. Count is
+// the total number of closed values, including empty ones.
+type XMLAttributeSet struct {
+	Count uint16
+	Spans [MaxInnerEvidence]XMLAttributeSpan
+}
 
 // InnerSpan covers [From,To) on the enclosing track, excluding the
 // container delimiters and retaining every escape in its original
@@ -45,6 +65,7 @@ type InnerSummary struct {
 	Regions, Matched, Partial, Unsupported               uint16
 	Bytes, Tokens, Escapes, Relations, Calls, Statements uint32
 	Evidence                                             [MaxInnerEvidence]InnerSpan
+	Attributes                                           XMLAttributeSet
 }
 
 // innerState has one reusable non-recursive child for all regions on a
@@ -59,6 +80,7 @@ type innerState struct {
 	xmlEnd     uint32
 	leaves     uint16
 	recoveries uint16
+	attribute  XMLAttributeSpan
 	child      SyntaxState
 	summary    InnerSummary
 	kind       InnerKind
@@ -76,7 +98,7 @@ func (s *SyntaxState) prepareInner(opts SyntaxOptions) {
 		s.inner = new(innerState)
 	}
 	opts.Languages, opts.InnerLanguages = opts.InnerLanguages, 0
-	opts.Field, opts.IncludeBase64 = FieldIdentity, false
+	opts.Field, opts.IncludeBase64, opts.XMLAttributes = FieldIdentity, false, false
 	s.inner.child.opts = opts
 }
 
@@ -89,7 +111,8 @@ func (x *innerState) reset() {
 // InnerSyntax borrows this observation until Reset. It is available
 // after Finish when InnerLanguages was selected. The observer handles
 // JSON string values, XML CDATA, direct text leaves when Languages
-// is SyntaxXML, text in code elements and fenced blocks.
+// is SyntaxXML, optionally quoted XML attributes, text in code elements
+// and fenced blocks.
 // A fence's language label never selects a grammar.
 // It uses the parent token stream and never expands external entities.
 func (s *SyntaxState) InnerSyntax() *InnerSummary {
@@ -257,7 +280,7 @@ func (x *innerState) finish(s *SyntaxState) {
 		}
 	}
 	x.fence = innerFence{line: s.out.Processed}
-	if x.kind == InnerCodeText || x.kind == InnerXMLText {
+	if x.kind == InnerCodeText || x.kind == InnerXMLText || x.kind == InnerXMLAttribute {
 		x.flushReference()
 	}
 	if x.kind == InnerCDATA {

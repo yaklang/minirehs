@@ -58,6 +58,8 @@ func FuzzSQLValueFlow(f *testing.F) {
 		"select outer_fn(inner_fn(x),y) from records",
 		"SELECT f(a,) FROM (SELECT t.a from catalog t) q",
 		"COUNT(x) OVER(partition by c)", "coalesce(a,b*c,2)", "select f(x) from",
+		"SELECT * FROM products WHERE cost > 4 AND sku=? OR left(title,3)='abc'",
+		"SELECT item FROM prices WHERE part.id=prices.sku AND a=b=c",
 	} {
 		f.Add([]byte(x), uint16(10), uint16(120))
 	}
@@ -68,6 +70,12 @@ func FuzzSQLValueFlow(f *testing.F) {
 		s, _ := NewSyntaxState(SyntaxOptions{Languages: SyntaxSQL, MaxTokens: int(n)}, nil)
 		s.Push(b)
 		q := s.Finish().SQL
+		p := q.Pairs
+		bound := int(p.ColumnValues) + int(p.ColumnCalls) + int(p.ColumnParameters) +
+			int(p.ColumnPairs) + int(p.CallValues) + int(p.LiteralPairs)
+		if bound > int(q.Operators) || int(p.Scoped) > bound || p.Linked > 0 && int(p.Linked) >= bound {
+			t.Fatalf("invalid operand pairs %+v in %+v", p, q)
+		}
 		v := q.Flow
 		if v.SourcedComputations > v.Computations || v.Computations > v.ProjectedCalls || v.ProjectedCalls > q.Calls || v.Computations > v.ColumnCalls || v.ColumnCalls > v.ColumnArguments || v.ColumnArguments > q.Arguments || v.ColumnCalls > q.Calls || v.SourcedComputations > 0 && q.Bindings.Sources == 0 {
 			t.Fatalf("invalid flow %+v in %+v", v, q)

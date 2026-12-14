@@ -159,12 +159,22 @@ db, _ := minirehs.Compile(patterns,
 
 `RegionLimits` 分别限制字段数和输入字节数，零值表示不限。超限字段整段跳过，由 `RegionStats.Skipped` 计数。
 `RegionTopK` 可单独使用。只设置 `MaxK` 可固定上限，同时设置 `MinK` 和 `ExpandAt` 可按得分调整保留量。
-同分时优先保留较小的字段编号。完整示例见 [ExampleRegionScanner](ragel/regions_test.go)。
+`Offer` 同分时优先保留较小的字段编号。可用 `OfferWithPriority(index, score, priority)` 在分数完全相等时优先保留较大的 `priority`。
+两种调用可以混用，`Offer` 的优先级为零。优先级只决定入选集合。`Finish` 仍按分数降序、字段编号升序返回，
+扩展阈值与 `Discarded` 的最高分均使用原分数。完整示例见 [ExampleRegionScanner](ragel/regions_test.go)。
 
 启用 `StreamOptions.EnableSyntaxWindow` 后，`StreamStats.SyntaxWindow` 记录原文中 ASCII 标点最多的窗口。
 窗口宽度 64 字节，步长 32 字节，末尾不足一窗也参与比较，同分保留最早区间。
 `Start` 和 `End` 表示左闭右开的字节范围。窗口内的引号、括号、转义标记等计数来自同一段原文。
 Go 和 C99 在主扫描循环里累加计数，独立于内联解码。关闭时返回零值。
+
+`SyntaxOptions` 可以在同一条词法流上观察局部语法关系。`SyntaxSummary.SQL.Flow` 统计投影中列、调用和数据源之间的关系，
+`SQL.Pairs` 区分两侧直接操作数的类型，并统计谓词作用域和相邻的逻辑连接。计数只描述语法，无法证明表达式成立。
+
+对调用方明确指定的 `SyntaxXML`，设置 `InnerLanguages` 并可选开启 `XMLAttributes`，即可从 `InnerSyntax()`
+同时读取元素正文和带引号属性内的局部语法。`Attributes.Count` 包含空值与没有匹配语法的值。
+`Attributes.Spans` 最多保留前 3 个和最后 1 个已闭合属性，名字与值的区间均使用当前轨道的字节坐标。
+属性值不含两侧引号。观察器不会读取外部实体。使用前检查容器状态、`Partial`、`Unsupported` 和处理上限。
 
 ## 测试与基准复现
 

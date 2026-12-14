@@ -30,7 +30,11 @@ type SyntaxOptions struct {
 	// InnerLanguages optionally projects local structure inside bounded
 	// container values. See SyntaxState.InnerSyntax. Parent events and
 	// language decisions are unchanged. Zero disables this observer.
-	InnerLanguages                SyntaxLanguage
+	InnerLanguages SyntaxLanguage
+	// XMLAttributes adds quoted values to InnerSyntax for an explicit
+	// SyntaxXML parent. Mixed HTML/XML input keeps its existing grammar.
+	// It has no effect without InnerLanguages.
+	XMLAttributes                 bool
 	MaxBytes, MaxTokens, MaxDepth int
 }
 
