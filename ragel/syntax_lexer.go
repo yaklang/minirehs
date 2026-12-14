@@ -168,6 +168,10 @@ func (s *SyntaxState) Push(chunk []byte) {
 	}
 	n := min(len(chunk), int(s.lex.limit-uint32(start)))
 	for i, b := range chunk[:n] {
+		if s.opts.FieldAlternatives != 0 {
+			s.pushAlternatives(b, &s.lex, s.declaredLexer())
+			continue
+		}
 		if s.opts.Field != FieldIdentity {
 			s.field.decoder.push(b, uint32(start)+uint32(i), &s.lex, s)
 		}
@@ -194,6 +198,9 @@ func (s *SyntaxState) Finish() *SyntaxSummary {
 		}
 		if s.opts.FieldProfile {
 			s.finishProfile()
+		}
+		if s.opts.FieldAlternatives != 0 {
+			s.finishAlternatives()
 		}
 	}
 	return &s.out

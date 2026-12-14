@@ -221,7 +221,10 @@ func (s *SyntaxState) forkField() {
 	if s.fieldOnly {
 		return
 	}
-	d := s.field.dst
+	s.forkInto(s.field.dst)
+}
+
+func (s *SyntaxState) forkInto(d *SyntaxState) {
 	sequence, footprint := d.sequence, d.footprint
 	inner, relations, content, attrs := d.inner, d.relations, d.xmlContent, d.htmlAttributes
 	markup, script := d.markupRelations, d.scriptRelations
@@ -267,6 +270,7 @@ func (s *SyntaxState) forkField() {
 		*d.inner = *s.inner
 	}
 	d.observe, d.field = nil, nil
+	d.alternatives, d.opts.FieldAlternatives = nil, 0
 	d.profile, d.opts.FieldProfile = nil, false
 	d.opts.Field = FieldIdentity
 }
@@ -296,6 +300,19 @@ func (s *SyntaxState) finishField(l *fieldLexer, partial bool) {
 	v.Summary = s.fieldTarget().finish(&l.lex, uint64(l.pos), partial)
 }
 
+// startsField reports when a decoder needs its own parser. This includes
+// the first possibly malformed escape or non-string JSON byte.
+func startsField(mode FieldEncoding, b byte) bool {
+	switch mode {
+	case FieldJSONString:
+		return b == '\\' || b == '"' || b < 0x20
+	case FieldHTMLReferences:
+		return b == '&'
+	default:
+		return mode == FieldPercentBase64 || b == '%' || mode == FieldForm && b == '+'
+	}
+}
+
 // Push the projected byte(s) directly to the second lexer. No field
 // buffer, lookahead or replay of the prefix is required.
 func (l *fieldLexer) push(b byte, i uint32, raw *syntaxLexer, s *SyntaxState) {
@@ -304,15 +321,7 @@ func (l *fieldLexer) push(b byte, i uint32, raw *syntaxLexer, s *SyntaxState) {
 	}
 	json := l.mode == FieldJSONString
 	if l.state == fieldPrefix {
-		if json {
-			if b != '\\' && b != '"' && b >= 0x20 {
-				return
-			}
-		} else if l.mode == FieldHTMLReferences {
-			if b != '&' {
-				return
-			}
-		} else if l.mode != FieldPercentBase64 && b != '%' && (l.mode != FieldForm || b != '+') {
+		if !startsField(l.mode, b) {
 			return
 		}
 		s.forkField()

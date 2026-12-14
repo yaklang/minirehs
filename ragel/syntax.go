@@ -58,6 +58,11 @@ type SyntaxOptions struct {
 	// FieldProfile collects byte statistics on the declared field view
 	// only. With FieldIdentity it describes the original bytes.
 	FieldProfile bool
+	// FieldAlternatives requests additional, independent decoders of
+	// the original field. For example, 1<<FieldPercent | 1<<FieldForm
+	// keeps both readings of '+'. This implies FieldProfile. A decoder
+	// already selected by Field is observed once. See FieldView.
+	FieldAlternatives FieldSet
 	// Footprint records where token and grammar roles overlap in a
 	// bounded grid. It does not enable any additional grammar.
 	Footprint                     bool
@@ -74,6 +79,12 @@ const (
 var errSyntaxLimits = errors.New("ragel: invalid syntax languages or budget")
 
 func (o SyntaxOptions) limits() (SyntaxOptions, error) {
+	if o.FieldAlternatives&^AllFieldEncodings != 0 {
+		return SyntaxOptions{}, errSyntaxLimits
+	}
+	if o.FieldAlternatives != 0 {
+		o.FieldProfile = true
+	}
 	o.XMLContent = o.XMLContent && o.Languages == SyntaxXML
 	o.HTMLAttributes = o.HTMLAttributes && o.Languages&SyntaxHTML != 0
 	o.MarkupRelations = o.MarkupRelations && o.Languages&(SyntaxHTML|SyntaxXML) != 0
@@ -215,6 +226,7 @@ type SyntaxSummary struct {
 type SyntaxState struct {
 	opts                  SyntaxOptions
 	field                 *syntaxFieldState
+	alternatives          *fieldAlternatives
 	inner                 *innerState
 	relations             *sqlRelationState
 	xmlContent            *xmlContentState
@@ -272,6 +284,7 @@ func (s *SyntaxState) Reset() {
 		s.registers = TokenRegisters{}
 	}
 	s.prepareField()
+	s.prepareAlternatives()
 	if s.opts.InnerLanguages != 0 {
 		s.inner.reset()
 	}

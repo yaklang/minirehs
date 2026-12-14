@@ -539,6 +539,7 @@ typedef struct {
     uint32_t tabs;
 } ragel_c_syntax_lexer;
 
+#define RAGEL_FIELD_ALTERNATIVES 2
 typedef struct {
     ragel_c_syntax_lexer lexer;
     uint32_t pos, from;

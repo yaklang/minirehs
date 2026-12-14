@@ -105,15 +105,18 @@ func (sc *Scratch) FieldProfile() *FieldProfile {
 }
 
 func (s *SyntaxState) finishProfile() {
-	state := s.profile
 	v := &s.out
 	ok := true
 	if s.opts.Field != FieldIdentity {
 		v = s.field.view.Summary
 		ok = s.field.view.ErrorAt < 0
 	}
+	s.profile.finish(s.opts.Field, v, ok)
+}
+
+func (state *fieldProfileState) finish(mode FieldEncoding, v *SyntaxSummary, ok bool) {
 	q := &state.out
-	q.Encoding = s.opts.Field
+	q.Encoding = mode
 	q.Complete = ok && v.Status&(SyntaxByteLimit|SyntaxTruncated) == 0 && uint64(q.Bytes) == v.Bytes
 	q.ValidUTF8 = state.utf8 == 0
 	state.sketch.finish(&q.Sketch)

@@ -2667,11 +2667,17 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
         }
 
         if (mode == STREAM_STRUCTURAL && (uint32_t)i < tf->lexer.limit) {
-            if (tf->field_lex.mode) syntax_field_push(tf, b, (uint32_t)i, cgo);
-            if (tf->field_lex.profile && !tf->field_lex.state)
+            if (tf->field_lex.profile == RAGEL_FIELD_ALTERNATIVES) {
+                /* The shared Go lexer must see each committed byte before
+                 * the first differing decoder forks its unfinished token. */
                 cgo->field_bytes[cgo->field_count++] = b;
-            if (!tf->field_lex.only || !tf->field_lex.state)
-                syntax_push(&tf->lexer, b, (uint32_t)i, 0, cgo);
+            } else {
+                if (tf->field_lex.mode) syntax_field_push(tf, b, (uint32_t)i, cgo);
+                if (tf->field_lex.profile && !tf->field_lex.state)
+                    cgo->field_bytes[cgo->field_count++] = b;
+                if (!tf->field_lex.only || !tf->field_lex.state)
+                    syntax_push(&tf->lexer, b, (uint32_t)i, 0, cgo);
+            }
         }
         if ((mode == STREAM_LAYOUT || general) && tf->layout.limit)
             layout_push(&tf->layout, i, b);
