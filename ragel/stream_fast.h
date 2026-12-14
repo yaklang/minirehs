@@ -545,7 +545,7 @@ typedef struct {
     uint16_t value, high;
     uint8_t mode, state, bits, pad;
     uint32_t units;
-    uint8_t only;
+    uint8_t only, profile;
 } ragel_c_field_lexer;
 
 typedef struct {
@@ -555,6 +555,7 @@ typedef struct {
 } ragel_c_syntax_token;
 
 #define RAGEL_SYNTAX_BATCH 32
+#define RAGEL_FIELD_BATCH 128
 
 // Per-track byte offsets and cumulative digit counts.
 typedef struct {
@@ -623,6 +624,8 @@ typedef struct {
     ragel_c_starter_evt scratch_evts[RAGEL_MAX_STARTER_EVENTS];
     ragel_c_syntax_token tokens[RAGEL_SYNTAX_BATCH];
     uint32_t token_count;
+    uint32_t field_count;
+    uint8_t field_bytes[RAGEL_FIELD_BATCH];
 } ragel_c_cgo_scratch;
 
 int ragel_c_init_tables(const uint64_t *syntax_table);

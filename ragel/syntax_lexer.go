@@ -162,7 +162,8 @@ func (s *SyntaxState) Push(chunk []byte) {
 	} else {
 		s.bytes += uint64(len(chunk))
 	}
-	if start >= uint64(s.lex.limit) || (s.full() && s.opts.Field == FieldIdentity) {
+	stopOnFull := s.opts.Field == FieldIdentity && !s.opts.FieldProfile
+	if start >= uint64(s.lex.limit) || (s.full() && stopOnFull) {
 		return
 	}
 	n := min(len(chunk), int(s.lex.limit-uint32(start)))
@@ -170,8 +171,11 @@ func (s *SyntaxState) Push(chunk []byte) {
 		if s.opts.Field != FieldIdentity {
 			s.field.decoder.push(b, uint32(start)+uint32(i), &s.lex, s)
 		}
+		if s.opts.FieldProfile && (s.opts.Field == FieldIdentity || s.field.decoder.state == fieldPrefix) {
+			s.profile.push(b)
+		}
 		s.lex.push(b, uint32(start)+uint32(i), s)
-		if s.full() && s.opts.Field == FieldIdentity {
+		if s.full() && stopOnFull {
 			break
 		}
 	}
@@ -187,6 +191,9 @@ func (s *SyntaxState) Finish() *SyntaxSummary {
 		s.finish(&s.lex, s.bytes, false)
 		if s.opts.Field != FieldIdentity {
 			s.finishField(&s.field.decoder, s.bytes > uint64(s.lex.limit))
+		}
+		if s.opts.FieldProfile {
+			s.finishProfile()
 		}
 	}
 	return &s.out

@@ -32,6 +32,7 @@ func (sc *Scratch) configurePlan(o SyntaxOptions, reduce TokenReducer, fieldOnly
 		fieldOnly = false
 	}
 	sc.rawTrack.configureSyntax(o, reduce, fieldOnly)
+	o.FieldProfile = false
 	o.Field = FieldIdentity
 	if fieldOnly {
 		o.Languages = 0
@@ -72,6 +73,9 @@ func (tr *trackRuntime) beginSyntax() {
 		s.Reset()
 		tr.lexer = s.lex
 		tr.fieldLex = fieldLexer{mode: s.opts.Field}
+		if s.opts.FieldProfile {
+			tr.fieldLex.profile = 1
+		}
 		if s.fieldOnly && s.opts.Field != FieldIdentity {
 			tr.fieldLex.only = 1
 		}

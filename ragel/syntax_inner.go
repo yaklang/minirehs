@@ -118,6 +118,7 @@ func (s *SyntaxState) prepareObservers(opts SyntaxOptions) {
 	opts.XMLContent = false
 	opts.HTMLAttributes = false
 	opts.Sequence = false
+	opts.FieldProfile = false
 	opts.Footprint = false
 	s.inner.child.opts = opts
 }

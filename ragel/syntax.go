@@ -47,6 +47,9 @@ type SyntaxOptions struct {
 	// Sequence collects token and role transitions on each outer
 	// track. It does not enable any additional grammar.
 	Sequence bool
+	// FieldProfile collects byte statistics on the declared field view
+	// only. With FieldIdentity it describes the original bytes.
+	FieldProfile bool
 	// Footprint records where token and grammar roles overlap in a
 	// bounded grid. It does not enable any additional grammar.
 	Footprint                     bool
@@ -207,6 +210,7 @@ type SyntaxState struct {
 	xmlContent            *xmlContentState
 	htmlAttributes        *htmlAttributeState
 	sequence              *sequenceState
+	profile               *fieldProfileState
 	footprint             *SyntaxFootprint
 	observe               func(SyntaxEvent)
 	reduce                TokenReducer
@@ -262,6 +266,13 @@ func (s *SyntaxState) Reset() {
 	s.upperHead, s.terminated = false, false
 	s.request = requestPrefix{}
 	s.out = SyntaxSummary{}
+	if s.opts.FieldProfile {
+		if s.profile == nil {
+			s.profile = new(fieldProfileState)
+		} else {
+			*s.profile = fieldProfileState{}
+		}
+	}
 	if s.opts.Sequence {
 		*s.sequence = sequenceState{}
 	}

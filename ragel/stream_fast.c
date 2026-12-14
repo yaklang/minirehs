@@ -2222,6 +2222,12 @@ static inline int syntax_hex(uint8_t b) {
     return -1;
 }
 
+// After the shared prefix only decoder output contributes bytes.
+static inline void syntax_field_byte(ragel_c_field_lexer *l, uint8_t b, ragel_c_cgo_scratch *out) {
+    if (l->profile) out->field_bytes[out->field_count++] = b;
+    syntax_push(&l->lexer, b, l->pos++, 2u << 30, out);
+}
+
 // An edit plus at most two field tokens. Multibyte UTF-8 units all
 // continue the same word and cannot emit punctuation.
 static inline void syntax_field_rune(ragel_c_field_lexer *l, uint32_t i, uint32_t u,
@@ -2229,14 +2235,14 @@ static inline void syntax_field_rune(ragel_c_field_lexer *l, uint32_t i, uint32_
     unsigned n = u < 0x80 ? 1 : u < 0x800 ? 2 : u < 0x10000 ? 3 : 4;
     syntax_field_edit(out, l->pos, i - l->from + 1, n);
     if (n == 1) {
-        syntax_push(&l->lexer, (uint8_t)u, l->pos++, 2u << 30, out);
+        syntax_field_byte(l, (uint8_t)u, out);
         return;
     }
     uint8_t first = (uint8_t)((n == 2 ? 0xc0 : n == 3 ? 0xe0 : 0xf0)
                               | (u >> (6 * (n - 1))));
-    syntax_push(&l->lexer, first, l->pos++, 2u << 30, out);
+    syntax_field_byte(l, first, out);
     for (int shift = 6 * ((int)n - 2); shift >= 0; shift -= 6)
-        syntax_push(&l->lexer, 0x80 | ((u >> shift) & 63), l->pos++, 2u << 30, out);
+        syntax_field_byte(l, 0x80 | ((u >> shift) & 63), out);
 }
 
 // A negative result rejects the reference, zero waits for more bytes.
@@ -2305,7 +2311,7 @@ static inline void syntax_field_push(ragel_c_track_fixed *tf, uint8_t b, uint32_
             l->from = i;
             l->state = REFERENCE;
             l->units = l->bits = l->pad = 0;
-        } else syntax_push(&l->lexer, b, l->pos++, 2u << 30, out);
+        } else syntax_field_byte(l, b, out);
         return;
     }
     switch (l->state) {
@@ -2406,7 +2412,7 @@ static inline void syntax_field_push(ragel_c_track_fixed *tf, uint8_t b, uint32_
         l->bits = (uint8_t)(v << (2 + 2 * k));
         if (!k) return;
     }
-    syntax_push(&l->lexer, b, l->pos++, 2u << 30, out);
+    syntax_field_byte(l, b, out);
 }
 
 // Constants keep the hot variants branch free without duplicating the
@@ -2522,12 +2528,17 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
     uint8_t b64_class = 0;
     if (!track_only && enable_b64) b64_class = ragel_b64_skip_class(st);
 
-    if (mode == STREAM_STRUCTURAL) cgo->token_count = 0;
+    if (mode == STREAM_STRUCTURAL) {
+        cgo->token_count = 0;
+        cgo->field_count = 0;
+    }
     for (; i < scan_limit; i++) {
         // Yield before any speculative lexical action. Go drains these
         // events in order and resumes with exactly the same lexer state.
+        // A single committed input byte may complete one UTF-8 scalar.
         if (mode == STREAM_STRUCTURAL &&
-            cgo->token_count > RAGEL_SYNTAX_BATCH - (tf->field_lex.mode ? 6u : 2u)) break;
+            (cgo->token_count > RAGEL_SYNTAX_BATCH - (tf->field_lex.mode ? 6u : 2u) ||
+             cgo->field_count > RAGEL_FIELD_BATCH - 4u)) break;
         uint8_t b = data[i];
 
         // 1. Speculative 4-trie precheck
@@ -2657,6 +2668,8 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
 
         if (mode == STREAM_STRUCTURAL && (uint32_t)i < tf->lexer.limit) {
             if (tf->field_lex.mode) syntax_field_push(tf, b, (uint32_t)i, cgo);
+            if (tf->field_lex.profile && !tf->field_lex.state)
+                cgo->field_bytes[cgo->field_count++] = b;
             if (!tf->field_lex.only || !tf->field_lex.state)
                 syntax_push(&tf->lexer, b, (uint32_t)i, 0, cgo);
         }

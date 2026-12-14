@@ -152,6 +152,7 @@ type fieldLexer struct {
 	bits, pad   uint8
 	units       uint32
 	only        uint8
+	profile     uint8
 }
 
 const (
@@ -248,6 +249,7 @@ func (s *SyntaxState) forkField() {
 		*d.inner = *s.inner
 	}
 	d.observe, d.field = nil, nil
+	d.profile, d.opts.FieldProfile = nil, false
 	d.opts.Field = FieldIdentity
 }
 
@@ -298,7 +300,6 @@ func (l *fieldLexer) push(b byte, i uint32, raw *syntaxLexer, s *SyntaxState) {
 		s.forkField()
 		l.lex, l.pos, l.state = *raw, i, fieldText
 	}
-	d := s.fieldTarget()
 	if l.mode == FieldHTMLReferences {
 		if l.state == fieldReference {
 			if u := l.reference(b); u >= 0 {
@@ -310,8 +311,7 @@ func (l *fieldLexer) push(b byte, i uint32, raw *syntaxLexer, s *SyntaxState) {
 			l.from, l.state, l.units, l.bits, l.pad = i, fieldReference, 0, 0, 0
 			return
 		}
-		l.lex.push(b, l.pos, d)
-		l.pos++
+		l.emitByte(s, b)
 		return
 	}
 	switch l.state {
@@ -438,7 +438,14 @@ func (l *fieldLexer) push(b byte, i uint32, raw *syntaxLexer, s *SyntaxState) {
 			return
 		}
 	}
-	l.lex.push(b, l.pos, d)
+	l.emitByte(s, b)
+}
+
+func (l *fieldLexer) emitByte(s *SyntaxState, b byte) {
+	if s.opts.FieldProfile {
+		s.profile.push(b)
+	}
+	l.lex.push(b, l.pos, s.fieldTarget())
 	l.pos++
 }
 
@@ -446,10 +453,8 @@ func (l *fieldLexer) emitRune(s *SyntaxState, i uint32, u rune) {
 	var buf [utf8.UTFMax]byte
 	n := utf8.EncodeRune(buf[:], u)
 	s.field.view.edit(l.pos, uint8(i-l.from+1), uint8(n))
-	d := s.fieldTarget()
 	for _, c := range buf[:n] {
-		l.lex.push(c, l.pos, d)
-		l.pos++
+		l.emitByte(s, c)
 	}
 }
 
