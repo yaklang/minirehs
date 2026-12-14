@@ -46,6 +46,9 @@ func (s *SyntaxState) startEmbedded(lang SyntaxLanguage, attr bool) {
 		s.js = scriptParser{active: true, embedded: true}
 	case SyntaxCSS:
 		v := &s.out.CSS
+		if s.opts.ResourceRelations {
+			s.resources.css = resourceCall{}
+		}
 		v.Embedded++
 		if attr {
 			v.Attributes++
@@ -76,6 +79,9 @@ func (s *SyntaxState) endEmbedded(lang SyntaxLanguage, end uint32, complete bool
 		s.js = scriptParser{}
 	case SyntaxCSS:
 		s.css.finish(s, end, complete)
+		if s.opts.ResourceRelations {
+			s.resources.css = resourceCall{}
+		}
 		s.css = styleParser{}
 	}
 	if s.opts.Sequence {

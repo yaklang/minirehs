@@ -10,7 +10,7 @@ import (
 
 func alternateTestOptions() SyntaxOptions {
 	return SyntaxOptions{Languages: SyntaxAll, InnerLanguages: SyntaxAll, Sequence: true, Footprint: true,
-		SQLRelations: true, MarkupRelations: true, HTMLAttributes: true, JavaScriptRelations: true,
+		SQLRelations: true, MarkupRelations: true, HTMLAttributes: true, ResourceRelations: true, JavaScriptRelations: true,
 		FieldAlternatives: AllFieldEncodings, IncludeBase64: true}
 }
 
@@ -88,6 +88,7 @@ func TestAlternativeSyntax(t *testing.T) {
 		strings.Repeat("abc+", 240) + "note%28t%29" + strings.Repeat("&#65;", 680),
 		strings.Repeat("a%20z%20mid%20tail", 140),
 		strings.Repeat("sel", 125) + "%65ct%20item+FROM+catalog",
+		`<p style="fill:url('/do%63/icon')"><a href="https%3A//a.test/a">test</a></p>`,
 	} {
 		raw := []byte(text)
 		o := alternateTestOptions()

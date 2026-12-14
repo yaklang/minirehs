@@ -41,6 +41,9 @@ type SyntaxOptions struct {
 	// HTMLAttributes links valued attributes to their opening tags and
 	// embedded calls. Only the HTML dialect produces these ranges.
 	HTMLAttributes bool
+	// ResourceRelations links resource references to HTML element roles
+	// and CSS calls in the outer grammar. It never fetches a resource.
+	ResourceRelations bool
 	// MarkupRelations retains explicit HTML/XML container, sibling and
 	// text ownership. It does not infer a browser DOM or execute code.
 	MarkupRelations bool
@@ -87,6 +90,7 @@ func (o SyntaxOptions) limits() (SyntaxOptions, error) {
 	}
 	o.XMLContent = o.XMLContent && o.Languages == SyntaxXML
 	o.HTMLAttributes = o.HTMLAttributes && o.Languages&SyntaxHTML != 0
+	o.ResourceRelations = o.ResourceRelations && o.Languages&(SyntaxHTML|SyntaxCSS) != 0
 	o.MarkupRelations = o.MarkupRelations && o.Languages&(SyntaxHTML|SyntaxXML) != 0
 	o.JavaScriptRelations = o.JavaScriptRelations && o.Languages&SyntaxJavaScript != 0
 	if o.SQLRelations && o.Languages&SyntaxSQL == 0 {
@@ -231,6 +235,7 @@ type SyntaxState struct {
 	relations             *sqlRelationState
 	xmlContent            *xmlContentState
 	htmlAttributes        *htmlAttributeState
+	resources             *resourceState
 	markupRelations       *markupRelationState
 	scriptRelations       *scriptRelationState
 	scriptBranch          *scriptBranch
@@ -319,6 +324,9 @@ func (s *SyntaxState) resetParsers() {
 	}
 	if s.opts.HTMLAttributes {
 		s.htmlAttributes.reset()
+	}
+	if s.opts.ResourceRelations {
+		s.resources.reset()
 	}
 	if s.opts.MarkupRelations {
 		s.markupRelations.reset()

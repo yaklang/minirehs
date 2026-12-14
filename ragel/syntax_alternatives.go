@@ -31,6 +31,7 @@ type FieldView struct {
 	JavaScriptRelations  *JavaScriptRelationSet
 	StandaloneJavaScript StandaloneJavaScript
 	HTMLAttributes       *HTMLAttributeSet
+	ResourceRelations    *ResourceRelationSet
 	XMLContent           *XMLContentSet
 	Inner                *InnerSummary
 	Reduction            *TokenRegisters
@@ -78,7 +79,8 @@ func (s *SyntaxState) FieldView(mode FieldEncoding) (FieldView, bool) {
 		JavaScriptRelations:  target.JavaScriptRelations(),
 		StandaloneJavaScript: target.StandaloneJavaScript(),
 		HTMLAttributes:       target.HTMLAttributes(), XMLContent: target.XMLContent(),
-		Inner: target.InnerSyntax(), Reduction: target.Reduction(),
+		ResourceRelations: target.ResourceRelations(),
+		Inner:             target.InnerSyntax(), Reduction: target.Reduction(),
 	}, true
 }
 

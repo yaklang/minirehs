@@ -228,9 +228,14 @@ func (s *SyntaxState) forkInto(d *SyntaxState) {
 	sequence, footprint := d.sequence, d.footprint
 	inner, relations, content, attrs := d.inner, d.relations, d.xmlContent, d.htmlAttributes
 	markup, script := d.markupRelations, d.scriptRelations
+	resources := d.resources
 	branch := d.scriptBranch
 	*d = *s
 	d.markupRelations = markup
+	d.resources = resources
+	if s.opts.ResourceRelations {
+		*d.resources = *s.resources
+	}
 	d.scriptRelations = script
 	d.scriptBranch = branch
 	if s.opts.JavaScriptRelations {

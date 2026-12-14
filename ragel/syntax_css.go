@@ -137,6 +137,9 @@ func (p *styleParser) step(s *SyntaxState, t syntaxToken) {
 	if v.Status&SyntaxDepthLimit != 0 {
 		return
 	}
+	if s.opts.ResourceRelations {
+		s.resources.styleToken(p, t)
+	}
 	c := t.key
 	if p.comment {
 		if c == '/' && p.star && t.from == p.end {
@@ -234,9 +237,15 @@ func (p *styleParser) step(s *SyntaxState, t syntaxToken) {
 		}
 		p.hasValue, p.named = true, false
 		p.push(s, t, from, ')')
+		if s.opts.ResourceRelations && from < t.from && v.Status&SyntaxDepthLimit == 0 {
+			s.resources.startCall(p, from, t)
+		}
 	case c == ')' && inFunc:
 		p.depth--
 		frame := s.styleStack[p.depth]
+		if s.opts.ResourceRelations {
+			s.resources.finishCall(p, frame, t.to)
+		}
 		p.emit(s, RoleDelimiter, t.from, t.to)
 		if frame.from < frame.open {
 			v.Functions++
