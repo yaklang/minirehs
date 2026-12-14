@@ -1,0 +1,253 @@
+package ragel
+
+import "errors"
+
+// RegionLimits bounds the payloads submitted to a RegionScanner. Zero means
+// unlimited. An oversized region is skipped whole, leaving capacity for later
+// regions. These limits apply to input, independently of MaxDecodeBytes.
+type RegionLimits struct {
+	MaxRegions int
+	MaxBytes   int
+}
+
+// RegionStats accounts for an entire sequence, including the tail batch.
+// After a successful Finish, Seen == Scanned + Skipped.
+type RegionStats struct {
+	Seen, Scanned, Skipped int
+	Bytes, Batches         int
+}
+
+// RegionVisitor receives a completed, independent scan in submission order.
+// The input and scratch (including raw/decoded tracks) are borrowed for the
+// duration of this call. Copy only the features needed beyond the callback.
+// Do not call back into the same scanner.
+type RegionVisitor func(index int, data []byte, sc *Scratch)
+
+// RegionScanner streams a dynamically sized sequence of complete regions into
+// up to eight reusable scan lanes. The caller controls framing. A region can
+// be a subslice of a larger message. Flags, decoder state and EOF are local
+// to each region, never propagated across boundaries. Use one scanner per
+// goroutine. A scanner must not be copied after first use.
+type RegionScanner struct {
+	program  *Program
+	ctx      ContextFlag
+	opts     StreamOptions
+	limits   RegionLimits
+	visit    RegionVisitor
+	stats    RegionStats
+	pending  int
+	decoding regionModes
+	data     [8][]byte
+	ids      [8]int
+	lanes    [8]*Scratch
+	syntax   regionSyntax
+}
+
+// Two bits per input in an eight-region submission. Resolve the mode
+// before compacting nonempty lanes or borrowing another lane's scratch.
+type regionModes uint16
+type regionMode uint8
+
+const (
+	regionAuto regionMode = iota
+	regionLiteralPlus
+	regionJSONString
+)
+
+func (m regionModes) at(i int) regionMode { return regionMode(m >> (2 * i) & 3) }
+
+var (
+	errRegionState  = errors.New("ragel: invalid region scanner state")
+	errRegionConfig = errors.New("ragel: invalid region scanner configuration")
+)
+
+// NewRegionScanner binds a scanner to this program. Lanes are allocated
+// lazily, independently of the region count. Close it before closing p.
+func (p *Program) NewRegionScanner() (*RegionScanner, error) {
+	if p == nil || (p.db == nil && len(p.machines) == 0) {
+		return nil, errRegionConfig
+	}
+	return &RegionScanner{program: p}, nil
+}
+
+// Begin starts a message. Finish the preceding message before beginning
+// another one. The same context is used to initialize every region.
+func (s *RegionScanner) Begin(ctx ContextFlag, opts StreamOptions, limits RegionLimits, visit RegionVisitor) error {
+	if s.program == nil || s.visit != nil {
+		return errRegionState
+	}
+	if limits.MaxRegions < 0 || limits.MaxBytes < 0 || visit == nil {
+		return errRegionConfig
+	}
+	s.ctx, s.opts, s.limits, s.visit = ctx, opts, limits, visit
+	s.stats = RegionStats{}
+	return nil
+}
+
+// Push submits a complete region with a caller-defined identifier. Keep data
+// immutable until its visit or the next Flush/Finish. A false result without
+// an error indicates a budget skip. Empty regions count toward MaxRegions.
+func (s *RegionScanner) Push(index int, data []byte) (bool, error) {
+	return s.push(index, data, regionAuto)
+}
+
+// PushLiteralPlus is Push for a region whose '+' characters are data.
+// It also applies after a form parser has translated its separators.
+// Inline percent decoding stays enabled, but the decoder need not
+// infer query syntax from other bytes in this region.
+func (s *RegionScanner) PushLiteralPlus(index int, data []byte) (bool, error) {
+	return s.push(index, data, regionLiteralPlus)
+}
+
+// PushJSONString submits the original contents of a framed JSON string,
+// without the surrounding quotes. With inline decoding on, an escaped
+// quote or slash can start the normalized track at the first such escape.
+// As in PushLiteralPlus, '+' is data. The caller still validates framing.
+// This is the streaming normalizer, not a general-purpose JSON decoder.
+func (s *RegionScanner) PushJSONString(index int, data []byte) (bool, error) {
+	return s.push(index, data, regionJSONString)
+}
+
+func (s *RegionScanner) push(index int, data []byte, mode regionMode) (bool, error) {
+	if s.visit == nil {
+		return false, errRegionState
+	}
+	s.stats.Seen++
+	if (s.limits.MaxRegions > 0 && s.stats.Scanned+s.pending >= s.limits.MaxRegions) ||
+		(s.limits.MaxBytes > 0 && len(data) > s.limits.MaxBytes-s.stats.Bytes) {
+		s.stats.Skipped++
+		return false, nil
+	}
+	s.stats.Bytes += len(data)
+	s.decoding |= regionModes(mode) << (2 * s.pending)
+	s.ids[s.pending], s.data[s.pending] = index, data
+	s.pending++
+	if s.pending == len(s.data) {
+		if err := s.Flush(); err != nil {
+			return false, err
+		}
+	}
+	return true, nil
+}
+
+// Flush completes all pending regions. It may be used to release borrowed
+// buffers without ending the sequence. An error aborts the current message.
+func (s *RegionScanner) Flush() error {
+	if s.visit == nil {
+		return errRegionState
+	}
+	n := s.pending
+	if n == 0 {
+		return nil
+	}
+	for i := 0; i < n; i++ {
+		if s.lanes[i] == nil {
+			sc, err := s.program.NewScratch()
+			if err != nil {
+				s.abort()
+				return err
+			}
+			s.lanes[i] = sc
+		}
+	}
+	// A single large field can arrive at a different position in every
+	// batch. Assign long fields to the same scratches without reordering
+	// the inputs, actions or callbacks. The normal path only uses s.lanes.
+	lanes := s.lanes[:n]
+	var ordered [8]*Scratch
+	if s.opts.EnableInlineDecode && s.opts.MaxDecodeBytes > DefaultMaxDecodeBytes && n > 1 {
+		for i, data := range s.data[:n] {
+			if len(data) > DefaultMaxDecodeBytes {
+				s.placeLongLanes(&ordered, i)
+				lanes = ordered[:n]
+				break
+			}
+		}
+	}
+	if s.syntax.active() {
+		if err := s.selectSyntax(lanes); err != nil {
+			s.abort()
+			return err
+		}
+	}
+	if err := s.program.scanStreamBatch(s.data[:n], s.ctx, s.opts, lanes, s.decoding); err != nil {
+		s.abort()
+		return err
+	}
+	s.stats.Batches++
+	for i := 0; i < n; i++ {
+		sc := lanes[i]
+		s.visit(s.ids[i], s.data[i], sc)
+		// The last streaming action may otherwise pin the entire message.
+		sc.actx.raw, sc.actx.trackBuf = nil, nil
+		s.stats.Scanned++
+	}
+	clear(s.data[:n])
+	s.decoding = 0
+	s.pending = 0
+	return nil
+}
+
+// Place the longest input in lane zero, the next largest in lane one,
+// and so on. Short fields can use any remaining lane. Only lengths are
+// consulted. Eight lanes bound the insertion sort.
+func (s *RegionScanner) placeLongLanes(out *[8]*Scratch, first int) {
+	var indices [8]int
+	n := 0
+	for i := first; i < s.pending; i++ {
+		size := len(s.data[i])
+		if size <= DefaultMaxDecodeBytes {
+			continue
+		}
+		j := n
+		for j > 0 && len(s.data[indices[j-1]]) < size {
+			indices[j] = indices[j-1]
+			j--
+		}
+		indices[j] = i
+		n++
+	}
+	for lane, index := range indices[:n] {
+		out[index] = s.lanes[lane]
+	}
+	for i := 0; i < s.pending; i++ {
+		if out[i] == nil {
+			out[i] = s.lanes[n]
+			n++
+		}
+	}
+}
+
+func (s *RegionScanner) abort() {
+	clear(s.data[:s.pending])
+	s.decoding = 0
+	s.pending = 0
+	s.visit = nil
+	s.opts = StreamOptions{}
+}
+
+// Finish flushes the tail and releases the visitor, retaining the lanes.
+func (s *RegionScanner) Finish() (RegionStats, error) {
+	if err := s.Flush(); err != nil {
+		return s.stats, err
+	}
+	s.abort()
+	return s.stats, nil
+}
+
+// Close discards any pending input and releases all native scratch resources.
+func (s *RegionScanner) Close() error {
+	s.abort()
+	s.syntax = regionSyntax{}
+	s.program = nil
+	var err error
+	for i, sc := range s.lanes {
+		if sc != nil {
+			if e := sc.Close(); e != nil {
+				err = errors.Join(err, e)
+			}
+			s.lanes[i] = nil
+		}
+	}
+	return err
+}

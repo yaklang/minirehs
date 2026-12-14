@@ -1,0 +1,411 @@
+package ragel
+
+import "errors"
+
+// SyntaxLanguage selects independent, local grammars. It does not imply
+// that a document is valid, executable, or dangerous.
+type SyntaxLanguage uint8
+
+const (
+	SyntaxSQL SyntaxLanguage = 1 << iota
+	SyntaxHTML
+	SyntaxJavaScript
+	SyntaxCSS
+	SyntaxXML
+	SyntaxJSON
+	SyntaxPromQL
+	// SyntaxTokens selects the shared lexer alone. SyntaxAll selects
+	// every grammar. Both can feed the same token reducer.
+	SyntaxTokens
+	SyntaxAll = SyntaxSQL | SyntaxHTML | SyntaxJavaScript | SyntaxCSS | SyntaxXML | SyntaxJSON | SyntaxPromQL
+)
+
+// Zero languages disables collection. Nonzero languages select defaults
+// of 8192 bytes, 1024 tokens and 16 levels per track. The limits affect
+// the optional grammar only, never the program's other matches.
+type SyntaxOptions struct {
+	Languages     SyntaxLanguage
+	IncludeBase64 bool
+	Field         FieldEncoding
+	// InnerLanguages optionally projects local structure inside bounded
+	// container values. See SyntaxState.InnerSyntax. Parent events and
+	// language decisions are unchanged. Zero disables this observer.
+	InnerLanguages                SyntaxLanguage
+	MaxBytes, MaxTokens, MaxDepth int
+}
+
+const (
+	MaxSyntaxBytes    = 1 << 24
+	MaxSyntaxTokens   = 65535
+	MaxSyntaxDepth    = 32
+	MaxSyntaxEvidence = 8
+)
+
+var errSyntaxLimits = errors.New("ragel: invalid syntax languages or budget")
+
+func (o SyntaxOptions) limits() (SyntaxOptions, error) {
+	if o.InnerLanguages&^SyntaxAll != 0 || o.InnerLanguages != 0 && (o.Languages == 0 || o.Languages == SyntaxTokens) {
+		return SyntaxOptions{}, errSyntaxLimits
+	}
+	if o.Languages&^SyntaxAll != 0 && o.Languages != SyntaxTokens || o.Field > FieldHTMLReferences || o.MaxBytes < 0 || o.MaxTokens < 0 || o.MaxDepth < 0 || o.MaxBytes > MaxSyntaxBytes || o.MaxTokens > MaxSyntaxTokens || o.MaxDepth > MaxSyntaxDepth {
+		return SyntaxOptions{}, errSyntaxLimits
+	}
+	if o.MaxBytes == 0 {
+		o.MaxBytes = 8192
+	}
+	if o.MaxTokens == 0 {
+		o.MaxTokens = 1024
+	}
+	if o.MaxDepth == 0 {
+		o.MaxDepth = 16
+	}
+	return o, nil
+}
+
+// SyntaxStatus is a bit set. A complete local expression can coexist
+// with an unfinished outer container. Zero indicates no supporting event.
+type SyntaxStatus uint16
+
+const (
+	SyntaxComplete SyntaxStatus = 1 << iota
+	SyntaxPartial
+	SyntaxAmbiguous
+	SyntaxError
+	SyntaxTruncated
+	SyntaxByteLimit
+	SyntaxTokenLimit
+	SyntaxDepthLimit
+)
+
+func (s SyntaxStatus) Incomplete() bool {
+	return s&(SyntaxTruncated|SyntaxByteLimit|SyntaxTokenLimit|SyntaxDepthLimit) != 0
+}
+
+// SyntaxRole describes a lexical or structural event. Span coordinates
+// are in the reported track, not necessarily the transport input.
+type SyntaxRole uint8
+
+const (
+	RoleUnknown SyntaxRole = iota
+	RoleKeyword
+	RoleIdentifier
+	RoleLiteral
+	RoleOperator
+	RoleDelimiter
+	RoleExpression
+	RoleClause
+	RoleComment
+	RoleCall
+	RoleMember
+	RoleTagName
+	RoleTagOpen
+	RoleTagClose
+	RoleElement
+	RoleAttributeName
+	RoleAttributeValue
+	RoleText
+	RoleProperty
+	RoleValue
+	RoleDeclaration
+	RoleSelector
+	RoleKey
+	RoleObject
+	RoleArray
+	RoleRecovery
+	RoleReference
+	RoleStatement
+	RoleTerm
+	RoleArgument
+	RoleArguments
+	RoleParameter
+	RoleAttribute
+	RoleQuotedAttributeValue
+	RoleTagEmpty
+	RolePair
+	RoleStringContent
+	RoleEscape
+	RoleEntity
+	RoleRawText
+	RoleScriptElement
+	RoleStyleElement
+	RoleContent
+	RoleBlock
+	RoleRule
+	RoleSyntax
+	RoleCDATA
+	RoleDoctype
+	RoleMatcher
+	RoleDuration
+	RoleGrouping
+	SyntaxRoles
+)
+
+// SyntaxEvent records a half-open interval. Parents can finish after
+// their children. Evidence retains bounded high-value examples, not a tree.
+type SyntaxEvent struct {
+	From, To uint32
+	Language SyntaxLanguage
+	Role     SyntaxRole
+	Depth    uint8
+}
+
+type SyntaxSummary struct {
+	Bytes                                        uint64
+	Processed                                    uint32
+	Tokens, Words, Numbers, Separators, Newlines uint16
+	Status                                       SyntaxStatus
+	Languages                                    SyntaxLanguage
+	// Alternatives retains weaker, competing parses. Their local
+	// roles and counts remain available for downstream projection.
+	Alternatives SyntaxLanguage
+	Depth        uint8
+	Retained     uint8
+	Events       uint32
+	Tabs         uint32 // horizontal tabs within the byte budget, zero on token exhaustion
+	Evidence     [MaxSyntaxEvidence]SyntaxEvent
+	Roles        [SyntaxRoles]uint32
+	Positions    SyntaxPositions
+	Relations    SyntaxRelations
+	SQL          SQLSyntax
+	Markup       MarkupSyntax
+	JavaScript   JavaScriptSyntax
+	CSS          CSSSyntax
+	JSON         JSONSyntax
+	PromQL       PromQLSyntax
+	Request      RequestHint
+}
+
+type SyntaxState struct {
+	opts                  SyntaxOptions
+	field                 *syntaxFieldState
+	inner                 *innerState
+	observe               func(SyntaxEvent)
+	reduce                TokenReducer
+	registers             TokenRegisters
+	lex                   syntaxLexer
+	bytes                 uint64
+	done                  bool
+	fieldOnly             bool
+	upperHead, terminated bool
+	request               requestPrefix
+	out                   SyntaxSummary
+	previous              [7]SyntaxEvent
+	metrics               metricParser
+	sql                   sqlParser
+	markup                markupParser
+	js                    scriptParser
+	css                   styleParser
+	json                  jsonParser
+	containers            [MaxSyntaxDepth]jsonLevel
+	elements              [MaxSyntaxDepth]markupFrame
+	scriptStack           [MaxSyntaxDepth]scriptFrame
+	styleStack            [MaxSyntaxDepth]styleFrame
+	sqlStack              [MaxSyntaxDepth]sqlFrame
+}
+
+// NewSyntaxState creates an independent, chunkable observer for one
+// field. The optional observer receives events synchronously in completion
+// order. Do not reenter the state from that callback.
+func NewSyntaxState(opts SyntaxOptions, observe func(SyntaxEvent)) (*SyntaxState, error) {
+	o, err := opts.limits()
+	if err != nil || o.Languages == 0 {
+		return nil, errSyntaxLimits
+	}
+	s := &SyntaxState{opts: o, observe: observe}
+	s.prepareInner(o)
+	s.Reset()
+	return s, nil
+}
+
+// Reset drops the previous summary and any partial lexical token.
+func (s *SyntaxState) Reset() {
+	// A push initializes its entire stack entry. No level is reachable
+	// after the parser's depth is reset, so do not clear dormant stacks.
+	s.lex = syntaxLexer{limit: uint32(s.opts.MaxBytes)}
+	if s.reduce != nil {
+		s.registers = TokenRegisters{}
+	}
+	s.prepareField()
+	if s.opts.InnerLanguages != 0 {
+		s.inner.reset()
+	}
+	s.bytes, s.done = 0, false
+	s.upperHead, s.terminated = false, false
+	s.request = requestPrefix{}
+	s.out = SyntaxSummary{}
+	s.resetParsers()
+}
+
+func (s *SyntaxState) resetParsers() {
+	s.previous = [7]SyntaxEvent{}
+	s.metrics = metricParser{}
+	s.sql = sqlParser{}
+	s.markup = markupParser{}
+	s.js = scriptParser{}
+	s.css = styleParser{}
+	s.json = jsonParser{}
+}
+
+func (s *SyntaxState) full() bool { return s.out.Status&SyntaxTokenLimit != 0 }
+
+func (s *SyntaxState) token(t syntaxToken) {
+	v := &s.out
+	if int(v.Tokens) >= s.opts.MaxTokens {
+		v.Status |= SyntaxTokenLimit | SyntaxPartial
+		return
+	}
+	v.Tokens++
+	v.Processed = t.to
+	if v.Tokens == 1 {
+		s.upperHead = SyntaxToken(t).UpperIdentifier()
+		if s.opts.Languages == SyntaxAll {
+			s.request.start(t)
+		}
+	} else if s.request.state == reqBody {
+		s.startRequestBody(t)
+	}
+	if t.key != '\r' && t.key != '\n' {
+		s.terminated = t.key == ';'
+	}
+	switch {
+	case t.name():
+		v.Words++
+	case t.number():
+		v.Numbers++
+	case t.key == '\n' || t.key == '\r':
+		v.Newlines++
+	default:
+		v.Separators++
+	}
+	v.Positions.add(t.from, t.to)
+	if s.reduce != nil {
+		s.reduce(&s.registers, SyntaxToken(t))
+	}
+	if s.opts.Languages != SyntaxTokens {
+		if s.opts.InnerLanguages != 0 {
+			s.inner.observe(s, t)
+		}
+		s.consume(t)
+		if s.request.state != 0 && v.Tokens > 1 && s.request.advance(t) {
+			s.closeRequestHead(t.to)
+		}
+	}
+}
+
+func (s *SyntaxState) finish(l *syntaxLexer, n uint64, partial bool) *SyntaxSummary {
+	if s.done {
+		return &s.out
+	}
+	s.done = true
+	v := &s.out
+	v.Bytes = n
+	if n > uint64(l.limit) {
+		v.Status |= SyntaxByteLimit | SyntaxPartial
+	}
+	if partial {
+		v.Status |= SyntaxTruncated | SyntaxPartial
+	}
+	if !s.cut() && l.key != 0 {
+		s.token(l.finish(uint32(n)))
+	}
+	l.key = 0
+	if !s.full() {
+		v.Tabs = l.tabs
+		v.Processed = min(uint32(min(n, uint64(MaxSyntaxBytes))), l.limit)
+	}
+	if v.Request.HeadEnd == 0 {
+		s.end()
+	} else {
+		s.endRequest()
+	}
+	return v
+}
+
+// A local depth limit stops just one grammar. A truncated track or
+// token budget affects all observers sharing this lexer.
+func (s *SyntaxState) cut() bool {
+	return s.out.Status&(SyntaxByteLimit|SyntaxTokenLimit|SyntaxTruncated) != 0
+}
+
+func (s *SyntaxState) event(lang SyntaxLanguage, role SyntaxRole, from, to uint32, depth uint8) {
+	v := &s.out
+	e := SyntaxEvent{From: from, To: to, Role: role, Language: lang, Depth: depth}
+	v.Events++
+	v.Roles[role]++
+	structural := structuralRole(role)
+	if structural && role != RoleRecovery {
+		s.relate(e)
+	}
+	if v.Retained < MaxSyntaxEvidence {
+		v.Evidence[v.Retained] = e
+		v.Retained++
+	} else if structural {
+		// Prefer a completed relation to an isolated lexical item.
+		// Retain the earliest qualifying prefix and the most recent end.
+		i := MaxSyntaxEvidence - 1
+		for j := range v.Evidence {
+			if !structuralRole(v.Evidence[j].Role) {
+				i = j
+				break
+			}
+		}
+		v.Evidence[i] = e
+	}
+	if s.observe != nil {
+		s.observe(e)
+	}
+}
+func structuralRole(r SyntaxRole) bool {
+	switch r {
+	case RoleExpression, RoleClause, RoleCall, RoleMember, RoleElement, RoleDeclaration, RoleObject, RoleArray, RoleRecovery, RolePair, RoleStatement, RoleAttribute, RoleRule, RoleStyleElement, RoleScriptElement:
+		return true
+	}
+	return false
+}
+
+// SyntaxPositions summarizes the sorted, non-overlapping token spans.
+// Positional differences use token ends. Whitespace is excluded from
+// Covered. The upper bounds on tokens and bytes keep even the full pair
+// distance (below 2^55) and sum of squared gaps within uint64.
+type SyntaxPositions struct {
+	First, FirstEnd, Last, Covered, MaxGap uint32
+	Count                                  uint16
+	PairDistance, GapSquares               uint64
+	sum                                    uint64
+}
+
+func (p *SyntaxPositions) add(from, to uint32) {
+	if p.Count == 0 {
+		p.First = from
+		p.FirstEnd = to
+	} else {
+		gap := to - p.Last
+		p.GapSquares += uint64(gap) * uint64(gap)
+		p.MaxGap = max(p.MaxGap, gap)
+		p.PairDistance += uint64(p.Count)*uint64(to) - p.sum
+	}
+	p.sum += uint64(to)
+	p.Last = to
+	p.Covered += to - from
+	p.Count++
+}
+
+// MeanDistance returns the mean absolute distance in bytes between
+// distinct token ends. Empty and singleton sequences have distance zero.
+func (p *SyntaxPositions) MeanDistance() float64 {
+	n := float64(p.Count)
+	if n < 2 {
+		return 0
+	}
+	return 2 * float64(p.PairDistance) / (n * (n - 1))
+}
+
+// GapVariance is the population variance of adjacent end distances.
+func (p *SyntaxPositions) GapVariance() float64 {
+	if p.Count < 3 {
+		return 0
+	}
+	n := float64(p.Count - 1)
+	mean := float64(p.Last-p.FirstEnd) / n
+	return max(0, float64(p.GapSquares)/n-mean*mean)
+}

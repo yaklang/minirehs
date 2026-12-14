@@ -53,6 +53,10 @@ type trackFixed struct {
 	regs               [MaxRegs]int32
 	catHits            [MaxCategories]uint16
 	bigram             [MaxCategories][MaxCategories]uint16
+	positions          chainPositions
+	lexer              syntaxLexer
+	fieldLex           fieldLexer
+	layout             layoutAccum
 }
 
 type trackRuntime struct {
@@ -63,6 +67,7 @@ type trackRuntime struct {
 	callStack  [MaxCallStack]callFrame
 
 	trackFixed
+	grammar *SyntaxState
 
 	prodStates     []uint16
 	activeProdMask uint64
@@ -70,6 +75,7 @@ type trackRuntime struct {
 	dfaStates      [MaxParallelDFAs]DFAState
 	activeDFAMask  uint64
 	dfaEnteredMask uint64
+	dfaStartedMask uint64 // activations on this byte, including restarts
 
 	subs           []TrackState
 	activeSubMask  uint64
@@ -193,6 +199,9 @@ func (tr *trackRuntime) init(nc, ns int, p *Program) {
 }
 
 func (tr *trackRuntime) reset(nc, ns int, initCtx ContextFlag, p *Program, skipSubMask uint64) {
+	if tr.grammar != nil {
+		tr.beginSyntax()
+	}
 	tr.prog = p
 	tr.ctx = initCtx
 	tr.curMachine = MachineMain
@@ -385,7 +394,9 @@ func (tr *trackRuntime) reset(nc, ns int, initCtx ContextFlag, p *Program, skipS
 			tr.trimSOIState = uint16(DeadDFAState)
 			tr.inLeadTrim = false
 		}
-		if cm0.solStrictTrie.enabled {
+		// An after-break-only trie is dormant until CR or LF. C99
+		// receives the same initial state and needs no callback at SOI.
+		if cm0.solStrictTrie.enabled && !cm0.solStrictTrie.afterBreakOnly {
 			tr.solStrictState = 0
 		} else {
 			tr.solStrictState = uint16(DeadDFAState)
@@ -537,6 +548,10 @@ func evalGuards(guards []guardSpec, buf []byte, regs *[MaxRegs]int32, mFrom, mTo
 				if (g.argMask[nb>>6] & (uint64(1) << (nb & 63))) == 0 {
 					return false
 				}
+			}
+		case guardMinRemaining:
+			if len(buf)-mTo < int(g.argLimit) {
+				return false
 			}
 		case guardOffsetBelowReg:
 			lim := int(g.argLimit)
@@ -736,6 +751,9 @@ func (p *Program) applyBindingEffects(tr *trackRuntime, b *patBinding, mFrom, mT
 					tr.lastUnfencedEnd[cid] = mTo
 					tr.unfencedSpanFrom[cid] = origStart
 					tr.unfencedSpanTo[cid] = mTo
+					if tr.positions.state == positionsOn {
+						tr.positions.add(origStart, mTo)
+					}
 					if tr.unfencedHits[cid] < 0xffff {
 						tr.unfencedHits[cid]++
 					}
@@ -782,11 +800,17 @@ func (p *Program) applyBindingEffects(tr *trackRuntime, b *patBinding, mFrom, mT
 				tr.lastUnfencedEnd[cid] = mTo
 				tr.unfencedSpanFrom[cid] = mFrom
 				tr.unfencedSpanTo[cid] = mTo
+				if tr.positions.state == positionsOn {
+					tr.positions.add(mFrom, mTo)
+				}
 				if tr.unfencedHits[cid] < 0xffff {
 					tr.unfencedHits[cid]++
 				}
 			} else if reachU0+1 == L && mTo == tr.lastUnfencedEnd[cid] && mTo == tr.unfencedSpanTo[cid] && mFrom < tr.unfencedSpanFrom[cid] {
 				tr.unfencedSpanFrom[cid] = mFrom
+				if tr.positions.state == positionsOn {
+					tr.positions.add(mFrom, mTo)
+				}
 			}
 		}
 	}
@@ -916,6 +940,9 @@ func (p *Program) fireTrieOutputs(
 	isFenced := (tr.ctx & CtxCodeFenceMask) != 0
 	for oi := os; oi < oe; oi++ {
 		ent := &trie.outFlat[oi]
+		if ent.afterBreak && startIdx == 0 { // shared trie with ordinary prefixes
+			continue
+		}
 		if isExactSOI && ent.exactTrim {
 			w := ent.exactBit >> 6
 			bit := uint64(1) << (ent.exactBit & 63)
@@ -1126,17 +1153,12 @@ func (p *Program) applyDFAEffects(
 			if int(eff.id) < MaxParallelDFAs {
 				bit := uint64(1) << eff.id
 				if (tr.activeDFAMask & bit) == 0 {
-					tr.activeDFAMask |= bit
-					tr.dfaEnteredMask |= bit
-					tr.dfaStates[eff.id] = DFAStart
+					tr.startDFA(DFAID(eff.id))
 				}
 			}
 		case dfaEffRestartDFA:
 			if int(eff.id) < MaxParallelDFAs {
-				bit := uint64(1) << eff.id
-				tr.activeDFAMask |= bit
-				tr.dfaEnteredMask |= bit
-				tr.dfaStates[eff.id] = DFAStart
+				tr.startDFA(DFAID(eff.id))
 			}
 		case dfaEffEnterSub:
 			if int(eff.id) < len(tr.subs) {
@@ -1213,6 +1235,12 @@ func (p *Program) stepTrackExtras(
 		for dm != 0 {
 			id := bits.TrailingZeros64(dm)
 			dm &= dm - 1
+			// A prefix action or an earlier transition may have parked
+			// or restarted this DFA since the pre-byte snapshot.
+			bit := uint64(1) << id
+			if tr.activeDFAMask&^tr.dfaStartedMask&bit == 0 {
+				continue
+			}
 			sIdx := p.dfaToStandalone[id]
 			if sIdx < 0 {
 				continue
@@ -1234,7 +1262,7 @@ func (p *Program) stepTrackExtras(
 				tr.dfaStates[id] = DFAState(nextState)
 				p.applyDFAEffects(sc, tr, trackKind, raw, trackBuf, i, DFAID(id), dfa.effects[ed.effStart:ed.effEnd])
 			}
-			if nextState == uint16(DeadDFAState) {
+			if nextState == uint16(DeadDFAState) && tr.dfaStartedMask&bit == 0 {
 				tr.activeDFAMask &^= uint64(1) << id
 			}
 		}
@@ -1313,14 +1341,11 @@ func (p *Program) fireACOutputs(
 			}
 		} else {
 			if ent.hasPreClass {
-				if mFrom <= 0 {
+				width := ent.prefixWidth(cm, trackBuf[:mFrom])
+				if width == 0 {
 					continue
 				}
-				preB := trackBuf[mFrom-1]
-				if (ent.preClass[preB>>6] & (uint64(1) << (preB & 63))) == 0 {
-					continue
-				}
-				mFrom--
+				mFrom -= width
 			}
 			if ent.leadZW != 0 {
 				mFromZW := computeZWFlags(trackBuf, mFrom)
@@ -1377,6 +1402,7 @@ func (p *Program) stepTrackByte(
 ) {
 	b := trackBuf[i]
 	preDFAMask := tr.activeDFAMask
+	tr.dfaStartedMask = 0
 	preSubMask := tr.activeSubMask
 	if !trimWSLUT[b] && tr.hasPendingTrim {
 		tr.clearPendingTrim()
@@ -1778,6 +1804,18 @@ func (p *Program) stepTrackByteSlow(
 }
 
 func (p *Program) finalizeTrackEOF(sc *Scratch, tr *trackRuntime, trackKind TrackKind, raw, trackBuf []byte) {
+	if trackKind == TrackRaw && tr.lexer.limit != 0 {
+		if tr.fieldLex.only != 0 && tr.fieldLex.state != fieldPrefix {
+			// finishField needs the raw length for errors at EOF. Its
+			// lexer now owns the parser, including the last partial word.
+			tr.grammar.out.Bytes = uint64(len(trackBuf))
+		} else {
+			tr.grammar.finish(&tr.lexer, uint64(len(trackBuf)), false)
+		}
+		if tr.fieldLex.mode != FieldIdentity {
+			tr.grammar.finishField(&tr.fieldLex, len(trackBuf) > int(tr.lexer.limit))
+		}
+	}
 	cm := &p.machines[tr.curMachine]
 
 	// 1. Commit pending ExactTrimFlag and TrimSuffixFlag bits (only whitespace followed until EOF).
@@ -2205,14 +2243,11 @@ func (p *Program) collectAllMatchesStream(data []byte, sc *Scratch) {
 					sc.hitBuf = append(sc.hitBuf, minirehs.Match{ID: pid, From: mFrom, To: i + 1})
 				} else {
 					if ent.hasPreClass {
-						if mFrom <= 0 {
+						width := ent.prefixWidth(cm, data[:mFrom])
+						if width == 0 {
 							continue
 						}
-						preB := data[mFrom-1]
-						if (ent.preClass[preB>>6] & (uint64(1) << (preB & 63))) == 0 {
-							continue
-						}
-						mFrom--
+						mFrom -= width
 					}
 					if ent.leadZW != 0 {
 						mFromZW := computeZWFlags(data, mFrom)
@@ -2255,15 +2290,24 @@ func (p *Program) collectAllMatchesStream(data []byte, sc *Scratch) {
 
 // ==================== Program.ScanStream & ScanStreamBatch Engine ====================
 
-func ensureStreamDecodeBufs(sc *Scratch, decCap int) {
-	if cap(sc.normBuf) < decCap || cap(sc.normSpan) < 2*decCap {
+func ensureStreamDecodeBufs(sc *Scratch, decCap int, compact bool) {
+	if cap(sc.normBuf) < decCap {
 		sc.normBuf = make([]byte, decCap)
-		sc.normSpan = make([]int32, 2*decCap)
+	}
+	words := normEndpointWords(decCap)
+	// Below the retained capacity for shorter dense lanes there is no
+	// memory saving. Keep the faster random-access representation there.
+	sc.bitmapNorm = compact && words > denseNormLimit
+	if sc.bitmapNorm {
+		words = bitmapEndpointWords(decCap)
+	}
+	if cap(sc.normSpan) < 2*words {
+		sc.normSpan = make([]int32, 2*max(words, min(denseNormLimit, decCap)))
 	}
 	sc.normBuf = sc.normBuf[:decCap]
-	sc.normSpan = sc.normSpan[:2*decCap]
-	sc.normRawFrom = sc.normSpan[:decCap]
-	sc.normRawTo = sc.normSpan[decCap : 2*decCap]
+	sc.normSpan = sc.normSpan[:2*words]
+	sc.normRawFrom = sc.normSpan[:words:words]
+	sc.normRawTo = sc.normSpan[words : 2*words]
 }
 
 var (
@@ -2273,6 +2317,11 @@ var (
 )
 
 func (p *Program) stepTrackSlice(sc *Scratch, tr *trackRuntime, trackKind TrackKind, raw, trackBuf []byte, cur, limit int) int {
+	// The C decoder can hand off a prefix before finishC99Decoder publishes
+	// its final statistics. Callbacks already need NormRawRange on it.
+	if trackKind == TrackDecoded {
+		sc.Stats.NormLen = len(trackBuf)
+	}
 	useC99 := p.hasC99Fast() && limit-cur >= c99MinChunk && len(trackBuf) <= 0x7fffffff
 	skipUntil := cur
 	for cur < limit {
@@ -2290,6 +2339,12 @@ func (p *Program) stepTrackSlice(sc *Scratch, tr *trackRuntime, trackKind TrackK
 			}
 		}
 		p.stepTrackByte(sc, tr, trackKind, raw, trackBuf, cur)
+		if tr.layout.limit != 0 {
+			tr.layout.push(cur, trackBuf[cur])
+		}
+		if cur < int(tr.lexer.limit) {
+			tr.lexer.push(trackBuf[cur], uint32(cur), tr.grammar)
+		}
 		cur++
 	}
 	return cur
@@ -2298,13 +2353,14 @@ func (p *Program) stepTrackSlice(sc *Scratch, tr *trackRuntime, trackKind TrackK
 type scanLoopVars struct {
 	n              int
 	half           int
-	decCap         int
 	decLimit       int
 	winStep        int
 	nextWinEnd     int
 	prevRole       int
 	prevCase       uint8
 	utf8State      uint8
+	asciiStart     int
+	longestASCII   int
 	roundDepth     int
 	sqDepth        int
 	curlyDepth     int
@@ -2316,6 +2372,7 @@ type scanLoopVars struct {
 	caseFlips      int
 	alphaAdj       int
 	rawTrimAcc     trimAccum
+	syntax         syntaxWindowAccum
 	decSketchCur   int
 	decTrackCur    int
 	decTrackReady  bool
@@ -2323,17 +2380,29 @@ type scanLoopVars struct {
 	collectMorph   bool
 	needQB         bool
 	useC99         bool
+	batchStarted   bool
 }
 
-func (p *Program) prepareScanStream(data []byte, initCtx ContextFlag, opts StreamOptions, sc *Scratch, lv *scanLoopVars, forceC99 bool) {
+func (p *Program) prepareScanStream(data []byte, initCtx ContextFlag, opts StreamOptions, sc *Scratch, lv *scanLoopVars, forceC99 bool, mode regionMode) {
 	n := len(data)
 	sc.resetStats(n, opts)
+	sc.clearLayouts()
+	if opts.CollectRawLayout && n > 0 && n <= MaxLayoutBytes {
+		sc.rawTrack.layout.begin(opts.ExtendedLayout)
+	}
+	sc.content.enabled = 0
+	if opts.ContentMinBytes > 0 && n >= opts.ContentMinBytes && n <= 0x7fffffff {
+		sc.content = contentAccum{enabled: 1}
+	}
 	sc.curQuoteByte = 0
 	sc.curBracketDepth = 0
 
 	nc := p.numChains
 	ns := p.totalStepSlots
 	sc.rawTrack.reset(nc, ns, initCtx, p, opts.SkipSubMachines)
+	sc.rawTrack.positions.reset(opts.CollectChainPositions)
+	sc.decTrack.positions.reset(opts.CollectChainPositions)
+	sc.b64Track.positions.reset(opts.CollectChainPositions)
 
 	decCap := opts.MaxDecodeBytes
 	if decCap <= 0 {
@@ -2343,14 +2412,40 @@ func (p *Program) prepareScanStream(data []byte, initCtx ContextFlag, opts Strea
 	if decLimit > decCap {
 		decLimit = decCap
 	}
+	if opts.CollectDecodedLayout && decLimit == n && n > 0 {
+		if opts.EnableInlineDecode {
+			sc.decTrack.layout.begin(opts.ExtendedLayout)
+		}
+		if opts.EnableBase64Peek {
+			sc.b64Track.layout.begin(opts.ExtendedLayout)
+		}
+	}
 
 	useC99 := p.hasC99Fast() && (forceC99 || n >= c99MinBytes) && n >= 1 && n <= 0x7fffffff
 	if opts.EnableInlineDecode {
-		ensureStreamDecodeBufs(sc, decCap)
+		// Each canonicalization step emits at most one byte per input byte.
+		// Grow large lanes geometrically only when the actual input needs
+		// the space. Keep a nonempty buffer for the batch ABI even at EOF.
+		if decCap > DefaultMaxDecodeBytes {
+			size := DefaultMaxDecodeBytes
+			if decLimit > 1<<30 {
+				// The next power of two no longer fits the int32 C ABI.
+				size = decLimit
+			} else if decLimit > size {
+				size = 1 << bits.Len(uint(decLimit-1))
+			}
+			decCap = min(decCap, size)
+		}
+		ensureStreamDecodeBufs(sc, decCap, opts.CompactLargeOffsets)
 		if useC99 {
-			p.initC99Decoder(sc, decLimit, decCap)
+			p.initC99Decoder(sc, decLimit, decCap, mode)
 		} else {
 			sc.sd.reset(decLimit)
+			if sc.content.enabled != 0 {
+				sc.sd.contentFreq = sc.normHistogram()
+			}
+			sc.sd.s0.queryPlusChecked = mode != regionAuto
+			sc.sd.jsonString = mode == regionJSONString
 		}
 	}
 	if opts.EnableBase64Peek {
@@ -2361,7 +2456,7 @@ func (p *Program) prepareScanStream(data []byte, initCtx ContextFlag, opts Strea
 		sc.statsDirtySketch = true
 	}
 
-	collectMorph := opts.CollectMorphology
+	collectMorph := opts.CollectMorphology || sc.content.enabled != 0
 	if collectMorph && n > 0 {
 		sc.statsDirtyMorph = true
 		if opts.RoleLUT != nil {
@@ -2383,7 +2478,6 @@ func (p *Program) prepareScanStream(data []byte, initCtx ContextFlag, opts Strea
 	*lv = scanLoopVars{
 		n:            n,
 		half:         n / 2,
-		decCap:       decCap,
 		decLimit:     decLimit,
 		winStep:      winStep,
 		nextWinEnd:   nextWinEnd,
@@ -2424,6 +2518,12 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 		needQuoteBracket := lv.needQB
 		useC99 := lv.useC99
 		c99SkipUntil := startI
+		// A partial batch has already attempted this position. Let Go
+		// handle the first uncommitted byte before resuming the kernel.
+		// A syntax queue can yield solely to flush committed events.
+		if lv.batchStarted && sc.rawTrack.lexer.limit == 0 {
+			c99SkipUntil++
+		}
 		cm := &p.machines[sc.rawTrack.curMachine]
 		curMach := sc.rawTrack.curMachine
 		sc.actx.sc = sc
@@ -2464,6 +2564,23 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 
 			b := data[i]
 			lv.rawTrimAcc.step(i, b)
+			if i < int(sc.rawTrack.lexer.limit) {
+				if sc.rawTrack.fieldLex.mode != FieldIdentity {
+					sc.rawTrack.fieldLex.push(b, uint32(i), &sc.rawTrack.lexer, sc.rawTrack.grammar)
+				}
+				if sc.rawTrack.fieldLex.only == 0 || sc.rawTrack.fieldLex.state == fieldPrefix {
+					sc.rawTrack.lexer.push(b, uint32(i), sc.rawTrack.grammar)
+				}
+			}
+			if sc.rawTrack.layout.limit != 0 {
+				sc.rawTrack.layout.push(i, b)
+			}
+			if sc.content.enabled != 0 {
+				sc.content.push(b)
+			}
+			if opts.EnableSyntaxWindow {
+				lv.syntax.push(i, b)
+			}
 
 			// 1. Optional online morphology, UTF-8 DFA, roles, and bracket/quote state
 			if collectMorph {
@@ -2491,6 +2608,10 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 					lv.periodicAdj++
 				}
 				if b >= 0x80 || lv.utf8State != 0 {
+					if b >= 0x80 {
+						lv.longestASCII = max(lv.longestASCII, i-lv.asciiStart)
+						lv.asciiStart = i + 1
+					}
 					lv.utf8State = stepUTF8State(lv.utf8State, b)
 				}
 				mb := morphByteLUT[b]
@@ -2559,27 +2680,15 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 					}
 				}
 			} else if needQuoteBracket {
-				if mb := morphByteLUT[b]; mb >= 3 {
-					switch mb {
-					case 9:
-						if sc.curQuoteByte == 0 {
-							sc.curQuoteByte = b
-						} else if sc.curQuoteByte == b {
-							sc.curQuoteByte = 0
-						}
-					case 3, 5, 7:
-						sc.curBracketDepth++
-					case 4, 6, 8:
-						if sc.curBracketDepth > 0 {
-							sc.curBracketDepth--
-						}
-					}
-				}
+				sc.updateQuoteBracket(b)
 			}
 
 			// 2. Online 24-B sliding window entropy
 			if i == lv.nextWinEnd {
 				h := computeWin24EntropyBuf(data[i-23:i+1], &sc.win24Freq)
+				if sc.content.enabled != 0 {
+					sc.content.window(h)
+				}
 				if h < sc.Stats.MinWinEntropy {
 					sc.Stats.MinWinEntropy = h
 				}
@@ -2597,6 +2706,7 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 
 			// 4. Causal TrackRaw tries + AC + Glushkov + Product/Parallel DFAs + TrackStates
 			preDFAMask := sc.rawTrack.activeDFAMask
+			sc.rawTrack.dfaStartedMask = 0
 			preSubMask := sc.rawTrack.activeSubMask
 			if sc.rawTrack.hasPendingTrim && !trimWSLUT[b] {
 				sc.rawTrack.clearPendingTrim()
@@ -2677,6 +2787,8 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 							sc.sd.stepRawByte(data, i, sc.normBuf, sc.normRawFrom, sc.normRawTo, &sc.Stats)
 						} else if b == ' ' {
 							sc.sd.seenSpace = true
+						} else if b == '+' {
+							sc.sd.seenPlus = true
 						}
 					} else {
 						sc.sd.stepRawByte(data, i, sc.normBuf, sc.normRawFrom, sc.normRawTo, &sc.Stats)
@@ -2710,77 +2822,16 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 	}
 
 	sc.Stats.RawTrim = lv.rawTrimAcc.finish(n)
+	if sc.content.enabled != 0 {
+		sc.content.finishWord()
+	}
+	if opts.EnableSyntaxWindow {
+		sc.Stats.SyntaxWindow = lv.syntax.finish(n)
+	}
 
 	// EOF finalization: sparse morphology reduction over non-zero RawByteMask buckets + RawTrack
 	if lv.collectMorph {
-		for w := 0; w < 4; w++ {
-			base := w << 6
-			for m := sc.Stats.RawByteMask[w]; m != 0; {
-				bit := bits.TrailingZeros64(m)
-				m &= m - 1
-				c := base | bit
-				cnt := int(freq[c])
-				freq[c] = 0
-				if cnt > 0xffff {
-					sc.Stats.Freq[c] = 0xffff
-				} else {
-					sc.Stats.Freq[c] = uint16(cnt)
-				}
-				switch {
-				case c >= '0' && c <= '9':
-					sc.Stats.Digits += cnt
-					sc.Stats.HexChars += cnt
-					sc.Stats.B64Chars += cnt
-				case c >= 'a' && c <= 'z':
-					sc.Stats.Alphas += cnt
-					sc.Stats.Lowers += cnt
-					if c <= 'f' {
-						sc.Stats.HexChars += cnt
-					}
-					sc.Stats.B64Chars += cnt
-					if c == 'a' || c == 'e' || c == 'i' || c == 'o' || c == 'u' {
-						sc.Stats.Vowels += cnt
-					}
-				case c >= 'A' && c <= 'Z':
-					sc.Stats.Alphas += cnt
-					sc.Stats.Uppers += cnt
-					if c <= 'F' {
-						sc.Stats.HexChars += cnt
-					}
-					sc.Stats.B64Chars += cnt
-					if c == 'A' || c == 'E' || c == 'I' || c == 'O' || c == 'U' {
-						sc.Stats.Vowels += cnt
-					}
-				case c == ' ':
-					sc.Stats.Spaces += cnt
-				case c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f':
-					sc.Stats.Spaces += cnt
-					sc.Stats.WeirdSpaces += cnt
-				case c < 0x20 || c == 0x7f:
-					sc.Stats.Ctrls += cnt
-				case c >= 0x80:
-					sc.Stats.HighBytes += cnt
-				default:
-					sc.Stats.Symbols += cnt
-					sc.Stats.DistinctSyms++
-					switch c {
-					case '+', '=', '-', '_':
-						sc.Stats.B64Chars += cnt
-					case '/':
-						sc.Stats.B64Chars += cnt
-						sc.Stats.Slashes += cnt
-					case '\\':
-						sc.Stats.Backslashes += cnt
-					case '\'':
-						sc.Stats.QuotesSingle += cnt
-					case '"':
-						sc.Stats.QuotesDouble += cnt
-					case '`':
-						sc.Stats.QuotesTick += cnt
-					}
-				}
-			}
-		}
+		sc.finishHistogram(n)
 		sc.Stats.RepeatAdj = lv.repeatAdj
 		sc.Stats.PeriodicAdj = lv.periodicAdj
 		sc.Stats.TokenSwitches = lv.tokenSwitches
@@ -2788,6 +2839,13 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 		sc.Stats.AlphaAdj = lv.alphaAdj
 		sc.Stats.RawMaxBracketNest = lv.rawMaxNest
 		sc.Stats.ValidUTF8 = lv.utf8State == 0
+		sc.longestASCII = max(lv.longestASCII, n-lv.asciiStart)
+		if sc.content.enabled != 0 && !sc.Stats.ValidUTF8 {
+			c := &sc.content
+			c.NonASCII, c.LatinExtended, c.Han, c.MaxHan = 0, 0, 0, 0
+			c.WidePunctuation = 0
+			c.SentenceMarks = sc.rawFreq['.'] + sc.rawFreq['!'] + sc.rawFreq['?']
+		}
 		sc.Stats.RawBracketImb = lv.bracketImb + lv.roundDepth + lv.sqDepth + lv.curlyDepth
 		sc.Stats.LexUnclosedQuote = (sc.Stats.QuotesSingle&1) == 1 || (sc.Stats.QuotesDouble&1) == 1 || (sc.Stats.QuotesTick&1) == 1
 		sc.Stats.LexBracketImb = sc.Stats.RawBracketImb
@@ -2833,6 +2891,9 @@ func (p *Program) finishDecodedAndB64Stage(data []byte, initCtx ContextFlag, opt
 	if opts.EnableInlineDecode && sc.Stats.HasDecoded {
 		normView := sc.normBuf[:sc.Stats.NormLen]
 		lv.decTrackCur = p.stepTrackSlice(sc, &sc.decTrack, TrackDecoded, data, normView, lv.decTrackCur, sc.Stats.NormLen)
+		if sc.decTrack.lexer.limit != 0 {
+			sc.decTrack.grammar.finish(&sc.decTrack.lexer, uint64(len(normView)), lv.decLimit < lv.n)
+		}
 		p.finalizeTrackEOF(sc, &sc.decTrack, TrackDecoded, data, normView)
 		if sc.decTrack.totalFenceToggles > 0 || (sc.decTrack.ctx&CtxCodeFenceMask) != 0 {
 			sc.Stats.HasFences = true
@@ -2858,6 +2919,10 @@ func (p *Program) finishDecodedAndB64Stage(data []byte, initCtx ContextFlag, opt
 				sc.b64Sketch.finish(&sc.Stats.B64Sketch12)
 			}
 			p.stepTrackSlice(sc, &sc.b64Track, TrackBase64, data, b64Slice, 0, len(b64Slice))
+			if sc.b64Track.lexer.limit != 0 {
+				partial := lv.decLimit < lv.n || sc.b64State.bestCut || len(b64Slice) == len(sc.b64Buf)
+				sc.b64Track.grammar.finish(&sc.b64Track.lexer, uint64(len(b64Slice)), partial)
+			}
 			p.finalizeTrackEOF(sc, &sc.b64Track, TrackBase64, data, b64Slice)
 		}
 	}
@@ -2872,6 +2937,71 @@ func (p *Program) finishAndTailScanStream(data []byte, startI int, initCtx Conte
 	p.finishDecodedAndB64Stage(data, initCtx, opts, sc, lv)
 }
 
+func (sc *Scratch) updateQuoteBracket(b byte) {
+	if mb := morphByteLUT[b]; mb >= 3 {
+		switch mb {
+		case 9:
+			if sc.curQuoteByte == 0 {
+				sc.curQuoteByte = b
+			} else if sc.curQuoteByte == b {
+				sc.curQuoteByte = 0
+			}
+		case 3, 5, 7:
+			sc.curBracketDepth++
+		case 4, 6, 8:
+			if sc.curBracketDepth > 0 {
+				sc.curBracketDepth--
+			}
+		}
+	}
+}
+
+// A single AC-triggered machine can run its DFA directly over raw input.
+// This also handles guards, chains and callbacks by using the same
+// output dispatcher as the general loop. Do not bypass a pending
+// suffix, an anchored trie or an independent runner starter.
+func (p *Program) rawACMachine(opts StreamOptions) bool {
+	if len(p.machines) != 1 || p.numSubMachines != 0 || p.numParallelDFAs != 0 ||
+		opts.EnableInlineDecode || opts.EnableBase64Peek || opts.CollectMorphology ||
+		opts.EnableSketch12 || opts.EnableWindowEntropy || opts.EnableSyntaxWindow || opts.ContentMinBytes > 0 || opts.CollectRawLayout {
+		return false
+	}
+	m := &p.machines[0]
+	return !m.ac.use32 && m.onAnyByte == nil && m.starterMask == [4]uint64{} && !m.hasTrimSuffixes &&
+		!m.rawSOITrie.enabled && !m.trimSOITrie.enabled && !m.solIndentTrie.enabled && !m.solStrictTrie.enabled
+}
+
+func (p *Program) scanRawAC(data []byte, sc *Scratch, lv *scanLoopVars) {
+	m, tr := &p.machines[0], &sc.rawTrack
+	ac := &m.ac
+	trans, shift := ac.trans16, ac.alphaShift
+	state := tr.acState
+	for i, b := range data {
+		lv.rawTrimAcc.step(i, b)
+		if lv.needQB {
+			sc.updateQuoteBracket(b)
+		}
+		if len(tr.runners) > 0 {
+			tr.acState = state
+			p.stepTrackByteSlow(sc, tr, TrackRaw, data, data, i, 0)
+			state = tr.acState
+			continue
+		}
+		next := trans[(state<<shift)|int(ac.alphaMap[b])]
+		state = int(next & 0x7fff)
+		if next >= 0x8000 {
+			tr.acState = state
+			var zw uint8
+			var hasZW bool
+			if p.fireACOutputs(sc, tr, TrackRaw, data, data, m, i, &zw, &hasZW) {
+				p.stepTrackByteSlow(sc, tr, TrackRaw, data, data, i, 1)
+			}
+			state = tr.acState
+		}
+	}
+	tr.acState = state
+}
+
 // ScanStream executes the complete Ragel-style single-pass engine over data:
 //   - Optional online byte morphology, UTF-8 validity, sliding window entropy, and 12-d N-gram sketches
 //   - Causal TrackRaw pattern/chain/flag/slot/callback/sub-machine state transitions
@@ -2880,17 +3010,31 @@ func (p *Program) finishAndTailScanStream(data []byte, startI int, initCtx Conte
 //
 // Zero heap allocations when Scratch is reused and MaxDecodeBytes <= DefaultMaxDecodeBytes.
 func (p *Program) ScanStream(data []byte, initCtx ContextFlag, opts StreamOptions, sc *Scratch) (ContextFlag, error) {
+	return p.scanStream(data, initCtx, opts, sc, regionAuto)
+}
+
+func (p *Program) scanStream(data []byte, initCtx ContextFlag, opts StreamOptions, sc *Scratch, mode regionMode) (ContextFlag, error) {
 	if p == nil || len(p.machines) == 0 {
+		// The legacy database has no per-track chain events. Do not
+		// expose a prior scan as the result of an unsupported operation.
+		if sc != nil {
+			sc.clearLayouts()
+			sc.rawTrack.lexer.limit = 0
+			sc.rawTrack.positions.reset(false)
+			sc.decTrack.positions.reset(false)
+			sc.b64Track.positions.reset(false)
+		}
 		// Fallback gracefully if Program fell back to p.db
 		if p != nil && p.db != nil {
 			sc.Stats = StreamStats{BytesTotal: len(data), ValidUTF8: true}
+			sc.content.enabled = 0
 			return p.ScanWithContext(data, initCtx, sc)
 		}
 		return initCtx, nil
 	}
 
 	var lv scanLoopVars
-	p.prepareScanStream(data, initCtx, opts, sc, &lv, false)
+	p.prepareScanStream(data, initCtx, opts, sc, &lv, false, mode)
 	if lv.n == 0 {
 		p.finalizeTrackEOF(sc, &sc.rawTrack, TrackRaw, data, data)
 		if !opts.SkipLegacyMaterialize {
@@ -2899,7 +3043,12 @@ func (p *Program) ScanStream(data []byte, initCtx ContextFlag, opts StreamOption
 		return sc.rawTrack.ctx, nil
 	}
 
-	p.finishAndTailScanStream(data, 0, initCtx, opts, sc, &lv)
+	start := 0
+	if p.rawACMachine(opts) && sc.rawTrack.lexer.limit == 0 {
+		p.scanRawAC(data, sc, &lv)
+		start = len(data)
+	}
+	p.finishAndTailScanStream(data, start, initCtx, opts, sc, &lv)
 	return sc.rawTrack.ctx, nil
 }
 
@@ -2909,15 +3058,21 @@ func (p *Program) ScanStream(data []byte, initCtx ContextFlag, opts StreamOption
 // Produces bit-exact identical Scratch state and StreamStats to calling ScanStream individually,
 // with zero heap allocations when scratches are reused.
 func (p *Program) ScanStreamBatch(inputs [][]byte, initCtx ContextFlag, opts StreamOptions, scratches []*Scratch) error {
+	return p.scanStreamBatch(inputs, initCtx, opts, scratches, 0)
+}
+
+// Only RegionScanner (up to eight inputs at a time) specifies a mask.
+// Select by input index before compacting or reordering scratch buffers.
+func (p *Program) scanStreamBatch(inputs [][]byte, initCtx ContextFlag, opts StreamOptions, scratches []*Scratch, modes regionModes) error {
 	if len(scratches) < len(inputs) {
 		return errors.New("ragel.ScanStreamBatch: len(scratches) < len(inputs)")
 	}
 	if len(inputs) == 0 {
 		return nil
 	}
-	if p == nil || len(p.machines) == 0 || !p.hasC99Fast() {
+	if p == nil || len(p.machines) == 0 || !p.hasC99Fast() || p.rawACMachine(opts) {
 		for k, data := range inputs {
-			if _, err := p.ScanStream(data, initCtx, opts, scratches[k]); err != nil {
+			if _, err := p.scanStream(data, initCtx, opts, scratches[k], modes.at(k)); err != nil {
 				return err
 			}
 		}
@@ -2943,6 +3098,7 @@ func (p *Program) ScanStreamBatch(inputs [][]byte, initCtx ContextFlag, opts Str
 			sc := bSc[k]
 			lv := &bLV[k]
 			newI := p.unmarshalC99RawOut(sc, 0, opts, lv, bProdM[k])
+			lv.batchStarted = true
 			p.finishRawAndDecodeStage(bData[k], newI, initCtx, opts, sc, lv)
 			if opts.EnableInlineDecode && sc.Stats.HasDecoded && lv.decTrackCur < sc.Stats.NormLen &&
 				sc.decTrack.curMachine == MachineMain && len(sc.decTrack.runners) <= 128 &&
@@ -2963,12 +3119,12 @@ func (p *Program) ScanStreamBatch(inputs [][]byte, initCtx ContextFlag, opts Str
 	for idx, data := range inputs {
 		sc := scratches[idx]
 		if len(data) == 0 || len(data) > 0x7fffffff {
-			if _, err := p.ScanStream(data, initCtx, opts, sc); err != nil {
+			if _, err := p.scanStream(data, initCtx, opts, sc, modes.at(idx)); err != nil {
 				return err
 			}
 			continue
 		}
-		p.prepareScanStream(data, initCtx, opts, sc, &bLV[bCount], true)
+		p.prepareScanStream(data, initCtx, opts, sc, &bLV[bCount], true, modes.at(idx))
 		if sc.rawTrack.curMachine != MachineMain || sc.rawTrack.activeDFAMask != 0 || sc.rawTrack.activeSubMask != 0 {
 			p.finishAndTailScanStream(data, 0, initCtx, opts, sc, &bLV[bCount])
 			continue
@@ -2988,13 +3144,16 @@ func (p *Program) ScanStreamBatch(inputs [][]byte, initCtx ContextFlag, opts Str
 func (sc *Scratch) resetStats(bytesTotal int, opts StreamOptions) {
 	st := &sc.Stats
 	st.BytesTotal = bytesTotal
+	sc.longestASCII = 0
+	st.QueryPlusDecoded = false
+	st.SyntaxWindow = SyntaxWindow{}
 	if sc.statsDirtyMorph {
-		for w := 0; w < 4; w++ {
-			base := w << 6
-			for m := st.RawByteMask[w]; m != 0; {
-				bit := bits.TrailingZeros64(m)
-				m &= m - 1
-				st.Freq[base|bit] = 0
+		for w, m := range st.RawByteMask {
+			for ; m != 0; m &= m - 1 {
+				b := uint8(w<<6 | bits.TrailingZeros64(m))
+				st.Freq[b] = 0
+				// Keep full-width counts available through the lane callback.
+				sc.rawFreq[b] = 0
 			}
 		}
 		if !opts.CollectMorphology || bytesTotal == 0 {
@@ -3043,7 +3202,11 @@ func (sc *Scratch) resetStats(bytesTotal int, opts StreamOptions) {
 		st.URLEncBytes = 0
 		st.HTMLEntCount = 0
 		st.HexUniEsc = 0
+		st.JSONASCIIEscapes, st.HTMLNumericASCII = 0, 0
 		st.EvasionUnicodeHits = 0
+		st.BidiMarkHits = 0
+		st.LatinFoldHits = 0
+		st.LatinInfixHits = 0
 		st.CommentHits = 0
 		st.NullBytes = 0
 		st.NestedLayers = 0
@@ -3055,6 +3218,8 @@ func (sc *Scratch) resetStats(bytesTotal int, opts StreamOptions) {
 		st.NormNewlines = 0
 		st.NormSlashes = 0
 		st.NormHighBytes = 0
+		st.NormLetterBytes = 0
+		st.NormOverlongLeads = 0
 		st.NormSymbols = 0
 		st.NormByteMask = [4]uint64{}
 		st.NormTrim = TrackTrimStats{FirstNonWS: -1, LastNonWS: -1}

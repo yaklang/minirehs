@@ -151,6 +151,21 @@ db, _ := minirehs.Compile(patterns,
 // 需要精确 [From,To) 时去掉 WithReportLocation(false), 由 NFA 给出 leftmost-longest 偏移。
 ```
 
+### Ragel 多区域流式扫描
+
+对已分帧的字段，可调用 `Program.NewRegionScanner`，每条消息执行 `Begin`、多次 `Push` 和一次 `Finish`。
+无需预知字段数。每个字段独立结算，回调可读取原文、解码轨迹、类别命中与 `StreamStats`。
+同一时刻最多使用 8 份可复用的 `Scratch`。调用方应保持输入内容稳定，直到回调完成或显式调用 `Flush`。
+
+`RegionLimits` 分别限制字段数和输入字节数，零值表示不限。超限字段整段跳过，由 `RegionStats.Skipped` 计数。
+`RegionTopK` 可单独使用。只设置 `MaxK` 可固定上限，同时设置 `MinK` 和 `ExpandAt` 可按得分调整保留量。
+同分时优先保留较小的字段编号。完整示例见 [ExampleRegionScanner](ragel/regions_test.go)。
+
+启用 `StreamOptions.EnableSyntaxWindow` 后，`StreamStats.SyntaxWindow` 记录原文中 ASCII 标点最多的窗口。
+窗口宽度 64 字节，步长 32 字节，末尾不足一窗也参与比较，同分保留最早区间。
+`Start` 和 `End` 表示左闭右开的字节范围。窗口内的引号、括号、转义标记等计数来自同一段原文。
+Go 和 C99 在主扫描循环里累加计数，独立于内联解码。关闭时返回零值。
+
 ## 测试与基准复现
 
 测试数据在 `testdata/`:

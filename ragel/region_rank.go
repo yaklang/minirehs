@@ -1,0 +1,128 @@
+package ragel
+
+import (
+	"errors"
+	"math"
+	"slices"
+)
+
+// RegionSelection keeps the highest scoring MinK regions and any additional
+// regions scoring at least ExpandAt, up to MaxK. Zero MaxK removes the cap.
+// Scores are non-negative, so setting only MaxK gives a fixed top K and
+// the zero value retains every candidate.
+type RegionSelection struct {
+	MinK, MaxK int
+	ExpandAt   float32
+}
+
+// RegionRank identifies a retained feature slot. Lower Index wins a tie.
+type RegionRank struct {
+	Index, Slot int
+	Score       float32
+}
+
+// RegionTopK ranks without moving the caller's feature vectors. The zero
+// value is ready to use. Reset and reuse it across messages. Heap storage
+// grows with the observed selections, never with the configured limit.
+type RegionTopK struct {
+	config    RegionSelection
+	heap      []RegionRank // worst first until Finish
+	done      bool
+	discarded int
+	peak      float32
+}
+
+func validRegionScore(v float32) bool { return v >= 0 && v <= math.MaxFloat32 }
+
+// Reset starts a new selection. Invalid limits leave the old state intact.
+func (r *RegionTopK) Reset(c RegionSelection) error {
+	if c.MinK < 0 || c.MaxK < 0 || c.MaxK > 0 && c.MinK > c.MaxK || !validRegionScore(c.ExpandAt) {
+		return errors.New("ragel: invalid region selection")
+	}
+	*r = RegionTopK{config: c, heap: r.heap[:0]}
+	return nil
+}
+
+func betterRegion(a, b RegionRank) bool {
+	return a.Score > b.Score || a.Score == b.Score && a.Index < b.Index
+}
+
+func (r *RegionTopK) drop(v float32) {
+	r.discarded++
+	r.peak = max(r.peak, v)
+}
+
+// Offer accepts a unique region index and a non-negative, finite score.
+// Invalid scores are conservatively ranked highest. If kept, overwrite
+// the returned slot with the candidate's features. That slot may be reused
+// on a subsequent eviction. Offer must not be called after Finish.
+func (r *RegionTopK) Offer(index int, score float32) (slot int, kept bool) {
+	if r.done {
+		panic("ragel: Offer after Finish")
+	}
+	if !validRegionScore(score) {
+		score = math.MaxFloat32
+	}
+	n := len(r.heap)
+	item := RegionRank{Index: index, Score: score, Slot: n}
+	c := r.config
+	// Below threshold only the best MinK need to be kept. Once a
+	// higher-scoring item arrives it can evict the last filler directly.
+	full := c.MaxK > 0 && n >= c.MaxK
+	underThreshold := score < c.ExpandAt || (n > 0 && r.heap[0].Score < c.ExpandAt)
+	if full || (n >= c.MinK && underThreshold) {
+		if n == 0 || !betterRegion(item, r.heap[0]) {
+			r.drop(score)
+			return -1, false
+		}
+		r.drop(r.heap[0].Score)
+		item.Slot = r.heap[0].Slot
+		i := 0
+		for child := 1; child < n; child = i*2 + 1 {
+			if child+1 < n && betterRegion(r.heap[child], r.heap[child+1]) {
+				child++
+			}
+			if !betterRegion(item, r.heap[child]) {
+				break
+			}
+			r.heap[i] = r.heap[child]
+			i = child
+		}
+		r.heap[i] = item
+	} else {
+		r.heap = append(r.heap, item)
+		i := n
+		for i > 0 {
+			parent := (i - 1) / 2
+			if !betterRegion(r.heap[parent], item) {
+				break
+			}
+			r.heap[i] = r.heap[parent]
+			i = parent
+		}
+		r.heap[i] = item
+	}
+	return item.Slot, true
+}
+
+// Discarded returns the number and highest score of all rejected or evicted
+// candidates, including those below the expansion threshold.
+func (r *RegionTopK) Discarded() (count int, highest float32) { return r.discarded, r.peak }
+
+// Finish returns ranks in descending priority. The result is borrowed until
+// Reset. Only the compact indices move, never the associated features.
+func (r *RegionTopK) Finish() []RegionRank {
+	if !r.done {
+		slices.SortFunc(r.heap, func(a, b RegionRank) int {
+			if betterRegion(a, b) {
+				return -1
+			}
+			if betterRegion(b, a) {
+				return 1
+			}
+			return 0
+		})
+		r.done = true
+	}
+	return r.heap
+}

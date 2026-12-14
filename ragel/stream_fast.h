@@ -19,6 +19,11 @@
 #define RAGEL_DEC_STAGE_CAP 2048
 #define RAGEL_DEC_LOOKAHEAD_LAG 384
 
+/* A lead can start a fork, continue a previously forked decode or
+ * represent a form space only at the first stage. */
+enum { RAGEL_SD_FORK = 1, RAGEL_SD_CONTINUE, RAGEL_SD_PLUS };
+extern const uint8_t ragel_sd_lead[256];
+
 enum {
     RAGEL_ZW_BEGIN_LINE  = 1 << 0,
     RAGEL_ZW_END_LINE    = 1 << 1,
@@ -54,7 +59,8 @@ enum {
     RAGEL_GUARD_PREV_BOUNDARY = 8,
     RAGEL_GUARD_NEXT_BOUNDARY = 9,
     RAGEL_GUARD_NEXT_NOT = 10,
-    RAGEL_GUARD_OFFSET_BELOW_REG = 11
+    RAGEL_GUARD_OFFSET_BELOW_REG = 11,
+    RAGEL_GUARD_MIN_REMAINING = 12
 };
 
 enum {
@@ -195,6 +201,7 @@ typedef struct {
     uint8_t  pure_ok;
     uint32_t bind_start;
     uint32_t bind_end;
+    uint32_t rune_prefix; // One-based offset in raw_bytes_pool, or zero.
     uint64_t first[8];
     uint64_t chain_tgt[8];
     uint64_t exc_mask[8];
@@ -262,7 +269,6 @@ typedef struct {
     ragel_c_advance_edge *adv_pool;
     uint32_t adv_pool_len;
 
-    uint64_t starter_mask[4];
     uint64_t starter_accept1_mask[4];
     uint64_t starter_union_next[256][4];
     uint32_t starter_start[256];
@@ -284,10 +290,12 @@ typedef struct {
     // Hot 64-byte header (only fields zeroed on reset when no escape triggers!)
     uint8_t  forked;
     uint8_t  seen_space;
+    uint8_t  seen_plus;
     uint8_t  s0_changed;
     uint8_t  finished;
     uint8_t  has_decoded;
     uint8_t  norm_valid_utf8;
+    uint8_t  used_query_plus;
     int32_t  s0_next_idx;
     int32_t  dec_limit;
     int32_t  norm_cap;
@@ -297,10 +305,16 @@ typedef struct {
     int32_t  url_enc_bytes;
     int32_t  html_ent_count;
     int32_t  hex_uni_esc;
+    int32_t  json_ascii_escapes;
+    int32_t  html_numeric_ascii;
     int32_t  evasion_unicode_hits;
+    int32_t  bidi_mark_hits;
+    int32_t  latin_fold_hits;
+    int32_t  latin_infix_hits;
     int32_t  comment_hits;
     int32_t  null_bytes;
     int32_t  nested_layers;
+    int32_t  norm_stride;   /* words per endpoint table supplied by Go */
 
     // Decoded 12-d sketch accumulator
     int32_t  dec_sk_cnt;
@@ -309,6 +323,7 @@ typedef struct {
     uint64_t dec_sk_g3;
     float    dec_sk_acc[12];
 
+    uint8_t  json_string;
     // Stage-0 / Stage-1 / Stage-2 lazy pipeline state (only initialized when forked transitions 0 -> 1)
     uint8_t  s0_in_css_hex;
     int32_t  s0_tag_age;
@@ -320,10 +335,6 @@ typedef struct {
     uint8_t  s0_strip_shell_empty_q;
     uint8_t  s0_strip_esc_el_braces;
 
-    uint8_t  s0_trail[10];
-    uint8_t  s0_trail_len;
-    uint8_t  s1_trail[10];
-    uint8_t  s1_trail_len;
     uint8_t  s2_trail[10];
     uint8_t  s2_trail_len;
 
@@ -342,6 +353,7 @@ typedef struct {
     uint8_t  s2_strip_shell_empty_q;
     uint8_t  s2_strip_esc_el_braces;
 
+    uint8_t  q1_may_decode;
     uint8_t  q2_changed;
     uint8_t  q3_changed;
     uint8_t  dec_utf8_state;
@@ -356,6 +368,9 @@ typedef struct {
     int32_t  norm_newlines;
     int32_t  norm_slashes;
     int32_t  norm_high_bytes;
+    uint32_t dec_rune;
+    int32_t  norm_letter_bytes;
+    int32_t  norm_overlong_leads;
     int32_t  norm_symbols;
 
     int32_t  nt_first_non_ws;
@@ -378,7 +393,29 @@ typedef struct {
     uint8_t  q2_data[RAGEL_DEC_STAGE_CAP];
     int32_t  q2_rf[RAGEL_DEC_STAGE_CAP];
     int32_t  q2_rt[RAGEL_DEC_STAGE_CAP];
+    uint32_t content_enabled;
+    uint32_t norm_freq[256];
 } ragel_c_sd_state;
+
+enum { RAGEL_SD_LOOKAHEAD = 1080 };
+
+static inline int32_t sd_update_tag_age(int32_t cur_age, uint8_t out_b) {
+    if (out_b == '<') return 0;
+    if (out_b == '>' || out_b == ' ' || out_b == '\n') return -1;
+    return (cur_age >= 0) ? (cur_age + 1) : -1;
+}
+
+// The caller has ruled out decoder leads and reserved queue capacity.
+// Keep the raw interval even when this byte needs only case folding.
+static inline void ragel_sd_plain_byte(ragel_c_sd_state *sd, uint8_t lower, int32_t i) {
+    int32_t pos = sd->q1_tail++;
+    sd->q1_data[pos] = lower;
+    sd->q1_rf[pos] = i;
+    sd->q1_rt[pos] = i + 1;
+    sd->s0_next_idx = i + 1;
+    sd->s0_in_css_hex = 0;
+    sd->s0_tag_age = sd_update_tag_age(sd->s0_tag_age, lower);
+}
 
 typedef struct {
     int32_t pos;
@@ -432,10 +469,15 @@ typedef struct {
     int32_t raw_max_nest;
     int32_t repeat_adj;
     int32_t periodic_adj;
+    int32_t ascii_start;
+    int32_t longest_ascii;
     int32_t token_switches;
     int32_t case_flips;
     int32_t alpha_adj;
 
+    uint64_t syntax_prev, syntax_cur, syntax_best;
+    int32_t syntax_end;
+    uint8_t enable_syntax;
     uint8_t has_win_entropy;
     double  min_win_entropy;
     double  max_win_entropy;
@@ -484,6 +526,43 @@ typedef struct {
     uint16_t prod_states[RAGEL_MAX_PRODS];
 } ragel_c_scan_state;
 
+typedef struct {
+    uint64_t sum, distance, squares;
+    int32_t first_from, first_to, last_from, last_to, free_at;
+    uint32_t count, chosen, state;
+} ragel_c_positions;
+
+typedef struct {
+    uint64_t key;
+    uint32_t start, limit;
+    uint16_t hint, unit;
+    uint32_t tabs;
+} ragel_c_syntax_lexer;
+
+typedef struct {
+    ragel_c_syntax_lexer lexer;
+    uint32_t pos, from;
+    uint16_t value, high;
+    uint8_t mode, state, bits, pad;
+    uint32_t units;
+    uint8_t only;
+} ragel_c_field_lexer;
+
+typedef struct {
+    uint64_t key;
+    uint32_t from, to;
+    uint16_t hint, unit;
+} ragel_c_syntax_token;
+
+#define RAGEL_SYNTAX_BATCH 32
+
+// Per-track byte offsets and cumulative digit counts.
+typedef struct {
+    uint8_t offsets[16], digits_before[16];
+    uint8_t digits, count, limit;
+    uint8_t extra_offsets[48], extra_digits[48], pad[5];
+} ragel_c_layout;
+
 // Exact ABI match to Go trackFixed (ptrdata == 0, 8-byte aligned, zero internal padding)
 typedef struct {
     uint64_t       flags[RAGEL_FLAG_WORDS];
@@ -497,12 +576,32 @@ typedef struct {
     int32_t        regs[RAGEL_MAX_REGS];
     uint16_t       cat_hits[RAGEL_MAX_CATEGORIES];
     uint16_t       bigram[RAGEL_MAX_CATEGORIES][RAGEL_MAX_CATEGORIES];
+    ragel_c_positions positions;
+    ragel_c_syntax_lexer lexer;
+    ragel_c_field_lexer field_lex;
+    ragel_c_layout layout;
 } ragel_c_track_fixed;
+
+// Same layout as contentAccum in content.go. This state survives a
+// hand-off between the native loop and a Go action on any byte.
+typedef struct {
+    uint64_t word_squares, window_squares;
+    uint32_t word_lengths[8];
+    uint32_t words, max_word;
+    uint32_t non_ascii, latin_extended, han, max_han;
+    uint32_t sentence_marks, wide_punctuation;
+    uint32_t alpha_digit, camel, underscore, call_starts;
+    uint32_t operator_pairs, comment_pairs, indented, quoted;
+    uint32_t windows, window_sum, first_window, last_window;
+    uint32_t word, han_run, scalar, enabled;
+    uint8_t rem, prev, quote, escaped, pad[4];
+} ragel_c_content;
 
 // Exact ABI match to Go scratchFixed (ptrdata == 0, zero internal padding)
 typedef struct {
     uint32_t freq256[256];
     uint8_t  win24_freq256[256];
+    ragel_c_content content;
 } ragel_c_scratch_fixed;
 
 #define RAGEL_MAX_STEP_ACCEPTS 16
@@ -522,9 +621,12 @@ typedef struct {
     int64_t             roles48[48];
     ragel_c_runner      scratch_runners[RAGEL_MAX_RUNNERS];
     ragel_c_starter_evt scratch_evts[RAGEL_MAX_STARTER_EVENTS];
+    ragel_c_syntax_token tokens[RAGEL_SYNTAX_BATCH];
+    uint32_t token_count;
 } ragel_c_cgo_scratch;
 
-int ragel_c_init_tables(int dummy);
+int ragel_c_init_tables(const uint64_t *syntax_table);
+void ragel_sd_add_letter_range(uint32_t lo, uint32_t hi, uint32_t stride);
 void ragel_c_set_win24_lut(double log2_24, const double *clog2c25);
 ragel_c_prog *ragel_c_prog_alloc(void);
 void ragel_c_prog_free(ragel_c_prog *p);
@@ -558,7 +660,7 @@ int ragel_c_prog_set_starter_nfas(
 );
 int ragel_c_prog_set_glushkov(
     ragel_c_prog *p, uint32_t g_idx, uint8_t nword, uint8_t has_zw,
-    uint8_t pure_ok, uint32_t bind_start, uint32_t bind_end,
+    uint8_t pure_ok, uint32_t bind_start, uint32_t bind_end, uint32_t rune_prefix,
     const uint64_t *first8,
     const uint64_t *chain_tgt8, const uint64_t *exc_mask8, const uint64_t *last_any8,
     const uint64_t *reach_flat, uint32_t reach_len,

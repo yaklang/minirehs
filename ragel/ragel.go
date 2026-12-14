@@ -136,6 +136,7 @@ type Builder struct {
 	parallelDFAs    []parallelDFASpec
 	trackStateSpecs []trackStateSpec
 	modules         []string
+	runePrefixes    bool
 }
 
 // NewBuilder creates an empty Ragel-style operator chain compiler builder.
@@ -144,6 +145,13 @@ func NewBuilder() *Builder {
 		machines: []machineSpec{{id: MachineMain, name: "main"}},
 	}
 }
+
+// EnableRunePrefixes permits the streaming compiler to defer a leading
+// UTF-8 class until its mandatory ASCII literal has matched. Matches still
+// include the complete rune. As with other literal triggers, this changes
+// when runners are admitted. Leave disabled for programs that depend on
+// the original order of simultaneous callbacks or runner eviction.
+func (b *Builder) EnableRunePrefixes() { b.runePrefixes = true }
 
 // Lit constructs a case-sensitive literal operator.
 func (b *Builder) Lit(s string) Expr {
