@@ -75,7 +75,7 @@ func (p *sqlParser) continueComparison(s *SyntaxState, t syntaxToken) bool {
 // Only a complete atom can occupy a side of a direct comparison.
 // RoleExpression persists through later atoms until a term boundary.
 func (f *sqlComparisonFrame) operand(role SyntaxRole, member bool) {
-	if f.current != RoleUnknown && !(member && f.current == RoleIdentifier) {
+	if f.current != RoleUnknown && !(member && f.current == RoleIdentifier && role == RoleIdentifier) {
 		f.current = RoleExpression
 		return
 	}

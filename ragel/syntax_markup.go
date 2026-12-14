@@ -198,6 +198,9 @@ func (p *markupParser) flushText(s *SyntaxState) {
 		v := &s.out.Markup
 		v.TextRuns++
 		v.TextBytes += p.textEnd - p.textFrom
+		if s.opts.MarkupRelations && p.depth > 0 {
+			s.markupRelations.text(p.depth, p.textFrom, p.textEnd)
+		}
 		p.emit(s, RoleText, p.textFrom, p.textEnd)
 	}
 	p.textFrom, p.textEnd = 0, 0
@@ -225,6 +228,9 @@ func (p *markupParser) beginTag(s *SyntaxState, t syntaxToken) {
 
 func (p *markupParser) nameEnd(s *SyntaxState) {
 	p.emit(s, RoleTagName, p.nameFrom, p.last)
+	if s.opts.MarkupRelations && !p.closing {
+		s.markupRelations.begin(p, &s.out.Markup)
+	}
 	if s.opts.HTMLAttributes && !p.closing && p.lang(s) == SyntaxHTML {
 		s.htmlAttributes.beginTag(p, &s.out.Markup)
 	}
@@ -335,6 +341,9 @@ func (p *markupParser) valueToken(s *SyntaxState, t syntaxToken) {
 
 func (p *markupParser) endValue(s *SyntaxState, end uint32) {
 	v := &s.out.Markup
+	if s.opts.MarkupRelations {
+		s.markupRelations.value(p)
+	}
 	if s.opts.HTMLAttributes && p.lang(s) == SyntaxHTML {
 		s.htmlAttributes.endValue(p, end)
 	}
@@ -394,6 +403,9 @@ func (p *markupParser) finishTag(s *SyntaxState, t syntaxToken) {
 		}
 		p.depth = matched - 1
 		elem := s.elements[p.depth]
+		if s.opts.MarkupRelations {
+			s.markupRelations.close(p, v, t.to)
+		}
 		v.Elements++
 		v.Status |= SyntaxComplete
 		role := RoleElement
@@ -420,6 +432,9 @@ func (p *markupParser) finishTag(s *SyntaxState, t syntaxToken) {
 	}
 	if p.depth != 0 {
 		p.children |= 1 << (p.depth - 1)
+	}
+	if s.opts.MarkupRelations {
+		s.markupRelations.open(p, v, t.to)
 	}
 	if p.self {
 		p.emit(s, RoleDelimiter, t.from-1, t.to)
@@ -498,6 +513,9 @@ func (p *markupParser) raw(s *SyntaxState, t syntaxToken) {
 		}
 	case 3:
 		if t.key == '>' {
+			if s.opts.MarkupRelations {
+				s.markupRelations.rawBody(p, p.rawLess.from)
+			}
 			p.childEnd(s, p.rawLess.from, true)
 			p.emit(s, RoleRawText, p.childFrom, p.rawLess.from)
 			p.from = p.rawLess.from

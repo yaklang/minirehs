@@ -41,6 +41,9 @@ type SyntaxOptions struct {
 	// HTMLAttributes links valued attributes to their opening tags and
 	// embedded calls. Only the HTML dialect produces these ranges.
 	HTMLAttributes bool
+	// MarkupRelations retains explicit HTML/XML container, sibling and
+	// text ownership. It does not infer a browser DOM or execute code.
+	MarkupRelations bool
 	// SQLRelations retains bounded operator, operand and scope ranges
 	// for the SQL grammar. It does not apply to InnerLanguages.
 	SQLRelations bool
@@ -68,6 +71,7 @@ var errSyntaxLimits = errors.New("ragel: invalid syntax languages or budget")
 func (o SyntaxOptions) limits() (SyntaxOptions, error) {
 	o.XMLContent = o.XMLContent && o.Languages == SyntaxXML
 	o.HTMLAttributes = o.HTMLAttributes && o.Languages&SyntaxHTML != 0
+	o.MarkupRelations = o.MarkupRelations && o.Languages&(SyntaxHTML|SyntaxXML) != 0
 	if o.SQLRelations && o.Languages&SyntaxSQL == 0 {
 		return SyntaxOptions{}, errSyntaxLimits
 	}
@@ -209,6 +213,7 @@ type SyntaxState struct {
 	relations             *sqlRelationState
 	xmlContent            *xmlContentState
 	htmlAttributes        *htmlAttributeState
+	markupRelations       *markupRelationState
 	sequence              *sequenceState
 	profile               *fieldProfileState
 	footprint             *SyntaxFootprint
@@ -293,6 +298,9 @@ func (s *SyntaxState) resetParsers() {
 	}
 	if s.opts.HTMLAttributes {
 		s.htmlAttributes.reset()
+	}
+	if s.opts.MarkupRelations {
+		s.markupRelations.reset()
 	}
 	s.previous = [7]SyntaxEvent{}
 	s.metrics = metricParser{}

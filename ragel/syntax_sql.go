@@ -47,6 +47,7 @@ type sqlParser struct {
 	callClass                 byte
 	callRole, sigil           byte
 	sigEnd                    uint32
+	integerEnd, fractionAt    uint32
 	joinAt, beforeJoin        uint32
 	implicitName, nonValue    bool
 	comparisonPrefix          byte
@@ -595,7 +596,7 @@ func (p *sqlParser) step(s *SyntaxState, t syntaxToken) {
 			p.expect, p.compared = false, false
 			return
 		}
-		start, kind, conversion := p.start, p.kind, p.casting
+		start, kind, compound := p.start, p.kind, p.casting || p.statement == sqlSelect
 		valid := !p.expect && (p.hasOperand || kind == RoleCall)
 		if valid && kind == RoleCall {
 			p.closeCall(&v.Bindings)
@@ -622,9 +623,10 @@ func (p *sqlParser) step(s *SyntaxState, t syntaxToken) {
 			p.accept(start)
 			v.Groups++
 			if kind == RoleCall {
-				if conversion {
-					// A type conversion is a compound operand even when
-					// its inner expression is a direct comparison.
+				if compound {
+					// A conversion or a query directly inside this frame
+					// (as in ANY (SELECT ...)) is a compound operand.
+					// Comparisons inside it stay in their own scope.
 					p.pair.current = RoleExpression
 				} else {
 					p.pair.call()
@@ -664,6 +666,13 @@ func (p *sqlParser) step(s *SyntaxState, t syntaxToken) {
 		p.role = RoleUnknown
 		return
 	case '.':
+		// The shared lexer separates a decimal point from the digits.
+		// Keep both lexical events, then restore a single comparison
+		// operand only for two contiguous digit runs. Do not join an
+		// identifier, quoted literal, expression or second dot.
+		if p.role == RoleLiteral && p.pair.current == RoleLiteral && p.integerEnd == t.from {
+			p.fractionAt = t.to
+		}
 		if p.role != RoleIdentifier {
 			p.flow.wrap()
 			p.pair.current = RoleExpression
@@ -679,7 +688,17 @@ func (p *sqlParser) step(s *SyntaxState, t syntaxToken) {
 		return
 	}
 	if t.number() {
+		start := p.left
 		p.operand(s, RoleLiteral, t.from, t.to)
+		if p.fractionAt != 0 && p.fractionAt == t.from {
+			p.pair.current = RoleLiteral
+			if s.opts.SQLRelations {
+				f := &s.relations.frames[p.depth]
+				f.decimalFrom, f.decimalTo = start, t.to
+			}
+		} else {
+			p.integerEnd = t.to
+		}
 		return
 	}
 	if !t.name() {

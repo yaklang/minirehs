@@ -77,12 +77,54 @@ type SQLScope struct {
 	Depth      uint8
 }
 
+// SQLComparisonGeometry aggregates direct comparisons with a complete
+// byte range, including those beyond the retained evidence. Width is
+// measured from the first byte of the left operand through the end of
+// the right. MaxGap is the largest single gap between an operand and
+// its operator. Adjacent counts tests with no gap on at least one side.
+// First and Last bound the half-open range of all direct pairs. AND
+// and OR only link comparisons in the same frame.
+type SQLComparisonGeometry struct {
+	First, Last, MaxWidth, MaxGap             uint32
+	Count, Adjacent, Nested, Negated, And, Or uint16
+}
+
+func (g *SQLComparisonGeometry) observe(c *SQLComparison) {
+	if g.Count == 0 || c.LeftStart < g.First {
+		g.First = c.LeftStart
+	}
+	g.Last = max(g.Last, c.RightEnd)
+	g.MaxWidth = max(g.MaxWidth, c.RightEnd-c.LeftStart)
+	a, b := c.OperatorStart-c.LeftEnd, c.RightStart-c.OperatorEnd
+	g.MaxGap = max(g.MaxGap, a, b)
+	g.Count++
+	if a == 0 || b == 0 {
+		g.Adjacent++
+	}
+	if c.Depth > 0 {
+		g.Nested++
+	}
+	if c.PrefixNot {
+		g.Negated++
+	}
+	if c.Linked {
+		// The grammar admits exactly two logical connectors here.
+		switch c.LinkEnd - c.LinkStart {
+		case 2:
+			g.Or++
+		case 3:
+			g.And++
+		}
+	}
+}
+
 // SQLRelations retains the first completed direct comparisons and local
 // scopes, in completion order. Separate omission counters indicate loss of
 // geometry even when the aggregate counts fit. Consult SyntaxSummary.Status
 // and SQLSyntax.Status for parser limits and unfinished outer constructs.
 // The observer stores no input bytes and makes no judgement about intent.
 type SQLRelations struct {
+	Geometry                          SQLComparisonGeometry
 	Comparisons                       [MaxSyntaxEvidence]SQLComparison
 	Scopes                            [2 * MaxSyntaxEvidence]SQLScope
 	ComparisonCount, ScopeCount       uint8
@@ -134,14 +176,15 @@ type sqlRelationState struct {
 }
 
 type sqlRelationFrame struct {
-	leftEnd, opStart, opEnd uint32
-	predicateStart          uint32
-	linkStart               uint32
-	op                      SQLComparator
-	predicate               SQLScopeKind
-	linkSize                uint8
-	previous                int8
-	prefixNot               bool
+	leftStart, decimalFrom, decimalTo uint32
+	leftEnd, opStart, opEnd           uint32
+	predicateStart                    uint32
+	linkStart                         uint32
+	op                                SQLComparator
+	predicate                         SQLScopeKind
+	linkSize                          uint8
+	previous                          int8
+	prefixNot                         bool
 }
 
 func (r *sqlRelationState) reset() {
@@ -202,6 +245,14 @@ func (r *sqlRelationState) closeClause(p *sqlParser) {
 
 func (r *sqlRelationState) begin(p *sqlParser, t syntaxToken) {
 	f := &r.frames[p.depth]
+	f.leftStart = p.left
+	end := p.end
+	if p.comparisonPrefix == sqlNotPattern {
+		end = f.leftEnd
+	}
+	if f.decimalTo != 0 && f.decimalTo == end {
+		f.leftStart = f.decimalFrom
+	}
 	if p.comparisonPrefix == sqlNotPattern {
 		f.opEnd = t.to
 		switch {
@@ -264,17 +315,20 @@ func (r *sqlRelationState) identity(p *sqlParser, end uint32) {
 
 func (r *sqlRelationState) complete(p *sqlParser) {
 	v, f := &r.out, &r.frames[p.depth]
-	if int(v.ComparisonCount) == len(v.Comparisons) || f.op == 0 ||
-		p.comparisonAt >= f.leftEnd || f.leftEnd > f.opStart || f.opStart >= f.opEnd ||
-		f.opEnd > p.left || p.left >= p.end {
+	right := p.left
+	if f.decimalTo != 0 && f.decimalTo == p.end {
+		right = f.decimalFrom
+	}
+	if f.op == 0 ||
+		f.leftStart >= f.leftEnd || f.leftEnd > f.opStart || f.opStart >= f.opEnd ||
+		f.opEnd > right || right >= p.end {
 		v.OmittedComparisons++
 		f.previous = -1
 		return
 	}
-	c := &v.Comparisons[v.ComparisonCount]
-	*c = SQLComparison{
-		LeftStart: p.comparisonAt, LeftEnd: f.leftEnd, Left: p.pair.left,
-		RightStart: p.left, RightEnd: p.end, Right: p.role,
+	c := SQLComparison{
+		LeftStart: f.leftStart, LeftEnd: f.leftEnd, Left: p.pair.left,
+		RightStart: right, RightEnd: p.end, Right: p.role,
 		Operator: f.op, OperatorStart: f.opStart, OperatorEnd: f.opEnd,
 		Depth: p.depth, FrameStart: p.start, Linked: p.pair.linked, Previous: -1, PrefixNot: f.prefixNot,
 	}
@@ -285,6 +339,13 @@ func (r *sqlRelationState) complete(p *sqlParser) {
 	if p.predicateScope() {
 		c.Predicate, c.PredicateStart = f.predicate, f.predicateStart
 	}
+	v.Geometry.observe(&c)
+	if int(v.ComparisonCount) == len(v.Comparisons) {
+		v.OmittedComparisons++
+		f.previous = -1
+		return
+	}
+	v.Comparisons[v.ComparisonCount] = c
 	f.previous = int8(v.ComparisonCount)
 	v.ComparisonCount++
 }

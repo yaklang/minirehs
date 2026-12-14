@@ -16,8 +16,20 @@ func checkSQLRelations(t testing.TB, v *SyntaxSummary, r *SQLRelations) {
 	if uint32(r.ComparisonCount)+r.OmittedComparisons != n {
 		t.Fatalf("comparison accounting differs: %+v vs %d + %d", p, r.ComparisonCount, r.OmittedComparisons)
 	}
+	g := r.Geometry
+	if g.Count < uint16(r.ComparisonCount) || uint32(g.Count) > n || g.Nested > g.Count ||
+		g.Adjacent > g.Count || g.Negated > g.Count || g.And+g.Or > p.Linked ||
+		g.Last > v.Processed || g.First > g.Last || g.MaxWidth > g.Last-g.First || g.MaxGap > g.MaxWidth ||
+		g.Count == 0 && g != (SQLComparisonGeometry{}) || g.Count > 0 && g.MaxWidth == 0 ||
+		uint32(g.Count) == n && g.And+g.Or != p.Linked {
+		t.Fatalf("invalid SQL geometry %+v for %+v", g, p)
+	}
 	var predicates, links uint16
 	for i, c := range r.Comparisons[:r.ComparisonCount] {
+		if c.LeftStart < g.First || c.RightEnd > g.Last || c.RightEnd-c.LeftStart > g.MaxWidth ||
+			c.OperatorStart-c.LeftEnd > g.MaxGap || c.RightStart-c.OperatorEnd > g.MaxGap {
+			t.Fatalf("comparison outside aggregate %+v for %+v", c, g)
+		}
 		if c.LeftStart >= c.LeftEnd || c.LeftEnd > c.OperatorStart || c.OperatorStart >= c.OperatorEnd || c.OperatorEnd > c.RightStart ||
 			c.RightStart >= c.RightEnd || c.RightEnd > v.Processed || c.Depth > v.SQL.Depth || c.FrameStart > c.LeftStart || c.Operator == 0 ||
 			c.PredicateStart > c.LeftStart || c.Left == RoleUnknown || c.Right == RoleUnknown {
@@ -48,6 +60,50 @@ func checkSQLRelations(t testing.TB, v *SyntaxSummary, r *SQLRelations) {
 	for _, f := range r.Scopes[:r.ScopeCount] {
 		if f.Start >= f.End || f.End > v.Processed || f.Depth > v.SQL.Depth || f.Kind == SQLNoScope {
 			t.Fatalf("invalid scope %+v", f)
+		}
+	}
+}
+
+func TestSyntaxSQLGeometry(t *testing.T) {
+	const input = "WHERE 12.50<=amount AND round(cost, 2) > 0.75 OR price=9.0"
+	s, err := NewSyntaxState(SyntaxOptions{Languages: SyntaxAll, SQLRelations: true}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i <= len(input); i++ {
+		s.Reset()
+		s.Push([]byte(input[:i]))
+		s.Push([]byte(input[i:]))
+		v := s.Finish()
+		r := s.SQLRelations()
+		checkSQLRelations(t, v, r)
+		if v.SQL.Pairs != (SQLComparisonFlow{ColumnValues: 2, CallValues: 1, Scoped: 3, Linked: 2}) ||
+			r.Geometry != (SQLComparisonGeometry{First: 6, Last: uint32(len(input)), MaxWidth: uint32(len("round(cost, 2) > 0.75")), MaxGap: 1, Count: 3, Adjacent: 2, And: 1, Or: 1}) {
+			t.Fatalf("cut %d: %+v, %+v", i, v.SQL.Pairs, r.Geometry)
+		}
+		c, d := r.Comparisons[0], r.Comparisons[1]
+		if input[c.LeftStart:c.LeftEnd] != "12.50" || input[d.RightStart:d.RightEnd] != "0.75" {
+			t.Fatal("wrong decimal coordinates")
+		}
+	}
+	const n = MaxSyntaxEvidence + 3
+	raw := "WHERE " + strings.Repeat("v=1 AND ", n-1) + "item   >=    4.0600"
+	s.Reset()
+	s.Push([]byte(raw))
+	v := s.Finish()
+	r := s.SQLRelations()
+	checkSQLRelations(t, v, r)
+	g := r.Geometry
+	if r.OmittedComparisons != 3 || g.Count != n || g.MaxGap != 4 || g.And != n-1 ||
+		g.MaxWidth != uint32(len("item   >=    4.0600")) || g.Last != uint32(len(raw)) {
+		t.Fatalf("lost geometry after capacity: %+v", g)
+	}
+	for _, bad := range []string{"1.2.3", "v.2", "null.1", "'3'.1", "1 .2", "1. 2", "1./**/2", "1.2+3", "x+1.2", "1.2.3.4", "1.2.3abc"} {
+		s.Reset()
+		s.Push([]byte("WHERE amount=" + bad))
+		v = s.Finish()
+		if v.SQL.Pairs != (SQLComparisonFlow{}) || s.SQLRelations().Geometry != (SQLComparisonGeometry{}) {
+			t.Fatalf("joined a compound operand %q", bad)
 		}
 	}
 }
@@ -248,6 +304,8 @@ func FuzzSyntaxSQLRelations(f *testing.F) {
 		"SELECT * FROM logs WHERE f(x=1)=z AND id=(SELECT id FROM t WHERE status=4)",
 		"WHERE n>2 OR (num IS DISTINCT -- line\n FROM 1 OR id=%3F)",
 		"SELECT a=1 FROM t JOIN u ON u.id=t.id HAVING count(*)>=2",
+		"WHERE 1.23<x AND NOT amount>3.75 OR other=8.0",
+		"WHERE z=1 AND a=2 AND x=3 AND y=4 AND b=5 AND c=6 OR f=7 AND g=8 AND h=9",
 		"SELECT CAST(x=1 AS int) AS flag, x IS NOT NULL",
 	} {
 		f.Add([]byte(raw), uint16(len(raw)+3), uint8(0))
