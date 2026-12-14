@@ -274,11 +274,14 @@ func TestEngineWindowDedup(t *testing.T) {
 }
 
 func TestEngineNumAlwaysOn(t *testing.T) {
-	db, _ := Compile([]Pattern{
+	db, err := Compile([]Pattern{
 		{ID: 1, Expr: `foobar`},    // 有字面量, 非 always-on
 		{ID: 2, Expr: `[0-9]{3,}`}, // always-on exact
 		{ID: 3, Expr: `x(?!y)`},    // regexp2-only always-on
 	}, WithLogger(silentLogger{}))
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer db.Close()
 	if n := db.Info().NumAlwaysOn; n != 2 {
 		t.Errorf("NumAlwaysOn=%d want 2", n)

@@ -9,6 +9,16 @@ import (
 	"time"
 )
 
+// The scalar backend does not dispatch native tasks. Give it the same
+// permanent workers so ownership and eviction are exercised on both builds.
+// On native builds the scan itself must still start them.
+func scanGroupWorkerFixture(g *Group, root *scratch) error {
+	if engineTier == 3 {
+		root.startWorkers()
+	}
+	return g.db.Scan(bytes.Repeat([]byte("token123 "), 80), root, nil)
+}
+
 func TestGroupCloseOwnsWorkerScratch(t *testing.T) {
 	g, err := BuildGroup([]string{`token[0-9]+`}, WithGroupExistenceOnly(true))
 	if err != nil {
@@ -22,7 +32,7 @@ func TestGroupCloseOwnsWorkerScratch(t *testing.T) {
 	root := sc.(*scratch)
 	defer root.Close() // also clean up the known-bad pool during reproduction
 	// Short tasks run inline. This ownership test must actually start workers.
-	if err := g.db.Scan(bytes.Repeat([]byte("token123 "), 80), sc, nil); err != nil {
+	if err := scanGroupWorkerFixture(g, root); err != nil {
 		g.putScratch(sc)
 		t.Fatal(err)
 	}
@@ -85,25 +95,29 @@ func TestGroupPoolEvictionAndClose(t *testing.T) {
 	}
 	defer g.Close()
 	var borrowed []*scratch
-	for i := 0; i < maxGroupIdleScratch+3; i++ {
-		s, err := g.getScratchErr()
-		if err != nil {
-			t.Fatal(err)
+	func() {
+		// Release every admission before Close, including on Fatal while
+		// borrowing or scanning. Closing the scratch alone leaks admission.
+		defer func() {
+			for _, s := range borrowed {
+				g.putScratch(s)
+			}
+		}()
+		for i := 0; i < maxGroupIdleScratch+3; i++ {
+			s, err := g.getScratchErr()
+			if err != nil {
+				t.Fatal(err)
+			}
+			root := s.(*scratch)
+			borrowed = append(borrowed, root)
+			if err := scanGroupWorkerFixture(g, root); err != nil {
+				t.Fatal(err)
+			}
+			if root.mergedTasks == nil {
+				t.Fatal("eviction fixture did not start workers")
+			}
 		}
-		root := s.(*scratch)
-		defer root.Close()
-		if err := g.db.Scan(bytes.Repeat([]byte("token123 "), 80), root, nil); err != nil {
-			g.putScratch(root)
-			t.Fatal(err)
-		}
-		if root.mergedTasks == nil {
-			t.Fatal("eviction fixture did not start workers")
-		}
-		borrowed = append(borrowed, root)
-	}
-	for _, s := range borrowed {
-		g.putScratch(s)
-	}
+	}()
 	runtime.GC() // channel-owned idle scratch must survive GC, or close explicitly
 	closed := 0
 	for _, s := range borrowed {
@@ -189,11 +203,12 @@ func TestGroupOversizedScratchIsReleased(t *testing.T) {
 	}
 	root := s.(*scratch)
 	defer root.Close()
-	if err := g.db.Scan(bytes.Repeat([]byte("token123 "), 80), root, nil); err != nil {
+	if err := scanGroupWorkerFixture(g, root); err != nil {
 		g.putScratch(root)
 		t.Fatal(err)
 	}
 	if root.mergedTasks == nil {
+		g.putScratch(root)
 		t.Fatal("oversized fixture did not start workers")
 	}
 	root.cpairs = make([]int32, int(groupScratchBufferBudget/4)+1)
@@ -206,6 +221,7 @@ func TestGroupOversizedScratchIsReleased(t *testing.T) {
 		t.Fatal(err)
 	}
 	if fresh == root {
+		g.putScratch(fresh)
 		t.Fatal("closed scratch reused after a burst")
 	}
 	if err := g.db.Scan([]byte("token456"), fresh, nil); err != nil {
@@ -287,7 +303,7 @@ func TestGroupFinalizerClosesOwnedCache(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := g.db.Scan(bytes.Repeat([]byte("token123 "), 80), s, nil); err != nil {
+		if err := scanGroupWorkerFixture(g, s.(*scratch)); err != nil {
 			g.putScratch(s)
 			g.Close()
 			t.Fatal(err)
