@@ -221,10 +221,14 @@ func (s *SyntaxState) forkField() {
 		return
 	}
 	d := s.field.dst
-	sequence := d.sequence
+	sequence, footprint := d.sequence, d.footprint
 	inner, relations, content, attrs := d.inner, d.relations, d.xmlContent, d.htmlAttributes
 	*d = *s
 	d.sequence = sequence
+	d.footprint = footprint
+	if s.opts.Footprint {
+		*d.footprint = *s.footprint
+	}
 	if s.opts.Sequence {
 		*d.sequence = *s.sequence
 	}

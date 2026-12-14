@@ -91,6 +91,9 @@ type innerState struct {
 }
 
 func (s *SyntaxState) prepareObservers(opts SyntaxOptions) {
+	if opts.Footprint && opts.Languages != 0 && s.footprint == nil {
+		s.footprint = new(SyntaxFootprint)
+	}
 	if opts.Sequence && opts.Languages != 0 && s.sequence == nil {
 		s.sequence = new(sequenceState)
 	}
@@ -115,6 +118,7 @@ func (s *SyntaxState) prepareObservers(opts SyntaxOptions) {
 	opts.XMLContent = false
 	opts.HTMLAttributes = false
 	opts.Sequence = false
+	opts.Footprint = false
 	s.inner.child.opts = opts
 }
 

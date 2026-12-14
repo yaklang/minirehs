@@ -46,7 +46,10 @@ type SyntaxOptions struct {
 	SQLRelations bool
 	// Sequence collects token and role transitions on each outer
 	// track. It does not enable any additional grammar.
-	Sequence                      bool
+	Sequence bool
+	// Footprint records where token and grammar roles overlap in a
+	// bounded grid. It does not enable any additional grammar.
+	Footprint                     bool
 	MaxBytes, MaxTokens, MaxDepth int
 }
 
@@ -204,6 +207,7 @@ type SyntaxState struct {
 	xmlContent            *xmlContentState
 	htmlAttributes        *htmlAttributeState
 	sequence              *sequenceState
+	footprint             *SyntaxFootprint
 	observe               func(SyntaxEvent)
 	reduce                TokenReducer
 	registers             TokenRegisters
@@ -261,6 +265,9 @@ func (s *SyntaxState) Reset() {
 	if s.opts.Sequence {
 		*s.sequence = sequenceState{}
 	}
+	if s.opts.Footprint {
+		*s.footprint = SyntaxFootprint{}
+	}
 	s.resetParsers()
 }
 
@@ -305,6 +312,9 @@ func (s *SyntaxState) token(t syntaxToken) {
 	}
 	if s.opts.Sequence {
 		s.sequence.token(t)
+	}
+	if s.opts.Footprint {
+		s.footprint.token(t)
 	}
 	if t.key != '\r' && t.key != '\n' {
 		s.terminated = t.key == ';'
@@ -360,6 +370,9 @@ func (s *SyntaxState) finish(l *syntaxLexer, n uint64, partial bool) *SyntaxSumm
 	} else {
 		s.endRequest()
 	}
+	if s.opts.Footprint {
+		s.footprint.extend(v.Processed)
+	}
 	return v
 }
 
@@ -378,6 +391,9 @@ func (s *SyntaxState) event(lang SyntaxLanguage, role SyntaxRole, from, to uint3
 		s.sequence.event(e)
 	}
 	structural := structuralRole(role)
+	if s.opts.Footprint {
+		s.footprint.event(e, structural)
+	}
 	if structural && role != RoleRecovery {
 		s.relate(e)
 	}
