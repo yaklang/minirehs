@@ -177,9 +177,10 @@ func TestSyntaxSequenceLimits(t *testing.T) {
 	} {
 		s, _ := NewSyntaxState(o, nil)
 		b := []byte(strings.Repeat("view((abc)) + ", 64) + "%2")
-		run := func() { s.Reset(); s.Push(b); s.Finish(); _ = s.Sequence().Roles.Complexity() }
+		// Measure collection separately from the optional logarithms.
+		run := func() { s.Reset(); s.Push(b); s.Finish(); _ = s.Sequence() }
 		if n := testing.AllocsPerRun(20, run); n != 0 {
-			t.Fatal(n)
+			t.Fatalf("sequence collection allocated %g times per scan", n)
 		}
 		checkSequence(t, s.Finish(), s.Sequence())
 		if o.Field != FieldIdentity {
@@ -188,6 +189,24 @@ func TestSyntaxSequenceLimits(t *testing.T) {
 				t.Fatal("expected truncated escape")
 			}
 			checkSequence(t, f.Summary, s.FieldSequence())
+		}
+	}
+}
+
+func TestSyntaxSequenceComplexityAllocations(t *testing.T) {
+	// ASan instruments math.Log2 on Linux. A marginal with two classes
+	// (n,1) and no transitions needs just the costs for n and n+1.
+	// The reducer itself must add no allocations, including on ASan.
+	for _, n := range []int{63, 4097} {
+		var q SyntaxTransitions
+		q.Counts[0], q.Counts[1] = uint32(n), 1
+		var want, got float64
+		base := testing.AllocsPerRun(20, func() {
+			want = (roleCost(n+1) - roleCost(n)) / float64(n+1)
+		})
+		alloc := testing.AllocsPerRun(20, func() { got = q.Complexity().Entropy })
+		if got != want || alloc > base {
+			t.Fatalf("n=%d entropy=%g want=%g allocations=%g math=%g", n, got, want, alloc, base)
 		}
 	}
 }
