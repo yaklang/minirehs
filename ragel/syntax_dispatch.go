@@ -14,7 +14,7 @@ func (s *SyntaxState) consume(t syntaxToken) {
 		s.json.candidate(s, t)
 	}
 	if s.opts.JavaScriptRelations {
-		s.scriptBranch.consume(s,t)
+		s.scriptBranch.consume(s, t)
 	}
 	if s.opts.Languages&(SyntaxHTML|SyntaxXML) != 0 && s.markup.step(s, t) {
 		return
