@@ -90,7 +90,13 @@ type innerState struct {
 	active     bool
 }
 
-func (s *SyntaxState) prepareInner(opts SyntaxOptions) {
+func (s *SyntaxState) prepareObservers(opts SyntaxOptions) {
+	if opts.SQLRelations && opts.Languages&SyntaxSQL != 0 && s.relations == nil {
+		s.relations = new(sqlRelationState)
+	}
+	if opts.XMLContent && opts.Languages == SyntaxXML && s.xmlContent == nil {
+		s.xmlContent = new(xmlContentState)
+	}
 	if opts.InnerLanguages == 0 || opts.Languages == 0 {
 		return
 	}
@@ -99,6 +105,8 @@ func (s *SyntaxState) prepareInner(opts SyntaxOptions) {
 	}
 	opts.Languages, opts.InnerLanguages = opts.InnerLanguages, 0
 	opts.Field, opts.IncludeBase64, opts.XMLAttributes = FieldIdentity, false, false
+	opts.SQLRelations = false
+	opts.XMLContent = false
 	s.inner.child.opts = opts
 }
 

@@ -30,6 +30,19 @@ func TestSyntaxSQLComparisonFlow(t *testing.T) {
 		{"SELECT @user=1, $scope=2, price=:value, x=y.z", SQLComparisonFlow{ColumnPairs: 1}},
 		{"WHERE price>2 AND quantity+tax=7 OR status='backorder'", SQLComparisonFlow{ColumnValues: 2, Scoped: 2}},
 		{"SELECT x FROM shipments WHERE col='unclosed", SQLComparisonFlow{}},
+		{"WHERE city NOT LIKE 'A%' OR title NOT /* gap */ ILIKE 'B%' OR x RLIKE pat", SQLComparisonFlow{ColumnValues: 2, ColumnPairs: 1, Linked: 2, Scoped: 3}},
+		{"SELECT a NOT IN ('a','b'), b NOT BETWEEN 1 AND 3, x NOT LIKE", SQLComparisonFlow{}},
+		{"SELECT cast(not x > 2 as int), not price > 1, a IS NOT NULL", SQLComparisonFlow{ColumnValues: 3}},
+		{"SELECT a IS DISTINCT FROM b, a IS NOT DISTINCT FROM 1 FROM t", SQLComparisonFlow{ColumnPairs: 1, ColumnValues: 1}},
+		{"WHERE a IS /* annotation */ NOT DISTINCT -- line\n FROM ? AND b IS NULL", SQLComparisonFlow{ColumnParameters: 1, ColumnValues: 1, Scoped: 2, Linked: 1}},
+		{"SELECT a IS DISTINCT 3, b IS DISTINCT 'z', b IS NOT NOT NULL, x IS DISTINCT FROM", SQLComparisonFlow{}},
+		{"SELECT a IS DISTINCT; SELECT b FROM x WHERE c IS NOT NULL", SQLComparisonFlow{ColumnValues: 1, Scoped: 1}},
+		{"SELECT CAST(x=1 AS int) = 2, y = CAST(z AS text), f(x) = 4", SQLComparisonFlow{ColumnValues: 1, CallValues: 1}},
+		{"WHERE CAST(lower(s) AS text)='s' OR a IS DISTINCT FROM b + c", SQLComparisonFlow{}},
+		{"SELECT archived IS NULL hidden, price>3 costly FROM t", SQLComparisonFlow{ColumnValues: 2}},
+		{"SELECT a+b=1 bad, x=y*z skip FROM t", SQLComparisonFlow{}},
+		{"SELECT * FROM x JOIN y ON x.id=y.id LEFT OUTER JOIN z ON z.id=y.id", SQLComparisonFlow{ColumnPairs: 2, Scoped: 2}},
+		{"CREATE TABLE t(a INT CHECK(a>0), b INT, CHECK(a<b), UNIQUE(a,b))", SQLComparisonFlow{ColumnPairs: 1, ColumnValues: 1}},
 	} {
 		raw := []byte(tc.query)
 		for i := 0; i <= len(raw); i++ {

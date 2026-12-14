@@ -34,7 +34,13 @@ type SyntaxOptions struct {
 	// XMLAttributes adds quoted values to InnerSyntax for an explicit
 	// SyntaxXML parent. Mixed HTML/XML input keeps its existing grammar.
 	// It has no effect without InnerLanguages.
-	XMLAttributes                 bool
+	XMLAttributes bool
+	// XMLContent records direct text leaves and CDATA sections in an
+	// explicit SyntaxXML track. It does not run a nested grammar.
+	XMLContent bool
+	// SQLRelations retains bounded operator, operand and scope ranges
+	// for the SQL grammar. It does not apply to InnerLanguages.
+	SQLRelations                  bool
 	MaxBytes, MaxTokens, MaxDepth int
 }
 
@@ -48,6 +54,10 @@ const (
 var errSyntaxLimits = errors.New("ragel: invalid syntax languages or budget")
 
 func (o SyntaxOptions) limits() (SyntaxOptions, error) {
+	o.XMLContent = o.XMLContent && o.Languages == SyntaxXML
+	if o.SQLRelations && o.Languages&SyntaxSQL == 0 {
+		return SyntaxOptions{}, errSyntaxLimits
+	}
 	if o.InnerLanguages&^SyntaxAll != 0 || o.InnerLanguages != 0 && (o.Languages == 0 || o.Languages == SyntaxTokens) {
 		return SyntaxOptions{}, errSyntaxLimits
 	}
@@ -183,6 +193,8 @@ type SyntaxState struct {
 	opts                  SyntaxOptions
 	field                 *syntaxFieldState
 	inner                 *innerState
+	relations             *sqlRelationState
+	xmlContent            *xmlContentState
 	observe               func(SyntaxEvent)
 	reduce                TokenReducer
 	registers             TokenRegisters
@@ -216,7 +228,7 @@ func NewSyntaxState(opts SyntaxOptions, observe func(SyntaxEvent)) (*SyntaxState
 		return nil, errSyntaxLimits
 	}
 	s := &SyntaxState{opts: o, observe: observe}
-	s.prepareInner(o)
+	s.prepareObservers(o)
 	s.Reset()
 	return s, nil
 }
@@ -241,6 +253,14 @@ func (s *SyntaxState) Reset() {
 }
 
 func (s *SyntaxState) resetParsers() {
+	// A confirmed HTTP envelope also restarts the language summaries
+	// at the body. Head offsets cannot describe operands in that body.
+	if s.opts.SQLRelations {
+		s.relations.reset()
+	}
+	if s.opts.XMLContent {
+		s.xmlContent.out = XMLContentSet{}
+	}
 	s.previous = [7]SyntaxEvent{}
 	s.metrics = metricParser{}
 	s.sql = sqlParser{}

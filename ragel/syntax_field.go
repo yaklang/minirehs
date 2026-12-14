@@ -195,7 +195,7 @@ func (s *SyntaxState) prepareField() {
 		p.dst = new(SyntaxState)
 	}
 	if !s.fieldOnly {
-		p.dst.prepareInner(s.opts)
+		p.dst.prepareObservers(s.opts)
 	}
 	p.decoder = fieldLexer{mode: s.opts.Field}
 	p.view.Summary = nil
@@ -221,9 +221,15 @@ func (s *SyntaxState) forkField() {
 		return
 	}
 	d := s.field.dst
-	inner := d.inner
+	inner, relations, content := d.inner, d.relations, d.xmlContent
 	*d = *s
-	d.inner = inner
+	d.inner, d.relations, d.xmlContent = inner, relations, content
+	if s.opts.XMLContent {
+		*d.xmlContent = *s.xmlContent
+	}
+	if s.opts.SQLRelations {
+		*d.relations = *s.relations
+	}
 	if s.opts.InnerLanguages != 0 {
 		// The prefix may end inside a string. Keep both child stacks
 		// independent after the first decoding change.

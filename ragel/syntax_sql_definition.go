@@ -14,6 +14,7 @@ const (
 	sqlType
 	sqlConstraint
 	sqlDefinitionWord
+	sqlCheck
 )
 
 func sqlStatement(kind byte, t syntaxToken) byte {
@@ -36,8 +37,11 @@ func sqlStatement(kind byte, t syntaxToken) byte {
 var sqlDefinitions = func() map[uint64]byte {
 	m := make(map[uint64]byte)
 	for k, s := range map[byte]string{
-		sqlType:           "int integer smallint bigint tinyint bit varchar nvarchar char character text string binary varbinary decimal numeric float real double boolean bool date datetime time timestamp interval json jsonb uuid bytea serial",
-		sqlConstraint:     "key check unique references",
+		sqlType:       "int integer smallint bigint tinyint bit varchar nvarchar char character text string binary varbinary decimal numeric float real double boolean bool date datetime time timestamp interval json jsonb uuid bytea serial",
+		sqlConstraint: "key unique references",
+		// CHECK contains an expression. Key and reference lists contain
+		// declarations and keep the stricter operand boundary.
+		sqlCheck:          "check",
 		sqlDefinitionWord: "constraint primary foreign default generated collate cascade restrict column add rename to using after before",
 	} {
 		for _, word := range strings.Fields(s) {

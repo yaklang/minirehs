@@ -225,6 +225,11 @@ func (p *markupParser) beginTag(s *SyntaxState, t syntaxToken) {
 
 func (p *markupParser) nameEnd(s *SyntaxState) {
 	p.emit(s, RoleTagName, p.nameFrom, p.last)
+	if s.opts.XMLContent && !p.closing && p.depth < MaxSyntaxDepth {
+		s.xmlContent.frames[p.depth] = xmlContentFrame{
+			nameEnd: p.last, recoveries: s.out.Markup.Recoveries, ambiguous: p.opaque || p.tag&lexNumber != 0,
+		}
+	}
 	p.tagKind = htmlOther
 	if p.lang(s) == SyntaxHTML && !p.opaque {
 		p.tagKind = htmlKinds[p.tag]
@@ -385,6 +390,9 @@ func (p *markupParser) finishTag(s *SyntaxState, t syntaxToken) {
 		}
 		if p.lang(s) == SyntaxXML {
 			if p.children&(1<<p.depth) == 0 && elem.body < p.from {
+				if s.opts.XMLContent && !s.xmlContent.frames[p.depth].mixed {
+					s.xmlContent.record(s, p.depth, InnerXMLText, elem.body, p.from)
+				}
 				if int(v.LeafCount) < len(v.LeafBody) {
 					v.LeafBody[v.LeafCount] = [2]uint32{elem.body, p.from}
 				}
@@ -504,6 +512,9 @@ func (p *markupParser) declaration(s *SyntaxState, t syntaxToken) {
 	if p.mode == markCDATA {
 		if c == '>' && p.tail == 2 && p.last == t.from {
 			p.emit(s, RoleCDATA, p.from, t.to)
+			if s.opts.XMLContent && p.depth > 0 && s.xmlContent.cdata && t.to >= p.from+12 {
+				s.xmlContent.record(s, p.depth-1, InnerCDATA, p.from+9, t.to-3)
+			}
 			s.out.Markup.CDATA++
 			p.mode = markText
 		}
@@ -523,6 +534,9 @@ func (p *markupParser) declaration(s *SyntaxState, t syntaxToken) {
 			p.cdata = 1
 		case p.cdata == 1 && t.word("cdata"):
 			p.cdata = 2
+			if s.opts.XMLContent {
+				s.xmlContent.cdata = t.hint&hintLowerCase == 0 && t.from == p.from+3
+			}
 		case p.cdata == 2 && c == '[':
 			p.mode, p.brackets = markCDATA, 0
 			if s.opts.Languages&SyntaxXML != 0 {
@@ -633,6 +647,9 @@ func (p *markupParser) advance(s *SyntaxState, t syntaxToken) bool {
 				p.closing, p.mode = true, markClose
 				return true
 			case p.mode == markLess && (c == '!' || c == '?'):
+				if s.opts.XMLContent && p.depth > 0 {
+					s.xmlContent.frames[p.depth-1].mixed = true
+				}
 				p.flushText(s)
 				p.brackets, p.tail, p.declQuote = 0, 0, 0
 				p.cdata, p.doctype = 0, false
@@ -647,6 +664,9 @@ func (p *markupParser) advance(s *SyntaxState, t syntaxToken) bool {
 			}
 		}
 		// A '<' separated from the next token may be a comparison.
+		if s.opts.XMLContent && p.depth > 0 {
+			s.xmlContent.frames[p.depth-1].mixed = true
+		}
 		if p.depth == 0 {
 			s.stepStandalone(syntaxToken{key: '<', from: p.from, to: p.from + 1})
 		}

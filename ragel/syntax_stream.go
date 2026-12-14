@@ -53,7 +53,7 @@ func (tr *trackRuntime) configureSyntax(o SyntaxOptions, reduce TokenReducer, fi
 		tr.grammar = new(SyntaxState)
 	}
 	tr.grammar.opts = o
-	tr.grammar.prepareInner(o)
+	tr.grammar.prepareObservers(o)
 	tr.grammar.fieldOnly = fieldOnly
 	if o.Languages == 0 {
 		reduce = nil

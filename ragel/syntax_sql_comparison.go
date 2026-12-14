@@ -20,6 +20,58 @@ type sqlComparisonFrame struct {
 	inherited, linked bool
 }
 
+const (
+	sqlNotPattern byte = iota + 1
+	sqlIs
+	sqlIsNot
+	sqlIsDistinct
+	sqlIsNotDistinct
+)
+
+// FROM belongs to the binary operator only after IS [NOT] DISTINCT.
+// Do not start a source clause there. The next lexical event clears the
+// pending state, including when entering a nested group.
+func (p *sqlParser) continueComparison(s *SyntaxState, t syntaxToken) bool {
+	if p.comparisonPrefix == sqlNotPattern {
+		// NOT was a keyword. Resume the preceding atom only for
+		// operators that admit an infix negation.
+		if t.word("like") || t.word("ilike") || t.word("rlike") || t.word("regexp") {
+			p.role = p.pair.current
+			p.operator(s, t, true)
+			return true
+		}
+		p.comparisonPrefix = 0
+		return false
+	}
+	var next byte
+	switch {
+	case p.comparisonPrefix == sqlIs && t.word("not"):
+		next = sqlIsNot
+	case p.comparisonPrefix == sqlIs && t.word("distinct"):
+		next = sqlIsDistinct
+	case p.comparisonPrefix == sqlIsNot && t.word("distinct"):
+		next = sqlIsNotDistinct
+	case p.comparisonPrefix >= sqlIsDistinct && t.word("from"):
+		// Even without a source clause this is a SQL operator. A
+		// right operand is still required to count a comparison.
+		s.out.Languages |= SyntaxSQL
+	default:
+		if p.comparisonPrefix >= sqlIsDistinct || t.word("not") {
+			p.pair.current = RoleExpression
+			s.out.SQL.Status |= SyntaxPartial
+		}
+		p.comparisonPrefix = 0
+		return false
+	}
+	if s.opts.SQLRelations {
+		s.relations.identity(p, t.to)
+	}
+	s.out.SQL.Keywords++
+	p.lex(s, RoleKeyword, t.from, t.to)
+	p.comparisonPrefix = next
+	return true
+}
+
 // Only a complete atom can occupy a side of a direct comparison.
 // RoleExpression persists through later atoms until a term boundary.
 func (f *sqlComparisonFrame) operand(role SyntaxRole, member bool) {
@@ -42,7 +94,7 @@ func (p *sqlParser) predicateScope() bool {
 	return p.clause == sqlPredicate || p.clause == 0 && p.pair.inherited
 }
 
-func (p *sqlParser) startComparison(t syntaxToken) {
+func (p *sqlParser) startComparison(s *SyntaxState, t syntaxToken) {
 	// The legacy comparison counter also handles incomplete operators.
 	// This projection requires a whole left operand and a binary test.
 	if p.pair.left != RoleUnknown || p.pair.current != p.role || p.expect ||
@@ -53,12 +105,16 @@ func (p *sqlParser) startComparison(t syntaxToken) {
 	}
 	p.pair.left = p.role
 	p.pair.current = RoleUnknown
+	if s.opts.SQLRelations {
+		s.relations.begin(p, t)
+	}
 }
 
-func (p *sqlParser) closeComparison(v *SQLComparisonFlow) bool {
+func (p *sqlParser) closeComparison(s *SyntaxState) bool {
 	if p.pair.left == RoleUnknown || p.pair.current != p.role || p.expect {
 		return false
 	}
+	v := &s.out.SQL.Pairs
 	left, right := p.pair.left, p.role
 	switch {
 	case left == RoleIdentifier && right == RoleIdentifier:
@@ -82,12 +138,22 @@ func (p *sqlParser) closeComparison(v *SQLComparisonFlow) bool {
 	if p.pair.linked {
 		v.Linked++
 	}
+	if s.opts.SQLRelations {
+		s.relations.complete(p)
+	}
 	return true
 }
 
 // CASE arms and projection aliases delimit operands within a longer
 // lexical term. Never splice either side onto its neighbouring arm.
-func (p *sqlParser) comparisonBoundary(v *SQLComparisonFlow) {
-	p.closeComparison(v)
+func (p *sqlParser) comparisonBoundary(s *SyntaxState) {
+	p.closeComparison(s)
+	p.resetComparison(s)
+}
+
+func (p *sqlParser) resetComparison(s *SyntaxState) {
+	if s.opts.SQLRelations {
+		s.relations.frames[p.depth].prefixNot = false
+	}
 	p.pair = sqlComparisonFrame{inherited: p.pair.inherited}
 }
