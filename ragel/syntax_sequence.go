@@ -130,6 +130,13 @@ func sequenceToken(t syntaxToken) byte {
 	return TokenOtherClass
 }
 
+var sequenceRoles = func() (classes [256]byte) {
+	for i := range classes {
+		classes[i] = sequenceRole(SyntaxRole(i))
+	}
+	return
+}()
+
 func sequenceRole(r SyntaxRole) byte {
 	switch r {
 	case RoleIdentifier, RoleMember, RoleKey, RoleTagName, RoleAttributeName, RoleReference, RoleParameter, RoleProperty, RoleSelector:
@@ -167,11 +174,11 @@ func (p *sequenceState) event(e SyntaxEvent) {
 	i := bits.TrailingZeros8(uint8(e.Language))
 	q := &p.out
 	q.ByLanguage[i]++
-	name := sequenceRole(e.Role)
+	name := sequenceRoles[e.Role]
 	q.Roles.Counts[name]++
 	last := p.last[i]
 	if last.Language != 0 {
-		old := sequenceRole(last.Role)
+		old := sequenceRoles[last.Role]
 		q.Roles.Pairs[old][name]++
 		if e.Depth != last.Depth {
 			q.DepthChanges++

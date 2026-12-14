@@ -198,11 +198,16 @@ func (s *SyntaxState) prepareField() {
 	if !s.fieldOnly {
 		p.dst.prepareObservers(s.opts)
 	}
-	p.decoder = fieldLexer{mode: s.opts.Field}
-	p.view.Summary = nil
-	p.view.Encoding = s.opts.Field
-	p.view.ErrorAt = -1
-	p.view.count, p.view.Changes, p.view.Mapped, p.view.MapLimited = 0, 0, 0, false
+	p.resetDecoder(s.opts.Field)
+}
+
+func (p *syntaxFieldState) resetDecoder(mode FieldEncoding) {
+	p.decoder = fieldLexer{mode: mode}
+	// The edit log is private. Each new entry is fully initialized
+	// before count advances, and RawRange only reads the live prefix.
+	v := &p.view
+	v.Summary, v.Encoding, v.ErrorAt = nil, mode, -1
+	v.count, v.Changes, v.Mapped, v.MapLimited = 0, 0, 0, false
 }
 
 // A single-view plan hands the existing parser and unfinished token
@@ -225,6 +230,17 @@ func (s *SyntaxState) forkField() {
 }
 
 func (s *SyntaxState) forkInto(d *SyntaxState) {
+	// Until the first token commits, the only prefix state is in the
+	// lexer, which the decoder copies separately. Reset just the live
+	// observers instead of copying all parser stacks. This always
+	// applies to Base64, which starts with the first input byte.
+	if s.out.Tokens == 0 {
+		d.opts, d.observe, d.reduce = s.opts, nil, s.reduce
+		d.opts.Field, d.opts.FieldAlternatives = FieldIdentity, 0
+		d.opts.FieldProfile, d.opts.FieldGrams = false, false
+		d.Reset()
+		return
+	}
 	sequence, footprint := d.sequence, d.footprint
 	inner, relations, content, attrs := d.inner, d.relations, d.xmlContent, d.htmlAttributes
 	markup, script := d.markupRelations, d.scriptRelations

@@ -116,7 +116,10 @@ type markupRelationState struct {
 }
 
 func (m *markupRelationState) reset() {
-	m.out = MarkupRelationSet{}
+	// Every sampled span and text run has an owning element.
+	if m.out.Count != 0 {
+		m.out = MarkupRelationSet{}
+	}
 	m.level[0] = markupOwner{}
 }
 

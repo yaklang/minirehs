@@ -105,6 +105,15 @@ type scriptRelationState struct {
 	attribute bool
 }
 
+func (r *scriptRelationState) reset() {
+	// Frames above the root are initialized on push. Recovery and
+	// pattern recognition can each occur without an invocation.
+	if r.out.Count != 0 || r.out.Recovered != 0 || r.out.Patterns != 0 {
+		r.out = JavaScriptRelationSet{}
+	}
+	r.region(false)
+}
+
 func (r *scriptRelationState) region(attr bool) {
 	r.frames[0] = scriptRelationFrame{}
 	r.pending = 0

@@ -304,7 +304,11 @@ func (s *SyntaxState) Reset() {
 		if s.profile == nil {
 			s.profile = new(fieldProfileState)
 		}
-		s.profile.reset(s.opts.FieldGrams)
+		// With alternatives the declared decoder inherits the raw
+		// prefix on its first change, or the final profile at EOF.
+		if s.opts.FieldAlternatives == 0 || s.opts.Field == FieldIdentity {
+			s.profile.reset(s.opts.FieldGrams)
+		}
 	}
 	if s.opts.Sequence {
 		*s.sequence = sequenceState{}
@@ -334,7 +338,7 @@ func (s *SyntaxState) resetParsers() {
 		s.markupRelations.reset()
 	}
 	if s.opts.JavaScriptRelations {
-		*s.scriptRelations = scriptRelationState{}
+		s.scriptRelations.reset()
 		if s.scriptBranch != nil {
 			s.scriptBranch.active = false
 		}

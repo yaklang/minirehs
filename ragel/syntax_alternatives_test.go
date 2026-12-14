@@ -342,8 +342,15 @@ func TestAlternativeDispatch(t *testing.T) {
 }
 
 func TestSharedPercentPrefix(t *testing.T) {
+	t.Run("alternative", func(t *testing.T) { checkSharedPercent(t, FieldIdentity) })
+	t.Run("declared", func(t *testing.T) { checkSharedPercent(t, FieldPercent) })
+}
+
+func checkSharedPercent(t *testing.T, declared FieldEncoding) {
+	t.Helper()
 	const form, double = 1 << FieldForm, 1 << FieldDoublePercent
 	o := alternateTestOptions()
+	o.Field = declared
 	o.FieldGrams = true
 	s, err := NewSyntaxState(o, nil)
 	if err != nil {
@@ -365,6 +372,11 @@ func TestSharedPercentPrefix(t *testing.T) {
 		{"a%2b%za%25+", form | double},
 		{strings.Repeat("a%20z%20mid%20tail", 120) + "%2520+", 0},
 		{"a%20b", form | double},
+		{"%25%32%30", form},
+		{"\t%2B+", double},
+		{"%2X+%25", form | double},
+		{"unchanged", 0},
+		{"", 0},
 	} {
 		data := []byte(test.input)
 		for split := 0; split <= len(data); split += max(1, len(data)/12) {
@@ -386,6 +398,92 @@ func TestSharedPercentPrefix(t *testing.T) {
 				want.Reduction = nil
 				verifyAlternate(t, v, want)
 			}
+		}
+	}
+}
+
+func TestDeclaredPrefixReuse(t *testing.T) {
+	p := syntaxProgram(t)
+	defer p.Close()
+	sc, err := p.NewScratch()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sc.Close()
+	for _, declared := range []FieldEncoding{FieldPercent, FieldJSONString, FieldForm, FieldPercentBase64} {
+		o := alternateTestOptions()
+		o.Field = declared
+		// Percent may be the declared decoder without an alternative lane.
+		o.FieldAlternatives = 1<<FieldForm | 1<<FieldDoublePercent
+		o.MaxBytes = 17
+		for i, input := range []string{
+			"prefix%20one%2521+", "prefix", "ab%2+", "a+word%20more", "YWJj",
+			`key\u00e9`, "edit%2Btext", "%25+", "0123456789abcdef%20", "",
+		} {
+			o.FieldGrams = i%3 != 0
+			if err := sc.SetSyntax(o); err != nil {
+				t.Fatal(err)
+			}
+			buf := []byte(input)
+			if _, err := p.ScanStream(buf, 0, StreamOptions{SkipLegacyMaterialize: true}, sc); err != nil {
+				t.Fatal(err)
+			}
+			for _, mode := range []FieldEncoding{FieldIdentity, declared, FieldForm, FieldDoublePercent} {
+				got, ok := sc.FieldView(mode)
+				if !ok || mode == declared && got.Profile != sc.FieldProfile() {
+					t.Fatalf("missing view %d for declared mode %d", mode, declared)
+				}
+				want := alternateReference(t, buf, o, mode)
+				want.Reduction = nil
+				verifyAlternate(t, got, want)
+			}
+		}
+	}
+}
+
+func TestReusedAlternativeRelations(t *testing.T) {
+	o := alternateTestOptions()
+	o.Field, o.FieldGrams = FieldPercent, true
+	s, err := NewSyntaxState(o, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A mid-token split reuses the same observers as a previous parse
+	// that may have left a stack, an edit log, or a failed decoder.
+	for _, input := range []string{
+		`f(a,%20g(b,%2520c))`, `x%20`, `<div><a>title+one</a></div>`,
+		`<p>unfinished`, `%2b`, `SELECT a FROM t WHERE x%20=%201`,
+		`/a[b]/i`, `)`, `short%2`, ``, `a%20b%2520c+d`, `unbroken`,
+	} {
+		b := []byte(input)
+		s.Reset()
+		for i := range b {
+			s.Push(b[i : i+1])
+		}
+		s.Finish()
+		for mode := FieldIdentity; mode <= FieldHTMLReferences; mode++ {
+			got, ok := s.FieldView(mode)
+			if !ok {
+				t.Fatalf("missing view %d for %q", mode, input)
+			}
+			want := alternateReference(t, b, o, mode)
+			want.Reduction = nil
+			verifyAlternate(t, got, want)
+		}
+	}
+}
+
+func TestUnsampledRelationReset(t *testing.T) {
+	sql := sqlRelationState{out: SQLRelations{OmittedComparisons: 1}}
+	sql.reset()
+	if sql.out != (SQLRelations{}) {
+		t.Fatal("omission leaked to the next observation")
+	}
+	for _, previous := range []JavaScriptRelationSet{{Recovered: 1}, {Patterns: 1}} {
+		r := scriptRelationState{out: previous, pending: 1, attribute: true}
+		r.reset()
+		if r.out != (JavaScriptRelationSet{}) || r.pending != 0 || r.attribute {
+			t.Fatal("script state leaked to the next observation")
 		}
 	}
 }

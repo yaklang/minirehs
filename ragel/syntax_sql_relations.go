@@ -188,7 +188,11 @@ type sqlRelationFrame struct {
 }
 
 func (r *sqlRelationState) reset() {
-	r.out = SQLRelations{}
+	// An invalid operand range can omit a comparison even when
+	// neither sampling array contains any entries.
+	if r.out.ScopeCount != 0 || r.out.ComparisonCount != 0 || r.out.OmittedComparisons != 0 || r.out.OmittedScopes != 0 {
+		r.out = SQLRelations{}
+	}
 	r.frames[0] = sqlRelationFrame{}
 }
 

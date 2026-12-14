@@ -174,6 +174,14 @@ func (s *SyntaxState) finishProfile() {
 	ok := true
 	if s.opts.Field != FieldIdentity {
 		v = s.field.view.Summary
+		if s.opts.FieldAlternatives != 0 {
+			raw := &s.alternatives.raw
+			raw.finish(FieldIdentity, &s.out, true)
+			if v == &s.out {
+				s.profile.snapshot(raw, s.opts.Field)
+				return
+			}
+		}
 		ok = s.field.view.ErrorAt < 0
 	}
 	s.profile.finish(s.opts.Field, v, ok)
