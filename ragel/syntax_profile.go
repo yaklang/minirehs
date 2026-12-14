@@ -26,6 +26,15 @@ type FieldProfile struct {
 	Sketch                     [12]float32 // same algorithm as StreamStats.RawSketch12
 }
 
+// Cache the logarithm only. Caching n*log2(n) would also round the
+// product before adding it, changing answers on targets with FMA.
+var fieldLog2 = func() (x [256]float64) {
+	for i := 1; i < len(x); i++ {
+		x[i] = math.Log2(float64(i))
+	}
+	return
+}()
+
 // Entropy returns empirical Shannon entropy, in bits per output byte.
 func (p *FieldProfile) Entropy() float64 {
 	if p.Bytes < 2 {
@@ -34,7 +43,13 @@ func (p *FieldProfile) Entropy() float64 {
 	var sum float64
 	for _, n := range p.Frequency {
 		if n > 1 {
-			sum += float64(n) * math.Log2(float64(n))
+			var log float64
+			if n < uint32(len(fieldLog2)) {
+				log = fieldLog2[n]
+			} else {
+				log = math.Log2(float64(n))
+			}
+			sum += float64(n) * log
 		}
 	}
 	return max(0, math.Log2(float64(p.Bytes))-sum/float64(p.Bytes))
@@ -73,6 +88,19 @@ func (p *fieldProfileState) fork(prefix *fieldProfileState) {
 	}
 }
 
+// A decoder which never forked only needs the finished outputs. Preserve
+// distinct borrowed profiles and gram buffers for each requested encoding.
+func (p *fieldProfileState) snapshot(raw *fieldProfileState, mode FieldEncoding) {
+	p.out, p.collectGrams = raw.out, raw.collectGrams
+	p.out.Encoding = mode
+	if p.collectGrams {
+		if p.grams == nil {
+			p.grams = new(fieldGramState)
+		}
+		p.grams.out = raw.grams.out
+	}
+}
+
 func profileClass(b byte) byte {
 	switch {
 	case b|32 >= 'a' && b|32 <= 'z' || b == '_' || b >= 128:
@@ -90,12 +118,19 @@ func profileClass(b byte) byte {
 	}
 }
 
+var profileClasses = func() (t [256]byte) {
+	for b := range t {
+		t[b] = profileClass(byte(b))
+	}
+	return
+}()
+
 func (p *fieldProfileState) push(b byte) {
 	q := &p.out
 	if p.collectGrams {
 		p.grams.push(q.Bytes, b)
 	}
-	k := profileClass(b)
+	k := profileClasses[b]
 	if q.Bytes > 0 {
 		q.Transitions[p.class][k]++
 		if b == p.last {

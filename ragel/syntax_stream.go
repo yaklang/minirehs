@@ -8,6 +8,24 @@ func (sc *Scratch) SetSyntax(opts SyntaxOptions) error {
 	return sc.SetSyntaxReducer(opts, nil)
 }
 
+// SetRawSyntax collects grammar on the original input and its requested
+// FieldAlternatives. The separate heuristic decoded and Base64 tracks
+// still produce lexical matches, but do not run another grammar. Read
+// the results through FieldView or TrackSyntax(TrackRaw). A non-identity
+// declared field and IncludeBase64 require SetSyntax. As with SetSyntax,
+// configure only between scans. A zero configuration disables observation.
+func (sc *Scratch) SetRawSyntax(opts SyntaxOptions) error {
+	o, err := opts.limits()
+	if err != nil || o.Field != FieldIdentity || o.IncludeBase64 {
+		return errSyntaxLimits
+	}
+	if sc == nil {
+		return errRegionState
+	}
+	sc.configurePlan(o, nil, true)
+	return nil
+}
+
 // SetSyntaxReducer also installs a reducer on every enabled track.
 // A call to SetSyntax clears the previous reducer.
 func (sc *Scratch) SetSyntaxReducer(opts SyntaxOptions, reduce TokenReducer) error {

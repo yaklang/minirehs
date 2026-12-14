@@ -70,6 +70,9 @@ func (s *SyntaxState) FieldView(mode FieldEncoding) (FieldView, bool) {
 		mapping = &f.field.view
 		state = &f.profile
 		if mapping.Summary != &s.out {
+			if s.alternatives.sharedPercent&(1<<mode) != 0 {
+				f = s.alternatives.lanes[FieldPercent]
+			}
 			target = f.parser
 		}
 	default:
@@ -111,10 +114,28 @@ type fieldAlternative struct {
 }
 
 type fieldAlternatives struct {
-	modes FieldSet
-	raw   fieldProfileState
-	lanes [FieldHTMLReferences + 1]*fieldAlternative
+	// The three live sets partition enabledMask. Failed decoders keep
+	// their prefix for Finish, but can never accept another input byte.
+	enabledMask, pendingMask, activeMask, failedMask FieldSet
+	// Active or failed Form and DoublePercent lanes that have so far
+	// emitted exactly the same stream and edits as Percent.
+	sharedPercent FieldSet
+	raw           fieldProfileState
+	lanes         [FieldHTMLReferences + 1]*fieldAlternative
 }
+
+// Keep one definition of a decoder's first distinguishing byte. In
+// particular the Base64 decoder participates from the very first byte.
+var fieldTriggers = func() (table [256]FieldSet) {
+	for b := range table {
+		for mode := FieldPercent; mode <= FieldHTMLReferences; mode++ {
+			if startsField(mode, byte(b)) {
+				table[b] |= 1 << mode
+			}
+		}
+	}
+	return
+}()
 
 func (s *SyntaxState) clearAlternativeReducers() {
 	if s.alternatives == nil {
@@ -136,11 +157,13 @@ func (s *SyntaxState) prepareAlternatives() {
 	}
 	s.clearAlternativeReducers()
 	a := s.alternatives
-	a.modes = s.opts.FieldAlternatives &^ (1 << s.opts.Field)
+	a.enabledMask = s.opts.FieldAlternatives &^ (1 << s.opts.Field)
+	a.pendingMask, a.activeMask, a.failedMask = a.enabledMask, 0, 0
+	a.sharedPercent = 0
 	if s.opts.Field != FieldIdentity {
 		a.raw.reset(s.opts.FieldGrams)
 	}
-	for modes := a.modes; modes != 0; modes &= modes - 1 {
+	for modes := a.enabledMask; modes != 0; modes &= modes - 1 {
 		mode := FieldEncoding(bits.TrailingZeros8(uint8(modes)))
 		f := a.lanes[mode]
 		if f == nil {
@@ -159,9 +182,63 @@ func (s *SyntaxState) declaredLexer() *fieldLexer {
 	return &s.field.decoder
 }
 
-// Fork only at the first byte that can distinguish a view. Copy the
-// unfinished token, parser stacks, optional observers and profile at the
-// same boundary. The normal syntax callback only sees the primary stream.
+// Fork before any observer consumes the distinguishing byte, so the
+// unfinished token, parser stacks, profile and grams have one boundary.
+// Only the primary stream calls the normal syntax callback.
+func (s *SyntaxState) activateAlternatives(start FieldSet, prefix *fieldProfileState) {
+	a := s.alternatives
+	a.pendingMask &^= start
+	a.activeMask |= start
+	// A user reducer can have side effects. Keep its independent event
+	// streams even if their byte sequences coincide.
+	if start&(1<<FieldPercent) != 0 && s.reduce == nil {
+		a.sharedPercent = start & (1<<FieldForm | 1<<FieldDoublePercent)
+		start &^= a.sharedPercent
+	}
+	for modes := start; modes != 0; modes &= modes - 1 {
+		mode := FieldEncoding(bits.TrailingZeros8(uint8(modes)))
+		a.lanes[mode].fork(mode, s, prefix)
+	}
+}
+
+func (f *fieldAlternative) fork(mode FieldEncoding, src *SyntaxState, prefix *fieldProfileState) {
+	if f.parser == nil {
+		f.parser = new(SyntaxState)
+	}
+	d := f.parser
+	d.prepareObservers(src.opts)
+	src.forkInto(d)
+	f.profile.fork(prefix)
+	d.opts.Field, d.opts.FieldProfile = mode, true
+	d.opts.FieldGrams = src.opts.FieldGrams
+	d.profile, d.field, d.fieldOnly = &f.profile, &f.field, true
+}
+
+// Form changes a literal + only outside an escape. DoublePercent starts
+// the inner decoder only when the outer decoder is about to emit '%'.
+// Fork before that byte, including the pending token, decoder and edits.
+func (a *fieldAlternatives) splitPercent(b byte) {
+	p := a.lanes[FieldPercent]
+	l := &p.field.decoder
+	var mode FieldEncoding
+	switch {
+	case b == '+' && l.state == fieldText:
+		mode = FieldForm
+	case b == '5' && l.state == fieldHex4 && l.value == 2:
+		mode = FieldDoublePercent
+	default:
+		return
+	}
+	if a.sharedPercent&(1<<mode) == 0 {
+		return
+	}
+	a.sharedPercent &^= 1 << mode
+	f := a.lanes[mode]
+	f.field.decoder, f.field.view = *l, p.field.view
+	f.field.decoder.mode, f.field.view.Encoding = mode, mode
+	f.fork(mode, p.parser, &p.profile)
+}
+
 func (s *SyntaxState) pushAlternatives(b byte, raw *syntaxLexer, declared *fieldLexer) {
 	a := s.alternatives
 	prefix := s.profile
@@ -169,26 +246,25 @@ func (s *SyntaxState) pushAlternatives(b byte, raw *syntaxLexer, declared *field
 		prefix = &a.raw
 	}
 	i := prefix.out.Bytes
-	for modes := a.modes; modes != 0; modes &= modes - 1 {
+	if start := a.pendingMask & fieldTriggers[b]; start != 0 {
+		s.activateAlternatives(start, prefix)
+	}
+	if a.sharedPercent != 0 && (b == '+' || b == '5') {
+		a.splitPercent(b)
+	}
+	for modes := a.activeMask &^ a.sharedPercent; modes != 0; modes &= modes - 1 {
 		mode := FieldEncoding(bits.TrailingZeros8(uint8(modes)))
 		f := a.lanes[mode]
 		l := &f.field.decoder
-		if l.state == fieldPrefix {
-			if !startsField(mode, b) {
-				continue
-			}
-			if f.parser == nil {
-				f.parser = new(SyntaxState)
-			}
-			d := f.parser
-			d.prepareObservers(s.opts)
-			s.forkInto(d)
-			f.profile.fork(prefix)
-			d.opts.Field, d.opts.FieldProfile = mode, true
-			d.opts.FieldGrams = s.opts.FieldGrams
-			d.profile, d.field, d.fieldOnly = &f.profile, &f.field, true
-		}
 		l.push(b, i, raw, f.parser)
+		if l.state == fieldFailed {
+			failed := FieldSet(1 << mode)
+			if mode == FieldPercent {
+				failed |= a.sharedPercent
+			}
+			a.activeMask &^= failed
+			a.failedMask |= failed
+		}
 	}
 	if s.opts.Field != FieldIdentity {
 		declared.push(b, i, raw, s)
@@ -207,20 +283,27 @@ func (s *SyntaxState) finishAlternatives() {
 		a.raw.finish(FieldIdentity, &s.out, true)
 		p = &a.raw
 	}
-	for modes := a.modes; modes != 0; modes &= modes - 1 {
+	for modes := a.pendingMask; modes != 0; modes &= modes - 1 {
+		mode := FieldEncoding(bits.TrailingZeros8(uint8(modes)))
+		f := a.lanes[mode]
+		f.field.view.Summary = &s.out
+		f.field.view.Mapped = p.out.Bytes
+		f.profile.snapshot(p, mode)
+	}
+	for modes := (a.activeMask | a.failedMask) &^ a.sharedPercent; modes != 0; modes &= modes - 1 {
 		mode := FieldEncoding(bits.TrailingZeros8(uint8(modes)))
 		f := a.lanes[mode]
 		l := &f.field.decoder
-		if l.state == fieldPrefix {
-			f.field.view.Summary = &s.out
-			f.field.view.Mapped = p.out.Bytes
-			f.profile.fork(p)
-			f.profile.out.Encoding = mode
-			continue
-		}
 		d := f.parser
 		d.out.Bytes = s.out.Bytes
 		d.finishField(l, s.out.Bytes > uint64(s.opts.MaxBytes))
 		d.finishProfile()
+	}
+	for modes := a.sharedPercent; modes != 0; modes &= modes - 1 {
+		mode := FieldEncoding(bits.TrailingZeros8(uint8(modes)))
+		f, src := a.lanes[mode], a.lanes[FieldPercent]
+		f.field.view = src.field.view
+		f.field.view.Encoding = mode
+		f.profile.snapshot(&src.profile, mode)
 	}
 }

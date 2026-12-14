@@ -8,6 +8,24 @@ import (
 	"unicode/utf8"
 )
 
+func TestProfileEntropyCache(t *testing.T) {
+	var p FieldProfile
+	var sum float64
+	for j, n := range []uint32{0, 1, 2, 9, 127, 511, 1023, 1024, 1025, 65536, 1 << 31} {
+		p.Frequency[j], p.Bytes = n, p.Bytes+n
+		if n > 1 {
+			sum += float64(n) * math.Log2(float64(n))
+		}
+		var want float64
+		if p.Bytes > 1 {
+			want = max(0, math.Log2(float64(p.Bytes))-sum/float64(p.Bytes))
+		}
+		if got := p.Entropy(); got != want {
+			t.Fatalf("count %d entropy %.17g want %.17g", n, got, want)
+		}
+	}
+}
+
 func verifyProfile(t testing.TB, p *FieldProfile, mode FieldEncoding, expected string, complete bool) {
 	t.Helper()
 	if p == nil || p.Encoding != mode || p.Complete != complete || int(p.Bytes) != len(expected) || p.ValidUTF8 != utf8.ValidString(expected) {

@@ -964,10 +964,12 @@ func (tr *trackRuntime) consumeSyntax(sc *Scratch) {
 	if tr.fieldLex.profile != 0 && b.field_count != 0 {
 		// Bytes have already been committed by the native decoder. Fold
 		// them into the same bounded accumulator as Go action bytes.
-		for _, x := range b.field_bytes[:b.field_count] {
-			if tr.fieldLex.profile == alternativeProfile {
+		if tr.fieldLex.profile == alternativeProfile {
+			for _, x := range b.field_bytes[:b.field_count] {
 				tr.grammar.pushAlternatives(byte(x), &tr.lexer, &tr.fieldLex)
-			} else {
+			}
+		} else {
+			for _, x := range b.field_bytes[:b.field_count] {
 				tr.grammar.profile.push(byte(x))
 			}
 		}
