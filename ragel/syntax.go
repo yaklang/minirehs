@@ -61,6 +61,9 @@ type SyntaxOptions struct {
 	// FieldProfile collects byte statistics on the declared field view
 	// only. With FieldIdentity it describes the original bytes.
 	FieldProfile bool
+	// FieldGrams collects a bounded byte and word sketch for each
+	// field interpretation. It implies FieldProfile. See FieldView.
+	FieldGrams bool
 	// FieldAlternatives requests additional, independent decoders of
 	// the original field. For example, 1<<FieldPercent | 1<<FieldForm
 	// keeps both readings of '+'. This implies FieldProfile. A decoder
@@ -85,7 +88,7 @@ func (o SyntaxOptions) limits() (SyntaxOptions, error) {
 	if o.FieldAlternatives&^AllFieldEncodings != 0 {
 		return SyntaxOptions{}, errSyntaxLimits
 	}
-	if o.FieldAlternatives != 0 {
+	if o.FieldAlternatives != 0 || o.FieldGrams {
 		o.FieldProfile = true
 	}
 	o.XMLContent = o.XMLContent && o.Languages == SyntaxXML
@@ -300,9 +303,8 @@ func (s *SyntaxState) Reset() {
 	if s.opts.FieldProfile {
 		if s.profile == nil {
 			s.profile = new(fieldProfileState)
-		} else {
-			*s.profile = fieldProfileState{}
 		}
+		s.profile.reset(s.opts.FieldGrams)
 	}
 	if s.opts.Sequence {
 		*s.sequence = sequenceState{}

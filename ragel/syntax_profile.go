@@ -43,7 +43,34 @@ func (p *FieldProfile) Entropy() float64 {
 type fieldProfileState struct {
 	out               FieldProfile
 	sketch            sketchAccum
+	grams             *fieldGramState
+	collectGrams      bool
 	last, class, utf8 byte
+}
+
+func (p *fieldProfileState) reset(grams bool) {
+	*p = fieldProfileState{grams: p.grams, collectGrams: grams}
+	if grams {
+		if p.grams == nil {
+			p.grams = new(fieldGramState)
+		} else {
+			*p.grams = fieldGramState{}
+		}
+	}
+}
+
+// The pending word can straddle the point at which a decoder forks.
+// Keep any previously allocated scratch local to the destination lane.
+func (p *fieldProfileState) fork(prefix *fieldProfileState) {
+	grams := p.grams
+	*p = *prefix
+	p.grams = grams
+	if p.collectGrams {
+		if p.grams == nil {
+			p.grams = new(fieldGramState)
+		}
+		*p.grams = *prefix.grams
+	}
 }
 
 func profileClass(b byte) byte {
@@ -65,6 +92,9 @@ func profileClass(b byte) byte {
 
 func (p *fieldProfileState) push(b byte) {
 	q := &p.out
+	if p.collectGrams {
+		p.grams.push(q.Bytes, b)
+	}
 	k := profileClass(b)
 	if q.Bytes > 0 {
 		q.Transitions[p.class][k]++
@@ -116,6 +146,9 @@ func (s *SyntaxState) finishProfile() {
 
 func (state *fieldProfileState) finish(mode FieldEncoding, v *SyntaxSummary, ok bool) {
 	q := &state.out
+	if state.collectGrams {
+		state.grams.finish()
+	}
 	q.Encoding = mode
 	q.Complete = ok && v.Status&(SyntaxByteLimit|SyntaxTruncated) == 0 && uint64(q.Bytes) == v.Bytes
 	q.ValidUTF8 = state.utf8 == 0

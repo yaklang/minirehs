@@ -24,6 +24,7 @@ type FieldView struct {
 	Summary              *SyntaxSummary
 	Mapping              *FieldSyntax
 	Profile              *FieldProfile
+	Grams                *FieldGrams
 	Sequence             *SyntaxSequence
 	Footprint            *SyntaxFootprint
 	SQLRelations         *SQLRelations
@@ -45,35 +46,45 @@ func (s *SyntaxState) FieldView(mode FieldEncoding) (FieldView, bool) {
 	}
 	target := s
 	var mapping *FieldSyntax
-	var profile *FieldProfile
+	var state *fieldProfileState
 	switch {
 	case mode == FieldIdentity:
 		if s.fieldOnly && s.opts.Field != FieldIdentity {
 			return FieldView{}, false
 		}
-		if s.opts.Field == FieldIdentity {
-			profile = s.FieldProfile()
+		if s.opts.Field == FieldIdentity && s.opts.FieldProfile {
+			state = s.profile
 		} else if s.opts.FieldAlternatives != 0 {
-			profile = &s.alternatives.raw.out
+			state = &s.alternatives.raw
 		}
 	case mode == s.opts.Field:
 		mapping = s.FieldSyntax()
-		profile = s.FieldProfile()
+		if s.opts.FieldProfile {
+			state = s.profile
+		}
 		if mapping.Summary != &s.out {
 			target = s.fieldTarget()
 		}
 	case s.opts.FieldAlternatives&(1<<mode) != 0:
 		f := s.alternatives.lanes[mode]
 		mapping = &f.field.view
-		profile = &f.profile.out
+		state = &f.profile
 		if mapping.Summary != &s.out {
 			target = f.parser
 		}
 	default:
 		return FieldView{}, false
 	}
+	var profile *FieldProfile
+	var grams *FieldGrams
+	if state != nil {
+		profile = &state.out
+		if state.collectGrams {
+			grams = &state.grams.out
+		}
+	}
 	return FieldView{
-		Summary: &target.out, Mapping: mapping, Profile: profile,
+		Summary: &target.out, Mapping: mapping, Profile: profile, Grams: grams,
 		Sequence: target.Sequence(), Footprint: target.Footprint(),
 		SQLRelations: target.SQLRelations(), MarkupRelations: target.MarkupRelations(),
 		JavaScriptRelations:  target.JavaScriptRelations(),
@@ -127,7 +138,7 @@ func (s *SyntaxState) prepareAlternatives() {
 	a := s.alternatives
 	a.modes = s.opts.FieldAlternatives &^ (1 << s.opts.Field)
 	if s.opts.Field != FieldIdentity {
-		a.raw = fieldProfileState{}
+		a.raw.reset(s.opts.FieldGrams)
 	}
 	for modes := a.modes; modes != 0; modes &= modes - 1 {
 		mode := FieldEncoding(bits.TrailingZeros8(uint8(modes)))
@@ -172,8 +183,9 @@ func (s *SyntaxState) pushAlternatives(b byte, raw *syntaxLexer, declared *field
 			d := f.parser
 			d.prepareObservers(s.opts)
 			s.forkInto(d)
-			f.profile = *prefix
+			f.profile.fork(prefix)
 			d.opts.Field, d.opts.FieldProfile = mode, true
+			d.opts.FieldGrams = s.opts.FieldGrams
 			d.profile, d.field, d.fieldOnly = &f.profile, &f.field, true
 		}
 		l.push(b, i, raw, f.parser)
@@ -202,7 +214,7 @@ func (s *SyntaxState) finishAlternatives() {
 		if l.state == fieldPrefix {
 			f.field.view.Summary = &s.out
 			f.field.view.Mapped = p.out.Bytes
-			f.profile.out = p.out
+			f.profile.fork(p)
 			f.profile.out.Encoding = mode
 			continue
 		}

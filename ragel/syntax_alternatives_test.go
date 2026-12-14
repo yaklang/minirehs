@@ -93,6 +93,7 @@ func TestAlternativeSyntax(t *testing.T) {
 		raw := []byte(text)
 		o := alternateTestOptions()
 		o.Field = FieldEncoding(idx % 7)
+		o.FieldGrams = idx%3 != 0
 		if idx%4 == 2 {
 			o.MaxTokens = 5
 		}
@@ -291,6 +292,7 @@ func FuzzAlternativeViews(f *testing.F) {
 		}
 		o := alternateTestOptions()
 		o.Field = FieldEncoding(k % 7)
+		o.FieldGrams = k&1 != 0
 		o.MaxBytes = int(l % 4097)
 		o.MaxTokens = int(n)
 		s, _ := NewSyntaxState(o, nil)

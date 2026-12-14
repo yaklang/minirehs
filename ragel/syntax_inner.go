@@ -136,6 +136,7 @@ func (s *SyntaxState) prepareObservers(opts SyntaxOptions) {
 	opts.JavaScriptRelations = false
 	opts.Sequence = false
 	opts.FieldProfile = false
+	opts.FieldGrams = false
 	opts.FieldAlternatives = 0
 	opts.Footprint = false
 	s.inner.child.opts = opts

@@ -277,6 +277,7 @@ func (s *SyntaxState) forkInto(d *SyntaxState) {
 	d.observe, d.field = nil, nil
 	d.alternatives, d.opts.FieldAlternatives = nil, 0
 	d.profile, d.opts.FieldProfile = nil, false
+	d.opts.FieldGrams = false
 	d.opts.Field = FieldIdentity
 }
 

@@ -35,6 +35,7 @@ func (sc *Scratch) configurePlan(o SyntaxOptions, reduce TokenReducer, fieldOnly
 	sc.rawTrack.configureSyntax(o, reduce, fieldOnly)
 	o.FieldAlternatives = 0
 	o.FieldProfile = false
+	o.FieldGrams = false
 	o.Field = FieldIdentity
 	if fieldOnly {
 		o.Languages = 0
