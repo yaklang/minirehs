@@ -44,6 +44,11 @@ type SyntaxOptions struct {
 	// MarkupRelations retains explicit HTML/XML container, sibling and
 	// text ownership. It does not infer a browser DOM or execute code.
 	MarkupRelations bool
+	// JavaScriptRelations links local call targets, arguments and
+	// enclosing invocations in standalone and embedded JavaScript.
+	// It observes the outer parser only. See also the alternative
+	// interpretation from SyntaxState.StandaloneJavaScript.
+	JavaScriptRelations bool
 	// SQLRelations retains bounded operator, operand and scope ranges
 	// for the SQL grammar. It does not apply to InnerLanguages.
 	SQLRelations bool
@@ -72,6 +77,7 @@ func (o SyntaxOptions) limits() (SyntaxOptions, error) {
 	o.XMLContent = o.XMLContent && o.Languages == SyntaxXML
 	o.HTMLAttributes = o.HTMLAttributes && o.Languages&SyntaxHTML != 0
 	o.MarkupRelations = o.MarkupRelations && o.Languages&(SyntaxHTML|SyntaxXML) != 0
+	o.JavaScriptRelations = o.JavaScriptRelations && o.Languages&SyntaxJavaScript != 0
 	if o.SQLRelations && o.Languages&SyntaxSQL == 0 {
 		return SyntaxOptions{}, errSyntaxLimits
 	}
@@ -214,6 +220,8 @@ type SyntaxState struct {
 	xmlContent            *xmlContentState
 	htmlAttributes        *htmlAttributeState
 	markupRelations       *markupRelationState
+	scriptRelations       *scriptRelationState
+	scriptBranch          *scriptBranch
 	sequence              *sequenceState
 	profile               *fieldProfileState
 	footprint             *SyntaxFootprint
@@ -301,6 +309,12 @@ func (s *SyntaxState) resetParsers() {
 	}
 	if s.opts.MarkupRelations {
 		s.markupRelations.reset()
+	}
+	if s.opts.JavaScriptRelations {
+		*s.scriptRelations = scriptRelationState{}
+		if s.scriptBranch != nil {
+			s.scriptBranch.active = false
+		}
 	}
 	s.previous = [7]SyntaxEvent{}
 	s.metrics = metricParser{}

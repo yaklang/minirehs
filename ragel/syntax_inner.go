@@ -109,6 +109,14 @@ func (s *SyntaxState) prepareObservers(opts SyntaxOptions) {
 	if opts.MarkupRelations && opts.Languages&(SyntaxHTML|SyntaxXML) != 0 && s.markupRelations == nil {
 		s.markupRelations = new(markupRelationState)
 	}
+	if opts.JavaScriptRelations && opts.Languages&SyntaxJavaScript != 0 {
+		if s.scriptRelations == nil {
+			s.scriptRelations = new(scriptRelationState)
+		}
+		if s.scriptBranch == nil {
+			s.scriptBranch = new(scriptBranch)
+		}
+	}
 	if opts.InnerLanguages == 0 || opts.Languages == 0 {
 		return
 	}
@@ -121,6 +129,7 @@ func (s *SyntaxState) prepareObservers(opts SyntaxOptions) {
 	opts.XMLContent = false
 	opts.HTMLAttributes = false
 	opts.MarkupRelations = false
+	opts.JavaScriptRelations = false
 	opts.Sequence = false
 	opts.FieldProfile = false
 	opts.Footprint = false

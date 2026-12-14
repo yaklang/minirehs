@@ -224,9 +224,22 @@ func (s *SyntaxState) forkField() {
 	d := s.field.dst
 	sequence, footprint := d.sequence, d.footprint
 	inner, relations, content, attrs := d.inner, d.relations, d.xmlContent, d.htmlAttributes
-	markup := d.markupRelations
+	markup, script := d.markupRelations, d.scriptRelations
+	branch := d.scriptBranch
 	*d = *s
 	d.markupRelations = markup
+	d.scriptRelations = script
+	d.scriptBranch = branch
+	if s.opts.JavaScriptRelations {
+		*d.scriptRelations = *s.scriptRelations
+		if branch != nil {
+			if s.scriptBranch != nil && s.scriptBranch.active {
+				*branch = *s.scriptBranch
+			} else {
+				branch.active = false
+			}
+		}
+	}
 	if s.opts.MarkupRelations {
 		*d.markupRelations = *s.markupRelations
 	}
