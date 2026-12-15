@@ -58,6 +58,8 @@ var (
 	_ [C.RAGEL_ZW_NO_WORD_BND - int(zwNoWordBnd)]byte
 
 	// Struct size & field offset ABI verification
+	_ [maxRunners - C.RAGEL_MAX_RUNNERS]byte
+	_ [C.RAGEL_MAX_RUNNERS - maxRunners]byte
 	_ [unsafe.Sizeof(glushkovRunner{}) - unsafe.Sizeof(C.ragel_c_runner{})]byte
 	_ [unsafe.Sizeof(C.ragel_c_runner{}) - unsafe.Sizeof(glushkovRunner{})]byte
 	_ [unsafe.Offsetof(glushkovRunner{}.state) - unsafe.Offsetof(C.ragel_c_runner{}.state)]byte
@@ -65,8 +67,6 @@ var (
 
 	_ [unsafe.Sizeof(trackFixed{}) - unsafe.Sizeof(C.ragel_c_track_fixed{})]byte
 	_ [unsafe.Sizeof(C.ragel_c_track_fixed{}) - unsafe.Sizeof(trackFixed{})]byte
-	_ [unsafe.Offsetof(trackFixed{}.runnerBuf) - unsafe.Offsetof(C.ragel_c_track_fixed{}.runner_buf)]byte
-	_ [unsafe.Offsetof(C.ragel_c_track_fixed{}.runner_buf) - unsafe.Offsetof(trackFixed{}.runnerBuf)]byte
 	_ [unsafe.Offsetof(trackFixed{}.slots) - unsafe.Offsetof(C.ragel_c_track_fixed{}.slots)]byte
 	_ [unsafe.Offsetof(C.ragel_c_track_fixed{}.slots) - unsafe.Offsetof(trackFixed{}.slots)]byte
 	_ [unsafe.Offsetof(trackFixed{}.bigram) - unsafe.Offsetof(C.ragel_c_track_fixed{}.bigram)]byte
@@ -892,6 +892,10 @@ func trackArenaPtrs(tr *trackRuntime) (chainI32 *C.int32_t, chainU16 *C.uint16_t
 
 func marshalTrackAutomatonIn(st *C.ragel_c_scan_state, tr *trackRuntime) uint64 {
 	st.num_runners = C.uint8_t(len(tr.runners))
+	if len(tr.runners) != 0 {
+		dst := (*[maxRunners]glushkovRunner)(unsafe.Pointer(&st.runners))
+		copy(dst[:], tr.runners)
+	}
 	st.ctx = C.uint16_t(tr.ctx)
 	st.total_fence_toggles = C.uint16_t(tr.totalFenceToggles)
 	st.has_prev_cat = boolToU8(tr.hasPrevCat)
@@ -931,7 +935,15 @@ func marshalTrackAutomatonIn(st *C.ragel_c_scan_state, tr *trackRuntime) uint64 
 }
 
 func marshalTrackAutomatonOut(st *C.ragel_c_scan_state, tr *trackRuntime, preProdMask uint64) {
-	tr.runners = tr.runnerBuf[:int(st.num_runners)]
+	n := int(st.num_runners)
+	if n != 0 {
+		src := (*[maxRunners]glushkovRunner)(unsafe.Pointer(&st.runners))
+		tr.reserveRunners(n)
+		tr.runners = tr.runners[:n]
+		copy(tr.runners, src[:n])
+	} else {
+		tr.runners = tr.runners[:0]
+	}
 	tr.ctx = ContextFlag(st.ctx)
 	tr.totalFenceToggles = uint16(st.total_fence_toggles)
 	tr.hasPrevCat = st.has_prev_cat != 0

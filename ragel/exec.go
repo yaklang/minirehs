@@ -113,6 +113,16 @@ func (p *Program) newScratch(regionLane bool) (*Scratch, error) {
 	if !regionLane {
 		sc.decTrack.ensure(p)
 		sc.b64Track.ensure(p)
+		// Standalone reuse is allocation-free even on the first dense
+		// runner set. AC-only machines can never start such a runner.
+		for i := range p.machines {
+			if len(p.machines[i].glushkovs) > 0 {
+				sc.rawTrack.reserveRunners(maxRunners)
+				sc.decTrack.reserveRunners(maxRunners)
+				sc.b64Track.reserveRunners(maxRunners)
+				break
+			}
+		}
 		ensureStreamDecodeBufs(sc, DefaultMaxDecodeBytes, false)
 	}
 	// Pre-bind method value once so p.db.Scan never escapes a per-call closure!

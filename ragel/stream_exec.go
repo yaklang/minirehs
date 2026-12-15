@@ -33,6 +33,8 @@ type callFrame struct {
 	acState int
 }
 
+const maxRunners = 128
+
 type glushkovRunner struct {
 	gIdx  uint16
 	nword uint8
@@ -48,7 +50,6 @@ type trackFixed struct {
 	pendingExactUnf    [PendingFlagWords]uint64
 	pendingSuffixFlags [PendingFlagWords]uint64
 	pendingSuffixUnf   [PendingFlagWords]uint64
-	runnerBuf          [128]glushkovRunner
 	slots              [MaxSlots]int32
 	regs               [MaxRegs]int32
 	catHits            [MaxCategories]uint16
@@ -221,7 +222,7 @@ func (tr *trackRuntime) init(nc, ns int, p *Program, subs []TrackState) {
 
 	tr.chainDepth = make([]float32, nc)
 	tr.unfencedDepth = make([]float32, nc)
-	tr.runners = tr.runnerBuf[:0]
+
 	if p != nil {
 		if len(p.prodDFAs) > 0 {
 			tr.prodStates = make([]uint16, len(p.prodDFAs))
@@ -847,6 +848,20 @@ func (p *Program) applyBindingEffects(tr *trackRuntime, b *patBinding, mFrom, mT
 	}
 }
 
+// Only the retained capacity varies with use. A region that first needs
+// runner state can grow to the same 128 slots as a standalone scan.
+func (tr *trackRuntime) reserveRunners(n int) {
+	if n > cap(tr.runners) {
+		size := 8
+		if n > size {
+			size = maxRunners
+		}
+		runners := make([]glushkovRunner, len(tr.runners), size)
+		copy(runners, tr.runners)
+		tr.runners = runners
+	}
+}
+
 func spawnGlushkovRunner(tr *trackRuntime, gIdx uint16, nword uint8, start int32, state [8]uint64) {
 	sameG := 0
 	oldestSameIdx := -1
@@ -879,7 +894,8 @@ func spawnGlushkovRunner(tr *trackRuntime, gIdx uint16, nword uint8, start int32
 		start: start,
 		state: state,
 	}
-	if len(tr.runners) < cap(tr.runners) {
+	if len(tr.runners) < maxRunners {
+		tr.reserveRunners(len(tr.runners) + 1)
 		tr.runners = append(tr.runners, nr)
 		return
 	}
@@ -2395,7 +2411,7 @@ func (p *Program) stepTrackSlice(sc *Scratch, tr *trackRuntime, trackKind TrackK
 	skipUntil := cur
 	for cur < limit {
 		if useC99 && cur >= skipUntil && limit-cur >= c99MinChunk &&
-			tr.curMachine == MachineMain && len(tr.runners) <= 128 &&
+			tr.curMachine == MachineMain && len(tr.runners) <= maxRunners &&
 			tr.activeDFAMask == 0 && tr.activeSubMask == 0 {
 			newCur, syntaxYield := p.runC99TrackFast(trackBuf, cur, limit, sc, tr)
 			if newCur == cur {
@@ -2621,7 +2637,7 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 		batchSketch := !useC99 && n >= 64
 		for i := startI; i < n; i++ {
 			if useC99 && i >= c99SkipUntil && n-i >= c99MinChunk &&
-				sc.rawTrack.curMachine == MachineMain && len(sc.rawTrack.runners) <= 128 &&
+				sc.rawTrack.curMachine == MachineMain && len(sc.rawTrack.runners) <= maxRunners &&
 				sc.rawTrack.activeDFAMask == 0 && sc.rawTrack.activeSubMask == 0 {
 				newI := p.runC99RawFast(data, i, opts, sc, lv)
 				live = sc.rawTrack.livePrefix()
@@ -3228,7 +3244,7 @@ func (p *Program) scanStreamBatch(inputs [][]byte, initCtx ContextFlag, opts Str
 			lv.batchStarted = true
 			p.finishRawAndDecodeStage(bData[k], newI, initCtx, opts, sc, lv)
 			if opts.EnableInlineDecode && sc.Stats.HasDecoded && lv.decTrackCur < sc.Stats.NormLen &&
-				sc.decTrack.curMachine == MachineMain && len(sc.decTrack.runners) <= 128 &&
+				sc.decTrack.curMachine == MachineMain && len(sc.decTrack.runners) <= maxRunners &&
 				sc.decTrack.activeDFAMask == 0 && sc.decTrack.activeSubMask == 0 {
 				decIdx[dCount] = k
 				dCount++

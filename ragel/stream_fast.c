@@ -579,16 +579,24 @@ static inline void ragel_copy_runner_compact(ragel_c_runner *dst, const ragel_c_
         dst->start = src->start;
         dst->state[0] = src->state[0];
     } else {
-        *dst = *src;
+        // Only initialized state words are live.
+        dst->g_idx = src->g_idx;
+        dst->nword = src->nword;
+        dst->pad = 0;
+        dst->start = src->start;
+        for (int w = 0; w < src->nword; w++) dst->state[w] = src->state[w];
     }
 }
 
-static RAGEL_NOINLINE int ragel_runners_precheck(
+// Run after all other speculative checks. Keep the original states on
+// a yield and replace them only when this entire byte can be committed.
+// The temporary bank never survives a call or occupies a dormant lane.
+static RAGEL_NOINLINE int ragel_advance_runners(
     const ragel_c_prog *prog, const uint8_t *data, int32_t i, int32_t n, uint8_t b,
-    const ragel_c_runner *runners, uint8_t num_runners,
-    ragel_c_runner *next_runners,
+    ragel_c_runner *runners, uint8_t num_runners,
     ragel_runner_step_res *out
 ) {
+    ragel_c_runner next_runners[RAGEL_MAX_RUNNERS];
     uint8_t write_idx = 0;
     uint8_t acc_cnt = 0;
     uint8_t pre_zw = 0, post_zw = 0;
@@ -743,6 +751,9 @@ static RAGEL_NOINLINE int ragel_runners_precheck(
             out->acc_start[acc_cnt] = rp->start;
             acc_cnt++;
         }
+    }
+    for (uint8_t r = 0; r < write_idx; r++) {
+        ragel_copy_runner_compact(&runners[r], &next_runners[r]);
     }
     out->next_count = write_idx;
     out->acc_count = acc_cnt;
@@ -2445,7 +2456,7 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
 ) {
     ragel_c_scan_state *restrict st = &cgo->st;
     ragel_c_sd_state *restrict sd = &cgo->sd;
-    ragel_c_runner *restrict runners = tf->runner_buf;
+    ragel_c_runner *restrict runners = st->runners;
 
     uint64_t *restrict flags16 = tf->flags;
     uint64_t *restrict unf_flags16 = tf->unf_flags;
@@ -2538,6 +2549,8 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
             history = (history << 9) | data[j];
     }
     ragel_runner_step_res rres;
+    // Starter events are speculative only until this byte commits.
+    ragel_c_starter_evt starter_evts[RAGEL_MAX_STARTER_EVENTS];
     uint8_t starter_evt_cnt = 0;
     uint8_t b64_class = 0;
     if (!track_only && enable_b64) b64_class = ragel_b64_skip_class(st);
@@ -2568,15 +2581,7 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
             }
         }
 
-        // 2. Active Glushkov runners precheck (single-word LimEx shift+AND in registers!)
-        uint8_t had_runners = st->num_runners;
-        if (RAGEL_UNLIKELY(had_runners != 0)) {
-            if (RAGEL_UNLIKELY(ragel_runners_precheck(prog, data, i, n, b, runners, had_runners, cgo->scratch_runners, &rres))) {
-                break;
-            }
-        }
-
-        // 3. Dormant Glushkov starter precheck.
+        // 2. Dormant Glushkov starter precheck.
         int starter_hit;
         if (RAGEL_LIKELY(i + 1 < n)) {
             uint8_t bn = data[i + 1];
@@ -2585,11 +2590,11 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
             starter_hit = (prog->starter_accept1_mask[b >> 6] >> (b & 63)) & 1u;
         }
         if (RAGEL_UNLIKELY(starter_hit) &&
-            ragel_starters_precheck(prog, data, i, n, b, cgo->scratch_evts, &starter_evt_cnt)) {
+            ragel_starters_precheck(prog, data, i, n, b, starter_evts, &starter_evt_cnt)) {
             break;
         }
 
-        // 4. AC DFA transition (pure states — including pure AC-Glushkov — skip yield check completely!)
+        // 3. AC DFA transition (pure states — including pure AC-Glushkov — skip yield check completely!)
         int32_t next_ac;
         int ac_has_out;
         if (RAGEL_LIKELY(!ac_use32)) {
@@ -2609,6 +2614,13 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
             }
         }
 
+        // 4. Advance live runners only after all other yield points.
+        uint8_t had_runners = st->num_runners;
+        if (RAGEL_UNLIKELY(had_runners != 0) &&
+            ragel_advance_runners(prog, data, i, n, b, runners, had_runners, &rres)) {
+            break;
+        }
+
         // ==================== COMMIT BYTE i IN C99 (EXACT CAUSAL ORDER) ====================
 
         if (RAGEL_UNLIKELY(st->has_pending_trim) && !ragel_trim_ws_lut[b]) {
@@ -2622,9 +2634,6 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
         }
 
         if (RAGEL_UNLIKELY(had_runners != 0)) {
-            for (uint8_t ri = 0; ri < rres.next_count; ri++) {
-                ragel_copy_runner_compact(&runners[ri], &cgo->scratch_runners[ri]);
-            }
             st->num_runners = rres.next_count;
             for (uint8_t ai = 0; ai < rres.acc_count; ai++) {
                 const ragel_c_glushkov *gp = &prog->glushkovs[rres.acc_g_idx[ai]];
@@ -2643,7 +2652,7 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
 
         if (RAGEL_UNLIKELY(starter_hit && starter_evt_cnt > 0)) {
             for (uint8_t ei = 0; ei < starter_evt_cnt; ei++) {
-                const ragel_c_starter_evt *ev = &cgo->scratch_evts[ei];
+                const ragel_c_starter_evt *ev = &starter_evts[ei];
                 if (!ev->is_accept) {
                     ragel_spawn_runner(runners, &st->num_runners, ev->g_idx, ev->nword, i, ev->init);
                 } else {

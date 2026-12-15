@@ -539,6 +539,8 @@ typedef struct {
     uint8_t  in_line_indent;
     uint64_t active_prod_mask;
     uint16_t prod_states[RAGEL_MAX_PRODS];
+    // Only one track per lane executes in native code at a time.
+    ragel_c_runner runners[RAGEL_MAX_RUNNERS];
 } ragel_c_scan_state;
 
 typedef struct {
@@ -588,7 +590,6 @@ typedef struct {
     uint64_t       pend_exact_unf[RAGEL_PENDING_WORDS];
     uint64_t       pend_suffix_flags[RAGEL_PENDING_WORDS];
     uint64_t       pend_suffix_unf[RAGEL_PENDING_WORDS];
-    ragel_c_runner runner_buf[RAGEL_MAX_RUNNERS];
     int32_t        slots[RAGEL_MAX_SLOTS];
     int32_t        regs[RAGEL_MAX_REGS];
     uint16_t       cat_hits[RAGEL_MAX_CATEGORIES];
@@ -636,8 +637,6 @@ typedef struct {
     ragel_c_scan_state  st;
     ragel_c_sd_state    sd;
     int64_t             roles48[48];
-    ragel_c_runner      scratch_runners[RAGEL_MAX_RUNNERS];
-    ragel_c_starter_evt scratch_evts[RAGEL_MAX_STARTER_EVENTS];
     ragel_c_syntax_token tokens[RAGEL_SYNTAX_BATCH];
     uint32_t token_count;
     uint16_t field_count;
