@@ -87,3 +87,57 @@ func TestRegionRunnerActionHandoff(t *testing.T) {
 		}
 	}
 }
+
+// A prefix match and an independent starter can make runners live on
+// the same byte. Cross the native bank boundary by one and finish each
+// pattern in turn on both raw and decoded tracks.
+func TestConcurrentRunnerStarts(t *testing.T) {
+	for _, count := range []int{16, 17, 24} {
+		b := NewBuilder()
+		flags := make([]FlagID, count)
+		for i := range flags {
+			name := fmt.Sprintf("fork%02d", i)
+			flags[i] = b.Flag(name)
+			prefix := "begin"
+			if i%2 != 0 {
+				prefix = "[nN]"
+			}
+			b.RuleFlag(flags[i], b.Re(fmt.Sprintf("%s[ab]{2,82}![xy]{2,12}end%02d", prefix, i), 0))
+		}
+		var live [3]int
+		b.OnMatch(b.Lit("!"), func(ctx *ActionCtx) {
+			live[ctx.Track()] = max(live[ctx.Track()], len(ctx.tr.runners))
+		})
+		p, err := b.Compile()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, prog := range []*Program{p, p.PureGoView()} {
+			sc, err := prog.NewScratch()
+			if err != nil {
+				t.Fatal(err)
+			}
+			opts := StreamOptions{EnableInlineDecode: true, EnableSketch12: true, CollectMorphology: true}
+			live = [3]int{}
+			for _, bang := range []string{"!", "%21"} {
+				for i := range flags {
+					data := []byte("begin" + strings.Repeat("a", 72) + bang + strings.Repeat("x", 10) + fmt.Sprintf("end%02d", i))
+					if _, err := prog.ScanStream(data, 0, opts, sc); err != nil {
+						t.Fatal(err)
+					}
+					for j, id := range flags {
+						if sc.TrackHasFlag(TrackRaw, id) != (i == j && bang == "!") ||
+							sc.TrackHasFlag(TrackDecoded, id) != (i == j && bang == "%21") {
+							t.Fatalf("count %d, separator %q, case %d, flag %d", count, bang, i, j)
+						}
+					}
+				}
+			}
+			if live[TrackRaw] != count || live[TrackDecoded] != count {
+				t.Fatalf("want %d live runners per track, got %v", count, live)
+			}
+			sc.Close()
+		}
+		p.Close()
+	}
+}

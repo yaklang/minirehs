@@ -2411,7 +2411,7 @@ func (p *Program) stepTrackSlice(sc *Scratch, tr *trackRuntime, trackKind TrackK
 	skipUntil := cur
 	for cur < limit {
 		if useC99 && cur >= skipUntil && limit-cur >= c99MinChunk &&
-			tr.curMachine == MachineMain && len(tr.runners) <= maxRunners &&
+			tr.curMachine == MachineMain && len(tr.runners) <= c99RunnerCapacity &&
 			tr.activeDFAMask == 0 && tr.activeSubMask == 0 {
 			newCur, syntaxYield := p.runC99TrackFast(trackBuf, cur, limit, sc, tr)
 			if newCur == cur {
@@ -2639,7 +2639,7 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 			sc.rawTrack.layout.limit == 0 && sc.content.enabled == 0
 		for i := startI; i < n; i++ {
 			if useC99 && i >= c99SkipUntil && n-i >= c99MinChunk &&
-				sc.rawTrack.curMachine == MachineMain && len(sc.rawTrack.runners) <= maxRunners &&
+				sc.rawTrack.curMachine == MachineMain && len(sc.rawTrack.runners) <= c99RunnerCapacity &&
 				sc.rawTrack.activeDFAMask == 0 && sc.rawTrack.activeSubMask == 0 {
 				newI := p.runC99RawFast(data, i, opts, sc, lv)
 				live = sc.rawTrack.livePrefix()
@@ -3266,7 +3266,7 @@ func (p *Program) scanStreamBatch(inputs [][]byte, initCtx ContextFlag, opts Str
 			lv.batchStarted = true
 			p.finishRawAndDecodeStage(bData[k], newI, initCtx, opts, sc, lv)
 			if opts.EnableInlineDecode && sc.Stats.HasDecoded && lv.decTrackCur < sc.Stats.NormLen &&
-				sc.decTrack.curMachine == MachineMain && len(sc.decTrack.runners) <= maxRunners &&
+				sc.decTrack.curMachine == MachineMain && len(sc.decTrack.runners) <= c99RunnerCapacity &&
 				sc.decTrack.activeDFAMask == 0 && sc.decTrack.activeSubMask == 0 {
 				decIdx[dCount] = k
 				dCount++

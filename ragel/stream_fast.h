@@ -24,6 +24,13 @@
 #define RAGEL_STEP_HIST_SLOTS 4
 #define RAGEL_DIRTY_CHAIN_WORDS 4
 #define RAGEL_MAX_RUNNERS 128
+// The C fast path may yield before committing any byte. Go owns the
+// complete runner set, up to RAGEL_MAX_RUNNERS. The AC plan needs a
+// seven-bit upper bound with a distinct overflow value.
+#define RAGEL_INLINE_RUNNERS 16
+#if RAGEL_INLINE_RUNNERS > 126 || RAGEL_INLINE_RUNNERS > RAGEL_MAX_RUNNERS
+#error Invalid inline runner capacity
+#endif
 #define RAGEL_DEC_STAGE_CAP 2048
 #define RAGEL_DEC_LOOKAHEAD_LAG 384
 
@@ -251,7 +258,7 @@ typedef struct {
     uint32_t *ac_trans32;
     uint32_t *ac_out_start;
     uint32_t *ac_out_end;
-    uint8_t  *ac_state_pure;
+    uint8_t  *ac_plan; // low bit: pure, remaining bits: saturated runner bound
     uint32_t ac_num_states;
     ragel_c_ac_out *ac_out_flat;
     uint32_t ac_out_flat_len;
@@ -551,7 +558,7 @@ typedef struct {
     uint64_t active_prod_mask;
     uint16_t prod_states[RAGEL_MAX_PRODS];
     // Only one track per lane executes in native code at a time.
-    ragel_c_runner runners[RAGEL_MAX_RUNNERS];
+    ragel_c_runner runners[RAGEL_INLINE_RUNNERS];
 } ragel_c_scan_state;
 
 typedef struct {

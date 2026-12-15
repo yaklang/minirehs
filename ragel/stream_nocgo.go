@@ -2,6 +2,8 @@
 
 package ragel
 
+const c99RunnerCapacity = maxRunners
+
 type cgoScratch struct{ normFreq [256]uint32 }
 
 func (sc *Scratch) normHistogram() *[256]uint32 { return &sc.cgo.normFreq }

@@ -110,6 +110,10 @@ var (
 	_ [unsafe.Offsetof(C.ragel_c_layout{}.extra_digits) - unsafe.Offsetof(layoutAccum{}.extraDigits)]byte
 )
 
+// Use the ordinary Go step for dense tracks until the live set fits.
+// The native loop checks the worst-case fanout before every spawn.
+const c99RunnerCapacity = C.RAGEL_INLINE_RUNNERS
+
 type cgoScratch struct {
 	raw C.ragel_c_cgo_scratch
 }
@@ -898,8 +902,8 @@ func trackArenaPtrs(tr *trackRuntime) (chainI32 *C.int32_t, chainU16 *C.uint16_t
 func marshalTrackAutomatonIn(st *C.ragel_c_scan_state, tr *trackRuntime) uint64 {
 	st.num_runners = C.uint8_t(len(tr.runners))
 	if len(tr.runners) != 0 {
-		dst := (*[maxRunners]glushkovRunner)(unsafe.Pointer(&st.runners))
-		copy(dst[:], tr.runners)
+		dst := (*[c99RunnerCapacity]glushkovRunner)(unsafe.Pointer(&st.runners))
+		copy(dst[:len(tr.runners)], tr.runners)
 	}
 	st.ctx = C.uint16_t(tr.ctx)
 	st.total_fence_toggles = C.uint16_t(tr.totalFenceToggles)
@@ -942,7 +946,7 @@ func marshalTrackAutomatonIn(st *C.ragel_c_scan_state, tr *trackRuntime) uint64 
 func marshalTrackAutomatonOut(st *C.ragel_c_scan_state, tr *trackRuntime, preProdMask uint64) {
 	n := int(st.num_runners)
 	if n != 0 {
-		src := (*[maxRunners]glushkovRunner)(unsafe.Pointer(&st.runners))
+		src := (*[c99RunnerCapacity]glushkovRunner)(unsafe.Pointer(&st.runners))
 		tr.reserveRunners(n)
 		tr.runners = tr.runners[:n]
 		copy(tr.runners, src[:n])

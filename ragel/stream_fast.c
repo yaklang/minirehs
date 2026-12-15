@@ -162,7 +162,7 @@ void ragel_c_prog_free(ragel_c_prog *p) {
     free(p->ac_trans32);
     free(p->ac_out_start);
     free(p->ac_out_end);
-    free(p->ac_state_pure);
+    free(p->ac_plan);
     free(p->ac_out_flat);
     free(p->pure_binds);
     free(p->guards);
@@ -252,8 +252,8 @@ int ragel_c_prog_set_ac_outputs(
     if (num_states > 0) {
         p->ac_out_start = (uint32_t *)ragel_dup_buf(out_start, (size_t)num_states * sizeof(uint32_t));
         p->ac_out_end = (uint32_t *)ragel_dup_buf(out_end, (size_t)num_states * sizeof(uint32_t));
-        p->ac_state_pure = (uint8_t *)calloc((size_t)num_states, 1);
-        if (!p->ac_out_start || !p->ac_out_end || !p->ac_state_pure) return -1;
+        p->ac_plan = (uint8_t *)calloc((size_t)num_states, 1);
+        if (!p->ac_out_start || !p->ac_out_end || !p->ac_plan) return -1;
         p->ac_num_states = num_states;
     }
     if (out_flat_len > 0) {
@@ -265,9 +265,13 @@ int ragel_c_prog_set_ac_outputs(
         uint32_t os = out_start[s];
         uint32_t oe = out_end[s];
         if (os < oe) {
-            uint8_t pure = 1;
+            // Count all possible spawns, including those after a guarded
+            // output. Saturate at capacity + 1 so overflow always yields.
+            uint8_t pure = 1, spawns = 0;
             for (uint32_t oi = os; oi < oe; oi++) {
                 uint8_t k = out_flat[oi].kind;
+                if (k == RAGEL_AC_GLUSHKOV && out_flat[oi].can_continue && spawns <= RAGEL_INLINE_RUNNERS)
+                    spawns++;
                 if (k == RAGEL_AC_PURE_LEAF || k == RAGEL_AC_TRIM_SUFFIX) {
                     continue;
                 }
@@ -277,9 +281,8 @@ int ragel_c_prog_set_ac_outputs(
                     continue;
                 }
                 pure = 0;
-                break;
             }
-            p->ac_state_pure[s] = pure;
+            p->ac_plan[s] = pure | (spawns << 1);
         }
     }
     if (binds_len > 0) {
@@ -601,16 +604,10 @@ static void ragel_spawn_runner(
     for (uint8_t w = 0; w < nword; w++) {
         nr.state[w] = state[w];
     }
-    if (n_cur < RAGEL_MAX_RUNNERS) {
-        runners[n_cur] = nr;
-        *num_runners = (uint8_t)(n_cur + 1);
-        return;
-    }
-    if (oldest_same >= 0) {
-        runners[oldest_same] = nr;
-    } else {
-        runners[0] = nr;
-    }
+    // The precheck reserves a slot even for spawns which ultimately
+    // merge. Only Go handles a full bank and its replacement policy.
+    runners[n_cur] = nr;
+    *num_runners = (uint8_t)(n_cur + 1);
 }
 
 typedef struct {
@@ -645,7 +642,7 @@ static RAGEL_NOINLINE int ragel_advance_runners(
     ragel_c_runner *runners, uint8_t num_runners,
     ragel_runner_step_res *out
 ) {
-    ragel_c_runner next_runners[RAGEL_MAX_RUNNERS];
+    ragel_c_runner next_runners[RAGEL_INLINE_RUNNERS];
     uint8_t write_idx = 0;
     uint8_t acc_cnt = 0;
     uint8_t pre_zw = 0, post_zw = 0;
@@ -2683,7 +2680,7 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
     const uint32_t *restrict props = prog->byte_props;
     const uint16_t *restrict ac_t16 = prog->ac_trans16;
     const uint32_t *restrict ac_t32 = prog->ac_trans32;
-    const uint8_t *restrict ac_pure = prog->ac_state_pure;
+    const uint8_t *restrict ac_plan = prog->ac_plan;
     int trie_live = prog->any_trie_enabled && ragel_trie_live(st);
     const uint8_t any_sol = prog->any_sol_trie;
 
@@ -2790,9 +2787,14 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
         } else {
             starter_hit = (prog->starter_accept1_mask[b >> 6] >> (b & 63)) & 1u;
         }
-        if (RAGEL_UNLIKELY(starter_hit) &&
-            ragel_starters_precheck(prog, data, i, n, b, starter_evts, &starter_evt_cnt)) {
-            break;
+        // An existing runner produces at most one successor. Reserve an
+        // upper bound for all new starters and AC outputs together,
+        // before advancing any live state. A yield replays just this
+        // uncommitted byte in Go, with the complete runner capacity.
+        if (RAGEL_UNLIKELY(starter_hit)) {
+            if (ragel_starters_precheck(prog, data, i, n, b, starter_evts, &starter_evt_cnt) ||
+                st->num_runners + starter_evt_cnt > RAGEL_INLINE_RUNNERS)
+                break;
         }
 
         // 3. AC DFA transition (pure states — including pure AC-Glushkov — skip yield check completely!)
@@ -2808,7 +2810,10 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
             ac_has_out = (nxt >= 0x80000000U);
         }
         if (RAGEL_UNLIKELY(ac_has_out)) {
-            if (RAGEL_UNLIKELY(!ac_pure[next_ac])) {
+            uint8_t plan = ac_plan[next_ac];
+            unsigned pending = st->num_runners + (starter_hit ? starter_evt_cnt : 0);
+            if (RAGEL_UNLIKELY(pending + (plan >> 1) > RAGEL_INLINE_RUNNERS)) break;
+            if (RAGEL_UNLIKELY(!(plan & 1))) {
                 if (RAGEL_UNLIKELY(ragel_ac_check_yield(prog, data, i, n, next_ac, regs128))) {
                     break;
                 }
