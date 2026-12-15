@@ -1200,6 +1200,19 @@ func (p *Program) applyDFAEffects(
 	}
 }
 
+func (tr *trackRuntime) livePrefix() bool {
+	return tr.inLeadTrim || tr.inLineIndent ||
+		tr.rawSOIState&tr.trimSOIState&tr.solStrictState&tr.solIndentState != uint16(DeadDFAState)
+}
+
+func (cm *compiledMachine) mayStart(b byte, data []byte, i int) bool {
+	if i+1 < len(data) {
+		next := data[i+1]
+		return cm.starterUnionNext[b][next>>6]&(uint64(1)<<(next&63)) != 0
+	}
+	return cm.starterAccept1Mask[b>>6]&(uint64(1)<<(b&63)) != 0
+}
+
 func (p *Program) stepTrackExtras(
 	sc *Scratch,
 	tr *trackRuntime,
@@ -1424,16 +1437,7 @@ func (p *Program) stepTrackByte(
 	}
 
 	if cm.onAnyByte == nil && len(tr.runners) == 0 {
-		starterHit := (cm.starterMask[b>>6] & (uint64(1) << (b & 63))) != 0
-		if starterHit && (cm.starterAccept1Mask[b>>6]&(uint64(1)<<(b&63))) == 0 {
-			if i+1 >= len(trackBuf) {
-				starterHit = false
-			} else {
-				bn := trackBuf[i+1]
-				starterHit = (cm.starterUnionNext[b][bn>>6] & (uint64(1) << (bn & 63))) != 0
-			}
-		}
-		if !starterHit {
+		if !cm.mayStart(b, trackBuf, i) {
 			var hasOut bool
 			if !cm.ac.use32 {
 				nxt := cm.ac.trans16[(tr.acState<<int(cm.ac.alphaShift))|int(cm.ac.alphaMap[b])]
@@ -2551,6 +2555,9 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 			c99SkipUntil++
 		}
 		cm := &p.machines[sc.rawTrack.curMachine]
+		// Only a line break can restart a dormant prefix on this machine.
+		live := sc.rawTrack.livePrefix()
+		observers := sc.rawTrack.lexer.limit != 0 || sc.rawTrack.layout.limit != 0 || sc.content.enabled != 0 || opts.EnableSyntaxWindow
 		curMach := sc.rawTrack.curMachine
 		sc.actx.sc = sc
 		sc.actx.tr = &sc.rawTrack
@@ -2563,6 +2570,7 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 				sc.rawTrack.curMachine == MachineMain && len(sc.rawTrack.runners) <= 128 &&
 				sc.rawTrack.activeDFAMask == 0 && sc.rawTrack.activeSubMask == 0 {
 				newI := p.runC99RawFast(data, i, opts, sc, lv)
+				live = sc.rawTrack.livePrefix()
 				if newI == i {
 					c99SkipUntil = i + 1
 				} else if newI > i {
@@ -2597,34 +2605,36 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 
 			b := data[i]
 			lv.rawTrimAcc.step(i, b)
-			if i < int(sc.rawTrack.lexer.limit) {
-				if sc.rawTrack.fieldLex.profile == alternativeProfile {
-					g := sc.rawTrack.grammar
-					if g.opts.SuffixStart != 0 {
-						g.pushWithSuffix(b, &sc.rawTrack.lexer, &sc.rawTrack.fieldLex)
+			if observers {
+				if i < int(sc.rawTrack.lexer.limit) {
+					if sc.rawTrack.fieldLex.profile == alternativeProfile {
+						g := sc.rawTrack.grammar
+						if g.opts.SuffixStart != 0 {
+							g.pushWithSuffix(b, &sc.rawTrack.lexer, &sc.rawTrack.fieldLex)
+						} else {
+							g.pushAlternatives(b, &sc.rawTrack.lexer, &sc.rawTrack.fieldLex)
+						}
 					} else {
-						g.pushAlternatives(b, &sc.rawTrack.lexer, &sc.rawTrack.fieldLex)
-					}
-				} else {
-					if sc.rawTrack.fieldLex.mode != FieldIdentity {
-						sc.rawTrack.fieldLex.push(b, uint32(i), &sc.rawTrack.lexer, sc.rawTrack.grammar)
-					}
-					if sc.rawTrack.fieldLex.profile != 0 && sc.rawTrack.fieldLex.state == fieldPrefix {
-						sc.rawTrack.grammar.profile.push(b)
-					}
-					if sc.rawTrack.fieldLex.only == 0 || sc.rawTrack.fieldLex.state == fieldPrefix {
-						sc.rawTrack.lexer.push(b, uint32(i), sc.rawTrack.grammar)
+						if sc.rawTrack.fieldLex.mode != FieldIdentity {
+							sc.rawTrack.fieldLex.push(b, uint32(i), &sc.rawTrack.lexer, sc.rawTrack.grammar)
+						}
+						if sc.rawTrack.fieldLex.profile != 0 && sc.rawTrack.fieldLex.state == fieldPrefix {
+							sc.rawTrack.grammar.profile.push(b)
+						}
+						if sc.rawTrack.fieldLex.only == 0 || sc.rawTrack.fieldLex.state == fieldPrefix {
+							sc.rawTrack.lexer.push(b, uint32(i), sc.rawTrack.grammar)
+						}
 					}
 				}
-			}
-			if sc.rawTrack.layout.limit != 0 {
-				sc.rawTrack.layout.push(i, b)
-			}
-			if sc.content.enabled != 0 {
-				sc.content.push(b)
-			}
-			if opts.EnableSyntaxWindow {
-				lv.syntax.push(i, b)
+				if sc.rawTrack.layout.limit != 0 {
+					sc.rawTrack.layout.push(i, b)
+				}
+				if sc.content.enabled != 0 {
+					sc.content.push(b)
+				}
+				if opts.EnableSyntaxWindow {
+					lv.syntax.push(i, b)
+				}
 			}
 
 			// 1. Optional online morphology, UTF-8 DFA, roles, and bracket/quote state
@@ -2760,10 +2770,10 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 			if sc.rawTrack.curMachine != curMach {
 				curMach = sc.rawTrack.curMachine
 				cm = &p.machines[curMach]
+				live = sc.rawTrack.livePrefix()
 			}
 			trieHandled := false
-			if (cm.rawSOITrie.enabled || cm.trimSOITrie.enabled || cm.solStrictTrie.enabled || cm.solIndentTrie.enabled) &&
-				(sc.rawTrack.inLeadTrim || sc.rawTrack.inLineIndent || ((b == '\n' || b == '\r') && (cm.solStrictTrie.enabled || cm.solIndentTrie.enabled)) || (sc.rawTrack.rawSOIState&sc.rawTrack.trimSOIState&sc.rawTrack.solStrictState&sc.rawTrack.solIndentState) != uint16(DeadDFAState)) {
+			if live || ((b == '\n' || b == '\r') && (cm.solStrictTrie.enabled || cm.solIndentTrie.enabled)) {
 				if jOp, jTgt, hold := p.stepTrackTries(sc, &sc.rawTrack, TrackRaw, data, data, cm, i, b); jOp != jmpNone {
 					applyMachineJump(&sc.rawTrack, jOp, jTgt, len(p.machines))
 					if hold {
@@ -2771,20 +2781,12 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 					}
 					trieHandled = true
 				}
+				live = sc.rawTrack.livePrefix()
 			}
 
 			if !trieHandled {
 				if cm.onAnyByte == nil && len(sc.rawTrack.runners) == 0 {
-					starterHit := (cm.starterMask[b>>6] & (uint64(1) << (b & 63))) != 0
-					if starterHit && (cm.starterAccept1Mask[b>>6]&(uint64(1)<<(b&63))) == 0 {
-						if i+1 >= n {
-							starterHit = false
-						} else {
-							bn := data[i+1]
-							starterHit = (cm.starterUnionNext[b][bn>>6] & (uint64(1) << (bn & 63))) != 0
-						}
-					}
-					if !starterHit {
+					if !cm.mayStart(b, data, i) {
 						var hasOut bool
 						if !cm.ac.use32 {
 							nxt := cm.ac.trans16[(sc.rawTrack.acState<<int(cm.ac.alphaShift))|int(cm.ac.alphaMap[b])]
@@ -2810,13 +2812,31 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 				}
 			}
 
-			if sc.rawTrack.activeProdMask != 0 || preDFAMask != 0 || preSubMask != 0 {
+			// After anchored products die, a single pure transition is
+			// common. Effectful transitions still commit through stepTrackExtras.
+			pm := sc.rawTrack.activeProdMask
+			if pm != 0 && pm&(pm-1) == 0 && preDFAMask|preSubMask == 0 {
+				pi := bits.TrailingZeros64(pm)
+				prod := &p.prodDFAs[pi]
+				ps := sc.rawTrack.prodStates[pi]
+				v := prod.trans[int(ps)<<prod.alphaShift|int(prod.alphaMap[b])]
+				if v>>31 == 0 {
+					sc.rawTrack.prodStates[pi] = uint16(v)
+					if uint16(v) == prod.deadState {
+						sc.rawTrack.activeProdMask = 0
+					}
+					pm = 0
+				}
+			}
+			if pm|preDFAMask|preSubMask != 0 {
 				p.stepTrackExtras(sc, &sc.rawTrack, TrackRaw, data, data, i, b, preDFAMask, preSubMask)
 			}
 
 			// 4b. Track Base64/JWT after stepTrackByte so code-fence provenance reflects any opening fence at i
 			if opts.EnableBase64Peek && i < decLimit {
-				if !(b64BodyLUT[b] && sc.b64State.curStart >= 0 && sc.b64State.curPad == 0 && !sc.b64State.jwtActive && sc.b64State.jwtPos == 0 && (b != 'e' || i+2 >= decLimit || data[i+1] != 'y' || data[i+2] != 'J')) {
+				bt := &sc.b64State
+				if bt.jwtActive || bt.jwtPos != 0 || bt.curPad != 0 || b64BodyLUT[b] != (bt.curStart >= 0) ||
+					(b == 'e' && decLimit-i > 2 && data[i+1] == 'y' && data[i+2] == 'J') {
 					sc.b64State.step(b, i, (sc.rawTrack.ctx&CtxCodeFenceMask) != 0)
 				}
 			}

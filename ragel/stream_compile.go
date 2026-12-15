@@ -3285,6 +3285,11 @@ func (b *Builder) compileStreaming(opts ...minirehs.Option) (*Program, error) {
 						cm.starterMask[b>>6] |= uint64(1) << (b & 63)
 						if canAcc1 {
 							cm.starterAccept1Mask[b>>6] |= uint64(1) << (b & 63)
+							// Single-byte matches accept every follower, including
+							// NUL. Only the last byte needs the separate mask.
+							for w := range cm.starterUnionNext[b] {
+								cm.starterUnionNext[b][w] = ^uint64(0)
+							}
 						} else {
 							for w := 0; w < 4; w++ {
 								cm.starterUnionNext[b][w] |= nextValid[w]

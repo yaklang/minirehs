@@ -1759,7 +1759,16 @@ static inline RAGEL_FORCEINLINE uint64_t ragel_prods_step(
     /* Small sets of product machines dominate the raw stream. Read all
      * their candidate states before mutating any. Effects take the
      * original ordered commit path from an unmodified start state. */
-    if (RAGEL_LIKELY(active_prod == 3)) {
+    if ((active_prod & (active_prod - 1)) == 0) {
+        // Called with a nonempty mask. One live product needs no staging.
+        unsigned index = (unsigned)__builtin_ctzll(active_prod);
+        const ragel_c_prod *p = &prog->prods[index];
+        uint32_t x = ragel_prod_next(p, st->prod_states[index], b);
+        if (RAGEL_LIKELY(!(x >> 31))) {
+            st->prod_states[index] = (uint16_t)x;
+            return x == p->dead_state ? 0 : active_prod;
+        }
+    } else if (RAGEL_LIKELY(active_prod == 3)) {
         const ragel_c_prod *p = prog->prods;
         uint32_t x = ragel_prod_next(&p[0], st->prod_states[0], b);
         uint32_t y = ragel_prod_next(&p[1], st->prod_states[1], b);
@@ -1832,7 +1841,7 @@ static inline uint8_t ragel_b64_skip_class(const ragel_c_scan_state *st) {
     return (uint8_t)(st->b64_cur_start >= 0);
 }
 
-static RAGEL_NOINLINE void ragel_b64_step(ragel_c_scan_state *st, uint8_t b, int32_t i, uint8_t in_fence) {
+static RAGEL_NOINLINE void ragel_b64_jwt(ragel_c_scan_state *st, uint8_t b, int32_t i, uint8_t in_fence) {
     if (!st->b64_jwt_matched) {
         if (st->b64_jwt_active) {
             if (ragel_b64_body_lut[b]) {
@@ -1869,6 +1878,11 @@ static RAGEL_NOINLINE void ragel_b64_step(ragel_c_scan_state *st, uint8_t b, int
             }
         }
     }
+}
+
+static inline RAGEL_FORCEINLINE void ragel_b64_step(ragel_c_scan_state *st, uint8_t b, int32_t i, uint8_t in_fence) {
+    if (b == 'e' || st->b64_jwt_pos || st->b64_jwt_active)
+        ragel_b64_jwt(st, b, i, in_fence);
 
     if (ragel_b64_body_lut[b]) {
         if (st->b64_cur_pad > 0) {
@@ -1986,6 +2000,12 @@ static inline void ragel_sketch_push_fast(ragel_c_scan_state *restrict st, uint8
         st->sk_g3 = ((uint64_t)st->sk_b0 << 16) | ((uint64_t)st->sk_b1 << 8) | (uint64_t)lb;
         st->sk_cnt = 3;
     }
+}
+
+// Keep the scalar order of all float additions, including collisions,
+// so rounding matches the scalar path even past the float32 integer range.
+static RAGEL_NOINLINE void ragel_sketch_block(ragel_c_scan_state *st, const uint8_t *src, unsigned len) {
+    for (unsigned i = 0; i < len; ++i) ragel_sketch_push_fast(st, src[i]);
 }
 
 static RAGEL_NOINLINE void ragel_clear_pending_trim(
@@ -2417,7 +2437,7 @@ static inline void syntax_field_push(ragel_c_track_fixed *tf, uint8_t b, uint32_
 
 // Constants keep the hot variants branch free without duplicating the
 // transition logic or exposing a different C ABI to Go.
-enum ragel_stream_mode { STREAM_GENERAL, STREAM_FULL, STREAM_TRACK, STREAM_CONTENT, STREAM_LAYOUT, STREAM_STRUCTURAL };
+enum ragel_stream_mode { STREAM_GENERAL, STREAM_FULL, STREAM_PAYLOAD, STREAM_TRACK, STREAM_CONTENT, STREAM_LAYOUT, STREAM_STRUCTURAL };
 
 static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
     enum ragel_stream_mode mode,
@@ -2494,7 +2514,7 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
     const int32_t dec_limit = st->dec_limit;
     const uint8_t general = mode == STREAM_GENERAL || mode == STREAM_STRUCTURAL;
     const uint8_t track_only = mode == STREAM_TRACK || (general && st->track_only);
-    const uint8_t full = mode == STREAM_FULL || mode == STREAM_CONTENT || mode == STREAM_LAYOUT;
+    const uint8_t full = mode == STREAM_FULL || mode == STREAM_PAYLOAD || mode == STREAM_CONTENT || mode == STREAM_LAYOUT;
     const uint8_t content = mode == STREAM_CONTENT || (general && !track_only && sf->content.enabled);
     const uint8_t collect_morph = full || (st->collect_morph);
     const uint8_t has_role_lut = full || (st->has_role_lut && (role_lut != NULL));
@@ -2514,6 +2534,11 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
 
     int32_t ac_state = st->ac_state;
     uint64_t active_prod = st->active_prod_mask;
+
+    // Batch committed sketch bytes locally. The decoder, lexer and rule
+    // callbacks may yield at any byte, including a partial block.
+    uint8_t sketch_bytes[64];
+    unsigned buffered = 0;
 
     // Three 9-bit slots retain the previous bytes. 256 is distinct
     // from every input byte, including NUL. Resume from a Go callback
@@ -2762,7 +2787,7 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
         }
 
         // Two packed 32-byte blocks. Go finishes the partial window at EOF.
-        if (mode == STREAM_FULL || st->enable_syntax) {
+        if (mode == STREAM_FULL || (mode != STREAM_PAYLOAD && st->enable_syntax)) {
             st->syntax_cur += ragel_syntax_lut[b];
             if ((i & 31) == 31) {
                 uint64_t w = st->syntax_prev + st->syntax_cur;
@@ -2795,7 +2820,11 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
 
         // 12-d raw sketch
         if (enable_sk) {
-            ragel_sketch_push_fast(st, b);
+            sketch_bytes[buffered++] = b;
+            if (RAGEL_UNLIKELY(buffered == sizeof(sketch_bytes))) {
+                ragel_sketch_block(st, sketch_bytes, buffered);
+                buffered = 0;
+            }
         }
 
         // A JWT can begin inside a body run. Look ahead only within the decode budget.
@@ -2846,6 +2875,7 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
         }
     }
 
+    if (buffered) ragel_sketch_block(st, sketch_bytes, buffered);
     if (!track_only && enable_dec && i == n) {
         ragel_sd_finish(sd, st, enable_sk, norm_buf, norm_raw_from, norm_raw_to);
     }
@@ -2890,6 +2920,7 @@ int32_t ragel_scan_raw_fast(
             }
             if (sf->content.enabled) return SCAN(STREAM_CONTENT);
             if (st->enable_syntax) return SCAN(STREAM_FULL);
+            return SCAN(STREAM_PAYLOAD);
         }
     }
     return SCAN(STREAM_GENERAL);

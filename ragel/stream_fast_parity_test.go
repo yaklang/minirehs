@@ -286,3 +286,41 @@ func TestSmallProductCommitParity(t *testing.T) {
 		}
 	}
 }
+
+// Exercise an interrupted sketch block, a JWT start inside a body run,
+// and the range where regrouping float additions would no longer be exact.
+func TestSketchCommittedBoundaries(t *testing.T) {
+	b := NewBuilder()
+	calls := b.Slot("callbacks")
+	b.OnMatch(b.Lit("resume"), func(c *ActionCtx) { c.AddSlot(calls, 1) })
+	p, err := b.Compile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	q := p.PureGoView()
+	got, ref := newContentScratch(t, p), newContentScratch(t, q)
+	var roles [256]byte
+	for i := range roles {
+		roles[i] = byte(i % 6)
+	}
+	o := StreamOptions{EnableInlineDecode: true, EnableBase64Peek: true, EnableSketch12: true,
+		EnableWindowEntropy: true, CollectMorphology: true, RoleLUT: &roles}
+	for _, n := range []int{0, 1, 2, 3, 11, 12, 62, 63, 64, 65, 126, 127, 128, 129, 4095, 4096, 4097, 2396746} {
+		data := bytes.Repeat([]byte("A"), n)
+		data = append(data, "resume.eyJ0aXRsZSI6ImJsdWUifQ==%20"...)
+		for _, windows := range []bool{true, false} {
+			o.EnableSyntaxWindow = windows
+			o.MaxDecodeBytes = n + 8 + n%25
+			if _, err := p.ScanStream(data, 0, o, got); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := q.ScanStream(data, 0, o, ref); err != nil {
+				t.Fatal(err)
+			}
+			if got.Slot(calls) != 1 || got.Stats != ref.Stats || !bytes.Equal(got.B64Bytes(), ref.B64Bytes()) || !bytes.Equal(got.NormBytes(), ref.NormBytes()) {
+				t.Fatalf("n=%d windows=%t callback or track mismatch", n, windows)
+			}
+		}
+	}
+}

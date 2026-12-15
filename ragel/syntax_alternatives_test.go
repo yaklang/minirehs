@@ -740,3 +740,36 @@ func BenchmarkAlternativeBatch(b *testing.B) {
 	b.StopTimer()
 	b.ReportMetric(float64(runtime.NumCgoCall()-before)/float64(b.N), "cgo/batch")
 }
+
+func TestFieldGramSnapshotOwnership(t *testing.T) {
+	o := alternateTestOptions()
+	o.FieldGrams = true
+	s, err := NewSyntaxState(o, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, data := range []string{"unchanged", "a%20b", "a%2520b+tail", "unchanged"} {
+		s.Reset()
+		s.Push([]byte(data))
+		s.Finish()
+		// Write before requesting the sibling. A delayed copy from the
+		// already published gram buffer would silently copy the mutation.
+		first, second := FieldIdentity, FieldForm
+		if data == "a%20b" {
+			first = FieldPercent
+		}
+		a, ok := s.FieldView(first)
+		if !ok || a.Grams == nil {
+			t.Fatal("missing first view")
+		}
+		*a.Grams = FieldGrams{}
+		v, ok := s.FieldView(second)
+		if !ok || v.Grams == nil || *v.Grams == (FieldGrams{}) {
+			t.Fatal("modified sibling", data)
+		}
+		want := alternateReference(t, []byte(data), o, second)
+		if *v.Grams != *want.Grams {
+			t.Fatal("stale or shared grams", data)
+		}
+	}
+}
