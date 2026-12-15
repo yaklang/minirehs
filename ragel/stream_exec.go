@@ -1815,6 +1815,12 @@ func (p *Program) finalizeTrackEOF(sc *Scratch, tr *trackRuntime, trackKind Trac
 		if tr.fieldLex.mode != FieldIdentity {
 			tr.grammar.finishField(&tr.fieldLex, len(trackBuf) > int(tr.lexer.limit))
 		}
+		if tr.fieldLex.profile != 0 {
+			tr.grammar.finishProfile()
+			if tr.fieldLex.profile == alternativeProfile {
+				tr.grammar.finishAlternatives()
+			}
+		}
 	}
 	cm := &p.machines[tr.curMachine]
 
@@ -2565,11 +2571,23 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 			b := data[i]
 			lv.rawTrimAcc.step(i, b)
 			if i < int(sc.rawTrack.lexer.limit) {
-				if sc.rawTrack.fieldLex.mode != FieldIdentity {
-					sc.rawTrack.fieldLex.push(b, uint32(i), &sc.rawTrack.lexer, sc.rawTrack.grammar)
-				}
-				if sc.rawTrack.fieldLex.only == 0 || sc.rawTrack.fieldLex.state == fieldPrefix {
-					sc.rawTrack.lexer.push(b, uint32(i), sc.rawTrack.grammar)
+				if sc.rawTrack.fieldLex.profile == alternativeProfile {
+					g := sc.rawTrack.grammar
+					if g.opts.SuffixStart != 0 {
+						g.pushWithSuffix(b, &sc.rawTrack.lexer, &sc.rawTrack.fieldLex)
+					} else {
+						g.pushAlternatives(b, &sc.rawTrack.lexer, &sc.rawTrack.fieldLex)
+					}
+				} else {
+					if sc.rawTrack.fieldLex.mode != FieldIdentity {
+						sc.rawTrack.fieldLex.push(b, uint32(i), &sc.rawTrack.lexer, sc.rawTrack.grammar)
+					}
+					if sc.rawTrack.fieldLex.profile != 0 && sc.rawTrack.fieldLex.state == fieldPrefix {
+						sc.rawTrack.grammar.profile.push(b)
+					}
+					if sc.rawTrack.fieldLex.only == 0 || sc.rawTrack.fieldLex.state == fieldPrefix {
+						sc.rawTrack.lexer.push(b, uint32(i), sc.rawTrack.grammar)
+					}
 				}
 			}
 			if sc.rawTrack.layout.limit != 0 {

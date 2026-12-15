@@ -28,10 +28,13 @@ const (
 	FieldHTMLReferences
 )
 
-// MaxSyntaxEdits bounds the number of edit runs, independent of input
+// MaxSyntaxEdits is the default limit on edit runs, independent of input
 // length. Adjacent substitutions and substitutions with a constant gap
 // of unchanged bytes share the same entry.
 const MaxSyntaxEdits = 64
+
+// MaxFieldEditRuns is the largest per-decoder budget for MaxFieldEdits.
+const MaxFieldEditRuns = 1024
 
 // FieldSyntax is borrowed until the next scan. The prefix before the first
 // escape is shared with the raw state. A malformed escape stops only this
@@ -41,12 +44,13 @@ type FieldSyntax struct {
 	Encoding FieldEncoding
 	// ErrorAt is the zero-based input start of an invalid or unfinished
 	// escape, the EOF offset for a short Base64 quartet, or -1.
-	ErrorAt    int
-	Changes    uint32 // source substitutions after composing escapes, before any Base64 step
-	Mapped     uint32 // number of prefix bytes with known raw coordinates
-	MapLimited bool
-	count      uint8
-	edits      [MaxSyntaxEdits]syntaxEdit
+	ErrorAt      int
+	Changes      uint32 // source substitutions after composing escapes, before any Base64 step
+	Mapped       uint32 // number of prefix bytes with known raw coordinates
+	MapLimited   bool
+	count, limit uint16
+	edits        [MaxSyntaxEdits]syntaxEdit
+	extra        *fieldEditPages
 }
 
 type syntaxEdit struct {
@@ -54,6 +58,11 @@ type syntaxEdit struct {
 	in, out      uint8
 	gap          uint16
 }
+
+// EditRuns returns the number of source mapping runs stored so far.
+// A run can represent many substitutions. Check MapLimited separately
+// to tell whether the decoder needed additional runs.
+func (p *FieldSyntax) EditRuns() int { return int(p.count) }
 
 // RawRange projects a nonempty half-open interval back into this field's
 // source bytes. A portion of a UTF-8 scalar produced by an escape covers
@@ -74,7 +83,13 @@ func (p *FieldSyntax) RawRange(start, end uint32) (from, to uint32, ok bool) {
 
 func (p *FieldSyntax) offset(i uint32, last bool) uint32 {
 	var delta uint32
-	for _, e := range p.edits[:p.count] {
+	runs := p.edits[:]
+	if p.count <= MaxSyntaxEdits {
+		runs = runs[:p.count]
+	} else {
+		runs, delta = p.mappingPage(i)
+	}
+	for _, e := range runs {
 		if i < e.start {
 			break
 		}
@@ -111,7 +126,13 @@ func (p *FieldSyntax) edit(pos uint32, in, out uint8) {
 		return
 	}
 	if p.count != 0 {
-		x := &p.edits[p.count-1]
+		j := int(p.count) - 1
+		var x *syntaxEdit
+		if j < MaxSyntaxEdits {
+			x = &p.edits[j]
+		} else {
+			x = &p.extra[j/MaxSyntaxEdits-1].runs[j%MaxSyntaxEdits]
+		}
 		if x.in == in && x.out == out {
 			if x.count == 1 {
 				gap := pos - x.start - uint32(out)
@@ -126,12 +147,17 @@ func (p *FieldSyntax) edit(pos uint32, in, out uint8) {
 			}
 		}
 	}
-	if int(p.count) == len(p.edits) {
+	if p.count == p.limit {
 		p.MapLimited = true
 		p.Mapped = pos
 		return
 	}
-	p.edits[p.count] = syntaxEdit{start: pos, count: 1, in: in, out: out}
+	e := syntaxEdit{start: pos, count: 1, in: in, out: out}
+	if p.count < MaxSyntaxEdits {
+		p.edits[p.count] = e
+	} else {
+		p.appendMapped(e)
+	}
 	p.count++
 }
 
@@ -152,6 +178,7 @@ type fieldLexer struct {
 	bits, pad   uint8
 	units       uint32
 	only        uint8
+	profile     uint8
 }
 
 const (
@@ -195,13 +222,22 @@ func (s *SyntaxState) prepareField() {
 		p.dst = new(SyntaxState)
 	}
 	if !s.fieldOnly {
-		p.dst.prepareInner(s.opts)
+		p.dst.prepareObservers(s.opts)
 	}
-	p.decoder = fieldLexer{mode: s.opts.Field}
-	p.view.Summary = nil
-	p.view.Encoding = s.opts.Field
-	p.view.ErrorAt = -1
-	p.view.count, p.view.Changes, p.view.Mapped, p.view.MapLimited = 0, 0, 0, false
+	p.resetDecoder(s.opts.Field, s.opts.MaxFieldEdits)
+}
+
+func (p *syntaxFieldState) resetDecoder(mode FieldEncoding, limit int) {
+	p.decoder = fieldLexer{mode: mode}
+	// The edit log is private. Each new entry is fully initialized
+	// before count advances, and RawRange only reads the live prefix.
+	v := &p.view
+	if limit == 0 {
+		limit = MaxSyntaxEdits
+	}
+	v.limit = uint16(limit)
+	v.Summary, v.Encoding, v.ErrorAt = nil, mode, -1
+	v.count, v.Changes, v.Mapped, v.MapLimited = 0, 0, 0, false
 }
 
 // A single-view plan hands the existing parser and unfinished token
@@ -220,16 +256,76 @@ func (s *SyntaxState) forkField() {
 	if s.fieldOnly {
 		return
 	}
-	d := s.field.dst
-	inner := d.inner
+	s.forkInto(s.field.dst)
+}
+
+func (s *SyntaxState) forkInto(d *SyntaxState) {
+	// Until the first token commits, the only prefix state is in the
+	// lexer, which the decoder copies separately. Reset just the live
+	// observers instead of copying all parser stacks. This always
+	// applies to Base64, which starts with the first input byte.
+	if s.out.Tokens == 0 {
+		d.opts, d.observe, d.reduce = s.opts, nil, s.reduce
+		d.opts.Field, d.opts.FieldAlternatives = FieldIdentity, 0
+		d.opts.SuffixStart = 0
+		d.opts.FieldProfile, d.opts.FieldGrams = false, false
+		d.Reset()
+		return
+	}
+	sequence, footprint := d.sequence, d.footprint
+	inner, relations, content, attrs := d.inner, d.relations, d.xmlContent, d.htmlAttributes
+	markup, script := d.markupRelations, d.scriptRelations
+	resources := d.resources
+	branch := d.scriptBranch
 	*d = *s
-	d.inner = inner
+	d.markupRelations = markup
+	d.resources = resources
+	if s.opts.ResourceRelations {
+		*d.resources = *s.resources
+	}
+	d.scriptRelations = script
+	d.scriptBranch = branch
+	if s.opts.JavaScriptRelations {
+		*d.scriptRelations = *s.scriptRelations
+		if branch != nil {
+			if s.scriptBranch != nil && s.scriptBranch.active {
+				*branch = *s.scriptBranch
+			} else {
+				branch.active = false
+			}
+		}
+	}
+	if s.opts.MarkupRelations {
+		*d.markupRelations = *s.markupRelations
+	}
+	d.sequence = sequence
+	d.footprint = footprint
+	if s.opts.Footprint {
+		*d.footprint = *s.footprint
+	}
+	if s.opts.Sequence {
+		*d.sequence = *s.sequence
+	}
+	d.inner, d.relations, d.xmlContent, d.htmlAttributes = inner, relations, content, attrs
+	if s.opts.HTMLAttributes {
+		*d.htmlAttributes = *s.htmlAttributes
+	}
+	if s.opts.XMLContent {
+		*d.xmlContent = *s.xmlContent
+	}
+	if s.opts.SQLRelations {
+		*d.relations = *s.relations
+	}
 	if s.opts.InnerLanguages != 0 {
 		// The prefix may end inside a string. Keep both child stacks
 		// independent after the first decoding change.
 		*d.inner = *s.inner
 	}
 	d.observe, d.field = nil, nil
+	d.alternatives, d.opts.FieldAlternatives = nil, 0
+	d.opts.SuffixStart = 0
+	d.profile, d.opts.FieldProfile = nil, false
+	d.opts.FieldGrams = false
 	d.opts.Field = FieldIdentity
 }
 
@@ -258,6 +354,19 @@ func (s *SyntaxState) finishField(l *fieldLexer, partial bool) {
 	v.Summary = s.fieldTarget().finish(&l.lex, uint64(l.pos), partial)
 }
 
+// startsField reports when a decoder needs its own parser. This includes
+// the first possibly malformed escape or non-string JSON byte.
+func startsField(mode FieldEncoding, b byte) bool {
+	switch mode {
+	case FieldJSONString:
+		return b == '\\' || b == '"' || b < 0x20
+	case FieldHTMLReferences:
+		return b == '&'
+	default:
+		return mode == FieldPercentBase64 || b == '%' || mode == FieldForm && b == '+'
+	}
+}
+
 // Push the projected byte(s) directly to the second lexer. No field
 // buffer, lookahead or replay of the prefix is required.
 func (l *fieldLexer) push(b byte, i uint32, raw *syntaxLexer, s *SyntaxState) {
@@ -266,21 +375,12 @@ func (l *fieldLexer) push(b byte, i uint32, raw *syntaxLexer, s *SyntaxState) {
 	}
 	json := l.mode == FieldJSONString
 	if l.state == fieldPrefix {
-		if json {
-			if b != '\\' && b != '"' && b >= 0x20 {
-				return
-			}
-		} else if l.mode == FieldHTMLReferences {
-			if b != '&' {
-				return
-			}
-		} else if l.mode != FieldPercentBase64 && b != '%' && (l.mode != FieldForm || b != '+') {
+		if !startsField(l.mode, b) {
 			return
 		}
 		s.forkField()
 		l.lex, l.pos, l.state = *raw, i, fieldText
 	}
-	d := s.fieldTarget()
 	if l.mode == FieldHTMLReferences {
 		if l.state == fieldReference {
 			if u := l.reference(b); u >= 0 {
@@ -292,8 +392,7 @@ func (l *fieldLexer) push(b byte, i uint32, raw *syntaxLexer, s *SyntaxState) {
 			l.from, l.state, l.units, l.bits, l.pad = i, fieldReference, 0, 0, 0
 			return
 		}
-		l.lex.push(b, l.pos, d)
-		l.pos++
+		l.emitByte(s, b)
 		return
 	}
 	switch l.state {
@@ -420,7 +519,14 @@ func (l *fieldLexer) push(b byte, i uint32, raw *syntaxLexer, s *SyntaxState) {
 			return
 		}
 	}
-	l.lex.push(b, l.pos, d)
+	l.emitByte(s, b)
+}
+
+func (l *fieldLexer) emitByte(s *SyntaxState, b byte) {
+	if s.opts.FieldProfile {
+		s.profile.push(b)
+	}
+	l.lex.push(b, l.pos, s.fieldTarget())
 	l.pos++
 }
 
@@ -428,10 +534,8 @@ func (l *fieldLexer) emitRune(s *SyntaxState, i uint32, u rune) {
 	var buf [utf8.UTFMax]byte
 	n := utf8.EncodeRune(buf[:], u)
 	s.field.view.edit(l.pos, uint8(i-l.from+1), uint8(n))
-	d := s.fieldTarget()
 	for _, c := range buf[:n] {
-		l.lex.push(c, l.pos, d)
-		l.pos++
+		l.emitByte(s, c)
 	}
 }
 

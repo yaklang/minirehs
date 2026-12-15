@@ -1,0 +1,627 @@
+package ragel
+
+import (
+	"bytes"
+	"reflect"
+	"strings"
+	"testing"
+	"unsafe"
+)
+
+func alternateTestOptions() SyntaxOptions {
+	return SyntaxOptions{Languages: SyntaxAll, InnerLanguages: SyntaxAll, Sequence: true, Footprint: true,
+		SQLRelations: true, MarkupRelations: true, HTMLAttributes: true, ResourceRelations: true, JavaScriptRelations: true,
+		FieldAlternatives: AllFieldEncodings, IncludeBase64: true}
+}
+
+func alternateTestReduce(r *TokenRegisters, t SyntaxToken) {
+	r[0]++
+	r[1] = r[1]*177 + uint64(t.Start())*113 + uint64(t.End()) + t.WordID()
+}
+
+func alternateReference(t testing.TB, b []byte, o SyntaxOptions, mode FieldEncoding) FieldView {
+	t.Helper()
+	o.Field, o.FieldAlternatives, o.FieldProfile = mode, 0, true
+	s, err := NewSyntaxState(o, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.SetTokenReducer(alternateTestReduce)
+	s.Push(b)
+	s.Finish()
+	v, ok := s.FieldView(mode)
+	if !ok || v.Profile != s.FieldProfile() || v.Mapping != s.FieldSyntax() {
+		t.Fatal("missing single view")
+	}
+	if mode != FieldIdentity && (v.Summary != s.FieldSyntax().Summary || v.SQLRelations != s.FieldSQLRelations() || v.MarkupRelations != s.FieldMarkupRelations() || v.JavaScriptRelations != s.FieldJavaScriptRelations() || v.Sequence != s.FieldSequence() || v.Reduction != s.FieldReduction()) {
+		t.Fatal("single view accessors disagree", mode)
+	}
+	return v
+}
+
+func verifyAlternate(t testing.TB, actual, expected FieldView) {
+	t.Helper()
+	if actual.Profile == nil || *actual.Profile != *expected.Profile {
+		t.Fatal("profile", expected.Profile.Encoding)
+	}
+	mode := expected.Profile.Encoding
+	if actual.Summary == nil || *actual.Summary != *expected.Summary {
+		t.Fatal("syntax", mode)
+	}
+	if mode != FieldIdentity {
+		a, b := actual.Mapping, expected.Mapping
+		if a == nil || a.Summary != actual.Summary || a.Encoding != mode || a.ErrorAt != b.ErrorAt || a.Changes != b.Changes || a.Mapped != b.Mapped || a.MapLimited != b.MapLimited || !reflect.DeepEqual(a.edits[:a.count], b.edits[:b.count]) {
+			t.Fatal("mapping", mode)
+		}
+		actual.Mapping, expected.Mapping = nil, nil
+	}
+	if !reflect.DeepEqual(actual, expected) {
+		x, y := reflect.ValueOf(actual), reflect.ValueOf(expected)
+		for j := 0; j < x.NumField(); j++ {
+			if !reflect.DeepEqual(x.Field(j).Interface(), y.Field(j).Interface()) {
+				t.Fatal("observer", mode, x.Type().Field(j).Name)
+			}
+		}
+		t.Fatal("view", mode)
+	}
+}
+
+func TestAlternativeSyntax(t *testing.T) {
+	p := syntaxProgram(t)
+	defer p.Close()
+	var batch []*Scratch
+	engines := []*Program{p, p.PureGoView()}
+	for _, eng := range engines {
+		sc, err := eng.NewScratch()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sc.Close()
+		batch = append(batch, sc)
+	}
+	for idx, text := range []string{
+		"", "AA", "sameWord%41+space%2B", "parent%2520and%2520child", "AB%4", "AAAAAAB", "YUxwaGE%3D",
+		`doc\uD83D\uDC26tail\nmore`, "p&#x2764;&#65;&amp;lt;&lt;strong&gt;", "é漢字+\xff%20",
+		`<i title="width%20cm">label &amp; <b>go</b></i>`,
+		`const marker='<span>'; info%28/home%2Bday/, tag%29;`, `{"field":"draw(12%29","v":"A%2BB"}`,
+		`SELECT item FROM stock WHERE price %3E= 8 AND count%20%3E 2`,
+		strings.Repeat("abc+", 240) + "note%28t%29" + strings.Repeat("&#65;", 680),
+		strings.Repeat("a%20z%20mid%20tail", 140),
+		strings.Repeat("sel", 125) + "%65ct%20item+FROM+catalog",
+		`<p style="fill:url('/do%63/icon')"><a href="https%3A//a.test/a">test</a></p>`,
+	} {
+		raw := []byte(text)
+		o := alternateTestOptions()
+		o.Field = FieldEncoding(idx % 7)
+		o.FieldGrams = idx%3 != 0
+		if idx%4 == 2 {
+			o.MaxTokens = 5
+		}
+		if idx%5 == 1 {
+			o.MaxBytes = 9
+		}
+		if idx == 14 {
+			o.MaxBytes = 1042
+		}
+		var expected [7]FieldView
+		for j := range expected {
+			expected[j] = alternateReference(t, raw, o, FieldEncoding(j))
+		}
+		var visits int
+		s, err := NewSyntaxState(o, func(SyntaxEvent) { visits++ })
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.SetTokenReducer(alternateTestReduce)
+		for split := 0; split <= len(raw); split += max(1, len(raw)/16) {
+			visits = 0
+			s.Reset()
+			s.Push(raw[:split])
+			if _, ok := s.FieldView(FieldPercent); ok {
+				t.Fatal("unfinished")
+			}
+			s.Push(raw[split:])
+			v := s.Finish()
+			s.Finish()
+			if int(v.Events) != visits {
+				t.Fatal("callback replay", idx)
+			}
+			for j, w := range expected {
+				got, ok := s.FieldView(FieldEncoding(j))
+				if !ok {
+					t.Fatal(idx, split, j)
+				}
+				verifyAlternate(t, got, w)
+			}
+		}
+		for i, sc := range batch {
+			if err := sc.SetSyntaxReducer(o, alternateTestReduce); err != nil {
+				t.Fatal(err)
+			}
+			if _, ok := sc.FieldView(FieldForm); ok {
+				t.Fatal("stale observation")
+			}
+			opts := StreamOptions{EnableInlineDecode: true, EnableBase64Peek: true, SkipLegacyMaterialize: true}
+			if _, err := engines[i].ScanStream(raw, 0, opts, sc); err != nil {
+				t.Fatal(err)
+			}
+			for j, w := range expected {
+				got, ok := sc.FieldView(FieldEncoding(j))
+				if !ok {
+					t.Fatal("missing field", i, idx, j)
+				}
+				verifyAlternate(t, got, w)
+			}
+			if err := sc.SetSyntax(SyntaxOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			if _, ok := sc.FieldView(FieldPercent); ok {
+				t.Fatal("disabled")
+			}
+		}
+	}
+}
+
+func TestAlternativeBoundaries(t *testing.T) {
+	// A duplicate request still collects the original profile and uses
+	// the normal declared decoder exactly once.
+	q, err := NewSyntaxState(SyntaxOptions{Languages: SyntaxAll, Field: FieldForm, FieldAlternatives: 1 << FieldForm}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q.Push([]byte("n+v"))
+	q.Finish()
+	raw, ok := q.FieldView(FieldIdentity)
+	if !ok || q.alternatives.lanes[FieldForm] != nil {
+		t.Fatal("duplicate")
+	}
+	verifyProfile(t, raw.Profile, FieldIdentity, "n+v", true)
+	verifyProfile(t, q.FieldProfile(), FieldForm, "n v", true)
+	for _, mask := range []FieldSet{1, 128, 255} {
+		if _, e := NewSyntaxState(SyntaxOptions{Languages: SyntaxAll, FieldAlternatives: mask}, nil); e == nil {
+			t.Fatal("bad mask", mask)
+		}
+	}
+	s, _ := NewSyntaxState(SyntaxOptions{Languages: SyntaxSQL, FieldAlternatives: 1<<FieldForm | 1<<FieldPercent}, nil)
+	s.Push([]byte("name"))
+	s.Finish()
+	if x, ok := s.FieldView(FieldJSONString); ok || x != (FieldView{}) {
+		t.Fatal("unrequested view")
+	}
+	for _, k := range []FieldEncoding{FieldForm, FieldPercent} {
+		v, ok := s.FieldView(k)
+		if !ok || v.Summary != &s.out || s.alternatives.lanes[k].parser != nil {
+			t.Fatal("unnecessary fork", k)
+		}
+	}
+	s.Reset()
+	s.Push([]byte("name+title%2Bmore"))
+	s.Finish()
+	a, _ := s.FieldView(FieldForm)
+	b, _ := s.FieldView(FieldPercent)
+	verifyProfile(t, a.Profile, FieldForm, "name title+more", true)
+	verifyProfile(t, b.Profile, FieldPercent, "name+title+more", true)
+	if a.Summary == b.Summary || a.Mapping.Changes != 2 || b.Mapping.Changes != 1 {
+		t.Fatal("crossed decoders")
+	}
+	s.Reset()
+	s.Push([]byte("same"))
+	s.Finish()
+	v, _ := s.FieldView(FieldForm)
+	if v.Summary != &s.out || v.Mapping.Changes != 0 || v.Profile.Bytes != 4 {
+		t.Fatal("reused branch")
+	}
+}
+
+func TestAlternativeRegionPlan(t *testing.T) {
+	p := syntaxProgram(t)
+	defer p.Close()
+	for _, eng := range []*Program{p, p.PureGoView()} {
+		rg, err := eng.NewRegionScanner()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rg.Close()
+		inputs := [][]byte{[]byte("alpha%20beta"), []byte("A%2"), []byte("book+1"), []byte(`date\u0020stamp`), bytes.Repeat([]byte("a%2Bbc+def%25"), 90), []byte("plain")}
+		plan := func(i int) (SyntaxOptions, TokenReducer) {
+			o := alternateTestOptions()
+			o.Field = FieldEncoding(i % 7)
+			o.IncludeBase64 = false
+			if i%3 == 0 {
+				o.FieldAlternatives = 1<<FieldForm | 1<<FieldPercent
+			}
+			if i%4 == 0 {
+				o.FieldAlternatives = 0
+				o.FieldProfile = true
+			}
+			return o, alternateTestReduce
+		}
+		if err = rg.SetTokenPlan(plan); err != nil {
+			t.Fatal(err)
+		}
+		seen := 0
+		visit := func(i int, b []byte, sc *Scratch) {
+			seen++
+			o, _ := plan(i)
+			for j := FieldIdentity; j <= FieldHTMLReferences; j++ {
+				v, ok := sc.FieldView(j)
+				if ok != (j == FieldIdentity || o.Field == j || o.FieldAlternatives&(1<<j) != 0) {
+					t.Fatal(i, j, ok)
+				}
+				if !ok || j == FieldIdentity && o.FieldAlternatives == 0 && o.Field != FieldIdentity {
+					continue
+				}
+				verifyAlternate(t, v, alternateReference(t, b, o, j))
+			}
+		}
+		opts := StreamOptions{EnableInlineDecode: true, SkipLegacyMaterialize: true}
+		if err = rg.Begin(0, opts, RegionLimits{}, visit); err != nil {
+			t.Fatal(err)
+		}
+		for i := range 80 {
+			if ok, e := rg.Push(i, inputs[i%len(inputs)]); e != nil || !ok {
+				t.Fatal(i, e)
+			}
+		}
+		if _, err = rg.Finish(); err != nil || seen != 80 {
+			t.Fatal(seen, err)
+		}
+	}
+}
+
+func TestAlternativeDispatch(t *testing.T) {
+	const (
+		pct   = 1 << FieldPercent
+		form  = 1 << FieldForm
+		json  = 1 << FieldJSONString
+		b64   = 1 << FieldPercentBase64
+		twice = 1 << FieldDoublePercent
+		html  = 1 << FieldHTMLReferences
+	)
+	for i, got := range fieldTriggers {
+		want := FieldSet(b64)
+		switch byte(i) {
+		case '%':
+			want |= pct | form | twice
+		case '+':
+			want |= form
+		case '&':
+			want |= html
+		case '"', '\\':
+			want |= json
+		default:
+			if i < 32 {
+				want |= json
+			}
+		}
+		if got != want {
+			t.Fatalf("byte %02x starts %07b, want %07b", i, got, want)
+		}
+	}
+	o := alternateTestOptions()
+	o.FieldGrams = true
+	s, err := NewSyntaxState(o, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.SetTokenReducer(alternateTestReduce)
+	check := func(active, failed FieldSet) {
+		t.Helper()
+		a := s.alternatives
+		if a.enabledMask != AllFieldEncodings || a.activeMask != active ||
+			a.failedMask != failed || a.pendingMask != AllFieldEncodings&^(active|failed) {
+			t.Fatalf("pending=%07b active=%07b failed=%07b", a.pendingMask, a.activeMask, a.failedMask)
+		}
+	}
+	for round := 0; round < 2; round++ {
+		s.Reset()
+		check(0, 0)
+		s.Push([]byte("abc"))
+		check(b64, 0)
+		s.Push([]byte("!"))
+		check(0, b64)
+		s.Push([]byte("+"))
+		check(form, b64)
+		s.Push([]byte("%"))
+		check(pct|form|twice, b64)
+		s.Push([]byte("z"))
+		check(0, b64|pct|form|twice)
+		s.Push([]byte("\"&amp;"))
+		check(html, b64|pct|form|twice|json)
+		s.Push([]byte("%20more+text"))
+		check(html, b64|pct|form|twice|json)
+		s.Finish()
+		for k := FieldIdentity; k <= FieldHTMLReferences; k++ {
+			got, ok := s.FieldView(k)
+			if !ok {
+				t.Fatal("missing view", k)
+			}
+			verifyAlternate(t, got, alternateReference(t, []byte("abc!+%z\"&amp;%20more+text"), o, k))
+		}
+	}
+}
+
+func TestSharedPercentPrefix(t *testing.T) {
+	t.Run("alternative", func(t *testing.T) { checkSharedPercent(t, FieldIdentity) })
+	t.Run("declared", func(t *testing.T) { checkSharedPercent(t, FieldPercent) })
+}
+
+func checkSharedPercent(t *testing.T, declared FieldEncoding) {
+	t.Helper()
+	const form, double = 1 << FieldForm, 1 << FieldDoublePercent
+	o := alternateTestOptions()
+	o.Field = declared
+	o.FieldGrams = true
+	s, err := NewSyntaxState(o, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		input  string
+		shared FieldSet
+	}{
+		{"part%20word%2Bend", form | double},
+		{"part%20word+end", double},
+		{"part%20word%2520end", form},
+		{"part%20word%2520+end", 0},
+		{"part+word%20end", double},
+		{"abc%2+", form | double},
+		{"abc%25", form},
+		{"abc%2F%B", form | double},
+		{"abc%20%25%34%31%20+", 0},
+		{"a%2b%za%25+", form | double},
+		{strings.Repeat("a%20z%20mid%20tail", 120) + "%2520+", 0},
+		{"a%20b", form | double},
+		{"%25%32%30", form},
+		{"\t%2B+", double},
+		{"%2X+%25", form | double},
+		{"unchanged", 0},
+		{"", 0},
+	} {
+		data := []byte(test.input)
+		for split := 0; split <= len(data); split += max(1, len(data)/12) {
+			s.Reset()
+			s.Push(data[:split])
+			s.Push(data[split:])
+			s.Finish()
+			if s.alternatives.sharedPercent != test.shared {
+				t.Fatalf("split %d got %b, want %b", split, s.alternatives.sharedPercent, test.shared)
+			}
+			var seen = make(map[*FieldGrams]bool)
+			for _, mode := range []FieldEncoding{FieldPercent, FieldForm, FieldDoublePercent} {
+				v, ok := s.FieldView(mode)
+				if !ok || v.Grams == nil || seen[v.Grams] {
+					t.Fatal("lost lane or shared mutable output", mode)
+				}
+				seen[v.Grams] = true
+				want := alternateReference(t, data, o, mode)
+				want.Reduction = nil
+				verifyAlternate(t, v, want)
+			}
+		}
+	}
+}
+
+func TestDeclaredPrefixReuse(t *testing.T) {
+	p := syntaxProgram(t)
+	defer p.Close()
+	sc, err := p.NewScratch()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sc.Close()
+	for _, declared := range []FieldEncoding{FieldPercent, FieldJSONString, FieldForm, FieldPercentBase64} {
+		o := alternateTestOptions()
+		o.Field = declared
+		// Percent may be the declared decoder without an alternative lane.
+		o.FieldAlternatives = 1<<FieldForm | 1<<FieldDoublePercent
+		o.MaxBytes = 17
+		for i, input := range []string{
+			"prefix%20one%2521+", "prefix", "ab%2+", "a+word%20more", "YWJj",
+			`key\u00e9`, "edit%2Btext", "%25+", "0123456789abcdef%20", "",
+		} {
+			o.FieldGrams = i%3 != 0
+			if err := sc.SetSyntax(o); err != nil {
+				t.Fatal(err)
+			}
+			buf := []byte(input)
+			if _, err := p.ScanStream(buf, 0, StreamOptions{SkipLegacyMaterialize: true}, sc); err != nil {
+				t.Fatal(err)
+			}
+			for _, mode := range []FieldEncoding{FieldIdentity, declared, FieldForm, FieldDoublePercent} {
+				got, ok := sc.FieldView(mode)
+				if !ok || mode == declared && got.Profile != sc.FieldProfile() {
+					t.Fatalf("missing view %d for declared mode %d", mode, declared)
+				}
+				want := alternateReference(t, buf, o, mode)
+				want.Reduction = nil
+				verifyAlternate(t, got, want)
+			}
+		}
+	}
+}
+
+func TestReusedAlternativeRelations(t *testing.T) {
+	o := alternateTestOptions()
+	o.Field, o.FieldGrams = FieldPercent, true
+	s, err := NewSyntaxState(o, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A mid-token split reuses the same observers as a previous parse
+	// that may have left a stack, an edit log, or a failed decoder.
+	for _, input := range []string{
+		`f(a,%20g(b,%2520c))`, `x%20`, `<div><a>title+one</a></div>`,
+		`<p>unfinished`, `%2b`, `SELECT a FROM t WHERE x%20=%201`,
+		`/a[b]/i`, `)`, `short%2`, ``, `a%20b%2520c+d`, `unbroken`,
+	} {
+		b := []byte(input)
+		s.Reset()
+		for i := range b {
+			s.Push(b[i : i+1])
+		}
+		s.Finish()
+		for mode := FieldIdentity; mode <= FieldHTMLReferences; mode++ {
+			got, ok := s.FieldView(mode)
+			if !ok {
+				t.Fatalf("missing view %d for %q", mode, input)
+			}
+			want := alternateReference(t, b, o, mode)
+			want.Reduction = nil
+			verifyAlternate(t, got, want)
+		}
+	}
+}
+
+func TestUnsampledRelationReset(t *testing.T) {
+	sql := sqlRelationState{out: SQLRelations{OmittedComparisons: 1}}
+	sql.reset()
+	if sql.out != (SQLRelations{}) {
+		t.Fatal("omission leaked to the next observation")
+	}
+	for _, previous := range []JavaScriptRelationSet{{Recovered: 1}, {Patterns: 1}} {
+		r := scriptRelationState{out: previous, pending: 1, attribute: true}
+		r.reset()
+		if r.out != (JavaScriptRelationSet{}) || r.pending != 0 || r.attribute {
+			t.Fatal("script state leaked to the next observation")
+		}
+	}
+}
+
+func TestRawSyntaxPreservesFieldViews(t *testing.T) {
+	p := syntaxProgram(t)
+	defer p.Close()
+	o := alternateTestOptions()
+	o.FieldGrams, o.IncludeBase64 = true, false
+	if (*Scratch)(nil).SetRawSyntax(o) == nil {
+		t.Fatal("nil scratch")
+	}
+	opts := StreamOptions{EnableInlineDecode: true, EnableBase64Peek: true, SkipLegacyMaterialize: true}
+	for _, engine := range []*Program{p, p.PureGoView()} {
+		full, err := engine.NewScratch()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer full.Close()
+		sc, err := engine.NewScratch()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sc.Close()
+		for _, bad := range []SyntaxOptions{
+			{Languages: SyntaxSQL, Field: FieldPercent},
+			{Languages: SyntaxAll, IncludeBase64: true},
+			{Languages: SyntaxAll, FieldAlternatives: 1},
+		} {
+			if sc.SetRawSyntax(bad) == nil {
+				t.Fatal("invalid plan accepted")
+			}
+		}
+		for _, text := range []string{"red%2520green+blue", "cHJvZHVjdA==", "literal words", "half%2", "a\\u0020b&amp;c", strings.Repeat("a+%20", 300)} {
+			raw := []byte(text)
+			if err := full.SetSyntax(o); err != nil {
+				t.Fatal(err)
+			}
+			if err := sc.SetRawSyntax(o); err != nil {
+				t.Fatal(err)
+			}
+			ctx, err := engine.ScanStream(raw, 0, opts, full)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := engine.ScanStream(raw, 0, opts, sc)
+			if err != nil || got != ctx || !reflect.DeepEqual(full.Stats, sc.Stats) {
+				t.Fatal("lexical observation changed", err)
+			}
+			if sc.TrackSyntax(TrackRaw) == nil || sc.TrackSyntax(TrackDecoded) != nil || sc.TrackSyntax(TrackBase64) != nil {
+				t.Fatal("unexpected tracks")
+			}
+			for i := FieldIdentity; i <= FieldHTMLReferences; i++ {
+				a, ok := sc.FieldView(i)
+				b, present := full.FieldView(i)
+				if !ok || !present {
+					t.Fatal(i)
+				}
+				verifyAlternate(t, a, b)
+			}
+			if err := sc.SetSyntax(o); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := engine.ScanStream(raw, 0, opts, sc); err != nil || !reflect.DeepEqual(sc.TrackSyntax(TrackDecoded), full.TrackSyntax(TrackDecoded)) {
+				t.Fatal("decoded track not restored", err)
+			}
+			if err := sc.SetRawSyntax(SyntaxOptions{}); err != nil || sc.TrackSyntax(TrackRaw) != nil {
+				t.Fatal("stale grammar")
+			}
+		}
+	}
+}
+
+func TestAlternativeReused(t *testing.T) {
+	s, _ := NewSyntaxState(alternateTestOptions(), nil)
+	b := []byte(`function save(x) { render("tag", 'page%20title+note&amp;info'); }`)
+	f := func() { s.Reset(); s.Push(b); s.Finish() }
+	f()
+	if n := testing.AllocsPerRun(50, f); n != 0 {
+		t.Fatal(n)
+	}
+	t.Log("set, branch and parser bytes excluding optional observers", unsafe.Sizeof(fieldAlternatives{}), unsafe.Sizeof(fieldAlternative{}), unsafe.Sizeof(SyntaxState{}))
+}
+
+func FuzzAlternativeViews(f *testing.F) {
+	for _, b := range []string{"one+two%2Bthree", "a%2520b", "# &amp;&#x30;", `\uD83D\uDC26`, "aGVsbG8%3D", "one%4", "/* a */%28'abc'%29"} {
+		f.Add([]byte(b), uint8(3), uint8(10), uint16(100))
+	}
+	p := syntaxProgram(f)
+	defer p.Close()
+	f.Fuzz(func(t *testing.T, b []byte, k, n uint8, l uint16) {
+		if len(b) > 4096 {
+			t.Skip()
+		}
+		o := alternateTestOptions()
+		o.Field = FieldEncoding(k % 7)
+		o.FieldGrams = k&1 != 0
+		o.MaxBytes = int(l % 4097)
+		o.MaxTokens = int(n)
+		s, _ := NewSyntaxState(o, nil)
+		s.SetTokenReducer(alternateTestReduce)
+		mid := min(len(b), int(k))
+		s.Push(b[:mid])
+		s.Push(b[mid:])
+		s.Finish()
+		sc, err := p.NewScratch()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sc.Close()
+		if err = sc.SetSyntaxReducer(o, alternateTestReduce); err != nil {
+			t.Fatal(err)
+		}
+		if _, err = p.ScanStream(b, 0, StreamOptions{EnableInlineDecode: true, EnableBase64Peek: true, SkipLegacyMaterialize: true}, sc); err != nil {
+			t.Fatal(err)
+		}
+		for j := FieldIdentity; j <= FieldHTMLReferences; j++ {
+			v, ok := s.FieldView(j)
+			w, present := sc.FieldView(j)
+			if !ok || !present {
+				t.Fatal("missing", j)
+			}
+			verifyAlternate(t, v, w)
+		}
+		mode := FieldEncoding(n % 7)
+		v, _ := s.FieldView(mode)
+		verifyAlternate(t, v, alternateReference(t, b, o, mode))
+		// Reducers keep independent dispatch. Verify that sharing the
+		// common prefix without a reducer produces the same observations.
+		s.SetTokenReducer(nil)
+		s.Push(b[:mid])
+		s.Push(b[mid:])
+		s.Finish()
+		for _, lane := range []FieldEncoding{FieldPercent, FieldForm, FieldDoublePercent} {
+			want, _ := sc.FieldView(lane)
+			want.Reduction = nil
+			got, _ := s.FieldView(lane)
+			verifyAlternate(t, got, want)
+		}
+	})
+}

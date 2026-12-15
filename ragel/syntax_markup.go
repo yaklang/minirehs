@@ -198,6 +198,9 @@ func (p *markupParser) flushText(s *SyntaxState) {
 		v := &s.out.Markup
 		v.TextRuns++
 		v.TextBytes += p.textEnd - p.textFrom
+		if s.opts.MarkupRelations && p.depth > 0 {
+			s.markupRelations.text(p.depth, p.textFrom, p.textEnd)
+		}
 		p.emit(s, RoleText, p.textFrom, p.textEnd)
 	}
 	p.textFrom, p.textEnd = 0, 0
@@ -225,6 +228,20 @@ func (p *markupParser) beginTag(s *SyntaxState, t syntaxToken) {
 
 func (p *markupParser) nameEnd(s *SyntaxState) {
 	p.emit(s, RoleTagName, p.nameFrom, p.last)
+	if s.opts.MarkupRelations && !p.closing {
+		s.markupRelations.begin(p, &s.out.Markup)
+	}
+	if s.opts.HTMLAttributes && !p.closing && p.lang(s) == SyntaxHTML {
+		s.htmlAttributes.beginTag(p, &s.out.Markup)
+	}
+	if s.opts.ResourceRelations && !p.closing && p.lang(s) == SyntaxHTML {
+		s.resources.beginTag(p.from, &s.out.Markup)
+	}
+	if s.opts.XMLContent && !p.closing && p.depth < MaxSyntaxDepth {
+		s.xmlContent.frames[p.depth] = xmlContentFrame{
+			nameEnd: p.last, recoveries: s.out.Markup.Recoveries, ambiguous: p.opaque || p.tag&lexNumber != 0,
+		}
+	}
 	p.tagKind = htmlOther
 	if p.lang(s) == SyntaxHTML && !p.opaque {
 		p.tagKind = htmlKinds[p.tag]
@@ -264,7 +281,11 @@ func (p *markupParser) childEnd(s *SyntaxState, end uint32, complete bool) {
 
 func (p *markupParser) startValue(s *SyntaxState, t syntaxToken) {
 	v := &s.out.Markup
+	nameEnd := p.valueEnd
 	p.valueFrom, p.valueEnd = t.from, t.from
+	if s.opts.HTMLAttributes && p.lang(s) == SyntaxHTML {
+		s.htmlAttributes.beginValue(p, nameEnd)
+	}
 	p.mode = markBare
 	p.quote = 0
 	p.numeric = false
@@ -273,6 +294,14 @@ func (p *markupParser) startValue(s *SyntaxState, t syntaxToken) {
 		p.valueFrom, p.valueEnd = t.to, t.to
 		p.mode = markQuoted
 		p.emit(s, RoleDelimiter, t.from, t.to)
+		if s.opts.XMLAttributes && s.opts.Languages == SyntaxXML &&
+			s.opts.InnerLanguages != 0 && s.inner.kind == 0 {
+			s.inner.begin(InnerXMLAttribute, t.to)
+			s.inner.attribute = XMLAttributeSpan{TagFrom: p.from, NameFrom: p.attrFrom, NameTo: nameEnd, From: t.to, Depth: p.depth + 1}
+		}
+	}
+	if s.opts.ResourceRelations && p.lang(s) == SyntaxHTML {
+		s.resources.beginValue(p, nameEnd)
 	}
 	switch p.attrKind {
 	case attrHandler:
@@ -289,12 +318,18 @@ func (p *markupParser) startValue(s *SyntaxState, t syntaxToken) {
 
 func (p *markupParser) valueToken(s *SyntaxState, t syntaxToken) {
 	p.span(s, t)
+	if s.opts.ResourceRelations && p.lang(s) == SyntaxHTML {
+		s.resources.value.token(t)
+	}
 	first := p.valueEnd == p.valueFrom
 	p.numeric = first && t.number()
 	if p.attrKind == attrResource && p.child == 0 {
 		if p.scheme && t.key == ':' && t.from == p.valueEnd {
 			p.scheme = false
 			s.out.Markup.ScriptURIs++
+			if s.opts.HTMLAttributes {
+				s.htmlAttributes.current.Kind = HTMLAttributeScriptURI
+			}
 			p.childStart(s, SyntaxJavaScript, t.to)
 			p.valueEnd = t.to
 			return
@@ -315,6 +350,15 @@ func (p *markupParser) valueToken(s *SyntaxState, t syntaxToken) {
 
 func (p *markupParser) endValue(s *SyntaxState, end uint32) {
 	v := &s.out.Markup
+	if s.opts.MarkupRelations {
+		s.markupRelations.value(p)
+	}
+	if s.opts.HTMLAttributes && p.lang(s) == SyntaxHTML {
+		s.htmlAttributes.endValue(p, end)
+	}
+	if s.opts.ResourceRelations && p.lang(s) == SyntaxHTML {
+		s.resources.endValue()
+	}
 	p.childEnd(s, end, true)
 	v.Valued++
 	if p.numeric && p.valueEnd == end {
@@ -348,6 +392,12 @@ func (p *markupParser) finishTag(s *SyntaxState, t syntaxToken) {
 	tag := p.tag
 	v.Tags.add(p.from, t.to)
 	v.Language = p.lang(s)
+	if s.opts.HTMLAttributes && !p.closing && v.Language == SyntaxHTML {
+		s.htmlAttributes.finishTag(v, t.to)
+	}
+	if s.opts.ResourceRelations && !p.closing && v.Language == SyntaxHTML {
+		s.resources.commit(p, v, t.to)
+	}
 	if p.opaque {
 		v.Status |= SyntaxAmbiguous
 	}
@@ -368,6 +418,9 @@ func (p *markupParser) finishTag(s *SyntaxState, t syntaxToken) {
 		}
 		p.depth = matched - 1
 		elem := s.elements[p.depth]
+		if s.opts.MarkupRelations {
+			s.markupRelations.close(p, v, t.to)
+		}
 		v.Elements++
 		v.Status |= SyntaxComplete
 		role := RoleElement
@@ -379,6 +432,9 @@ func (p *markupParser) finishTag(s *SyntaxState, t syntaxToken) {
 		}
 		if p.lang(s) == SyntaxXML {
 			if p.children&(1<<p.depth) == 0 && elem.body < p.from {
+				if s.opts.XMLContent && !s.xmlContent.frames[p.depth].mixed {
+					s.xmlContent.record(s, p.depth, InnerXMLText, elem.body, p.from)
+				}
 				if int(v.LeafCount) < len(v.LeafBody) {
 					v.LeafBody[v.LeafCount] = [2]uint32{elem.body, p.from}
 				}
@@ -391,6 +447,9 @@ func (p *markupParser) finishTag(s *SyntaxState, t syntaxToken) {
 	}
 	if p.depth != 0 {
 		p.children |= 1 << (p.depth - 1)
+	}
+	if s.opts.MarkupRelations {
+		s.markupRelations.open(p, v, t.to)
 	}
 	if p.self {
 		p.emit(s, RoleDelimiter, t.from-1, t.to)
@@ -469,6 +528,9 @@ func (p *markupParser) raw(s *SyntaxState, t syntaxToken) {
 		}
 	case 3:
 		if t.key == '>' {
+			if s.opts.MarkupRelations {
+				s.markupRelations.rawBody(p, p.rawLess.from)
+			}
 			p.childEnd(s, p.rawLess.from, true)
 			p.emit(s, RoleRawText, p.childFrom, p.rawLess.from)
 			p.from = p.rawLess.from
@@ -498,6 +560,9 @@ func (p *markupParser) declaration(s *SyntaxState, t syntaxToken) {
 	if p.mode == markCDATA {
 		if c == '>' && p.tail == 2 && p.last == t.from {
 			p.emit(s, RoleCDATA, p.from, t.to)
+			if s.opts.XMLContent && p.depth > 0 && s.xmlContent.cdata && t.to >= p.from+12 {
+				s.xmlContent.record(s, p.depth-1, InnerCDATA, p.from+9, t.to-3)
+			}
 			s.out.Markup.CDATA++
 			p.mode = markText
 		}
@@ -517,6 +582,9 @@ func (p *markupParser) declaration(s *SyntaxState, t syntaxToken) {
 			p.cdata = 1
 		case p.cdata == 1 && t.word("cdata"):
 			p.cdata = 2
+			if s.opts.XMLContent {
+				s.xmlContent.cdata = t.hint&hintLowerCase == 0 && t.from == p.from+3
+			}
 		case p.cdata == 2 && c == '[':
 			p.mode, p.brackets = markCDATA, 0
 			if s.opts.Languages&SyntaxXML != 0 {
@@ -627,6 +695,9 @@ func (p *markupParser) advance(s *SyntaxState, t syntaxToken) bool {
 				p.closing, p.mode = true, markClose
 				return true
 			case p.mode == markLess && (c == '!' || c == '?'):
+				if s.opts.XMLContent && p.depth > 0 {
+					s.xmlContent.frames[p.depth-1].mixed = true
+				}
 				p.flushText(s)
 				p.brackets, p.tail, p.declQuote = 0, 0, 0
 				p.cdata, p.doctype = 0, false
@@ -641,6 +712,9 @@ func (p *markupParser) advance(s *SyntaxState, t syntaxToken) bool {
 			}
 		}
 		// A '<' separated from the next token may be a comparison.
+		if s.opts.XMLContent && p.depth > 0 {
+			s.xmlContent.frames[p.depth-1].mixed = true
+		}
 		if p.depth == 0 {
 			s.stepStandalone(syntaxToken{key: '<', from: p.from, to: p.from + 1})
 		}

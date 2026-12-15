@@ -66,10 +66,10 @@ func SyntaxHint(prefix []byte) SyntaxLanguage {
 		}
 		t := syntaxToken{key: key | lexWord, to: uint32(i)}
 		var out SyntaxLanguage
-		if jsKinds[t.key] != jsName {
+		if lookupKeyword(t.key).js != jsName {
 			out |= SyntaxJavaScript
 		}
-		switch sqlWords[t.folded()] {
+		switch lookupKeyword(t.folded()).sql {
 		case sqlSelect, sqlSource, sqlPredicate, sqlJoin, sqlList, sqlMutation, sqlCombine, sqlCast:
 			out |= SyntaxSQL
 		case sqlFunction:

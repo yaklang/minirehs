@@ -10,8 +10,11 @@ func (s *SyntaxState) consume(t syntaxToken) {
 	if s.opts.Languages&SyntaxSQL != 0 {
 		s.sql.step(s, t)
 	}
-	if s.opts.Languages&SyntaxJSON != 0 && !s.json.embedded {
+	if s.opts.Languages&SyntaxJSON != 0 && !s.json.embedded && (s.json.begun || !s.json.seen) {
 		s.json.candidate(s, t)
+	}
+	if s.opts.JavaScriptRelations && s.scriptBranch.needsToken(&s.js, t) {
+		s.scriptBranch.consume(s, t)
 	}
 	if s.opts.Languages&(SyntaxHTML|SyntaxXML) != 0 && s.markup.step(s, t) {
 		return
@@ -21,7 +24,7 @@ func (s *SyntaxState) consume(t syntaxToken) {
 
 func (s *SyntaxState) stepStandalone(t syntaxToken) {
 	if s.opts.Languages&SyntaxJavaScript != 0 {
-		s.js.candidate(s, t)
+		s.js.candidate(s.scriptContext(), t)
 	}
 	if s.opts.Languages&SyntaxCSS != 0 {
 		s.css.step(s, t)
@@ -29,14 +32,23 @@ func (s *SyntaxState) stepStandalone(t syntaxToken) {
 }
 
 func (s *SyntaxState) startEmbedded(lang SyntaxLanguage, attr bool) {
+	if s.opts.Sequence {
+		s.sequence.breakLanguage(lang)
+	}
 	switch lang {
 	case SyntaxJSON:
 		s.json = jsonParser{begun: true, embedded: true, startErrors: s.out.JSON.Recoveries, startPairs: s.out.JSON.Pairs}
 	case SyntaxJavaScript:
 		s.out.JavaScript.Embedded++
+		if s.opts.JavaScriptRelations {
+			s.scriptRelations.region(attr)
+		}
 		s.js = scriptParser{active: true, embedded: true}
 	case SyntaxCSS:
 		v := &s.out.CSS
+		if s.opts.ResourceRelations {
+			s.resources.css = resourceCall{}
+		}
 		v.Embedded++
 		if attr {
 			v.Attributes++
@@ -49,7 +61,7 @@ func (s *SyntaxState) stepEmbedded(lang SyntaxLanguage, t syntaxToken) {
 	case SyntaxJSON:
 		s.json.step(s, t)
 	case SyntaxJavaScript:
-		s.js.step(s, t)
+		s.js.step(s.scriptContext(), t)
 	case SyntaxCSS:
 		s.css.step(s, t)
 	}
@@ -60,11 +72,20 @@ func (s *SyntaxState) endEmbedded(lang SyntaxLanguage, end uint32, complete bool
 		s.json.finish(s, complete)
 		s.json = jsonParser{seen: true}
 	case SyntaxJavaScript:
-		s.js.finish(s, end, complete)
+		s.js.finish(s.scriptContext(), end, complete)
+		if s.opts.JavaScriptRelations {
+			s.scriptRelations.region(false)
+		}
 		s.js = scriptParser{}
 	case SyntaxCSS:
 		s.css.finish(s, end, complete)
+		if s.opts.ResourceRelations {
+			s.resources.css = resourceCall{}
+		}
 		s.css = styleParser{}
+	}
+	if s.opts.Sequence {
+		s.sequence.breakLanguage(lang)
 	}
 }
 func (s *SyntaxState) end() {
@@ -88,7 +109,10 @@ func (s *SyntaxState) end() {
 		v.Depth = max(v.Depth, v.JSON.Depth)
 	}
 	if s.opts.Languages&SyntaxJavaScript != 0 {
-		s.js.finish(s, v.Processed, !s.cut())
+		s.js.finish(s.scriptContext(), v.Processed, !s.cut())
+		if b := s.scriptBranch; s.opts.JavaScriptRelations && b != nil && b.active {
+			b.finish(s.opts.MaxDepth, v.Processed, !s.cut())
+		}
 		v.Status |= v.JavaScript.Status
 		v.Depth = max(v.Depth, v.JavaScript.Depth)
 	}

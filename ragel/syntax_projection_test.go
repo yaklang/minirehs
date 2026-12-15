@@ -47,6 +47,7 @@ func TestFieldTokenPlan(t *testing.T) {
 		[]byte(`title\u0020AS\u0020item\uD83D\uDC26`), []byte("a%2"), []byte("AA%3D%3D"),
 		[]byte(base64.StdEncoding.EncodeToString([]byte("select title AS name from catalog"))),
 		[]byte("AS%25%34%31%2520name"), []byte("AS&#x26;&lt;title&gt;"),
+		[]byte("SELECT x=2 AS y FROM t WHERE a%3D2 AND b IS NOT NULL"),
 		[]byte("AS%2Q"), []byte(`left\uD801\wrong`), bytes.Repeat([]byte("AS%20token%3B"), 150),
 		[]byte(`{"data":"SELECT id%20FROM%20data"}`), []byte(`<pre>{&quot;item&quot;:true}</pre>`),
 	}
@@ -67,6 +68,7 @@ func TestFieldTokenPlan(t *testing.T) {
 				o := SyntaxOptions{Languages: SyntaxAll, Field: FieldEncoding((i + pass/3) % (1 + int(FieldHTMLReferences)))}
 				if i%7 != 1 && pass != 2 {
 					o.InnerLanguages = SyntaxAll
+					o.SQLRelations = true
 				}
 				switch i % 7 {
 				case 1:
@@ -106,6 +108,10 @@ func TestFieldTokenPlan(t *testing.T) {
 					t.Fatal(err)
 				}
 				checkProjectedLane(t, ref, sc, o, only)
+				u, w := ref.FieldSQLRelations(), sc.FieldSQLRelations()
+				if (u == nil) != (w == nil) || u != nil && *u != *w || only && o.Field != FieldIdentity && sc.SQLRelations(TrackRaw) != nil {
+					t.Fatal("SQL relation view changed", i, pass)
+				}
 				a, bInner := ref.FieldInnerSyntax(), sc.FieldInnerSyntax()
 				if (a == nil) != (bInner == nil) || a != nil && *a != *bInner {
 					t.Fatal("field child changed", i, pass)

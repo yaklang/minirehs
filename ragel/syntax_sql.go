@@ -16,6 +16,8 @@ type SQLSyntax struct {
 	Longest                                                                    uint32
 	Positions, Anchors                                                         SyntaxPositions
 	Bindings                                                                   SQLBindings
+	Flow                                                                       SQLValueFlow
+	Pairs                                                                      SQLComparisonFlow
 }
 
 // Save the containing operand and comparison while reducing a nested
@@ -29,6 +31,8 @@ type sqlFrame struct {
 	function, facts                                                  byte
 	nested, literalLeft                                              bool
 	sourceAt, sourceEnd                                              uint32
+	flow                                                             sqlFlowFrame
+	pair                                                             sqlComparisonFrame
 }
 
 type sqlParser struct {
@@ -43,8 +47,11 @@ type sqlParser struct {
 	callClass                 byte
 	callRole, sigil           byte
 	sigEnd                    uint32
+	integerEnd, fractionAt    uint32
 	joinAt, beforeJoin        uint32
-	implicitName              bool
+	implicitName, nonValue    bool
+	comparisonPrefix          byte
+	beforeJoinRole            SyntaxRole
 }
 
 const (
@@ -77,7 +84,7 @@ var sqlWords = func() map[uint64]byte {
 		sqlMutation:   "update delete insert merge alter create drop truncate replace",
 		sqlCombine:    "union intersect except",
 		sqlLogical:    "and or",
-		sqlComparison: "is like in between regexp ilike",
+		sqlComparison: "is like in between regexp ilike rlike",
 		sqlModifier:   "as distinct all by not inner outer left right cross asc desc with exists case when then else end",
 		sqlLiteral:    "true false null",
 		sqlFunction:   "count sum avg min max coalesce nullif substring trim upper lower charlength extract position concat round abs length substr",
@@ -112,9 +119,11 @@ func (p *sqlParser) emit(s *SyntaxState, role SyntaxRole, a, b uint32) {
 	s.event(SyntaxSQL, role, a, b, p.depth)
 }
 
-func (p *sqlParser) closeTerm(s *SyntaxState) {
+func (p *sqlParser) closeTerm(s *SyntaxState) bool {
+	bound := false
 	if p.compared && !p.expect {
 		s.out.SQL.Comparisons++
+		bound = p.closeComparison(s)
 		p.compareOperands(&s.out.SQL.Bindings)
 		if p.literalLeft && p.role == RoleLiteral {
 			s.out.SQL.Bindings.LiteralComparisons++
@@ -127,6 +136,7 @@ func (p *sqlParser) closeTerm(s *SyntaxState) {
 	if p.hasTerm && !p.expect {
 		switch {
 		case p.clause == sqlSelect:
+			p.projectTerm(&s.out.SQL.Flow)
 			p.emit(s, RoleTerm, p.termAt, p.end)
 		case p.clause == sqlSource || p.clause == sqlJoin:
 			// A qualified or aliased relation spans all of its names.
@@ -134,12 +144,19 @@ func (p *sqlParser) closeTerm(s *SyntaxState) {
 				p.emit(s, RoleReference, p.termAt, p.end)
 			}
 		case p.kind == RoleCall:
+			if p.role == RoleIdentifier && p.left == p.termAt && p.clause == 0 && !p.flow.wrapped {
+				p.flow.columns++
+			}
 			p.emit(s, RoleArgument, p.termAt, p.end)
 			s.out.SQL.Arguments++
 		}
 	}
 	p.hasTerm = false
+	p.flow.root = 0
+	p.flow.wrapped = false
 	p.facts &^= sqlTermFacts
+	p.resetComparison(s)
+	return bound
 }
 
 func (p *sqlParser) closeClause(s *SyntaxState) {
@@ -149,6 +166,9 @@ func (p *sqlParser) closeClause(s *SyntaxState) {
 	}
 	v := &s.out.SQL
 	if p.hasOperand && !p.expect {
+		if s.opts.SQLRelations {
+			s.relations.closeClause(p)
+		}
 		v.Clauses++
 		if sqlLinked(p.previous, p.clause) {
 			v.LinkedClauses++
@@ -166,6 +186,9 @@ func (p *sqlParser) closeClause(s *SyntaxState) {
 			// The operation owns the target and the following values
 			// or query. Its end is known only at statement close.
 		case p.clause == sqlSource:
+			if p.previous == sqlSelect && p.flow.named {
+				v.Flow.SourcedComputations += p.flow.pending
+			}
 			p.sourceAt, p.sourceEnd = p.clauseAt, p.end
 		default:
 			p.emit(s, RoleClause, p.clauseAt, p.end)
@@ -182,12 +205,19 @@ func (p *sqlParser) closeClause(s *SyntaxState) {
 			v.Recoveries++
 		}
 	}
+	if p.clause != sqlSelect || p.previous != sqlSelect {
+		p.flow.pending = 0
+	}
+	p.flow.named = false
 	p.clause = 0
 	p.hasOperand, p.hasExpr, p.linked, p.alias = false, false, false, false
 }
 
 func (p *sqlParser) closeSource(s *SyntaxState) {
 	if p.sourceEnd != 0 {
+		if s.opts.SQLRelations {
+			s.relations.scope(p.depth, SQLSource, p.sourceAt, p.sourceEnd)
+		}
 		p.emit(s, RoleClause, p.sourceAt, p.sourceEnd)
 		p.sourceEnd = 0
 	}
@@ -212,6 +242,9 @@ func (p *sqlParser) closeStatement(s *SyntaxState) {
 			p.emit(s, RoleClause, p.statementAt, p.end)
 		}
 		p.emit(s, RoleStatement, p.statementAt, p.end)
+		if s.opts.SQLRelations {
+			s.relations.scope(p.depth, SQLStatement, p.statementAt, p.end)
+		}
 		s.out.SQL.Statements++
 	}
 }
@@ -229,10 +262,12 @@ func (p *sqlParser) lex(s *SyntaxState, role SyntaxRole, start, end uint32) {
 		v.Transitions++
 	}
 	p.role, p.end = role, end
+	p.comparisonPrefix = 0
 	p.callClass = 0
 	p.callRole = 0
 	p.beforeJoin = 0
 	p.implicitName = false
+	p.nonValue = false
 	v.Longest = max(v.Longest, end-p.run)
 }
 
@@ -265,7 +300,18 @@ func (p *sqlParser) operand(s *SyntaxState, role SyntaxRole, start, end uint32) 
 			implicit = true
 		}
 	}
+	if implicit && p.clause == sqlSelect && p.pair.left != RoleUnknown {
+		// A bare projection alias closes the value just as AS does.
+		// It cannot become the left operand of another comparison.
+		p.comparisonBoundary(s)
+		p.pair.current = RoleExpression
+	} else {
+		p.pair.operand(role, p.role == RoleMember)
+	}
 	binding := p.alias && !p.casting
+	if p.clause == sqlSource && !p.hasOperand && role == RoleIdentifier && !p.flow.wrapped {
+		p.flow.named = true
+	}
 	if p.alias {
 		if role == RoleIdentifier {
 			if p.casting {
@@ -302,6 +348,7 @@ func (p *sqlParser) operand(s *SyntaxState, role SyntaxRole, start, end uint32) 
 	}
 	p.lex(s, role, start, end)
 	p.implicitName = implicit
+	p.nonValue = binding || implicit && (p.clause == sqlSource || p.clause == sqlJoin)
 }
 
 func (p *sqlParser) flushQuote(s *SyntaxState) {
@@ -317,17 +364,26 @@ func (p *sqlParser) flushQuote(s *SyntaxState) {
 }
 
 func (p *sqlParser) operator(s *SyntaxState, t syntaxToken, comparison bool) {
+	p.flow.wrap()
 	v := &s.out.SQL
 	v.Operators++
 	if !comparison {
 		p.literalLeft = false
+		p.pair.current = RoleExpression
 	}
 	switch p.role {
 	case RoleIdentifier, RoleLiteral, RoleParameter, RoleCall, RoleExpression:
 		if comparison {
 			if p.compared {
+				// The lexical stream may still be inside a CASE term.
+				// Preserve the local side through its bookkeeping.
+				pair := p.pair
+				p.pair.current = RoleExpression
 				p.closeTerm(s)
+				p.flow.wrap()
+				p.pair = pair
 			}
+			p.startComparison(s, t)
 			p.comparisonAt = p.left
 			p.compared = true
 			p.literalLeft = p.role == RoleLiteral && p.hasTerm && p.left == p.termAt
@@ -335,10 +391,14 @@ func (p *sqlParser) operator(s *SyntaxState, t syntaxToken, comparison bool) {
 		p.expect = true
 	default:
 		if comparison {
+			p.pair.current = RoleExpression
 			v.Status |= SyntaxPartial
 		}
 	}
 	p.lex(s, RoleOperator, t.from, t.to)
+	if comparison && p.compared && t.word("is") {
+		p.comparisonPrefix = sqlIs
+	}
 }
 
 // A join modifier may also be a function name. Defer its boundary
@@ -350,13 +410,14 @@ func (p *sqlParser) joinWord(s *SyntaxState, t syntaxToken, kind byte) bool {
 	switch {
 	case kind == sqlJoin && p.role == RoleKeyword && p.beforeJoin != 0:
 		// Close the preceding source just before the first modifier.
-		p.end = p.beforeJoin
+		p.end, p.role = p.beforeJoin, p.beforeJoinRole
 		return false
 	case kind == sqlModifier && (t.word("left") || t.word("right") || t.word("inner") || t.word("outer") || t.word("cross")),
 		kind == 0 && (t.word("full") || t.word("natural")):
 		from, end := p.joinAt, p.beforeJoin
 		if p.role != RoleKeyword || end == 0 {
 			from, end = t.from, p.end
+			p.beforeJoinRole = p.role
 		}
 		s.out.SQL.Keywords++
 		p.lex(s, RoleKeyword, t.from, t.to)
@@ -367,6 +428,9 @@ func (p *sqlParser) joinWord(s *SyntaxState, t syntaxToken, kind byte) bool {
 		// outer span through the final condition or USING list.
 		p.closeTerm(s)
 		p.clause = sqlPredicate
+		if s.opts.SQLRelations {
+			s.relations.clause(p.depth, p.clause, t)
+		}
 		p.hasOperand, p.hasExpr, p.alias, p.linked = false, false, false, false
 		s.out.SQL.Keywords++
 		p.lex(s, RoleKeyword, t.from, t.to)
@@ -444,12 +508,18 @@ func (p *sqlParser) step(s *SyntaxState, t syntaxToken) {
 				return
 			}
 			if (x.key == '<' || x.key == '>' || x.key == '!' || x.key == '=') && (c == '=' || x.key == '<' && c == '>') {
+				if c == '>' {
+					x.key = '!' // <> and != share a comparison class
+				}
 				x.to = t.to
 				p.operator(s, x, true)
 				return
 			}
 		}
 		p.operator(s, x, x.key != '-' && x.key != '/')
+	}
+	if p.comparisonPrefix != 0 && c != '\r' && c != '\n' && c != '-' && c != '/' && p.continueComparison(s, t) {
+		return
 	}
 	switch c {
 	case '\r', '\n':
@@ -499,11 +569,21 @@ func (p *sqlParser) step(s *SyntaxState, t syntaxToken) {
 			}
 		}
 		function := p.callRole
+		nonValue := p.nonValue || cast || p.statement == sqlDDL || p.kind == RoleDeclaration
+		if p.clause == sqlSource && kind == RoleCall && p.left == p.termAt {
+			p.flow.named = false
+		}
+		inherited := kind == RoleExpression && p.predicateScope()
+		if s.opts.SQLRelations {
+			s.relations.push(p.depth, inherited)
+		}
 		p.lex(s, RoleDelimiter, t.from, t.to)
 		s.sqlStack[p.depth] = p.sqlFrame
 		p.depth++
 		v.Depth = max(v.Depth, p.depth)
 		p.sqlFrame = sqlFrame{kind: kind, start: start, casting: cast, function: function}
+		p.pair.inherited = inherited
+		p.flow.nonValue = nonValue
 		return
 	case ')':
 		if p.depth == 0 {
@@ -516,13 +596,24 @@ func (p *sqlParser) step(s *SyntaxState, t syntaxToken) {
 			p.expect, p.compared = false, false
 			return
 		}
-		start, kind := p.start, p.kind
+		start, kind, compound := p.start, p.kind, p.casting || p.statement == sqlSelect
 		valid := !p.expect && (p.hasOperand || kind == RoleCall)
 		if valid && kind == RoleCall {
 			p.closeCall(&v.Bindings)
 		}
 		facts, nested := p.resultFacts(), p.nested || kind == RoleCall
 		p.closeStatement(s)
+		if valid && s.opts.SQLRelations {
+			switch {
+			case kind == RoleCall:
+				s.relations.scope(p.depth, SQLCall, start, t.to)
+			case kind == RoleExpression && p.statement == sqlSelect:
+				s.relations.scope(p.depth, SQLSubquery, start, t.to)
+			case kind == RoleExpression:
+				s.relations.scope(p.depth, SQLGroup, start, t.to)
+			}
+		}
+		columns, nonValue := p.flow.columns, p.flow.nonValue
 		p.lex(s, RoleDelimiter, t.from, t.to)
 		p.depth--
 		p.sqlFrame = s.sqlStack[p.depth]
@@ -532,12 +623,26 @@ func (p *sqlParser) step(s *SyntaxState, t syntaxToken) {
 			p.accept(start)
 			v.Groups++
 			if kind == RoleCall {
+				if compound {
+					// A conversion or a query directly inside this frame
+					// (as in ANY (SELECT ...)) is a compound operand.
+					// Comparisons inside it stay in their own scope.
+					p.pair.current = RoleExpression
+				} else {
+					p.pair.call()
+				}
 				v.Calls++
+				if !nonValue {
+					p.projectCall(&v.Flow, start, columns)
+				}
+			} else {
+				p.pair.current = RoleExpression
 			}
 			p.emit(s, kind, start, t.to)
 			p.role = kind
 		} else {
 			v.Status |= SyntaxPartial
+			p.pair.current = RoleExpression
 			p.role = RoleUnknown
 		}
 		return
@@ -553,10 +658,25 @@ func (p *sqlParser) step(s *SyntaxState, t syntaxToken) {
 		p.closeStatement(s)
 		v.Terminators++
 		p.sqlFrame = sqlFrame{kind: p.kind, start: p.start}
+		if s.opts.SQLRelations {
+			s.relations.frames[p.depth] = sqlRelationFrame{}
+		}
+		p.comparisonPrefix = 0
 		p.emit(s, RoleDelimiter, t.from, t.to)
 		p.role = RoleUnknown
 		return
 	case '.':
+		// The shared lexer separates a decimal point from the digits.
+		// Keep both lexical events, then restore a single comparison
+		// operand only for two contiguous digit runs. Do not join an
+		// identifier, quoted literal, expression or second dot.
+		if p.role == RoleLiteral && p.pair.current == RoleLiteral && p.integerEnd == t.from {
+			p.fractionAt = t.to
+		}
+		if p.role != RoleIdentifier {
+			p.flow.wrap()
+			p.pair.current = RoleExpression
+		}
 		p.expect = p.role == RoleIdentifier
 		p.lex(s, RoleDelimiter, t.from, t.to)
 		if p.expect {
@@ -568,16 +688,29 @@ func (p *sqlParser) step(s *SyntaxState, t syntaxToken) {
 		return
 	}
 	if t.number() {
+		start := p.left
 		p.operand(s, RoleLiteral, t.from, t.to)
+		if p.fractionAt != 0 && p.fractionAt == t.from {
+			p.pair.current = RoleLiteral
+			if s.opts.SQLRelations {
+				f := &s.relations.frames[p.depth]
+				f.decimalFrom, f.decimalTo = start, t.to
+			}
+		} else {
+			p.integerEnd = t.to
+		}
 		return
 	}
 	if !t.name() {
+		p.flow.wrap()
+		p.pair.current = RoleExpression
 		p.role = RoleUnknown
 		p.expect, p.compared = false, false
 		return
 	}
 	word := t.folded()
-	kind := sqlWords[word]
+	tag := lookupKeyword(word)
+	kind := tag.sql
 	if p.role == RoleMember {
 		kind = 0
 	} else if p.definition(s, t, word) || p.joinWord(s, t, kind) {
@@ -585,8 +718,16 @@ func (p *sqlParser) step(s *SyntaxState, t syntaxToken) {
 	}
 	switch kind {
 	case 0:
+		// A window specification or filter takes the preceding
+		// invocation out of the direct projection. Its own parentheses
+		// are not a second invocation supplying column arguments.
+		modifier := p.role == RoleCall && (t.word("over") || t.word("filter") || t.word("within") || t.word("ignore") || t.word("respect") || t.word("collate"))
 		p.operand(s, RoleIdentifier, t.from, t.to)
-		p.callRole = sqlRoles[word]
+		if modifier {
+			p.flow.wrap()
+			p.nonValue = true
+		}
+		p.callRole = tag.role
 	case sqlFunction, sqlCast:
 		if kind == sqlCast {
 			p.accept(t.from)
@@ -596,19 +737,38 @@ func (p *sqlParser) step(s *SyntaxState, t syntaxToken) {
 			p.operand(s, RoleIdentifier, t.from, t.to)
 		}
 		p.callClass = kind
-		p.callRole = sqlRoles[word]
+		p.callRole = tag.role
 	case sqlLiteral:
 		p.operand(s, RoleLiteral, t.from, t.to)
 	case sqlLogical:
-		p.closeTerm(s)
+		// The legacy term stream divides boolean operands, while a
+		// direct argument must occupy the complete comma-delimited item.
+		p.flow.wrap()
+		bound := p.closeTerm(s)
+		if bound && s.opts.SQLRelations {
+			f := &s.relations.frames[p.depth]
+			f.linkStart, f.linkSize = t.from, uint8(t.to-t.from)
+		}
 		if p.linked && p.hasOperand && !p.expect {
 			v.BooleanLinks++
 		}
 		p.linked = false
 		p.operator(s, t, false)
+		p.pair = sqlComparisonFrame{inherited: p.pair.inherited, linked: bound}
 	case sqlComparison:
 		p.operator(s, t, true)
 	default:
+		if kind == sqlModifier && t.word("not") && !p.expect && p.hasTerm &&
+			p.pair.current == p.role && p.pair.left == RoleUnknown && p.role != RoleUnknown && p.role != RoleExpression {
+			if s.opts.SQLRelations {
+				f := &s.relations.frames[p.depth]
+				f.leftEnd, f.opStart = p.end, t.from
+			}
+			v.Keywords++
+			p.lex(s, RoleKeyword, t.from, t.to)
+			p.comparisonPrefix = sqlNotPattern
+			return
+		}
 		if kind != sqlModifier {
 			switch kind {
 			case sqlSelect:
@@ -642,6 +802,9 @@ func (p *sqlParser) step(s *SyntaxState, t syntaxToken) {
 				v.PrefixClauses++
 			}
 			p.closeClause(s)
+			if kind != sqlSource || !t.word("from") {
+				p.flow.pending = 0
+			}
 			if kind == sqlCombine || kind == sqlMutation || kind == sqlSource || kind == sqlSelect {
 				p.closeSource(s)
 			}
@@ -654,7 +817,10 @@ func (p *sqlParser) step(s *SyntaxState, t syntaxToken) {
 				p.alias = false
 			}
 			p.clause, p.clauseAt = kind, t.from
-			if kind == sqlJoin && p.role == RoleKeyword && p.beforeJoin != 0 {
+			if s.opts.SQLRelations {
+				s.relations.clause(p.depth, kind, t)
+			}
+			if kind == sqlJoin && p.beforeJoin != 0 {
 				p.clauseAt = p.joinAt
 			}
 			p.hasOperand = kind == sqlCombine
@@ -664,8 +830,27 @@ func (p *sqlParser) step(s *SyntaxState, t syntaxToken) {
 			// own statement start. WITH alone doesn't make a statement.
 			p.statement, p.statementAt = sqlWith, t.from
 		} else if t.word("as") && p.hasOperand && !p.expect {
+			if p.clause == sqlSelect || p.casting {
+				p.comparisonBoundary(s)
+			}
 			p.alias = true
 			p.expect = true
+		} else if s.opts.SQLRelations && t.word("not") && p.pair.current == RoleUnknown && p.pair.left == RoleUnknown {
+			// Preserve this lexical cue without resolving dialect-specific
+			// precedence or changing which atoms were observed.
+			s.relations.frames[p.depth].prefixNot = true
+		} else if t.word("case") || t.word("when") {
+			p.flow.wrap()
+			if t.word("when") {
+				p.comparisonBoundary(s)
+			} else {
+				p.pair.current = RoleExpression
+			}
+		} else if t.word("then") || t.word("else") || t.word("end") {
+			p.comparisonBoundary(s)
+			if t.word("end") {
+				p.pair.current = RoleExpression
+			}
 		}
 		v.Keywords++
 		p.lex(s, RoleKeyword, t.from, t.to)

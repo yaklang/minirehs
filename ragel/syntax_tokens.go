@@ -33,6 +33,12 @@ func (t SyntaxToken) ASCIIIdentifier() bool {
 	return t.key&lexWord != 0 && t.hint&hintNonASCII == 0
 }
 
+// ASCIIName reports an ASCII identifier starting with a letter. The
+// complete token may contain digits or underscores after that letter.
+func (t SyntaxToken) ASCIIName() bool {
+	return t.ASCIIIdentifier() && (byte(t.hint)|32)-'a' < 26
+}
+
 // UpperIdentifier recognizes an ASCII capital followed only by capitals,
 // digits and underscores. It does not rely on a short-word fingerprint.
 func (t SyntaxToken) UpperIdentifier() bool {

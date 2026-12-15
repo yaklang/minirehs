@@ -180,6 +180,9 @@ func (s *SyntaxState) closeRequestHead(end uint32) {
 func (s *SyntaxState) startRequestBody(t syntaxToken) {
 	s.request.state = 0
 	s.resetParsers()
+	if s.opts.Sequence {
+		s.sequence.boundary()
+	}
 	s.upperHead, s.terminated = SyntaxToken(t).UpperIdentifier(), false
 	v := &s.out
 	v.Languages, v.Alternatives, v.Status, v.Depth = 0, 0, 0, 0

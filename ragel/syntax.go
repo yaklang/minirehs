@@ -30,8 +30,58 @@ type SyntaxOptions struct {
 	// InnerLanguages optionally projects local structure inside bounded
 	// container values. See SyntaxState.InnerSyntax. Parent events and
 	// language decisions are unchanged. Zero disables this observer.
-	InnerLanguages                SyntaxLanguage
+	InnerLanguages SyntaxLanguage
+	// XMLAttributes adds quoted values to InnerSyntax for an explicit
+	// SyntaxXML parent. Mixed HTML/XML input keeps its existing grammar.
+	// It has no effect without InnerLanguages.
+	XMLAttributes bool
+	// XMLContent records direct text leaves and CDATA sections in an
+	// explicit SyntaxXML track. It does not run a nested grammar.
+	XMLContent bool
+	// HTMLAttributes links valued attributes to their opening tags and
+	// embedded calls. Only the HTML dialect produces these ranges.
+	HTMLAttributes bool
+	// ResourceRelations links resource references to HTML element roles
+	// and CSS calls in the outer grammar. It never fetches a resource.
+	ResourceRelations bool
+	// MarkupRelations retains explicit HTML/XML container, sibling and
+	// text ownership. It does not infer a browser DOM or execute code.
+	MarkupRelations bool
+	// JavaScriptRelations links local call targets, arguments and
+	// enclosing invocations in standalone and embedded JavaScript.
+	// It observes the outer parser only. See also the alternative
+	// interpretation from SyntaxState.StandaloneJavaScript.
+	JavaScriptRelations bool
+	// SQLRelations retains bounded operator, operand and scope ranges
+	// for the SQL grammar. It does not apply to InnerLanguages.
+	SQLRelations bool
+	// Sequence collects token and role transitions on each outer
+	// track. It does not enable any additional grammar.
+	Sequence bool
+	// FieldProfile collects byte statistics on the declared field view
+	// only. With FieldIdentity it describes the original bytes.
+	FieldProfile bool
+	// FieldGrams collects a bounded byte and word sketch for each
+	// field interpretation. It implies FieldProfile. See FieldView.
+	FieldGrams bool
+	// FieldAlternatives requests additional, independent decoders of
+	// the original field. For example, 1<<FieldPercent | 1<<FieldForm
+	// keeps both readings of '+'. This implies FieldProfile. A decoder
+	// already selected by Field is observed once. See FieldView.
+	FieldAlternatives FieldSet
+	// Footprint records where token and grammar roles overlap in a
+	// bounded grid. It does not enable any additional grammar.
+	Footprint                     bool
 	MaxBytes, MaxTokens, MaxDepth int
+	// MaxFieldEdits bounds source mapping runs per decoder, not the
+	// number of substitutions. Zero uses MaxSyntaxEdits. Larger budgets
+	// allocate storage on demand and reuse it on Reset.
+	MaxFieldEdits int
+	// SuffixStart also observes this raw byte offset through the end
+	// of the field with independent grammar and decoder state. A positive
+	// offset requires Languages and FieldAlternatives and must precede
+	// MaxBytes. Zero disables the observer. See SuffixView.
+	SuffixStart int
 }
 
 const (
@@ -44,6 +94,20 @@ const (
 var errSyntaxLimits = errors.New("ragel: invalid syntax languages or budget")
 
 func (o SyntaxOptions) limits() (SyntaxOptions, error) {
+	if o.FieldAlternatives&^AllFieldEncodings != 0 || o.MaxFieldEdits < 0 || o.MaxFieldEdits > MaxFieldEditRuns {
+		return SyntaxOptions{}, errSyntaxLimits
+	}
+	if o.FieldAlternatives != 0 || o.FieldGrams {
+		o.FieldProfile = true
+	}
+	o.XMLContent = o.XMLContent && o.Languages == SyntaxXML
+	o.HTMLAttributes = o.HTMLAttributes && o.Languages&SyntaxHTML != 0
+	o.ResourceRelations = o.ResourceRelations && o.Languages&(SyntaxHTML|SyntaxCSS) != 0
+	o.MarkupRelations = o.MarkupRelations && o.Languages&(SyntaxHTML|SyntaxXML) != 0
+	o.JavaScriptRelations = o.JavaScriptRelations && o.Languages&SyntaxJavaScript != 0
+	if o.SQLRelations && o.Languages&SyntaxSQL == 0 {
+		return SyntaxOptions{}, errSyntaxLimits
+	}
 	if o.InnerLanguages&^SyntaxAll != 0 || o.InnerLanguages != 0 && (o.Languages == 0 || o.Languages == SyntaxTokens) {
 		return SyntaxOptions{}, errSyntaxLimits
 	}
@@ -52,6 +116,9 @@ func (o SyntaxOptions) limits() (SyntaxOptions, error) {
 	}
 	if o.MaxBytes == 0 {
 		o.MaxBytes = 8192
+	}
+	if o.SuffixStart < 0 || o.SuffixStart > 0 && (o.Languages == 0 || o.FieldAlternatives == 0 || o.SuffixStart >= o.MaxBytes) {
+		return SyntaxOptions{}, errSyntaxLimits
 	}
 	if o.MaxTokens == 0 {
 		o.MaxTokens = 1024
@@ -178,7 +245,18 @@ type SyntaxSummary struct {
 type SyntaxState struct {
 	opts                  SyntaxOptions
 	field                 *syntaxFieldState
+	alternatives          *fieldAlternatives
 	inner                 *innerState
+	relations             *sqlRelationState
+	xmlContent            *xmlContentState
+	htmlAttributes        *htmlAttributeState
+	resources             *resourceState
+	markupRelations       *markupRelationState
+	scriptRelations       *scriptRelationState
+	scriptBranch          *scriptBranch
+	sequence              *sequenceState
+	profile               *fieldProfileState
+	footprint             *SyntaxFootprint
 	observe               func(SyntaxEvent)
 	reduce                TokenReducer
 	registers             TokenRegisters
@@ -212,7 +290,7 @@ func NewSyntaxState(opts SyntaxOptions, observe func(SyntaxEvent)) (*SyntaxState
 		return nil, errSyntaxLimits
 	}
 	s := &SyntaxState{opts: o, observe: observe}
-	s.prepareInner(o)
+	s.prepareObservers(o)
 	s.Reset()
 	return s, nil
 }
@@ -226,6 +304,7 @@ func (s *SyntaxState) Reset() {
 		s.registers = TokenRegisters{}
 	}
 	s.prepareField()
+	s.prepareAlternatives()
 	if s.opts.InnerLanguages != 0 {
 		s.inner.reset()
 	}
@@ -233,10 +312,49 @@ func (s *SyntaxState) Reset() {
 	s.upperHead, s.terminated = false, false
 	s.request = requestPrefix{}
 	s.out = SyntaxSummary{}
+	if s.opts.FieldProfile {
+		if s.profile == nil {
+			s.profile = new(fieldProfileState)
+		}
+		// With alternatives the declared decoder inherits the raw
+		// prefix on its first change, or the final profile at EOF.
+		if s.opts.FieldAlternatives == 0 || s.opts.Field == FieldIdentity {
+			s.profile.reset(s.opts.FieldGrams)
+		}
+	}
+	if s.opts.Sequence {
+		*s.sequence = sequenceState{}
+	}
+	if s.opts.Footprint {
+		*s.footprint = SyntaxFootprint{}
+	}
 	s.resetParsers()
 }
 
 func (s *SyntaxState) resetParsers() {
+	// A confirmed HTTP envelope also restarts the language summaries
+	// at the body. Head offsets cannot describe operands in that body.
+	if s.opts.SQLRelations {
+		s.relations.reset()
+	}
+	if s.opts.XMLContent {
+		s.xmlContent.out = XMLContentSet{}
+	}
+	if s.opts.HTMLAttributes {
+		s.htmlAttributes.reset()
+	}
+	if s.opts.ResourceRelations {
+		s.resources.reset()
+	}
+	if s.opts.MarkupRelations {
+		s.markupRelations.reset()
+	}
+	if s.opts.JavaScriptRelations {
+		s.scriptRelations.reset()
+		if s.scriptBranch != nil {
+			s.scriptBranch.active = false
+		}
+	}
 	s.previous = [7]SyntaxEvent{}
 	s.metrics = metricParser{}
 	s.sql = sqlParser{}
@@ -263,6 +381,12 @@ func (s *SyntaxState) token(t syntaxToken) {
 		}
 	} else if s.request.state == reqBody {
 		s.startRequestBody(t)
+	}
+	if s.opts.Sequence {
+		s.sequence.token(t)
+	}
+	if s.opts.Footprint {
+		s.footprint.token(t)
 	}
 	if t.key != '\r' && t.key != '\n' {
 		s.terminated = t.key == ';'
@@ -318,6 +442,9 @@ func (s *SyntaxState) finish(l *syntaxLexer, n uint64, partial bool) *SyntaxSumm
 	} else {
 		s.endRequest()
 	}
+	if s.opts.Footprint {
+		s.footprint.extend(v.Processed)
+	}
 	return v
 }
 
@@ -332,7 +459,13 @@ func (s *SyntaxState) event(lang SyntaxLanguage, role SyntaxRole, from, to uint3
 	e := SyntaxEvent{From: from, To: to, Role: role, Language: lang, Depth: depth}
 	v.Events++
 	v.Roles[role]++
+	if s.opts.Sequence {
+		s.sequence.event(e)
+	}
 	structural := structuralRole(role)
+	if s.opts.Footprint {
+		s.footprint.event(e, structural)
+	}
 	if structural && role != RoleRecovery {
 		s.relate(e)
 	}

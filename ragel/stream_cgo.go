@@ -83,6 +83,8 @@ var (
 	_ [unsafe.Sizeof(C.ragel_c_field_lexer{}) - unsafe.Sizeof(fieldLexer{})]byte
 	_ [unsafe.Offsetof(fieldLexer{}.only) - unsafe.Offsetof(C.ragel_c_field_lexer{}.only)]byte
 	_ [unsafe.Offsetof(C.ragel_c_field_lexer{}.only) - unsafe.Offsetof(fieldLexer{}.only)]byte
+	_ [unsafe.Offsetof(fieldLexer{}.profile) - unsafe.Offsetof(C.ragel_c_field_lexer{}.profile)]byte
+	_ [unsafe.Offsetof(C.ragel_c_field_lexer{}.profile) - unsafe.Offsetof(fieldLexer{}.profile)]byte
 	_ [unsafe.Sizeof(syntaxToken{}) - unsafe.Sizeof(C.ragel_c_syntax_token{})]byte
 	_ [unsafe.Sizeof(C.ragel_c_syntax_token{}) - unsafe.Sizeof(syntaxToken{})]byte
 	_ [unsafe.Offsetof(chainPositions{}.count) - unsafe.Offsetof(C.ragel_c_positions{}.count)]byte
@@ -959,6 +961,19 @@ func marshalTrackAutomatonOut(st *C.ragel_c_scan_state, tr *trackRuntime, prePro
 
 func (tr *trackRuntime) consumeSyntax(sc *Scratch) {
 	b := &sc.cgo.raw
+	if tr.fieldLex.profile != 0 && b.field_count != 0 {
+		// Bytes have already been committed by the native decoder. Fold
+		// them into the same bounded accumulator as Go action bytes.
+		if tr.fieldLex.profile == alternativeProfile {
+			pushFieldBytes(tr.grammar, b.field_bytes[:b.field_count], &tr.lexer, &tr.fieldLex)
+		} else {
+			for _, x := range b.field_bytes[:b.field_count] {
+				tr.grammar.profile.push(byte(x))
+			}
+		}
+		clear(b.field_bytes[:b.field_count])
+		b.field_count = 0
+	}
 	items := (*[C.RAGEL_SYNTAX_BATCH]syntaxToken)(unsafe.Pointer(&b.tokens[0]))
 	for _, t := range items[:b.token_count] {
 		switch t.from >> 30 {

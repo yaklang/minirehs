@@ -8,6 +8,24 @@ func (sc *Scratch) SetSyntax(opts SyntaxOptions) error {
 	return sc.SetSyntaxReducer(opts, nil)
 }
 
+// SetRawSyntax collects grammar on the original input and its requested
+// FieldAlternatives. The separate heuristic decoded and Base64 tracks
+// still produce lexical matches, but do not run another grammar. Read
+// the results through FieldView or TrackSyntax(TrackRaw). A non-identity
+// declared field and IncludeBase64 require SetSyntax. As with SetSyntax,
+// configure only between scans. A zero configuration disables observation.
+func (sc *Scratch) SetRawSyntax(opts SyntaxOptions) error {
+	o, err := opts.limits()
+	if err != nil || o.Field != FieldIdentity || o.IncludeBase64 {
+		return errSyntaxLimits
+	}
+	if sc == nil {
+		return errRegionState
+	}
+	sc.configurePlan(o, nil, true)
+	return nil
+}
+
 // SetSyntaxReducer also installs a reducer on every enabled track.
 // A call to SetSyntax clears the previous reducer.
 func (sc *Scratch) SetSyntaxReducer(opts SyntaxOptions, reduce TokenReducer) error {
@@ -29,9 +47,14 @@ func (sc *Scratch) configureSyntax(o SyntaxOptions, reduce TokenReducer) {
 func (sc *Scratch) configurePlan(o SyntaxOptions, reduce TokenReducer, fieldOnly bool) {
 	if o.Languages == 0 {
 		o.Field = FieldIdentity
+		o.FieldAlternatives = 0
 		fieldOnly = false
 	}
 	sc.rawTrack.configureSyntax(o, reduce, fieldOnly)
+	o.FieldAlternatives = 0
+	o.SuffixStart = 0
+	o.FieldProfile = false
+	o.FieldGrams = false
 	o.Field = FieldIdentity
 	if fieldOnly {
 		o.Languages = 0
@@ -53,12 +76,13 @@ func (tr *trackRuntime) configureSyntax(o SyntaxOptions, reduce TokenReducer, fi
 		tr.grammar = new(SyntaxState)
 	}
 	tr.grammar.opts = o
-	tr.grammar.prepareInner(o)
+	tr.grammar.prepareObservers(o)
 	tr.grammar.fieldOnly = fieldOnly
 	if o.Languages == 0 {
 		reduce = nil
 	}
 	tr.grammar.reduce = reduce
+	tr.grammar.clearAlternativeReducers()
 	if tr.grammar.field != nil && tr.grammar.field.dst != nil {
 		tr.grammar.field.dst.reduce = nil
 	}
@@ -72,6 +96,12 @@ func (tr *trackRuntime) beginSyntax() {
 		s.Reset()
 		tr.lexer = s.lex
 		tr.fieldLex = fieldLexer{mode: s.opts.Field}
+		if s.opts.FieldProfile {
+			tr.fieldLex.profile = 1
+		}
+		if s.opts.FieldAlternatives != 0 {
+			tr.fieldLex.profile = alternativeProfile
+		}
 		if s.fieldOnly && s.opts.Field != FieldIdentity {
 			tr.fieldLex.only = 1
 		}
@@ -166,7 +196,8 @@ func (s *RegionScanner) SetTokenPlan(plan func(index int) (SyntaxOptions, TokenR
 // For any field encoding, use FieldSyntax and FieldReduction instead, even
 // if no byte changed. A malformed field yields the same partial projection
 // as SetTokenPlan. The raw, normalized and Base64 lexical scans are unchanged.
-// IncludeBase64 is invalid for this plan. A nil plan disables collection.
+// IncludeBase64 and additional FieldAlternatives are invalid for this
+// plan. A nil plan disables collection.
 func (s *RegionScanner) SetFieldTokenPlan(plan func(index int) (SyntaxOptions, TokenReducer)) error {
 	if err := s.SetTokenPlan(plan); err != nil {
 		return err
@@ -190,7 +221,7 @@ func (s *RegionScanner) selectSyntax(lanes []*Scratch) error {
 			if err != nil {
 				return err
 			}
-			if s.syntax.fieldOnly && o.IncludeBase64 {
+			if s.syntax.fieldOnly && (o.IncludeBase64 || o.FieldAlternatives != 0) {
 				return errSyntaxLimits
 			}
 		} else if selectRegion := s.syntax.selectRegion; selectRegion != nil && !selectRegion(s.ids[i]) {

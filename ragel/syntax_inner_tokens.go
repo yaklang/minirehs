@@ -39,6 +39,22 @@ func (x *innerState) observe(s *SyntaxState, t syntaxToken) {
 	case InnerCDATA:
 		x.cdata(t)
 		return
+	case InnerXMLAttribute:
+		// Only the same lexical quote as the host may close the
+		// attribute. A decoded reference is data, never a delimiter.
+		if t.key == uint64(m.quote) {
+			x.flushReference()
+			a := &x.summary.Attributes
+			x.attribute.To = t.from
+			a.Spans[min(a.Count, MaxInnerEvidence-1)] = x.attribute
+			a.Count++
+			x.close(t.from, true)
+		} else if t.key == '<' {
+			x.lossy = true
+		} else {
+			x.codeText(t)
+		}
+		return
 	case InnerCodeText, InnerXMLText:
 		if t.key == '<' {
 			x.flushReference()
