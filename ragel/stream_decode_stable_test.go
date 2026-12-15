@@ -152,3 +152,66 @@ func TestPercentASCIIEndpoints(t *testing.T) {
 		}
 	}
 }
+
+func TestDecodeQueueHistory(t *testing.T) {
+	// Retain the last ten emitted bytes even if the consumer has
+	// already advanced past part or all of the live history.
+	for _, capacity := range []int{16, 17, 30, 1081, decodeStageBufCap} {
+		var q decodeStageBuf
+		q.ensure(capacity)
+		cut := 0
+		for n := 0; n < 16*capacity; n++ {
+			if q.tail == len(q.data) {
+				q.head = q.tail - cut%15
+				cut++
+			}
+			pending, full := q.tail-q.head, q.tail == len(q.data)
+			q.push(byte(n), int32(n*2), int32(n*2+2))
+			if full && (q.head != 0 || q.tail != pending+1) {
+				t.Fatalf("changed drain point at step %d: head=%d tail=%d pending=%d", n, q.head, q.tail, pending)
+			}
+			trail := q.trail()
+			if len(trail) != min(n+1, 10) || q.tail-q.head != pending+1 {
+				t.Fatalf("capacity %d step %d history %d pending %d", capacity, n, len(trail), q.tail-q.head)
+			}
+			for i, b := range trail {
+				if b != byte(n+1-len(trail)+i) {
+					t.Fatalf("step %d history %x", n, trail)
+				}
+			}
+			if !full {
+				continue
+			}
+			for j := q.head; j < q.tail; j++ {
+				k := n + 1 - q.tail + j
+				if q.data[j] != byte(k) || q.rawFrom[j] != int32(2*k) || q.rawTo[j] != int32(2*k+2) {
+					t.Fatalf("capacity %d step %d wrong queued byte or endpoints at %d", capacity, n, j)
+				}
+			}
+		}
+		q.reset()
+		if len(q.trail()) != 0 {
+			t.Fatal("old history after reset")
+		}
+	}
+}
+
+func TestOrdinaryDecodeStep(t *testing.T) {
+	// The queues bypass decodeOneStep for these bytes, even with
+	// active lookbehind, a pending tag or a CSS escape in progress.
+	for i, trigger := range decodeLead {
+		if trigger != 0 {
+			continue
+		}
+		src := []byte{byte(i), '1', '2', ';'}
+		for pass := 0; pass < 3; pass++ {
+			st := StreamStats{CommentHits: 1}
+			before := st
+			got := decodeOneStep(src, []byte("a+bc&d<e\\"), pass, true, true, true, true, true, true, 2, &st)
+			want := decodeStepResult{consumed: 1, emitLen: 1, emit: [3]byte{asciiLowerLUT[i]}}
+			if got != want || !reflect.DeepEqual(st, before) {
+				t.Fatalf("ordinary byte %#x changed pass %d: %+v", i, pass, got)
+			}
+		}
+	}
+}

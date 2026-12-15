@@ -412,33 +412,12 @@ type decodeStageBuf struct {
 	head    int
 	tail    int
 
-	inCSSHexRun      bool
-	tagOpenAge       int // -1 when outside short <tag...>
-	lastOutByte      byte
-	hasLastOut       bool
-	changed          bool
-	shortFlagsReady  bool
-	stripJSONSplit   bool
-	stripShellDblBS  bool
-	stripShellEmptyQ bool
-	stripEscELBraces bool
-	convertQueryPlus bool
+	history [2 * decodeTrail]byte
+	saved   uint8
 }
 
 func (sb *decodeStageBuf) reset() {
-	sb.head = 0
-	sb.tail = 0
-	sb.inCSSHexRun = false
-	sb.tagOpenAge = -1
-	sb.lastOutByte = 0
-	sb.hasLastOut = false
-	sb.changed = false
-	sb.shortFlagsReady = false
-	sb.stripJSONSplit = false
-	sb.stripShellDblBS = false
-	sb.stripShellEmptyQ = false
-	sb.stripEscELBraces = false
-	sb.convertQueryPlus = false
+	sb.head, sb.tail, sb.saved = 0, 0, 0
 }
 
 // Reserve room for the four-byte emit path and the ten-byte history,
@@ -468,11 +447,38 @@ func (sb *decodeStageBuf) push(b byte, rf, rt int32) {
 	sb.tail++
 }
 
+// The next decoder stage never mutates the producer's output. Borrow
+// the last ten bytes directly until a compaction consumes part of them.
+const decodeTrail = 10
+
+func (sb *decodeStageBuf) trail() []byte {
+	if sb.tail >= decodeTrail {
+		return sb.data[sb.tail-decodeTrail : sb.tail]
+	}
+	if sb.saved == 0 {
+		return sb.data[:sb.tail]
+	}
+	return sb.trailAfterDrain()
+}
+
+func (sb *decodeStageBuf) trailAfterDrain() []byte {
+	n := int(sb.saved)
+	copy(sb.history[n:], sb.data[:sb.tail])
+	return sb.history[n+sb.tail-decodeTrail : n+sb.tail]
+}
+
 func (sb *decodeStageBuf) compact() {
 	if sb.head == 0 {
 		return
 	}
 	rem := sb.tail - sb.head
+	// A single variable-length conversion may empty the queue. Save
+	// only the consumed suffix needed for lookbehind. Keeping it live
+	// in the queue would shift subsequent drain and strip decisions.
+	// The full queue always has room for at least decodeTrail bytes.
+	if rem < decodeTrail {
+		sb.saved = uint8(copy(sb.history[:], sb.data[sb.tail-decodeTrail:sb.head]))
+	}
 	if rem > 0 {
 		copy(sb.data[:rem], sb.data[sb.head:sb.tail])
 		copy(sb.rawFrom[:rem], sb.rawFrom[sb.head:sb.tail])
@@ -729,6 +735,9 @@ type decodeStepResult struct {
 
 // decodeOneStep decodes a single escape or normalized token at src[0:].
 // prevTrail holds up to 10 recently emitted bytes for lookbehind checks.
+// Each of the three queues inlines the decodeLead == 0 case. It emits
+// one folded byte, ends a CSS hex run and preserves the input endpoints.
+// Keep the drain points and tag age transitions identical in both paths.
 func decodeOneStep(
 	src []byte,
 	prevTrail []byte,
@@ -1798,10 +1807,6 @@ type streamDecoder struct {
 	q1 decodeStageBuf
 	q2 decodeStageBuf
 
-	s0Trail    [10]byte
-	s0TrailLen uint8
-	s1Trail    [10]byte
-	s1TrailLen uint8
 	s2Trail    [10]byte
 	s2TrailLen uint8
 
@@ -1844,8 +1849,6 @@ func (sd *streamDecoder) reset(decLimit int) {
 	sd.q2.ensure(capacity)
 	sd.q1.reset()
 	sd.q2.reset()
-	sd.s0TrailLen = 0
-	sd.s1TrailLen = 0
 	sd.s2TrailLen = 0
 	sd.s1CSSHexRun = false
 	sd.s1TagAge = -1
@@ -1901,6 +1904,15 @@ func (sd *streamDecoder) drainQ2(atEOF bool, normBuf []byte, normRawFrom, normRa
 	}
 	for sd.q2.tail-sd.q2.head > minKeep {
 		h := sd.q2.head
+		if ch := sd.q2.data[h]; decodeLead[ch] == 0 {
+			out := asciiLowerLUT[ch]
+			sd.q2.head++
+			sd.s2CSSHexRun = false
+			sd.s2TagAge = updateTagAge(sd.s2TagAge, out)
+			pushTrail(&sd.s2Trail, &sd.s2TrailLen, out)
+			sd.pushNormByte(out, sd.q2.rawFrom[h], sd.q2.rawTo[h], normBuf, normRawFrom, normRawTo, stats)
+			continue
+		}
 		res := decodeOneStep(
 			sd.q2.data[h:sd.q2.tail],
 			sd.s2Trail[:sd.s2TrailLen],
@@ -1962,9 +1974,20 @@ func (sd *streamDecoder) drainQ1(atEOF bool, normBuf []byte, normRawFrom, normRa
 	}
 	for sd.q1.tail-sd.q1.head > minKeep {
 		h := sd.q1.head
+		if ch := sd.q1.data[h]; decodeLead[ch] == 0 {
+			out := asciiLowerLUT[ch]
+			sd.q1.head++
+			sd.s1CSSHexRun = false
+			sd.s1TagAge = updateTagAge(sd.s1TagAge, out)
+			if sd.q2.tail >= len(sd.q2.data)-4 {
+				sd.drainQ2(false, normBuf, normRawFrom, normRawTo, stats)
+			}
+			sd.q2.push(out, sd.q1.rawFrom[h], sd.q1.rawTo[h])
+			continue
+		}
 		res := decodeOneStep(
 			sd.q1.data[h:sd.q1.tail],
-			sd.s1Trail[:sd.s1TrailLen],
+			sd.q2.trail(),
 			1,
 			false,
 			sd.s1StripJSONSplit,
@@ -1999,7 +2022,6 @@ func (sd *streamDecoder) drainQ1(atEOF bool, normBuf []byte, normRawFrom, normRa
 				sd.drainQ2(false, normBuf, normRawFrom, normRawTo, stats)
 			}
 			sd.q2.push(b, rf, rt)
-			pushTrail(&sd.s1Trail, &sd.s1TrailLen, b)
 		}
 	}
 	if atEOF && !sd.q2Changed && sd.normOut == 0 {
@@ -2118,7 +2140,6 @@ func (sd *streamDecoder) stepRawByte(raw []byte, i int, normBuf []byte, normRawF
 				}
 				sd.q1MayDecode |= decodeLead[outB]
 				sd.q1.push(outB, int32(k), int32(k+1))
-				pushTrail(&sd.s0Trail, &sd.s0TrailLen, outB)
 				sd.s0.tagOpenAge = updateTagAge(sd.s0.tagOpenAge, outB)
 			}
 			sd.s0NextIdx = i
@@ -2133,9 +2154,24 @@ func (sd *streamDecoder) stepRawByte(raw []byte, i int, normBuf []byte, normRawF
 	}
 
 	if i == sd.s0NextIdx {
+		if decodeLead[b] == 0 {
+			out := asciiLowerLUT[b]
+			sd.s0.inCSSHexRun = false
+			sd.s0.tagOpenAge = updateTagAge(sd.s0.tagOpenAge, out)
+			if sd.q1.tail >= len(sd.q1.data)-4 {
+				sd.drainQ1(false, normBuf, normRawFrom, normRawTo, stats)
+			}
+			sd.q1MayDecode |= decodeLead[out]
+			sd.q1.push(out, int32(i), int32(i+1))
+			sd.s0NextIdx = i + 1
+			if sd.q1.tail-sd.q1.head >= 1080 {
+				sd.drainQ1(false, normBuf, normRawFrom, normRawTo, stats)
+			}
+			return
+		}
 		res := decodeOneStep(
 			raw[i:sd.decLimit],
-			sd.s0Trail[:sd.s0TrailLen],
+			sd.q1.trail(),
 			0,
 			sd.s0.convertQueryPlus,
 			sd.s0.stripJSONSplit,
@@ -2170,7 +2206,6 @@ func (sd *streamDecoder) stepRawByte(raw []byte, i int, normBuf []byte, normRawF
 			}
 			sd.q1MayDecode |= decodeLead[outB]
 			sd.q1.push(outB, rf, rt)
-			pushTrail(&sd.s0Trail, &sd.s0TrailLen, outB)
 		}
 		sd.s0NextIdx = i + res.consumed
 		if sd.q1.tail-sd.q1.head >= 1080 {
