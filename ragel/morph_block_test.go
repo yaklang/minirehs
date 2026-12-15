@@ -32,6 +32,9 @@ func TestMorphologyAcrossHandoffs(t *testing.T) {
 		lut[i] = uint8(i % 6)
 	}
 	cases := [][]byte{
+		// Equal roles within and across 64-byte histogram buckets.
+		[]byte("agmsyagmsyb hntzb"),
+		{1, 67, 133, 199, 1, 67, 133, 199, 200, 200, 200, 200, 0},
 		[]byte(" \v\f\t\r\n"),
 		[]byte("ABBABaa.A/./a[]{}\"''(\x00)"),
 		[]byte("文π\xfe\xf0\x9f\x98\x80Aa%25%32%30"),

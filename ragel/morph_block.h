@@ -193,6 +193,11 @@ static inline void ragel_morph_bins(ragel_c_scan_state *restrict st,
     uint32_t *restrict freq, int64_t *restrict roles, const uint8_t *restrict lut,
     const uint8_t *restrict d, int32_t pos, int32_t n, int syntax
 ) {
+#ifdef RAGEL_RAW_NEON
+    // Independent OR accumulators avoid a serial read/modify/write
+    // chain for bytes in the same quarter of the alphabet.
+    uint64_t mask[4][4] = {0};
+#endif
     int pr = st->prev_role;
     int32_t end = pos + n;
     while (pos < end) {
@@ -202,6 +207,45 @@ static inline void ragel_morph_bins(ragel_c_scan_state *restrict st,
         int64_t *counts = roles + (pos < st->half ? 0 : 6);
         uint64_t window = st->syntax_cur;
         int switches = 0;
+#ifdef RAGEL_RAW_NEON
+        // The limit already splits both the half histograms and the
+        // 32-byte syntax windows. Count the incoming edge separately.
+        for (; limit - pos >= 4; pos += 4, d += 4) {
+            uint8_t b0 = d[0], b1 = d[1], b2 = d[2], b3 = d[3];
+            int r0 = lut[b0], r1 = lut[b1], r2 = lut[b2], r3 = lut[b3];
+            freq[b0]++;
+            freq[b1]++;
+            freq[b2]++;
+            freq[b3]++;
+            mask[0][b0 >> 6] |= UINT64_C(1) << (b0 & 63);
+            mask[1][b1 >> 6] |= UINT64_C(1) << (b1 & 63);
+            mask[2][b2 >> 6] |= UINT64_C(1) << (b2 & 63);
+            mask[3][b3 >> 6] |= UINT64_C(1) << (b3 & 63);
+            if (syntax) {
+                window += ragel_syntax_lut[b0] + ragel_syntax_lut[b1] +
+                          ragel_syntax_lut[b2] + ragel_syntax_lut[b3];
+            }
+            if (RAGEL_LIKELY(pr >= 0)) {
+                roles[12 + pr * 6 + r0]++;
+                switches += pr != r0;
+            }
+            if (!((r1 ^ r0) | (r2 ^ r1) | (r3 ^ r2))) {
+                // A uniform group has exactly three internal self-edges.
+                counts[r0] += 4;
+                roles[12 + r0 * 7] += 3;
+            } else {
+                counts[r0]++;
+                counts[r1]++;
+                counts[r2]++;
+                counts[r3]++;
+                roles[12 + r0 * 6 + r1]++;
+                roles[12 + r1 * 6 + r2]++;
+                roles[12 + r2 * 6 + r3]++;
+                switches += (r1 != r0) + (r2 != r1) + (r3 != r2);
+            }
+            pr = r3;
+        }
+#endif
         for (; pos < limit; ++pos) {
             uint8_t b = *d++;
             int role = lut[b];
@@ -229,6 +273,10 @@ static inline void ragel_morph_bins(ragel_c_scan_state *restrict st,
             }
         }
     }
+#ifdef RAGEL_RAW_NEON
+    for (int j = 0; j < 4; ++j)
+        st->raw_byte_mask[j] |= mask[0][j] | mask[1][j] | mask[2][j] | mask[3][j];
+#endif
     st->prev_role = pr;
 }
 
