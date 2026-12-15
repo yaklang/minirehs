@@ -1816,6 +1816,12 @@ func (p *Program) finalizeTrackEOF(sc *Scratch, tr *trackRuntime, trackKind Trac
 			tr.grammar.finishField(&tr.fieldLex, len(trackBuf) > int(tr.lexer.limit))
 		}
 		if tr.fieldLex.profile != 0 {
+			if profile := tr.grammar.profile; tr.fieldLex.profile == singleProfile && profile.reuseRaw {
+				q := &profile.out
+				q.Frequency, q.Sketch = sc.rawFreq, sc.Stats.RawSketch12
+				q.Repeats, q.AdjacentLetters = uint32(sc.Stats.RepeatAdj), uint32(sc.Stats.AlphaAdj)
+				q.CaseFlips, q.ValidUTF8 = uint32(sc.Stats.CaseFlips), sc.Stats.ValidUTF8
+			}
 			tr.grammar.finishProfile()
 			if tr.fieldLex.profile == alternativeProfile {
 				tr.grammar.finishAlternatives()
@@ -2467,6 +2473,14 @@ func (p *Program) prepareScanStream(data []byte, initCtx ContextFlag, opts Strea
 	}
 
 	collectMorph := opts.CollectMorphology || sc.content.enabled != 0
+	// Only an unsplit, fully covered identity field has the same byte
+	// domain as the raw statistics. A prefix forking later needs its own
+	// running sketch. Avoid the fixed histogram copy on tiny fields.
+	tr := &sc.rawTrack
+	if collectMorph && opts.EnableSketch12 && n >= 64 && n <= int(tr.lexer.limit) &&
+		tr.fieldLex.mode == FieldIdentity && tr.fieldLex.profile == singleProfile {
+		tr.grammar.profile.reuseRaw = true
+	}
 	if collectMorph && n > 0 {
 		sc.statsDirtyMorph = true
 		if opts.RoleLUT != nil {

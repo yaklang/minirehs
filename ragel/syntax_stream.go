@@ -90,6 +90,8 @@ func (tr *trackRuntime) configureSyntax(o SyntaxOptions, reduce TokenReducer, fi
 	tr.grammar.done = false
 }
 
+const singleProfile = 1
+
 func (tr *trackRuntime) beginSyntax() {
 	s := tr.grammar
 	if s.opts.Languages != 0 {
@@ -97,7 +99,7 @@ func (tr *trackRuntime) beginSyntax() {
 		tr.lexer = s.lex
 		tr.fieldLex = fieldLexer{mode: s.opts.Field}
 		if s.opts.FieldProfile {
-			tr.fieldLex.profile = 1
+			tr.fieldLex.profile = singleProfile
 		}
 		if s.opts.FieldAlternatives != 0 {
 			tr.fieldLex.profile = alternativeProfile

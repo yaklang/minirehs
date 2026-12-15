@@ -56,11 +56,11 @@ func (p *FieldProfile) Entropy() float64 {
 }
 
 type fieldProfileState struct {
-	out               FieldProfile
-	sketch            sketchAccum
-	grams             *fieldGramState
-	collectGrams      bool
-	last, class, utf8 byte
+	out                    FieldProfile
+	sketch                 sketchAccum
+	grams                  *fieldGramState
+	collectGrams, reuseRaw bool
+	last, class, utf8      byte
 }
 
 func (p *fieldProfileState) reset(grams bool) {
@@ -77,6 +77,10 @@ func (p *fieldProfileState) reset(grams bool) {
 // The pending word can straddle the point at which a decoder forks.
 // Keep any previously allocated scratch local to the destination lane.
 func (p *fieldProfileState) fork(prefix *fieldProfileState) {
+	if prefix.out.Bytes == 0 {
+		p.reset(prefix.collectGrams)
+		return
+	}
 	grams := p.grams
 	*p = *prefix
 	p.grams = grams
@@ -131,6 +135,14 @@ func (p *fieldProfileState) push(b byte) {
 		p.grams.push(q.Bytes, b)
 	}
 	k := profileClasses[b]
+	if p.reuseRaw {
+		if q.Bytes > 0 {
+			q.Transitions[p.class][k]++
+		}
+		q.Bytes++
+		p.class = k
+		return
+	}
 	if q.Bytes > 0 {
 		q.Transitions[p.class][k]++
 		if b == p.last {
@@ -194,6 +206,9 @@ func (state *fieldProfileState) finish(mode FieldEncoding, v *SyntaxSummary, ok 
 	}
 	q.Encoding = mode
 	q.Complete = ok && v.Status&(SyntaxByteLimit|SyntaxTruncated) == 0 && uint64(q.Bytes) == v.Bytes
+	if state.reuseRaw {
+		return // the raw lane already materialized the shared statistics
+	}
 	q.ValidUTF8 = state.utf8 == 0
 	state.sketch.finish(&q.Sketch)
 	state.sketch.reset()

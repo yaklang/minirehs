@@ -258,3 +258,65 @@ func FuzzFieldProfile(f *testing.F) {
 		}
 	})
 }
+
+func TestIdentityProfileStreamStats(t *testing.T) {
+	p := syntaxProgram(t)
+	defer p.Close()
+	for _, engine := range []*Program{p, p.PureGoView()} {
+		sc, err := engine.NewScratch()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sc.Close()
+		alphabet := make([]byte, 1024)
+		for j := range alphabet {
+			alphabet[j] = byte(j)
+		}
+		inputs := [][]byte{alphabet, bytes.Repeat([]byte("Z"), 65538), nil, []byte("a"), []byte("foo bar baz test data")}
+		for _, n := range []int{63, 64, 65, 124, 125, 126, 2048} {
+			inputs = append(inputs, bytes.Repeat([]byte("AaA 123/\x00é\xff?A\t"), n)[:n])
+		}
+		for _, limit := range []int{11, 8192, MaxSyntaxBytes} {
+			o := SyntaxOptions{Languages: SyntaxAll, MaxTokens: 4, MaxBytes: limit, FieldProfile: true, FieldGrams: true, ResourceRelations: true}
+			if err := sc.SetSyntax(o); err != nil {
+				t.Fatal(err)
+			}
+			for _, data := range inputs {
+				var want FieldProfile
+				for n, opts := range []StreamOptions{{}, {CollectMorphology: true, EnableSketch12: true}, {EnableSketch12: true}, {CollectMorphology: true}} {
+					if _, err := engine.ScanStream(data, 0, opts, sc); err != nil {
+						t.Fatal(err)
+					}
+					got := *sc.FieldProfile()
+					if n == 0 {
+						want = got
+					} else if got != want {
+						t.Fatalf("size=%d limit=%d opts=%d profile mismatch", len(data), limit, n)
+					}
+				}
+			}
+		}
+	}
+}
+
+func BenchmarkIdentityProfileStream(b *testing.B) {
+	p := syntaxProgram(b)
+	defer p.Close()
+	sc, err := p.NewScratch()
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer sc.Close()
+	if err := sc.SetSyntax(SyntaxOptions{Languages: SyntaxAll, FieldProfile: true, ResourceRelations: true}); err != nil {
+		b.Fatal(err)
+	}
+	data := bytes.Repeat([]byte("Blue summer sky"), 128)
+	o := StreamOptions{CollectMorphology: true, EnableSketch12: true}
+	b.SetBytes(int64(len(data)))
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := p.ScanStream(data, 0, o, sc); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
