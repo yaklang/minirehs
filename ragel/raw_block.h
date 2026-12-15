@@ -70,12 +70,12 @@ static inline void raw_observe(ragel_c_scan_state *st, const uint8_t *data, int3
         if (st->first_non_ws < 0) {
             uint32_t first = (uint32_t)__builtin_ctz(plain);
             st->first_non_ws = i + (int32_t)first;
-            st->first_byte = data[st->first_non_ws];
+            st->first_byte = data[first];
             spaces &= UINT32_MAX << first;
             nl &= UINT32_MAX << first;
         }
         st->last_non_ws = i + (int32_t)last;
-        st->last_byte = data[st->last_non_ws];
+        st->last_byte = data[last];
         uint32_t before = (UINT32_C(1) << last) - 1;
         st->blanks_committed += st->blanks_seen + __builtin_popcount(spaces & before);
         st->nl_committed += st->nl_seen + __builtin_popcount(nl & before);
@@ -88,7 +88,7 @@ static inline void raw_observe(ragel_c_scan_state *st, const uint8_t *data, int3
     if (!st->need_quote_bracket)
         return;
     for (qb &= valid; qb; qb &= qb - 1) {
-        uint8_t b = data[i + (int32_t)__builtin_ctz(qb)];
+        uint8_t b = data[__builtin_ctz(qb)];
         switch (b) {
         case '\'':
         case '"':
@@ -175,13 +175,13 @@ static int32_t raw_prefix_blocks(const ragel_c_prog *p, const uint8_t *data, int
             }
             uint16_t tr = trans[(state << p->ac_alpha_shift) | map[data[i + j]]];
             if (tr >= 0x8000) {
-                raw_observe(st, data, i, ws, spaces, nl, qb, (UINT32_C(1) << j) - 1);
+                raw_observe(st, data + i, i, ws, spaces, nl, qb, (UINT32_C(1) << j) - 1);
                 st->ac_state = (int32_t)state;
                 return i + (int32_t)j;
             }
             state = tr;
         }
-        raw_observe(st, data, i, ws, spaces, nl, qb, UINT32_MAX >> (32 - width));
+        raw_observe(st, data + i, i, ws, spaces, nl, qb, UINT32_MAX >> (32 - width));
     }
     st->ac_state = (int32_t)state;
     return i;

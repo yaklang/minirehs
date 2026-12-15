@@ -4,6 +4,7 @@ package ragel
 
 /*
 #cgo CFLAGS: -O3 -std=c99 -Wall
+#cgo minirehs_scalar_stats CFLAGS: -DRAGEL_SCALAR_STATS
 #cgo amd64,minirehs_avx2 CFLAGS: -DRAGEL_ENABLE_AVX2_RAW
 #include "stream_fast.h"
 */
@@ -177,6 +178,7 @@ func (p *Program) initC99Fast() {
 		return
 	}
 
+	cp.vector_stats = boolToU8(nativeVectorSupport())
 	ok := true
 	if !cm.ac.use32 {
 		if C.ragel_c_prog_set_ac16(
@@ -1456,11 +1458,15 @@ func unmarshalRawTrim(st *C.ragel_c_scan_state, lv *scanLoopVars) {
 
 }
 
+func nativeVectorSupport() bool {
+	return C.RAGEL_RAW_WIDTH != 0 && (runtime.GOARCH != "amd64" || cpu.X86.HasAVX2 && cpu.X86.HasPOPCNT)
+}
+
 // Stop before the first output. The general Go dispatcher owns all
 // actions, lookahead guards and newly live runners. The AVX2 build is
 // opt-in and still checks the CPU and OS vector support at runtime.
 func (p *Program) rawPrefix(data []byte, sc *Scratch, lv *scanLoopVars) int {
-	if C.RAGEL_RAW_WIDTH == 0 || (runtime.GOARCH == "amd64" && (!cpu.X86.HasAVX2 || !cpu.X86.HasPOPCNT)) {
+	if !nativeVectorSupport() {
 		return 0
 	}
 	st := &sc.cgo.raw.st

@@ -1987,6 +1987,8 @@ static RAGEL_NOINLINE void ragel_morph_bracket_quote(ragel_c_scan_state *st, uin
     }
 }
 
+#include "morph_block.h"
+
 static inline uint64_t sketch_hash3(uint64_t g3) {
     uint64_t h = (g3 ^ 0x517cc1b727220a95ULL) * 0xbf58476d1ce4e5b9ULL;
     h ^= h >> 27;
@@ -2487,10 +2489,6 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
 
     uint32_t *restrict freq256 = (sf != NULL) ? sf->freq256 : NULL;
     uint8_t *restrict win24_freq256 = (sf != NULL) ? sf->win24_freq256 : NULL;
-    int64_t *restrict head_roles6 = (roles48 != NULL) ? roles48 : NULL;
-    int64_t *restrict tail_roles6 = (roles48 != NULL) ? (roles48 + 6) : NULL;
-    int64_t *restrict trans36 = (roles48 != NULL) ? (roles48 + 12) : NULL;
-
     int32_t *restrict step_last_to = NULL;
     int32_t *restrict step_unfenced_to = NULL;
     int32_t *restrict step_unf_start = NULL;
@@ -2553,14 +2551,30 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
 
     // Batch committed sketch bytes locally. The decoder, lexer and rule
     // callbacks may yield at any byte, including a partial block.
-    uint8_t sketch_bytes[64];
+    // Only the two fixed full modes have every required counter. No
+    // predicate or decoder in the native loop reads these statistics.
+    // Fold committed bytes before any callback and at the end of input.
+    enum { chunk_size = 64 };
+    uint8_t committed[3 + chunk_size];
+    uint8_t *sketch_bytes = committed + 3;
     unsigned buffered = 0;
+#ifdef RAGEL_BLOCK_STATS
+    int block_stats = mode == STREAM_PAYLOAD || mode == STREAM_FULL;
+#ifdef RAGEL_RAW_AVX2
+    block_stats = block_stats && prog->vector_stats;
+#endif
+    if (block_stats) {
+        for (int j = 1; j <= 3; ++j) sketch_bytes[-j] = i >= j ? data[i-j] : 0;
+    }
+#else
+    const int block_stats = 0;
+#endif
 
     // Three 9-bit slots retain the previous bytes. 256 is distinct
     // from every input byte, including NUL. Resume from a Go callback
     // with at most three bytes of bounded look-behind.
     uint32_t history = 0x04020100u;
-    if (!track_only && collect_morph && i > 0) {
+    if (!block_stats && !track_only && collect_morph && i > 0) {
         for (int32_t j = i > 3 ? i - 3 : 0; j < i; ++j)
             history = (history << 9) | data[j];
     }
@@ -2724,94 +2738,9 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
 
         if (content) content_push(&sf->content, b);
 
-        // Trim accumulator
-        if (RAGEL_UNLIKELY(ragel_trim_ws_lut[b])) {
-            if (st->first_non_ws >= 0) {
-                if (b == ' ') st->blanks_seen++;
-                else if (b == '\n') st->nl_seen++;
-            }
-        } else {
-            if (RAGEL_UNLIKELY(st->first_non_ws < 0)) {
-                st->first_non_ws = i;
-                st->first_byte = b;
-            } else if (RAGEL_UNLIKELY((st->blanks_seen | st->nl_seen) != 0)) {
-                st->blanks_committed += st->blanks_seen;
-                st->nl_committed += st->nl_seen;
-                st->blanks_seen = 0;
-                st->nl_seen = 0;
-            }
-            st->last_non_ws = i;
-            st->last_byte = b;
-        }
-
-        // Morphology
-        if (collect_morph) {
-            freq256[b]++;
-            st->raw_byte_mask[b >> 6] |= 1ULL << (b & 63);
-            if (has_role_lut) {
-                int role = (int)role_lut[b];
-                if (i < st->half) head_roles6[role]++;
-                else tail_roles6[role]++;
-                int32_t pr = st->prev_role;
-                if (RAGEL_LIKELY(pr >= 0)) {
-                    trans36[pr * 6 + role]++;
-                    st->token_switches += role != pr;
-                }
-                st->prev_role = role;
-            }
-            st->repeat_adj += (history & 511u) == b;
-            st->periodic_adj += (((history >> 18) & 511u) == b) |
-                ((((history >> 9) & 511u) == b) & ((b | 1) == '/'));
-            history = (history << 9) | b;
-            if (RAGEL_UNLIKELY(b >= 0x80 || st->utf8_state != 0)) {
-                // Measure the gaps on the uncommon path. No new counter
-                // update for ordinary ASCII. Include the final gap in Go.
-                if (b >= 0x80) {
-                    int32_t run = i - st->ascii_start;
-                    if (run > st->longest_ascii) st->longest_ascii = run;
-                    st->ascii_start = i + 1;
-                }
-                if (st->utf8_state != 12) {
-                    st->utf8_state = ragel_utf8_trans[st->utf8_state + ragel_utf8_class[b]];
-                }
-            }
-            uint8_t mb = ragel_morph_lut[b];
-            if (RAGEL_LIKELY(mb <= 2)) {
-                // For two letter classes (1, 2) only mixed-case
-                // neighbours have product 2. Nonletters have class 0.
-                int pair = mb * st->prev_case;
-                st->alpha_adj += pair != 0;
-                st->case_flips += pair == 2;
-                st->prev_case = mb;
-            } else {
-                ragel_morph_bracket_quote(st, mb, b);
-            }
-        } else if (need_qb) {
-            uint8_t mb = ragel_morph_lut[b];
-            if (RAGEL_UNLIKELY(mb >= 3)) {
-                if (mb == 9) {
-                    if (st->cur_quote_byte == 0) st->cur_quote_byte = b;
-                    else if (st->cur_quote_byte == b) st->cur_quote_byte = 0;
-                } else if (mb == 3 || mb == 5 || mb == 7) {
-                    st->cur_bracket_depth++;
-                } else {
-                    if (st->cur_bracket_depth > 0) st->cur_bracket_depth--;
-                }
-            }
-        }
-
-        // Two packed 32-byte blocks. Go finishes the partial window at EOF.
-        if (mode == STREAM_FULL || (mode != STREAM_PAYLOAD && st->enable_syntax)) {
-            st->syntax_cur += ragel_syntax_lut[b];
-            if ((i & 31) == 31) {
-                uint64_t w = st->syntax_prev + st->syntax_cur;
-                if (i >= 63 && (st->syntax_end == 0 || (w >> 56) > (st->syntax_best >> 56))) {
-                    st->syntax_best = w;
-                    st->syntax_end = i + 1;
-                }
-                st->syntax_prev = st->syntax_cur;
-                st->syntax_cur = 0;
-            }
+        if (!block_stats) {
+            history = ragel_observe_byte(st, b, i, history, freq256, role_lut, roles48,
+                collect_morph, has_role_lut, need_qb, mode == STREAM_FULL || (mode != STREAM_PAYLOAD && st->enable_syntax));
         }
 
         // Window 24-byte entropy
@@ -2835,7 +2764,14 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
         // 12-d raw sketch
         if (enable_sk) {
             sketch_bytes[buffered++] = b;
-            if (RAGEL_UNLIKELY(buffered == sizeof(sketch_bytes))) {
+            if (RAGEL_UNLIKELY(buffered == chunk_size)) {
+#ifdef RAGEL_BLOCK_STATS
+                if (block_stats) {
+                    ragel_morph_chunk(prog, st, freq256, roles48, role_lut, sketch_bytes,
+                                      i + 1 - chunk_size, buffered, mode == STREAM_FULL);
+                    memcpy(committed, committed + chunk_size, 3);
+                }
+#endif
                 ragel_sketch_block(&st->sketch, sketch_bytes, buffered);
                 buffered = 0;
             }
@@ -2888,7 +2824,14 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
                                          (unsigned)(sd->norm_out - st->dec_sketch_cursor));
         st->dec_sketch_cursor = sd->norm_out;
     }
-    if (buffered) ragel_sketch_block(&st->sketch, sketch_bytes, buffered);
+    if (buffered) {
+#ifdef RAGEL_BLOCK_STATS
+        if (block_stats)
+            ragel_morph_chunk(prog, st, freq256, roles48, role_lut, sketch_bytes,
+                              i - (int32_t)buffered, buffered, mode == STREAM_FULL);
+#endif
+        ragel_sketch_block(&st->sketch, sketch_bytes, buffered);
+    }
     if (!track_only && enable_dec && i == n) {
         ragel_sd_finish(sd, st, enable_sk, norm_buf, norm_raw_from, norm_raw_to);
     }
