@@ -243,22 +243,33 @@ type SyntaxSummary struct {
 }
 
 type SyntaxState struct {
-	opts                  SyntaxOptions
-	field                 *syntaxFieldState
-	alternatives          *fieldAlternatives
-	inner                 *innerState
-	relations             *sqlRelationState
-	xmlContent            *xmlContentState
-	htmlAttributes        *htmlAttributeState
-	resources             *resourceState
-	markupRelations       *markupRelationState
-	scriptRelations       *scriptRelationState
-	scriptBranch          *scriptBranch
-	sequence              *sequenceState
-	profile               *fieldProfileState
-	footprint             *SyntaxFootprint
-	observe               func(SyntaxEvent)
-	reduce                TokenReducer
+	opts            SyntaxOptions
+	field           *syntaxFieldState
+	alternatives    *fieldAlternatives
+	inner           *innerState
+	relations       *sqlRelationState
+	xmlContent      *xmlContentState
+	htmlAttributes  *htmlAttributeState
+	resources       *resourceState
+	markupRelations *markupRelationState
+	scriptRelations *scriptRelationState
+	scriptBranch    *scriptBranch
+	sequence        *sequenceState
+	profile         *fieldProfileState
+	footprint       *SyntaxFootprint
+	observe         func(SyntaxEvent)
+	reduce          TokenReducer
+	syntaxProgress
+	containers  [MaxSyntaxDepth]jsonLevel
+	elements    [MaxSyntaxDepth]markupFrame
+	scriptStack [MaxSyntaxDepth]scriptFrame
+	styleStack  [MaxSyntaxDepth]styleFrame
+	sqlStack    [MaxSyntaxDepth]sqlFrame
+}
+
+// Value state copied when a decoder diverges. Observer buffers belong
+// to the destination and only active frames of the stacks are live.
+type syntaxProgress struct {
 	registers             TokenRegisters
 	lex                   syntaxLexer
 	bytes                 uint64
@@ -274,11 +285,6 @@ type SyntaxState struct {
 	js                    scriptParser
 	css                   styleParser
 	json                  jsonParser
-	containers            [MaxSyntaxDepth]jsonLevel
-	elements              [MaxSyntaxDepth]markupFrame
-	scriptStack           [MaxSyntaxDepth]scriptFrame
-	styleStack            [MaxSyntaxDepth]styleFrame
-	sqlStack              [MaxSyntaxDepth]sqlFrame
 }
 
 // NewSyntaxState creates an independent, chunkable observer for one

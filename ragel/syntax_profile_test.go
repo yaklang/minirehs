@@ -320,3 +320,48 @@ func BenchmarkIdentityProfileStream(b *testing.B) {
 		}
 	}
 }
+
+func TestAlternativeProfileStreamStats(t *testing.T) {
+	p := syntaxProgram(t)
+	defer p.Close()
+	for _, engine := range []*Program{p, p.PureGoView()} {
+		sc, err := engine.NewScratch()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sc.Close()
+		for _, declared := range []FieldEncoding{FieldIdentity, FieldForm, FieldPercent, FieldJSONString, FieldHTMLReferences} {
+			for _, limit := range []int{65, 2048} {
+				o := SyntaxOptions{Languages: SyntaxAll, MaxTokens: 32, MaxBytes: limit, Field: declared,
+					FieldAlternatives: AllFieldEncodings, FieldGrams: true, Sequence: true}
+				if err := sc.SetSyntax(o); err != nil {
+					t.Fatal(err)
+				}
+				ref, err := NewSyntaxState(o, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, change := range []string{"", "%20", "%20+%2520&amp;\t", "\\u0020", "%2", "&amp;", "++", "\xff\x00\n"} {
+					for _, at := range []int{0, 62, 64, 125, 128, 257} {
+						prefix := strings.Repeat("AA Ab café 91 ", 20)
+						data := []byte(prefix[:at] + change + " " + prefix)
+						ref.Reset()
+						ref.Push(data)
+						ref.Finish()
+						if _, err := engine.ScanStream(data, 0, StreamOptions{CollectMorphology: true, EnableSketch12: true, EnableInlineDecode: true}, sc); err != nil {
+							t.Fatal(err)
+						}
+						for mode := FieldIdentity; mode <= FieldHTMLReferences; mode++ {
+							v, ok := sc.FieldView(mode)
+							want, has := ref.FieldView(mode)
+							if !ok || !has {
+								t.Fatal("missing view", mode)
+							}
+							verifyAlternate(t, v, want)
+						}
+					}
+				}
+			}
+		}
+	}
+}

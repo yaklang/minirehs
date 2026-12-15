@@ -984,6 +984,10 @@ func marshalTrackAutomatonOut(st *C.ragel_c_scan_state, tr *trackRuntime, prePro
 func (tr *trackRuntime) consumeRawSyntax(sc *Scratch, data []byte, start, end int) bool {
 	if tr.fieldLex.profile == alternativeProfile {
 		if stop := min(end, int(tr.lexer.limit)); start < stop {
+			if end == len(data) && tr.grammar.alternatives.reusePending != 0 {
+				m := &sc.cgo.raw.st.raw_byte_mask
+				tr.grammar.finalFieldSpan([4]uint64{uint64(m[0]), uint64(m[1]), uint64(m[2]), uint64(m[3])})
+			}
 			pushFieldBytes(tr.grammar, data[start:stop], &tr.lexer, &tr.fieldLex)
 		}
 		return false // This mode never enters the native lexer.

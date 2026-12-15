@@ -272,22 +272,19 @@ func (s *SyntaxState) forkInto(d *SyntaxState) {
 		d.Reset()
 		return
 	}
-	sequence, footprint := d.sequence, d.footprint
-	inner, relations, content, attrs := d.inner, d.relations, d.xmlContent, d.htmlAttributes
-	markup, script := d.markupRelations, d.scriptRelations
-	resources := d.resources
-	branch := d.scriptBranch
-	*d = *s
-	d.markupRelations = markup
-	d.resources = resources
+	d.opts, d.reduce = s.opts, s.reduce
+	d.syntaxProgress = s.syntaxProgress
+	copy(d.containers[:], s.containers[:s.json.depth])
+	copy(d.elements[:], s.elements[:s.markup.depth])
+	copy(d.scriptStack[:], s.scriptStack[:s.js.depth])
+	copy(d.styleStack[:], s.styleStack[:s.css.depth])
+	copy(d.sqlStack[:], s.sqlStack[:s.sql.depth])
 	if s.opts.ResourceRelations {
 		*d.resources = *s.resources
 	}
-	d.scriptRelations = script
-	d.scriptBranch = branch
 	if s.opts.JavaScriptRelations {
 		*d.scriptRelations = *s.scriptRelations
-		if branch != nil {
+		if branch := d.scriptBranch; branch != nil {
 			if s.scriptBranch != nil && s.scriptBranch.active {
 				*branch = *s.scriptBranch
 			} else {
@@ -298,15 +295,12 @@ func (s *SyntaxState) forkInto(d *SyntaxState) {
 	if s.opts.MarkupRelations {
 		*d.markupRelations = *s.markupRelations
 	}
-	d.sequence = sequence
-	d.footprint = footprint
 	if s.opts.Footprint {
 		*d.footprint = *s.footprint
 	}
 	if s.opts.Sequence {
 		*d.sequence = *s.sequence
 	}
-	d.inner, d.relations, d.xmlContent, d.htmlAttributes = inner, relations, content, attrs
 	if s.opts.HTMLAttributes {
 		*d.htmlAttributes = *s.htmlAttributes
 	}
