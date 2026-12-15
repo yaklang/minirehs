@@ -42,7 +42,7 @@ func scriptFlags(t syntaxToken) bool {
 	return used != 0 && (used&(1<<('u'&31)) == 0 || used&(1<<('v'&31)) == 0)
 }
 
-func (b *scriptBranch) literal(c scriptContext) {
+func (b *scriptBranch) literal(c *scriptContext) {
 	a, z := b.pattern.start, b.pattern.end
 	b.pattern = scriptPattern{}
 	b.summary.Literals++
@@ -52,7 +52,7 @@ func (b *scriptBranch) literal(c scriptContext) {
 	f.kind, f.callee = ScriptRegExp, ScriptRegExp
 }
 
-func (b *scriptBranch) step(c scriptContext, t syntaxToken) {
+func (b *scriptBranch) step(c *scriptContext, t syntaxToken) {
 	p, v := &b.parser, &b.pattern
 	if c.out.Status&SyntaxDepthLimit != 0 {
 		return
@@ -74,7 +74,7 @@ func (b *scriptBranch) step(c scriptContext, t syntaxToken) {
 		}
 		at, ok := p.patternStart(t)
 		if !ok {
-			p.candidate(c, t)
+			p.candidate(nil, c, t)
 			return
 		}
 		p.active, p.op, p.wait = true, syntaxToken{}, syntaxToken{}
@@ -108,10 +108,10 @@ func (b *scriptBranch) step(c scriptContext, t syntaxToken) {
 func (b *scriptBranch) finish(depth int, end uint32, complete bool) {
 	c := b.context(depth)
 	if b.pattern.end != 0 && complete {
-		b.literal(c)
+		b.literal(&c)
 	} else if b.pattern.active {
 		b.parser.partial = true
 		b.summary.Status |= SyntaxPartial
 	}
-	b.parser.finish(c, end, complete)
+	b.parser.finish(&c, end, complete)
 }

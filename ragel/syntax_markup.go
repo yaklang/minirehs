@@ -647,6 +647,13 @@ func (p *markupParser) step(s *SyntaxState, t syntaxToken) bool {
 	if s.out.Markup.Status&SyntaxDepthLimit != 0 {
 		return true
 	}
+	// Before the first tag only '<' and entity references can
+	// consume a standalone token. Keep the adjacency cursor live.
+	if p.mode == markText && p.depth == 0 && s.out.Markup.Tags.Count == 0 &&
+		t.key != '<' && t.key != '&' && p.entity == 0 {
+		p.last = t.to
+		return false
+	}
 	result := p.advance(s, t)
 	p.last = t.to
 	return result

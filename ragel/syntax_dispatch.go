@@ -24,7 +24,7 @@ func (s *SyntaxState) consume(t syntaxToken) {
 
 func (s *SyntaxState) stepStandalone(t syntaxToken) {
 	if s.opts.Languages&SyntaxJavaScript != 0 {
-		s.js.candidate(s.scriptContext(), t)
+		s.js.candidate(s, nil, t)
 	}
 	if s.opts.Languages&SyntaxCSS != 0 {
 		s.css.step(s, t)
@@ -61,7 +61,8 @@ func (s *SyntaxState) stepEmbedded(lang SyntaxLanguage, t syntaxToken) {
 	case SyntaxJSON:
 		s.json.step(s, t)
 	case SyntaxJavaScript:
-		s.js.step(s.scriptContext(), t)
+		c := s.scriptContext()
+		s.js.step(&c, t)
 	case SyntaxCSS:
 		s.css.step(s, t)
 	}
@@ -72,7 +73,8 @@ func (s *SyntaxState) endEmbedded(lang SyntaxLanguage, end uint32, complete bool
 		s.json.finish(s, complete)
 		s.json = jsonParser{seen: true}
 	case SyntaxJavaScript:
-		s.js.finish(s.scriptContext(), end, complete)
+		c := s.scriptContext()
+		s.js.finish(&c, end, complete)
 		if s.opts.JavaScriptRelations {
 			s.scriptRelations.region(false)
 		}
@@ -109,7 +111,8 @@ func (s *SyntaxState) end() {
 		v.Depth = max(v.Depth, v.JSON.Depth)
 	}
 	if s.opts.Languages&SyntaxJavaScript != 0 {
-		s.js.finish(s.scriptContext(), v.Processed, !s.cut())
+		c := s.scriptContext()
+		s.js.finish(&c, v.Processed, !s.cut())
 		if b := s.scriptBranch; s.opts.JavaScriptRelations && b != nil && b.active {
 			b.finish(s.opts.MaxDepth, v.Processed, !s.cut())
 		}
