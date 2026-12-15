@@ -52,6 +52,7 @@ type Program struct {
 	cProg         unsafe.Pointer
 	machines      []compiledMachine
 	rawPairs      *rawPairs
+	plain         *[256]uint32
 	maxGlushkov   int
 	numFlags      int
 	numSlots      int

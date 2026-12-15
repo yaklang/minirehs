@@ -2606,7 +2606,6 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 	}
 
 	if startI < n {
-		half := lv.half
 		decLimit := lv.decLimit
 		winStep := lv.winStep
 		collectMorph := lv.collectMorph
@@ -2635,6 +2634,9 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 		var sketchBytes [128]byte
 		buffered := 0
 		batchSketch := !useC99 && n >= 64
+		plain := batchSketch && p.plain != nil && opts.EnableInlineDecode == opts.EnableBase64Peek &&
+			collectMorph && sc.rawTrack.lexer.limit == 0 &&
+			sc.rawTrack.layout.limit == 0 && sc.content.enabled == 0
 		for i := startI; i < n; i++ {
 			if useC99 && i >= c99SkipUntil && n-i >= c99MinChunk &&
 				sc.rawTrack.curMachine == MachineMain && len(sc.rawTrack.runners) <= maxRunners &&
@@ -2673,6 +2675,21 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 				}
 			}
 
+			// A prefix contains no possible callback. Process its last
+			// boundary byte below, with the same observers as any event.
+			if plain && !live && sc.rawTrack.activeProdMask == 2 && (!opts.EnableInlineDecode || !sc.sd.forked) && i >= 3 &&
+				sc.rawTrack.activeDFAMask|sc.rawTrack.activeSubMask == 0 &&
+				len(sc.rawTrack.runners) == 0 && !sc.rawTrack.hasPendingTrim && lv.utf8State == 0 {
+				advanced := p.plainPrefix(data, i, sketchBytes[buffered:], sc, lv, roleLUT, opts.EnableSyntaxWindow, opts.EnableInlineDecode)
+				if opts.EnableSketch12 {
+					buffered += advanced - i
+				}
+				i = advanced
+				if buffered == len(sketchBytes) {
+					sc.rawSketch.pushSlice(sketchBytes[:])
+					buffered = 0
+				}
+			}
 			b := data[i]
 			lv.rawTrimAcc.step(i, b)
 			if observers {
@@ -2712,26 +2729,9 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 				freq[b]++
 				sc.Stats.RawByteMask[b>>6] |= uint64(1) << (b & 63)
 				if roleLUT != nil {
-					role := int(roleLUT[b])
-					if i < half {
-						sc.Stats.HeadRoles[role]++
-					} else {
-						sc.Stats.TailRoles[role]++
-					}
-					if lv.prevRole >= 0 {
-						sc.Stats.Trans[lv.prevRole*6+role]++
-						if role != lv.prevRole {
-							lv.tokenSwitches++
-						}
-					}
-					lv.prevRole = role
+					lv.observeRole(&sc.Stats, i, int(roleLUT[b]))
 				}
-				if i > 0 && b == data[i-1] {
-					lv.repeatAdj++
-				}
-				if i >= 2 && ((i >= 3 && b == data[i-3]) || (b == data[i-2] && (b == '/' || b == '.'))) {
-					lv.periodicAdj++
-				}
+				lv.observeAdjacent(data, i, b)
 				if b >= 0x80 || lv.utf8State != 0 {
 					if b >= 0x80 {
 						lv.longestASCII = max(lv.longestASCII, i-lv.asciiStart)
@@ -2741,13 +2741,7 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 				}
 				mb := morphByteLUT[b]
 				if mb <= 2 {
-					if mb != 0 && lv.prevCase != 0 {
-						lv.alphaAdj++
-						if mb != lv.prevCase {
-							lv.caseFlips++
-						}
-					}
-					lv.prevCase = mb
+					lv.observeCase(mb)
 				} else {
 					lv.prevCase = 0
 					switch mb {

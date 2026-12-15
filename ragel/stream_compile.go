@@ -3605,6 +3605,7 @@ func (b *Builder) compileStreaming(opts ...minirehs.Option) (*Program, error) {
 	if prog.rawACMachine(StreamOptions{}) {
 		prog.rawPairs = newRawPairs(&prog.machines[0].ac)
 	}
+	prog.compilePlain()
 	prog.initC99Fast()
 	return prog, nil
 }
