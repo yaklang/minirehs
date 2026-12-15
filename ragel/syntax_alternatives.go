@@ -115,6 +115,8 @@ type fieldAlternative struct {
 }
 
 type fieldAlternatives struct {
+	suffix *SyntaxState
+	skip   uint32
 	// The three live sets partition enabledMask. Failed decoders keep
 	// their prefix for Finish, but can never accept another input byte.
 	enabledMask, pendingMask, activeMask, failedMask FieldSet
@@ -161,6 +163,9 @@ func (s *SyntaxState) prepareAlternatives() {
 	a.enabledMask = s.opts.FieldAlternatives &^ (1 << s.opts.Field)
 	a.pendingMask, a.activeMask, a.failedMask = a.enabledMask, 0, 0
 	a.sharedPercent = 0
+	if s.opts.SuffixStart != 0 {
+		a.resetSuffix(s.opts)
+	}
 	if s.opts.Field != FieldIdentity {
 		a.raw.reset(s.opts.FieldGrams)
 	}
@@ -171,7 +176,7 @@ func (s *SyntaxState) prepareAlternatives() {
 			f = new(fieldAlternative)
 			a.lanes[mode] = f
 		}
-		f.field.resetDecoder(mode)
+		f.field.resetDecoder(mode, s.opts.MaxFieldEdits)
 	}
 }
 
@@ -250,7 +255,8 @@ func (s *SyntaxState) splitPercent(b byte, declared *fieldLexer) {
 	a.sharedPercent &^= 1 << mode
 	f := a.lanes[mode]
 	parser, profile, view := s.percentSource()
-	f.field.decoder, f.field.view = *l, *view
+	f.field.decoder = *l
+	f.field.view.copyFrom(view)
 	f.field.decoder.mode, f.field.view.Encoding = mode, mode
 	f.fork(mode, parser, profile)
 }
@@ -299,6 +305,9 @@ func (s *SyntaxState) pushAlternatives(b byte, raw *syntaxLexer, declared *field
 }
 
 func (s *SyntaxState) finishAlternatives() {
+	if s.opts.SuffixStart != 0 {
+		s.finishSuffix()
+	}
 	a := s.alternatives
 	p := s.profile
 	if s.opts.Field != FieldIdentity {
@@ -324,7 +333,7 @@ func (s *SyntaxState) finishAlternatives() {
 		mode := FieldEncoding(bits.TrailingZeros8(uint8(modes)))
 		f := a.lanes[mode]
 		_, profile, view := s.percentSource()
-		f.field.view = *view
+		f.field.view.copyFrom(view)
 		f.field.view.Encoding = mode
 		f.profile.snapshot(profile, mode)
 	}
@@ -332,6 +341,12 @@ func (s *SyntaxState) finishAlternatives() {
 
 // Both stream kernels feed committed bytes to the same scheduler.
 func pushFieldBytes[T ~uint8](s *SyntaxState, chunk []T, raw *syntaxLexer, declared *fieldLexer) {
+	if s.opts.SuffixStart != 0 {
+		for _, b := range chunk {
+			s.pushWithSuffix(byte(b), raw, declared)
+		}
+		return
+	}
 	if s.opts.Field != FieldIdentity {
 		for _, b := range chunk {
 			s.pushAlternatives(byte(b), raw, declared)

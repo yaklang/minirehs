@@ -138,6 +138,7 @@ func (s *SyntaxState) prepareObservers(opts SyntaxOptions) {
 	opts.FieldProfile = false
 	opts.FieldGrams = false
 	opts.FieldAlternatives = 0
+	opts.SuffixStart = 0
 	opts.Footprint = false
 	s.inner.child.opts = opts
 }

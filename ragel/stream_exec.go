@@ -2572,7 +2572,12 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 			lv.rawTrimAcc.step(i, b)
 			if i < int(sc.rawTrack.lexer.limit) {
 				if sc.rawTrack.fieldLex.profile == alternativeProfile {
-					sc.rawTrack.grammar.pushAlternatives(b, &sc.rawTrack.lexer, &sc.rawTrack.fieldLex)
+					g := sc.rawTrack.grammar
+					if g.opts.SuffixStart != 0 {
+						g.pushWithSuffix(b, &sc.rawTrack.lexer, &sc.rawTrack.fieldLex)
+					} else {
+						g.pushAlternatives(b, &sc.rawTrack.lexer, &sc.rawTrack.fieldLex)
+					}
 				} else {
 					if sc.rawTrack.fieldLex.mode != FieldIdentity {
 						sc.rawTrack.fieldLex.push(b, uint32(i), &sc.rawTrack.lexer, sc.rawTrack.grammar)

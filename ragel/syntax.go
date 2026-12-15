@@ -73,6 +73,15 @@ type SyntaxOptions struct {
 	// bounded grid. It does not enable any additional grammar.
 	Footprint                     bool
 	MaxBytes, MaxTokens, MaxDepth int
+	// MaxFieldEdits bounds source mapping runs per decoder, not the
+	// number of substitutions. Zero uses MaxSyntaxEdits. Larger budgets
+	// allocate storage on demand and reuse it on Reset.
+	MaxFieldEdits int
+	// SuffixStart also observes this raw byte offset through the end
+	// of the field with independent grammar and decoder state. A positive
+	// offset requires Languages and FieldAlternatives and must precede
+	// MaxBytes. Zero disables the observer. See SuffixView.
+	SuffixStart int
 }
 
 const (
@@ -85,7 +94,7 @@ const (
 var errSyntaxLimits = errors.New("ragel: invalid syntax languages or budget")
 
 func (o SyntaxOptions) limits() (SyntaxOptions, error) {
-	if o.FieldAlternatives&^AllFieldEncodings != 0 {
+	if o.FieldAlternatives&^AllFieldEncodings != 0 || o.MaxFieldEdits < 0 || o.MaxFieldEdits > MaxFieldEditRuns {
 		return SyntaxOptions{}, errSyntaxLimits
 	}
 	if o.FieldAlternatives != 0 || o.FieldGrams {
@@ -107,6 +116,9 @@ func (o SyntaxOptions) limits() (SyntaxOptions, error) {
 	}
 	if o.MaxBytes == 0 {
 		o.MaxBytes = 8192
+	}
+	if o.SuffixStart < 0 || o.SuffixStart > 0 && (o.Languages == 0 || o.FieldAlternatives == 0 || o.SuffixStart >= o.MaxBytes) {
+		return SyntaxOptions{}, errSyntaxLimits
 	}
 	if o.MaxTokens == 0 {
 		o.MaxTokens = 1024
