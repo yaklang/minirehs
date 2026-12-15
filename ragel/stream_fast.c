@@ -2531,6 +2531,7 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
     if (mode == STREAM_STRUCTURAL) {
         cgo->token_count = 0;
         cgo->field_count = 0;
+        cgo->syntax_yield = 0;
     }
     for (; i < scan_limit; i++) {
         // Yield before any speculative lexical action. Go drains these
@@ -2538,7 +2539,10 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
         // A single committed input byte may complete one UTF-8 scalar.
         if (mode == STREAM_STRUCTURAL &&
             (cgo->token_count > RAGEL_SYNTAX_BATCH - (tf->field_lex.mode ? 6u : 2u) ||
-             cgo->field_count > RAGEL_FIELD_BATCH - 4u)) break;
+             cgo->field_count > RAGEL_FIELD_BATCH - 4u)) {
+            cgo->syntax_yield = 1;
+            break;
+        }
         uint8_t b = data[i];
 
         // 1. Speculative 4-trie precheck
@@ -2667,17 +2671,13 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
         }
 
         if (mode == STREAM_STRUCTURAL && (uint32_t)i < tf->lexer.limit) {
-            if (tf->field_lex.profile == RAGEL_FIELD_ALTERNATIVES) {
-                /* The shared Go lexer must see each committed byte before
-                 * the first differing decoder forks its unfinished token. */
-                cgo->field_bytes[cgo->field_count++] = b;
-            } else {
-                if (tf->field_lex.mode) syntax_field_push(tf, b, (uint32_t)i, cgo);
+            if (tf->field_lex.mode) {
+                syntax_field_push(tf, b, (uint32_t)i, cgo);
                 if (tf->field_lex.profile && !tf->field_lex.state)
                     cgo->field_bytes[cgo->field_count++] = b;
-                if (!tf->field_lex.only || !tf->field_lex.state)
-                    syntax_push(&tf->lexer, b, (uint32_t)i, 0, cgo);
             }
+            if (!tf->field_lex.only || !tf->field_lex.state)
+                syntax_push(&tf->lexer, b, (uint32_t)i, 0, cgo);
         }
         if ((mode == STREAM_LAYOUT || general) && tf->layout.limit)
             layout_push(&tf->layout, i, b);
@@ -2873,7 +2873,10 @@ int32_t ragel_scan_raw_fast(
 ) {
     const ragel_c_scan_state *st = &cgo->st;
 #define SCAN(mode) ragel_scan_core(mode, prog, role_lut, data, cgo, tf, sf, roles48, chain_i32, chain_u16, chain_u8, norm_buf, norm_span)
-    if (tf->lexer.limit) return SCAN(STREAM_STRUCTURAL);
+    // Alternative decoders share a Go lexer. The committed range is
+    // already in data, so they require neither native lexer nor queue.
+    if (tf->lexer.limit && tf->field_lex.profile != RAGEL_FIELD_ALTERNATIVES)
+        return SCAN(STREAM_STRUCTURAL);
     if (!prog->ac_use32) {
         if (st->track_only) {
             if (tf->layout.limit) return SCAN(STREAM_GENERAL);

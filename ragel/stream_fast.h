@@ -625,7 +625,8 @@ typedef struct {
     ragel_c_starter_evt scratch_evts[RAGEL_MAX_STARTER_EVENTS];
     ragel_c_syntax_token tokens[RAGEL_SYNTAX_BATCH];
     uint32_t token_count;
-    uint32_t field_count;
+    uint16_t field_count;
+    uint8_t syntax_yield;
     uint8_t field_bytes[RAGEL_FIELD_BATCH];
 } ragel_c_cgo_scratch;
 

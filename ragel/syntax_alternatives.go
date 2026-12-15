@@ -10,7 +10,7 @@ type FieldSet uint8
 const AllFieldEncodings FieldSet = (1 << (FieldHTMLReferences + 1)) - 2
 
 // alternativeProfile matches RAGEL_FIELD_ALTERNATIVES. In this mode the
-// C kernel returns committed raw bytes instead of batching syntax tokens.
+// C kernel reports the committed range instead of batching syntax tokens.
 // The same lexer in Go handles the raw and all requested interpretations.
 const alternativeProfile = 2
 
@@ -340,16 +340,16 @@ func (s *SyntaxState) finishAlternatives() {
 }
 
 // Both stream kernels feed committed bytes to the same scheduler.
-func pushFieldBytes[T ~uint8](s *SyntaxState, chunk []T, raw *syntaxLexer, declared *fieldLexer) {
+func pushFieldBytes(s *SyntaxState, chunk []byte, raw *syntaxLexer, declared *fieldLexer) {
 	if s.opts.SuffixStart != 0 {
 		for _, b := range chunk {
-			s.pushWithSuffix(byte(b), raw, declared)
+			s.pushWithSuffix(b, raw, declared)
 		}
 		return
 	}
 	if s.opts.Field != FieldIdentity {
 		for _, b := range chunk {
-			s.pushAlternatives(byte(b), raw, declared)
+			s.pushAlternatives(b, raw, declared)
 		}
 		return
 	}
@@ -357,8 +357,7 @@ func pushFieldBytes[T ~uint8](s *SyntaxState, chunk []T, raw *syntaxLexer, decla
 	// While every surviving decoder shares the original prefix, only
 	// the raw observer consumes ordinary bytes. A trigger forks before the
 	// byte is consumed. An active decoder must see every subsequent byte.
-	for _, x := range chunk {
-		b := byte(x)
+	for _, b := range chunk {
 		if a.activeMask|a.pendingMask&fieldTriggers[b] != 0 {
 			s.pushAlternatives(b, raw, nil)
 			continue

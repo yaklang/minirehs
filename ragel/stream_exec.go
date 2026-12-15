@@ -2334,13 +2334,16 @@ func (p *Program) stepTrackSlice(sc *Scratch, tr *trackRuntime, trackKind TrackK
 		if useC99 && cur >= skipUntil && limit-cur >= c99MinChunk &&
 			tr.curMachine == MachineMain && len(tr.runners) <= 128 &&
 			tr.activeDFAMask == 0 && tr.activeSubMask == 0 {
-			newCur := p.runC99TrackFast(trackBuf, cur, limit, sc, tr)
+			newCur, syntaxYield := p.runC99TrackFast(trackBuf, cur, limit, sc, tr)
 			if newCur == cur {
 				skipUntil = cur + 1
 			} else if newCur > cur {
 				cur = newCur
 				if cur >= limit {
 					break
+				}
+				if syntaxYield && tr.grammar.reduce == nil {
+					continue
 				}
 			}
 		}
@@ -2387,6 +2390,7 @@ type scanLoopVars struct {
 	needQB         bool
 	useC99         bool
 	batchStarted   bool
+	syntaxYield    bool
 }
 
 func (p *Program) prepareScanStream(data []byte, initCtx ContextFlag, opts StreamOptions, sc *Scratch, lv *scanLoopVars, forceC99 bool, mode regionMode) {
@@ -2502,9 +2506,11 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 	freq := &sc.rawFreq
 	roleLUT := opts.RoleLUT
 
+	resumeBatch := lv.syntaxYield
 	if startI > 0 && startI < n && lv.useC99 && opts.EnableInlineDecode {
 		normOut := p.c99NormOut(sc)
 		if lv.decTrackCur+1024 <= normOut-decLookaheadLag {
+			resumeBatch = true
 			sc.Stats.HasDecoded = true
 			sc.statsDirtyNorm = true
 			if !lv.decTrackReady {
@@ -2524,10 +2530,10 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 		needQuoteBracket := lv.needQB
 		useC99 := lv.useC99
 		c99SkipUntil := startI
-		// A partial batch has already attempted this position. Let Go
-		// handle the first uncommitted byte before resuming the kernel.
-		// A syntax queue can yield solely to flush committed events.
-		if lv.batchStarted && sc.rawTrack.lexer.limit == 0 {
+		// A batch may have stopped for a Go action, even at position
+		// zero. Retry only a drained queue, a decoded-track handoff
+		// or a user reducer's bounded callback batch.
+		if lv.batchStarted && !resumeBatch && (sc.rawTrack.lexer.limit == 0 || sc.rawTrack.grammar.reduce == nil) {
 			c99SkipUntil++
 		}
 		cm := &p.machines[sc.rawTrack.curMachine]
@@ -2560,6 +2566,13 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 							i = newI - 1
 							continue
 						}
+					}
+					// Queue pressure is checked before preflight. Only after
+					// progress may we retry that position natively. A trie,
+					// runner, starter or AC action needs the Go byte below.
+					if lv.syntaxYield && sc.rawTrack.grammar.reduce == nil {
+						i = newI - 1
+						continue
 					}
 					i = newI
 					if i >= n {
@@ -3115,7 +3128,7 @@ func (p *Program) scanStreamBatch(inputs [][]byte, initCtx ContextFlag, opts Str
 		for k := 0; k < bCount; k++ {
 			sc := bSc[k]
 			lv := &bLV[k]
-			newI := p.unmarshalC99RawOut(sc, 0, opts, lv, bProdM[k])
+			newI := p.unmarshalC99RawOut(bData[k], sc, 0, opts, lv, bProdM[k])
 			lv.batchStarted = true
 			p.finishRawAndDecodeStage(bData[k], newI, initCtx, opts, sc, lv)
 			if opts.EnableInlineDecode && sc.Stats.HasDecoded && lv.decTrackCur < sc.Stats.NormLen &&

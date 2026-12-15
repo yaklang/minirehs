@@ -3,6 +3,7 @@ package ragel
 import (
 	"bytes"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 	"unsafe"
@@ -624,4 +625,118 @@ func FuzzAlternativeViews(f *testing.F) {
 			verifyAlternate(t, got, want)
 		}
 	})
+}
+
+// Exercise both a batch handoff and subsequent scalar resumptions. "AS"
+// forces a Go action, including immediately after an event queue flush.
+func TestCommittedSyntaxRanges(t *testing.T) {
+	p := syntaxProgram(t)
+	defer p.Close()
+	ref := p.PureGoView()
+	var inputs [8][]byte
+	var batch [8]*Scratch
+	var roles [256]uint8
+	opts := StreamOptions{CollectMorphology: true, RoleLUT: &roles, EnableSyntaxWindow: true,
+		EnableSketch12: true, EnableInlineDecode: true, EnableBase64Peek: true}
+	limits := [...]int{124, 125, 126, 250, 251, 1024, 1039, 4096}
+	for i, n := range limits {
+		inputs[i] = []byte(strings.Repeat("x", n-2) + "AS%20x+" + strings.Repeat("a,b:(x)%20AS&#x2345;", 128))
+		sc, err := p.NewScratch()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sc.Close()
+		batch[i] = sc
+	}
+	want, err := ref.NewScratch()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer want.Close()
+	for _, alt := range []bool{true, false, true} {
+		var plans [8]SyntaxOptions
+		for i, n := range limits {
+			o := alternateTestOptions()
+			o.MaxBytes, o.FieldGrams, o.Field = n, true, FieldEncoding(i%7)
+			if alt {
+				o.SuffixStart = min(n-1, 125)
+			} else {
+				o.FieldAlternatives = 0
+			}
+			plans[i] = o
+			if err := batch[i].SetSyntax(o); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := p.ScanStreamBatch(inputs[:], 0, opts, batch[:]); err != nil {
+			t.Fatal(err)
+		}
+		for i, sc := range batch {
+			if err := want.SetSyntax(plans[i]); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := ref.ScanStream(inputs[i], 0, opts, want); err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(sc.Stats, want.Stats) || !bytes.Equal(sc.NormBytes(), want.NormBytes()) ||
+				!reflect.DeepEqual(sc.TrackSyntax(TrackDecoded), want.TrackSyntax(TrackDecoded)) ||
+				sc.TrackSlot(TrackRaw, 0) != want.TrackSlot(TrackRaw, 0) {
+				t.Fatalf("scan changed in lane %d, alternatives=%t", i, alt)
+			}
+			for mode := FieldIdentity; mode <= FieldHTMLReferences; mode++ {
+				if !alt && mode != plans[i].Field {
+					continue
+				}
+				x, ok := sc.FieldView(mode)
+				y, valid := want.FieldView(mode)
+				if !ok || !valid {
+					t.Fatal("missing view", i, mode)
+				}
+				verifyAlternate(t, x, y)
+				if alt {
+					x, start, ok := sc.SuffixView(mode)
+					y, offset, valid := want.SuffixView(mode)
+					if !ok || !valid || start != offset {
+						t.Fatal("missing suffix", i, mode)
+					}
+					verifyAlternate(t, x, y)
+				}
+			}
+		}
+	}
+}
+
+func BenchmarkAlternativeBatch(b *testing.B) {
+	p := syntaxProgram(b)
+	defer p.Close()
+	var batch [8]*Scratch
+	var inputs [8][]byte
+	for i := range batch {
+		sc, err := p.NewScratch()
+		if err != nil {
+			b.Fatal(err)
+		}
+		defer sc.Close()
+		if err := sc.SetSyntax(SyntaxOptions{Languages: SyntaxAll, FieldAlternatives: AllFieldEncodings, FieldGrams: true}); err != nil {
+			b.Fatal(err)
+		}
+		batch[i] = sc
+		inputs[i] = bytes.Repeat([]byte("blue sky and sun"), 64)
+	}
+	opts := StreamOptions{EnableSketch12: true, EnableInlineDecode: true, CollectMorphology: true}
+	run := func() {
+		if err := p.ScanStreamBatch(inputs[:], 0, opts, batch[:]); err != nil {
+			b.Fatal(err)
+		}
+	}
+	run()
+	b.SetBytes(int64(len(inputs) * len(inputs[0])))
+	b.ReportAllocs()
+	b.ResetTimer()
+	before := runtime.NumCgoCall()
+	for i := 0; i < b.N; i++ {
+		run()
+	}
+	b.StopTimer()
+	b.ReportMetric(float64(runtime.NumCgoCall()-before)/float64(b.N), "cgo/batch")
 }

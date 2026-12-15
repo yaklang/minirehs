@@ -959,17 +959,29 @@ func marshalTrackAutomatonOut(st *C.ragel_c_scan_state, tr *trackRuntime, prePro
 	}
 }
 
+// Only native field decoders need a separate output buffer. Raw bytes
+// remain borrowed from this scan, clipped to both commit and syntax limits.
+func (tr *trackRuntime) consumeRawSyntax(sc *Scratch, data []byte, start, end int) bool {
+	if tr.fieldLex.profile == alternativeProfile {
+		if stop := min(end, int(tr.lexer.limit)); start < stop {
+			pushFieldBytes(tr.grammar, data[start:stop], &tr.lexer, &tr.fieldLex)
+		}
+		return false // This mode never enters the native lexer.
+	}
+	if tr.fieldLex.profile != 0 && tr.fieldLex.mode == FieldIdentity {
+		for i, stop := start, min(end, int(tr.lexer.limit)); i < stop; i++ {
+			tr.grammar.profile.push(data[i])
+		}
+	}
+	tr.consumeSyntax(sc)
+	return sc.cgo.raw.syntax_yield != 0
+}
+
 func (tr *trackRuntime) consumeSyntax(sc *Scratch) {
 	b := &sc.cgo.raw
-	if tr.fieldLex.profile != 0 && b.field_count != 0 {
-		// Bytes have already been committed by the native decoder. Fold
-		// them into the same bounded accumulator as Go action bytes.
-		if tr.fieldLex.profile == alternativeProfile {
-			pushFieldBytes(tr.grammar, b.field_bytes[:b.field_count], &tr.lexer, &tr.fieldLex)
-		} else {
-			for _, x := range b.field_bytes[:b.field_count] {
-				tr.grammar.profile.push(byte(x))
-			}
+	if b.field_count != 0 {
+		for _, x := range b.field_bytes[:b.field_count] {
+			tr.grammar.profile.push(byte(x))
 		}
 		clear(b.field_bytes[:b.field_count])
 		b.field_count = 0
@@ -990,9 +1002,9 @@ func (tr *trackRuntime) consumeSyntax(sc *Scratch) {
 	}
 }
 
-func (p *Program) runC99TrackFast(trackBuf []byte, cur, limit int, sc *Scratch, tr *trackRuntime) int {
+func (p *Program) runC99TrackFast(trackBuf []byte, cur, limit int, sc *Scratch, tr *trackRuntime) (int, bool) {
 	if limit <= cur || len(trackBuf) == 0 {
-		return cur
+		return cur, false
 	}
 	st := &sc.cgo.raw.st
 	st.pos = C.int32_t(cur)
@@ -1026,10 +1038,10 @@ func (p *Program) runC99TrackFast(trackBuf []byte, cur, limit int, sc *Scratch, 
 		tr.consumeSyntax(sc)
 	}
 	if newCur == cur {
-		return cur
+		return cur, false
 	}
 	marshalTrackAutomatonOut(st, tr, preProdMask)
-	return newCur
+	return newCur, tr.lexer.limit != 0 && sc.cgo.raw.syntax_yield != 0
 }
 
 const is64BitInt = unsafe.Sizeof(int(0)) == 8
@@ -1039,6 +1051,13 @@ func (p *Program) marshalC99RawIn(sc *Scratch, startI int, opts StreamOptions, l
 	st := &sc.cgo.raw.st
 	st.pos = C.int32_t(startI)
 	st.scan_limit = C.int32_t(lv.n)
+	// Preserve callback interleaving across tracks for user reducers.
+	// The former field queue yielded after 125 committed raw bytes.
+	const callbackBatch = C.RAGEL_FIELD_BATCH - 3
+	if tr.fieldLex.profile != 0 && int(tr.lexer.limit)-startI >= callbackBatch && tr.grammar.reduce != nil &&
+		(tr.fieldLex.profile == alternativeProfile || tr.fieldLex.mode == FieldIdentity) {
+		st.scan_limit = C.int32_t(min(lv.n, startI+callbackBatch))
+	}
 	st.n = C.int32_t(lv.n)
 	st.half = C.int32_t(lv.half)
 	st.dec_limit = C.int32_t(lv.decLimit)
@@ -1134,12 +1153,12 @@ func (p *Program) marshalC99RawIn(sc *Scratch, startI int, opts StreamOptions, l
 	return marshalTrackAutomatonIn(st, tr)
 }
 
-func (p *Program) unmarshalC99RawOut(sc *Scratch, startI int, opts StreamOptions, lv *scanLoopVars, preProdMask uint64) int {
-	if sc.rawTrack.lexer.limit != 0 {
-		sc.rawTrack.consumeSyntax(sc)
-	}
+func (p *Program) unmarshalC99RawOut(data []byte, sc *Scratch, startI int, opts StreamOptions, lv *scanLoopVars, preProdMask uint64) int {
 	st := &sc.cgo.raw.st
 	newI := int(st.pos)
+	if tr := &sc.rawTrack; tr.lexer.limit != 0 {
+		lv.syntaxYield = tr.consumeRawSyntax(sc, data, startI, newI)
+	}
 	if newI == startI {
 		return startI
 	}
@@ -1271,7 +1290,7 @@ func (p *Program) runC99RawFast(data []byte, i int, opts StreamOptions, sc *Scra
 		rolePtr,
 		dP, cgoP, tfP, sfP, rP, ciP, cuP, cbP, nbP, nsP,
 	)
-	return p.unmarshalC99RawOut(sc, i, opts, lv, preProdMask)
+	return p.unmarshalC99RawOut(data, sc, i, opts, lv, preProdMask)
 }
 
 func (p *Program) runC99Batch8Fast(bData [][]byte, bSc []*Scratch, bLV []scanLoopVars, _ []uint64, opts StreamOptions) {
@@ -1336,7 +1355,7 @@ func (p *Program) runC99TrackBatch8Fast(bSc []*Scratch, bLV []scanLoopVars, decI
 		idx := decIdx[0]
 		sc := bSc[idx]
 		normView := sc.normBuf[:sc.Stats.NormLen]
-		bLV[idx].decTrackCur = p.runC99TrackFast(normView, bLV[idx].decTrackCur, sc.Stats.NormLen, sc, &sc.decTrack)
+		bLV[idx].decTrackCur, _ = p.runC99TrackFast(normView, bLV[idx].decTrackCur, sc.Stats.NormLen, sc, &sc.decTrack)
 		return
 	}
 	var (
