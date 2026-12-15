@@ -37,12 +37,16 @@ func TestMorphologyAcrossHandoffs(t *testing.T) {
 		[]byte("文π\xfe\xf0\x9f\x98\x80Aa%25%32%30"),
 		[]byte("\x00\xff\x00aAaAa\x00\x00\x00\x80../////"),
 	}
-	for _, syntax := range []bool{false, true} {
-		opt := StreamOptions{
-			CollectMorphology: true, RoleLUT: &lut, EnableWindowEntropy: true,
-			EnableSyntaxWindow: syntax, EnableSketch12: true, EnableInlineDecode: true,
-			EnableBase64Peek: true, SkipLegacyMaterialize: true,
-		}
+	full := StreamOptions{
+		CollectMorphology: true, RoleLUT: &lut, EnableWindowEntropy: true,
+		EnableSketch12: true, EnableInlineDecode: true,
+		EnableBase64Peek: true, SkipLegacyMaterialize: true,
+	}
+	syntax, clean, triage := full, full, full
+	syntax.EnableSyntaxWindow = true
+	clean.EnableInlineDecode, clean.EnableBase64Peek = false, false
+	triage.RoleLUT, triage.EnableSketch12 = nil, false
+	for mode, opt := range []StreamOptions{full, syntax, clean, triage} {
 		for k, patt := range cases {
 			line := bytes.Repeat(patt, 256/len(patt)+1)
 			for i := 0; i <= 200; i++ {
@@ -64,7 +68,7 @@ func TestMorphologyAcrossHandoffs(t *testing.T) {
 					!bytes.Equal(a.B64Bytes(), b.B64Bytes()) ||
 					math.Float64bits(a.Stats.MinWinEntropy) != math.Float64bits(b.Stats.MinWinEntropy) ||
 					math.Float64bits(a.Stats.MaxWinEntropy) != math.Float64bits(b.Stats.MaxWinEntropy) {
-					t.Fatalf("syntax=%t pattern=%d handoff=%d\nnative %+v\nscalar %+v", syntax, k, i, a.Stats, b.Stats)
+					t.Fatalf("mode=%d pattern=%d handoff=%d\nnative %+v\nscalar %+v", mode, k, i, a.Stats, b.Stats)
 				}
 			}
 		}

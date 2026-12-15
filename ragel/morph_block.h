@@ -243,7 +243,16 @@ static RAGEL_NOINLINE void ragel_morph_chunk(
     if (full) {
         for (unsigned j = 0; j < full; j += RAGEL_RAW_WIDTH)
             ragel_morph_events(p, st, d + j, pos + (int32_t)j);
-        ragel_morph_bins(st, freq, roles, lut, d, pos, (int32_t)full, syntax);
+        if (lut) {
+            ragel_morph_bins(st, freq, roles, lut, d, pos, (int32_t)full, syntax);
+        } else {
+            // Triage has no role alphabet or syntax window.
+            for (unsigned j = 0; j < full; ++j) {
+                uint8_t b = d[j];
+                freq[b]++;
+                st->raw_byte_mask[b >> 6] |= UINT64_C(1) << (b & 63);
+            }
+        }
     }
     if (full != n) {
         uint32_t history = 0x04020100u;
@@ -252,7 +261,7 @@ static RAGEL_NOINLINE void ragel_morph_chunk(
                 history = (history << 9) | d[(int32_t)full - j];
         }
         for (unsigned j = full; j < n; ++j)
-            history = ragel_observe_byte(st, d[j], pos + (int32_t)j, history, freq, lut, roles, 1, 1, 0, syntax);
+            history = ragel_observe_byte(st, d[j], pos + (int32_t)j, history, freq, lut, roles, 1, lut != NULL, 0, syntax);
     }
 }
 #endif

@@ -2455,7 +2455,10 @@ static inline void syntax_field_push(ragel_c_track_fixed *tf, uint8_t b, uint32_
 
 // Constants keep the hot variants branch free without duplicating the
 // transition logic or exposing a different C ABI to Go.
-enum ragel_stream_mode { STREAM_GENERAL, STREAM_FULL, STREAM_PAYLOAD, STREAM_TRACK, STREAM_CONTENT, STREAM_LAYOUT, STREAM_STRUCTURAL };
+enum ragel_stream_mode {
+    STREAM_GENERAL, STREAM_FULL, STREAM_PAYLOAD, STREAM_TRACK, STREAM_CONTENT,
+    STREAM_LAYOUT, STREAM_STRUCTURAL, STREAM_CLEAN, STREAM_TRIAGE
+};
 
 static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
     enum ragel_stream_mode mode,
@@ -2530,12 +2533,16 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
     const uint8_t track_only = mode == STREAM_TRACK || (general && st->track_only);
     const uint8_t full = mode == STREAM_FULL || mode == STREAM_PAYLOAD || mode == STREAM_CONTENT || mode == STREAM_LAYOUT;
     const uint8_t content = mode == STREAM_CONTENT || (general && !track_only && sf->content.enabled);
-    const uint8_t collect_morph = full || (st->collect_morph);
-    const uint8_t has_role_lut = full || (st->has_role_lut && (role_lut != NULL));
+    const uint8_t clean = mode == STREAM_CLEAN;  // roles + sketch, no decoding
+    const uint8_t triage = mode == STREAM_TRIAGE; // decoding, no roles or sketch
+    const uint8_t collect_morph = full || clean || triage || st->collect_morph;
+    const uint8_t has_role_lut = full || clean || (general && st->has_role_lut && role_lut);
     const uint8_t need_qb = st->need_quote_bracket;
-    const uint8_t enable_sk = full || (st->enable_sketch12);
-    const uint8_t enable_b64 = full || (st->enable_b64);
-    const uint8_t enable_dec = full || (st->enable_inline_decode && (norm_buf != NULL));
+    const uint8_t enable_sk = full || clean || (general && st->enable_sketch12);
+    const uint8_t enable_b64 = full || triage || (general && st->enable_b64);
+    const uint8_t enable_dec = full || triage || (general && st->enable_inline_decode && norm_buf);
+    const uint8_t syntax = mode == STREAM_FULL ||
+        ((general || mode == STREAM_CONTENT || mode == STREAM_LAYOUT) && st->enable_syntax);
 
     const uint8_t ac_use32 = general && prog->ac_use32;
     const uint8_t ac_shift = prog->ac_alpha_shift;
@@ -2551,15 +2558,14 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
 
     // Batch committed sketch bytes locally. The decoder, lexer and rule
     // callbacks may yield at any byte, including a partial block.
-    // Only the two fixed full modes have every required counter. No
-    // predicate or decoder in the native loop reads these statistics.
+    // No predicate or decoder in the native loop reads these statistics.
     // Fold committed bytes before any callback and at the end of input.
     enum { chunk_size = 64 };
     uint8_t committed[3 + chunk_size];
     uint8_t *sketch_bytes = committed + 3;
     unsigned buffered = 0;
 #ifdef RAGEL_BLOCK_STATS
-    int block_stats = mode == STREAM_PAYLOAD || mode == STREAM_FULL;
+    int block_stats = mode == STREAM_PAYLOAD || mode == STREAM_FULL || clean || triage;
 #ifdef RAGEL_RAW_AVX2
     block_stats = block_stats && prog->vector_stats;
 #endif
@@ -2740,7 +2746,7 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
 
         if (!block_stats) {
             history = ragel_observe_byte(st, b, i, history, freq256, role_lut, roles48,
-                collect_morph, has_role_lut, need_qb, mode == STREAM_FULL || (mode != STREAM_PAYLOAD && st->enable_syntax));
+                collect_morph, has_role_lut, need_qb, syntax);
         }
 
         // Window 24-byte entropy
@@ -2761,18 +2767,18 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
             st->next_win_end += st->win_step;
         }
 
-        // 12-d raw sketch
-        if (enable_sk) {
+        // Raw sketch and/or independent morphology on committed bytes.
+        if (enable_sk || block_stats) {
             sketch_bytes[buffered++] = b;
             if (RAGEL_UNLIKELY(buffered == chunk_size)) {
 #ifdef RAGEL_BLOCK_STATS
                 if (block_stats) {
-                    ragel_morph_chunk(prog, st, freq256, roles48, role_lut, sketch_bytes,
-                                      i + 1 - chunk_size, buffered, mode == STREAM_FULL);
+                    ragel_morph_chunk(prog, st, freq256, roles48, triage ? NULL : role_lut, sketch_bytes,
+                                      i + 1 - chunk_size, buffered, syntax);
                     memcpy(committed, committed + chunk_size, 3);
                 }
 #endif
-                ragel_sketch_block(&st->sketch, sketch_bytes, buffered);
+                if (enable_sk) ragel_sketch_block(&st->sketch, sketch_bytes, buffered);
                 buffered = 0;
             }
         }
@@ -2827,10 +2833,10 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
     if (buffered) {
 #ifdef RAGEL_BLOCK_STATS
         if (block_stats)
-            ragel_morph_chunk(prog, st, freq256, roles48, role_lut, sketch_bytes,
-                              i - (int32_t)buffered, buffered, mode == STREAM_FULL);
+            ragel_morph_chunk(prog, st, freq256, roles48, triage ? NULL : role_lut, sketch_bytes,
+                              i - (int32_t)buffered, buffered, syntax);
 #endif
-        ragel_sketch_block(&st->sketch, sketch_bytes, buffered);
+        if (enable_sk) ragel_sketch_block(&st->sketch, sketch_bytes, buffered);
     }
     if (!track_only && enable_dec && i == n) {
         ragel_sd_finish(sd, st, enable_sk, norm_buf, norm_raw_from, norm_raw_to);
@@ -2871,6 +2877,8 @@ DEFINE_SCAN(STREAM_GENERAL)
 DEFINE_SCAN(STREAM_LAYOUT)
 DEFINE_SCAN(STREAM_CONTENT)
 DEFINE_SCAN(STREAM_STRUCTURAL)
+DEFINE_SCAN(STREAM_CLEAN)
+DEFINE_SCAN(STREAM_TRIAGE)
 #undef DEFINE_SCAN
 
 int32_t ragel_scan_raw_fast(SCAN_PARAMS) {
@@ -2894,6 +2902,14 @@ int32_t ragel_scan_raw_fast(SCAN_PARAMS) {
             if (sf->content.enabled) return SCAN(STREAM_CONTENT);
             if (st->enable_syntax) return SCAN(STREAM_FULL);
             return SCAN(STREAM_PAYLOAD);
+        }
+        if (st->collect_morph && !tf->layout.limit && !sf->content.enabled && !st->enable_syntax) {
+            if (st->has_role_lut && role_lut && st->enable_sketch12 &&
+                !st->enable_b64 && !st->enable_inline_decode)
+                return SCAN(STREAM_CLEAN);
+            if (!st->has_role_lut && !st->enable_sketch12 &&
+                st->enable_b64 && st->enable_inline_decode && norm_buf)
+                return SCAN(STREAM_TRIAGE);
         }
     }
     return SCAN(STREAM_GENERAL);
