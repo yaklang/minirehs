@@ -49,3 +49,53 @@ func TestStableQueueMatchesStagedDecode(t *testing.T) {
 		}
 	}
 }
+
+func TestReuseDecodeQueuesAcrossEngines(t *testing.T) {
+	p := syntaxProgram(t)
+	defer p.Close()
+	pure := p.PureGoView()
+	shared, err := p.NewScratch()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer shared.Close()
+	opts := StreamOptions{EnableInlineDecode: true, EnableSketch12: true, CollectMorphology: true, MaxDecodeBytes: 65537}
+	for i, text := range []string{
+		strings.Repeat("AS%2541%2520", 480),
+		"%42",
+		strings.Repeat("ab%2543AS", 360),
+		strings.Repeat("x%2b%41%20", 880),
+		"blue%41",
+		strings.Repeat("xy%41AS", 9200),
+		"%252541",
+		strings.Repeat("AS%20", 777),
+	} {
+		raw := []byte(text)
+		engine := p
+		if i == 2 || i == 5 {
+			engine = pure
+		}
+		ref, err := engine.NewScratch()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, sc := range []*Scratch{shared, ref} {
+			if _, err := engine.ScanStream(raw, 0, opts, sc); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if !reflect.DeepEqual(shared.Stats, ref.Stats) || !reflect.DeepEqual(shared.NormBytes(), ref.NormBytes()) {
+			t.Fatalf("stale decoder data at step %d", i)
+		}
+		for j := range ref.NormBytes() {
+			x, y := ref.NormRawRange(j, j+1)
+			a, b := shared.NormRawRange(j, j+1)
+			if x != a || y != b {
+				t.Fatalf("stale mapping at step %d byte %d", i, j)
+			}
+		}
+		if err := ref.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}

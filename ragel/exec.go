@@ -109,8 +109,7 @@ func (p *Program) NewScratch() (*Scratch, error) {
 	sc.rawTrack.init(nc, ns, p)
 	sc.decTrack.init(nc, ns, p)
 	sc.b64Track.init(nc, ns, p)
-	sc.sd.q1.ensure(decodeStageBufCap)
-	sc.sd.q2.ensure(decodeStageBufCap)
+	sc.initDecodeQueues()
 	// Pre-bind method value once so p.db.Scan never escapes a per-call closure!
 	sc.onMatch = sc.collectMatch
 	return sc, nil
