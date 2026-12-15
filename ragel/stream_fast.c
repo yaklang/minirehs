@@ -338,10 +338,31 @@ int ragel_c_prog_set_chains(
     return 0;
 }
 
+// Program-local properties are populated after the AC alphabet and
+// shared read-only by all modes. Keep both decoder lead bits: after a
+// fork even a continuation or a plus can require the full step.
+enum {
+    BYTE_AC_SHIFT = 8,
+    BYTE_LEAD_SHIFT = 16,
+    BYTE_B64 = 1u << 18,
+    BYTE_TRIM = 1u << 19,
+    BYTE_LINE = 1u << 20,
+    BYTE_SPACE = 1u << 21,
+    BYTE_PLUS = 1u << 22,
+    BYTE_JWT = 1u << 23,
+    BYTE_PROD_SHIFT = 24
+};
+
 void ragel_c_prog_set_starters(ragel_c_prog *p, const uint64_t *accept1, const uint8_t *first, const uint8_t *second) {
     if (!p) return;
     memcpy(p->starter_accept1_mask, accept1, sizeof(p->starter_accept1_mask));
-    memcpy(p->starter_first, first, sizeof(p->starter_first));
+    for (unsigned b = 0; b < 256; ++b) {
+        p->byte_props[b] = first[b] | ((uint32_t)p->ac_alpha_map[b] << BYTE_AC_SHIFT) |
+            ((uint32_t)ragel_sd_lead[b] << BYTE_LEAD_SHIFT) |
+            (ragel_b64_body_lut[b] ? BYTE_B64 : 0) | (ragel_trim_ws_lut[b] ? BYTE_TRIM : 0) |
+            ((b == '\r' || b == '\n') ? BYTE_LINE : 0) | (b == ' ' ? BYTE_SPACE : 0) |
+            (b == '+' ? BYTE_PLUS : 0) | (b == 'e' ? BYTE_JWT : 0);
+    }
     memcpy(p->starter_second, second, sizeof(p->starter_second));
 }
 
@@ -493,6 +514,10 @@ int ragel_c_prog_add_prod(
     pr->alpha_shift = shift;
     pr->dead_state = dead_state;
     memcpy(pr->alpha_map, alpha_map, 256);
+    if (p->num_prods == 2) {
+        for (unsigned b = 0; b < 256; ++b)
+            p->byte_props[b] |= (uint32_t)alpha_map[b] << BYTE_PROD_SHIFT;
+    }
     return 0;
 }
 
@@ -2453,6 +2478,49 @@ static inline void syntax_field_push(ragel_c_track_fixed *tf, uint8_t b, uint32_
     syntax_field_byte(l, b, out);
 }
 
+#ifdef RAGEL_BLOCK_STATS
+// A prefix with one product still active is common after the other
+// product has reached its absorbing dead state. The compact loop may
+// take only effect-free transitions. Leave the first event (including
+// a transition into the dead state) entirely to the ordered dispatcher.
+static RAGEL_NOINLINE int32_t ragel_plain_prefix(
+    const ragel_c_prog *p, const uint8_t *data, int32_t pos, int32_t end,
+    int32_t *ac, ragel_c_scan_state *st, ragel_c_sd_state *sd,
+    uint8_t *dst, uint8_t *b64_class, int decode
+) {
+    const ragel_c_prod *pr = &p->prods[1];
+    uint16_t state = st->prod_states[1];
+    uint32_t ac_state = (uint32_t)*ac;
+    uint32_t stop = p->any_sol_trie ? BYTE_LINE : 0;
+    if (decode) stop |= RAGEL_SD_FORK << BYTE_LEAD_SHIFT; // also conservatively stop on '+'
+    uint8_t body = *b64_class;
+    uint32_t seen = 0;
+    int32_t i = pos;
+    for (; i < end; ++i) {
+        uint8_t b = data[i];
+        uint32_t info = p->byte_props[b];
+        if (info & (stop | p->starter_second[data[i+1]])) break;
+        uint16_t a = p->ac_trans16[(ac_state << p->ac_alpha_shift) | (uint8_t)(info >> BYTE_AC_SHIFT)];
+        uint32_t v = pr->trans[((uint32_t)state << pr->alpha_shift) | (info >> BYTE_PROD_SHIFT)];
+        if ((a & 0x8000u) || (v & 0x80000000u) || v == pr->dead_state) break;
+        ac_state = a;
+        state = (uint16_t)v;
+        dst[i-pos] = b;
+        seen |= info;
+        if (decode && ((info & BYTE_B64) != (uint32_t)body * BYTE_B64 ||
+            ((info & BYTE_JWT) && st->dec_limit - i > 2 && data[i+1] == 'y' && data[i+2] == 'J'))) {
+            ragel_b64_step(st, b, i, (st->ctx & RAGEL_CTX_CODE_FENCE_MASK) != 0);
+            body = ragel_b64_skip_class(st);
+        }
+    }
+    if (decode && (seen & BYTE_SPACE)) sd->seen_space = 1;
+    *b64_class = body;
+    st->prod_states[1] = state;
+    *ac = (int32_t)ac_state;
+    return i;
+}
+#endif
+
 // Constants keep the hot variants branch free without duplicating the
 // transition logic or exposing a different C ABI to Go.
 enum ragel_stream_mode {
@@ -2546,7 +2614,7 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
 
     const uint8_t ac_use32 = general && prog->ac_use32;
     const uint8_t ac_shift = prog->ac_alpha_shift;
-    const uint8_t *restrict ac_amap = prog->ac_alpha_map;
+    const uint32_t *restrict props = prog->byte_props;
     const uint16_t *restrict ac_t16 = prog->ac_trans16;
     const uint32_t *restrict ac_t32 = prog->ac_trans32;
     const uint8_t *restrict ac_pure = prog->ac_state_pure;
@@ -2606,10 +2674,41 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
             cgo->syntax_yield = 1;
             break;
         }
+#ifdef RAGEL_BLOCK_STATS
+        // Restrict lookahead to the next real byte. Do not pass the
+        // decoder limit, an entropy window, or the commit buffer end.
+        if (block_stats && active_prod == 2 && !trie_live && !st->num_runners &&
+            !st->has_pending_trim && (!enable_dec || !sd->forked) &&
+            scan_limit - i >= 8 && chunk_size - buffered >= 8) {
+            int decode = enable_dec && i < dec_limit;
+            int32_t end = scan_limit < n ? scan_limit : n - 1;
+            if (decode && dec_limit < end) end = dec_limit;
+            if (st->next_win_end >= i && st->next_win_end < end) end = st->next_win_end;
+            if (end - i > (int32_t)(chunk_size - buffered))
+                end = i + (int32_t)(chunk_size - buffered);
+            if (end - i >= 8) {
+                int32_t advanced = ragel_plain_prefix(prog, data, i, end, &ac_state, st, sd,
+                                                       sketch_bytes + buffered, &b64_class, decode);
+                buffered += (unsigned)(advanced - i);
+                i = advanced;
+                if (buffered == chunk_size) {
+                    ragel_morph_chunk(prog, st, freq256, roles48, triage ? NULL : role_lut,
+                                      sketch_bytes, i - chunk_size, buffered, syntax);
+                    memcpy(committed, committed + chunk_size, 3);
+                    if (enable_sk) ragel_sketch_block(&st->sketch, sketch_bytes, buffered);
+                    buffered = 0;
+                    --i;
+                    continue;
+                }
+                if (i == scan_limit) break;
+            }
+        }
+#endif
         uint8_t b = data[i];
 
+        uint32_t info = props[b];
         // 1. Speculative 4-trie precheck
-        int tries_active = trie_live || (any_sol && (b == '\n' || b == '\r'));
+        int tries_active = trie_live || (any_sol && (info & BYTE_LINE));
         ragel_trie_step_res tres;
         if (RAGEL_UNLIKELY(tries_active)) {
             if (RAGEL_UNLIKELY(ragel_tries_precheck(prog, st, b, i, &tres))) {
@@ -2621,7 +2720,7 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
         int starter_hit;
         if (RAGEL_LIKELY(i + 1 < n)) {
             uint8_t bn = data[i + 1];
-            starter_hit = prog->starter_first[b] & prog->starter_second[bn];
+            starter_hit = info & prog->starter_second[bn];
         } else {
             starter_hit = (prog->starter_accept1_mask[b >> 6] >> (b & 63)) & 1u;
         }
@@ -2634,11 +2733,11 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
         int32_t next_ac;
         int ac_has_out;
         if (RAGEL_LIKELY(!ac_use32)) {
-            uint16_t nxt = ac_t16[((uint32_t)ac_state << ac_shift) | ac_amap[b]];
+            uint16_t nxt = ac_t16[((uint32_t)ac_state << ac_shift) | (uint8_t)(info >> BYTE_AC_SHIFT)];
             next_ac = (int32_t)(nxt & 0x7fffU);
             ac_has_out = (nxt >= 0x8000U);
         } else {
-            uint32_t nxt = ac_t32[((uint32_t)ac_state << ac_shift) | ac_amap[b]];
+            uint32_t nxt = ac_t32[((uint32_t)ac_state << ac_shift) | (uint8_t)(info >> BYTE_AC_SHIFT)];
             next_ac = (int32_t)(nxt & 0x7fffffffU);
             ac_has_out = (nxt >= 0x80000000U);
         }
@@ -2659,7 +2758,7 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
 
         // ==================== COMMIT BYTE i IN C99 (EXACT CAUSAL ORDER) ====================
 
-        if (RAGEL_UNLIKELY(st->has_pending_trim) && !ragel_trim_ws_lut[b]) {
+        if (RAGEL_UNLIKELY(st->has_pending_trim) && !(info & BYTE_TRIM)) {
             ragel_clear_pending_trim(st, pend_exact_flags, pend_exact_unf, pend_suffix_flags, pend_suffix_unf);
         }
 
@@ -2764,7 +2863,9 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
             if (h < st->min_win_entropy) st->min_win_entropy = h;
             if (h > st->max_win_entropy) st->max_win_entropy = h;
             st->has_win_entropy = 1;
-            st->next_win_end += st->win_step;
+            // The next window can lie beyond INT32_MAX even for an
+            // input that fits the native cursor. No later byte can hit it.
+            st->next_win_end = st->win_step <= INT32_MAX - i ? i + st->win_step : -1;
         }
 
         // Raw sketch and/or independent morphology on committed bytes.
@@ -2785,8 +2886,8 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
 
         // A JWT can begin inside a body run. Look ahead only within the decode budget.
         if (enable_b64 && i < dec_limit &&
-            (ragel_b64_body_lut[b] != b64_class ||
-             (b == 'e' && dec_limit - i > 2 && data[i + 1] == 'y' && data[i + 2] == 'J'))) {
+            (((info & BYTE_B64) != (uint32_t)b64_class * BYTE_B64) ||
+             ((info & BYTE_JWT) && dec_limit - i > 2 && data[i + 1] == 'y' && data[i + 2] == 'J'))) {
             ragel_b64_step(st, b, i, post_fence);
             b64_class = ragel_b64_skip_class(st);
         }
@@ -2794,22 +2895,22 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
         // Inline 3-layer pipelined streaming decoder + 12-d decoded sketch
         if (enable_dec && i < dec_limit) {
             if (RAGEL_LIKELY(!sd->forked)) {
-                if (RAGEL_UNLIKELY(ragel_sd_lead[b] == RAGEL_SD_FORK)) {
+                if (RAGEL_UNLIKELY(((info >> BYTE_LEAD_SHIFT) & 3u) == RAGEL_SD_FORK)) {
                     // Reject only impossible prefixes of the compound
                     // triggers in sd_has_escape_trigger_at.
                     if ((b == '0' && (dec_limit - i < 8 || (data[i + 1] | 32) != 'x')) ||
                         (b == '/' && (dec_limit - i < 4 || data[i + 1] != '*')) ||
                         ((b == '\'' || b == '"') && (i + 1 == dec_limit || data[i + 1] != b))) continue;
                     ragel_sd_step_raw_byte(sd, data, i, norm_buf, norm_raw_from, norm_raw_to);
-                } else if (b == ' ') {
+                } else if (info & BYTE_SPACE) {
                     sd->seen_space = 1;
-                } else if (b == '+') {
+                } else if (info & BYTE_PLUS) {
                     sd->seen_plus = 1;
                 }
             } else if (i == sd->s0_next_idx) {
                 // A plain byte with queue and lookahead space cannot
                 // drain, emit normalized bytes or wake another track.
-                if (!ragel_sd_lead[b] && sd->q1_tail < sd->stage_cap - 4 &&
+                if (!(info & (3u << BYTE_LEAD_SHIFT)) && sd->q1_tail < sd->stage_cap - 4 &&
                     sd->q1_tail - sd->q1_head < RAGEL_SD_LOOKAHEAD) {
                     ragel_sd_plain_byte(sd, norm_buf, norm_raw_to, ragel_lower_lut[b], i);
                     continue;
