@@ -5,6 +5,7 @@ import (
 	"reflect"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"unsafe"
 )
@@ -770,6 +771,59 @@ func TestFieldGramSnapshotOwnership(t *testing.T) {
 		want := alternateReference(t, []byte(data), o, second)
 		if *v.Grams != *want.Grams {
 			t.Fatal("stale or shared grams", data)
+		}
+	}
+}
+
+func TestFieldGramsPublishedOnDemand(t *testing.T) {
+	for _, declared := range []FieldEncoding{FieldIdentity, FieldForm, FieldPercent, FieldJSONString} {
+		o := alternateTestOptions()
+		o.Field, o.FieldGrams = declared, true
+		s, err := NewSyntaxState(o, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.Push([]byte("unmodified"))
+		s.Finish()
+		// An unchanged non-declared lane has not allocated a separate
+		// bank yet. Merely finishing the scan must not publish it.
+		if s.alternatives.lanes[FieldHTMLReferences].profile.grams != nil {
+			t.Fatal("premature gram allocation")
+		}
+		for _, text := range []string{"unmodified", "a%20b", "a%2", "%2520+b", "again"} {
+			var expected [FieldHTMLReferences + 1]FieldGrams
+			for i := range expected {
+				expected[i] = *alternateReference(t, []byte(text), o, FieldEncoding(i)).Grams
+			}
+			for shift := range expected {
+				s.Reset()
+				s.Push([]byte(text))
+				s.Finish()
+				check := func(mode FieldEncoding) {
+					v, ok := s.FieldView(mode)
+					if !ok || v.Grams == nil || *v.Grams != expected[mode] {
+						t.Errorf("declared %d input %q mode %d lost its original grams", declared, text, mode)
+						return
+					}
+					v.Grams[0] ^= uint64(1) << mode
+					w, _ := s.FieldView(mode)
+					if w.Grams != v.Grams || w.Grams[0] != expected[mode][0]^(uint64(1)<<mode) {
+						t.Errorf("mode %d changed buffer", mode)
+					}
+				}
+				check(FieldEncoding(shift))
+				var readers sync.WaitGroup
+				for i := range expected {
+					if i != shift {
+						readers.Add(1)
+						go func() {
+							defer readers.Done()
+							check(FieldEncoding(i))
+						}()
+					}
+				}
+				readers.Wait()
+			}
 		}
 	}
 }

@@ -59,6 +59,7 @@ type fieldProfileState struct {
 	out                    FieldProfile
 	sketch                 sketchAccum
 	grams                  *fieldGramState
+	group                  *gramGroup
 	collectGrams, reuseRaw bool
 	last, class, utf8      byte
 }
@@ -94,14 +95,14 @@ func (p *fieldProfileState) fork(prefix *fieldProfileState) {
 
 // A decoder which never forked only needs the finished outputs. Preserve
 // distinct borrowed profiles and gram buffers for each requested encoding.
-func (p *fieldProfileState) snapshot(raw *fieldProfileState, mode FieldEncoding) {
+func (p *fieldProfileState) snapshot(raw *fieldProfileState, mode FieldEncoding, g *gramGroup) {
 	p.out, p.collectGrams = raw.out, raw.collectGrams
 	p.out.Encoding = mode
+	p.group = nil
 	if p.collectGrams {
-		if p.grams == nil {
-			p.grams = new(fieldGramState)
-		}
-		p.grams.out = raw.grams.out
+		g.owner = raw
+		g.pending |= 1 << mode
+		raw.group, p.group = g, g
 	}
 }
 
@@ -190,7 +191,7 @@ func (s *SyntaxState) finishProfile() {
 			raw := &s.alternatives.raw
 			raw.finish(FieldIdentity, &s.out, true)
 			if v == &s.out {
-				s.profile.snapshot(raw, s.opts.Field)
+				s.profile.snapshot(raw, s.opts.Field, &s.alternatives.rawGrams)
 				return
 			}
 		}

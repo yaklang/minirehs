@@ -1,6 +1,9 @@
 package ragel
 
-import "math/bits"
+import (
+	"math/bits"
+	"sync"
+)
 
 // FieldSet selects independent decoders with one bit per FieldEncoding.
 // Use 1<<FieldPercent | 1<<FieldForm to request two views. The original
@@ -84,7 +87,7 @@ func (s *SyntaxState) FieldView(mode FieldEncoding) (FieldView, bool) {
 	if state != nil {
 		profile = &state.out
 		if state.collectGrams {
-			grams = &state.grams.out
+			grams = s.gramView(state, mode)
 		}
 	}
 	return FieldView{
@@ -122,9 +125,52 @@ type fieldAlternatives struct {
 	enabledMask, pendingMask, activeMask, failedMask FieldSet
 	// Active or failed Form and DoublePercent lanes that have so far
 	// emitted exactly the same stream and edits as Percent.
-	sharedPercent FieldSet
-	raw           fieldProfileState
-	lanes         [FieldHTMLReferences + 1]*fieldAlternative
+	sharedPercent          FieldSet
+	rawGrams, percentGrams gramGroup
+	raw                    fieldProfileState
+	lanes                  [FieldHTMLReferences + 1]*fieldAlternative
+}
+
+// There are two possible shared streams, the original and a decoded
+// percent prefix. A group owns exactly one unexposed copy until its last
+// reader. No backing array handed to a caller can be a source afterwards.
+type gramGroup struct {
+	mu      sync.Mutex
+	owner   *fieldProfileState
+	pending FieldSet // unpublished siblings other than the owner
+}
+
+func (s *SyntaxState) gramView(p *fieldProfileState, mode FieldEncoding) *FieldGrams {
+	g := p.group
+	if g == nil {
+		return &p.grams.out
+	}
+	// Multiple readers may inspect a finished observer concurrently.
+	g.mu.Lock()
+	if g.pending&(1<<mode) != 0 {
+		p.copyGrams(g.owner)
+		g.pending &^= 1 << mode
+	} else if g.owner == p && g.pending != 0 {
+		// The owner is requested first. Move the unmodified copy to
+		// one pending sibling before publishing a writable pointer.
+		next := FieldEncoding(bits.TrailingZeros8(uint8(g.pending)))
+		q := s.profile
+		if next != s.opts.Field {
+			q = &s.alternatives.lanes[next].profile
+		}
+		q.copyGrams(p)
+		g.owner = q
+		g.pending &= g.pending - 1
+	}
+	g.mu.Unlock()
+	return &p.grams.out
+}
+
+func (p *fieldProfileState) copyGrams(src *fieldProfileState) {
+	if p.grams == nil {
+		p.grams = new(fieldGramState)
+	}
+	p.grams.out = src.grams.out
 }
 
 // Keep one definition of a decoder's first distinguishing byte. In
@@ -163,6 +209,7 @@ func (s *SyntaxState) prepareAlternatives() {
 	a.enabledMask = s.opts.FieldAlternatives &^ (1 << s.opts.Field)
 	a.pendingMask, a.activeMask, a.failedMask = a.enabledMask, 0, 0
 	a.sharedPercent = 0
+	a.rawGrams.pending, a.percentGrams.pending = 0, 0
 	if s.opts.SuffixStart != 0 {
 		a.resetSuffix(s.opts)
 	}
@@ -318,7 +365,7 @@ func (s *SyntaxState) finishAlternatives() {
 		f := a.lanes[mode]
 		f.field.view.Summary = &s.out
 		f.field.view.Mapped = p.out.Bytes
-		f.profile.snapshot(p, mode)
+		f.profile.snapshot(p, mode, &a.rawGrams)
 	}
 	for modes := (a.activeMask | a.failedMask) &^ a.sharedPercent; modes != 0; modes &= modes - 1 {
 		mode := FieldEncoding(bits.TrailingZeros8(uint8(modes)))
@@ -335,7 +382,7 @@ func (s *SyntaxState) finishAlternatives() {
 		_, profile, view := s.percentSource()
 		f.field.view.copyFrom(view)
 		f.field.view.Encoding = mode
-		f.profile.snapshot(profile, mode)
+		f.profile.snapshot(profile, mode, &a.percentGrams)
 	}
 }
 
