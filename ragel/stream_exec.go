@@ -2580,7 +2580,7 @@ func (p *Program) prepareScanStream(data []byte, initCtx ContextFlag, opts Strea
 	// scan and syntax cover the same bytes. Alternatives still need a
 	// running prefix until their last possible fork.
 	tr := &sc.rawTrack
-	if collectMorph && opts.EnableSketch12 && n >= 64 && n <= int(tr.lexer.limit) {
+	if collectMorph && opts.EnableSketch12 && n >= 16 && n <= int(tr.lexer.limit) {
 		switch tr.fieldLex.profile {
 		case singleProfile:
 			tr.grammar.profile.reuseRaw = tr.fieldLex.mode == FieldIdentity

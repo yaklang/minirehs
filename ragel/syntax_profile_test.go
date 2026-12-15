@@ -385,3 +385,52 @@ func TestAlternativeProfileStreamStats(t *testing.T) {
 		}
 	}
 }
+
+// Exercise both sides of the raw-statistics reuse threshold. A late
+// fork has to inherit every byte preceding its own first edit.
+func TestShortProfileStreamStats(t *testing.T) {
+	p := syntaxProgram(t)
+	defer p.Close()
+	for _, engine := range []*Program{p, p.PureGoView()} {
+		sc, err := engine.NewScratch()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sc.Close()
+		for _, alternatives := range []FieldSet{0, AllFieldEncodings} {
+			for _, limit := range []int{16, 63, 128} {
+				o := SyntaxOptions{Languages: SyntaxAll, FieldProfile: true, FieldGrams: true, Sequence: true, FieldAlternatives: alternatives, MaxBytes: limit}
+				if err := sc.SetSyntax(o); err != nil {
+					t.Fatal(err)
+				}
+				ref, err := NewSyntaxState(o, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, n := range []int{15, 16, 17, 31, 32, 33, 62, 63, 64, 65} {
+					for _, suffix := range []string{"", "%20", "%2", "%2520+", "&amp;", "\\u002e", "\xff\x00", "%2f+&amp;\\u0031"} {
+						data := append(bytes.Repeat([]byte("aβ/09."), 10)[:n-len(suffix)], suffix...)
+						ref.Reset()
+						ref.Push(data)
+						ref.Finish()
+						opts := StreamOptions{CollectMorphology: true, EnableSketch12: true, EnableInlineDecode: true}
+						if _, err := engine.ScanStream(data, 0, opts, sc); err != nil {
+							t.Fatal(err)
+						}
+						for mode := FieldIdentity; mode <= FieldHTMLReferences; mode++ {
+							if mode != FieldIdentity && alternatives == 0 {
+								continue
+							}
+							got, ok := sc.FieldView(mode)
+							want, has := ref.FieldView(mode)
+							if !ok || !has {
+								t.Fatalf("missing %d-byte view %d", n, mode)
+							}
+							verifyAlternate(t, got, want)
+						}
+					}
+				}
+			}
+		}
+	}
+}
