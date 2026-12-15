@@ -93,14 +93,6 @@ func (p *Program) newScratch(regionLane bool) (*Scratch, error) {
 	sc := &Scratch{
 		regionLane:       regionLane,
 		rehsScratch:      rs,
-		hitBuf:           make([]minirehs.Match, 0, 128),
-		stepLastTo:       make([]int32, ns*stepHistSlots),
-		stepUnfencedTo:   make([]int32, ns*stepHistSlots),
-		stepUnfStart:     make([]int32, ns*stepHistSlots),
-		maxStepReached:   make([]uint8, nc),
-		maxUnfencedStep:  make([]uint8, nc),
-		lastHitEnd:       make([]int32, nc),
-		lastUnfencedEnd:  make([]int32, nc),
 		ChainDepth:       make([]float32, nc),
 		ChainHits:        make([]uint16, nc),
 		UnfencedDepth:    make([]float32, nc),
@@ -108,6 +100,10 @@ func (p *Program) newScratch(regionLane bool) (*Scratch, error) {
 		FencedHits:       make([]uint16, nc),
 		UnfencedSpanFrom: make([]int32, nc),
 		UnfencedSpanTo:   make([]int32, nc),
+	}
+	if !regionLane || p.db != nil {
+		sc.hitBuf = make([]minirehs.Match, 0, 128)
+		sc.initMatchHistory(nc, ns)
 	}
 	sc.rawTrack.init(nc, ns, p, p.newSubStates())
 	// Keep user factories in the same lane and call order, even if the
@@ -139,10 +135,29 @@ func (sc *Scratch) Close() error {
 	return nil
 }
 
+// Streaming regions keep their frontiers in trackRuntime. Only the
+// separate sorted-match evaluator needs this second set of histories.
+// The public result slices are still initialized for every lane.
+func (sc *Scratch) initMatchHistory(nc, ns int) {
+	n := ns * stepHistSlots
+	buf := make([]int32, 3*n+2*nc)
+	sc.stepLastTo = buf[:n:n]
+	sc.stepUnfencedTo = buf[n : 2*n : 2*n]
+	sc.stepUnfStart = buf[2*n : 3*n : 3*n]
+	sc.lastHitEnd = buf[3*n : 3*n+nc : 3*n+nc]
+	sc.lastUnfencedEnd = buf[3*n+nc:]
+	steps := make([]uint8, 2*nc)
+	sc.maxStepReached = steps[:nc:nc]
+	sc.maxUnfencedStep = steps[nc:]
+}
+
 func (sc *Scratch) resetStateOnly(nc, ns int) {
 	sc.clearLayouts()
 	sc.rawTrack.lexer.limit = 0
 	nSlots := ns * stepHistSlots
+	if len(sc.stepLastTo) < nSlots || len(sc.maxStepReached) < nc {
+		sc.initMatchHistory(nc, ns)
+	}
 	for i := 0; i < nSlots; i++ {
 		sc.stepLastTo[i] = -1
 		sc.stepUnfencedTo[i] = -1
