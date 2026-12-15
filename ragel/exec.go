@@ -60,6 +60,7 @@ type Scratch struct {
 	actx            ActionCtx
 	scratchFixed
 	cgo              cgoScratch
+	regionLane       bool
 	statsDirtyMorph  bool
 	statsDirtyRoles  bool
 	statsDirtyNorm   bool
@@ -70,6 +71,12 @@ type Scratch struct {
 
 // NewScratch allocates a reusable per-goroutine Scratch bound to this Program.
 func (p *Program) NewScratch() (*Scratch, error) {
+	return p.newScratch(false)
+}
+
+// Standalone Scratch reserves the documented default decoder capacity
+// up front. Region scanners own their lanes and grow each one on demand.
+func (p *Program) newScratch(regionLane bool) (*Scratch, error) {
 	if p == nil || (p.db == nil && len(p.machines) == 0) {
 		return nil, errors.New("ragel.NewScratch: nil Program")
 	}
@@ -83,8 +90,8 @@ func (p *Program) NewScratch() (*Scratch, error) {
 	}
 	nc := p.numChains
 	ns := p.totalStepSlots
-	normSpan := make([]int32, 2*DefaultMaxDecodeBytes)
 	sc := &Scratch{
+		regionLane:       regionLane,
 		rehsScratch:      rs,
 		hitBuf:           make([]minirehs.Match, 0, 128),
 		stepLastTo:       make([]int32, ns*stepHistSlots),
@@ -101,15 +108,14 @@ func (p *Program) NewScratch() (*Scratch, error) {
 		FencedHits:       make([]uint16, nc),
 		UnfencedSpanFrom: make([]int32, nc),
 		UnfencedSpanTo:   make([]int32, nc),
-		normBuf:          make([]byte, DefaultMaxDecodeBytes),
-		normSpan:         normSpan,
-		normRawFrom:      normSpan[:DefaultMaxDecodeBytes],
-		normRawTo:        normSpan[DefaultMaxDecodeBytes : 2*DefaultMaxDecodeBytes],
 	}
 	sc.rawTrack.init(nc, ns, p)
 	sc.decTrack.init(nc, ns, p)
 	sc.b64Track.init(nc, ns, p)
-	sc.initDecodeQueues()
+	if !regionLane {
+		ensureStreamDecodeBufs(sc, DefaultMaxDecodeBytes, false)
+		sc.initDecodeQueues()
+	}
 	// Pre-bind method value once so p.db.Scan never escapes a per-call closure!
 	sc.onMatch = sc.collectMatch
 	return sc, nil

@@ -2305,6 +2305,11 @@ func (p *Program) collectAllMatchesStream(data []byte, sc *Scratch) {
 
 // ==================== Program.ScanStream & ScanStreamBatch Engine ====================
 
+// One field rarely needs the default 8192-byte allowance. Keep space
+// for typical short fields in each lane, then grow by actual input length.
+// This is a reserve size, never an additional decoding limit.
+const regionDecodeMin = 256
+
 func ensureStreamDecodeBufs(sc *Scratch, decCap int, compact bool) {
 	if cap(sc.normBuf) < decCap {
 		sc.normBuf = make([]byte, decCap)
@@ -2445,8 +2450,15 @@ func (p *Program) prepareScanStream(data []byte, initCtx ContextFlag, opts Strea
 		// Each canonicalization step emits at most one byte per input byte.
 		// Grow large lanes geometrically only when the actual input needs
 		// the space. Keep a nonempty buffer for the batch ABI even at EOF.
-		if decCap > DefaultMaxDecodeBytes {
-			size := DefaultMaxDecodeBytes
+		reserve := DefaultMaxDecodeBytes
+		if sc.regionLane {
+			reserve = regionDecodeMin
+			if sc.sd.q1.data == nil {
+				sc.initDecodeQueues()
+			}
+		}
+		if decCap > reserve {
+			size := reserve
 			if decLimit > 1<<30 {
 				// The next power of two no longer fits the int32 C ABI.
 				size = decLimit
