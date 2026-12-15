@@ -11,7 +11,7 @@ import (
 func TestProfileEntropyCache(t *testing.T) {
 	var p FieldProfile
 	var sum float64
-	for j, n := range []uint32{0, 1, 2, 9, 127, 511, 1023, 1024, 1025, 65536, 1 << 31} {
+	for j, n := range []uint32{0, 1, 2, 9, 127, 255, 256, 257, 511, 1023, 1024, 1025, 4095, 4096, 4097, 65536, 1 << 31} {
 		p.Frequency[j], p.Bytes = n, p.Bytes+n
 		if n > 1 {
 			sum += float64(n) * math.Log2(float64(n))
@@ -22,6 +22,26 @@ func TestProfileEntropyCache(t *testing.T) {
 		}
 		if got := p.Entropy(); got != want {
 			t.Fatalf("count %d entropy %.17g want %.17g", n, got, want)
+		}
+	}
+}
+
+// Compare the original multiplication and addition order, including on
+// architectures where the compiler can use fused multiply-add.
+func TestProfileEntropyBoundaries(t *testing.T) {
+	for total := uint32(2); total <= 8192; total++ {
+		p := FieldProfile{Bytes: total}
+		p.Frequency[0], p.Frequency[127] = total/3, total/5
+		p.Frequency[255] = total - p.Frequency[0] - p.Frequency[127]
+		var sum float64
+		for _, n := range p.Frequency[:] {
+			if n > 1 {
+				sum += float64(n) * math.Log2(float64(n))
+			}
+		}
+		want := max(0, math.Log2(float64(total))-sum/float64(total))
+		if got := p.Entropy(); math.Float64bits(got) != math.Float64bits(want) {
+			t.Fatalf("bytes %d entropy %.17g want %.17g", total, got, want)
 		}
 	}
 }

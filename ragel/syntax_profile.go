@@ -28,12 +28,19 @@ type FieldProfile struct {
 
 // Cache the logarithm only. Caching n*log2(n) would also round the
 // product before adding it, changing answers on targets with FMA.
-var fieldLog2 = func() (x [256]float64) {
+var fieldLog2 = func() (x [4097]float64) {
 	for i := 1; i < len(x); i++ {
 		x[i] = math.Log2(float64(i))
 	}
 	return
 }()
+
+func fieldCountLog2(n uint32) float64 {
+	if n < uint32(len(fieldLog2)) {
+		return fieldLog2[n]
+	}
+	return math.Log2(float64(n))
+}
 
 // Entropy returns empirical Shannon entropy, in bits per output byte.
 func (p *FieldProfile) Entropy() float64 {
@@ -41,18 +48,12 @@ func (p *FieldProfile) Entropy() float64 {
 		return 0
 	}
 	var sum float64
-	for _, n := range p.Frequency {
+	for _, n := range p.Frequency[:] {
 		if n > 1 {
-			var log float64
-			if n < uint32(len(fieldLog2)) {
-				log = fieldLog2[n]
-			} else {
-				log = math.Log2(float64(n))
-			}
-			sum += float64(n) * log
+			sum += float64(n) * fieldCountLog2(n)
 		}
 	}
-	return max(0, math.Log2(float64(p.Bytes))-sum/float64(p.Bytes))
+	return max(0, fieldCountLog2(p.Bytes)-sum/float64(p.Bytes))
 }
 
 type fieldProfileState struct {
