@@ -69,3 +69,90 @@ func TestPairOfProducts(t *testing.T) {
 		}
 	}
 }
+
+func TestProductStateReadersAtEOF(t *testing.T) {
+	// Exercise both the product-only path and a standalone EOF callback
+	// reading a product after its EOF effects, across scratch reuse.
+	for _, standalone := range []bool{false, true} {
+		b := ragel.NewBuilder()
+		score := b.Slot("score")
+		var ids [2]ragel.DFAID
+		for j, hit := range []byte{'a', 'b'} {
+			ids[j] = b.DefineParallelDFA(string(hit), true, func(d *ragel.ParallelDFABuilder) {
+				yes := d.NewState("last")
+				for _, st := range []ragel.DFAState{d.Start(), yes} {
+					d.OnByte(st, hit, yes)
+					d.OnDefault(st, d.Start())
+				}
+				d.EOFAddSlot(yes, score, int32(j+1))
+			})
+		}
+		var seen [2][2]bool
+		observe := func(pos int) ragel.ActionFunc {
+			return func(ctx *ragel.ActionCtx) {
+				raw := ctx.TrackBytes()
+				want := int32(0)
+				for j, hit := range []byte{'a', 'b'} {
+					last := len(raw) > 0 && raw[len(raw)-1] == hit
+					state := ragel.DFAStart
+					if last {
+						want = int32(j + 1)
+						state++
+					}
+					if got := ctx.DFAState(ids[j]); got != state {
+						t.Fatalf("callback=%d track=%d byte=%q state=%d raw=%q", pos, ctx.Track(), hit, got, raw)
+					}
+				}
+				if got := ctx.Slot(score); got != want {
+					t.Fatalf("callback=%d score=%d want %d", pos, got, want)
+				}
+				seen[ctx.Track()][pos] = true
+			}
+		}
+		if standalone {
+			b.DefineParallelDFA("reader", true, func(d *ragel.ParallelDFABuilder) {
+				d.OnAny(d.Start(), d.Start())
+				d.EOFAction(d.Start(), observe(0))
+			})
+		}
+		b.InMachine(ragel.MachineMain, func(m *ragel.MachineBuilder) { m.OnEOF(observe(1)) })
+		p, err := b.Compile()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p.NumProductDFAs() != 1 {
+			t.Fatalf("unexpected product count %d", p.NumProductDFAs())
+		}
+		for _, pr := range []*ragel.Program{p, p.PureGoView()} {
+			sc, err := pr.NewScratch()
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, data := range []string{"ab", "ax", "%61", "%62", "a", "z", "ba", "a%62", "a%61"} {
+				seen = [2][2]bool{}
+				if _, err := pr.ScanStream([]byte(data), 0, ragel.StreamOptions{EnableInlineDecode: true}, sc); err != nil {
+					t.Fatal(err)
+				}
+				for tr := ragel.TrackRaw; tr <= ragel.TrackDecoded; tr++ {
+					if tr == ragel.TrackDecoded && !sc.Stats.HasDecoded {
+						continue
+					}
+					if seen[tr] != [2]bool{standalone, true} {
+						t.Fatalf("missing EOF for track %d on %q", tr, data)
+					}
+					for j, id := range ids {
+						want := ragel.DFAStart
+						if sc.TrackSlot(tr, score) == int32(j+1) {
+							want++
+						}
+						if got := sc.TrackDFAState(tr, id); got != want {
+							t.Fatalf("after EOF track=%d id=%d state=%d want %d", tr, id, got, want)
+						}
+					}
+				}
+			}
+			sc.Close()
+		}
+		p.Close()
+	}
+}

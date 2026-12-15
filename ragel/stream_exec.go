@@ -387,8 +387,8 @@ func (tr *trackRuntime) reset(nc, ns int, initCtx ContextFlag, p *Program, skipS
 		tr.activeProdMask = 0
 	}
 	if p != nil && p.numParallelDFAs > 0 {
-		for i := 0; i < p.numParallelDFAs; i++ {
-			tr.dfaStates[i] = DFAStart
+		if len(p.standaloneDFAs) != 0 {
+			clear(tr.dfaStates[:p.numParallelDFAs]) // DFAStart is zero
 		}
 		tr.activeDFAMask = p.standaloneAutoMask
 		tr.dfaEnteredMask = p.dfaAutoStartMask
@@ -1947,15 +1947,11 @@ func (p *Program) finalizeTrackEOF(sc *Scratch, tr *trackRuntime, trackKind Trac
 	}
 
 	n := len(trackBuf)
-	// 2. Unpack product DFAs final states into tr.dfaStates & apply product EOF effects.
+	// 2. Product states remain packed. Both callbacks and TrackDFAState
+	// resolve the component through dfaStateOf, including during EOF.
 	for pi := range p.prodDFAs {
 		prod := &p.prodDFAs[pi]
 		ps := tr.prodStates[pi]
-		k := len(prod.compIDs)
-		base := int(ps) * k
-		for slot, compID := range prod.compIDs {
-			tr.dfaStates[compID] = prod.stateTuple[base+slot]
-		}
 		if prod.hasEOF && int(ps) < len(prod.eofStart) {
 			es := prod.eofStart[ps]
 			ee := prod.eofEnd[ps]
