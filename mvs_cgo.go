@@ -7,6 +7,7 @@ package minirehs
 
 #define MVSCAN_API static
 #include "mvscan.h"
+// The merged kernel derives its ASCII start table at load time.
 // 默认编入 native/mvscan 多文件源; 当 minirehs_mvs_amalg 构建标签存在时 (经
 // mvs_cgo_amalg.go 注入 -DMVS_USE_AMALGAMATION), 改编入单文件 amalgamation 产物, 从而用
 // 同一套差分/oracle 测试矩阵真实验证 "宿主丢两个文件即可编" 的发行件运行期行为.

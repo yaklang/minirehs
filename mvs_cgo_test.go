@@ -1104,3 +1104,43 @@ func TestMVSKernelAnchoredEndToEndOracle(t *testing.T) {
 		}
 	}
 }
+
+func TestMVSKernelStartMaskBoundaries(t *testing.T) {
+	var members []mergeMember
+	var nfas []*mvsNFA
+	for idx, expr := range []string{"[A-Z]q", "[0-9]q", "[é中]q", "[!#~]q", "^_q"} {
+		parsed, err := syntax.Parse(expr, syntax.Perl)
+		if err != nil {
+			t.Fatal(err)
+		}
+		nfa, ok := compileMVSNFA(parsed.Simplify())
+		if !ok {
+			t.Fatal(expr)
+		}
+		members = append(members, mergeMember{idx: idx, nfa: nfa})
+		nfas = append(nfas, nfa)
+	}
+	merged := buildMergedNFA(members)
+	if merged == nil {
+		t.Fatal("missing merged unit")
+	}
+	k := openMVSKernel(buildMVSBlob(nfas, merged, nil, nil), len(nfas))
+	if k == nil {
+		t.Fatal("missing native kernel")
+	}
+	defer k.close()
+	sc, ref := &scratch{}, &scratch{}
+	for off := 0; off <= 65; off++ {
+		for _, token := range []string{"Aq", "_q", "!q", "7q", "~q", "éq", "中q", "\xffAq", "\x00", ""} {
+			for _, tail := range []string{"", "pppppppppppppppp"} {
+				buf := []byte(strings.Repeat("p", off+1) + token + tail)
+				rec := buf[1:]
+				got := toIntSet(k.mergedScan(rec, sc))
+				want := toIntSet(k.mergedScanScalar(rec, ref))
+				if !sameIntSet(got, want) {
+					t.Fatalf("offset %d token %q tail %q: %v vs %v", off, token, tail, got, want)
+				}
+			}
+		}
+	}
+}

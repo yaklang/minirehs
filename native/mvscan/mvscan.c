@@ -207,6 +207,9 @@ typedef struct {
     /* Vermicelli 加速 */
     int      hasStartByteMask;
     uint8_t  startByteMask[256];
+#ifdef MVS_NEON
+    uint8_t  startBits[16]; /* bit hi of entry lo for ASCII (hi << 4) | lo */
+#endif
 
     /* ---- DFA 转换 (小规模 NFA 的确定性化). 当 hasDFA=1 时用 dfa_run 替代 nfa_run. ---- */
     int      hasDFA;     /* 0 absent, 1 canonical blob4, 2 legacy blob3 (NFA fallback) */
@@ -214,6 +217,30 @@ typedef struct {
     int32_t *dfaNext;    /* [nstates*256] 转移表: next[state*256 + byte] (-1=死) */
     uint8_t *dfaAccept;  /* [nstates] 接受状态标记 */
 } mvs_nfa;
+
+/* Stop on every non-ASCII byte. Only the rune decoder may advance
+ * across it. No load straddles the end of a record, even in a batch. */
+static inline size_t mvs_next_start_scalar(const mvs_nfa *a, const uint8_t *data, size_t i, size_t len) {
+    while (i < len && data[i] < 128 && !a->startByteMask[data[i]]) i++;
+    return i;
+}
+
+static inline size_t mvs_next_start(const mvs_nfa *a, const uint8_t *data, size_t i, size_t len) {
+#ifdef MVS_NEON
+    if (len - i >= 16 && data[i] < 128 && !a->startByteMask[data[i]]) {
+        uint8x16_t bits = vld1q_u8(a->startBits);
+        do {
+            uint8x16_t b = vld1q_u8(data + i);
+            uint8x16_t columns = vqtbl1q_u8(bits, vandq_u8(b, vdupq_n_u8(15)));
+            uint8x16_t rows = vshlq_u8(vdupq_n_u8(1), vreinterpretq_s8_u8(vshrq_n_u8(b, 4)));
+            uint8x16_t hit = vandq_u8(columns, rows);
+            if (vmaxvq_u8(vorrq_u8(hit, vandq_u8(b, vdupq_n_u8(128))))) break;
+            i += 16;
+        } while (len - i >= 16);
+    }
+#endif
+    return mvs_next_start_scalar(a, data, i, len);
+}
 
 static inline void sparse_follow_or(const mvs_nfa *a, int p, uint64_t *cand) {
     for (uint32_t k = a->followOff[p]; k < a->followOff[p+1]; k++)
@@ -405,10 +432,12 @@ static inline size_t mvs_rune_start(const uint8_t *data, size_t len, size_t off)
 
 /* 标量孪生: nfa_run_scalar. */
 #define NFA_RUN_NAME nfa_run_scalar
+#define NEXT_START mvs_next_start_scalar
 #define ROW_COPY row_copy_s
 #define ROW_OR row_or_s
 #define ROW_AND row_and_s
 #include "mvscan_run.inc"
+#undef NEXT_START
 #undef NFA_RUN_NAME
 #undef ROW_COPY
 #undef ROW_OR
@@ -417,10 +446,12 @@ static inline size_t mvs_rune_start(const uint8_t *data, size_t len, size_t off)
 /* SIMD 档: nfa_run_simd (仅在有 SSE2/NEON 时生成). */
 #if defined(MVS_SSE2) || defined(MVS_NEON)
 #define NFA_RUN_NAME nfa_run_simd
+#define NEXT_START mvs_next_start
 #define ROW_COPY row_copy_v
 #define ROW_OR row_or_v
 #define ROW_AND row_and_v
 #include "mvscan_run.inc"
+#undef NEXT_START
 #undef NFA_RUN_NAME
 #undef ROW_COPY
 #undef ROW_OR
@@ -1472,6 +1503,11 @@ static int parse_unit(const uint8_t *blob, size_t blobLen, size_t off, size_t un
             }
             if (overlap) { out->startByteMask[b] = 1; anyStart = 1; }
         }
+#ifdef MVS_NEON
+        memset(out->startBits, 0, sizeof(out->startBits));
+        for (int b = 0; b < 128; b++)
+            out->startBits[b & 15] |= (uint8_t)(out->startByteMask[b] << (b >> 4));
+#endif
         out->hasStartByteMask = anyStart ? 1 : 0;
     }
 
@@ -1685,19 +1721,7 @@ MVSCAN_API int32_t mvscan_db_merged_scan(const mvscan_db *db,
     if (db->mergedUnit < 0 || db->mergedUnit >= db->nUnits) return 0;
     /* Rose-lite 必要条件预检: 数据不含任何能开始匹配的字节 => 跳过整段扫描. */
     mvs_nfa *mu = &db->units[db->mergedUnit];
-    if (mu->hasStartByteMask) {
-        int anyStart = 0;
-        int hasNonASCII = 0;
-        for (size_t i = 0; i < len; i++) {
-            uint8_t b = data[i];
-            if (b < 0x80) {
-                if (mu->startByteMask[b]) { anyStart = 1; break; }
-            } else {
-                hasNonASCII = 1; break; /* 非 ASCII: 无法用 startByteMask 判定, 不跳过 */
-            }
-        }
-        if (!anyStart && !hasNonASCII) return 0;
-    }
+    if (mu->hasStartByteMask && mvs_next_start(mu, data, 0, len) == len) return 0;
     int32_t total = 0;
     int status = nfa_run(mu, data, len, 1, seen, seenLen, out, cap, &total);
     if (status < 0) return status;
@@ -1747,19 +1771,7 @@ MVSCAN_API int32_t mvscan_db_merged_scan_batch(const mvscan_db *db,
         size_t rlen = off1 - off0;
         const uint8_t *rdata = data + off0;
         /* Rose-lite skip */
-        if (mu->hasStartByteMask) {
-            int anyStart = 0;
-            int hasNonASCII = 0;
-            for (size_t i = 0; i < rlen; i++) {
-                uint8_t b = rdata[i];
-                if (b < 0x80) {
-                    if (mu->startByteMask[b]) { anyStart = 1; break; }
-                } else {
-                    hasNonASCII = 1; break;
-                }
-            }
-            if (!anyStart && !hasNonASCII) continue;
-        }
+        if (mu->hasStartByteMask && mvs_next_start(mu, rdata, 0, rlen) == rlen) continue;
         /* 重置 seen */
         memset(seen, 0, (size_t)db->npat);
         int32_t recTotal = 0;
@@ -1929,18 +1941,7 @@ MVSCAN_API int32_t mvscan_db_combined_scan(const mvscan_db *db,
     if (db->mergedUnit >= 0 && db->mergedUnit < db->nUnits) {
         mu = &db->units[db->mergedUnit];
         /* Rose-lite skip */
-        if (mu->hasStartByteMask) {
-            int anyStart = 0, hasNonASCII = 0;
-            for (size_t i = 0; i < len; i++) {
-                uint8_t b = data[i];
-                if (b < 0x80) { if (mu->startByteMask[b]) { anyStart = 1; break; } }
-                else { hasNonASCII = 1; break; }
-            }
-            if (!anyStart && !hasNonASCII) {
-                /* merged 不会命中, 只跑 assert */
-                mu = NULL;
-            }
-        }
+        if (mu->hasStartByteMask && mvs_next_start(mu, data, 0, len) == len) mu = NULL;
     }
 
     /* 如果没有 merged 也没有 assert, 直接返回 */

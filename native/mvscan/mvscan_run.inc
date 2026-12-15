@@ -2,7 +2,7 @@
  * mvscan_run.inc - 位并行 Glushkov 递推体 (被 mvscan.c 以不同 ROW_* 宏 #include 两次).
  *
  * 生成两份逻辑同源的实现: 标量孪生 (nfa_run_scalar) 与 SIMD 档 (nfa_run_simd), 二者仅
- * 字向量 OR/AND/COPY 的实现不同 (其余 rune 解码 / 接受收集 / 提前停判据完全一致), 由 nfa_run
+ * 字向量 OR/AND/COPY 和空闲段跳过实现不同 (其余 rune 解码 / 接受收集 / 提前停判据完全一致), 由 nfa_run
  * 按 nword 与架构分发. 差分测试逐位对照两者 (mvscan_db_*_scalar vs 默认分发), 必恒等.
  *
  * 不要单独编译本文件; 它依赖包含处的 mvs_nfa / mvs_decode_rune / symbol_of / mvs_ctz64
@@ -109,9 +109,7 @@ static int NFA_RUN_NAME(const mvs_nfa *a, const uint8_t *data, size_t len, int m
         if (anyActive == 0 && a->hasStartByteMask) {
             /* 从当前 i 向前找第一个 startByteMask[data[j]] != 0 的 j.
              * 非 ASCII 字节 (>=0x80) 不跳过 (startByteMask 仅覆盖 ASCII). */
-            size_t j = i;
-            while (j < len && data[j] < 0x80 && !a->startByteMask[data[j]]) j++;
-            if (j > i) i = j;
+            i = NEXT_START(a, data, i, len);
         }
     }
 
