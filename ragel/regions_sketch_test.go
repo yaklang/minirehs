@@ -1,0 +1,123 @@
+package ragel
+
+import (
+	"bytes"
+	"testing"
+)
+
+type testRegionKeys struct {
+	keys [maxDeferredBytes - 2]uint32
+	n    int
+}
+
+func (p *testRegionKeys) Reset()                   { p.n = 0 }
+func (*testRegionKeys) Step(*ActionCtx, byte) bool { return false }
+func (*testRegionKeys) OnEOF(*ActionCtx)           {}
+func (*testRegionKeys) EOFOnly() bool              { return true }
+func (p *testRegionKeys) DeferRegionRawSketch12(n int) []uint32 {
+	switch n {
+	case 5:
+		return nil
+	case 6:
+		return p.keys[:n-3] // decline with an insufficient buffer
+	}
+	p.n = n - 2
+	return p.keys[:p.n]
+}
+
+func TestDeferredRegionSketch(t *testing.T) {
+	b := NewBuilder()
+	slot := b.Slot("callbacks")
+	b.OnMatch(b.LitI("AS"), func(c *ActionCtx) { c.AddSlot(slot, 1) })
+	newReceiver := func() TrackState { return &testRegionKeys{} }
+	id := b.RegisterTrackState("keys", true, newReceiver)
+	other := b.RegisterTrackState("also keys", true, newReceiver)
+	p, err := b.Compile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	r, err := p.NewRegionScanner()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	ref := p.PureGoView()
+	eager, err := ref.NewScratch()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eager.Close()
+
+	inputs := [][]byte{nil, []byte("%41%53x"), []byte("Z3JlZW4gYmFza2V0IGxpc3Q=")}
+	for n := 1; n <= maxDeferredBytes+1; n++ {
+		// Place a callback at every possible commit boundary, including
+		// both sides of the buffered Go sketch and the native handoff.
+		for split := 0; split < n; split++ {
+			raw := bytes.Repeat([]byte{'q'}, n)
+			copy(raw[split:], "AS")
+			inputs = append(inputs, raw)
+		}
+	}
+	for _, opt := range []StreamOptions{
+		{EnableSketch12: true, EnableInlineDecode: true, EnableBase64Peek: true, CollectMorphology: true, SkipSubMachines: 1 << other},
+		{EnableSketch12: true}, // ambiguous ownership
+		{SkipSubMachines: 1 << other},
+		{EnableSketch12: true, SkipSubMachines: 1 << other},
+	} {
+		if err := r.SetSyntaxPlan(func(i int) SyntaxOptions {
+			if i%13 == 7 {
+				return SyntaxOptions{Languages: SyntaxAll, FieldProfile: true, Field: FieldIdentity}
+			}
+			return SyntaxOptions{}
+		}); err != nil {
+			t.Fatal(err)
+		}
+		seen := 0
+		visit := func(i int, raw []byte, sc *Scratch) {
+			seen++
+			if _, err := ref.ScanStream(raw, 0, opt, eager); err != nil {
+				t.Fatal(err)
+			}
+			state := sc.TrackSubState(TrackRaw, id).(*testRegionKeys)
+			n := len(raw)
+			want := opt.EnableSketch12 && opt.SkipSubMachines != 0 && n >= 7 && n <= maxDeferredBytes && i%13 != 7
+			got := sc.Stats
+			if (state.n != 0) != want || want && state.n != n-2 {
+				t.Fatalf("input %d size %d keys %d want transfer %t", i, n, state.n, want)
+			}
+			if want {
+				if got.RawSketch12 != [12]float32{} {
+					t.Fatal("eager and deferred output")
+				}
+				var k uint32
+				for j, b := range raw {
+					k = k<<8 | uint32(asciiLowerLUT[b])
+					if j >= 2 && state.keys[j-2] != k {
+						t.Fatalf("input %d, byte %d, key %x want %x", i, j, state.keys[j-2], k)
+					}
+				}
+				// Rebuild from committed keys alone.
+				a := sketchAccum{cnt: 3, g3: uint64(state.keys[0])}
+				for _, key := range state.keys[1:state.n] {
+					a.push(byte(key))
+				}
+				a.finish(&got.RawSketch12)
+			}
+			if got != eager.Stats || sc.TrackSlot(TrackRaw, slot) != eager.TrackSlot(TrackRaw, slot) {
+				t.Fatalf("inconsistent statistics or callbacks at input %d", i)
+			}
+		}
+		if err := r.Begin(0, opt, RegionLimits{}, visit); err != nil {
+			t.Fatal(err)
+		}
+		for i, raw := range inputs {
+			if ok, err := r.Push(i, raw); err != nil || !ok {
+				t.Fatalf("push %d, ok=%t, err=%v", i, ok, err)
+			}
+		}
+		if _, err := r.Finish(); err != nil || seen != len(inputs) {
+			t.Fatalf("finish visits=%d err=%v", seen, err)
+		}
+	}
+}

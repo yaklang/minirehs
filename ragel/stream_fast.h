@@ -470,6 +470,7 @@ typedef struct {
     uint8_t  has_role_lut;
     uint8_t  need_quote_bracket;
     uint8_t  enable_sketch12;
+    uint8_t  defer_raw_sketch;
     uint8_t  enable_b64;
     uint8_t  enable_inline_decode;
     uint8_t  num_runners;
@@ -650,12 +651,21 @@ typedef struct {
     uint64_t init[8];
 } ragel_c_starter_evt;
 
+// A deferred raw sketch is available only with the syntax lexer off.
+// Each batch copies the committed keys back to the accepting Go lane
+// before this storage can be used for a different track.
+#define RAGEL_RAW_SKETCH_KEYS 126
+typedef union {
+    ragel_c_syntax_token tokens[RAGEL_SYNTAX_BATCH];
+    uint32_t raw_keys[RAGEL_RAW_SKETCH_KEYS];
+} ragel_c_events;
+
 // Per-Scratch CGO state (ptrdata == 0)
 typedef struct {
     ragel_c_scan_state  st;
     ragel_c_sd_state    sd;
     int64_t             roles48[48];
-    ragel_c_syntax_token tokens[RAGEL_SYNTAX_BATCH];
+    ragel_c_events      events;
     uint32_t token_count;
     uint16_t field_count;
     uint8_t syntax_yield;

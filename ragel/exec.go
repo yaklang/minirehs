@@ -54,6 +54,7 @@ type Scratch struct {
 	curBracketDepth int
 	sd              streamDecoder
 	rawSketch       sketchAccum
+	rawSketchKeys   []uint32
 	decSketch       sketchAccum
 	b64Sketch       sketchAccum
 	b64State        b64Tracker

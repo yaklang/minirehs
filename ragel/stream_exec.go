@@ -2468,6 +2468,43 @@ type scanLoopVars struct {
 	syntaxYield    bool
 }
 
+// Bound the key storage to one short field. Syntax can reuse RawSketch12
+// and owns the same native transfer buffer, so it always takes the eager path.
+const maxDeferredBytes = 128
+
+func (tr *trackRuntime) deferredKeys(mask uint64, n int) []uint32 {
+	if n < 5 || n > maxDeferredBytes || tr.lexer.limit != 0 || mask&(mask-1) != 0 {
+		return nil
+	}
+	r, ok := tr.subs[bits.TrailingZeros64(mask)].(regionSketchReceiver)
+	if !ok {
+		return nil
+	}
+	if keys := r.DeferRegionRawSketch12(n); len(keys) == n-2 {
+		return keys
+	}
+	return nil
+}
+
+func (sa *sketchAccum) saveKey(keys []uint32, b byte) {
+	k := uint32(sa.g3)<<8 | uint32(asciiLowerLUT[b])
+	if sa.cnt >= 2 {
+		keys[sa.cnt-2] = k
+	}
+	sa.g3 = uint64(k)
+	sa.cnt++
+}
+
+func (sc *Scratch) pushRawSketchBatch(data []byte) {
+	if sc.rawSketchKeys == nil {
+		sc.rawSketch.pushSlice(data)
+		return
+	}
+	for _, b := range data {
+		sc.rawSketch.saveKey(sc.rawSketchKeys, b)
+	}
+}
+
 func (p *Program) prepareScanStream(data []byte, initCtx ContextFlag, opts StreamOptions, sc *Scratch, lv *scanLoopVars, forceC99 bool, mode regionMode) {
 	n := len(data)
 	sc.resetStats(n, opts)
@@ -2529,7 +2566,11 @@ func (p *Program) prepareScanStream(data []byte, initCtx ContextFlag, opts Strea
 	if opts.EnableBase64Peek {
 		sc.b64State.reset()
 	}
+	sc.rawSketchKeys = nil
 	if opts.EnableSketch12 {
+		if m := p.deferredSketchMask & sc.rawTrack.subEnteredMask; m != 0 && sc.regionLane {
+			sc.rawSketchKeys = sc.rawTrack.deferredKeys(m, n)
+		}
 		sc.rawSketch.reset()
 		sc.statsDirtySketch = true
 	}
@@ -2682,7 +2723,7 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 				}
 				i = advanced
 				if buffered == len(sketchBytes) {
-					sc.rawSketch.pushSlice(sketchBytes[:])
+					sc.pushRawSketchBatch(sketchBytes[:])
 					buffered = 0
 				}
 			}
@@ -2820,9 +2861,11 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 					sketchBytes[buffered] = b
 					buffered++
 					if buffered == len(sketchBytes) {
-						sc.rawSketch.pushSlice(sketchBytes[:])
+						sc.pushRawSketchBatch(sketchBytes[:])
 						buffered = 0
 					}
+				} else if sc.rawSketchKeys != nil {
+					sc.rawSketch.saveKey(sc.rawSketchKeys, b)
 				} else {
 					sc.rawSketch.push(b)
 				}
@@ -2952,7 +2995,7 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 			}
 		}
 		if buffered != 0 {
-			sc.rawSketch.pushSlice(sketchBytes[:buffered])
+			sc.pushRawSketchBatch(sketchBytes[:buffered])
 		}
 	}
 
@@ -2985,7 +3028,7 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 		sc.Stats.LexUnclosedQuote = (sc.Stats.QuotesSingle&1) == 1 || (sc.Stats.QuotesDouble&1) == 1 || (sc.Stats.QuotesTick&1) == 1
 		sc.Stats.LexBracketImb = sc.Stats.RawBracketImb
 	}
-	if opts.EnableSketch12 {
+	if opts.EnableSketch12 && sc.rawSketchKeys == nil {
 		sc.rawSketch.finish(&sc.Stats.RawSketch12)
 	}
 	p.finalizeTrackEOF(sc, &sc.rawTrack, TrackRaw, data, data)

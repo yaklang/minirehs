@@ -2144,6 +2144,25 @@ static inline void ragel_sketch_raw(
     ragel_sketch_block(&st->sketch, src, len);
 }
 
+static inline void ragel_commit_raw(
+    ragel_c_scan_state *st, uint32_t *keys,
+    const uint8_t *src, unsigned len, int collect_morph
+) {
+    if (!st->defer_raw_sketch) {
+        ragel_sketch_raw(st, src, len, collect_morph);
+        return;
+    }
+    uint32_t key = (uint32_t)st->sketch.g3;
+    unsigned n = (unsigned)st->sketch.cnt;
+    for (unsigned k = 0; k < len; k++, n++) {
+        key = key << 8 | ragel_lower_lut[src[k]];
+        if (n >= 2 && n - 2 < RAGEL_RAW_SKETCH_KEYS)
+            keys[n - 2] = key;
+    }
+    st->sketch.g3 = key;
+    st->sketch.cnt = (int32_t)n;
+}
+
 static RAGEL_NOINLINE void ragel_clear_pending_trim(
     ragel_c_scan_state *st,
     uint64_t *pend_exact_flags, uint64_t *pend_exact_unf,
@@ -2321,7 +2340,7 @@ static inline void syntax_push(ragel_c_syntax_lexer *l, uint8_t b, uint32_t i,
         return;
     }
     if (l->key) {
-        out->tokens[out->token_count++] = (ragel_c_syntax_token){
+        out->events.tokens[out->token_count++] = (ragel_c_syntax_token){
             l->key | (UINT64_C(1) << 63), l->start | lane, i, l->hint, l->unit
         };
         l->key = 0;
@@ -2329,7 +2348,7 @@ static inline void syntax_push(ragel_c_syntax_lexer *l, uint8_t b, uint32_t i,
     if (b == '\t')
         l->tabs++;
     else if (b != ' ')
-        out->tokens[out->token_count++] = (ragel_c_syntax_token){ b, i | lane, i + 1, 0, 0 };
+        out->events.tokens[out->token_count++] = (ragel_c_syntax_token){ b, i | lane, i + 1, 0, 0 };
 }
 
 // The top two bits of "from" distinguish raw tokens (00), a one-time
@@ -2337,7 +2356,7 @@ static inline void syntax_push(ragel_c_syntax_lexer *l, uint8_t b, uint32_t i,
 // are bounded by MaxSyntaxBytes. No input bytes cross the ABI.
 static inline void syntax_field_edit(ragel_c_cgo_scratch *out, uint32_t pos,
                                      unsigned in, unsigned width) {
-    out->tokens[out->token_count++] = (ragel_c_syntax_token){
+    out->events.tokens[out->token_count++] = (ragel_c_syntax_token){
         (in << 8) | width, 3u << 30, pos, 0, 0
     };
 }
@@ -2420,7 +2439,7 @@ static inline void syntax_field_push(ragel_c_track_fixed *tf, uint8_t b, uint32_
         if (json ? b != '\\' && b != '"' && b >= 0x20
                  : l->mode == HTML_REFERENCES ? b != '&'
                  : l->mode != PERCENT_BASE64 && b != '%' && (l->mode != FORM || b != '+')) return;
-        out->tokens[out->token_count++] = (ragel_c_syntax_token){0, 1u << 30, 0, 0, 0};
+        out->events.tokens[out->token_count++] = (ragel_c_syntax_token){0, 1u << 30, 0, 0, 0};
         l->lexer = tf->lexer;
         l->pos = i;
         l->state = TEXT;
@@ -2758,7 +2777,7 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
                     ragel_morph_chunk(prog, st, freq256, roles48, triage ? NULL : role_lut,
                                       sketch_bytes, i - chunk_size, buffered, syntax);
                     memcpy(committed, committed + chunk_size, 3);
-                    if (enable_sk) ragel_sketch_raw(st, sketch_bytes, buffered, collect_morph && !track_only);
+                    if (enable_sk) ragel_commit_raw(st, cgo->events.raw_keys, sketch_bytes, buffered, collect_morph && !track_only);
                     buffered = 0;
                     --i;
                     continue;
@@ -2950,7 +2969,7 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
                     memcpy(committed, committed + chunk_size, 3);
                 }
 #endif
-                if (enable_sk) ragel_sketch_raw(st, sketch_bytes, buffered, collect_morph && !track_only);
+                if (enable_sk) ragel_commit_raw(st, cgo->events.raw_keys, sketch_bytes, buffered, collect_morph && !track_only);
                 buffered = 0;
             }
         }
@@ -3008,7 +3027,7 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
             ragel_morph_chunk(prog, st, freq256, roles48, triage ? NULL : role_lut, sketch_bytes,
                               i - (int32_t)buffered, buffered, syntax);
 #endif
-        if (enable_sk) ragel_sketch_raw(st, sketch_bytes, buffered, collect_morph && !track_only);
+        if (enable_sk) ragel_commit_raw(st, cgo->events.raw_keys, sketch_bytes, buffered, collect_morph && !track_only);
     }
     if (!track_only && enable_dec && i == n) {
         ragel_sd_finish(sd, st, enable_sk, norm_buf, norm_raw_from, norm_raw_to);

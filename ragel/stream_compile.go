@@ -3524,7 +3524,7 @@ func (b *Builder) compileStreaming(opts ...minirehs.Option) (*Program, error) {
 	prodDFAs, standaloneDFAs, dfaAutoStartMask, standaloneAutoMask, dfaToStandalone, prodOfDFA, prodSlotOfDFA := compileParallelAndProductDFAs(b.parallelDFAs)
 
 	subFactories := make([]func() TrackState, len(b.trackStateSpecs))
-	var subAutoStartMask, subEOFOnlyMask uint64
+	var subAutoStartMask, subEOFOnlyMask, deferredSketchMask uint64
 	for i, spec := range b.trackStateSpecs {
 		subFactories[i] = spec.factory
 		if spec.autoStart {
@@ -3533,6 +3533,9 @@ func (b *Builder) compileStreaming(opts ...minirehs.Option) (*Program, error) {
 		if spec.factory != nil {
 			if eo, ok := spec.factory().(EOFOnlyTrackState); ok && eo.EOFOnly() {
 				subEOFOnlyMask |= uint64(1) << i
+				if _, ok := eo.(regionSketchReceiver); ok && spec.autoStart {
+					deferredSketchMask |= uint64(1) << i
+				}
 			}
 		}
 	}
@@ -3597,6 +3600,7 @@ func (b *Builder) compileStreaming(opts ...minirehs.Option) (*Program, error) {
 		numSubMachines:     len(b.trackStateSpecs),
 		subAutoStartMask:   subAutoStartMask,
 		subEOFOnlyMask:     subEOFOnlyMask,
+		deferredSketchMask: deferredSketchMask,
 		subFactories:       subFactories,
 		patMeta:            cs.metas,
 		entryTable:         entryTable,

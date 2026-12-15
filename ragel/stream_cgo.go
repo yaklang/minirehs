@@ -66,6 +66,8 @@ var (
 	_ [C.RAGEL_MAX_RUNNERS - maxRunners]byte
 	_ [unsafe.Sizeof(glushkovRunner{}) - unsafe.Sizeof(C.ragel_c_runner{})]byte
 	_ [unsafe.Sizeof(C.ragel_c_runner{}) - unsafe.Sizeof(glushkovRunner{})]byte
+	_ [C.RAGEL_RAW_SKETCH_KEYS - (maxDeferredBytes - 2)]byte
+	_ [unsafe.Sizeof(C.ragel_c_events{}) - C.RAGEL_SYNTAX_BATCH*unsafe.Sizeof(syntaxToken{})]byte
 	_ [unsafe.Offsetof(glushkovRunner{}.state) - unsafe.Offsetof(C.ragel_c_runner{}.state)]byte
 	_ [unsafe.Offsetof(C.ragel_c_runner{}.state) - unsafe.Offsetof(glushkovRunner{}.state)]byte
 
@@ -1020,7 +1022,7 @@ func (tr *trackRuntime) consumeSyntax(sc *Scratch) {
 		clear(b.field_bytes[:b.field_count])
 		b.field_count = 0
 	}
-	items := (*[C.RAGEL_SYNTAX_BATCH]syntaxToken)(unsafe.Pointer(&b.tokens[0]))
+	items := (*[C.RAGEL_SYNTAX_BATCH]syntaxToken)(unsafe.Pointer(&b.events[0]))
 	for _, t := range items[:b.token_count] {
 		switch t.from >> 30 {
 		case 0:
@@ -1150,6 +1152,7 @@ func (p *Program) marshalC99RawIn(sc *Scratch, startI int, opts StreamOptions, l
 	}
 
 	if opts.EnableSketch12 {
+		st.defer_raw_sketch = boolToU8(sc.rawSketchKeys != nil)
 		st.sketch.cnt = C.int32_t(sc.rawSketch.cnt)
 		st.sketch.b0 = C.uint8_t(sc.rawSketch.b0)
 		st.sketch.b1 = C.uint8_t(sc.rawSketch.b1)
@@ -1243,6 +1246,13 @@ func (p *Program) unmarshalC99RawOut(data []byte, sc *Scratch, startI int, opts 
 	}
 
 	if opts.EnableSketch12 {
+		if sc.rawSketchKeys != nil {
+			// A callback may split a gram anywhere. Copy only newly
+			// committed keys. The prefix belongs to the same Go lane.
+			src := (*[C.RAGEL_RAW_SKETCH_KEYS]uint32)(unsafe.Pointer(&sc.cgo.raw.events[0]))
+			start, end := max(0, sc.rawSketch.cnt-2), max(0, int(st.sketch.cnt)-2)
+			copy(sc.rawSketchKeys[start:end], src[start:end])
+		}
 		sc.rawSketch.cnt = int(st.sketch.cnt)
 		sc.rawSketch.b0 = byte(st.sketch.b0)
 		sc.rawSketch.b1 = byte(st.sketch.b1)

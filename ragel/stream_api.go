@@ -99,9 +99,31 @@ type TrackState interface {
 // via OnMatch callbacks and/or OnEOF(ctx). When autoStart is true, ScanStream
 // records subEnteredMask so Reset() and OnEOF() execute normally while keeping
 // activeSubMask == 0 from byte 0 so the C99 fast kernel runs from index 0.
+//
+// With RegionScanner and EnableSketch12, a single active auto-start
+// EOF-only state can opt into deferred raw hashing by implementing
+//
+//	DeferRegionRawSketch12(n int) []uint32
+//
+// Returning n-2 writable words requests rolling gram keys instead of
+// RawSketch12. The first key is the first three ASCII-folded bytes,
+// most significant byte first. Each subsequent key is a four-gram
+// with the three-byte suffix in its low 24 bits. Read the keys at
+// raw EOF or in the visitor. RawSketch12 stays zero for that lane.
+// Other lengths, multiple receivers, syntax collection or a skipped
+// state leave the ordinary sketch enabled. The method need not be called
+// for every length. Reset should forget any previous transfer. Normalized
+// and base64 sketches are unaffected.
 type EOFOnlyTrackState interface {
 	TrackState
 	EOFOnly() bool
+}
+
+// regionSketchReceiver is the optional raw transfer described on
+// EOFOnlyTrackState. The same state can accept some sizes and decline others.
+type regionSketchReceiver interface {
+	EOFOnlyTrackState
+	DeferRegionRawSketch12(n int) []uint32
 }
 
 type trackStateSpec struct {
