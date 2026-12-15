@@ -99,3 +99,56 @@ func TestReuseDecodeQueuesAcrossEngines(t *testing.T) {
 		}
 	}
 }
+
+func TestPercentForkProbe(t *testing.T) {
+	// Every pair of bytes after a percent sign, including truncated
+	// escapes at the decode limit. The full decoder defines the fork.
+	var sd streamDecoder
+	raw := []byte("href=%00%AF")
+	const at = 5
+	var stats StreamStats
+	for i := 0; i < 1<<16; i++ {
+		raw[at+1], raw[at+2] = byte(i>>8), byte(i)
+		for _, end := range []int{at + 1, at + 2, at + 3, len(raw)} {
+			sd.decLimit = end
+			var ref StreamStats
+			step := decodeOneStep(raw[at:end], raw[:at], 0, false, false, false, false, false, false, -1, &ref)
+			if sd.changesAt(raw, at, &stats) != step.changed {
+				t.Fatalf("probe mismatch at %x", raw[:end])
+			}
+		}
+	}
+	sd.seenPlus, sd.s0.convertQueryPlus, sd.decLimit = true, true, 2
+	if !sd.changesAt([]byte("+%"), 1, &stats) {
+		t.Fatal("translated plus in prefix did not cause a fork")
+	}
+	if !reflect.DeepEqual(stats, StreamStats{}) {
+		t.Fatal("probe changed live counters")
+	}
+}
+
+func TestPercentASCIIEndpoints(t *testing.T) {
+	p := syntaxProgram(t)
+	defer p.Close()
+	const hex = "0123456789ABCDEF"
+	for _, engine := range []*Program{p, p.PureGoView()} {
+		sc, err := engine.NewScratch()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sc.Close()
+		for b := byte(32); b < 128; b++ {
+			raw := []byte{'%', hex[b>>4], hex[b&15]}
+			if _, err = engine.ScanStream(raw, 0, StreamOptions{EnableInlineDecode: true, MaxDecodeBytes: 3}, sc); err != nil {
+				t.Fatal(err)
+			}
+			out := sc.NormBytes()
+			if len(out) != 1 || out[0] != asciiLowerLUT[b] || sc.Stats.URLEncBytes != 3 {
+				t.Fatalf("%s decoded as %q, encoded bytes %d", raw, out, sc.Stats.URLEncBytes)
+			}
+			if from, to := sc.NormRawRange(0, 1); from != 0 || to != 3 {
+				t.Fatalf("%s mapped to [%d,%d)", raw, from, to)
+			}
+		}
+	}
+}

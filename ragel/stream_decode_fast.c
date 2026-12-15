@@ -947,6 +947,19 @@ static inline sd_step_res sd_decode_one_step(
         r.emit[0] = sd_lower(b);
         return r;
     }
+    /* Ordinary percent-encoded ASCII. Leave NUL, whitespace
+     * controls and multibyte forms to the contextual decoder. */
+    if (b == '%' && n >= 3 && (unsigned)(src[1] - '2') <= 5) {
+        int lo = sd_unhex(src[2]);
+        if (lo >= 0) {
+            sd_step_res r = {0};
+            r.consumed = 3;
+            r.emit_len = r.changed = 1;
+            r.emit[0] = sd_lower((uint8_t)(((src[1] - '0') << 4) | lo));
+            if (!pass) cnt->url_enc_bytes += 3;
+            return r;
+        }
+    }
     return sd_decode_special(src, n, prev_trail, prev_len, pass, convert_query_plus,
                              strip_json_split, strip_shell_dbl_bs, strip_shell_empty_q,
                              strip_esc_el_braces, in_css_hex_run, tag_open_age, cnt);
@@ -1365,6 +1378,45 @@ static int sd_has_pct_hex_in(const uint8_t *src, int32_t len) {
     return 0;
 }
 
+/* Every complete hex escape changes the stream, including compound
+ * forms. A translated plus in the prefix also requires a fork. The
+ * real step still handles tag context, counters and raw endpoints. */
+static inline int sd_changes_at(
+    const ragel_c_sd_state *sd, const uint8_t *raw, int32_t i
+) {
+    if ((sd->s0_convert_query_plus && sd->seen_plus) ||
+        (raw[i] == '%' && sd->dec_limit - i >= 3 && sd_is_hex(raw[i+1]) && sd_is_hex(raw[i+2])))
+        return 1;
+    uint8_t tmp_trail[10];
+    int32_t t_len = 0;
+    int32_t start_t = (i > 10) ? (i - 10) : 0;
+    for (int32_t k = start_t; k < i; k++) {
+        uint8_t ch = sd_lower(raw[k]);
+        if (sd->s0_convert_query_plus && ch == '+') ch = ' ';
+        tmp_trail[t_len++] = ch;
+    }
+    int32_t tag_age = -1;
+    if (i > 0) {
+        int32_t start_tag = (i > 25) ? (i - 25) : 0;
+        for (int32_t k = start_tag; k < i; k++) {
+            tag_age = sd_update_tag_age(tag_age, sd_lower(raw[k]));
+        }
+    }
+    sd_counters probe_cnt;
+    memset(&probe_cnt, 0, sizeof(probe_cnt));
+    probe_cnt.comment_hits = sd->comment_hits;
+    sd_step_res probe = sd_decode_one_step(
+        raw + i, sd->dec_limit - i,
+        tmp_trail, t_len,
+        0,
+        sd->s0_convert_query_plus, sd->s0_strip_json_split,
+        sd->s0_strip_shell_dbl_bs, sd->s0_strip_shell_empty_q,
+        sd->s0_strip_esc_el_braces,
+        0, tag_age, &probe_cnt
+    );
+    return probe.changed;
+}
+
 RAGEL_SD_NOINLINE void ragel_sd_step_raw_byte(
     ragel_c_sd_state *sd,
     const uint8_t *raw,
@@ -1395,36 +1447,7 @@ RAGEL_SD_NOINLINE void ragel_sd_step_raw_byte(
                     &sd->s0_strip_shell_empty_q, &sd->s0_strip_esc_el_braces
                 );
             }
-            uint8_t tmp_trail[10];
-            int32_t t_len = 0;
-            int32_t start_t = (i > 10) ? (i - 10) : 0;
-            /* A rejected probe must never walk the entire prefix again. */
-            int has_pre_plus = sd->s0_convert_query_plus && sd->seen_plus;
-            for (int32_t k = start_t; k < i; k++) {
-                uint8_t ch = sd_lower(raw[k]);
-                if (sd->s0_convert_query_plus && ch == '+') ch = ' ';
-                tmp_trail[t_len++] = ch;
-            }
-            int32_t tag_age = -1;
-            if (i > 0) {
-                int32_t start_tag = (i > 25) ? (i - 25) : 0;
-                for (int32_t k = start_tag; k < i; k++) {
-                    tag_age = sd_update_tag_age(tag_age, sd_lower(raw[k]));
-                }
-            }
-            sd_counters probe_cnt;
-            memset(&probe_cnt, 0, sizeof(probe_cnt));
-            probe_cnt.comment_hits = sd->comment_hits;
-            sd_step_res probe = sd_decode_one_step(
-                raw + i, sd->dec_limit - i,
-                tmp_trail, t_len,
-                0,
-                sd->s0_convert_query_plus, sd->s0_strip_json_split,
-                sd->s0_strip_shell_dbl_bs, sd->s0_strip_shell_empty_q,
-                sd->s0_strip_esc_el_braces,
-                0, tag_age, &probe_cnt
-            );
-            if (!probe.changed && !has_pre_plus) {
+            if (!sd_changes_at(sd, raw, i)) {
                 if (b == ' ') sd->seen_space = 1;
                 return;
             }

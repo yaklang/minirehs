@@ -2029,6 +2029,56 @@ func (sd *streamDecoder) finishStable(q *decodeStageBuf, normBuf []byte, normRaw
 	q.head += n
 }
 
+// Complete hex escapes and an earlier translated plus always require
+// a fork. Only ambiguous triggers need a bounded lookbehind probe.
+// The actual decoder determines the output, counters and source spans.
+func (sd *streamDecoder) changesAt(raw []byte, i int, stats *StreamStats) bool {
+	if sd.s0.convertQueryPlus && sd.seenPlus ||
+		raw[i] == '%' && sd.decLimit-i >= 3 && isHexByte(raw[i+1]) && isHexByte(raw[i+2]) {
+		return true
+	}
+	var tmpTrail [10]byte
+	tLen := 0
+	startT := i - 10
+	if startT < 0 {
+		startT = 0
+	}
+	for k := startT; k < i; k++ {
+		ch := asciiLowerLUT[raw[k]]
+		if sd.s0.convertQueryPlus && ch == '+' {
+			ch = ' '
+		}
+		tmpTrail[tLen] = ch
+		tLen++
+	}
+	tagAge := -1
+	if i > 0 {
+		startTag := i - 25
+		if startTag < 0 {
+			startTag = 0
+		}
+		for k := startTag; k < i; k++ {
+			tagAge = updateTagAge(tagAge, asciiLowerLUT[raw[k]])
+		}
+	}
+	var probeStats StreamStats
+	probeStats.CommentHits = stats.CommentHits
+	res := decodeOneStep(
+		raw[i:sd.decLimit],
+		tmpTrail[:tLen],
+		0,
+		sd.s0.convertQueryPlus,
+		sd.s0.stripJSONSplit,
+		sd.s0.stripShellDblBS,
+		sd.s0.stripShellEmptyQ,
+		sd.s0.stripEscELBraces,
+		false,
+		tagAge,
+		&probeStats,
+	)
+	return res.changed
+}
+
 func (sd *streamDecoder) stepRawByte(raw []byte, i int, normBuf []byte, normRawFrom, normRawTo []int32, stats *StreamStats) {
 	if i >= sd.decLimit {
 		return
@@ -2048,49 +2098,7 @@ func (sd *streamDecoder) stepRawByte(raw []byte, i int, normBuf []byte, normRawF
 				sd.s0.shortFlagsChecked = true
 				sd.s0.stripJSONSplit, sd.s0.stripShellDblBS, sd.s0.stripShellEmptyQ, sd.s0.stripEscELBraces = computeShortStripFlags(raw[:sd.decLimit])
 			}
-			// Build temporary lookbehind from raw[:i] to verify this trigger truly decodes at i
-			var tmpTrail [10]byte
-			tLen := 0
-			startT := i - 10
-			if startT < 0 {
-				startT = 0
-			}
-			// A rejected probe must never walk the entire prefix again.
-			hasPrePlus := sd.s0.convertQueryPlus && sd.seenPlus
-			for k := startT; k < i; k++ {
-				ch := asciiLowerLUT[raw[k]]
-				if sd.s0.convertQueryPlus && ch == '+' {
-					ch = ' '
-				}
-				tmpTrail[tLen] = ch
-				tLen++
-			}
-			tagAge := -1
-			if i > 0 {
-				startTag := i - 25
-				if startTag < 0 {
-					startTag = 0
-				}
-				for k := startTag; k < i; k++ {
-					tagAge = updateTagAge(tagAge, asciiLowerLUT[raw[k]])
-				}
-			}
-			var probeStats StreamStats
-			probeStats.CommentHits = stats.CommentHits
-			res := decodeOneStep(
-				raw[i:sd.decLimit],
-				tmpTrail[:tLen],
-				0,
-				sd.s0.convertQueryPlus,
-				sd.s0.stripJSONSplit,
-				sd.s0.stripShellDblBS,
-				sd.s0.stripShellEmptyQ,
-				sd.s0.stripEscELBraces,
-				false,
-				tagAge,
-				&probeStats,
-			)
-			if !res.changed && !hasPrePlus {
+			if !sd.changesAt(raw, i, stats) {
 				if b == ' ' {
 					sd.seenSpace = true
 				}
