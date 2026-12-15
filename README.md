@@ -6,8 +6,8 @@
 "几百条正则逐条全量匹配" 的 `O(N_patterns x N_bytes)` 开销。
 
 名字取 "mini Regex Hyperscan"，使用 Go 自动机和自带 C99 SIMD 内核实现批量匹配。
-正则确认只复用仓库现有的 VillanCh/go-pcre2-lite；需要 `CGO_ENABLED=1` 和相应 C 工具链，
-不引入 dlclark/regexp2 或其他新依赖，也不提供无 cgo 的确认器替代实现。
+两种构建都用 VillanCh/go-pcre2-lite 确认 PCRE2 规则。
+`CGO_ENABLED=0` 使用纯 Go 实现，`CGO_ENABLED=1` 使用 C 工具链编译自带的原生实现。
 
 ## 在 yak 语言里使用 (rehs 库)
 
@@ -53,21 +53,19 @@ group.Close()
   `MatchedIndexes(data)`、`MatchedPatterns(data)`、`Count(data)`、`Scan(data, cb)`、
   `Patterns()`、`Len()`、`Info()`、`Close()`。
 
-`BuildGroup` 默认走自托管 `mvscan` 后端，自动编入纯 C99 位并行内核
-(编译日志 `c_kernel=true`)。构建需要 `CGO_ENABLED=1`，无需额外 build tag。
+`BuildGroup` 默认走自托管 `mvscan` 后端。开启 cgo 后自动编入 C99 位并行内核
+(编译日志 `c_kernel=true`)，无需额外 build tag。
 
 ## 设计原则
 
-1. **cgo 与原生内核**: 默认编入 `mvscan` 的纯 C99 位并行内核；保留 Go 参考执行器用于差分验证，
-   但 PCRE2 确认器需要 cgo，不承诺 `CGO_ENABLED=0` 可构建。
+1. **cgo 与原生内核** 开启 cgo 时编入 `mvscan` 的 C99 位并行内核，关闭时使用 Go 执行器。
 2. **复用已有依赖**: 不引入新的第三方库。CGO SIMD 是自带的纯 C99 内核
    (`native/teddy.c` / `native/mvscan/`), **不链接、不 dlopen libhs 等任何外部库**。
    (历史上的 vectorscan/libhs 对照桥已于 2026-06 整体移除, 见 `MINI_VECTOR_SCAN_IMPL.md` 第 0' 节。)
 3. **SIMD 标量兜底**: CPU 不支持 SIMD 时使用标量实现，保持匹配结果一致。
 4. **结果一致**: 任何后端 (纯 Go / CGO-SIMD / stdlib) 对同一条 RE2 正则的命中集合
    **逐字节相同** (差分测试保证), 因为预过滤只决定"验证哪些位置", 验证逻辑共享。
-5. **复用 yaklang 生态**: 特性 gate 与 PCRE2 兜底直接复用 `common/utils/regexp-utils`，
-   唯一的外部正则引擎是 VillanCh/go-pcre2-lite。
+5. **正则确认** 优先使用标准库 `regexp`，需要 PCRE2 的表达式交给 VillanCh/go-pcre2-lite。
 
 ## 后端分档 (Tier)
 
@@ -75,7 +73,7 @@ group.Close()
 |------|------|------|------|----------|
 | 1 | mvs | 自托管 mvscan: rune/字节级 Glushkov 位并行 NFA + 字面量预过滤 (CGO 时纯 C99 内核) | **存在性** (From/To=-1) 或精确偏移 | `WithBackend(BackendMVS)`; `BuildGroup` 默认选用 |
 | 2 | engine | 自带 Teddy SIMD (NEON / SSSE3) 多字面量预过滤 | RE2 精确偏移 | `CGO_ENABLED=1` (默认, 无需额外 tag) |
-| 3 | engine | Go 标量 Aho-Corasick | RE2 精确偏移 | 标量参考执行器；包构建仍需要 cgo |
+| 3 | engine | Go 标量 Aho-Corasick | RE2 精确偏移 | `CGO_ENABLED=0` |
 | 4 | stdlib | 无 (逐条全量匹配) | RE2 精确偏移 | 显式 `WithBackend(BackendStdlib)`, 作 oracle / 基线 |
 
 引擎 (Tier 2/3) 核心流程: **字面量提取 -> Aho-Corasick 预过滤 (一次扫描, 含位置) -> 邻域窗口验证**。

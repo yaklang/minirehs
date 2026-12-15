@@ -1,5 +1,3 @@
-//go:build cgo
-
 package minirehs
 
 import (
@@ -129,6 +127,46 @@ func TestImageLazyVerifierFailureReturnsError(t *testing.T) {
 }
 
 const programLimitedPCRE = `(*LIMIT_MATCH=10)(*NO_AUTO_POSSESS)(*NO_START_OPT)(a+)+$`
+
+func TestPCREHeapLimitOnScratchReuse(t *testing.T) {
+	// Both patterns use PCRE2. A large match on the first must not
+	// increase the effective heap budget of the second.
+	db, err := Compile([]Pattern{
+		{ID: 1, Expr: `(*LIMIT_HEAP=4096)^(a)+$`},
+		{ID: 2, Expr: `(*LIMIT_HEAP=1)^(a)+$`},
+	}, WithBackend(BackendStdlib), WithReportLocation(false), WithLogger(silentLogger{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	sc, err := db.NewScratch()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sc.Close()
+	for _, size := range []int{128, 1, 4096, 1, 128} {
+		var ids []PatternID
+		err = db.Scan([]byte(strings.Repeat("a", size)), sc, func(m Match) bool {
+			ids = append(ids, m.ID)
+			return true
+		})
+		if size == 1 {
+			if err != nil || len(ids) != 2 || ids[0] != 1 || ids[1] != 2 {
+				t.Fatalf("reuse after limit: ids=%v err=%v", ids, err)
+			}
+			continue
+		}
+		var failure *ScanError
+		if !errors.As(err, &failure) || !failure.Incomplete || !failure.HasRule || failure.RuleID != 2 ||
+			failure.Category != "heap_limit" || failure.NativeCode == nil || *failure.NativeCode != -63 ||
+			!IsExecutionLimit(err) || len(ids) != 1 || ids[0] != 1 {
+			t.Fatalf("size=%d ids=%v err=%v", size, ids, err)
+		}
+	}
+	if IsExecutionLimit(pcrelite.ErrNoMemory) {
+		t.Fatal("allocation failure classified as a pattern budget")
+	}
+}
 
 func TestPCREExecutionErrorsPropagate(t *testing.T) {
 	for _, backend := range []BackendKind{BackendEngine, BackendStdlib, BackendMVS} {

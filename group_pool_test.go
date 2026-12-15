@@ -341,7 +341,9 @@ func TestGroupRealBurstThenSmallRecord(t *testing.T) {
 	root := s.(*scratch)
 	defer root.Close()
 	g.putScratch(s)
-	input := append(bytes.Repeat([]byte("ab"), 300000), []byte(" end-marker")...)
+	// Exceed the cache budget with the eight-byte litHit array alone.
+	// Only the native prefilter also keeps a buffer of packed C pairs.
+	input := append(bytes.Repeat([]byte("ab"), int(groupScratchBufferBudget/8)+1), []byte(" end-marker")...)
 	indexes, err := g.MatchedIndexesErr(input)
 	if err != nil || len(indexes) != 2 || indexes[0] == indexes[1] {
 		t.Fatalf("burst did not process the full input through the end marker: %v %v", indexes, err)

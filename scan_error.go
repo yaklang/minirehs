@@ -52,7 +52,7 @@ func verifierScanError(cp *compiledPattern, err error) error {
 }
 
 // IsExecutionLimit reports whether err means the backend gave up on a subject
-// because it exceeded its backtracking match or depth budget. The pattern could
+// because it exceeded its backtracking match, depth or heap budget. The pattern could
 // not be evaluated on that subject, but that says nothing about other patterns
 // or other files; callers aggregating many patterns per file may skip this one
 // instead of failing the whole scan.
@@ -65,7 +65,7 @@ func IsExecutionLimit(err error) bool {
 	}
 	var scanErr *ScanError
 	if errors.As(err, &scanErr) {
-		return scanErr.Category == "match_limit" || scanErr.Category == "depth_limit"
+		return scanErr.Category == "match_limit" || scanErr.Category == "depth_limit" || scanErr.Category == "heap_limit"
 	}
 	return false
 }
