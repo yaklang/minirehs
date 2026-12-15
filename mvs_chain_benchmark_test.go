@@ -13,15 +13,23 @@ import (
 // One iteration scans every record in the workload, in corpus order. Measure
 // process CPU (including C) during that loop, and latency in a separate pass.
 func BenchmarkRoseChain(b *testing.B) {
-	for _, name := range []string{"MITM", "GetRequest", "Missing", "Infix"} {
+	benchmarkNativeCorpus(b, []string{"MITM", "GetRequest", "Missing", "Infix"}, false)
+}
+
+func BenchmarkNativePhase2(b *testing.B) {
+	benchmarkNativeCorpus(b, []string{"MITM", "GetRequest", "Missing", "Infix", "ShortMITM", "ShortGetRequest"}, true)
+}
+
+func benchmarkNativeCorpus(b *testing.B, names []string, phase2 bool) {
+	for _, name := range names {
 		b.Run(name, func(b *testing.B) {
 			var pats []Pattern
 			var records [][]byte
 			switch name {
-			case "MITM":
+			case "MITM", "ShortMITM":
 				pats, _ = compilableMITMPatterns(b)
 				records, _ = loadCorpus(b)
-			case "GetRequest":
+			case "GetRequest", "ShortGetRequest":
 				pats = getRequestImagePatterns(b)
 				records, _ = loadCorpus(b)
 			default:
@@ -35,14 +43,33 @@ func BenchmarkRoseChain(b *testing.B) {
 				}
 				records = [][]byte{data}
 			}
+			if name == "ShortMITM" || name == "ShortGetRequest" {
+				var short [][]byte
+				for _, data := range records {
+					if len(data) < 512 {
+						short = append(short, data)
+					}
+				}
+				records = short
+			}
+			if phase2 && (name == "GetRequest" || name == "MITM") && len(records) != 1332 {
+				b.Skip("set MINIREHS_FULL_CORPUS=1")
+			}
 			var size int64
 			for _, data := range records {
 				size += int64(len(data))
 			}
-			for _, enabled := range []bool{false, true} {
+			variants := []bool{false, true}
+			if phase2 {
+				variants = []bool{true}
+			}
+			for _, enabled := range variants {
 				label := "Off"
 				if enabled {
 					label = "On"
+				}
+				if phase2 {
+					label = selectedPhase2Mode(b)
 				}
 				b.Run(label, func(b *testing.B) {
 					old := roseChainEnabled
@@ -126,6 +153,9 @@ func roseIndexBytes(m *mvsDB) uintptr {
 		}
 		if h.confirmHeads != nil {
 			size += uintptr(h.confirmMask+1)*12 + uintptr(len(li.literals))*4
+		}
+		if h.triggerLengths != nil {
+			size += 16384 * 4
 		}
 		if h.prefixLengths != nil {
 			size += 1024 * 4

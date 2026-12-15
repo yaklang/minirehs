@@ -28,6 +28,9 @@
  * 关键词: minirehs, prefilter, Teddy, fingerprint, SIMD, shufti, PSHUFB, NEON, Aho-Corasick
  */
 
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
 #include <stdint.h>
 #include <stddef.h>
 #include <stdlib.h>
@@ -36,8 +39,8 @@
 #if defined(__x86_64__) || defined(_M_X64)
 #include <emmintrin.h> /* SSE2 */
 #define MREHS_X86 1
-#if defined(__GNUC__) || defined(__clang__)
-#include <tmmintrin.h> /* SSSE3 intrinsics (pshufb) */
+#if defined(__GNUC__) || defined(__clang__) || defined(_MSC_VER)
+#include <immintrin.h> /* SSSE3 intrinsics (pshufb) */
 #define MREHS_X86_SSSE3 1
 #endif
 #elif defined(__aarch64__) || defined(_M_ARM64)
@@ -65,6 +68,7 @@ typedef struct mrehs_pf {
 
     /* ---- Teddy ---- */
     int32_t   useTeddy;       /* 1 表示扫描走 Teddy, 否则走 AC */
+    int32_t   avx2;         /* Immutable ISA selection, made when building the dictionary. */
     int32_t   teddyM;         /* 指纹长度 1..4 */
     uint8_t   tLo[TEDDY_PLANES][TEDDY_MAXM][16]; /* tLo[pl][m][nibble] = 平面 pl 第 m 指纹字节低半字节桶位图 */
     uint8_t   tHi[TEDDY_PLANES][TEDDY_MAXM][16];
@@ -88,9 +92,19 @@ typedef struct mrehs_pf {
     int32_t  *confirmNext;
     uint32_t  confirmMask;
     uint32_t  confirmLengths;
+    uint32_t *triggerLengths; /* four-byte prefix -> possible confirmation lengths >=4 */
     uint32_t *prefixLengths; /* 1024 hashed two-byte prefixes, one length mask each */
 } mrehs_pf;
 
+#if defined(_MSC_VER) && !defined(__clang__)
+#define TEDDY_TARGET(isa) __declspec(noinline)
+static inline int teddy_ctz32(uint32_t v) { unsigned long n; _BitScanForward(&n,v); return (int)n; }
+static inline int teddy_ctz64(uint64_t v) { unsigned long n; _BitScanForward64(&n,v); return (int)n; }
+#else
+#define TEDDY_TARGET(isa) __attribute__((target(isa)))
+#define teddy_ctz32(v) __builtin_ctz(v)
+#define teddy_ctz64(v) __builtin_ctzll(v)
+#endif
 static inline uint8_t ascii_lower_byte(uint8_t c) {
     if (c >= (uint8_t)'A' && c <= (uint8_t)'Z') return (uint8_t)(c + ('a' - 'A'));
     return c;
@@ -104,7 +118,7 @@ static inline int ascii_equal_lower(const uint8_t *data, const uint8_t *lower, s
 }
 
 #if defined(MREHS_X86_SSSE3)
-__attribute__((target("ssse3")))
+TEDDY_TARGET("ssse3")
 static inline __m128i ascii_lower_ssse3(__m128i v) {
     __m128i afterA = _mm_cmpgt_epi8(v, _mm_set1_epi8('A' - 1));
     __m128i beforeZ = _mm_cmpgt_epi8(_mm_set1_epi8('Z' + 1), v);
@@ -186,8 +200,56 @@ static void build_confirm_index(mrehs_pf *pf, int filterLengths) {
     }
 }
 
+/* Independent of the fingerprint width. In a mixed dictionary a two-byte
+ * literal sets M=2 for every rule. The four-byte table avoids rolling up to
+ * sixteen FNV steps for unrelated longer literals sharing its first bytes.
+ * Hash collisions union lengths; exact confirmation and event order are unchanged. */
+#define TEDDY_TRIGGER_SLOTS 16384
+static inline uint32_t teddy_trigger_slot(uint8_t a, uint8_t b, uint8_t c, uint8_t d) {
+    uint32_t key=(uint32_t)a | ((uint32_t)b<<8) | ((uint32_t)c<<16) | ((uint32_t)d<<24);
+    return ((key ^ (key>>16)) * UINT32_C(2654435761)) >> 18;
+}
+static void teddy_prepare_triggers(mrehs_pf *pf) {
+    if (!pf->confirmHeads || pf->triggerLengths) return;
+    pf->triggerLengths=(uint32_t *)calloc(TEDDY_TRIGGER_SLOTS,sizeof(uint32_t));
+    if (!pf->triggerLengths) return;
+    for (int32_t j=0;j<pf->numLit;j++) {
+        int32_t off=pf->litOff[j], n=pf->litOff[j+1]-off;
+        if (n<4) continue;
+        const uint8_t *s=pf->litBytes+off;
+        pf->triggerLengths[teddy_trigger_slot(s[0],s[1],s[2],s[3])] |= 1u<<(n>16?16:n);
+    }
+}
+
 /* ---- Teddy 构建 ---- */
 /* 入参: litFlat 拼接字面量字节, litOff 长度 numLit+1 的偏移表. 成功置 useTeddy=1. */
+static int teddy_has_ssse3(void) {
+#if defined(MREHS_X86_SSSE3) && defined(_MSC_VER)
+    int regs[4]; __cpuidex(regs, 1, 0); return (regs[2] & (1 << 9)) != 0;
+#elif defined(MREHS_X86_SSSE3)
+    return __builtin_cpu_supports("ssse3") != 0;
+#else
+    return 0;
+#endif
+}
+
+static int teddy_has_avx2(void) {
+#if defined(MREHS_X86_SSSE3) && defined(_MSC_VER)
+    int regs[4];
+    __cpuid(regs, 0);
+    if (regs[0] < 7) return 0;
+    __cpuidex(regs, 1, 0);
+    if ((regs[2] & (3 << 27)) != (3 << 27) || (_xgetbv(0) & 6) != 6) return 0;
+    __cpuidex(regs, 7, 0);
+    return (regs[1] & (1 << 5)) != 0;
+#elif defined(MREHS_X86_SSSE3)
+    /* GCC and Clang's CPU dispatcher also checks OS XSAVE YMM state. */
+    return __builtin_cpu_supports("avx2") != 0;
+#else
+    return 0;
+#endif
+}
+
 static void build_teddy(mrehs_pf *pf, const uint8_t *litFlat, const int32_t *litOff,
                         int32_t numLit) {
     pf->useTeddy = 0;
@@ -215,6 +277,7 @@ static void build_teddy(mrehs_pf *pf, const uint8_t *litFlat, const int32_t *lit
     memcpy(pf->litOff, litOff, (size_t)(numLit + 1) * sizeof(int32_t));
 
     pf->teddyM = M;
+    pf->avx2 = teddy_has_avx2();
     memset(pf->tLo, 0, sizeof(pf->tLo));
     memset(pf->tHi, 0, sizeof(pf->tHi));
     memset(pf->prefix2, 0, sizeof(pf->prefix2));
@@ -316,6 +379,7 @@ MREHS_API void mrehs_pf_free(mrehs_pf *pf) {
     free(pf->confirmHeads);
     free(pf->confirmNext);
     free(pf->prefixLengths);
+    free(pf->triggerLengths);
     free(pf);
 }
 
@@ -341,6 +405,11 @@ static inline int32_t teddy_confirm(const mrehs_pf *pf, const uint8_t *data, siz
         uint64_t hash = 14695981039346656037ull;
         uint32_t lengths = pf->prefixLengths ? pf->prefixLengths[prefix_length_slot(prefix0, prefix1)] : pf->confirmLengths;
         size_t maxPrefix = len - pos;
+        if (pf->triggerLengths && maxPrefix >= 4) {
+            uint32_t slot=teddy_trigger_slot(prefix0,prefix1,ascii_lower_byte(data[pos+2]),ascii_lower_byte(data[pos+3]));
+            lengths &= 15u | pf->triggerLengths[slot];
+            if (!lengths) return total;
+        }
         if (maxPrefix > 16) maxPrefix = 16;
         for (unsigned k = 1; k <= maxPrefix; k++) {
             hash = confirm_hash_byte(hash, ascii_lower_byte(data[pos + k - 1]));
@@ -354,7 +423,7 @@ static inline int32_t teddy_confirm(const mrehs_pf *pf, const uint8_t *data, siz
                 int32_t j = entry - 1, off = pf->litOff[j];
                 int32_t length = pf->litOff[j + 1] - off;
                 if (pos + (size_t)length <= len && ascii_equal_lower(data + pos, pf->litBytes + off, (size_t)length)) {
-                    if (total < cap) { out[total * 2] = (int32_t)(pos + (size_t)length); out[total * 2 + 1] = j; }
+                    if (total < cap) { out[(size_t)total * 2] = (int32_t)(pos + (size_t)length); out[(size_t)total * 2 + 1] = j; }
                     total++;
                 }
             }
@@ -363,7 +432,7 @@ static inline int32_t teddy_confirm(const mrehs_pf *pf, const uint8_t *data, siz
         return total;
     }
     while (bucketmap) {
-        int b = __builtin_ctz(bucketmap);
+        int b = teddy_ctz32(bucketmap);
         bucketmap &= (bucketmap - 1u);
         int32_t s = pf->bkOff[b], e = pf->bkOff[b + 1];
         for (int32_t jj = s; jj < e; jj++) {
@@ -374,8 +443,8 @@ static inline int32_t teddy_confirm(const mrehs_pf *pf, const uint8_t *data, siz
             int32_t l = pf->litOff[j + 1] - off;
             if (pos + (size_t)l <= len && ascii_equal_lower(data + pos + 2, lp + 2, (size_t)(l - 2))) {
                 if (total < cap) {
-                    out[total * 2] = (int32_t)(pos + (size_t)l); /* end (exclusive) */
-                    out[total * 2 + 1] = j;                      /* litID == 字面量下标 */
+                    out[(size_t)total * 2] = (int32_t)(pos + (size_t)l); /* end (exclusive) */
+                    out[(size_t)total * 2 + 1] = j;                      /* litID == 字面量下标 */
                 }
                 total++;
             }
@@ -410,7 +479,7 @@ static int32_t teddy_scan_scalar(const mrehs_pf *pf, const uint8_t *data, size_t
 }
 
 #if defined(MREHS_X86_SSSE3)
-__attribute__((target("ssse3")))
+TEDDY_TARGET("ssse3")
 static int32_t teddy_scan_ssse3(const mrehs_pf *pf, const uint8_t *data, size_t len,
                                 int32_t *out, int32_t cap) {
     int M = pf->teddyM;
@@ -444,13 +513,71 @@ static int32_t teddy_scan_ssse3(const mrehs_pf *pf, const uint8_t *data, size_t 
             _mm_storeu_si128((__m128i *)b0, c0);
             _mm_storeu_si128((__m128i *)b1, c1);
             while (active) {
-                int k = __builtin_ctz((unsigned)active);
+                int k = teddy_ctz32((unsigned)active);
                 active &= active - 1;
                 uint32_t bm = (uint32_t)b0[k] | ((uint32_t)b1[k] << 8);
                 total = teddy_confirm(pf, data, len, i + (size_t)k, bm, out, cap, total);
             }
         }
         i += 16;
+    }
+    for (; i + (size_t)M <= len; i++) {
+        uint32_t bm = teddy_scalar_mask_at(pf, data, i, M);
+        if (bm) total = teddy_confirm(pf, data, len, i, bm, out, cap, total);
+    }
+    return total;
+}
+
+TEDDY_TARGET("avx2")
+static inline __m256i ascii_lower_avx2(__m256i v) {
+    __m256i upper = _mm256_and_si256(_mm256_cmpgt_epi8(v, _mm256_set1_epi8('A' - 1)),
+                                      _mm256_cmpgt_epi8(_mm256_set1_epi8('Z' + 1), v));
+    return _mm256_or_si256(v, _mm256_and_si256(upper, _mm256_set1_epi8(0x20)));
+}
+
+/* Overlapping loads make the two independent PSHUFB lanes see the correct
+ * next M-1 bytes even for candidates at positions 15 and 31. */
+TEDDY_TARGET("avx2")
+static int32_t teddy_scan_avx2(const mrehs_pf *pf, const uint8_t *data, size_t len,
+                                int32_t *out, int32_t cap) {
+    int M = pf->teddyM;
+    int32_t total = 0;
+    if (len < (size_t)M) return 0;
+    __m256i loV[TEDDY_PLANES][TEDDY_MAXM], hiV[TEDDY_PLANES][TEDDY_MAXM];
+    for (int pl = 0; pl < TEDDY_PLANES; pl++) {
+        for (int m = 0; m < M; m++) {
+            loV[pl][m] = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)pf->tLo[pl][m]));
+            hiV[pl][m] = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)pf->tHi[pl][m]));
+        }
+    }
+    __m256i lowNib = _mm256_set1_epi8(0x0f);
+    __m256i zero = _mm256_setzero_si256();
+    __m256i ones = _mm256_set1_epi8((char)0xff);
+
+    size_t i = 0;
+    while (i + 32 + (size_t)(M - 1) <= len) {
+        __m256i c0 = ones, c1 = ones;
+        for (int m = 0; m < M; m++) {
+            __m256i v = ascii_lower_avx2(_mm256_loadu_si256((const __m256i *)(data + i + (size_t)m)));
+            __m256i lo = _mm256_and_si256(v, lowNib);
+            __m256i hi = _mm256_and_si256(_mm256_srli_epi16(v, 4), lowNib);
+            c0 = _mm256_and_si256(c0, _mm256_and_si256(_mm256_shuffle_epi8(loV[0][m], lo), _mm256_shuffle_epi8(hiV[0][m], hi)));
+            c1 = _mm256_and_si256(c1, _mm256_and_si256(_mm256_shuffle_epi8(loV[1][m], lo), _mm256_shuffle_epi8(hiV[1][m], hi)));
+        }
+        __m256i any = _mm256_or_si256(c0, c1);
+        uint32_t active = ~(uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(any, zero));
+        if (active) {
+            uint8_t b0[32], b1[32];
+            _mm256_storeu_si256((__m256i *)b0, c0);
+            _mm256_storeu_si256((__m256i *)b1, c1);
+            while (active) {
+                int k = teddy_ctz32((unsigned)active);
+                active &= active - 1;
+                uint32_t bm = (uint32_t)b0[k] | ((uint32_t)b1[k] << 8);
+                total = teddy_confirm(pf, data, len, i + (size_t)k, bm, out, cap, total);
+            }
+        }
+        i += 32;
     }
     for (; i + (size_t)M <= len; i++) {
         uint32_t bm = teddy_scalar_mask_at(pf, data, i, M);
@@ -515,7 +642,7 @@ static int32_t teddy_scan_neon(const mrehs_pf *pf, const uint8_t *data, size_t l
                     uint64_t p0 = vgetq_lane_u64(vreinterpretq_u64_u8(c0), 0);
                     uint64_t p1 = vgetq_lane_u64(vreinterpretq_u64_u8(c1), 0);
                     while (loAny) {
-                        int shift = __builtin_ctzll(loAny) & ~7;
+                        int shift = teddy_ctz64(loAny) & ~7;
                         uint32_t bm = (uint32_t)((p0 >> shift) & 0xffu) |
                                       ((uint32_t)((p1 >> shift) & 0xffu) << 8);
                         total = teddy_confirm(pf, data, len, i + (size_t)(shift >> 3), bm, out, cap, total);
@@ -527,7 +654,7 @@ static int32_t teddy_scan_neon(const mrehs_pf *pf, const uint8_t *data, size_t l
                     uint64_t p0 = vgetq_lane_u64(vreinterpretq_u64_u8(c0), 1);
                     uint64_t p1 = vgetq_lane_u64(vreinterpretq_u64_u8(c1), 1);
                     while (hiAny) {
-                        int shift = __builtin_ctzll(hiAny) & ~7;
+                        int shift = teddy_ctz64(hiAny) & ~7;
                         uint32_t bm = (uint32_t)((p0 >> shift) & 0xffu) |
                                       ((uint32_t)((p1 >> shift) & 0xffu) << 8);
                         total = teddy_confirm(pf, data, len, i + 8u + (size_t)(shift >> 3), bm, out, cap, total);
@@ -552,7 +679,8 @@ static int32_t teddy_scan_neon(const mrehs_pf *pf, const uint8_t *data, size_t l
 static inline int32_t teddy_scan(const mrehs_pf *pf, const uint8_t *data, size_t len,
                                  int32_t *out, int32_t cap) {
 #if defined(MREHS_X86_SSSE3)
-    if (__builtin_cpu_supports("ssse3")) {
+    if (pf->avx2) return teddy_scan_avx2(pf, data, len, out, cap);
+    if (teddy_has_ssse3()) {
         return teddy_scan_ssse3(pf, data, len, out, cap);
     }
     return teddy_scan_scalar(pf, data, len, out, cap);
@@ -565,7 +693,7 @@ static inline int32_t teddy_scan(const mrehs_pf *pf, const uint8_t *data, size_t
 
 /* ---- AC 回退: 根状态 shufti SIMD 跳过 ---- */
 #if defined(MREHS_X86_SSSE3)
-__attribute__((target("ssse3")))
+TEDDY_TARGET("ssse3")
 static size_t skip_to_active_ssse3(const mrehs_pf *pf, const uint8_t *data,
                                    size_t i, size_t len) {
     __m128i loV = _mm_loadu_si128((const __m128i *)pf->loMask);
@@ -599,7 +727,7 @@ static size_t skip_to_active_ssse3(const mrehs_pf *pf, const uint8_t *data,
 static inline size_t skip_to_active(const mrehs_pf *pf, const uint8_t *data,
                                     size_t i, size_t len) {
 #if defined(MREHS_X86_SSSE3)
-    if (__builtin_cpu_supports("ssse3")) {
+    if (teddy_has_ssse3()) {
         return skip_to_active_ssse3(pf, data, i, len);
     }
     while (i < len) {
@@ -657,8 +785,8 @@ static int32_t ac_scan(const mrehs_pf *pf, const uint8_t *data, size_t len,
         int32_t end = outOff[state + 1];
         for (; off < end; off++) {
             if (total < capPairs) {
-                outPairs[total * 2] = (int32_t)(i + 1);
-                outPairs[total * 2 + 1] = outFlat[off];
+                outPairs[(size_t)total * 2] = (int32_t)(i + 1);
+                outPairs[(size_t)total * 2 + 1] = outFlat[off];
             }
             total++;
         }

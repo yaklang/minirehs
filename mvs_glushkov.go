@@ -245,8 +245,9 @@ func countPos(n *bnode) int {
 
 // mvsNFA 是一条 pattern 的 rune 级位置自动机 (位并行可执行).
 type mvsNFA struct {
-	npos  int
-	nword int
+	packed []byte // Validated immutable unit retained for cold Go reference execution.
+	npos   int
+	nword  int
 
 	first   []uint64
 	lastAny []uint64   // 可作命中终点的位置集 (无尾锚)

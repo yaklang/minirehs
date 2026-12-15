@@ -101,3 +101,14 @@ func TestProgramSystemResources(t *testing.T) {
 		"memory_api": "https://learn.microsoft.com/en-us/windows/win32/api/psapi/nf-psapi-getprocessmemoryinfo",
 	})
 }
+
+func phase2ProcessMemory(t *testing.T) (uint64, uint64) {
+	var m systemProcessMemory
+	m.Size = uint32(unsafe.Sizeof(m))
+	ok, _, err := systemMemoryInfo.Call(^uintptr(0), uintptr(unsafe.Pointer(&m)), uintptr(m.Size))
+	runtime.KeepAlive(&m)
+	if ok == 0 {
+		t.Fatal(err)
+	}
+	return uint64(m.Private), uint64(m.WorkingSet)
+}

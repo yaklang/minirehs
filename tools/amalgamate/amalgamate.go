@@ -88,6 +88,17 @@ func Build(srcDir string) (cFile []byte, hFile []byte, err error) {
 		return nil, nil, err
 	}
 
+	for _, name := range []string{"../teddy.c", "mvscan_trigger.h", "mvscan_trigger.inc"} {
+		directive := fmt.Sprintf(`#include "%s"`, name)
+		if strings.Count(inlined, directive) != 1 {
+			return nil, nil, fmt.Errorf("expected one include of %s", name)
+		}
+		body, err := os.ReadFile(filepath.Join(srcDir, name))
+		if err != nil {
+			return nil, nil, err
+		}
+		inlined = strings.Replace(inlined, directive, strings.TrimRight(string(body), "\n"), 1)
+	}
 	var buf bytes.Buffer
 	buf.WriteString(generatedBanner)
 	buf.WriteString(inlined)

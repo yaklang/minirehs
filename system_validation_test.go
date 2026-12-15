@@ -160,6 +160,7 @@ func systemFullCorpus(t *testing.T) ([][]byte, string) {
 }
 
 func TestProgramSystemCorpus(t *testing.T) {
+	selectedPhase2Mode(t)
 	dir := programEvidenceDir(t)
 	corpus, corpusSHA := systemFullCorpus(t)
 	type input struct {

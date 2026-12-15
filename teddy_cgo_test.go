@@ -280,3 +280,70 @@ func TestTeddyLowEntropyPrefixGate(t *testing.T) {
 		t.Fatalf("expected exactly one api-key hit, got %v", simd)
 	}
 }
+
+func TestTeddyISAEdges(t *testing.T) {
+	records, _ := loadCorpus(t)
+	for m := 2; m <= 4; m++ {
+		lits := []string{"head"[:m], "http", "server", "token", "01234567890123456789"}
+		for i := 0; i < 310; i++ {
+			lits = append(lits, fmt.Sprintf("token-%03d", i))
+		}
+		li := liFromLiterals(lits)
+		pf := newCGOPrefilter(li)
+		if pf == nil || pf.teddyM() != m {
+			t.Fatal("wrong ISA fixture")
+		}
+		ref := newScalarPrefilter(li)
+		s1, s2 := &scratch{}, &scratch{}
+		isa := []int{}
+		for _, bits := range []int{128, 256} {
+			if pf.scanISA(bits, nil, nil) == 0 {
+				isa = append(isa, bits)
+			}
+		}
+		t.Logf("M=%d direct x86 widths %v", m, isa)
+		check := func(data []byte) {
+			want := hitSet(ref.scanHits(data, s1))
+			scalar := pf.scanHitsScalar(data, s2)
+			if len(scalar) != len(want) {
+				t.Fatalf("scalar count %d want %d", len(scalar), len(want))
+			}
+			for _, h := range scalar {
+				if _, ok := want[h]; !ok {
+					t.Fatal("scalar differs from AC", h)
+				}
+				delete(want, h)
+			}
+			buf := make([]int32, 2*len(scalar))
+			for _, bits := range isa {
+				if n := pf.scanISA(bits, data, buf); n != len(scalar) {
+					t.Fatalf("%d-bit count %d want %d", bits, n, len(scalar))
+				}
+				for i, h := range scalar {
+					if buf[2*i] != h.end || buf[2*i+1] != h.litID {
+						t.Fatalf("ISA %d event %d differs from scalar", bits, i)
+					}
+				}
+			}
+		}
+		for n := 0; n <= 135; n++ {
+			for _, off := range []int{0, 1, 15, 16, 30, 31, 32, 47, 63, 64} {
+				// Slice ends at the backing allocation for sanitizer tail checks.
+				data := make([]byte, off+n)[off:]
+				for j := 0; j < n; j++ {
+					data[j] = '_'
+				}
+				for _, pos := range []int{0, 14, 30, 47, 62, 94, 126} {
+					if pos < n {
+						copy(data[pos:], "HEAD")
+					}
+				}
+				check(data)
+			}
+		}
+		for _, data := range records {
+			check(data)
+		}
+		pf.release()
+	}
+}

@@ -9,14 +9,20 @@ import (
 	"time"
 )
 
-// The scalar backend does not dispatch native tasks. Give it the same
-// permanent workers so ownership and eviction are exercised on both builds.
-// On native builds the scan itself must still start them.
+// Scalar and fused scans can both run inline. Give every ownership test
+// live workers to reclaim. TestSmallWorkerDispatchBoundary checks when
+// the split dispatcher starts them on its own.
 func scanGroupWorkerFixture(g *Group, root *scratch) error {
-	if engineTier == 3 {
-		root.startWorkers()
+	root.startWorkers()
+	matched := false
+	err := g.db.Scan(bytes.Repeat([]byte("token123 "), 80), root, func(m Match) bool {
+		matched = matched || m.ID == 0
+		return true
+	})
+	if err == nil && !matched {
+		return errors.New("worker fixture missed its token")
 	}
-	return g.db.Scan(bytes.Repeat([]byte("token123 "), 80), root, nil)
+	return err
 }
 
 func TestGroupCloseOwnsWorkerScratch(t *testing.T) {
@@ -31,7 +37,6 @@ func TestGroupCloseOwnsWorkerScratch(t *testing.T) {
 	}
 	root := sc.(*scratch)
 	defer root.Close() // also clean up the known-bad pool during reproduction
-	// Short tasks run inline. This ownership test must actually start workers.
 	if err := scanGroupWorkerFixture(g, root); err != nil {
 		g.putScratch(sc)
 		t.Fatal(err)
@@ -341,8 +346,7 @@ func TestGroupRealBurstThenSmallRecord(t *testing.T) {
 	root := s.(*scratch)
 	defer root.Close()
 	g.putScratch(s)
-	// Exceed the cache budget with the eight-byte litHit array alone.
-	// Only the native prefilter also keeps a buffer of packed C pairs.
+	// Exceed the cache budget on both the litHit and native trigger paths.
 	input := append(bytes.Repeat([]byte("ab"), int(groupScratchBufferBudget/8)+1), []byte(" end-marker")...)
 	indexes, err := g.MatchedIndexesErr(input)
 	if err != nil || len(indexes) != 2 || indexes[0] == indexes[1] {

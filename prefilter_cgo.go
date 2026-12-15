@@ -27,6 +27,15 @@ MREHS_API int32_t mrehs_pf_teddy_m(const mrehs_pf *pf);
 MREHS_API int32_t mrehs_pf_indexed_confirm(const mrehs_pf *pf);
 
 #include "native/teddy.c"
+// Explicit qualification entries also run on hosts without each ISA.
+static int32_t teddy_scan_isa(int bits, const mrehs_pf *pf, const uint8_t *data, size_t len,
+                               int32_t *out, int32_t cap) {
+#if defined(MREHS_X86_SSSE3)
+    if (bits == 256 && teddy_has_avx2()) return teddy_scan_avx2(pf,data,len,out,cap);
+    if (bits == 128 && teddy_has_ssse3()) return teddy_scan_ssse3(pf,data,len,out,cap);
+#endif
+    return -1;
+}
 // Fat-Teddy 16-bucket + prefix3 NEON/SSSE3 sliding kernel
 */
 import "C"
@@ -98,6 +107,9 @@ func newCGOPrefilterWithIndex(li *literalIndex, indexed bool) *cgoPrefilter {
 		}
 	}
 	if handle := C.mrehs_pf_new_teddy(C.int32_t(len(li.literals)), litFlatPtr, (*C.int32_t)(unsafe.Pointer(&litOff[0])), indexFlag); handle != nil {
+		if !teddyAVX2Enabled {
+			handle.avx2 = 0
+		}
 		return &cgoPrefilter{handle: handle, li: li}
 	}
 	// 复用纯 Go 的 Aho-Corasick 构建, 得到不可变转移/输出表, 再拷贝进 C 内存.
@@ -261,3 +273,11 @@ func (p *cgoPrefilter) release() {
 		p.handle = nil
 	}
 }
+
+// scanISA returns -1 when the host cannot execute the requested direct entry.
+func (p *cgoPrefilter) scanISA(bits int, data []byte, pairs []int32) int {
+	return int(C.teddy_scan_isa(C.int(bits), p.handle, (*C.uint8_t)(unsafe.Pointer(unsafe.SliceData(data))), C.size_t(len(data)),
+		(*C.int32_t)(unsafe.Pointer(unsafe.SliceData(pairs))), C.int32_t(len(pairs)/2)))
+}
+
+func (p *cgoPrefilter) prepareTriggers() { C.teddy_prepare_triggers(p.handle) }
