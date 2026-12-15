@@ -115,7 +115,14 @@ func sequenceToken(t syntaxToken) byte {
 	if t.number() {
 		return TokenNumberClass
 	}
-	switch t.key {
+	if t.key < 256 {
+		return syntaxBytes[byte(t.key)].sequence
+	}
+	return TokenOtherClass
+}
+
+func sequenceByte(c byte) byte {
+	switch c {
 	case '\'', '"', '`':
 		return TokenQuoteClass
 	case '(', ')', '[', ']', '{', '}':

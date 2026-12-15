@@ -10,10 +10,10 @@ func (s *SyntaxState) consume(t syntaxToken) {
 	if s.opts.Languages&SyntaxSQL != 0 {
 		s.sql.step(s, t)
 	}
-	if s.opts.Languages&SyntaxJSON != 0 && !s.json.embedded {
+	if s.opts.Languages&SyntaxJSON != 0 && !s.json.embedded && (s.json.begun || !s.json.seen) {
 		s.json.candidate(s, t)
 	}
-	if s.opts.JavaScriptRelations {
+	if s.opts.JavaScriptRelations && s.scriptBranch.needsToken(&s.js, t) {
 		s.scriptBranch.consume(s, t)
 	}
 	if s.opts.Languages&(SyntaxHTML|SyntaxXML) != 0 && s.markup.step(s, t) {

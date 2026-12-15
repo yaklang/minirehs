@@ -265,8 +265,8 @@ func (x *innerState) close(end uint32, complete bool) {
 		// and incomplete input can carry status or alternatives.
 		mask := x.child.opts.Languages
 		if complete && mask != SyntaxJSON &&
-			(mask&SyntaxSQL == 0 || sqlWords[x.first.folded()] == 0) &&
-			(mask&SyntaxJavaScript == 0 || jsKinds[x.first.key] == jsName) {
+			(mask&SyntaxSQL == 0 || lookupKeyword(x.first.folded()).sql == 0) &&
+			(mask&SyntaxJavaScript == 0 || lookupKeyword(x.first.key).js == jsName) {
 			v.Tokens++
 			return
 		}

@@ -709,7 +709,8 @@ func (p *sqlParser) step(s *SyntaxState, t syntaxToken) {
 		return
 	}
 	word := t.folded()
-	kind := sqlWords[word]
+	tag := lookupKeyword(word)
+	kind := tag.sql
 	if p.role == RoleMember {
 		kind = 0
 	} else if p.definition(s, t, word) || p.joinWord(s, t, kind) {
@@ -726,7 +727,7 @@ func (p *sqlParser) step(s *SyntaxState, t syntaxToken) {
 			p.flow.wrap()
 			p.nonValue = true
 		}
-		p.callRole = sqlRoles[word]
+		p.callRole = tag.role
 	case sqlFunction, sqlCast:
 		if kind == sqlCast {
 			p.accept(t.from)
@@ -736,7 +737,7 @@ func (p *sqlParser) step(s *SyntaxState, t syntaxToken) {
 			p.operand(s, RoleIdentifier, t.from, t.to)
 		}
 		p.callClass = kind
-		p.callRole = sqlRoles[word]
+		p.callRole = tag.role
 	case sqlLiteral:
 		p.operand(s, RoleLiteral, t.from, t.to)
 	case sqlLogical:

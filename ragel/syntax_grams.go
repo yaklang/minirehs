@@ -44,9 +44,8 @@ func (g *fieldGramState) boundary() {
 }
 
 func (g *fieldGramState) push(i uint32, b byte) {
-	if b >= 'A' && b <= 'Z' {
-		b += 'a' - 'A'
-	}
+	tags := syntaxBytes[b]
+	b = tags.fold
 	g.window = g.window<<8 | uint32(b)
 	if i >= 1 {
 		g.record(0, g.window&0xffff)
@@ -54,16 +53,13 @@ func (g *fieldGramState) push(i uint32, b byte) {
 	if i >= 2 {
 		g.record(1, g.window&0xffffff)
 	}
-	if b >= 'a' && b <= 'z' || b == '_' || b >= '0' && b <= '9' || b >= 128 {
-		if b >= '0' && b <= '9' {
-			b = '0'
-		}
+	if tags.gramWord != 0 {
 		g.inWord = true
-		g.word = (g.word ^ uint32(b)) * 16777619
+		g.word = (g.word ^ uint32(tags.gramWord)) * 16777619
 		return
 	}
 	g.boundary()
-	if b > ' ' || b < '\t' || b == '\n' || b == '\r' {
+	if tags.gramToken {
 		g.token(0x9dc50000 | uint32(b))
 	}
 }

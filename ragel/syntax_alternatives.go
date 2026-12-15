@@ -329,3 +329,27 @@ func (s *SyntaxState) finishAlternatives() {
 		f.profile.snapshot(profile, mode)
 	}
 }
+
+// Both stream kernels feed committed bytes to the same scheduler.
+func pushFieldBytes[T ~uint8](s *SyntaxState, chunk []T, raw *syntaxLexer, declared *fieldLexer) {
+	if s.opts.Field != FieldIdentity {
+		for _, b := range chunk {
+			s.pushAlternatives(byte(b), raw, declared)
+		}
+		return
+	}
+	a, p := s.alternatives, s.profile
+	// While every surviving decoder shares the original prefix, only
+	// the raw observer consumes ordinary bytes. A trigger forks before the
+	// byte is consumed. An active decoder must see every subsequent byte.
+	for _, x := range chunk {
+		b := byte(x)
+		if a.activeMask|a.pendingMask&fieldTriggers[b] != 0 {
+			s.pushAlternatives(b, raw, nil)
+			continue
+		}
+		i := p.out.Bytes
+		p.push(b)
+		raw.push(b, i, s)
+	}
+}

@@ -89,7 +89,7 @@ func (p *scriptParser) candidate(s scriptContext, t syntaxToken) {
 			return
 		case '(', '[', '{', '.', '=', 96:
 		default:
-			if !t.name() || jsKinds[t.key] == jsName {
+			if !t.name() || lookupKeyword(t.key).js == jsName {
 				p.wait = t
 				return
 			}
@@ -454,7 +454,7 @@ func (p *scriptParser) step(s scriptContext, t syntaxToken) {
 	default:
 		switch {
 		case t.name() || c == '$':
-			kind := jsKinds[c]
+			kind := lookupKeyword(c).js
 			if p.member {
 				kind = jsName
 			}

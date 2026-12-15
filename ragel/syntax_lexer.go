@@ -68,13 +68,67 @@ func (l *syntaxLexer) finish(i uint32) syntaxToken {
 	return t
 }
 
+// Classify byte spellings once for the lexer, grammar sequence and
+// field grams. The lexer sees the original byte. Grams fold ASCII case
+// and collapse digits in word hashes only, never in their byte window.
+type syntaxByte struct {
+	hint           uint16
+	hex, sequence  byte
+	fold, gramWord byte
+	kind           byte
+	gramToken      bool
+}
+
+const (
+	bytePunct byte = iota
+	byteLetter
+	byteDigit
+	byteName
+)
+
+var syntaxBytes = func() (table [256]syntaxByte) {
+	for i := range table {
+		b := byte(i)
+		x := &table[i]
+		x.hex = 16
+		x.sequence = sequenceByte(b)
+		x.fold = b
+		switch {
+		case (b|32)-'a' < 26:
+			x.kind = byteLetter
+			x.fold = b | 32
+			x.gramWord = x.fold
+			if b >= 'a' {
+				x.hint = hintLowerCase
+			}
+			if x.fold <= 'f' {
+				x.hex = x.fold - 'a' + 10
+			}
+		case b-'0' < 10:
+			x.kind = byteDigit
+			x.gramWord = '0'
+			x.hex = b - '0'
+		case b == '_' || b >= 0x80:
+			x.kind = byteName
+			x.gramWord = b
+			if b >= 0x80 {
+				x.hint = hintNonASCII
+			}
+		default:
+			x.gramToken = b > ' ' || b < '\t' || b == '\n' || b == '\r'
+		}
+	}
+	return
+}()
+
 // push is also used by the incremental input API. Whitespace separates
 // words but only line breaks need their own token. Spaces are recoverable
 // from adjacent half-open spans. Keep punctuation separate, including NUL.
 func (l *syntaxLexer) push(b byte, i uint32, s *SyntaxState) {
-	letter := (b|32)-'a' < 26
-	digit := b-'0' < 10
-	if letter || digit || b == '_' || b >= 0x80 {
+	info := syntaxBytes[b]
+	if info.kind != bytePunct {
+		letter := info.kind == byteLetter
+		digit := info.kind == byteDigit
 		if l.key == 0 {
 			l.start = i
 			l.hint = uint16(b)
@@ -86,14 +140,10 @@ func (l *syntaxLexer) push(b byte, i uint32, s *SyntaxState) {
 			l.key = 1
 		} else {
 			if i-l.start <= 4 {
-				if !digit && (b|32)-'a' >= 6 {
+				if info.hex >= 16 {
 					l.hint |= hintBadHex
 				} else if byte(l.hint) == 'u' || byte(l.hint)|32 == 'x' || l.key == lexNumber {
-					x := b - '0'
-					if !digit {
-						x = (b | 32) - 'a' + 10
-					}
-					l.unit = l.unit<<4 | uint16(x)
+					l.unit = l.unit<<4 | uint16(info.hex)
 				}
 			}
 			if l.key == lexNumber {
@@ -124,11 +174,7 @@ func (l *syntaxLexer) push(b byte, i uint32, s *SyntaxState) {
 				}
 			}
 		}
-		if b >= 0x80 {
-			l.hint |= hintNonASCII
-		} else if b-'a' < 26 {
-			l.hint |= hintLowerCase
-		}
+		l.hint |= info.hint
 		if !letter || l.key >= lexNumber || i-l.start >= 10 {
 			event := l.key & lexLongEvent
 			if l.key < lexNumber && i-l.start == 10 && ((l.key&^lexUpper)>>48) == (1<<12|15<<6|14) {
@@ -167,11 +213,11 @@ func (s *SyntaxState) Push(chunk []byte) {
 		return
 	}
 	n := min(len(chunk), int(s.lex.limit-uint32(start)))
+	if s.opts.FieldAlternatives != 0 {
+		pushFieldBytes(s, chunk[:n], &s.lex, s.declaredLexer())
+		return
+	}
 	for i, b := range chunk[:n] {
-		if s.opts.FieldAlternatives != 0 {
-			s.pushAlternatives(b, &s.lex, s.declaredLexer())
-			continue
-		}
 		if s.opts.Field != FieldIdentity {
 			s.field.decoder.push(b, uint32(start)+uint32(i), &s.lex, s)
 		}

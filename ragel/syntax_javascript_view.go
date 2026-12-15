@@ -33,6 +33,14 @@ func (b *scriptBranch) context(maxDepth int) scriptContext {
 	return scriptContext{out: &b.summary, scriptStack: &b.stack, scriptRelations: &b.relations, maxDepth: maxDepth}
 }
 
+// A dormant branch only needs a pending slash, an opening angle
+// bracket or a possible iteration separator. The primary parser still
+// sees every token. Once forked, the branch does too.
+func (b *scriptBranch) needsToken(p *scriptParser, t syntaxToken) bool {
+	return b.active || p.op.key == '/' || p.wait.key == '/' || t.key == '<' ||
+		t.key == wordKey("in") || t.key == wordKey("of")
+}
+
 // Fork before markup consumes a possible tag in a comment, string or
 // comparison, or before a contextual loop separator. Delay a fork for
 // a slash until it is distinguishable from a comment opener. There is
