@@ -2710,7 +2710,9 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
     // callbacks may yield at any byte, including a partial block.
     // No predicate or decoder in the native loop reads these statistics.
     // Fold committed bytes before any callback and at the end of input.
-    enum { chunk_size = 64 };
+    // Amortize histogram reductions and exact quarter-unit merges
+    // over longer runs without changing any event boundaries.
+    enum { chunk_size = 256 };
     uint8_t committed[3 + chunk_size];
     uint8_t *sketch_bytes = committed + 3;
     unsigned buffered = 0;

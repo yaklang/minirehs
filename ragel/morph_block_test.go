@@ -51,11 +51,14 @@ func TestMorphologyAcrossHandoffs(t *testing.T) {
 	triage.RoleLUT, triage.EnableSketch12 = nil, false
 	for mode, opt := range []StreamOptions{full, syntax, clean, triage} {
 		for k, patt := range cases {
-			line := bytes.Repeat(patt, 256/len(patt)+1)
-			for i := 0; i <= 200; i++ {
+			line := bytes.Repeat(patt, 1088/len(patt)+1)
+			for i := 0; i <= 1032; i++ {
+				if i > 200 && (i+8)%256 > 16 {
+					continue
+				}
 				data := append([]byte(nil), line[:i]...)
 				data = append(data, "ASselect"...)
-				data = append(data, line[i%7:201-i/2]...)
+				data = append(data, line[i%7:201-i%201/2]...)
 				data = append(data, "AS\n\t"...)
 				data = append(data, line[:i]...)
 				got, err := p.ScanStream(data, 0, opt, a)
