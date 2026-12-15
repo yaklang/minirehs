@@ -118,7 +118,6 @@ func (p *Program) newScratch(regionLane bool) (*Scratch, error) {
 		sc.decTrack.ensure(p)
 		sc.b64Track.ensure(p)
 		ensureStreamDecodeBufs(sc, DefaultMaxDecodeBytes, false)
-		sc.initDecodeQueues()
 	}
 	// Pre-bind method value once so p.db.Scan never escapes a per-call closure!
 	sc.onMatch = sc.collectMatch

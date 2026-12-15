@@ -110,21 +110,6 @@ type cgoScratch struct {
 	raw C.ragel_c_cgo_scratch
 }
 
-// prepareScanStream chooses one decoder for the entire raw scan, including
-// Go action handoffs. Track-only kernels never decode. Reuse the pointer-free
-// arrays embedded in this Go-owned scratch when a short input or PureGoView
-// selects Go. Each decoder resets its own cursors before accessing the arrays.
-// Array lengths are checked against RAGEL_DEC_STAGE_CAP above.
-func (sc *Scratch) initDecodeQueues() {
-	sd := &sc.cgo.raw.sd
-	sc.sd.q1.data = (*[decodeStageBufCap]byte)(unsafe.Pointer(&sd.q1_data))[:]
-	sc.sd.q1.rawFrom = (*[decodeStageBufCap]int32)(unsafe.Pointer(&sd.q1_rf))[:]
-	sc.sd.q1.rawTo = (*[decodeStageBufCap]int32)(unsafe.Pointer(&sd.q1_rt))[:]
-	sc.sd.q2.data = (*[decodeStageBufCap]byte)(unsafe.Pointer(&sd.q2_data))[:]
-	sc.sd.q2.rawFrom = (*[decodeStageBufCap]int32)(unsafe.Pointer(&sd.q2_rf))[:]
-	sc.sd.q2.rawTo = (*[decodeStageBufCap]int32)(unsafe.Pointer(&sd.q2_rt))[:]
-}
-
 func (sc *Scratch) normHistogram() *[256]uint32 {
 	return (*[256]uint32)(unsafe.Pointer(&sc.cgo.raw.sd.norm_freq))
 }
@@ -744,6 +729,10 @@ func (p *Program) initC99Decoder(sc *Scratch, decLimit, decCap int, mode regionM
 	sd.dec_limit = C.int32_t(decLimit)
 	sd.norm_cap = C.int32_t(decCap)
 	sd.norm_stride = C.int32_t(len(sc.normRawFrom))
+	// Pass offsets only, never a pointer retained across a Go handoff.
+	sd.stage_cap = C.int32_t(len(sc.sd.q1.data))
+	sd.stage_bytes = C.int32_t(cap(sc.normBuf))
+	sd.stage_words = C.int32_t(cap(sc.normSpan) - len(sc.normRawFrom))
 	sd.norm_out = 0
 	sd.url_enc_bytes = 0
 	sd.html_ent_count = 0

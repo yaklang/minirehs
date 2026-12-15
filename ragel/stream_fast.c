@@ -2842,9 +2842,9 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
             } else if (i == sd->s0_next_idx) {
                 // A plain byte with queue and lookahead space cannot
                 // drain, emit normalized bytes or wake another track.
-                if (!ragel_sd_lead[b] && sd->q1_tail < RAGEL_DEC_STAGE_CAP - 4 &&
+                if (!ragel_sd_lead[b] && sd->q1_tail < sd->stage_cap - 4 &&
                     sd->q1_tail - sd->q1_head < RAGEL_SD_LOOKAHEAD) {
-                    ragel_sd_plain_byte(sd, ragel_lower_lut[b], i);
+                    ragel_sd_plain_byte(sd, norm_buf, norm_raw_to, ragel_lower_lut[b], i);
                     continue;
                 }
                 ragel_sd_step_raw_byte(sd, data, i, norm_buf, norm_raw_from, norm_raw_to);

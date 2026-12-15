@@ -4,11 +4,6 @@ package ragel
 
 type cgoScratch struct{ normFreq [256]uint32 }
 
-func (sc *Scratch) initDecodeQueues() {
-	sc.sd.q1.ensure(decodeStageBufCap)
-	sc.sd.q2.ensure(decodeStageBufCap)
-}
-
 func (sc *Scratch) normHistogram() *[256]uint32 { return &sc.cgo.normFreq }
 
 func (p *Program) hasC99Fast() bool                                  { return false }

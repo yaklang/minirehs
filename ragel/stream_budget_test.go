@@ -195,7 +195,15 @@ func TestRegionDecodeCapacityBoundaries(t *testing.T) {
 					t.Fatalf("limit %d length %d offset=%d: [%d,%d) want [%d,%d)", limit, len(data), i, gf, gt, wf, wt)
 				}
 			}
-			if limit == -1 && (got.normSpan != nil || got.normBuf != nil) {
+			if limit >= 0 {
+				for j, q := range []*decodeStageBuf{&got.sd.q1, &got.sd.q2} {
+					need := decodeStageCapacity(cap(got.normBuf))
+					if len(q.data) != need || len(q.rawFrom) != need || len(q.rawTo) != need || q.tail > need {
+						t.Fatalf("stage %d input %d capacity %d, queue %d/%d/%d, tail %d", j, len(data), need, len(q.data), len(q.rawFrom), len(q.rawTo), q.tail)
+					}
+				}
+			}
+			if limit == -1 && (got.normSpan != nil || got.normBuf != nil || got.sd.q1.data != nil || got.sd.q2.data != nil) {
 				t.Fatal("disabled lane reserved normalized storage")
 			}
 		}); err != nil {

@@ -392,15 +392,27 @@ typedef struct {
     int32_t  q1_tail;
     int32_t  q2_head;
     int32_t  q2_tail;
-    uint8_t  q1_data[RAGEL_DEC_STAGE_CAP];
-    int32_t  q1_rf[RAGEL_DEC_STAGE_CAP];
-    int32_t  q1_rt[RAGEL_DEC_STAGE_CAP];
-    uint8_t  q2_data[RAGEL_DEC_STAGE_CAP];
-    int32_t  q2_rf[RAGEL_DEC_STAGE_CAP];
-    int32_t  q2_rt[RAGEL_DEC_STAGE_CAP];
+    int32_t stage_cap;
+    int32_t stage_bytes;  // byte offset from norm_buf to q1 data
+    int32_t stage_words;  // int32 offset from norm_raw_to to q1 endpoints
     uint32_t content_enabled;
     uint32_t norm_freq[256];
 } ragel_c_sd_state;
+
+// Pointers last one native call only. The two output arrays have
+// disjoint tails reserved for stage 1 and 2. Go owns both allocations.
+typedef struct {
+    uint8_t *q1_data, *q2_data;
+    int32_t *q1_rf, *q1_rt, *q2_rf, *q2_rt;
+} ragel_sd_buffers;
+
+static inline ragel_sd_buffers ragel_sd_views(const ragel_c_sd_state *sd,
+                                              uint8_t *bytes, int32_t *to) {
+    int32_t n = sd->stage_cap;
+    uint8_t *b = bytes + sd->stage_bytes;
+    int32_t *p = to + sd->stage_words;
+    return (ragel_sd_buffers){b, b+n, p, p+n, p+2*n, p+3*n};
+}
 
 enum { RAGEL_SD_LOOKAHEAD = 1080 };
 
@@ -412,11 +424,13 @@ static inline int32_t sd_update_tag_age(int32_t cur_age, uint8_t out_b) {
 
 // The caller has ruled out decoder leads and reserved queue capacity.
 // Keep the raw interval even when this byte needs only case folding.
-static inline void ragel_sd_plain_byte(ragel_c_sd_state *sd, uint8_t lower, int32_t i) {
+static inline void ragel_sd_plain_byte(ragel_c_sd_state *sd, uint8_t *bytes,
+                                      int32_t *to, uint8_t lower, int32_t i) {
+    ragel_sd_buffers q = ragel_sd_views(sd, bytes, to);
     int32_t pos = sd->q1_tail++;
-    sd->q1_data[pos] = lower;
-    sd->q1_rf[pos] = i;
-    sd->q1_rt[pos] = i + 1;
+    q.q1_data[pos] = lower;
+    q.q1_rf[pos] = i;
+    q.q1_rt[pos] = i + 1;
     sd->s0_next_idx = i + 1;
     sd->s0_in_css_hex = 0;
     sd->s0_tag_age = sd_update_tag_age(sd->s0_tag_age, lower);

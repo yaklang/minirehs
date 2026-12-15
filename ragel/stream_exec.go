@@ -2342,8 +2342,19 @@ func (p *Program) collectAllMatchesStream(data []byte, sc *Scratch) {
 const regionDecodeMin = 256
 
 func ensureStreamDecodeBufs(sc *Scratch, decCap int, compact bool) {
+	// Each decoder stage emits at most one byte per byte consumed.
+	// A short queue can therefore hold its entire input plus the four
+	// reserved emission slots without triggering any early drains. Longer
+	// inputs keep the original queue size and compaction points.
+	// Both engines use the same byte and int32 tails. Cap the visible
+	// normalized arrays so an append cannot reach either queue.
+	q1, q2 := &sc.sd.q1, &sc.sd.q2
 	if cap(sc.normBuf) < decCap {
-		sc.normBuf = make([]byte, decCap)
+		stage := decodeStageCapacity(decCap)
+		buf := make([]byte, decCap+2*stage)
+		sc.normBuf = buf[:decCap:decCap]
+		q1.data = buf[decCap : decCap+stage : decCap+stage]
+		q2.data = buf[decCap+stage:]
 	}
 	words := normEndpointWords(decCap)
 	// Below the retained capacity for shorter dense lanes there is no
@@ -2352,8 +2363,15 @@ func ensureStreamDecodeBufs(sc *Scratch, decCap int, compact bool) {
 	if sc.bitmapNorm {
 		words = bitmapEndpointWords(decCap)
 	}
-	if cap(sc.normSpan) < 2*words {
-		sc.normSpan = make([]int32, 2*max(words, min(denseNormLimit, decCap)))
+	if stage := len(q1.data); cap(sc.normSpan) < 2*words || len(q1.rawFrom) < stage {
+		size := 2 * max(words, min(denseNormLimit, decCap))
+		store := make([]int32, size+4*stage)
+		sc.normSpan = store[:size:size]
+		tail := store[size:]
+		q1.rawFrom = tail[:stage:stage]
+		q1.rawTo = tail[stage : 2*stage : 2*stage]
+		q2.rawFrom = tail[2*stage : 3*stage : 3*stage]
+		q2.rawTo = tail[3*stage:]
 	}
 	sc.normBuf = sc.normBuf[:decCap]
 	sc.normSpan = sc.normSpan[:2*words]
@@ -2473,9 +2491,6 @@ func (p *Program) prepareScanStream(data []byte, initCtx ContextFlag, opts Strea
 		reserve := DefaultMaxDecodeBytes
 		if sc.regionLane {
 			reserve = regionDecodeMin
-			if sc.sd.q1.data == nil {
-				sc.initDecodeQueues()
-			}
 		}
 		if decCap > reserve {
 			size := reserve

@@ -441,6 +441,12 @@ func (sb *decodeStageBuf) reset() {
 	sb.convertQueryPlus = false
 }
 
+// Reserve room for the four-byte emit path and the ten-byte history,
+// including when reset constructs a decoder outside of Scratch.
+func decodeStageCapacity(limit int) int {
+	return min(limit, decodeStageBufCap-16) + 16
+}
+
 func (sb *decodeStageBuf) ensure(capBytes int) {
 	if cap(sb.data) < capBytes {
 		sb.data = make([]byte, capBytes)
@@ -1833,8 +1839,9 @@ func (sd *streamDecoder) reset(decLimit int) {
 	sd.s0NextIdx = 0
 	sd.decLimit = decLimit
 	sd.s0.reset()
-	sd.q1.ensure(decodeStageBufCap)
-	sd.q2.ensure(decodeStageBufCap)
+	capacity := decodeStageCapacity(decLimit)
+	sd.q1.ensure(capacity)
+	sd.q2.ensure(capacity)
 	sd.q1.reset()
 	sd.q2.reset()
 	sd.s0TrailLen = 0
