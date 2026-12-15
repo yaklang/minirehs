@@ -176,10 +176,10 @@ func computeWin24EntropyBuf(seg []byte, f *[256]uint8) float64 {
 	nt := 0
 	for j := 0; j < 24; j++ {
 		b := seg[j]
-		if f[b] == 0 {
-			touched[nt] = b
-			nt++
-		}
+		// nt <= j. Counts before the increment are in [0,23], so
+		// only a first occurrence underflows and sets the high bit.
+		touched[nt] = b
+		nt += int((f[b] - 1) >> 7)
 		f[b]++
 	}
 	var sum float64
@@ -187,9 +187,7 @@ func computeWin24EntropyBuf(seg []byte, f *[256]uint8) float64 {
 		b := touched[k]
 		c := f[b]
 		f[b] = 0
-		if c > 1 {
-			sum += winEntropyCLog2CLUT[c]
-		}
+		sum += winEntropyCLog2CLUT[c] // 1 * log2(1) == 0
 	}
 	// Explicit float64() rounding barrier forbids FMA fusion (Go fuses x*y±z on arm64/ppc64/s390x),
 	// keeping Pure-Go bit-exact with the C99 path compiled with -ffp-contract=off on every GOARCH.
@@ -205,6 +203,9 @@ func computeWin24EntropyBuf(seg []byte, f *[256]uint8) float64 {
 var (
 	asciiLowerLUT [256]byte
 	escapeCandLUT [256]bool
+	// In an active decoder, additional bytes can continue an escape
+	// or depend on lookbehind. Matches ragel_sd_lead in the C kernel.
+	decodeLead [256]uint8
 )
 
 func init() {
@@ -220,6 +221,9 @@ func init() {
 			0xc0, 0xc1, 0xc4, 0xe0, 0xe2, 0xe5, 0xef, 0xf0,
 			'0', '\'', '"':
 			escapeCandLUT[i] = true
+			decodeLead[i] = 1
+		case '*', '\t', '\r', '\n', '+':
+			decodeLead[i] = 1
 		}
 	}
 }
@@ -693,6 +697,10 @@ func decodeOneStep(
 	n := len(src)
 	b := src[0]
 	var res decodeStepResult
+	if decodeLead[b] == 0 {
+		res.consumed, res.emitLen, res.emit[0] = 1, 1, asciiLowerLUT[b]
+		return res
+	}
 	var lastByte byte
 	hasLast := len(prevTrail) > 0
 	if hasLast {
@@ -1738,6 +1746,7 @@ type streamDecoder struct {
 	seenSpace   bool
 	seenPlus    bool
 	s0Changed   bool
+	q1MayDecode uint8
 	s0NextIdx   int
 	decLimit    int
 
@@ -1782,6 +1791,7 @@ func (sd *streamDecoder) reset(decLimit int) {
 	sd.seenSpace = false
 	sd.seenPlus = false
 	sd.s0Changed = false
+	sd.q1MayDecode = 0
 	sd.s0NextIdx = 0
 	sd.decLimit = decLimit
 	sd.s0.reset()
@@ -1886,6 +1896,13 @@ func (sd *streamDecoder) drainQ2(atEOF bool, normBuf []byte, normRawFrom, normRa
 }
 
 func (sd *streamDecoder) drainQ1(atEOF bool, normBuf []byte, normRawFrom, normRawTo []int32, stats *StreamStats) {
+	// Stage zero case-folded every emitted byte. If none can start a
+	// conversion and no part of this queue reached stage one, both
+	// subsequent stages are identities, including their source maps.
+	if atEOF && sd.q1MayDecode == 0 && !sd.s1FlagsChecked && sd.normOut == 0 {
+		sd.finishStable(&sd.q1, normBuf, normRawFrom, normRawTo, stats)
+		return
+	}
 	minKeep := 1080
 	if atEOF {
 		minKeep = 0
@@ -1941,33 +1958,30 @@ func (sd *streamDecoder) drainQ1(atEOF bool, normBuf []byte, normRawFrom, normRa
 		}
 	}
 	if atEOF && !sd.q2Changed && sd.normOut == 0 {
-		rem := sd.q2.tail - sd.q2.head
-		if rem > 0 {
-			avail := len(normBuf) - sd.normOut
-			if rem > avail {
-				rem = avail
-			}
-			copy(normBuf[sd.normOut:sd.normOut+rem], sd.q2.data[sd.q2.head:sd.q2.head+rem])
-			if len(normBuf) > denseNormLimit {
-				for k := 0; k < rem; k++ {
-					putNormEndpoint(normRawFrom, len(normBuf), sd.normOut+k, sd.q2.rawFrom[sd.q2.head+k])
-					putNormEndpoint(normRawTo, len(normBuf), sd.normOut+k, sd.q2.rawTo[sd.q2.head+k])
-				}
-			} else {
-				copy(normRawFrom[sd.normOut:sd.normOut+rem], sd.q2.rawFrom[sd.q2.head:sd.q2.head+rem])
-				copy(normRawTo[sd.normOut:sd.normOut+rem], sd.q2.rawTo[sd.q2.head:sd.q2.head+rem])
-			}
-			for k := 0; k < rem; k++ {
-				idx := sd.normOut + k
-				accumNormByteStats(normBuf[idx], idx, sd, stats)
-			}
-			sd.normOut += rem
-			sd.q2.head += rem
-			stats.NormLen = sd.normOut
-		}
+		sd.finishStable(&sd.q2, normBuf, normRawFrom, normRawTo, stats)
 		return
 	}
 	sd.drainQ2(atEOF, normBuf, normRawFrom, normRawTo, stats)
+}
+
+// Called only while the output is empty and this queue is final.
+func (sd *streamDecoder) finishStable(q *decodeStageBuf, normBuf []byte, normRawFrom, normRawTo []int32, stats *StreamStats) {
+	n := min(q.tail-q.head, len(normBuf))
+	copy(normBuf[:n], q.data[q.head:q.head+n])
+	if len(normBuf) > denseNormLimit {
+		for k := 0; k < n; k++ {
+			putNormEndpoint(normRawFrom, len(normBuf), k, q.rawFrom[q.head+k])
+			putNormEndpoint(normRawTo, len(normBuf), k, q.rawTo[q.head+k])
+		}
+	} else {
+		copy(normRawFrom[:n], q.rawFrom[q.head:q.head+n])
+		copy(normRawTo[:n], q.rawTo[q.head:q.head+n])
+	}
+	for k, b := range normBuf[:n] {
+		accumNormByteStats(b, k, sd, stats)
+	}
+	sd.normOut, stats.NormLen = n, n
+	q.head += n
 }
 
 func (sd *streamDecoder) stepRawByte(raw []byte, i int, normBuf []byte, normRawFrom, normRawTo []int32, stats *StreamStats) {
@@ -2049,6 +2063,7 @@ func (sd *streamDecoder) stepRawByte(raw []byte, i int, normBuf []byte, normRawF
 				if sd.q1.tail >= len(sd.q1.data)-4 {
 					sd.drainQ1(false, normBuf, normRawFrom, normRawTo, stats)
 				}
+				sd.q1MayDecode |= decodeLead[outB]
 				sd.q1.push(outB, int32(k), int32(k+1))
 				pushTrail(&sd.s0Trail, &sd.s0TrailLen, outB)
 				sd.s0.tagOpenAge = updateTagAge(sd.s0.tagOpenAge, outB)
@@ -2100,6 +2115,7 @@ func (sd *streamDecoder) stepRawByte(raw []byte, i int, normBuf []byte, normRawF
 			if sd.q1.tail >= len(sd.q1.data)-4 {
 				sd.drainQ1(false, normBuf, normRawFrom, normRawTo, stats)
 			}
+			sd.q1MayDecode |= decodeLead[outB]
 			sd.q1.push(outB, rf, rt)
 			pushTrail(&sd.s0Trail, &sd.s0TrailLen, outB)
 		}

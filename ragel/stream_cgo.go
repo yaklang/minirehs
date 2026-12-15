@@ -774,6 +774,11 @@ func (p *Program) stepC99DecoderByte(sc *Scratch, data []byte, i int, enableSk b
 		}
 		return int(sd.norm_out)
 	}
+	// The raw automaton still visits every position within a multi-byte
+	// escape. Its decoder has already committed the entire interval.
+	if sd.forked != 0 && i < int(sd.s0_next_idx) && *decSketchCur == int(sd.norm_out) {
+		return int(sd.norm_out)
+	}
 	st := &sc.cgo.raw.st
 	st.dec_sketch_cursor = C.int32_t(*decSketchCur)
 	C.ragel_sd_step_one_and_sketch(
