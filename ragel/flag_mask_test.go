@@ -39,3 +39,32 @@ func TestTrackHasAnyFlag(t *testing.T) {
 		}
 	}
 }
+
+func TestFlagUnionOnlyIncludesActiveTracks(t *testing.T) {
+	var sc Scratch
+	sc.Stats.HasDecoded, sc.Stats.B64Len = true, 1
+	if sc.HasFlag(1) || sc.HasUnfencedFlag(1) {
+		t.Fatal("an unallocated track contributed a flag")
+	}
+	sc.decTrack.trackRuntime = new(trackRuntime)
+	sc.b64Track.trackRuntime = new(trackRuntime)
+	for i := 0; i < FlagWords; i++ {
+		for j, tr := range []*trackRuntime{&sc.rawTrack, sc.decTrack.trackRuntime, sc.b64Track.trackRuntime} {
+			tr.flags[i] = 1 << ((i + 23*j) % 64)
+			tr.unfFlags[i] = 1 << ((i + 11*j + 3) % 64)
+		}
+	}
+	for enabled := 0; enabled < 4; enabled++ {
+		sc.Stats.HasDecoded, sc.Stats.B64Len = enabled&1 != 0, enabled>>1
+		for f := FlagID(0); f <= MaxFlags; f++ {
+			var any, unfenced bool
+			for tr := TrackRaw; tr <= TrackBase64; tr++ {
+				any = any || sc.TrackHasFlag(tr, f)
+				unfenced = unfenced || sc.TrackHasUnfencedFlag(tr, f)
+			}
+			if sc.HasFlag(f) != any || sc.HasUnfencedFlag(f) != unfenced {
+				t.Fatalf("enabled=%d flag=%d", enabled, f)
+			}
+		}
+	}
+}

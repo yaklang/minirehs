@@ -1527,17 +1527,14 @@ func (sc *Scratch) HasFlag(f FlagID) bool {
 		return false
 	}
 	w := f >> 6
-	bit := uint64(1) << (f & 63)
-	if (sc.rawTrack.flags[w] & bit) != 0 {
-		return true
+	matches := sc.rawTrack.flags[w]
+	if sc.Stats.HasDecoded && sc.decTrack.trackRuntime != nil {
+		matches |= sc.decTrack.flags[w]
 	}
-	if sc.Stats.HasDecoded && sc.decTrack.trackRuntime != nil && (sc.decTrack.flags[w]&bit) != 0 {
-		return true
+	if sc.Stats.B64Len > 0 && sc.b64Track.trackRuntime != nil {
+		matches |= sc.b64Track.flags[w]
 	}
-	if sc.Stats.B64Len > 0 && sc.b64Track.trackRuntime != nil && (sc.b64Track.flags[w]&bit) != 0 {
-		return true
-	}
-	return false
+	return matches&(uint64(1)<<(f&63)) != 0
 }
 
 func (sc *Scratch) HasUnfencedFlag(f FlagID) bool {
@@ -1545,17 +1542,14 @@ func (sc *Scratch) HasUnfencedFlag(f FlagID) bool {
 		return false
 	}
 	w := f >> 6
-	bit := uint64(1) << (f & 63)
-	if (sc.rawTrack.unfFlags[w] & bit) != 0 {
-		return true
+	matches := sc.rawTrack.unfFlags[w]
+	if sc.Stats.HasDecoded && sc.decTrack.trackRuntime != nil {
+		matches |= sc.decTrack.unfFlags[w]
 	}
-	if sc.Stats.HasDecoded && sc.decTrack.trackRuntime != nil && (sc.decTrack.unfFlags[w]&bit) != 0 {
-		return true
+	if sc.Stats.B64Len > 0 && sc.b64Track.trackRuntime != nil {
+		matches |= sc.b64Track.unfFlags[w]
 	}
-	if sc.Stats.B64Len > 0 && sc.b64Track.trackRuntime != nil && (sc.b64Track.unfFlags[w]&bit) != 0 {
-		return true
-	}
-	return false
+	return matches&(uint64(1)<<(f&63)) != 0
 }
 
 // BuildFlagMask compiles a group of flags of the same program for
