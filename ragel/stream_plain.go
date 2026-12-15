@@ -1,5 +1,15 @@
 package ragel
 
+import (
+	"encoding/binary"
+	"math/bits"
+	"runtime"
+)
+
+// Use packed counters only on the architecture where the complete
+// pipeline benefits. The byte-at-a-time path remains the reference.
+const packedPlainStats = runtime.GOARCH == "arm64"
+
 // An effect-free prefix can update the two automata in registers.
 // The low byte is the starter class. The other two bytes encode the
 // compressed AC and product alphabets. Only bytes passing every filter
@@ -88,8 +98,10 @@ func (p *Program) plainPrefix(data []byte, start int, dst []byte, sc *Scratch, l
 		if roles != nil {
 			lv.observeRole(&sc.Stats, i, int(roles[b]))
 		}
-		lv.observeAdjacent(data, i, b)
-		lv.observeCase(uint8(info>>plainCase) & 3)
+		if !packedPlainStats {
+			lv.observeAdjacent(data, i, b)
+			lv.observeCase(uint8(info>>plainCase) & 3)
+		}
 		if !decode {
 			continue
 		}
@@ -106,6 +118,12 @@ func (p *Program) plainPrefix(data []byte, start int, dst []byte, sc *Scratch, l
 		}
 	}
 	if i > start {
+		if packedPlainStats {
+			// The caller requires start >= 3. The scratch block contains only
+			// committed ASCII bytes and cannot have triggered a callback.
+			prev := uint64(data[start-3]) | uint64(data[start-2])<<8 | uint64(data[start-1])<<16
+			lv.plainAdjacent(prev, dst[:i-start])
+		}
 		tr.acState, tr.prodStates[1] = ac, ps
 		tr.dfaStartedMask = 0
 	}
@@ -146,4 +164,58 @@ func (lv *scanLoopVars) observeCase(mb uint8) {
 		}
 	}
 	lv.prevCase = mb
+}
+
+const (
+	plainOnes = uint64(0x0101010101010101)
+	plainLow  = plainOnes * 0x7f
+	plainHigh = ^plainLow
+)
+
+// Set bit 7 exactly in the byte lanes equal to zero. Clearing bit 7
+// before adding prevents carries between lanes, including when the
+// history immediately before an ASCII prefix contains high bytes.
+func plainZeroBytes(x uint64) uint64 {
+	return ^(((x & plainLow) + plainLow) | x) & plainHigh
+}
+
+// prev holds the preceding three bytes, oldest in the low byte. Each
+// equality contributes at most one bit even when periods 2 and 3 agree.
+func (lv *scanLoopVars) plainAdjacent(prev uint64, src []byte) {
+	var lastAlpha, lastLower uint64
+	if lv.prevCase != 0 {
+		lastAlpha = 0x80
+	}
+	if lv.prevCase == 1 {
+		lastLower = 0x80
+	}
+	for ; len(src) >= 8; src = src[8:] {
+		w := binary.LittleEndian.Uint64(src)
+		p1, p2, p3 := w<<8|prev>>16, w<<16|prev>>8, w<<24|prev
+		prev = w >> 40
+		lv.repeatAdj += bits.OnesCount64(plainZeroBytes(w ^ p1))
+		dotSlash := plainZeroBytes((w &^ plainOnes) ^ ('.' * plainOnes))
+		lv.periodicAdj += bits.OnesCount64(plainZeroBytes(w^p3) | (dotSlash & plainZeroBytes(w^p2)))
+
+		// Each input is below 128. Bias the folded byte to test the
+		// lower and upper bounds of [a,z] without crossing a byte lane.
+		folded := w | (plainOnes * 32)
+		alpha := ((folded + plainOnes*(128-'a')) &^ (folded + plainOnes*(128-'z'-1))) & plainHigh
+		lower := (w << 2) & plainHigh
+		adjacent := alpha & (alpha<<8 | lastAlpha)
+		lv.alphaAdj += bits.OnesCount64(adjacent)
+		lv.caseFlips += bits.OnesCount64(adjacent & (lower ^ (lower<<8 | lastLower)))
+		lastAlpha, lastLower = alpha>>56, lower>>56
+		lv.prevCase = morphByteLUT[byte(w>>56)]
+	}
+	for _, b := range src {
+		if b == byte(prev>>16) {
+			lv.repeatAdj++
+		}
+		if b == byte(prev) || b == byte(prev>>8) && (b == '/' || b == '.') {
+			lv.periodicAdj++
+		}
+		prev = (prev >> 8) | uint64(b)<<16
+		lv.observeCase(morphByteLUT[b])
+	}
 }

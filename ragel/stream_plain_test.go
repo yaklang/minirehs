@@ -159,3 +159,34 @@ func FuzzProductPrefixEvents(f *testing.F) {
 		x.check(t, data, ctx, opt)
 	})
 }
+
+// Include arbitrary high bytes in the three-byte history. The prefix
+// itself has already passed the ASCII and quote/bracket filters.
+func TestPackedPlainHistory(t *testing.T) {
+	var input [3 + 128]byte
+	for prior := 0; prior < 256; prior++ {
+		input[0], input[1], input[2] = byte(prior), byte(prior^255), byte(prior)
+		prev := uint64(input[0]) | uint64(input[1])<<8 | uint64(input[2])<<16
+		for j := 3; j < len(input); j++ {
+			b := byte((j*31 + prior) % 128)
+			if j%11 < 5 || morphByteLUT[b] > 2 {
+				const token = "Aa..//./zZ "
+				b = token[(j+prior)%len(token)]
+			}
+			input[j] = b
+		}
+		for n := 0; n <= 128; n++ {
+			got := scanLoopVars{prevCase: uint8((prior + n) % 3)}
+			want := got
+			got.plainAdjacent(prev, input[3:3+n:3+n])
+			for i := 3; i < n+3; i++ {
+				want.observeAdjacent(input[:], i, input[i])
+				want.observeCase(morphByteLUT[input[i]])
+			}
+			if got.prevCase != want.prevCase || got.alphaAdj != want.alphaAdj || got.caseFlips != want.caseFlips ||
+				got.repeatAdj != want.repeatAdj || got.periodicAdj != want.periodicAdj {
+				t.Fatalf("plain counters differ for history %06x, n=%d", prev, n)
+			}
+		}
+	}
+}
