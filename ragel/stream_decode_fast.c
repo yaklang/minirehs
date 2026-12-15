@@ -1128,36 +1128,6 @@ static inline void sd_push_norm_byte(
     sd->norm_out = idx + 1;
 }
 
-static inline void sd_dec_sketch_push(ragel_c_sd_state *sd, uint8_t raw_byte) {
-    uint8_t lb = sd_lower(raw_byte);
-    int32_t cnt = sd->dec_sk_cnt;
-    if (RAGEL_SD_LIKELY(cnt >= 3)) {
-        uint64_t g3 = sd->dec_sk_g3;
-        uint64_t h = (g3 ^ 0x517cc1b727220a95ULL) * 0xbf58476d1ce4e5b9ULL;
-        h ^= h >> 27;
-        h *= 0x94d049bb133111ebULL;
-        h ^= h >> 31;
-        int bucket = (int)(h % 12ULL);
-        sd->dec_sk_acc[bucket] += (((h >> 5) & 1ULL) == 0) ? 1.0f : -1.0f;
-        uint64_t g4 = (g3 << 8) | (uint64_t)lb;
-        uint64_t h4 = (g4 ^ 0x9e3779b97f4a7c15ULL) * 0x94d049bb133111ebULL;
-        h4 ^= h4 >> 29;
-        int b4 = (int)(h4 % 12ULL);
-        sd->dec_sk_acc[b4] += (((h4 >> 6) & 1ULL) == 0) ? 0.75f : -0.75f;
-        sd->dec_sk_g3 = g4 & 0xffffffULL;
-        sd->dec_sk_cnt = cnt + 1;
-    } else if (cnt == 0) {
-        sd->dec_sk_b0 = lb;
-        sd->dec_sk_cnt = 1;
-    } else if (cnt == 1) {
-        sd->dec_sk_b1 = lb;
-        sd->dec_sk_cnt = 2;
-    } else {
-        sd->dec_sk_g3 = ((uint64_t)sd->dec_sk_b0 << 16) | ((uint64_t)sd->dec_sk_b1 << 8) | (uint64_t)lb;
-        sd->dec_sk_cnt = 3;
-    }
-}
-
 static inline sd_counters sd_load_counters(const ragel_c_sd_state *sd) {
     sd_counters c;
     c.url_enc_bytes = sd->url_enc_bytes;
@@ -1538,9 +1508,8 @@ void ragel_sd_step_one_and_sketch(
     ragel_sd_step_raw_byte(sd, raw, i, norm_buf, norm_raw_from, norm_raw_to);
     if (sd->norm_out > st->dec_sketch_cursor) {
         if (enable_sk) {
-            for (int32_t k = st->dec_sketch_cursor; k < sd->norm_out; k++) {
-                sd_dec_sketch_push(sd, norm_buf[k]);
-            }
+            ragel_sketch_block(&sd->sketch, norm_buf + st->dec_sketch_cursor,
+                               (unsigned)(sd->norm_out - st->dec_sketch_cursor));
         }
         st->dec_sketch_cursor = sd->norm_out;
     }
@@ -1566,9 +1535,8 @@ void ragel_sd_finish(
     sd_drain_q1(sd, 1, norm_buf, norm_raw_from, norm_raw_to);
     if (sd->norm_out > st->dec_sketch_cursor) {
         if (enable_sk) {
-            for (int32_t k = st->dec_sketch_cursor; k < sd->norm_out; k++) {
-                sd_dec_sketch_push(sd, norm_buf[k]);
-            }
+            ragel_sketch_block(&sd->sketch, norm_buf + st->dec_sketch_cursor,
+                               (unsigned)(sd->norm_out - st->dec_sketch_cursor));
         }
         st->dec_sketch_cursor = sd->norm_out;
     }

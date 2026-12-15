@@ -1960,40 +1960,71 @@ static RAGEL_NOINLINE void ragel_morph_bracket_quote(ragel_c_scan_state *st, uin
     }
 }
 
-static inline void ragel_sketch_push_fast(ragel_c_scan_state *restrict st, uint8_t raw_byte) {
-    uint8_t lb = ragel_lower_lut[raw_byte];
-    int32_t cnt = st->sk_cnt;
-    if (RAGEL_LIKELY(cnt >= 3)) {
-        uint64_t g3 = st->sk_g3;
-        uint64_t h = (g3 ^ 0x517cc1b727220a95ULL) * 0xbf58476d1ce4e5b9ULL;
-        h ^= h >> 27;
-        h *= 0x94d049bb133111ebULL;
-        h ^= h >> 31;
-        int bucket = (int)(h % 12ULL);
-        st->sk_acc[bucket] += (((h >> 5) & 1ULL) == 0) ? 1.0f : -1.0f;
-        uint64_t g4 = (g3 << 8) | (uint64_t)lb;
-        uint64_t h4 = (g4 ^ 0x9e3779b97f4a7c15ULL) * 0x94d049bb133111ebULL;
-        h4 ^= h4 >> 29;
-        int b4 = (int)(h4 % 12ULL);
-        st->sk_acc[b4] += (((h4 >> 6) & 1ULL) == 0) ? 0.75f : -0.75f;
-        st->sk_g3 = g4 & 0xffffffULL;
-        st->sk_cnt = cnt + 1;
-    } else if (cnt == 0) {
-        st->sk_b0 = lb;
-        st->sk_cnt = 1;
-    } else if (cnt == 1) {
-        st->sk_b1 = lb;
-        st->sk_cnt = 2;
-    } else {
-        st->sk_g3 = ((uint64_t)st->sk_b0 << 16) | ((uint64_t)st->sk_b1 << 8) | (uint64_t)lb;
-        st->sk_cnt = 3;
-    }
+static inline uint64_t sketch_hash3(uint64_t g3) {
+    uint64_t h = (g3 ^ 0x517cc1b727220a95ULL) * 0xbf58476d1ce4e5b9ULL;
+    h ^= h >> 27;
+    h *= 0x94d049bb133111ebULL;
+    return h ^ (h >> 31);
 }
 
-// Keep the scalar order of all float additions, including collisions,
-// so rounding matches the scalar path even past the float32 integer range.
-static RAGEL_NOINLINE void ragel_sketch_block(ragel_c_scan_state *st, const uint8_t *src, unsigned len) {
-    for (unsigned i = 0; i < len; ++i) ragel_sketch_push_fast(st, src[i]);
+static inline uint64_t sketch_hash4(uint64_t g4) {
+    uint64_t h = (g4 ^ 0x9e3779b97f4a7c15ULL) * 0x94d049bb133111ebULL;
+    return h ^ (h >> 29);
+}
+
+static inline void sketch_byte(ragel_c_sketch *s, uint8_t b) {
+    uint8_t lb = ragel_lower_lut[b];
+    if (RAGEL_LIKELY(s->cnt >= 3)) {
+        uint64_t h = sketch_hash3(s->g3);
+        uint64_t g4 = (s->g3 << 8) | lb;
+        uint64_t h4 = sketch_hash4(g4);
+        s->acc[h % 12] += (h & 32) ? -1.0f : 1.0f;
+        s->acc[h4 % 12] += (h4 & 64) ? -0.75f : 0.75f;
+        s->g3 = g4 & 0xffffff;
+    } else if (s->cnt == 0) {
+        s->b0 = lb;
+    } else if (s->cnt == 1) {
+        s->b1 = lb;
+    } else {
+        s->g3 = (uint64_t)s->b0 << 16 | (uint64_t)s->b1 << 8 | lb;
+    }
+    s->cnt++;
+}
+
+static inline void sketch_lane(int32_t *q, uint32_t g4) {
+    uint64_t h = sketch_hash3(g4 >> 8), h4 = sketch_hash4(g4);
+    q[h % 12] += (h & 32) ? -4 : 4;
+    q[h4 % 12] += (h4 & 64) ? -3 : 3;
+}
+
+// A byte contributes at most 7 quarters. Through 2^24 quarters all
+// intermediate sums are exactly representable in float32, even if both
+// grams always collide. Count the entire stream across yields. Once a
+// block could cross the bound preserve the original order on every byte.
+RAGEL_NOINLINE void ragel_sketch_block(ragel_c_sketch *s, const uint8_t *src, unsigned len) {
+    const unsigned limit = (1u << 24) / 7;
+    if (len >= 32 && len <= limit && (unsigned)s->cnt <= limit - len) {
+        while (s->cnt < 3) {
+            sketch_byte(s, *src++);
+            len--;
+        }
+        int32_t q[4][12] = {{0}};
+        uint64_t g = s->g3;
+        s->cnt += (int32_t)(len & ~3u);
+        for (; len >= 4; src += 4, len -= 4) {
+            g = (g << 32) | (uint64_t)ragel_lower_lut[src[0]] << 24 |
+                (uint64_t)ragel_lower_lut[src[1]] << 16 |
+                (uint64_t)ragel_lower_lut[src[2]] << 8 | ragel_lower_lut[src[3]];
+            sketch_lane(q[0], (uint32_t)(g >> 24));
+            sketch_lane(q[1], (uint32_t)(g >> 16));
+            sketch_lane(q[2], (uint32_t)(g >> 8));
+            sketch_lane(q[3], (uint32_t)g);
+        }
+        s->g3 = g & 0xffffff;
+        for (int j = 0; j < 12; j++)
+            s->acc[j] += (float)(q[0][j] + q[1][j] + q[2][j] + q[3][j]) * 0.25f;
+    }
+    for (unsigned i = 0; i < len; ++i) sketch_byte(s, src[i]);
 }
 
 static RAGEL_NOINLINE void ragel_clear_pending_trim(
@@ -2011,36 +2042,6 @@ static RAGEL_NOINLINE void ragel_clear_pending_trim(
 }
 
 // ==================== Register-Clean Main Entry & Batch Entry ====================
-
-static inline void ragel_sd_dec_sketch_push_inline(ragel_c_sd_state *sd, uint8_t raw_byte) {
-    uint8_t lb = ragel_lower_lut[raw_byte];
-    int32_t cnt = sd->dec_sk_cnt;
-    if (RAGEL_LIKELY(cnt >= 3)) {
-        uint64_t g3 = sd->dec_sk_g3;
-        uint64_t h = (g3 ^ 0x517cc1b727220a95ULL) * 0xbf58476d1ce4e5b9ULL;
-        h ^= h >> 27;
-        h *= 0x94d049bb133111ebULL;
-        h ^= h >> 31;
-        int bucket = (int)(h % 12ULL);
-        sd->dec_sk_acc[bucket] += (((h >> 5) & 1ULL) == 0) ? 1.0f : -1.0f;
-        uint64_t g4 = (g3 << 8) | (uint64_t)lb;
-        uint64_t h4 = (g4 ^ 0x9e3779b97f4a7c15ULL) * 0x94d049bb133111ebULL;
-        h4 ^= h4 >> 29;
-        int b4 = (int)(h4 % 12ULL);
-        sd->dec_sk_acc[b4] += (((h4 >> 6) & 1ULL) == 0) ? 0.75f : -0.75f;
-        sd->dec_sk_g3 = g4 & 0xffffffULL;
-        sd->dec_sk_cnt = cnt + 1;
-    } else if (cnt == 0) {
-        sd->dec_sk_b0 = lb;
-        sd->dec_sk_cnt = 1;
-    } else if (cnt == 1) {
-        sd->dec_sk_b1 = lb;
-        sd->dec_sk_cnt = 2;
-    } else {
-        sd->dec_sk_g3 = ((uint64_t)sd->dec_sk_b0 << 16) | ((uint64_t)sd->dec_sk_b1 << 8) | (uint64_t)lb;
-        sd->dec_sk_cnt = 3;
-    }
-}
 
 static inline void content_finish_word(ragel_c_content *a) {
     uint32_t n = a->word;
@@ -2810,7 +2811,7 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
         if (enable_sk) {
             sketch_bytes[buffered++] = b;
             if (RAGEL_UNLIKELY(buffered == sizeof(sketch_bytes))) {
-                ragel_sketch_block(st, sketch_bytes, buffered);
+                ragel_sketch_block(&st->sketch, sketch_bytes, buffered);
                 buffered = 0;
             }
         }
@@ -2848,22 +2849,21 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
                 }
                 ragel_sd_step_raw_byte(sd, data, i, norm_buf, norm_raw_from, norm_raw_to);
             }
-            if (RAGEL_UNLIKELY(sd->norm_out > st->dec_sketch_cursor)) {
-                if (enable_sk) {
-                    for (int32_t k = st->dec_sketch_cursor; k < sd->norm_out; k++) {
-                        ragel_sd_dec_sketch_push_inline(sd, norm_buf[k]);
-                    }
-                }
-                st->dec_sketch_cursor = sd->norm_out;
-                if (RAGEL_UNLIKELY(st->dec_track_cursor + 1024 <= sd->norm_out - RAGEL_DEC_LOOKAHEAD_LAG)) {
-                    i++;
-                    break;
-                }
+            if (RAGEL_UNLIKELY(sd->norm_out - st->dec_track_cursor >= 1024 + RAGEL_DEC_LOOKAHEAD_LAG)) {
+                i++;
+                break;
             }
         }
     }
 
-    if (buffered) ragel_sketch_block(st, sketch_bytes, buffered);
+    // A decoder emission is append-only. Consume each emitted byte once,
+    // up to this commit, before yielding to the decoded track or Go.
+    if (enable_dec && sd->norm_out > st->dec_sketch_cursor) {
+        if (enable_sk) ragel_sketch_block(&sd->sketch, norm_buf + st->dec_sketch_cursor,
+                                         (unsigned)(sd->norm_out - st->dec_sketch_cursor));
+        st->dec_sketch_cursor = sd->norm_out;
+    }
+    if (buffered) ragel_sketch_block(&st->sketch, sketch_bytes, buffered);
     if (!track_only && enable_dec && i == n) {
         ragel_sd_finish(sd, st, enable_sk, norm_buf, norm_raw_from, norm_raw_to);
     }

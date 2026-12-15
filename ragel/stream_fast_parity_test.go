@@ -357,3 +357,32 @@ func TestStarterFilterAllPairs(t *testing.T) {
 		}
 	}
 }
+
+func TestQuarterSketchAcrossYields(t *testing.T) {
+	// Model a continuation of the same-sign collision stream. No
+	// prefix is replayed when crossing the float32 integer limit.
+	var a sketchAccum
+	for i := 0; i < 3; i++ {
+		a.push('r')
+	}
+	a.cnt = exactSketchBytes - 320
+	h, h4 := sketchHash3(a.g3), sketchHash4(a.g3<<8|'r')
+	if h%12 != h4%12 || (h>>5)&1 != (h4>>6)&1 {
+		t.Fatal("expected a same-sign collision")
+	}
+	a.acc[h%12] = float32(a.cnt-3) * signedGram(1.75, h>>5)
+	for _, split := range []int{0, 1, 15, 31, 32, 63, 67, 128, 256, 287, 288, 319, 320, 321, 512} {
+		buff := bytes.Repeat([]byte{'r'}, 768)
+		copy(buff[688:], bytes.Repeat([]byte("abcd"), 20))
+		incremental, scalar := a, a
+		for _, chunk := range [][]byte{buff[:split], buff[split : split+128], buff[split+128:]} {
+			incremental.pushSlice(chunk)
+			for _, b := range chunk {
+				scalar.push(b)
+			}
+			if incremental != scalar {
+				t.Fatalf("mismatch at split %d count %d", split, scalar.cnt)
+			}
+		}
+	}
+}

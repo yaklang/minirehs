@@ -285,6 +285,15 @@ typedef struct {
     ragel_c_prod prods[RAGEL_MAX_PRODS];
 } ragel_c_prog;
 
+typedef struct {
+    int32_t cnt;
+    uint8_t b0, b1;
+    uint64_t g3;
+    float acc[12];
+} ragel_c_sketch;
+
+void ragel_sketch_block(ragel_c_sketch *s, const uint8_t *src, unsigned len);
+
 // 3-Layer Pipelined Inline Multi-Layer Transducer State (lazily initialized on fork)
 typedef struct {
     // Hot 64-byte header (only fields zeroed on reset when no escape triggers!)
@@ -317,11 +326,7 @@ typedef struct {
     int32_t  norm_stride;   /* words per endpoint table supplied by Go */
 
     // Decoded 12-d sketch accumulator
-    int32_t  dec_sk_cnt;
-    uint8_t  dec_sk_b0;
-    uint8_t  dec_sk_b1;
-    uint64_t dec_sk_g3;
-    float    dec_sk_acc[12];
+    ragel_c_sketch sketch;
 
     uint8_t  json_string;
     // Stage-0 / Stage-1 / Stage-2 lazy pipeline state (only initialized when forked transitions 0 -> 1)
@@ -483,11 +488,7 @@ typedef struct {
     double  max_win_entropy;
 
     // 12-d raw sketch
-    int32_t  sk_cnt;
-    uint8_t  sk_b0;
-    uint8_t  sk_b1;
-    uint64_t sk_g3;
-    float    sk_acc[12];
+    ragel_c_sketch sketch;
 
     // Base64 / JWT tracker
     int32_t b64_jwt_pos;

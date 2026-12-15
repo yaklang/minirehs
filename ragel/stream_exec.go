@@ -2569,6 +2569,11 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 		sc.actx.raw = data
 		sc.actx.trackBuf = data
 
+		// Only pure Go owns every byte here. A mixed scan must keep
+		// the raw accumulator current at each possible native handoff.
+		var sketchBytes [128]byte
+		buffered := 0
+		batchSketch := !useC99 && n >= 64
 		for i := startI; i < n; i++ {
 			if useC99 && i >= c99SkipUntil && n-i >= c99MinChunk &&
 				sc.rawTrack.curMachine == MachineMain && len(sc.rawTrack.runners) <= 128 &&
@@ -2760,7 +2765,16 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 
 			// 3. Online 12-d raw N-gram sketch
 			if opts.EnableSketch12 {
-				sc.rawSketch.push(b)
+				if batchSketch {
+					sketchBytes[buffered] = b
+					buffered++
+					if buffered == len(sketchBytes) {
+						sc.rawSketch.pushSlice(sketchBytes[:])
+						buffered = 0
+					}
+				} else {
+					sc.rawSketch.push(b)
+				}
 			}
 
 			// 4. Causal TrackRaw tries + AC + Glushkov + Product/Parallel DFAs + TrackStates
@@ -2863,15 +2877,13 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 						sc.sd.stepRawByte(data, i, sc.normBuf, sc.normRawFrom, sc.normRawTo, &sc.Stats)
 					}
 					normOut = sc.sd.normOut
-					if normOut > lv.decSketchCur {
+					if normOut-lv.decSketchCur >= 128 {
 						if opts.EnableSketch12 {
 							if !lv.decSketchReady {
 								sc.decSketch.reset()
 								lv.decSketchReady = true
 							}
-							for k := lv.decSketchCur; k < normOut; k++ {
-								sc.decSketch.push(sc.normBuf[k])
-							}
+							sc.decSketch.pushSlice(sc.normBuf[lv.decSketchCur:normOut])
 						}
 						lv.decSketchCur = normOut
 					}
@@ -2887,6 +2899,9 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 					lv.decTrackCur = p.stepTrackSlice(sc, &sc.decTrack, TrackDecoded, data, normView, lv.decTrackCur, normOut-decLookaheadLag)
 				}
 			}
+		}
+		if buffered != 0 {
+			sc.rawSketch.pushSlice(sketchBytes[:buffered])
 		}
 	}
 
@@ -2941,9 +2956,7 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 					sc.decSketch.reset()
 					lv.decSketchReady = true
 				}
-				for k := lv.decSketchCur; k < sc.Stats.NormLen; k++ {
-					sc.decSketch.push(sc.normBuf[k])
-				}
+				sc.decSketch.pushSlice(sc.normBuf[lv.decSketchCur:sc.Stats.NormLen])
 				sc.decSketch.finish(&sc.Stats.NormSketch12)
 			}
 			if !lv.decTrackReady {
@@ -2982,9 +2995,7 @@ func (p *Program) finishDecodedAndB64Stage(data []byte, initCtx ContextFlag, opt
 			b64Slice := sc.b64Buf[:sc.Stats.B64Len]
 			if opts.EnableSketch12 {
 				sc.b64Sketch.reset()
-				for _, bb := range b64Slice {
-					sc.b64Sketch.push(bb)
-				}
+				sc.b64Sketch.pushSlice(b64Slice)
 				sc.b64Sketch.finish(&sc.Stats.B64Sketch12)
 			}
 			p.stepTrackSlice(sc, &sc.b64Track, TrackBase64, data, b64Slice, 0, len(b64Slice))

@@ -89,26 +89,67 @@ func signedGram(weight float32, bit uint64) float32 {
 	return weight * float32(1-2*int32(bit&1))
 }
 
+func sketchHash3(g uint64) uint64 {
+	h := (g ^ 0x517cc1b727220a95) * 0xbf58476d1ce4e5b9
+	h ^= h >> 27
+	h *= 0x94d049bb133111eb
+	return h ^ h>>31
+}
+
+func sketchHash4(g uint64) uint64 {
+	h := (g ^ 0x9e3779b97f4a7c15) * 0x94d049bb133111eb
+	return h ^ h>>29
+}
+
 func (sa *sketchAccum) push(rawByte byte) {
 	lb := asciiLowerLUT[rawByte]
 	if sa.cnt < 3 {
 		sa.pushWarmup(lb)
 		return
 	}
-	g3 := sa.g3
-	h := (g3 ^ 0x517cc1b727220a95) * 0xbf58476d1ce4e5b9
-	h ^= h >> 27
-	h *= 0x94d049bb133111eb
-	h ^= h >> 31
-	bucket := int(h % 12)
-	sa.acc[bucket] += signedGram(1.0, h>>5)
-	g4 := (g3 << 8) | uint64(lb)
-	h4 := (g4 ^ 0x9e3779b97f4a7c15) * 0x94d049bb133111eb
-	h4 ^= h4 >> 29
-	b4 := int(h4 % 12)
-	sa.acc[b4] += signedGram(0.75, h4>>6)
+	h := sketchHash3(sa.g3)
+	sa.acc[h%12] += signedGram(1, h>>5)
+	g4 := sa.g3<<8 | uint64(lb)
+	h4 := sketchHash4(g4)
+	sa.acc[h4%12] += signedGram(.75, h4>>6)
 	sa.g3 = g4 & 0xffffff
 	sa.cnt++
+}
+
+// At most seven quarters per byte. Beyond the exact float32 integer
+// range even regrouping two contributions can affect the result.
+const exactSketchBytes = (1 << 24) / 7
+
+func sketchLane(q *[12]int32, h, h4 uint64) {
+	q[h%12] += 4 - int32((h>>5)&1)*8
+	q[h4%12] += 3 - int32((h4>>6)&1)*6
+}
+
+func (sa *sketchAccum) pushSlice(src []byte) {
+	if len(src) >= 32 && sa.cnt <= exactSketchBytes-len(src) {
+		for sa.cnt < 3 {
+			sa.pushWarmup(asciiLowerLUT[src[0]])
+			src = src[1:]
+		}
+		var q [4][12]int32
+		g := sa.g3
+		sa.cnt += len(src) &^ 3
+		for ; len(src) >= 4; src = src[4:] {
+			g = g<<32 | uint64(asciiLowerLUT[src[0]])<<24 | uint64(asciiLowerLUT[src[1]])<<16 |
+				uint64(asciiLowerLUT[src[2]])<<8 | uint64(asciiLowerLUT[src[3]])
+			sketchLane(&q[0], sketchHash3(g>>32&0xffffff), sketchHash4(g>>24&0xffffffff))
+			sketchLane(&q[1], sketchHash3(g>>24&0xffffff), sketchHash4(g>>16&0xffffffff))
+			sketchLane(&q[2], sketchHash3(g>>16&0xffffff), sketchHash4(g>>8&0xffffffff))
+			sketchLane(&q[3], sketchHash3(g>>8&0xffffff), sketchHash4(g&0xffffffff))
+		}
+		sa.g3 = g & 0xffffff
+		for i := range sa.acc {
+			sa.acc[i] += float32(q[0][i]+q[1][i]+q[2][i]+q[3][i]) * .25
+		}
+	}
+	for _, b := range src {
+		sa.push(b)
+	}
 }
 
 func (sa *sketchAccum) finish(dst *[12]float32) {
@@ -132,10 +173,7 @@ func (sa *sketchAccum) finish(dst *[12]float32) {
 		return
 	}
 	acc := sa.acc
-	h := (sa.g3 ^ 0x517cc1b727220a95) * 0xbf58476d1ce4e5b9
-	h ^= h >> 27
-	h *= 0x94d049bb133111eb
-	h ^= h >> 31
+	h := sketchHash3(sa.g3)
 	bucket := int(h % 12)
 	acc[bucket] += signedGram(1.0, h>>5)
 	var sq float64

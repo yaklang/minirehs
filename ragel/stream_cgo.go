@@ -757,12 +757,12 @@ func (p *Program) initC99Decoder(sc *Scratch, decLimit, decCap int, mode regionM
 	sd.comment_hits = 0
 	sd.null_bytes = 0
 	sd.nested_layers = 0
-	sd.dec_sk_cnt = 0
-	sd.dec_sk_b0 = 0
-	sd.dec_sk_b1 = 0
-	sd.dec_sk_g3 = 0
+	sd.sketch.cnt = 0
+	sd.sketch.b0 = 0
+	sd.sketch.b1 = 0
+	sd.sketch.g3 = 0
 	for k := 0; k < 12; k++ {
-		sd.dec_sk_acc[k] = 0
+		sd.sketch.acc[k] = 0
 	}
 	sd.s0_query_plus_checked = boolToU8(mode != regionAuto)
 	sd.json_string = boolToU8(mode == regionJSONString)
@@ -869,12 +869,12 @@ func (p *Program) finishC99Decoder(sc *Scratch, enableSk bool, decSketchCur *int
 		}
 		sc.Stats.NormTrim = ta.finish(normOut)
 		if enableSk {
-			sc.decSketch.cnt = int(sd.dec_sk_cnt)
-			sc.decSketch.b0 = byte(sd.dec_sk_b0)
-			sc.decSketch.b1 = byte(sd.dec_sk_b1)
-			sc.decSketch.g3 = uint64(sd.dec_sk_g3)
+			sc.decSketch.cnt = int(sd.sketch.cnt)
+			sc.decSketch.b0 = byte(sd.sketch.b0)
+			sc.decSketch.b1 = byte(sd.sketch.b1)
+			sc.decSketch.g3 = uint64(sd.sketch.g3)
 			for k := 0; k < 12; k++ {
-				sc.decSketch.acc[k] = float32(sd.dec_sk_acc[k])
+				sc.decSketch.acc[k] = float32(sd.sketch.acc[k])
 			}
 			*decSketchCur = normOut
 			*decSketchReady = true
@@ -1140,12 +1140,12 @@ func (p *Program) marshalC99RawIn(sc *Scratch, startI int, opts StreamOptions, l
 	}
 
 	if opts.EnableSketch12 {
-		st.sk_cnt = C.int32_t(sc.rawSketch.cnt)
-		st.sk_b0 = C.uint8_t(sc.rawSketch.b0)
-		st.sk_b1 = C.uint8_t(sc.rawSketch.b1)
-		st.sk_g3 = C.uint64_t(sc.rawSketch.g3)
+		st.sketch.cnt = C.int32_t(sc.rawSketch.cnt)
+		st.sketch.b0 = C.uint8_t(sc.rawSketch.b0)
+		st.sketch.b1 = C.uint8_t(sc.rawSketch.b1)
+		st.sketch.g3 = C.uint64_t(sc.rawSketch.g3)
 		for k := 0; k < 12; k++ {
-			st.sk_acc[k] = C.float(sc.rawSketch.acc[k])
+			st.sketch.acc[k] = C.float(sc.rawSketch.acc[k])
 		}
 	}
 
@@ -1241,12 +1241,12 @@ func (p *Program) unmarshalC99RawOut(data []byte, sc *Scratch, startI int, opts 
 	}
 
 	if opts.EnableSketch12 {
-		sc.rawSketch.cnt = int(st.sk_cnt)
-		sc.rawSketch.b0 = byte(st.sk_b0)
-		sc.rawSketch.b1 = byte(st.sk_b1)
-		sc.rawSketch.g3 = uint64(st.sk_g3)
+		sc.rawSketch.cnt = int(st.sketch.cnt)
+		sc.rawSketch.b0 = byte(st.sketch.b0)
+		sc.rawSketch.b1 = byte(st.sketch.b1)
+		sc.rawSketch.g3 = uint64(st.sketch.g3)
 		for k := 0; k < 12; k++ {
-			sc.rawSketch.acc[k] = float32(st.sk_acc[k])
+			sc.rawSketch.acc[k] = float32(st.sketch.acc[k])
 		}
 	}
 
