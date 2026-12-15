@@ -745,14 +745,13 @@ static int dfa_run(const mvs_nfa *a, const uint8_t *data, size_t len) {
     if (a->hasDFA != 1) return -1;
     const int32_t *next = a->dfaNext;
     const uint8_t *acc = a->dfaAccept;
-    /* 快速检查: 是否纯 ASCII? 若有非 ASCII 字节, 回退 NFA. */
-    for (size_t i = 0; i < len; i++) {
-        if (data[i] >= 0x80) return -1; /* 非 ASCII: 回退 NFA */
-    }
-    /* 纯 ASCII: DFA 快速扫描 (每字节一次查表). */
+    /* Eligibility excludes assertions and end anchors. An accepting
+     * ASCII prefix is conclusive even if the suffix contains UTF-8.
+     * Otherwise fall back to the full NFA on the first high byte. */
     int32_t state = 0;
     for (size_t i = 0; i < len; i++) {
         uint8_t b = data[i];
+        if (b >= 0x80) return -1;
         state = next[state * 256 + b];
         if (state < 0) {
             /* This transition already injected first. State 0 is the empty
@@ -778,30 +777,29 @@ static inline int mvs_byte_in_class_c(uint8_t c, int32_t cls) {
 /* mvs_nec_check: 必要条件预过滤. 返回 0 = 绝不可能命中, 可跳过 NFA 扫描.
  * 在 C 内核中执行, 与 NFA 同侧, 无跨界开销. 对不匹配记录省去整段 NFA 位递推. */
 static inline int mvs_nec_check(const mvs_nfa *a, const uint8_t *data, size_t len) {
-    /* 连续序列约束 */
+    int need = a->necRequiredByte >= 0 ? a->necRequiredCount : 0;
+    const uint8_t target = (uint8_t)a->necRequiredByte;
     if (a->necMinRunLen > 0) {
-        int maxRun = 0, curRun = 0;
+        int run = 0;
         for (size_t i = 0; i < len; i++) {
-            if (mvs_byte_in_class_c(data[i], a->necRunClass)) {
-                curRun++;
-                if (curRun > maxRun) maxRun = curRun;
-            } else {
-                curRun = 0;
+            const uint8_t b = data[i];
+            if (need > 0 && b == target) need--;
+            run = mvs_byte_in_class_c(b, a->necRunClass) ? run + 1 : 0;
+            if (run >= a->necMinRunLen) {
+                /* The run is proven. Only count outstanding bytes. */
+                data += i + 1;
+                len -= i + 1;
+                goto count_remaining;
             }
         }
-        if (maxRun < a->necMinRunLen) return 0;
+        return 0;
     }
-    /* 稀有字节计数约束 */
-    if (a->necRequiredByte >= 0 && a->necRequiredCount > 0) {
-        int cnt = 0;
-        uint8_t target = (uint8_t)a->necRequiredByte;
+count_remaining:
+    if (need > 0) {
         for (size_t i = 0; i < len; i++) {
-            if (data[i] == target) {
-                cnt++;
-                if (cnt >= a->necRequiredCount) break;
-            }
+            if (data[i] == target && --need == 0) return 1;
         }
-        if (cnt < a->necRequiredCount) return 0;
+        return 0;
     }
     return 1; /* 可能命中, 需跑 NFA */
 }
@@ -2057,15 +2055,7 @@ MVSCAN_API int32_t mvscan_db_combined_scan(const mvscan_db *db,
                 }
             }
             mergedDormant = (anyActive == 0);
-            /* Vermicelli skip for merged */
-            if (anyActive == 0 && mu->hasStartByteMask) {
-                size_t j = i + 1;
-                while (j < len && data[j] < 0x80 && !mu->startByteMask[data[j]]) j++;
-                if (j > ni) {
-                    /* 跳过 — 但仍需推进 assert NFA */
-                    /* 简化: 不跳, 逐字节走 (assert NFA 需要每字节) */
-                }
-            }
+            /* The assertion lanes still need every boundary. */
         }
 
         /* ---- assert NFA 递推 (每个单字 NFA) ---- */
@@ -2275,11 +2265,8 @@ MVSCAN_API int32_t mvscan_db_dfa_scan_batch(const mvscan_db *db,
         if (u < 0 || u >= db->nUnits) continue;
         mvs_nfa *a = &db->units[u];
         if (!a->hasDFA) continue;
-        int r = dfa_run(a, data, len);
-        if (r < 0) {
-            /* 非 ASCII 回退 NFA */
-            r = nfa_run_dispatch(a, data, len, 0, NULL, 0, NULL, 0, NULL, 0);
-        }
+        /* Dispatch already tries the DFA once before the NFA fallback. */
+        int r = nfa_run_dispatch(a, data, len, 0, NULL, 0, NULL, 0, NULL, 0);
         if (r < 0) return r;
         if (r == 1) {
             if (total < cap) out[total] = idx;

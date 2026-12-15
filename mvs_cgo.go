@@ -73,7 +73,7 @@ static int mvs_base_arena_layout(const mvscan_db *db, int32_t idx, uint64_t *out
 
 // Qualified singleton: retain the original merged LimEx, start-byte skipping
 // and necessary precheck. Invoke its existing scalar presence mode directly;
-// the per-rule dispatcher would select a different loop or DFA ASCII prescan.
+// the per-rule dispatcher would select a different loop or an ASCII DFA.
 static int mvs_merged_singleton_exists(const mvscan_db *db, const uint8_t *data, size_t len) {
     if (!db || (!data && len) || db->mergedUnit < 0 || db->mergedUnit >= db->nUnits)
         return MVS_ERR_INVALID;
