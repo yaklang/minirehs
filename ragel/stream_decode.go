@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"encoding/base64"
 	"math"
+	"unicode"
+	"unicode/utf8"
 )
 
 const (
@@ -80,6 +82,13 @@ func (sa *sketchAccum) pushWarmup(lb byte) {
 	}
 }
 
+// The only factors are +1 and -1, so both gram weights remain exact.
+// Keep the choice branchless. Reinterpreting float bits here forces
+// per-gram heap escapes under Go 1.23 address instrumentation.
+func signedGram(weight float32, bit uint64) float32 {
+	return weight * float32(1-2*int32(bit&1))
+}
+
 func (sa *sketchAccum) push(rawByte byte) {
 	lb := asciiLowerLUT[rawByte]
 	if sa.cnt < 3 {
@@ -92,20 +101,12 @@ func (sa *sketchAccum) push(rawByte byte) {
 	h *= 0x94d049bb133111eb
 	h ^= h >> 31
 	bucket := int(h % 12)
-	if (h>>5)&1 == 0 {
-		sa.acc[bucket] += 1.0
-	} else {
-		sa.acc[bucket] -= 1.0
-	}
+	sa.acc[bucket] += signedGram(1.0, h>>5)
 	g4 := (g3 << 8) | uint64(lb)
 	h4 := (g4 ^ 0x9e3779b97f4a7c15) * 0x94d049bb133111eb
 	h4 ^= h4 >> 29
 	b4 := int(h4 % 12)
-	if (h4>>6)&1 == 0 {
-		sa.acc[b4] += 0.75
-	} else {
-		sa.acc[b4] -= 0.75
-	}
+	sa.acc[b4] += signedGram(0.75, h4>>6)
 	sa.g3 = g4 & 0xffffff
 	sa.cnt++
 }
@@ -136,11 +137,7 @@ func (sa *sketchAccum) finish(dst *[12]float32) {
 	h *= 0x94d049bb133111eb
 	h ^= h >> 31
 	bucket := int(h % 12)
-	if (h>>5)&1 == 0 {
-		acc[bucket] += 1.0
-	} else {
-		acc[bucket] -= 1.0
-	}
+	acc[bucket] += signedGram(1.0, h>>5)
 	var sq float64
 	for i := 0; i < 12; i++ {
 		x := acc[i]
@@ -516,7 +513,11 @@ func isSplitURISchemeAt(prevBytes []byte, src []byte) bool {
 	if !foundColon {
 		return false
 	}
-	return bytes.Equal(word[:wl], []byte("javascript")) || bytes.Equal(word[:wl], []byte("vbscript"))
+	switch string(word[:wl]) {
+	case "javascript", "vbscript", "http", "https", "data", "file", "ftp", "gopher", "ldap", "ldaps", "jar", "rmi", "dict", "php":
+		return true
+	}
+	return false
 }
 
 func cssHexEscapeAt(src []byte) (byte, int, bool) {
@@ -758,6 +759,14 @@ func decodeOneStep(
 	if b == 0xc4 && n > 1 && (src[1] == 0x8a || src[1] == 0x8d) {
 		stats.HexUniEsc++
 		stats.EvasionUnicodeHits++
+		left := hasLast && (lastByte|32)-'a' < 26
+		right := n > 2 && (src[2]|32)-'a' < 26
+		if left || right {
+			stats.LatinFoldHits++
+			if left && right {
+				stats.LatinInfixHits++
+			}
+		}
 		res.consumed = 2
 		res.emitLen = 1
 		if src[1] == 0x8a {
@@ -787,6 +796,9 @@ func decodeOneStep(
 		if asciiNeighbor {
 			stats.HexUniEsc++
 			stats.EvasionUnicodeHits++
+			if src[2] == 0x8e || src[2] == 0x8f {
+				stats.BidiMarkHits++
+			}
 		}
 		res.consumed = 3
 		res.changed = true
@@ -858,6 +870,7 @@ func decodeOneStep(
 		return res
 	}
 	if convertQueryPlus && b == '+' {
+		stats.QueryPlusDecoded = true
 		res.consumed = 1
 		res.emitLen = 1
 		res.emit[0] = ' '
@@ -1021,18 +1034,12 @@ func decodeOneStep(
 				stats.NullBytes++
 				dec = ' '
 			}
-			if (dec == '\t' || dec == '\r' || dec == '\n') && hasLast && isAlphaASCII(lastByte) && n > 3 {
-				nx := src[3]
-				if dec == '\t' && (isAlphaASCII(nx) || nx == ':' || nx == '&' || nx == '%') {
-					res.consumed = 3
-					res.changed = true
-					return res
-				}
-				if nx == ':' || (len(prevTrail) >= 4 && bytes.HasSuffix(prevTrail, []byte("java")) && hasPrefixFoldBytes(src[3:], "script")) {
-					res.consumed = 3
-					res.changed = true
-					return res
-				}
+			// A decoded tab usually separates tokens (including a tag and
+			// its attributes). Only fold controls inside a known URI scheme.
+			if (dec == '\t' || dec == '\r' || dec == '\n') && n > 3 && isSplitURISchemeAt(prevTrail, src[3:]) {
+				res.consumed = 3
+				res.changed = true
+				return res
 			}
 			res.consumed = 3
 			res.emitLen = 1
@@ -1142,6 +1149,9 @@ func decodeOneStep(
 				h1, h2, h3, h4 := unhexByte(src[2]), unhexByte(src[3]), unhexByte(src[4]), unhexByte(src[5])
 				if h1 == 0 && h2 == 0 && h3 >= 0 && h4 >= 0 {
 					stats.HexUniEsc++
+					if nx == 'u' && h3 >= 2 && (h3<<4|h4) < 127 {
+						stats.JSONASCIIEscapes++
+					}
 					res.consumed = 6
 					res.emitLen = 1
 					res.emit[0] = asciiLowerLUT[byte((h3<<4)|h4)]
@@ -1174,6 +1184,9 @@ func decodeOneStep(
 	if b == '&' && n >= 4 {
 		if dec, adv := decodeHTMLEntity(src); adv > 0 {
 			stats.HTMLEntCount++
+			if src[1] == '#' && src[adv-1] == ';' && dec >= 32 && dec < 127 {
+				stats.HTMLNumericASCII++
+			}
 			if dec < 0x20 && hasLast && isAlphaASCII(lastByte) {
 				res.consumed = adv
 				res.changed = true
@@ -1274,6 +1287,8 @@ type b64Tracker struct {
 	jwtMatched bool
 	jwtActive  bool
 	jwtInFence bool
+	jwtBytes   uint16 // emitted prefix length, excluding the synthetic separator
+	bestCut    bool   // emitted bytes from a candidate capped at 680 source bytes
 
 	curStart    int
 	curPad      int
@@ -1290,6 +1305,8 @@ func (bt *b64Tracker) reset() {
 	bt.jwtMatched = false
 	bt.jwtActive = false
 	bt.jwtInFence = false
+	bt.jwtBytes = 0
+	bt.bestCut = false
 	bt.curStart = -1
 	bt.curPad = 0
 	bt.curInFence = false
@@ -1387,6 +1404,42 @@ func (bt *b64Tracker) step(b byte, i int, inFence bool) {
 	}
 }
 
+const (
+	b64Upper byte = 1 << iota
+	b64Other
+	b64Punct
+	b64URL
+	b64Std
+)
+
+// Classify a bounded candidate once, including its alphabet. In particular
+// a padded token uses the URL alphabet if '-' or '_' occurs, while an
+// unpadded one uses standard encoding if '+' or '/' occurs.
+var tokenClass = func() (table [256]byte) {
+	for i := range table {
+		switch c := byte(i); {
+		case c >= 'A' && c <= 'Z':
+			table[i] = b64Upper
+		case c >= 'a' && c <= 'z' || c >= '0' && c <= '9':
+			table[i] = b64Other
+		case c == '-' || c == '_':
+			table[i] = b64Other | b64Punct | b64URL
+		case c == '+' || c == '/':
+			table[i] = b64Other | b64Punct | b64Std
+		case c == '=':
+			table[i] = b64Other | b64Punct
+		}
+	}
+	return
+}()
+
+func tokenClasses(seg []byte) (classes byte) {
+	for _, b := range seg {
+		classes |= tokenClass[b]
+	}
+	return
+}
+
 func (bt *b64Tracker) finish(raw []byte, limit int, b64Buf *[512]byte, stats *StreamStats) bool {
 	if limit > len(raw) {
 		limit = len(raw)
@@ -1412,8 +1465,10 @@ func (bt *b64Tracker) finish(raw []byte, limit int, b64Buf *[512]byte, stats *St
 	wroteJWT := false
 	wroteBest := false
 	if bt.jwtMatched {
-		nextPos := appendDecodedB64TokenInto(raw[bt.jwtStart:bt.jwtEnd], b64Buf, writePos, false, stats)
+		seg := raw[bt.jwtStart:bt.jwtEnd]
+		nextPos := appendDecodedB64TokenInto(seg, b64Buf, writePos, false, tokenClasses(seg), stats)
 		wroteJWT = nextPos > writePos
+		bt.jwtBytes = uint16(nextPos)
 		writePos = nextPos
 	}
 	bestLen := bt.bestTo - bt.bestFrom
@@ -1424,31 +1479,14 @@ func (bt *b64Tracker) finish(raw []byte, limit int, b64Buf *[512]byte, stats *St
 		bestLen = 680
 	}
 	seg := raw[bt.bestFrom : bt.bestFrom+bestLen]
-	hasUpper, hasLower, hasDigitOrPad, hasB64Punct := false, false, false, false
-	for _, b := range seg {
-		switch {
-		case b >= 'A' && b <= 'Z':
-			hasUpper = true
-		case b >= 'a' && b <= 'z':
-			hasLower = true
-		case b >= '0' && b <= '9':
-			hasDigitOrPad = true
-		case b == '=' || b == '+' || b == '/' || b == '-' || b == '_':
-			hasDigitOrPad = true
-			hasB64Punct = true
-		}
-	}
-	if !hasB64Punct && len(seg) < 24 {
+	classes := tokenClasses(seg)
+	plain := classes&b64Punct == 0
+	if plain && bestLen < 24 || classes&(b64Upper|b64Other) != b64Upper|b64Other {
 		return wroteJWT && bt.jwtInFence
 	}
-	if bestLen < 20 && !hasB64Punct {
-		return wroteJWT && bt.jwtInFence
-	}
-	if !(hasUpper && (hasLower || hasDigitOrPad)) {
-		return wroteJWT && bt.jwtInFence
-	}
-	nextPos := appendDecodedB64TokenInto(seg, b64Buf, writePos, !hasB64Punct, stats)
+	nextPos := appendDecodedB64TokenInto(seg, b64Buf, writePos, plain, classes, stats)
 	wroteBest = nextPos > writePos
+	bt.bestCut = wroteBest && bt.bestTo-bt.bestFrom > bestLen
 	if !wroteJWT && !wroteBest {
 		return false
 	}
@@ -1461,49 +1499,46 @@ func (bt *b64Tracker) finish(raw []byte, limit int, b64Buf *[512]byte, stats *St
 	return true
 }
 
-func appendDecodedB64TokenInto(seg []byte, dst *[512]byte, writePos int, requireSpaceOrOp bool, stats *StreamStats) int {
+// There are at most 510 decoded bytes. Two 16-bit lanes count printable
+// bytes and operator/space hits without a branch per byte or any carries.
+var decodedClass = func() (table [256]uint32) {
+	for i := range table {
+		if i >= 0x20 && i < 0x7f || i == '\n' || i == '\r' || i == '\t' {
+			table[i] = 1
+		}
+	}
+	for _, b := range []byte(" '\"<>()=;/:$") {
+		table[b] |= 1 << 16
+	}
+	return
+}()
+
+func appendDecodedB64TokenInto(seg []byte, dst *[512]byte, writePos int, requireSpaceOrOp bool, classes byte, stats *StreamStats) int {
 	if writePos+8 >= len(dst) {
 		return writePos
 	}
 	var decBuf [512]byte
 	enc := base64.StdEncoding
-	for _, b := range seg {
-		if b == '-' || b == '_' {
-			enc = base64.URLEncoding
-			break
-		}
-	}
-	trimmed := seg
-	if len(trimmed) > 680 {
-		trimmed = trimmed[:680]
-	}
+	trimmed := seg[:min(len(seg), 680)]
 	if len(trimmed)%4 != 0 {
 		trimmed = bytes.TrimRight(trimmed, "=")
 		enc = base64.RawURLEncoding
-		for _, b := range trimmed {
-			if b == '+' || b == '/' {
-				enc = base64.RawStdEncoding
-				break
-			}
+		if classes&b64Std != 0 {
+			enc = base64.RawStdEncoding
 		}
+	} else if classes&b64URL != 0 {
+		enc = base64.URLEncoding
 	}
 	n, err := enc.Decode(decBuf[:], trimmed)
 	if err != nil || n < 4 {
 		return writePos
 	}
-	printable := 0
-	hasSpaceOrOp := false
-	for i := 0; i < n; i++ {
-		c := decBuf[i]
-		if (c >= 0x20 && c < 0x7f) || c == '\n' || c == '\r' || c == '\t' {
-			printable++
-		}
-		switch c {
-		case ' ', '\'', '"', '<', '>', '(', ')', '=', ';', '/', ':', '$':
-			hasSpaceOrOp = true
-		}
+	var counts uint32
+	for i, c := range decBuf[:n] {
+		counts += decodedClass[c]
 		decBuf[i] = asciiLowerLUT[c]
 	}
+	printable, hasSpaceOrOp := counts&0xffff, counts>>16 != 0
 	isJavaMagic := n >= 4 && decBuf[0] == 0xac && decBuf[1] == 0xed
 	minPrintable := 0.72
 	if requireSpaceOrOp {
@@ -1636,10 +1671,31 @@ func (ta *trimAccum) finish(totalLen int) TrackTrimStats {
 }
 
 func accumNormByteStats(b byte, idx int, sd *streamDecoder, stats *StreamStats) {
+	if f := sd.contentFreq; f != nil {
+		if idx == 0 {
+			clear(f[:])
+		}
+		f[b]++
+	}
 	stats.NormByteMask[b>>6] |= uint64(1) << (b & 63)
 	sd.normTrimAcc.step(idx, b)
-	if b >= 0x80 || sd.decUTF8State != 0 {
+	if sd.decUTF8State != 12 && (b >= 0x80 || sd.decUTF8State != 0) {
+		if sd.decUTF8State == 0 {
+			switch {
+			case b < 0xe0:
+				sd.decRune = rune(b & 31)
+			case b < 0xf0:
+				sd.decRune = rune(b & 15)
+			default:
+				sd.decRune = rune(b & 7)
+			}
+		} else {
+			sd.decRune = sd.decRune<<6 | rune(b&63)
+		}
 		sd.decUTF8State = stepUTF8State(sd.decUTF8State, b)
+		if sd.decUTF8State == 0 && unicode.IsLetter(sd.decRune) {
+			stats.NormLetterBytes += utf8.RuneLen(sd.decRune)
+		}
 	}
 	switch {
 	case b >= '0' && b <= '9':
@@ -1667,17 +1723,23 @@ func accumNormByteStats(b byte, idx int, sd *streamDecoder, stats *StreamStats) 
 		stats.NormSymbols++
 	case b >= 0x80:
 		stats.NormHighBytes++
+		if b&0xfe == 0xc0 {
+			stats.NormOverlongLeads++
+		}
 	case b >= 0x20 && b != 0x7f:
 		stats.NormSymbols++
 	}
 }
 
 type streamDecoder struct {
-	forked    bool
-	seenSpace bool
-	s0Changed bool
-	s0NextIdx int
-	decLimit  int
+	contentFreq *[256]uint32
+	forked      bool
+	jsonString  bool
+	seenSpace   bool
+	seenPlus    bool
+	s0Changed   bool
+	s0NextIdx   int
+	decLimit    int
 
 	s0 stage0State
 	q1 decodeStageBuf
@@ -1709,12 +1771,16 @@ type streamDecoder struct {
 	q3Changed    bool
 	normOut      int
 	decUTF8State uint8
+	decRune      rune
 	normTrimAcc  trimAccum
 }
 
 func (sd *streamDecoder) reset(decLimit int) {
+	sd.contentFreq = nil
 	sd.forked = false
+	sd.jsonString = false
 	sd.seenSpace = false
+	sd.seenPlus = false
 	sd.s0Changed = false
 	sd.s0NextIdx = 0
 	sd.decLimit = decLimit
@@ -1753,8 +1819,13 @@ func (sd *streamDecoder) pushNormByte(b byte, rf, rt int32, normBuf []byte, norm
 	}
 	idx := sd.normOut
 	normBuf[idx] = b
-	normRawFrom[idx] = rf
-	normRawTo[idx] = rt
+	if len(normBuf) > denseNormLimit {
+		putNormEndpoint(normRawFrom, len(normBuf), idx, rf)
+		putNormEndpoint(normRawTo, len(normBuf), idx, rt)
+	} else {
+		normRawFrom[idx] = rf
+		normRawTo[idx] = rt
+	}
 	accumNormByteStats(b, idx, sd, stats)
 	sd.normOut = idx + 1
 	stats.NormLen = sd.normOut
@@ -1877,8 +1948,15 @@ func (sd *streamDecoder) drainQ1(atEOF bool, normBuf []byte, normRawFrom, normRa
 				rem = avail
 			}
 			copy(normBuf[sd.normOut:sd.normOut+rem], sd.q2.data[sd.q2.head:sd.q2.head+rem])
-			copy(normRawFrom[sd.normOut:sd.normOut+rem], sd.q2.rawFrom[sd.q2.head:sd.q2.head+rem])
-			copy(normRawTo[sd.normOut:sd.normOut+rem], sd.q2.rawTo[sd.q2.head:sd.q2.head+rem])
+			if len(normBuf) > denseNormLimit {
+				for k := 0; k < rem; k++ {
+					putNormEndpoint(normRawFrom, len(normBuf), sd.normOut+k, sd.q2.rawFrom[sd.q2.head+k])
+					putNormEndpoint(normRawTo, len(normBuf), sd.normOut+k, sd.q2.rawTo[sd.q2.head+k])
+				}
+			} else {
+				copy(normRawFrom[sd.normOut:sd.normOut+rem], sd.q2.rawFrom[sd.q2.head:sd.q2.head+rem])
+				copy(normRawTo[sd.normOut:sd.normOut+rem], sd.q2.rawTo[sd.q2.head:sd.q2.head+rem])
+			}
 			for k := 0; k < rem; k++ {
 				idx := sd.normOut + k
 				accumNormByteStats(normBuf[idx], idx, sd, stats)
@@ -1898,7 +1976,11 @@ func (sd *streamDecoder) stepRawByte(raw []byte, i int, normBuf []byte, normRawF
 	}
 	b := raw[i]
 	if !sd.forked {
-		if escapeCandLUT[b] && hasEscapeTriggerAt(raw, i, sd.decLimit) {
+		// The heuristic for unframed text deliberately skips ordinary
+		// quotes. In a known string this would leave a partly escaped
+		// prefix if a later delimiter were the first decoder trigger.
+		if escapeCandLUT[b] && (sd.jsonString && b == '\\' && i+1 < sd.decLimit &&
+			(raw[i+1] == '"' || raw[i+1] == '/') || hasEscapeTriggerAt(raw, i, sd.decLimit)) {
 			if !sd.s0.queryPlusChecked {
 				sd.s0.queryPlusChecked = true
 				sd.s0.convertQueryPlus = !sd.seenSpace && bytes.IndexByte(raw[i:sd.decLimit], ' ') < 0 && hasPctHexIn(raw[i:sd.decLimit])
@@ -1914,15 +1996,8 @@ func (sd *streamDecoder) stepRawByte(raw []byte, i int, normBuf []byte, normRawF
 			if startT < 0 {
 				startT = 0
 			}
-			hasPrePlus := false
-			if sd.s0.convertQueryPlus {
-				for k := 0; k < i; k++ {
-					if raw[k] == '+' {
-						hasPrePlus = true
-						break
-					}
-				}
-			}
+			// A rejected probe must never walk the entire prefix again.
+			hasPrePlus := sd.s0.convertQueryPlus && sd.seenPlus
 			for k := startT; k < i; k++ {
 				ch := asciiLowerLUT[raw[k]]
 				if sd.s0.convertQueryPlus && ch == '+' {
@@ -1967,6 +2042,7 @@ func (sd *streamDecoder) stepRawByte(raw []byte, i int, normBuf []byte, normRawF
 			for k := 0; k < i; k++ {
 				outB := asciiLowerLUT[raw[k]]
 				if sd.s0.convertQueryPlus && raw[k] == '+' {
+					stats.QueryPlusDecoded = true
 					outB = ' '
 					sd.s0Changed = true
 				}
@@ -1981,6 +2057,8 @@ func (sd *streamDecoder) stepRawByte(raw []byte, i int, normBuf []byte, normRawF
 		} else {
 			if b == ' ' {
 				sd.seenSpace = true
+			} else if b == '+' {
+				sd.seenPlus = true
 			}
 			return
 		}

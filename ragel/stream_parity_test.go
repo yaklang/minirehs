@@ -83,6 +83,7 @@ func TestC99PureGoScanStreamParity(t *testing.T) {
 	}{
 		{"clean_ascii_prose", []byte("The quick brown fox jumps over the lazy dog repeatedly in a clean paragraph without any attack triggers or escapes at all. (foo [bar {baz}]) 'quoted' \"double\" `tick`.")},
 		{"clean_utf8_cjk", []byte("这是一段正常的中文技术文档，包含多字节 UTF-8 字符、数字 1234567890、括号（正常）以及 ASCII 英文标识符 service_handler_v2，用于验证 C99 单趟快路径与纯 Go 逐字节一致。")},
+		{"normalized_invalid_leads", []byte("lead%C0%80%20%C1%BF%20%CF%80tail")},
 		{"invalid_utf8", []byte("prefix valid text \xff\xfe\xc0\xaf suffix normal text to keep scanning past invalid utf8 bytes 0123456789abcdef")},
 		{"multiline_tries", []byte("  https://example.com/api/v1/items\nserver: nginx/1.25\n    proxy_pass http://127.0.0.1:8080;\nnormal line trailing spaces   \n")},
 		{"pure_digits", []byte("0123456789012345678901234567890123456789")},
@@ -170,6 +171,7 @@ func TestC99PureGoScanStreamParity(t *testing.T) {
 				scC.Stats.HasWinEntropy != scGo.Stats.HasWinEntropy ||
 				scC.Stats.HasDecoded != scGo.Stats.HasDecoded ||
 				scC.Stats.NormLen != scGo.Stats.NormLen ||
+				scC.Stats.NormOverlongLeads != scGo.Stats.NormOverlongLeads ||
 				scC.Stats.B64Len != scGo.Stats.B64Len ||
 				scC.Stats.HasFences != scGo.Stats.HasFences {
 				t.Fatalf("%s Stats mismatch:\nC99=%+v\nGo =%+v", tc.name, scC.Stats, scGo.Stats)

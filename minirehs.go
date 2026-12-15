@@ -3,9 +3,9 @@
 // 不可变的 Database, 对输入数据只扫描一次即可返回所有命中, 从而避免"几百条正则
 // 逐条匹配"造成的 O(N_patterns x N_bytes) 性能问题.
 //
-// 构建需要 CGO_ENABLED=1 和 VillanCh/go-pcre2-lite 所需的 C 工具链，无需额外 build tag。
-// 字面量预过滤使用自带的 Teddy SIMD (SSSE3/NEON，标量孪生兜底)，不要求 Hyperscan。
-// Go NFA 和 Aho-Corasick 参考执行器仍然保留，但不提供无 cgo 的正则确认替代库。
+// CGO_ENABLED=1 时可使用自带的 C99 内核和 Teddy SIMD (SSSE3/NEON)。
+// CGO_ENABLED=0 时使用 Go NFA 和 Aho-Corasick。两种构建都通过
+// VillanCh/go-pcre2-lite 确认 PCRE2 规则，不要求 Hyperscan。
 //
 // 重要语义说明: 本引擎与 Go 标准库 regexp 一样是 RE2 自动机方法, 不支持
 // backreference 与任意 lookaround；这类规则交 VillanCh/go-pcre2-lite 确认存在性。

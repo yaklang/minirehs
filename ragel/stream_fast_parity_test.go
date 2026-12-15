@@ -1,0 +1,288 @@
+package ragel
+
+import (
+	"bytes"
+	"fmt"
+	"strings"
+	"testing"
+)
+
+// Exercise all post-fork byte classes, including continuations that cannot
+// start a decode on their own. Reuse both scratch buffers for every case.
+func TestDecoderAndProductParity(t *testing.T) {
+	b := NewBuilder()
+	hits, calls := b.Slot("hits"), b.Slot("calls")
+	last := b.Reg("last")
+	seen := b.Flag("seen")
+	b.OnMatch(b.Lit("resume"), func(ctx *ActionCtx) { ctx.AddSlot(calls, 1) })
+	b.DefineParallelDFA("counter", true, func(d *ParallelDFABuilder) {
+		d.OnSet(d.Start(), "%+", d.Start(), EffectAddSlot(hits, 1))
+		d.OnByte(d.Start(), 'X', d.Start(), EffectSetReg(last, 42))
+		d.OnByte(d.Start(), 'e', d.Start(), EffectAddReg(last, 1))
+		d.OnDefault(d.Start(), d.Start())
+		d.EOFSetFlag(d.Start(), seen)
+	})
+	p, err := b.Compile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	ref := p.PureGoView()
+	got, err := p.NewScratch()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer got.Close()
+	want, err := ref.NewScratch()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer want.Close()
+	opts := StreamOptions{CollectMorphology: true, EnableWindowEntropy: true, EnableSketch12: true,
+		EnableInlineDecode: true, EnableSyntaxWindow: true, MaxDecodeBytes: 128 << 10}
+	check := func(label string, raw []byte) {
+		t.Helper()
+		ctx, err := p.ScanStream(raw, 0, opts, got)
+		if err != nil {
+			t.Fatal(err)
+		}
+		refCtx, err := ref.ScanStream(raw, 0, opts, want)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ctx != refCtx || got.Stats != want.Stats || !bytes.Equal(got.NormBytes(), want.NormBytes()) {
+			t.Fatalf("%s context, stats or normalization mismatch (lengths %d/%d, layers %d/%d)",
+				label, got.Stats.NormLen, want.Stats.NormLen, got.Stats.NestedLayers, want.Stats.NestedLayers)
+		}
+		if got.Slot(hits) != want.Slot(hits) || got.Slot(calls) != want.Slot(calls) ||
+			got.Reg(last) != want.Reg(last) || !got.HasFlag(seen) {
+			t.Fatalf("%s product or callback effects differ", label)
+		}
+		for i := range got.NormBytes() {
+			a, z := got.NormRawRange(i, i+1)
+			c, d := want.NormRawRange(i, i+1)
+			if a != c || z != d {
+				t.Fatalf("%s byte %d mapped to %d..%d, want %d..%d", label, i, a, z, c, d)
+			}
+		}
+	}
+	// Exercise specialized and general modes on the same scratch.
+	var roles [256]uint8
+	for i := range roles {
+		roles[i] = uint8(i % 6)
+	}
+	opts.EnableBase64Peek = true
+	opts.RoleLUT = &roles
+	for _, suffix := range []string{"0", "0x", "0x2e0x2e", "/", "/*", "/**/", "'", "''", "\"", "\"\""} {
+		check("trigger-at-end", []byte("plain"+suffix))
+		check("trigger-before-fork", []byte("plain"+suffix+"resume%20<item\ntext>"))
+	}
+	for b := range 256 {
+		check(fmt.Sprintf("post-fork-%02x", b), append([]byte("a%20<item"), byte(b), 'a', 'Z', '>'))
+	}
+	for _, n := range []int{1080, 2044, 2047, 2048, 2050, 4100, 8200} {
+		pad := strings.Repeat("z", n)
+		check(fmt.Sprintf("queue-tail-%d", n), []byte("%20"+pad+"a%09b"+pad+"http%2509s:abc%252520resume"))
+		check(fmt.Sprintf("queue-compact-%d", n), []byte("%20"+pad+"/*!"+strings.Repeat("5", 2048)+"*/x%20resume"))
+	}
+	opts.RoleLUT = nil
+	opts.EnableBase64Peek = false
+	for i := 0; i < 256; i++ {
+		check(fmt.Sprintf("byte-%02x", i), []byte("a%20X+ABC"+string([]byte{byte(i)})+"20resume%2526tail"))
+	}
+	for _, n := range []int{9, 10, 11, 23, 24, 25, 511, 512, 1079, 1080, 1081, 2047, 2048, 2049, 8200} {
+		check(fmt.Sprintf("stable-%d", n), []byte("%20"+strings.Repeat("a", n-3)))
+		pad := strings.Repeat("X", n)
+		check(fmt.Sprintf("short-%d", n), []byte("%20"+pad+"%252Fresume"))
+		check(fmt.Sprintf("nested-%d", n), []byte("%2520"+pad+"http%2509s:abc"+pad+"%252520resume"))
+	}
+	for i, s := range []string{
+		"x%20b''c;d\"\"e", "%20a\\\\b\\\\c\\\\d\\\\e;", "%20abcdef$\\{key\\}::tail",
+		"%20a\\\",\\\"b\\\",\\\"c", "a+%20b*/*c*/resume", "%20abc\\41\\42\\43end",
+		"a%20bc/*" + strings.Repeat("1", 1022) + "*/d", "%20name%09attr%0D%0Atail",
+	} {
+		check(fmt.Sprintf("strip-%d", i), []byte(s))
+	}
+}
+
+func TestStarterPairParity(t *testing.T) {
+	b := NewBuilder()
+	one, pair := b.Slot("one"), b.Slot("pair")
+	b.RuleCount(one, 1, b.Re(`[!?][xy]?`, 0))
+	b.RuleCount(pair, 1, b.Re(`[!:][a-z][0-9]?`, 0))
+	p, err := b.Compile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	cm := &p.machines[0]
+	if cm.starterAccept1Mask[0]&(1<<'!') == 0 || cm.starterUnionNext[':'][1]&(1<<('a'-64)) == 0 {
+		t.Fatal("need both single and paired dormant starters")
+	}
+	q := p.PureGoView()
+	got, ref := newContentScratch(t, p), newContentScratch(t, q)
+	for _, start := range []byte("!?:.") {
+		for next := -1; next < 256; next++ {
+			raw := []byte("a long enough prefix ")
+			raw = append(raw, start)
+			if next >= 0 {
+				raw = append(raw, byte(next))
+			}
+			if _, err := p.ScanStream(raw, 0, contentOptions(), got); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := q.ScanStream(raw, 0, contentOptions(), ref); err != nil {
+				t.Fatal(err)
+			}
+			if got.Slot(one) != ref.Slot(one) || got.Slot(pair) != ref.Slot(pair) {
+				t.Fatalf("starter %q followed by %d changed the accepted set", start, next)
+			}
+		}
+	}
+}
+
+func TestFormPrefixAndDecodeLimit(t *testing.T) {
+	b := NewBuilder()
+	b.RuleFlag(b.Flag("word"), b.LitI("word"))
+	p, err := b.Compile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	keys := strings.Repeat("&size=2", 2048)
+	for _, engine := range []*Program{p, p.PureGoView()} {
+		sc, err := engine.NewScratch()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range []struct {
+			raw, want string
+			budget    int
+		}{
+			{"a+b" + keys + "%20end", "a b" + keys + " end", 128 << 10},
+			{"a+b" + keys + "%20end", "", len(keys) + 3},
+			{"a+b" + keys + " %20end", "a+b" + keys + "  end", 128 << 10},
+			{"a" + keys + "x+y&size=2%20end", "a" + keys + "x y&size=2 end", 128 << 10},
+			{"a" + keys + "%20end", "a" + keys + " end", 128 << 10},
+			{"alpha+beta&size=2", "", 128 << 10},
+		} {
+			_, err := engine.ScanStream([]byte(tc.raw), 0, StreamOptions{EnableInlineDecode: true, MaxDecodeBytes: tc.budget}, sc)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(sc.NormBytes()) != tc.want {
+				t.Fatalf("length %d budget %d normalized length %d, want %d", len(tc.raw), tc.budget, len(sc.NormBytes()), len(tc.want))
+			}
+		}
+		sc.Close()
+	}
+}
+
+func BenchmarkStreamDecode(b *testing.B) {
+	builder := NewBuilder()
+	builder.RuleFlag(builder.Flag("word"), builder.LitI("word"))
+	p, err := builder.Compile()
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer p.Close()
+	sc, err := p.NewScratch()
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer sc.Close()
+	opts := StreamOptions{EnableInlineDecode: true, EnableSketch12: true, CollectMorphology: true, EnableWindowEntropy: true}
+	opts.MaxDecodeBytes = 128 << 10
+	for _, tc := range []struct{ name, s string }{
+		{"keys", strings.Repeat("&size=2", 32)},
+		{"plain", "Simple-plain-text-Item-042-itemXXname "},
+		{"form", "%20This-is-ordinary-MiXed-Text.12345+one"},
+		{"nested", "%2574est%2520and%2520others%2F%2526"},
+	} {
+		for _, k := range []int{1, 8, 128} {
+			in := []byte(strings.Repeat(tc.s, k))
+			if tc.name == "keys" {
+				in = append(in, "&label=local%20time"...)
+			}
+			b.Run(fmt.Sprintf("%s/%d", tc.name, len(in)), func(b *testing.B) {
+				b.SetBytes(int64(len(in)))
+				b.ReportAllocs()
+				for i := 0; i < b.N; i++ {
+					if _, err := p.ScanStream(in, 0, opts, sc); err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
+		}
+	}
+}
+
+// Force four separate products, then retire them one by one. A scalar
+// byte with an effect must commit earlier and later transitions exactly
+// once, regardless of which product produces it or where C yields.
+func TestSmallProductCommitParity(t *testing.T) {
+	b := NewBuilder()
+	seen := b.Slot("touch")
+	last := b.Reg("order")
+	b.OnMatch(b.Lit("resume"), func(c *ActionCtx) { c.AddSlot(seen, 11) })
+	for idx, period := range []int{23, 29, 31, 37} {
+		idx, period := idx, period
+		b.DefineParallelDFA(fmt.Sprintf("ring%d", idx), true, func(d *ParallelDFABuilder) {
+			ring := make([]DFAState, period)
+			ring[0] = d.Start()
+			for i := 1; i < len(ring); i++ {
+				ring[i] = d.NewState("")
+			}
+			for i, state := range ring {
+				next := ring[(i+1)%len(ring)]
+				d.OnByte(state, byte('A'+idx), DeadDFAState)
+				d.OnByte(state, '!', next, EffectAddSlot(seen, int32(i+1)), EffectSetReg(last, int32(idx*100+i)))
+				d.OnDefault(state, next)
+			}
+		})
+	}
+	p, e := b.Compile()
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer p.Close()
+	if len(p.prodDFAs) < 4 {
+		t.Fatalf("expected independent rings, got %d products", len(p.prodDFAs))
+	}
+	ref := p.PureGoView()
+	a, e := p.NewScratch()
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer a.Close()
+	z, e := ref.NewScratch()
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer z.Close()
+	var roles [256]uint8
+	for i := range roles {
+		roles[i] = uint8(i % 6)
+	}
+	full := StreamOptions{CollectMorphology: true, RoleLUT: &roles, EnableWindowEntropy: true, EnableSketch12: true, EnableInlineDecode: true, EnableSyntaxWindow: true, EnableBase64Peek: true, MaxDecodeBytes: 128 << 10}
+	for _, order := range []string{"DCBA", "CADB", "ACBD", "ABCD", "DCAB"} {
+		var s strings.Builder
+		for _, c := range order {
+			s.WriteString("%25" + strings.Repeat("91sample", 13) + "!resume!" + string(c) + "!%2520")
+		}
+		input := []byte(s.String())
+		for _, opts := range []StreamOptions{full, {}, full} {
+			ctx, e := p.ScanStream(input, 0, opts, a)
+			if e != nil {
+				t.Fatal(e)
+			}
+			want, e := ref.ScanStream(input, 0, opts, z)
+			if e != nil {
+				t.Fatal(e)
+			}
+			if ctx != want || a.Stats != z.Stats || a.Reg(last) != z.Reg(last) || a.Slot(seen) != z.Slot(seen) || !bytes.Equal(a.NormBytes(), z.NormBytes()) {
+				t.Fatalf("state or effects differ in order %s", order)
+			}
+		}
+	}
+}

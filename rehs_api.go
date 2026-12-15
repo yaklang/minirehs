@@ -73,7 +73,7 @@ func interfaceToStringSlice(v any) []string {
 // 完成"成百上千条正则统一编译, 一次扫描判定哪些命中"的 Hyperscan 式批量匹配。
 //
 // 后端默认走自托管 mvscan (BackendMVS)，自动编入自带纯 C99 位并行内核。
-// 构建需要 cgo；非 RE2 正则只通过现有 VillanCh/go-pcre2-lite 确认，不依赖 libhs/vectorscan。
+// 两种构建都由 VillanCh/go-pcre2-lite 确认非 RE2 正则，不依赖 libhs/vectorscan。
 //
 // 关键词: rehs, BuildGroup, 多正则批量匹配, compile then scan, Exports, yak
 

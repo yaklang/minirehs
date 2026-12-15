@@ -358,6 +358,63 @@ func FuzzScanStreamC99PureGoParity(f *testing.F) {
 	})
 }
 
+func TestBatchBase64Transitions(t *testing.T) {
+	b := NewBuilder()
+	hits := b.Slot("interruptions")
+	// Force a return to Go both in the middle of a prefix and after
+	// a delimiter. The first uncommitted byte must be consumed once.
+	b.OnMatch(b.Lit("ey"), func(c *ActionCtx) { c.AddSlot(hits, 1) })
+	b.OnMatch(b.Lit("=="), func(c *ActionCtx) { c.AddSlot(hits, 1) })
+	b.GateToggle(CtxMarkdownFence, b.Lit("```"))
+	p, err := b.Compile(minirehs.WithMinLiteralLen(2))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	ref := p.PureGoView()
+	alloc := func() *Scratch {
+		sc, err := p.NewScratch()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { sc.Close() })
+		return sc
+	}
+	want := alloc()
+	lanes := make([]*Scratch, 9)
+	for i := range lanes {
+		lanes[i] = alloc()
+	}
+	values := [][]byte{
+		[]byte("=.....==...e"),
+		[]byte("-----..ey"),
+		[]byte("aabeeeyJrZXkiOjF9.==="),
+		[]byte("eyJrZXkiOjF9.eyJ0ZXN0IjoxfQ=="),
+		[]byte(" ```SGVsbG8gd29ybGQ=```  "),
+		[]byte("Y29udGVudA==YmFzZTY0IHJ1bg=="),
+		[]byte("!!!eyJe.eeyJrZXkiOjF9:::"),
+		[]byte("c2FtcGxlIGRhdGE=Y29udGVudA=="),
+		[]byte("??abc%20def;;;eyJ2IjoxMjN9.==="),
+	}
+	for n := 1; n <= 40; n++ {
+		opts := StreamOptions{MaxDecodeBytes: n, EnableBase64Peek: true, EnableInlineDecode: true, CollectMorphology: true, EnableSketch12: true}
+		if err := p.ScanStreamBatch(values, 0, opts, lanes); err != nil {
+			t.Fatal(err)
+		}
+		for i, v := range values {
+			if _, err := ref.ScanStream(v, 0, opts, want); err != nil {
+				t.Fatal(err)
+			}
+			got := lanes[i]
+			if !reflect.DeepEqual(got.Stats, want.Stats) || got.Slot(hits) != want.Slot(hits) ||
+				!bytes.Equal(got.B64Bytes(), want.B64Bytes()) || !bytes.Equal(got.NormBytes(), want.NormBytes()) {
+				t.Fatalf("budget %d item %d differs after batch resume", n, i)
+			}
+		}
+		values = append(values[1:], values[0])
+	}
+}
+
 func TestTDD_ScanStreamBatchAndGlushkovDecodeC99Parity(t *testing.T) {
 	b := NewBuilder()
 	b.GateToggle(CtxMarkdownFence, b.GuardPrevNot('`', b.Lit("```")))

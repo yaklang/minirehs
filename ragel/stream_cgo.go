@@ -12,6 +12,7 @@ import (
 	"math/bits"
 	"runtime"
 	"sync"
+	"unicode"
 	"unsafe"
 )
 
@@ -70,15 +71,47 @@ var (
 	_ [unsafe.Offsetof(C.ragel_c_track_fixed{}.slots) - unsafe.Offsetof(trackFixed{}.slots)]byte
 	_ [unsafe.Offsetof(trackFixed{}.bigram) - unsafe.Offsetof(C.ragel_c_track_fixed{}.bigram)]byte
 	_ [unsafe.Offsetof(C.ragel_c_track_fixed{}.bigram) - unsafe.Offsetof(trackFixed{}.bigram)]byte
+	_ [unsafe.Offsetof(trackFixed{}.positions) - unsafe.Offsetof(C.ragel_c_track_fixed{}.positions)]byte
+	_ [unsafe.Offsetof(C.ragel_c_track_fixed{}.positions) - unsafe.Offsetof(trackFixed{}.positions)]byte
+	_ [unsafe.Sizeof(chainPositions{}) - unsafe.Sizeof(C.ragel_c_positions{})]byte
+	_ [unsafe.Sizeof(C.ragel_c_positions{}) - unsafe.Sizeof(chainPositions{})]byte
+	_ [unsafe.Offsetof(trackFixed{}.lexer) - unsafe.Offsetof(C.ragel_c_track_fixed{}.lexer)]byte
+	_ [unsafe.Offsetof(C.ragel_c_track_fixed{}.lexer) - unsafe.Offsetof(trackFixed{}.lexer)]byte
+	_ [unsafe.Offsetof(trackFixed{}.fieldLex) - unsafe.Offsetof(C.ragel_c_track_fixed{}.field_lex)]byte
+	_ [unsafe.Offsetof(C.ragel_c_track_fixed{}.field_lex) - unsafe.Offsetof(trackFixed{}.fieldLex)]byte
+	_ [unsafe.Sizeof(fieldLexer{}) - unsafe.Sizeof(C.ragel_c_field_lexer{})]byte
+	_ [unsafe.Sizeof(C.ragel_c_field_lexer{}) - unsafe.Sizeof(fieldLexer{})]byte
+	_ [unsafe.Offsetof(fieldLexer{}.only) - unsafe.Offsetof(C.ragel_c_field_lexer{}.only)]byte
+	_ [unsafe.Offsetof(C.ragel_c_field_lexer{}.only) - unsafe.Offsetof(fieldLexer{}.only)]byte
+	_ [unsafe.Offsetof(fieldLexer{}.profile) - unsafe.Offsetof(C.ragel_c_field_lexer{}.profile)]byte
+	_ [unsafe.Offsetof(C.ragel_c_field_lexer{}.profile) - unsafe.Offsetof(fieldLexer{}.profile)]byte
+	_ [unsafe.Sizeof(syntaxToken{}) - unsafe.Sizeof(C.ragel_c_syntax_token{})]byte
+	_ [unsafe.Sizeof(C.ragel_c_syntax_token{}) - unsafe.Sizeof(syntaxToken{})]byte
+	_ [unsafe.Offsetof(chainPositions{}.count) - unsafe.Offsetof(C.ragel_c_positions{}.count)]byte
+	_ [unsafe.Offsetof(C.ragel_c_positions{}.count) - unsafe.Offsetof(chainPositions{}.count)]byte
 
 	_ [unsafe.Sizeof(scratchFixed{}) - unsafe.Sizeof(C.ragel_c_scratch_fixed{})]byte
 	_ [unsafe.Sizeof(C.ragel_c_scratch_fixed{}) - unsafe.Sizeof(scratchFixed{})]byte
 	_ [unsafe.Offsetof(scratchFixed{}.win24Freq) - unsafe.Offsetof(C.ragel_c_scratch_fixed{}.win24_freq256)]byte
 	_ [unsafe.Offsetof(C.ragel_c_scratch_fixed{}.win24_freq256) - unsafe.Offsetof(scratchFixed{}.win24Freq)]byte
+	_ [unsafe.Offsetof(contentAccum{}.word) - unsafe.Offsetof(C.ragel_c_content{}.word)]byte
+	_ [unsafe.Offsetof(C.ragel_c_content{}.word) - unsafe.Offsetof(contentAccum{}.word)]byte
+	_ [unsafe.Offsetof(contentAccum{}.rem) - unsafe.Offsetof(C.ragel_c_content{}.rem)]byte
+	_ [unsafe.Offsetof(C.ragel_c_content{}.rem) - unsafe.Offsetof(contentAccum{}.rem)]byte
+	_ [unsafe.Offsetof(trackFixed{}.layout) - unsafe.Offsetof(C.ragel_c_track_fixed{}.layout)]byte
+	_ [unsafe.Offsetof(C.ragel_c_track_fixed{}.layout) - unsafe.Offsetof(trackFixed{}.layout)]byte
+	_ [unsafe.Offsetof(layoutAccum{}.limit) - unsafe.Offsetof(C.ragel_c_layout{}.limit)]byte
+	_ [unsafe.Offsetof(C.ragel_c_layout{}.limit) - unsafe.Offsetof(layoutAccum{}.limit)]byte
+	_ [unsafe.Offsetof(layoutAccum{}.extraDigits) - unsafe.Offsetof(C.ragel_c_layout{}.extra_digits)]byte
+	_ [unsafe.Offsetof(C.ragel_c_layout{}.extra_digits) - unsafe.Offsetof(layoutAccum{}.extraDigits)]byte
 )
 
 type cgoScratch struct {
 	raw C.ragel_c_cgo_scratch
+}
+
+func (sc *Scratch) normHistogram() *[256]uint32 {
+	return (*[256]uint32)(unsafe.Pointer(&sc.cgo.raw.sd.norm_freq))
 }
 
 func (p *Program) hasC99Fast() bool {
@@ -125,7 +158,14 @@ func (p *Program) initC99Fast() {
 	}
 
 	c99InitOnce.Do(func() {
-		C.ragel_c_init_tables(0)
+		// Seed C classification from the same Go Unicode version once.
+		for _, r := range unicode.Letter.R16 {
+			C.ragel_sd_add_letter_range(C.uint32_t(r.Lo), C.uint32_t(r.Hi), C.uint32_t(r.Stride))
+		}
+		for _, r := range unicode.Letter.R32 {
+			C.ragel_sd_add_letter_range(C.uint32_t(r.Lo), C.uint32_t(r.Hi), C.uint32_t(r.Stride))
+		}
+		C.ragel_c_init_tables((*C.uint64_t)(unsafe.Pointer(&syntaxWindowTable[0])))
 		C.ragel_c_set_win24_lut(C.double(winEntropyLog2_24), (*C.double)(unsafe.Pointer(&winEntropyCLog2CLUT[0])))
 	})
 
@@ -376,9 +416,22 @@ func (p *Program) initC99Fast() {
 					cAcceptPtr = &cAccept[0]
 				}
 
+				// One copy per pattern. Each box contains a length and
+				// one inclusive byte range for each byte of the rune.
+				var prefix C.uint32_t
+				if r := gp.runePrefix; r != nil {
+					prefix = C.uint32_t(len(cRawPool)) + 1
+					cRawPool = append(cRawPool, C.uint8_t(len(r.boxes)))
+					for i, box := range r.boxes {
+						cRawPool = append(cRawPool, C.uint8_t(r.widths[i]))
+						for _, segment := range box[:r.widths[i]] {
+							cRawPool = append(cRawPool, C.uint8_t(segment.lo), C.uint8_t(segment.hi))
+						}
+					}
+				}
 				if C.ragel_c_prog_set_glushkov(
 					cp, C.uint32_t(gi), C.uint8_t(nw), boolToU8(gp.hasZW),
-					boolToU8(pr.pureOK), pr.start, pr.end,
+					boolToU8(pr.pureOK), pr.start, pr.end, prefix,
 					&first8[0], &ct8[0], &em8[0], &la8[0],
 					&reachFlat[0], C.uint32_t(len(reachFlat)),
 					excPtr, C.uint32_t(excRows),
@@ -661,10 +714,13 @@ func boolToU8(v bool) C.uint8_t {
 	return 0
 }
 
-func (p *Program) initC99Decoder(sc *Scratch, decLimit, decCap int) {
+func (p *Program) initC99Decoder(sc *Scratch, decLimit, decCap int, mode regionMode) {
 	sd := &sc.cgo.raw.sd
+	sd.content_enabled = C.uint32_t(sc.content.enabled)
 	sd.forked = 0
 	sd.seen_space = 0
+	sd.seen_plus = 0
+	sd.used_query_plus = 0
 	sd.s0_changed = 0
 	sd.finished = 0
 	sd.has_decoded = 0
@@ -672,11 +728,17 @@ func (p *Program) initC99Decoder(sc *Scratch, decLimit, decCap int) {
 	sd.s0_next_idx = 0
 	sd.dec_limit = C.int32_t(decLimit)
 	sd.norm_cap = C.int32_t(decCap)
+	sd.norm_stride = C.int32_t(len(sc.normRawFrom))
 	sd.norm_out = 0
 	sd.url_enc_bytes = 0
 	sd.html_ent_count = 0
 	sd.hex_uni_esc = 0
+	sd.json_ascii_escapes = 0
+	sd.html_numeric_ascii = 0
 	sd.evasion_unicode_hits = 0
+	sd.bidi_mark_hits = 0
+	sd.latin_fold_hits = 0
+	sd.latin_infix_hits = 0
 	sd.comment_hits = 0
 	sd.null_bytes = 0
 	sd.nested_layers = 0
@@ -687,7 +749,8 @@ func (p *Program) initC99Decoder(sc *Scratch, decLimit, decCap int) {
 	for k := 0; k < 12; k++ {
 		sd.dec_sk_acc[k] = 0
 	}
-	sd.s0_query_plus_checked = 0
+	sd.s0_query_plus_checked = boolToU8(mode != regionAuto)
+	sd.json_string = boolToU8(mode == regionJSONString)
 	sd.s0_convert_query_plus = 0
 	sd.s0_short_flags_checked = 0
 	sd.s0_strip_json_split = 0
@@ -706,6 +769,8 @@ func (p *Program) stepC99DecoderByte(sc *Scratch, data []byte, i int, enableSk b
 	if sd.forked == 0 && !escapeCandLUT[b] {
 		if b == ' ' {
 			sd.seen_space = 1
+		} else if b == '+' {
+			sd.seen_plus = 1
 		}
 		return int(sd.norm_out)
 	}
@@ -739,9 +804,15 @@ func (p *Program) finishC99Decoder(sc *Scratch, enableSk bool, decSketchCur *int
 		*decSketchCur = int(st.dec_sketch_cursor)
 	}
 	sc.Stats.URLEncBytes = int(sd.url_enc_bytes)
+	sc.Stats.QueryPlusDecoded = sd.used_query_plus != 0
 	sc.Stats.HTMLEntCount = int(sd.html_ent_count)
 	sc.Stats.HexUniEsc = int(sd.hex_uni_esc)
+	sc.Stats.JSONASCIIEscapes = int(sd.json_ascii_escapes)
+	sc.Stats.HTMLNumericASCII = int(sd.html_numeric_ascii)
 	sc.Stats.EvasionUnicodeHits = int(sd.evasion_unicode_hits)
+	sc.Stats.BidiMarkHits = int(sd.bidi_mark_hits)
+	sc.Stats.LatinFoldHits = int(sd.latin_fold_hits)
+	sc.Stats.LatinInfixHits = int(sd.latin_infix_hits)
 	sc.Stats.CommentHits = int(sd.comment_hits)
 	sc.Stats.NullBytes = int(sd.null_bytes)
 
@@ -760,6 +831,8 @@ func (p *Program) finishC99Decoder(sc *Scratch, enableSk bool, decSketchCur *int
 		sc.Stats.NormNewlines = int(sd.norm_newlines)
 		sc.Stats.NormSlashes = int(sd.norm_slashes)
 		sc.Stats.NormHighBytes = int(sd.norm_high_bytes)
+		sc.Stats.NormLetterBytes = int(sd.norm_letter_bytes)
+		sc.Stats.NormOverlongLeads = int(sd.norm_overlong_leads)
 		sc.Stats.NormSymbols = int(sd.norm_symbols)
 		for w := 0; w < 4; w++ {
 			sc.Stats.NormByteMask[w] = uint64(sd.norm_byte_mask[w])
@@ -886,6 +959,37 @@ func marshalTrackAutomatonOut(st *C.ragel_c_scan_state, tr *trackRuntime, prePro
 	}
 }
 
+func (tr *trackRuntime) consumeSyntax(sc *Scratch) {
+	b := &sc.cgo.raw
+	if tr.fieldLex.profile != 0 && b.field_count != 0 {
+		// Bytes have already been committed by the native decoder. Fold
+		// them into the same bounded accumulator as Go action bytes.
+		if tr.fieldLex.profile == alternativeProfile {
+			pushFieldBytes(tr.grammar, b.field_bytes[:b.field_count], &tr.lexer, &tr.fieldLex)
+		} else {
+			for _, x := range b.field_bytes[:b.field_count] {
+				tr.grammar.profile.push(byte(x))
+			}
+		}
+		clear(b.field_bytes[:b.field_count])
+		b.field_count = 0
+	}
+	items := (*[C.RAGEL_SYNTAX_BATCH]syntaxToken)(unsafe.Pointer(&b.tokens[0]))
+	for _, t := range items[:b.token_count] {
+		switch t.from >> 30 {
+		case 0:
+			tr.grammar.token(t)
+		case 1:
+			tr.grammar.forkField()
+		case 2:
+			t.from &^= 1 << 31
+			tr.grammar.fieldTarget().token(t)
+		case 3:
+			tr.grammar.field.view.edit(t.to, uint8(t.key>>8), uint8(t.key))
+		}
+	}
+}
+
 func (p *Program) runC99TrackFast(trackBuf []byte, cur, limit int, sc *Scratch, tr *trackRuntime) int {
 	if limit <= cur || len(trackBuf) == 0 {
 		return cur
@@ -918,6 +1022,9 @@ func (p *Program) runC99TrackFast(trackBuf []byte, cur, limit int, sc *Scratch, 
 		chainI32, chainU16, chainU8,
 		nil, nil,
 	))
+	if tr.lexer.limit != 0 {
+		tr.consumeSyntax(sc)
+	}
 	if newCur == cur {
 		return cur
 	}
@@ -937,6 +1044,13 @@ func (p *Program) marshalC99RawIn(sc *Scratch, startI int, opts StreamOptions, l
 	st.dec_limit = C.int32_t(lv.decLimit)
 	st.win_step = C.int32_t(lv.winStep)
 	st.next_win_end = C.int32_t(lv.nextWinEnd)
+	st.enable_syntax = boolToU8(opts.EnableSyntaxWindow)
+	if opts.EnableSyntaxWindow {
+		st.syntax_prev = C.uint64_t(lv.syntax.prev)
+		st.syntax_cur = C.uint64_t(lv.syntax.cur)
+		st.syntax_best = C.uint64_t(lv.syntax.best)
+		st.syntax_end = C.int32_t(lv.syntax.end)
+	}
 	st.dec_sketch_cursor = C.int32_t(lv.decSketchCur)
 	st.dec_track_cursor = C.int32_t(lv.decTrackCur)
 
@@ -969,6 +1083,8 @@ func (p *Program) marshalC99RawIn(sc *Scratch, startI int, opts StreamOptions, l
 	st.raw_max_nest = C.int32_t(lv.rawMaxNest)
 	st.repeat_adj = C.int32_t(lv.repeatAdj)
 	st.periodic_adj = C.int32_t(lv.periodicAdj)
+	st.ascii_start = C.int32_t(lv.asciiStart)
+	st.longest_ascii = C.int32_t(lv.longestASCII)
 	st.token_switches = C.int32_t(lv.tokenSwitches)
 	st.case_flips = C.int32_t(lv.caseFlips)
 	st.alpha_adj = C.int32_t(lv.alphaAdj)
@@ -1019,6 +1135,9 @@ func (p *Program) marshalC99RawIn(sc *Scratch, startI int, opts StreamOptions, l
 }
 
 func (p *Program) unmarshalC99RawOut(sc *Scratch, startI int, opts StreamOptions, lv *scanLoopVars, preProdMask uint64) int {
+	if sc.rawTrack.lexer.limit != 0 {
+		sc.rawTrack.consumeSyntax(sc)
+	}
 	st := &sc.cgo.raw.st
 	newI := int(st.pos)
 	if newI == startI {
@@ -1036,6 +1155,12 @@ func (p *Program) unmarshalC99RawOut(sc *Scratch, startI int, opts StreamOptions
 	}
 
 	lv.nextWinEnd = int(st.next_win_end)
+	if opts.EnableSyntaxWindow {
+		lv.syntax.prev = uint64(st.syntax_prev)
+		lv.syntax.cur = uint64(st.syntax_cur)
+		lv.syntax.best = uint64(st.syntax_best)
+		lv.syntax.end = int(st.syntax_end)
+	}
 	lv.decSketchCur = int(st.dec_sketch_cursor)
 
 	lv.rawTrimAcc.firstNonWS = int(st.first_non_ws)
@@ -1059,6 +1184,8 @@ func (p *Program) unmarshalC99RawOut(sc *Scratch, startI int, opts StreamOptions
 	lv.rawMaxNest = int(st.raw_max_nest)
 	lv.repeatAdj = int(st.repeat_adj)
 	lv.periodicAdj = int(st.periodic_adj)
+	lv.asciiStart = int(st.ascii_start)
+	lv.longestASCII = int(st.longest_ascii)
 	lv.tokenSwitches = int(st.token_switches)
 	lv.caseFlips = int(st.case_flips)
 	lv.alphaAdj = int(st.alpha_adj)
@@ -1268,6 +1395,9 @@ func (p *Program) runC99TrackBatch8Fast(bSc []*Scratch, bLV []scanLoopVars, decI
 		sc := bSc[idx]
 		st := &sc.cgo.raw.st
 		newCur := int(st.pos)
+		if sc.decTrack.lexer.limit != 0 {
+			sc.decTrack.consumeSyntax(sc)
+		}
 		if newCur > prevCur[k] {
 			marshalTrackAutomatonOut(st, &sc.decTrack, preProdM[k])
 			bLV[idx].decTrackCur = newCur

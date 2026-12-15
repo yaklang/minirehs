@@ -146,6 +146,7 @@ const (
 	guardNextBoundary
 	guardNextNot
 	guardOffsetBelowReg
+	guardMinRemaining
 )
 
 type flagWrapExpr struct {
@@ -192,6 +193,7 @@ type prefixRuleSpec struct {
 }
 
 type linePrefixRuleSpec struct {
+	afterBreak     bool
 	allowLeadingWS bool
 	caseless       bool
 	hasFlag        bool
@@ -629,6 +631,23 @@ func (b *Builder) GuardNextBoundary(mask [4]uint64, e Expr) Expr {
 	return &guardWrapExpr{kind: guardNextBoundary, argMask: mask, inner: e}
 }
 
+// GuardOffsetBelow accepts matches whose start offset on this track is
+// strictly below limit. A nonpositive limit excludes all matches.
+func (b *Builder) GuardOffsetBelow(limit int32, e Expr) Expr {
+	// MaxRegs cannot name a live register. Use the constant limit in both backends.
+	return b.GuardOffsetBelowReg(MaxRegs, limit, e)
+}
+
+// GuardMinRemaining requires n bytes of lookahead after the match in
+// the current track buffer. As with ActionCtx.Lookahead, a streaming
+// decoded track may still be a prefix. A nonpositive n has no effect.
+func (b *Builder) GuardMinRemaining(n int32, e Expr) Expr {
+	if e == nil || n <= 0 {
+		return e
+	}
+	return &guardWrapExpr{kind: guardMinRemaining, argLimit: n, inner: e}
+}
+
 // GuardOffsetBelowReg constrains e to match only when MatchStart() < limit, where limit is
 // regs[reg] if regs[reg] > 0, or defaultLimit otherwise.
 func (b *Builder) GuardOffsetBelowReg(reg RegID, defaultLimit int32, e Expr) Expr {
@@ -725,6 +744,14 @@ func (b *Builder) OnLinePrefix(allowLeadingWS bool, caseless bool, fn ActionFunc
 	(&MachineBuilder{b: b, m: &b.machines[MachineMain]}).OnLinePrefix(allowLeadingWS, caseless, fn, lits...)
 }
 
+// OnLinePrefixAfterBreak invokes fn only for strict line prefixes
+// immediately after CR or LF. The start of a track is not a line break.
+// The match excludes the delimiter and uses offsets in the current track.
+func (b *Builder) OnLinePrefixAfterBreak(caseless bool, fn ActionFunc, lits ...string) {
+	b.ensureMachine(MachineMain)
+	(&MachineBuilder{b: b, m: &b.machines[MachineMain]}).OnLinePrefixAfterBreak(caseless, fn, lits...)
+}
+
 // TrimSuffixFlag registers declarative suffix literals in MachineMain equivalent to HasSuffix(TrimSpace(b), lit).
 func (b *Builder) TrimSuffixFlag(caseless bool, flag FlagID, lits ...string) {
 	b.ensureMachine(MachineMain)
@@ -819,15 +846,24 @@ func (mb *MachineBuilder) LinePrefixFlag(allowLeadingWS bool, caseless bool, fla
 
 // OnLinePrefix compiles lits into the line-start prefix-tree DFA and invokes fn(ctx) on match.
 func (mb *MachineBuilder) OnLinePrefix(allowLeadingWS bool, caseless bool, fn ActionFunc, lits ...string) {
+	mb.onLinePrefix(allowLeadingWS, false, caseless, fn, lits)
+}
+func (mb *MachineBuilder) onLinePrefix(allowLeadingWS, afterBreak, caseless bool, fn ActionFunc, lits []string) {
 	if len(lits) == 0 || fn == nil {
 		return
 	}
 	mb.m.lineStarts = append(mb.m.lineStarts, linePrefixRuleSpec{
+		afterBreak:     afterBreak,
 		allowLeadingWS: allowLeadingWS,
 		caseless:       caseless,
 		fn:             fn,
 		lits:           append([]string(nil), lits...),
 	})
+}
+
+// OnLinePrefixAfterBreak is the sub-machine version of Builder.OnLinePrefixAfterBreak.
+func (mb *MachineBuilder) OnLinePrefixAfterBreak(caseless bool, fn ActionFunc, lits ...string) {
+	mb.onLinePrefix(false, true, caseless, fn, lits)
 }
 
 // TrimSuffixFlag compiles lits into this sub-machine's Aho-Corasick DFA as trailing-whitespace-tolerant
@@ -861,21 +897,46 @@ type StreamOptions struct {
 	EnableBase64Peek      bool
 	CollectMorphology     bool
 	RoleLUT               *[256]uint8
+	EnableSyntaxWindow    bool // track the densest raw punctuation window
 	EnableWindowEntropy   bool
 	EnableSketch12        bool
 	SkipSubMachines       uint64
 	SkipLegacyMaterialize bool
+	// ContentMinBytes enables extra raw run statistics and exact byte
+	// histograms for inputs at least this long. Zero disables collection.
+	// See Scratch.ContentStats. No second scan is made at selection time.
+	ContentMinBytes int
+	// CollectChainPositions tracks distinct unfenced completion ends.
+	// See Scratch.TrackChainPositions. This does not retain input bytes.
+	CollectChainPositions bool
+	// CollectRawLayout indexes the separators of short raw inputs.
+	// See Scratch.RawLayout for the exact bounds and overflow behavior.
+	CollectRawLayout bool
+	// CollectDecodedLayout indexes each short decoded track independently.
+	// It does not turn on decoding. See Scratch.TrackLayout.
+	CollectDecodedLayout bool
+	// ExtendedLayout raises the separator limit to MaxRunSeparators on
+	// tracks selected above. Use Scratch.TrackRuns for the wider index.
+	// The existing RawLayout and TrackLayout views keep their short limit.
+	ExtendedLayout bool
+	// CompactLargeOffsets reduces the growth of the offset tables for
+	// long decoded inputs from about 3 to 0.69 bytes per byte of decoder
+	// capacity. The tables retain their high-water mark and enough space
+	// for shorter lanes. Use this for sparse evidence lookups. Leave it
+	// disabled for frequent per-byte NormRawRange calls.
+	CompactLargeOffsets bool
 }
 
 // StreamStats holds zero-allocation morphology, lexical balance, UTF-8 validity,
 // sliding-window entropy, inline decoding telemetry, and 12d N-gram sketches collected
 // during Program.ScanStream.
 type StreamStats struct {
-	BytesTotal int
-	Freq       [256]uint16
-	HeadRoles  [6]int
-	TailRoles  [6]int
-	Trans      [36]int
+	SyntaxWindow SyntaxWindow
+	BytesTotal   int
+	Freq         [256]uint16
+	HeadRoles    [6]int
+	TailRoles    [6]int
+	Trans        [36]int
 
 	Digits        int
 	Alphas        int
@@ -914,16 +975,28 @@ type StreamStats struct {
 	MinWinEntropy float64
 	MaxWinEntropy float64
 
-	HasDecoded         bool
-	NormLen            int
-	URLEncBytes        int
-	HTMLEntCount       int
-	HexUniEsc          int
-	EvasionUnicodeHits int
-	CommentHits        int
-	NullBytes          int
-	NestedLayers       int
-	B64Len             int
+	HasDecoded       bool
+	QueryPlusDecoded bool // At least one raw '+' was inferred to be a query space.
+	NormLen          int
+	URLEncBytes      int
+	HTMLEntCount     int
+	HexUniEsc        int
+	// Subsets of HexUniEsc and HTMLEntCount across all decoding layers.
+	// Count only lower-case \u00HH and semicolon-terminated numeric
+	// references for printable ASCII. These do not imply a JSON or HTML
+	// container, or that the entire input was decoded.
+	JSONASCIIEscapes, HTMLNumericASCII int
+	EvasionUnicodeHits                 int
+	BidiMarkHits                       int // Subset of EvasionUnicodeHits due to U+200E (LRM) and U+200F (RLM).
+	// LatinFoldHits counts U+010A and U+010D folded to LF and CR next
+	// to an ASCII letter on the same decoder stage. LatinInfixHits is
+	// the subset between two letters. Both are observations only. The
+	// canonical track and EvasionUnicodeHits still include every fold.
+	LatinFoldHits, LatinInfixHits int
+	CommentHits                   int
+	NullBytes                     int
+	NestedLayers                  int
+	B64Len                        int
 
 	RawTrim  TrackTrimStats
 	NormTrim TrackTrimStats
@@ -936,8 +1009,13 @@ type StreamStats struct {
 	NormNewlines  int
 	NormSlashes   int
 	NormHighBytes int
-	NormSymbols   int
-	NormValidUTF8 bool
+	// NormLetterBytes counts UTF-8 bytes belonging to non-ASCII Unicode
+	// letters. Compare with NormHighBytes only for a valid normalized
+	// track. ASCII letters remain in NormAlphas.
+	NormLetterBytes   int
+	NormOverlongLeads int // illegal two-byte UTF-8 lead bytes (C0, C1) in the normalized stream
+	NormSymbols       int
+	NormValidUTF8     bool
 
 	RawSketch12  [12]float32
 	NormSketch12 [12]float32
@@ -1212,28 +1290,33 @@ func (c *ActionCtx) SetRegMax(r RegID, val int32) {
 	}
 }
 
+func (tr *trackRuntime) startDFA(id DFAID) {
+	bit := uint64(1) << id
+	tr.activeDFAMask |= bit
+	tr.dfaEnteredMask |= bit
+	tr.dfaStartedMask |= bit
+	tr.dfaStates[id] = DFAStart
+}
+
 // EnterDFA activates dormant ParallelDFA id at DFAStart (no-op if already active).
+// The first transition consumes the byte after the activating match.
 func (c *ActionCtx) EnterDFA(id DFAID) {
 	if int(id) >= MaxParallelDFAs {
 		return
 	}
 	bit := uint64(1) << id
 	if (c.tr.activeDFAMask & bit) == 0 {
-		c.tr.activeDFAMask |= bit
-		c.tr.dfaEnteredMask |= bit
-		c.tr.dfaStates[id] = DFAStart
+		c.tr.startDFA(id)
 	}
 }
 
 // RestartDFA forces ParallelDFA id active at DFAStart even if already running.
+// As with EnterDFA, the new run starts on the following byte.
 func (c *ActionCtx) RestartDFA(id DFAID) {
 	if int(id) >= MaxParallelDFAs {
 		return
 	}
-	bit := uint64(1) << id
-	c.tr.activeDFAMask |= bit
-	c.tr.dfaEnteredMask |= bit
-	c.tr.dfaStates[id] = DFAStart
+	c.tr.startDFA(id)
 }
 
 // ParkDFA suspends ParallelDFA id so it consumes zero transitions until re-entered.
@@ -1333,8 +1416,17 @@ func (sc *Scratch) NormRawRange(from, to int) (rawFrom, rawTo int) {
 	if to > sc.Stats.NormLen {
 		to = sc.Stats.NormLen
 	}
-	rf := int(sc.normRawFrom[from])
-	rt := int(sc.normRawTo[to-1])
+	var rf, rt int
+	if sc.bitmapNorm {
+		rf = int(bitmapEndpoint(sc.normRawFrom, from))
+		rt = int(bitmapEndpoint(sc.normRawTo, to-1))
+	} else if len(sc.normBuf) > denseNormLimit {
+		rf = int(normEndpoint(sc.normRawFrom, from))
+		rt = int(normEndpoint(sc.normRawTo, to-1))
+	} else {
+		rf = int(sc.normRawFrom[from])
+		rt = int(sc.normRawTo[to-1])
+	}
 	if rt < rf {
 		rt = rf
 	}
@@ -1346,6 +1438,71 @@ func (sc *Scratch) B64Bytes() []byte {
 		return nil
 	}
 	return sc.b64Buf[:sc.Stats.B64Len]
+}
+
+// Base64Boundary reports the offset of the synthetic space when two
+// candidates contributed to B64Bytes. Zero means no join. Repeated is
+// true only when both projections use the same source sextets, regardless
+// of padding. Two tokens with identical text at different offsets are
+// separate sources.
+func (sc *Scratch) Base64Boundary() (offset int, repeated bool) {
+	if sc == nil {
+		return 0, false
+	}
+	bt := &sc.b64State
+	n := int(bt.jwtBytes)
+	if n == 0 || n+1 >= sc.Stats.B64Len {
+		return 0, false
+	}
+	return n, bt.jwtStart == bt.bestFrom && n*2+1 == sc.Stats.B64Len
+}
+
+// TrackRawRange projects a nonempty half-open interval from one completed
+// track into the current input. Invalid ranges and ranges containing the
+// synthetic space between two Base64 candidates have no single source.
+// A successful projection says nothing about coverage outside the interval.
+// Use FieldSyntax.RawRange for a context-specific field transformation.
+func (sc *Scratch) TrackRawRange(track TrackKind, from, to int) (int, int, bool) {
+	if sc == nil || from < 0 || from >= to {
+		return 0, 0, false
+	}
+	switch track {
+	case TrackRaw:
+		// Already in source coordinates.
+	case TrackDecoded:
+		if to > sc.Stats.NormLen {
+			return 0, 0, false
+		}
+		from, to = sc.NormRawRange(from, to)
+	case TrackBase64:
+		if to > sc.Stats.B64Len {
+			return 0, 0, false
+		}
+		bt := &sc.b64State
+		start, split := bt.bestFrom, int(bt.jwtBytes)
+		if split > 0 {
+			switch {
+			case to <= split:
+				start = bt.jwtStart
+			case from > split:
+				from -= split + 1
+				to -= split + 1
+			default:
+				return 0, 0, false
+			}
+		}
+		// Each output byte depends on two consecutive input sextets.
+		// Never include padding or round to an enclosing quartet.
+		last := to - 1
+		from = start + from + from/3
+		to = start + last + last/3 + 2
+	default:
+		return 0, 0, false
+	}
+	if from < 0 || from >= to || to > sc.Stats.BytesTotal {
+		return 0, 0, false
+	}
+	return from, to, true
 }
 
 func (sc *Scratch) trackPtr(tr TrackKind) *trackRuntime {
@@ -1397,6 +1554,36 @@ func (sc *Scratch) HasUnfencedFlag(f FlagID) bool {
 	}
 	if sc.Stats.B64Len > 0 && (sc.b64Track.unfFlags[w]&bit) != 0 {
 		return true
+	}
+	return false
+}
+
+// BuildFlagMask compiles a group of flags of the same program for
+// TrackHasAnyFlag. Repeated and out-of-range IDs have no additional effect.
+func BuildFlagMask(flags ...FlagID) (mask [FlagWords]uint64) {
+	for _, f := range flags {
+		if f < MaxFlags {
+			mask[f>>6] |= uint64(1) << (f & 63)
+		}
+	}
+	return
+}
+
+// TrackHasAnyFlag tests for a match in one track without copying its
+// flags or checking availability separately for each ID. An unavailable
+// track or nil mask never matches.
+func (sc *Scratch) TrackHasAnyFlag(tr TrackKind, mask *[FlagWords]uint64) bool {
+	if sc == nil || mask == nil {
+		return false
+	}
+	t := sc.trackPtr(tr)
+	if t == nil {
+		return false
+	}
+	for j, bits := range mask {
+		if t.flags[j]&bits != 0 {
+			return true
+		}
 	}
 	return false
 }

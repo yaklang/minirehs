@@ -105,9 +105,9 @@ func (v *re2Verifier) findAllInWindow(data []byte, winStart, winEnd int) [][2]in
 	return out
 }
 
-// pcre2Verifier 通过现有 regexp-utils 使用 VillanCh/go-pcre2-lite，
+// pcre2Verifier 通过 dualRegexp 使用 VillanCh/go-pcre2-lite，
 // 承载 backref / lookaround 等 RE2 自动机无法表达的 pattern。
-// 这类 pattern 报告存在命中 (偏移 -1)，不引入其他正则引擎或无 cgo 替代库。
+// 两种构建均报告存在命中 (偏移 -1)。
 type pcre2Verifier struct {
 	yak     *dualRegexp
 	once    sync.Once

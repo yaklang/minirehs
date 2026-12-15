@@ -6,8 +6,8 @@
 "几百条正则逐条全量匹配" 的 `O(N_patterns x N_bytes)` 开销。
 
 名字取 "mini Regex Hyperscan"，使用 Go 自动机和自带 C99 SIMD 内核实现批量匹配。
-正则确认只复用仓库现有的 VillanCh/go-pcre2-lite；需要 `CGO_ENABLED=1` 和相应 C 工具链，
-不引入 dlclark/regexp2 或其他新依赖，也不提供无 cgo 的确认器替代实现。
+两种构建都用 VillanCh/go-pcre2-lite 确认 PCRE2 规则。
+`CGO_ENABLED=0` 使用纯 Go 实现，`CGO_ENABLED=1` 使用 C 工具链编译自带的原生实现。
 
 ## 在 yak 语言里使用 (rehs 库)
 
@@ -53,21 +53,19 @@ group.Close()
   `MatchedIndexes(data)`、`MatchedPatterns(data)`、`Count(data)`、`Scan(data, cb)`、
   `Patterns()`、`Len()`、`Info()`、`Close()`。
 
-`BuildGroup` 默认走自托管 `mvscan` 后端，自动编入纯 C99 位并行内核
-(编译日志 `c_kernel=true`)。构建需要 `CGO_ENABLED=1`，无需额外 build tag。
+`BuildGroup` 默认走自托管 `mvscan` 后端。开启 cgo 后自动编入 C99 位并行内核
+(编译日志 `c_kernel=true`)，无需额外 build tag。
 
 ## 设计原则
 
-1. **cgo 与原生内核**: 默认编入 `mvscan` 的纯 C99 位并行内核；保留 Go 参考执行器用于差分验证，
-   但 PCRE2 确认器需要 cgo，不承诺 `CGO_ENABLED=0` 可构建。
+1. **cgo 与原生内核** 开启 cgo 时编入 `mvscan` 的 C99 位并行内核，关闭时使用 Go 执行器。
 2. **复用已有依赖**: 不引入新的第三方库。CGO SIMD 是自带的纯 C99 内核
    (`native/teddy.c` / `native/mvscan/`), **不链接、不 dlopen libhs 等任何外部库**。
    (历史上的 vectorscan/libhs 对照桥已于 2026-06 整体移除, 见 `MINI_VECTOR_SCAN_IMPL.md` 第 0' 节。)
 3. **SIMD 标量兜底**: CPU 不支持 SIMD 时使用标量实现，保持匹配结果一致。
 4. **结果一致**: 任何后端 (纯 Go / CGO-SIMD / stdlib) 对同一条 RE2 正则的命中集合
    **逐字节相同** (差分测试保证), 因为预过滤只决定"验证哪些位置", 验证逻辑共享。
-5. **复用 yaklang 生态**: 特性 gate 与 PCRE2 兜底直接复用 `common/utils/regexp-utils`，
-   唯一的外部正则引擎是 VillanCh/go-pcre2-lite。
+5. **正则确认** 优先使用标准库 `regexp`，需要 PCRE2 的表达式交给 VillanCh/go-pcre2-lite。
 
 ## 后端分档 (Tier)
 
@@ -75,7 +73,7 @@ group.Close()
 |------|------|------|------|----------|
 | 1 | mvs | 自托管 mvscan: rune/字节级 Glushkov 位并行 NFA + 字面量预过滤 (CGO 时纯 C99 内核) | **存在性** (From/To=-1) 或精确偏移 | `WithBackend(BackendMVS)`; `BuildGroup` 默认选用 |
 | 2 | engine | 自带 Teddy SIMD (NEON / SSSE3) 多字面量预过滤 | RE2 精确偏移 | `CGO_ENABLED=1` (默认, 无需额外 tag) |
-| 3 | engine | Go 标量 Aho-Corasick | RE2 精确偏移 | 标量参考执行器；包构建仍需要 cgo |
+| 3 | engine | Go 标量 Aho-Corasick | RE2 精确偏移 | `CGO_ENABLED=0` |
 | 4 | stdlib | 无 (逐条全量匹配) | RE2 精确偏移 | 显式 `WithBackend(BackendStdlib)`, 作 oracle / 基线 |
 
 引擎 (Tier 2/3) 核心流程: **字面量提取 -> Aho-Corasick 预过滤 (一次扫描, 含位置) -> 邻域窗口验证**。
@@ -150,6 +148,44 @@ db, _ := minirehs.Compile(patterns,
 // 命中以存在性上报 (m.From == m.To == -1), 表示"该规则在本数据中命中"。
 // 需要精确 [From,To) 时去掉 WithReportLocation(false), 由 NFA 给出 leftmost-longest 偏移。
 ```
+
+### Ragel 多区域流式扫描
+
+对已分帧的字段，可调用 `Program.NewRegionScanner`，每条消息执行 `Begin`、多次 `Push` 和一次 `Finish`。
+无需预知字段数。每个字段独立结算，回调可读取原文、解码轨迹、类别命中与 `StreamStats`。
+同一时刻最多使用 8 份可复用的 `Scratch`。调用方应保持输入内容稳定，直到回调完成或显式调用 `Flush`。
+
+`RegionLimits` 分别限制字段数和输入字节数，零值表示不限。超限字段整段跳过，由 `RegionStats.Skipped` 计数。
+`RegionTopK` 可单独使用。只设置 `MaxK` 可固定上限，同时设置 `MinK` 和 `ExpandAt` 可按得分调整保留量。
+`Offer` 同分时优先保留较小的字段编号。可用 `OfferWithPriority(index, score, priority)` 在分数完全相等时优先保留较大的 `priority`。
+两种调用可以混用，`Offer` 的优先级为零。优先级只决定入选集合。`Finish` 仍按分数降序、字段编号升序返回，
+扩展阈值与 `Discarded` 的最高分均使用原分数。完整示例见 [ExampleRegionScanner](ragel/regions_test.go)。
+
+启用 `StreamOptions.EnableSyntaxWindow` 后，`StreamStats.SyntaxWindow` 记录原文中 ASCII 标点最多的窗口。
+窗口宽度 64 字节，步长 32 字节，末尾不足一窗也参与比较，同分保留最早区间。
+`Start` 和 `End` 表示左闭右开的字节范围。窗口内的引号、括号、转义标记等计数来自同一段原文。
+Go 和 C99 在主扫描循环里累加计数，独立于内联解码。关闭时返回零值。
+
+`SyntaxOptions` 可以在同一条词法流上观察局部语法关系。`SyntaxSummary.SQL.Flow` 统计投影中列、调用和数据源之间的关系，
+`SQL.Pairs` 区分两侧直接操作数的类型，并统计谓词作用域和相邻的逻辑连接。计数只描述语法，无法证明表达式成立。
+
+`SyntaxOptions.Sequence` 开启词元与语法角色的有序计数。`Sequence()`、`TrackSequence` 和 `FieldSequence()`
+读取各自轨道上的结果，生命周期与语法摘要一致。角色按语言分别计数，作用域恢复、切换嵌入语言、
+从请求头进入正文时不会把前一段的角色接到下一段。`Complexity()` 根据计数计算以比特为单位的熵和条件熵。
+竞争语法可能都贡献角色事件。检查语法状态与处理上限后再使用这些统计量。
+
+对调用方明确指定的 `SyntaxXML`，设置 `InnerLanguages` 并可选开启 `XMLAttributes`，即可从 `InnerSyntax()`
+同时读取元素正文和带引号属性内的局部语法。`Attributes.Count` 包含空值与没有匹配语法的值。
+`Attributes.Spans` 最多保留前 3 个和最后 1 个已闭合属性，名字与值的区间均使用当前轨道的字节坐标。
+属性值不含两侧引号。观察器不会读取外部实体。使用前检查容器状态、`Partial`、`Unsupported` 和处理上限。
+
+对 `SyntaxHTML`，在 `SyntaxOptions` 开启 `HTMLAttributes` 后，可在 `Finish` 后读取 `HTMLAttributes()`。
+需要嵌套调用时同时启用 `SyntaxJavaScript` 或 `SyntaxCSS`。`Seen` 统计开始读取的属性值，
+`Count` 只统计开始标签已闭合的属性值，重复名称分别计数。`Spans[:min(Count, MaxHTMLAttributes)]`
+按原顺序保留最多 32 项，优先保留带有已闭合调用的值。`FirstCall` 可能是先闭合的内层调用。
+检查 `Recovered`、`AmbiguousName` 与各语法状态。属性名和调用关系本身无法证明浏览器会执行代码。
+`FieldHTMLAttributes()` 使用字段解码后的坐标，非空区间可经 `FieldSyntax.RawRange` 投影回原始字段。
+返回值借用当前扫描状态，重置前需复制要保留的信息。
 
 ## 测试与基准复现
 

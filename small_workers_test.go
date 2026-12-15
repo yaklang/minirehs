@@ -95,14 +95,23 @@ func TestSmallWorkerDispatchBoundary(t *testing.T) {
 				data := bytes.Repeat([]byte{' '}, size)
 				copy(data, "token123 abc! ")
 				sc := &scratch{}
-				if err := db.Scan(data, sc, nil); err != nil {
+				var seen [2]int
+				if err := db.Scan(data, sc, func(hit Match) bool {
+					seen[hit.ID]++
+					return true
+				}); err != nil {
 					t.Fatal(err)
 				}
-				if len(sc.gateTasks) == 0 || len(sc.anchorBatch) == 0 {
-					t.Fatal("fixture missed gate or anchor worker")
+				if seen != [2]int{1, 1} || len(sc.anchorBatch) == 0 {
+					t.Fatalf("fixture missed gate or anchor: matches=%v anchors=%d", seen, len(sc.anchorBatch))
+				}
+				// Without the native kernel the gate is verified immediately
+				// and anchors run locally, regardless of the input length.
+				if (len(sc.gateTasks) > 0) != mvsKernelAvailable() {
+					t.Fatalf("unexpected deferred gates: %d", len(sc.gateTasks))
 				}
 				workers := sc.mergedTasks != nil
-				if workers != (!inline || size >= 512 || procs < 4) {
+				if workers != (mvsKernelAvailable() && (!inline || size >= 512 || procs < 4)) {
 					t.Fatalf("P%d size%d inline%v workers%v", procs, size, inline, workers)
 				}
 				sc.Close()

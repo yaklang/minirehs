@@ -2,8 +2,8 @@
 
 package minirehs
 
-// 本文件只提供 C99 运行期内核不可用时的桩方法，不提供 PCRE2 替代实现。
-// 整个包仍需要 VillanCh/go-pcre2-lite 和 cgo，不能据此推断无 cgo 构建可用。
+// 本文件只提供 C99 运行期内核不可用时的桩方法。
+// PCRE2 确认由 go-pcre2-lite 的纯 Go 后端负责。
 //
 // 关键词: mvscan, stub, 优雅退化, 纯 Go 基线
 

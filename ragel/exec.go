@@ -9,6 +9,7 @@ import (
 type scratchFixed struct {
 	rawFreq   [256]uint32
 	win24Freq [256]uint8
+	content   contentAccum
 }
 
 // Scratch holds reusable, zero-allocation per-goroutine buffers and scan results
@@ -63,6 +64,8 @@ type Scratch struct {
 	statsDirtyRoles  bool
 	statsDirtyNorm   bool
 	statsDirtySketch bool
+	bitmapNorm       bool
+	longestASCII     int
 }
 
 // NewScratch allocates a reusable per-goroutine Scratch bound to this Program.
@@ -129,6 +132,8 @@ func (sc *Scratch) Close() error {
 }
 
 func (sc *Scratch) resetStateOnly(nc, ns int) {
+	sc.clearLayouts()
+	sc.rawTrack.lexer.limit = 0
 	nSlots := ns * stepHistSlots
 	for i := 0; i < nSlots; i++ {
 		sc.stepLastTo[i] = -1
@@ -167,6 +172,8 @@ func (p *Program) Scan(data []byte, sc *Scratch) error {
 // ScanAllMatches runs the underlying SIMD/MVS database ONCE across an entire multi-segment
 // document buffer, returning all raw matches sorted in canonical progression order (zero allocs).
 // Callers can then slice matches per segment and evaluate each non-empty segment via EvalSegmentMatches.
+// Raw matches bypass streaming guards and actions. Use ScanStream when
+// checkpoint conditions or action vetoes are part of the decision.
 func (p *Program) ScanAllMatches(data []byte, sc *Scratch) ([]minirehs.Match, error) {
 	if p == nil || (p.db == nil && len(p.machines) == 0) {
 		return nil, errors.New("ragel.ScanAllMatches: nil Program")
@@ -174,6 +181,8 @@ func (p *Program) ScanAllMatches(data []byte, sc *Scratch) ([]minirehs.Match, er
 	if sc == nil {
 		return nil, errors.New("ragel.ScanAllMatches: nil Scratch")
 	}
+	sc.clearLayouts()
+	sc.rawTrack.lexer.limit = 0
 	sc.hitBuf = sc.hitBuf[:0]
 	if len(data) == 0 {
 		return nil, nil
