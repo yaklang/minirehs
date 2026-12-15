@@ -287,6 +287,55 @@ func TestSmallProductCommitParity(t *testing.T) {
 	}
 }
 
+// A non-ASCII byte can be in either the current block or its three-byte
+// history. Include callback boundaries and reuse with morphology disabled.
+func TestSketchASCIIHistory(t *testing.T) {
+	b := NewBuilder()
+	calls := b.Slot("calls")
+	b.OnMatch(b.Lit("/checkpoint/"), func(c *ActionCtx) { c.AddSlot(calls, 1) })
+	p, err := b.Compile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	sc := newContentScratch(t, p)
+	var roles [256]byte
+	for i := range roles {
+		roles[i] = byte(i % 6)
+	}
+	for _, prefix := range []string{"", "abc/checkpoint/", strings.Repeat("A", 53) + "/checkpoint/"} {
+		data := append([]byte(prefix), bytes.Repeat([]byte("abcDZ12="), 25)...)
+		for high := -1; high < 132; high++ {
+			if high >= 0 {
+				data[len(prefix)+high] = 0x80 | byte(high)
+			}
+			var ref sketchAccum
+			for _, x := range data {
+				ref.push(x)
+			}
+			var want [12]float32
+			ref.finish(&want)
+			for _, opts := range []StreamOptions{
+				{EnableSketch12: true},
+				{EnableSketch12: true, CollectMorphology: true},
+				{EnableSketch12: true, CollectMorphology: true, RoleLUT: &roles,
+					EnableInlineDecode: true, EnableWindowEntropy: true, EnableBase64Peek: true},
+			} {
+				if _, err := p.ScanStream(data, 0, opts, sc); err != nil {
+					t.Fatal(err)
+				}
+				if got := sc.Stats.RawSketch12; got != want {
+					t.Fatalf("prefix=%d high=%d morphology=%t roles=%t got %v want %v",
+						len(prefix), high, opts.CollectMorphology, opts.RoleLUT != nil, got, want)
+				}
+			}
+			if high >= 0 {
+				data[len(prefix)+high] = "abcDZ12="[high%8]
+			}
+		}
+	}
+}
+
 // Exercise an interrupted sketch block, a JWT start inside a body run,
 // and the range where regrouping float additions would no longer be exact.
 func TestSketchCommittedBoundaries(t *testing.T) {

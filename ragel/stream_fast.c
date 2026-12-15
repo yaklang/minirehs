@@ -85,6 +85,11 @@ static uint8_t ragel_word_lut[256];
 
 static uint64_t ragel_syntax_lut[256];
 
+#if defined(RAGEL_RAW_NEON) && !defined(RAGEL_SCALAR_STATS)
+#define RAGEL_ASCII_SKETCH 1
+static void sketch_init_ascii(void);
+#endif
+
 int ragel_c_init_tables(const uint64_t *syntax_table) {
     if (ragel_tables_ready) {
         return 0;
@@ -125,6 +130,9 @@ int ragel_c_init_tables(const uint64_t *syntax_table) {
     ragel_morph_lut['\''] = 9;
     ragel_morph_lut['"'] = 9;
     ragel_morph_lut['`'] = 9;
+#ifdef RAGEL_ASCII_SKETCH
+    sketch_init_ascii();
+#endif
     ragel_tables_ready = 1;
     return 0;
 }
@@ -2026,6 +2034,26 @@ static inline uint64_t sketch_hash4(uint64_t g4) {
     return h ^ (h >> 29);
 }
 
+#ifdef RAGEL_ASCII_SKETCH
+// One immutable byte per 7-bit triple, shared by all programs. c99InitOnce
+// publishes the completed table before a native program becomes available.
+// Bits 0..3 hold the exact bucket and bit 4 encodes the sign.
+static uint8_t sketch_ascii[1u << 21];
+
+static void sketch_init_ascii(void) {
+    for (unsigned a = 0; a < 128; ++a)
+        for (unsigned b = 0; b < 128; ++b)
+            for (unsigned c = 0; c < 128; ++c) {
+                uint64_t h = sketch_hash3((a << 16) | (b << 8) | c);
+                sketch_ascii[(a << 14) | (b << 7) | c] = (uint8_t)((h % 12) | ((h & 32) >> 1));
+            }
+}
+
+static inline uint8_t sketch_ascii_bucket(uint32_t g3) {
+    return sketch_ascii[((g3 & 0x7f0000u) >> 2) | ((g3 & 0x7f00u) >> 1) | (g3 & 127u)];
+}
+#endif
+
 static inline void sketch_byte(ragel_c_sketch *s, uint8_t b) {
     uint8_t lb = ragel_lower_lut[b];
     if (RAGEL_LIKELY(s->cnt >= 3)) {
@@ -2045,9 +2073,18 @@ static inline void sketch_byte(ragel_c_sketch *s, uint8_t b) {
     s->cnt++;
 }
 
-static inline void sketch_lane(int32_t *q, uint32_t g4) {
-    uint64_t h = sketch_hash3(g4 >> 8), h4 = sketch_hash4(g4);
-    q[h % 12] += (h & 32) ? -4 : 4;
+static inline void sketch_lane(int32_t *q, uint32_t g4, int ascii) {
+#ifdef RAGEL_ASCII_SKETCH
+    if (ascii) {
+        uint8_t h = sketch_ascii_bucket(g4 >> 8);
+        q[h & 15] += (h & 16) ? -4 : 4;
+    } else
+#endif
+    {
+        uint64_t h = sketch_hash3(g4 >> 8);
+        q[h % 12] += (h & 32) ? -4 : 4;
+    }
+    uint64_t h4 = sketch_hash4(g4);
     q[h4 % 12] += (h4 & 64) ? -3 : 3;
 }
 
@@ -2055,7 +2092,9 @@ static inline void sketch_lane(int32_t *q, uint32_t g4) {
 // intermediate sums are exactly representable in float32, even if both
 // grams always collide. Count the entire stream across yields. Once a
 // block could cross the bound preserve the original order on every byte.
-RAGEL_NOINLINE void ragel_sketch_block(ragel_c_sketch *s, const uint8_t *src, unsigned len) {
+static inline RAGEL_FORCEINLINE void sketch_block_impl(
+    ragel_c_sketch *s, const uint8_t *src, unsigned len, int ascii
+) {
     const unsigned limit = (1u << 24) / 7;
     if (len >= 32 && len <= limit && (unsigned)s->cnt <= limit - len) {
         while (s->cnt < 3) {
@@ -2069,16 +2108,43 @@ RAGEL_NOINLINE void ragel_sketch_block(ragel_c_sketch *s, const uint8_t *src, un
             g = (g << 32) | (uint64_t)ragel_lower_lut[src[0]] << 24 |
                 (uint64_t)ragel_lower_lut[src[1]] << 16 |
                 (uint64_t)ragel_lower_lut[src[2]] << 8 | ragel_lower_lut[src[3]];
-            sketch_lane(q[0], (uint32_t)(g >> 24));
-            sketch_lane(q[1], (uint32_t)(g >> 16));
-            sketch_lane(q[2], (uint32_t)(g >> 8));
-            sketch_lane(q[3], (uint32_t)g);
+            sketch_lane(q[0], (uint32_t)(g >> 24), ascii);
+            sketch_lane(q[1], (uint32_t)(g >> 16), ascii);
+            sketch_lane(q[2], (uint32_t)(g >> 8), ascii);
+            sketch_lane(q[3], (uint32_t)g, ascii);
         }
         s->g3 = g & 0xffffff;
         for (int j = 0; j < 12; j++)
             s->acc[j] += (float)(q[0][j] + q[1][j] + q[2][j] + q[3][j]) * 0.25f;
     }
     for (unsigned i = 0; i < len; ++i) sketch_byte(s, src[i]);
+}
+
+RAGEL_NOINLINE void ragel_sketch_block(ragel_c_sketch *s, const uint8_t *src, unsigned len) {
+    sketch_block_impl(s, src, len, 0);
+}
+
+#ifdef RAGEL_ASCII_SKETCH
+static RAGEL_NOINLINE void sketch_block_ascii(ragel_c_sketch *s, const uint8_t *src, unsigned len) {
+    sketch_block_impl(s, src, len, 1);
+}
+#endif
+
+static inline void ragel_sketch_raw(
+    ragel_c_scan_state *st, const uint8_t *src, unsigned len, int collect_morph
+) {
+#ifdef RAGEL_ASCII_SKETCH
+    // Morphology has already committed this block. ascii_start is one
+    // past the last non-ASCII byte, and cnt is the block's start. Require
+    // the last three bytes of history as well, including across yields.
+    // Decoded and Base64 histories have no such guarantee.
+    if (len >= 32 && collect_morph &&
+        (st->ascii_start == 0 || st->ascii_start <= st->sketch.cnt - 3)) {
+        sketch_block_ascii(&st->sketch, src, len);
+        return;
+    }
+#endif
+    ragel_sketch_block(&st->sketch, src, len);
 }
 
 static RAGEL_NOINLINE void ragel_clear_pending_trim(
@@ -2695,7 +2761,7 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
                     ragel_morph_chunk(prog, st, freq256, roles48, triage ? NULL : role_lut,
                                       sketch_bytes, i - chunk_size, buffered, syntax);
                     memcpy(committed, committed + chunk_size, 3);
-                    if (enable_sk) ragel_sketch_block(&st->sketch, sketch_bytes, buffered);
+                    if (enable_sk) ragel_sketch_raw(st, sketch_bytes, buffered, collect_morph && !track_only);
                     buffered = 0;
                     --i;
                     continue;
@@ -2879,7 +2945,7 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
                     memcpy(committed, committed + chunk_size, 3);
                 }
 #endif
-                if (enable_sk) ragel_sketch_block(&st->sketch, sketch_bytes, buffered);
+                if (enable_sk) ragel_sketch_raw(st, sketch_bytes, buffered, collect_morph && !track_only);
                 buffered = 0;
             }
         }
@@ -2937,7 +3003,7 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
             ragel_morph_chunk(prog, st, freq256, roles48, triage ? NULL : role_lut, sketch_bytes,
                               i - (int32_t)buffered, buffered, syntax);
 #endif
-        if (enable_sk) ragel_sketch_block(&st->sketch, sketch_bytes, buffered);
+        if (enable_sk) ragel_sketch_raw(st, sketch_bytes, buffered, collect_morph && !track_only);
     }
     if (!track_only && enable_dec && i == n) {
         ragel_sd_finish(sd, st, enable_sk, norm_buf, norm_raw_from, norm_raw_to);
