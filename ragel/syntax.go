@@ -1,6 +1,9 @@
 package ragel
 
-import "errors"
+import (
+	"errors"
+	"math/bits"
+)
 
 // SyntaxLanguage selects independent, local grammars. It does not imply
 // that a document is valid, executable, or dangerous.
@@ -276,6 +279,7 @@ type syntaxProgress struct {
 	done                  bool
 	fieldOnly             bool
 	upperHead, terminated bool
+	weakEvidence          uint8
 	request               requestPrefix
 	out                   SyntaxSummary
 	previous              [7]SyntaxEvent
@@ -318,6 +322,7 @@ func (s *SyntaxState) Reset() {
 	s.upperHead, s.terminated = false, false
 	s.request = requestPrefix{}
 	s.out = SyntaxSummary{}
+	s.weakEvidence = 0
 	if s.opts.FieldProfile {
 		if s.profile == nil {
 			s.profile = new(fieldProfileState)
@@ -477,16 +482,20 @@ func (s *SyntaxState) event(lang SyntaxLanguage, role SyntaxRole, from, to uint3
 	}
 	if v.Retained < MaxSyntaxEvidence {
 		v.Evidence[v.Retained] = e
+		if !structural {
+			s.weakEvidence |= 1 << v.Retained
+		}
 		v.Retained++
 	} else if structural {
 		// Prefer a completed relation to an isolated lexical item.
 		// Retain the earliest qualifying prefix and the most recent end.
 		i := MaxSyntaxEvidence - 1
-		for j := range v.Evidence {
-			if !structuralRole(v.Evidence[j].Role) {
-				i = j
-				break
-			}
+		// Only structural events replace retained entries. The lowest
+		// set bit identifies the first remaining lexical slot. The mask
+		// follows the evidence across decoder forks and HTTP scopes.
+		if avail := s.weakEvidence; avail != 0 {
+			i = bits.TrailingZeros8(avail)
+			s.weakEvidence = avail & (avail - 1)
 		}
 		v.Evidence[i] = e
 	}

@@ -187,23 +187,24 @@ func (p *sequenceState) event(e SyntaxEvent) {
 	if last.Language != 0 {
 		old := sequenceRoles[last.Role]
 		q.Roles.Pairs[old][name]++
+		wasLeft := p.left[i]
+		p.left[i] = false
 		if e.Depth != last.Depth {
 			q.DepthChanges++
 		}
-		ordered := e.From >= last.To && e.Depth == last.Depth
-		if ordered && p.left[i] && sequenceOperand(name) {
-			q.OperandLinks++
-		}
-		p.left[i] = ordered && sequenceOperand(old) && name == RoleOperatorClass
 		if e.From >= last.To {
+			if e.Depth == last.Depth {
+				if wasLeft && sequenceOperand(name) {
+					q.OperandLinks++
+				}
+				p.left[i] = name == RoleOperatorClass && sequenceOperand(old)
+			}
 			gap := uint64(e.From - last.To)
 			q.GapBytes += gap
 			q.GapSquares += gap * gap
 			switch {
-			case gap == 0:
-				q.Gaps[0]++
-			case gap == 1:
-				q.Gaps[1]++
+			case gap <= 1:
+				q.Gaps[gap]++
 			case gap < 8:
 				q.Gaps[2]++
 			case gap < 32:

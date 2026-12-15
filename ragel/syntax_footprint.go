@@ -109,7 +109,7 @@ func (p *SyntaxFootprint) event(e SyntaxEvent, structural bool) {
 			p.Nested |= mask
 		}
 	}
-	switch sequenceRole(e.Role) {
+	switch sequenceRoles[e.Role] {
 	case RoleAtomClass:
 		p.Names |= mask
 	case RoleValueClass:
