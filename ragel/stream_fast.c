@@ -1,4 +1,5 @@
 #include "stream_fast.h"
+#include "raw_block.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -192,12 +193,27 @@ void ragel_c_prog_free(ragel_c_prog *p) {
 
 int ragel_c_prog_set_ac16(ragel_c_prog *p, uint8_t shift, const uint8_t *alpha_map, const uint16_t *trans, uint32_t trans_len) {
     if (!p || !alpha_map || !trans || trans_len == 0) return -1;
+#if RAGEL_RAW_WIDTH
+    // Pair compilation reads at most two transitions from the root.
+    if (shift > 8 || trans_len < (1u << shift)) return -1;
+    for (unsigned x = 0; x < 128; ++x) {
+        if (alpha_map[x] >= (1u << shift) ||
+            (trans[alpha_map[x]] & 0x7fffu) >= (trans_len >> shift)) return -1;
+    }
+#endif
     uint16_t *cp = (uint16_t *)ragel_dup_buf(trans, (size_t)trans_len * sizeof(uint16_t));
     if (!cp) return -1;
     p->ac_use32 = 0;
     p->ac_alpha_shift = shift;
     memcpy(p->ac_alpha_map, alpha_map, 256);
     p->ac_trans16 = cp;
+#if RAGEL_RAW_WIDTH
+    raw_compile_pairs(p);
+    for (uint32_t x = 0; x < 128; ++x) {
+        if (cp[alpha_map[x]]) p->raw_starts[x&15] |= 1u << (x >> 4);
+        if (ragel_morph_lut[x] >= 3) p->raw_qb[x&15] |= 1u << (x >> 4);
+    }
+#endif
     return 0;
 }
 
@@ -2964,4 +2980,17 @@ void ragel_scan_raw_batch8_fast(
     if (count > 5) (void)ragel_scan_raw_fast(prog, role_lut, d5, cgo5, tf5, sf5, r5, ci5, cu5, cb5, nb5, ns5);
     if (count > 6) (void)ragel_scan_raw_fast(prog, role_lut, d6, cgo6, tf6, sf6, r6, ci6, cu6, cb6, nb6, ns6);
     if (count > 7) (void)ragel_scan_raw_fast(prog, role_lut, d7, cgo7, tf7, sf7, r7, ci7, cu7, cb7, nb7, ns7);
+}
+
+
+int32_t ragel_raw_prefix(const ragel_c_prog *p, const uint8_t *data, int32_t n, ragel_c_scan_state *st) {
+    st->first_non_ws = st->last_non_ws = -1;
+    st->blanks_seen = st->nl_seen = st->blanks_committed = st->nl_committed = 0;
+    st->first_byte = st->last_byte = st->cur_quote_byte = 0;
+    st->cur_bracket_depth = st->ac_state = 0;
+#if defined(RAGEL_RAW_NEON) || defined(RAGEL_RAW_AVX2)
+    return raw_prefix_blocks(p, data, n, st);
+#else
+    return 0;
+#endif
 }

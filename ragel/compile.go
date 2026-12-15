@@ -51,6 +51,7 @@ type Program struct {
 	info          minirehs.DatabaseInfo
 	cProg         unsafe.Pointer
 	machines      []compiledMachine
+	rawPairs      *rawPairs
 	maxGlushkov   int
 	numFlags      int
 	numSlots      int

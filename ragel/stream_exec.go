@@ -3114,13 +3114,41 @@ func (p *Program) scanRawAC(data []byte, sc *Scratch, lv *scanLoopVars) {
 	m, tr := &p.machines[0], &sc.rawTrack
 	ac := &m.ac
 	trans, shift := ac.trans16, ac.alphaShift
+	startI := 0
+	if lv.useC99 && len(data) >= 256 {
+		startI = p.rawPrefix(data, sc, lv)
+	}
 	state := tr.acState
-	for i, b := range data {
+	pairs := p.rawPairs
+	for i := startI; i < len(data); i++ {
+		b := data[i]
+		if len(tr.runners) == 0 {
+			// Past the first transition, the preceding byte alone identifies
+			// the state as long as each successive pair passes the filter.
+			next := trans[(state<<shift)|int(ac.alphaMap[b])]
+			if next < 0x8000 && pairs.hot[b] == 0 {
+				state = int(next)
+				lv.rawTrimAcc.step(i, b)
+				if next == pairs.root[b] {
+					start := i
+					for i+1 < len(data) && pairs.mask[b]>>(data[i+1]&63)&1 == 0 {
+						i++
+						b = data[i]
+					}
+					if i > start {
+						state = int(pairs.root[b])
+						lv.rawTrimAcc.lastNonWS = i
+						lv.rawTrimAcc.lastByte = b
+					}
+				}
+				continue
+			}
+		}
 		lv.rawTrimAcc.step(i, b)
 		if lv.needQB {
 			sc.updateQuoteBracket(b)
 		}
-		if len(tr.runners) > 0 {
+		if len(tr.runners) != 0 {
 			tr.acState = state
 			p.stepTrackByteSlow(sc, tr, TrackRaw, data, data, i, 0)
 			state = tr.acState

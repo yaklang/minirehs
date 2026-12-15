@@ -4,6 +4,7 @@ package ragel
 
 /*
 #cgo CFLAGS: -O3 -std=c99 -Wall
+#cgo amd64,minirehs_avx2 CFLAGS: -DRAGEL_ENABLE_AVX2_RAW
 #include "stream_fast.h"
 */
 import "C"
@@ -14,6 +15,8 @@ import (
 	"sync"
 	"unicode"
 	"unsafe"
+
+	"golang.org/x/sys/cpu"
 )
 
 var c99InitOnce sync.Once
@@ -1207,15 +1210,7 @@ func (p *Program) unmarshalC99RawOut(data []byte, sc *Scratch, startI int, opts 
 	}
 	lv.decSketchCur = int(st.dec_sketch_cursor)
 
-	lv.rawTrimAcc.firstNonWS = int(st.first_non_ws)
-	lv.rawTrimAcc.lastNonWS = int(st.last_non_ws)
-	lv.rawTrimAcc.firstByte = byte(st.first_byte)
-	lv.rawTrimAcc.lastByte = byte(st.last_byte)
-	lv.rawTrimAcc.blanksSeen = int(st.blanks_seen)
-	lv.rawTrimAcc.blanksCommitted = int(st.blanks_committed)
-	lv.rawTrimAcc.nlSeen = int(st.nl_seen)
-	lv.rawTrimAcc.nlCommitted = int(st.nl_committed)
-
+	unmarshalRawTrim(st, lv)
 	lv.prevRole = int(st.prev_role)
 	lv.prevCase = byte(st.prev_case)
 	lv.utf8State = byte(st.utf8_state)
@@ -1447,4 +1442,33 @@ func (p *Program) runC99TrackBatch8Fast(bSc []*Scratch, bLV []scanLoopVars, decI
 			bLV[idx].decTrackCur = newCur
 		}
 	}
+}
+
+func unmarshalRawTrim(st *C.ragel_c_scan_state, lv *scanLoopVars) {
+	lv.rawTrimAcc.firstNonWS = int(st.first_non_ws)
+	lv.rawTrimAcc.lastNonWS = int(st.last_non_ws)
+	lv.rawTrimAcc.firstByte = byte(st.first_byte)
+	lv.rawTrimAcc.lastByte = byte(st.last_byte)
+	lv.rawTrimAcc.blanksSeen = int(st.blanks_seen)
+	lv.rawTrimAcc.blanksCommitted = int(st.blanks_committed)
+	lv.rawTrimAcc.nlSeen = int(st.nl_seen)
+	lv.rawTrimAcc.nlCommitted = int(st.nl_committed)
+
+}
+
+// Stop before the first output. The general Go dispatcher owns all
+// actions, lookahead guards and newly live runners. The AVX2 build is
+// opt-in and still checks the CPU and OS vector support at runtime.
+func (p *Program) rawPrefix(data []byte, sc *Scratch, lv *scanLoopVars) int {
+	if C.RAGEL_RAW_WIDTH == 0 || (runtime.GOARCH == "amd64" && (!cpu.X86.HasAVX2 || !cpu.X86.HasPOPCNT)) {
+		return 0
+	}
+	st := &sc.cgo.raw.st
+	st.need_quote_bracket = boolToU8(lv.needQB)
+	pos := C.ragel_raw_prefix((*C.ragel_c_prog)(p.cProg), (*C.uint8_t)(unsafe.Pointer(&data[0])), C.int32_t(len(data)), st)
+	unmarshalRawTrim(st, lv)
+	sc.curQuoteByte = byte(st.cur_quote_byte)
+	sc.curBracketDepth = int(st.cur_bracket_depth)
+	sc.rawTrack.acState = int(st.ac_state)
+	return int(pos)
 }

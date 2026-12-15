@@ -37,3 +37,5 @@ func (p *Program) runC99Batch8Fast(_ [][]byte, _ []*Scratch, _ []scanLoopVars, _
 
 func (p *Program) runC99TrackBatch8Fast(_ []*Scratch, _ []scanLoopVars, _ []int) {
 }
+
+func (p *Program) rawPrefix(data []byte, sc *Scratch, lv *scanLoopVars) int { return 0 }

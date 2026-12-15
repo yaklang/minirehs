@@ -4,6 +4,14 @@
 #include <stdint.h>
 #include <stddef.h>
 
+#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(__AARCH64EB__)
+#define RAGEL_RAW_WIDTH 16
+#elif defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && defined(RAGEL_ENABLE_AVX2_RAW)
+#define RAGEL_RAW_WIDTH 32
+#else
+#define RAGEL_RAW_WIDTH 0
+#endif
+
 #define RAGEL_DEAD_DFA_STATE 0xFFFFU
 #define RAGEL_MAX_PRODS 64
 #define RAGEL_MAX_FLAGS 1024
@@ -237,6 +245,8 @@ typedef struct {
     uint8_t  any_trie_enabled;
     uint8_t  any_sol_trie;
     uint8_t  ac_alpha_map[256];
+    uint8_t  raw_starts[16], raw_qb[16], raw_dense;
+    uint8_t  raw_first_lo[16], raw_first_hi[16], raw_next_lo[16], raw_next_hi[16];
     uint16_t *ac_trans16;
     uint32_t *ac_trans32;
     uint32_t *ac_out_start;
@@ -647,6 +657,7 @@ typedef struct {
 int ragel_c_init_tables(const uint64_t *syntax_table);
 void ragel_sd_add_letter_range(uint32_t lo, uint32_t hi, uint32_t stride);
 void ragel_c_set_win24_lut(double log2_24, const double *clog2c25);
+int32_t ragel_raw_prefix(const ragel_c_prog*, const uint8_t*, int32_t, ragel_c_scan_state*);
 ragel_c_prog *ragel_c_prog_alloc(void);
 void ragel_c_prog_free(ragel_c_prog *p);
 
