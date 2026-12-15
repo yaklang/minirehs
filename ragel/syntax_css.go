@@ -141,6 +141,20 @@ func (p *styleParser) step(s *SyntaxState, t syntaxToken) {
 		s.resources.styleToken(p, t)
 	}
 	c := t.key
+	if !p.active && !p.comment && !p.escaped && p.quote == 0 && p.slash == 0 && !styleAnchor(c) {
+		// A plain prefix can still become a selector or property on
+		// the next token, including after a chunk or track boundary.
+		if !p.first {
+			p.first = true
+			p.head, p.headKey = t.from, t.folded()
+			p.property = t.name()
+		}
+		if c&lexWord == 0 || t.from > p.head && t.from != p.end {
+			p.property = false
+		}
+		p.end = t.to
+		return
+	}
 	if p.comment {
 		if c == '/' && p.star && t.from == p.end {
 			p.emit(s, RoleComment, p.commentAt, t.to)
