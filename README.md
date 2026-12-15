@@ -9,6 +9,20 @@
 两种构建都用 VillanCh/go-pcre2-lite 确认 PCRE2 规则。
 `CGO_ENABLED=0` 使用纯 Go 实现，`CGO_ENABLED=1` 使用 C 工具链编译自带的原生实现。
 
+## Go 安装与 v0.2.4
+
+```sh
+go get github.com/yaklang/minirehs@v0.2.4
+```
+
+Go 1.22 及以上版本可用。CGO 和纯 Go 都使用 `github.com/VillanCh/go-pcre2-lite v0.3.1`。
+调用 `Group.MatchErr`、`MatchedIndexesErr` 或 `ScanErr` 时请检查错误。
+`ScanError.Incomplete` 表示扫描未完成，即使已经收到部分命中也需单独处理。
+
+- 原生存在性扫描可以在一次 CGO 调用中完成字面量预过滤、候选筛选和 NFA 验证。支持的 x86-64 平台可使用 AVX2。实际路径取决于 CPU、规则集、定位需求和工作区限制。
+- `ragel` 支持在同一次字段扫描中观察多种解码解释、词元关系和原文位置。`SyntaxOptions.MaxFieldEdits` 默认每个解码器可记录 64 个映射段，上限为 1,024。扩展页按需分配。
+- `SyntaxOptions.SuffixStart` 默认为零，表示关闭。观察字段值时需同时设置 `Languages`、`FieldAlternatives` 及小于 `MaxBytes` 的正起始偏移。`SuffixView` 返回相对后缀的坐标和起点偏移。复用工作区前请复制需要保留的结果。
+
 ## 在 yak 语言里使用 (rehs 库)
 
 Go 调用方可以用 `Database.MarshalImage` / `LoadImage` 保存并恢复 MVS 编译产物，
@@ -72,13 +86,12 @@ group.Close()
 | Tier | 后端 | 技术 | 语义 | 触发条件 |
 |------|------|------|------|----------|
 | 1 | mvs | 自托管 mvscan: rune/字节级 Glushkov 位并行 NFA + 字面量预过滤 (CGO 时纯 C99 内核) | **存在性** (From/To=-1) 或精确偏移 | `WithBackend(BackendMVS)`; `BuildGroup` 默认选用 |
-| 2 | engine | 自带 Teddy SIMD (NEON / SSSE3) 多字面量预过滤 | RE2 精确偏移 | `CGO_ENABLED=1` (默认, 无需额外 tag) |
+| 2 | engine | 自带 Teddy SIMD (NEON / AVX2 / SSSE3) 多字面量预过滤 | RE2 精确偏移 | `CGO_ENABLED=1` (默认, 无需额外 tag) |
 | 3 | engine | Go 标量 Aho-Corasick | RE2 精确偏移 | `CGO_ENABLED=0` |
 | 4 | stdlib | 无 (逐条全量匹配) | RE2 精确偏移 | 显式 `WithBackend(BackendStdlib)`, 作 oracle / 基线 |
 
-引擎 (Tier 2/3) 核心流程: **字面量提取 -> Aho-Corasick 预过滤 (一次扫描, 含位置) -> 邻域窗口验证**。
-对"有界宽度且无位置锚点"的正则, 只在字面量命中点附近的小窗口内跑 RE2 验证 (邻域锚定),
-显著降低验证成本; 对无界/含锚点的正则退化为整段验证; 无必需字面量的正则归入 always-on。
+Engine 根据必需字面量筛选候选。缺少必需字面量的正则需要独立验证。
+精确位置模式使用原文坐标，减少窗口边缘产生的歧义。
 
 **`rehs.BuildGroup` 默认选用 mvs (Tier 1)**，下沉自带纯 C99 位并行内核，
 Go 参考执行器保留相同匹配语义，PCRE2 确认由现有绑定提供。
@@ -96,21 +109,9 @@ Go 参考执行器保留相同匹配语义，PCRE2 确认由现有绑定提供�
   Go 参考执行器用于算法对照。
 - **双语义**: 默认可由 NFA 自身给出精确字节偏移 (leftmost-longest); 只需"是否命中"时显式
   `WithReportLocation(false)` 走纯位运算存在性快路径 (命中以 `From/To=-1` 上报)。
-- **regexp2-only 规则 (backref/lookaround) 由 fallback 承载**: 这类非正则构造 (数学边界, 任何
-  NFA 都无法表达) 自动转交 regexp2 verifier 判定存在性, 不丢规则; 并尽量用超集 NFA 作字面量门
-  减少其触发频率 (见下文 Phase 1)。
-- **一致性已验证**: mvs 逐记录命中的**规则 ID 集合 / 精确偏移**与 stdlib RE2 oracle **完全相同**
-  (合成随机 + 真实 MITM 全量差分测试 + 对抗性窗口健全性测试)。
-
-## 与 yaklang regexp-utils 的结合
-
-特性 gate 使用 `regexp_utils.NewYakRegexpUtils(expr).CanUse()`: 优先标准库 RE2,
-失败时回退 `regexp2` (支持 lookahead/lookbehind/backref)。因此:
-
-- RE2 可表达的正则: 提取字面量, 走预过滤 + 邻域验证 (快路径)。
-- RE2 不可表达但 regexp2 可编译 (如负向先行 `(?!...)`、possessive): 归入 always-on,
-  用 regexp2 验证, 命中以"存在性"上报 (偏移 -1), 不会被丢弃。
-- 两者都无法编译 (例如括号不匹配的非法正则): 按 `UnsupportedPolicy` 处理 (默认 Reject)。
+- **PCRE2 确认**。对需要反向引用、环视等特性的表达式，尽可能先用字面量或超集自动机筛选，再由 PCRE2 确认。
+  PCRE2 后备路径在两种构建中均按存在性报告，偏移为 `-1/-1`。
+- 无法编译的规则按 `UnsupportedPolicy` 处理，默认为 `Reject`。
 
 ## 用法
 
@@ -189,30 +190,31 @@ Go 和 C99 在主扫描循环里累加计数，独立于内联解码。关闭时
 
 ## 测试与基准复现
 
-测试数据在 `testdata/`:
+在仓库根目录运行。测试复用 `testdata/` 下的规则和数据，无需连接业务系统。
+`rules.json` 收录 SexyBeast233/rule4yak 的 89 条 MITM 规则。
+`traffic_corpus.bin` 是由 `testdata/gen_corpus.go` 从本地 yaklang 项目库提取的历史测试集，共 1,332 条记录。
+对照测试分别记录完整扫描与提前停止的回调序列。性能脚本按规则集和输入长度分组。
+输出仅用于本地比较，基准中的 MB/s 是批量正则扫描吞吐。
 
-- `rules.json`: rule4yak 的 89 条 MITM replacer 规则 (来源 SexyBeast233/rule4yak)。
-- `traffic_corpus.bin`: 从本地 yaklang 项目库 (`default-yakit.db`) 抽取的约 5MB 真实
-  HTTP 流量 (1332 条报文), 用 `testdata/gen_corpus.go` 生成 (`//go:build ignore`)。
-
-重新生成语料 (需 CGO, go-sqlite3 是 cgo 驱动):
-
-```bash
-CGO_ENABLED=1 go run testdata/gen_corpus.go -db ~/yakit-projects/default-yakit.db -max 5242880
+```sh
+CGO_ENABLED=0 go test -count=1 ./...
+CGO_ENABLED=1 go test -count=1 ./...
+python3 tools/phase2/measure.py oracle --out ../minirehs-oracle
+python3 tools/phase2/measure.py speed --out ../minirehs-speed
 ```
 
 差分一致性测试 (引擎 vs stdlib oracle, 逐字节一致):
 
 ```bash
-go test ./common/minirehs/ -run TestConsistency            # 完整 (慢, oracle 逐条匹配)
-go test ./common/minirehs/ -run TestConsistency -short     # 快速 (前 200 条)
-CGO_ENABLED=1 go test -tags minirehs_cgo ./common/minirehs/ -run TestConsistency -short
+CGO_ENABLED=0 go test . -run TestConsistency            # 完整 (慢, oracle 逐条匹配)
+CGO_ENABLED=0 go test . -run TestConsistency -short     # 快速 (前 200 条)
+CGO_ENABLED=1 go test . -run TestConsistency -short
 ```
 
 模糊差分安全网 (随机生成大量 RE2 正则 + 随机语料, 引擎与 oracle 必须逐字节一致):
 
 ```bash
-go test ./common/minirehs/ -run TestFuzz                   # 60 轮 x 20 语料 x ~20 正则
+CGO_ENABLED=0 go test . -run TestFuzz                   # 60 轮 x 20 语料 x ~20 正则
 ```
 
 `fuzz_test.go` 内置一个 RE2 正则生成器 (字面量/字符类/交替/分组/量词/锚点/各种 flag 全覆盖),
@@ -221,47 +223,42 @@ go test ./common/minirehs/ -run TestFuzz                   # 60 轮 x 20 语料 
 mvs 后端的差分一致性 (逐记录命中**规则 ID 集合 / 偏移**与 stdlib oracle 完全相同) + C==Go 逐位 + 窗口健全性:
 
 ```bash
-go test ./common/minirehs/ -run 'TestMVS' -v                                  # 纯 Go MVS 全套
-CGO_ENABLED=1 go test -tags minirehs_mvs ./common/minirehs/ -run 'TestMVS' -v  # C 内核 (amalgamation)
+CGO_ENABLED=0 go test . -run 'TestMVS' -v                                  # 纯 Go MVS 全套
+CGO_ENABLED=1 go test -tags minirehs_mvs_amalg,minirehs_mvs . -run 'TestMVS' -v  # C 内核 (amalgamation)
 ```
 
-`mvs_*_test.go` 覆盖: 合成随机正则差分、真实 MITM 全量差分、regexp2 fallback (超集门)、
+`mvs_*_test.go` 覆盖: 合成随机正则差分、真实 MITM 全量差分、PCRE2 fallback (超集门)、
 C 内核与 Go 参考执行器逐位一致、对抗性字面量窗口健全性 (`mvs_window_test.go`, 防本地化假阴)、
 并发竞争 (`-race`)、提前终止。
 
 ### 测试覆盖率
 
-```bash
-go test ./common/minirehs/ -coverprofile=cov.out                              # 默认构建
-CGO_ENABLED=1 go test -tags minirehs_cgo ./common/minirehs/ -coverprofile=cov_cgo.out
-CGO_ENABLED=1 go test -tags minirehs_mvs ./common/minirehs/ -coverprofile=cov_mvs.out -timeout 600s
+```sh
+CGO_ENABLED=0 go test -coverprofile=cov.out .
+CGO_ENABLED=1 go test -coverprofile=cov_cgo.out .
+CGO_ENABLED=1 go test -tags minirehs_mvs_amalg,minirehs_mvs -coverprofile=cov_mvs.out -timeout 600s .
 go tool cover -func=cov.out
 ```
-
-- 默认 (NoCGO) 构建: **99.1%** 语句覆盖。
-- CGO SIMD 构建: **98.6%** 语句覆盖。
-- CGO mvs (amalgamation) 构建: 覆盖纯 C99 内核存在性/定位、批量、窗口化与退化路径。
-- 余下未覆盖的极少数语句均为**不可达防御分支**: 对永不出错的内部调用 (`backend.compile`、
-  `NewScratch`、已被 `regexp.Compile` 验证过的 `syntax.Parse`) 的惯用错误处理, 以及
-  原生内核的 OOM / 越界 / `SINGLEMATCH` 不可能溢出 等防御。保留它们是为稳健性, 不为凑覆盖率而删改。
 
 基准:
 
 ```bash
 # 合成规模 (N 条字面量正则, 展示 "扫一遍 vs 扫 N 遍")
-go test ./common/minirehs/ -run '^$' -bench BenchmarkSyntheticScale -benchtime 5x
-CGO_ENABLED=1 go test -tags minirehs_cgo ./common/minirehs/ -run '^$' -bench BenchmarkSyntheticScale -benchtime 5x
+CGO_ENABLED=0 go test . -run '^$' -bench BenchmarkSyntheticScale -benchtime 5x
+CGO_ENABLED=1 go test . -run '^$' -bench BenchmarkSyntheticScale -benchtime 5x
 
 # 真实 MITM 规则 + 真实流量
-go test ./common/minirehs/ -run '^$' -bench BenchmarkMITMRealTraffic -benchtime 2x -timeout 600s
+CGO_ENABLED=0 go test . -run '^$' -bench BenchmarkMITMRealTraffic -benchtime 2x -timeout 600s
 
-# mvs 存在性 / 定位 / 纯 RE2 子集 (默认纯 Go; 加 -tags minirehs_mvs 走 C 内核)
-go test ./common/minirehs/ -run '^$' -bench BenchmarkMVSExistence -benchtime 3x -timeout 600s
-CGO_ENABLED=1 go test -tags minirehs_mvs ./common/minirehs/ \
+# mvs 存在性 / 定位 / 纯 RE2 子集 (CGO_ENABLED=1 走 C 内核)
+CGO_ENABLED=0 go test . -run '^$' -bench BenchmarkMVSExistence -benchtime 3x -timeout 600s
+CGO_ENABLED=1 go test -tags minirehs_mvs . \
     -run '^$' -bench BenchmarkMVSExistence -benchtime 3x -timeout 600s
 ```
 
-## 基准结果 (darwin/arm64, Apple Silicon)
+## 历史基准结果 (darwin/arm64, Apple Silicon)
+
+下方数据来自早期版本。当前版本的依赖、分派策略和计时结果见 [v0.2.4 发布说明](https://github.com/yaklang/minirehs/releases/tag/v0.2.4)。
 
 ### 合成规模: 固定约 1MB 语料 (256 x 4KB 报文), N 条字面量正则
 
@@ -313,16 +310,16 @@ NFA 验证, 而非 Hyperscan 的 Rose 式"仅在命中点小邻域验证"。这�
 
 ```bash
 # 三方吞吐 (MVS / Engine / StdlibLoop), 默认构建 = 纯 Go MVS
-go test ./common/minirehs/ -run='^$' -bench BenchmarkMVSFullRuleset -benchtime=3x -timeout 900s
+CGO_ENABLED=0 go test . -run='^$' -bench BenchmarkMVSFullRuleset -benchtime=3x -timeout 900s
 
 # 存在性档 vs 定位档 vs StdlibLoop
-go test ./common/minirehs/ -run='^$' -bench BenchmarkMVSExistence  -benchtime=3x -timeout 900s
+CGO_ENABLED=0 go test . -run='^$' -bench BenchmarkMVSExistence  -benchtime=3x -timeout 900s
 
 # 同上, 但 MVS 存在性热路径走纯 C99 内核 (cgo)
-CGO_ENABLED=1 go test -tags minirehs_mvs ./common/minirehs/ -run='^$' -bench BenchmarkMVSExistence -benchtime=4x
+CGO_ENABLED=1 go test -tags minirehs_mvs . -run='^$' -bench BenchmarkMVSExistence -benchtime=4x
 
 # CPU + 内存 profile (单独打 MVS 子基准, 再用 pprof 看热点)
-go test ./common/minirehs/ -run='^$' -bench 'BenchmarkMVSFullRuleset/MVS$' -benchtime=6x \
+CGO_ENABLED=0 go test . -run='^$' -bench 'BenchmarkMVSFullRuleset/MVS$' -benchtime=6x \
     -cpuprofile=/tmp/mvs.cpu -memprofile=/tmp/mvs.mem
 go tool pprof -top -nodecount=18 /tmp/mvs.cpu
 go tool pprof -top -sample_index=alloc_space -nodecount=14 /tmp/mvs.mem

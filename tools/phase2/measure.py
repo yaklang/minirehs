@@ -114,11 +114,6 @@ def checks():
             run(command,opts,name+".txt")
             print(name,"PASS",flush=True)
         except subprocess.CalledProcessError:
-            if name == "test-cgo0":
-                # The full suite includes PCRE2-only assertions. Keep the
-                # raw outcome visible under this CGO-focused acceptance scope.
-                print(name, "FAIL (informational, see test-cgo0.txt)", flush=True)
-                continue
             failures.append(name)
             print(name,"FAIL",flush=True)
     if failures:
