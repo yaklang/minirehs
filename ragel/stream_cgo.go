@@ -302,9 +302,9 @@ func (p *Program) initC99Fast() {
 		// so ragel_c_prog_set_ac_outputs can mark pure AC-Glushkov states in ac_state_pure[s].
 		C.ragel_c_prog_set_starters(
 			cp,
-			(*C.uint64_t)(unsafe.Pointer(&cm.starterMask[0])),
 			(*C.uint64_t)(unsafe.Pointer(&cm.starterAccept1Mask[0])),
-			(*C.uint64_t)(unsafe.Pointer(&cm.starterUnionNext[0][0])),
+			(*C.uint8_t)(unsafe.Pointer(&cm.starterPairs.first[0])),
+			(*C.uint8_t)(unsafe.Pointer(&cm.starterPairs.second[0])),
 		)
 		var stStart, stEnd [256]C.uint32_t
 		var stFlat []C.ragel_c_starter

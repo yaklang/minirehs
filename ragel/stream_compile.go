@@ -246,6 +246,59 @@ type starterTrigger struct {
 	nextValid  [4]uint64
 }
 
+// A pair is possible iff the two byte classes intersect, except that
+// rows beyond the seventh share the last bit. In that case the filter
+// is conservative: each live trigger still checks its exact nextValid
+// before starting a runner. An accepting one-byte trigger permits any
+// following byte, including NUL. EOF uses starterAccept1Mask separately.
+type pairFilter struct {
+	first, second [256]byte
+}
+
+func (cm *compiledMachine) compileStarterPairs() {
+	var rows [8][4]uint64
+	var count int
+	for b, triggers := range cm.starters {
+		var row [4]uint64
+		for i := range triggers {
+			t := &triggers[i]
+			if t.canAccept1 {
+				for j := range row {
+					row[j] = ^uint64(0)
+				}
+				break
+			}
+			for j := range row {
+				row[j] |= t.nextValid[j]
+			}
+		}
+		if row == [4]uint64{} {
+			continue
+		}
+		k := 0
+		for k < count && rows[k] != row {
+			k++
+		}
+		if k == len(rows) {
+			k--
+			for j := range row {
+				rows[k][j] |= row[j]
+			}
+		} else if k == count {
+			rows[k] = row
+			count++
+		}
+		cm.starterPairs.first[b] = 1 << k
+	}
+	for k, row := range rows[:count] {
+		for b := range cm.starterPairs.second {
+			if row[b>>6]&(uint64(1)<<(b&63)) != 0 {
+				cm.starterPairs.second[b] |= 1 << k
+			}
+		}
+	}
+}
+
 type compiledMachine struct {
 	id        MachineID
 	name      string
@@ -263,7 +316,7 @@ type compiledMachine struct {
 	glushkovs          []glushkovProg
 	starterMask        [4]uint64
 	starterAccept1Mask [4]uint64
-	starterUnionNext   [256][4]uint64
+	starterPairs       pairFilter
 	starters           [256][]starterTrigger
 	localPatBinds      [][]patBinding       // indexed by machine-local pattern index
 	localPatGlobal     []minirehs.PatternID // maps local pat idx -> global PatternID
@@ -3285,15 +3338,6 @@ func (b *Builder) compileStreaming(opts ...minirehs.Option) (*Program, error) {
 						cm.starterMask[b>>6] |= uint64(1) << (b & 63)
 						if canAcc1 {
 							cm.starterAccept1Mask[b>>6] |= uint64(1) << (b & 63)
-							// Single-byte matches accept every follower, including
-							// NUL. Only the last byte needs the separate mask.
-							for w := range cm.starterUnionNext[b] {
-								cm.starterUnionNext[b][w] = ^uint64(0)
-							}
-						} else {
-							for w := 0; w < 4; w++ {
-								cm.starterUnionNext[b][w] |= nextValid[w]
-							}
 						}
 						cm.starters[b] = append(cm.starters[b], starterTrigger{
 							gIdx:       gIdx,
@@ -3307,6 +3351,7 @@ func (b *Builder) compileStreaming(opts ...minirehs.Option) (*Program, error) {
 			}
 			cm.glushkovs = append(cm.glushkovs, gp)
 		}
+		cm.compileStarterPairs()
 		if !canStreamNatively {
 			break
 		}

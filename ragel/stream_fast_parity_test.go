@@ -116,7 +116,7 @@ func TestStarterPairParity(t *testing.T) {
 	}
 	defer p.Close()
 	cm := &p.machines[0]
-	if cm.starterAccept1Mask[0]&(1<<'!') == 0 || cm.starterUnionNext[':'][1]&(1<<('a'-64)) == 0 {
+	if cm.starterAccept1Mask[0]&(1<<'!') == 0 || !cm.mayStart(':', []byte(":a"), 0) {
 		t.Fatal("need both single and paired dormant starters")
 	}
 	q := p.PureGoView()
@@ -320,6 +320,39 @@ func TestSketchCommittedBoundaries(t *testing.T) {
 			}
 			if got.Slot(calls) != 1 || got.Stats != ref.Stats || !bytes.Equal(got.B64Bytes(), ref.B64Bytes()) || !bytes.Equal(got.NormBytes(), ref.NormBytes()) {
 				t.Fatalf("n=%d windows=%t callback or track mismatch", n, windows)
+			}
+		}
+	}
+}
+
+func TestStarterFilterAllPairs(t *testing.T) {
+	for _, distinct := range []int{1, 7, 8, 9, 64, 256} {
+		var m compiledMachine
+		for b := 0; b < distinct; b++ {
+			tr := starterTrigger{canAccept1: b == 0}
+			j := (17*b + 11) & 255
+			tr.nextValid[j>>6] |= uint64(1) << (j & 63)
+			m.starters[b] = append(m.starters[b], tr)
+			if tr.canAccept1 {
+				m.starterAccept1Mask[b>>6] |= uint64(1) << (b & 63)
+			} else if b%2 == 0 {
+				m.starters[b] = append(m.starters[b], starterTrigger{nextValid: [4]uint64{1}})
+			}
+		}
+		m.compileStarterPairs()
+		for b := range m.starters {
+			if m.mayStart(byte(b), []byte{byte(b)}, 0) != (b == 0) {
+				t.Fatalf("incorrect EOF filter at %d", b)
+			}
+			for next := range 256 {
+				var match bool
+				for _, tr := range m.starters[b] {
+					match = match || tr.canAccept1 || tr.nextValid[next>>6]&(uint64(1)<<(next&63)) != 0
+				}
+				got := m.mayStart(byte(b), []byte{byte(b), byte(next)}, 0)
+				if got != match && (match || distinct <= 8 || b < 7) {
+					t.Fatalf("rows=%d pair %02x %02x got %t want %t", distinct, b, next, got, match)
+				}
 			}
 		}
 	}

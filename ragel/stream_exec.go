@@ -1207,8 +1207,7 @@ func (tr *trackRuntime) livePrefix() bool {
 
 func (cm *compiledMachine) mayStart(b byte, data []byte, i int) bool {
 	if i+1 < len(data) {
-		next := data[i+1]
-		return cm.starterUnionNext[b][next>>6]&(uint64(1)<<(next&63)) != 0
+		return cm.starterPairs.first[b]&cm.starterPairs.second[data[i+1]] != 0
 	}
 	return cm.starterAccept1Mask[b>>6]&(uint64(1)<<(b&63)) != 0
 }

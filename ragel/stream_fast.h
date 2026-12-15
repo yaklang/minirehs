@@ -270,7 +270,7 @@ typedef struct {
     uint32_t adv_pool_len;
 
     uint64_t starter_accept1_mask[4];
-    uint64_t starter_union_next[256][4];
+    uint8_t starter_first[256], starter_second[256];
     uint32_t starter_start[256];
     uint32_t starter_end[256];
     ragel_c_starter *starter_flat;
@@ -656,7 +656,7 @@ int ragel_c_prog_set_chains(
     const uint16_t *entries, uint32_t entries_len,
     const ragel_c_advance_edge *advs, uint32_t advs_len
 );
-void ragel_c_prog_set_starters(ragel_c_prog *p, const uint64_t *mask4, const uint64_t *accept1_4, const uint64_t *union_next_1024);
+void ragel_c_prog_set_starters(ragel_c_prog *p, const uint64_t *accept1, const uint8_t *first, const uint8_t *second);
 int ragel_c_prog_set_starter_nfas(
     ragel_c_prog *p,
     const uint32_t *starter_start256, const uint32_t *starter_end256,

@@ -322,23 +322,11 @@ int ragel_c_prog_set_chains(
     return 0;
 }
 
-void ragel_c_prog_set_starters(ragel_c_prog *p, const uint64_t *mask4, const uint64_t *accept1_4, const uint64_t *union_next_1024) {
+void ragel_c_prog_set_starters(ragel_c_prog *p, const uint64_t *accept1, const uint8_t *first, const uint8_t *second) {
     if (!p) return;
-    // Encode the exact 1-or-2 byte prefilter once. Impossible
-    // starters have no followers, and single-byte starters accept
-    // every follower. Only the final byte needs its own bit test.
-    for (unsigned w = 0; w < 4; ++w)
-        p->starter_accept1_mask[w] = mask4[w] & accept1_4[w];
-    for (unsigned b = 0; b < 256; ++b) {
-        uint64_t *row = p->starter_union_next[b];
-        uint64_t bit = 1ULL << (b & 63);
-        if (!(mask4[b >> 6] & bit))
-            memset(row, 0, 4 * sizeof(*row));
-        else if (accept1_4[b >> 6] & bit)
-            memset(row, 0xff, 4 * sizeof(*row));
-        else
-            memcpy(row, union_next_1024 + 4 * b, 4 * sizeof(*row));
-    }
+    memcpy(p->starter_accept1_mask, accept1, sizeof(p->starter_accept1_mask));
+    memcpy(p->starter_first, first, sizeof(p->starter_first));
+    memcpy(p->starter_second, second, sizeof(p->starter_second));
 }
 
 int ragel_c_prog_set_starter_nfas(
@@ -2591,7 +2579,7 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
         int starter_hit;
         if (RAGEL_LIKELY(i + 1 < n)) {
             uint8_t bn = data[i + 1];
-            starter_hit = (prog->starter_union_next[b][bn >> 6] >> (bn & 63)) & 1u;
+            starter_hit = prog->starter_first[b] & prog->starter_second[bn];
         } else {
             starter_hit = (prog->starter_accept1_mask[b >> 6] >> (b & 63)) & 1u;
         }
@@ -2887,22 +2875,39 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
     return i;
 }
 
-int32_t ragel_scan_raw_fast(
-    const ragel_c_prog *restrict prog,
-    const uint8_t *restrict role_lut,
-    const uint8_t *restrict data,
-    ragel_c_cgo_scratch *restrict cgo,
-    ragel_c_track_fixed *restrict tf,
-    ragel_c_scratch_fixed *restrict sf,
-    int64_t *restrict roles48,
-    int32_t *restrict chain_i32,
-    uint16_t *restrict chain_u16,
-    uint8_t *restrict chain_u8,
-    uint8_t *restrict norm_buf,
+// Keep one copy of the source while giving each mode its own register
+// allocation, entry point and instruction-cache footprint. The dispatcher
+// can tail-call a kernel without reserving the largest mode's stack frame.
+#define SCAN_PARAMS \
+    const ragel_c_prog *restrict prog, \
+    const uint8_t *restrict role_lut, \
+    const uint8_t *restrict data, \
+    ragel_c_cgo_scratch *restrict cgo, \
+    ragel_c_track_fixed *restrict tf, \
+    ragel_c_scratch_fixed *restrict sf, \
+    int64_t *restrict roles48, \
+    int32_t *restrict chain_i32, \
+    uint16_t *restrict chain_u16, \
+    uint8_t *restrict chain_u8, \
+    uint8_t *restrict norm_buf, \
     int32_t *restrict norm_span
-) {
+#define SCAN_ARGS prog, role_lut, data, cgo, tf, sf, roles48, chain_i32, chain_u16, chain_u8, norm_buf, norm_span
+#define DEFINE_SCAN(mode) \
+    static RAGEL_NOINLINE int32_t scan_##mode(SCAN_PARAMS) { \
+        return ragel_scan_core(mode, SCAN_ARGS); \
+    }
+DEFINE_SCAN(STREAM_PAYLOAD)
+DEFINE_SCAN(STREAM_FULL)
+DEFINE_SCAN(STREAM_TRACK)
+DEFINE_SCAN(STREAM_GENERAL)
+DEFINE_SCAN(STREAM_LAYOUT)
+DEFINE_SCAN(STREAM_CONTENT)
+DEFINE_SCAN(STREAM_STRUCTURAL)
+#undef DEFINE_SCAN
+
+int32_t ragel_scan_raw_fast(SCAN_PARAMS) {
     const ragel_c_scan_state *st = &cgo->st;
-#define SCAN(mode) ragel_scan_core(mode, prog, role_lut, data, cgo, tf, sf, roles48, chain_i32, chain_u16, chain_u8, norm_buf, norm_span)
+#define SCAN(mode) scan_##mode(SCAN_ARGS)
     // Alternative decoders share a Go lexer. The committed range is
     // already in data, so they require neither native lexer nor queue.
     if (tf->lexer.limit && tf->field_lex.profile != RAGEL_FIELD_ALTERNATIVES)
@@ -2926,6 +2931,8 @@ int32_t ragel_scan_raw_fast(
     return SCAN(STREAM_GENERAL);
 #undef SCAN
 }
+#undef SCAN_ARGS
+#undef SCAN_PARAMS
 
 void ragel_scan_raw_batch8_fast(
     const ragel_c_prog *prog,
