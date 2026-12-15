@@ -4,6 +4,8 @@ import "testing"
 
 func TestTrackHasAnyFlag(t *testing.T) {
 	var sc Scratch
+	sc.decTrack.trackRuntime = new(trackRuntime)
+	sc.b64Track.trackRuntime = new(trackRuntime)
 	var empty *Scratch
 	ids := []FlagID{0, 63, 64, 64, 65, MaxFlags - 1, MaxFlags, ^FlagID(0)}
 	mask := BuildFlagMask(ids...)

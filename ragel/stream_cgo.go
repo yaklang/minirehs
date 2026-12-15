@@ -1379,7 +1379,7 @@ func (p *Program) runC99TrackBatch8Fast(bSc []*Scratch, bLV []scanLoopVars, decI
 		idx := decIdx[0]
 		sc := bSc[idx]
 		normView := sc.normBuf[:sc.Stats.NormLen]
-		bLV[idx].decTrackCur, _ = p.runC99TrackFast(normView, bLV[idx].decTrackCur, sc.Stats.NormLen, sc, &sc.decTrack)
+		bLV[idx].decTrackCur, _ = p.runC99TrackFast(normView, bLV[idx].decTrackCur, sc.Stats.NormLen, sc, sc.decTrack.trackRuntime)
 		return
 	}
 	var (
@@ -1395,7 +1395,7 @@ func (p *Program) runC99TrackBatch8Fast(bSc []*Scratch, bLV []scanLoopVars, decI
 	for k := 0; k < cnt; k++ {
 		idx := decIdx[k]
 		sc := bSc[idx]
-		tr := &sc.decTrack
+		tr := sc.decTrack.trackRuntime
 		cur := bLV[idx].decTrackCur
 		limit := sc.Stats.NormLen
 		prevCur[k] = cur
@@ -1442,7 +1442,7 @@ func (p *Program) runC99TrackBatch8Fast(bSc []*Scratch, bLV []scanLoopVars, decI
 			sc.decTrack.consumeSyntax(sc)
 		}
 		if newCur > prevCur[k] {
-			marshalTrackAutomatonOut(st, &sc.decTrack, preProdM[k])
+			marshalTrackAutomatonOut(st, sc.decTrack.trackRuntime, preProdM[k])
 			bLV[idx].decTrackCur = newCur
 		}
 	}

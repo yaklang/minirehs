@@ -1511,12 +1511,12 @@ func (sc *Scratch) trackPtr(tr TrackKind) *trackRuntime {
 		if !sc.Stats.HasDecoded {
 			return nil
 		}
-		return &sc.decTrack
+		return sc.decTrack.trackRuntime
 	case TrackBase64:
 		if sc.Stats.B64Len <= 0 {
 			return nil
 		}
-		return &sc.b64Track
+		return sc.b64Track.trackRuntime
 	default:
 		return &sc.rawTrack
 	}
@@ -1531,10 +1531,10 @@ func (sc *Scratch) HasFlag(f FlagID) bool {
 	if (sc.rawTrack.flags[w] & bit) != 0 {
 		return true
 	}
-	if sc.Stats.HasDecoded && (sc.decTrack.flags[w]&bit) != 0 {
+	if sc.Stats.HasDecoded && sc.decTrack.trackRuntime != nil && (sc.decTrack.flags[w]&bit) != 0 {
 		return true
 	}
-	if sc.Stats.B64Len > 0 && (sc.b64Track.flags[w]&bit) != 0 {
+	if sc.Stats.B64Len > 0 && sc.b64Track.trackRuntime != nil && (sc.b64Track.flags[w]&bit) != 0 {
 		return true
 	}
 	return false
@@ -1549,10 +1549,10 @@ func (sc *Scratch) HasUnfencedFlag(f FlagID) bool {
 	if (sc.rawTrack.unfFlags[w] & bit) != 0 {
 		return true
 	}
-	if sc.Stats.HasDecoded && (sc.decTrack.unfFlags[w]&bit) != 0 {
+	if sc.Stats.HasDecoded && sc.decTrack.trackRuntime != nil && (sc.decTrack.unfFlags[w]&bit) != 0 {
 		return true
 	}
-	if sc.Stats.B64Len > 0 && (sc.b64Track.unfFlags[w]&bit) != 0 {
+	if sc.Stats.B64Len > 0 && sc.b64Track.trackRuntime != nil && (sc.b64Track.unfFlags[w]&bit) != 0 {
 		return true
 	}
 	return false
@@ -1615,10 +1615,10 @@ func (sc *Scratch) Slot(s SlotID) int32 {
 		return 0
 	}
 	v := sc.rawTrack.slots[s]
-	if sc.Stats.HasDecoded && sc.decTrack.slots[s] > v {
+	if sc.Stats.HasDecoded && sc.decTrack.trackRuntime != nil && sc.decTrack.slots[s] > v {
 		v = sc.decTrack.slots[s]
 	}
-	if sc.Stats.B64Len > 0 && sc.b64Track.slots[s] > v {
+	if sc.Stats.B64Len > 0 && sc.b64Track.trackRuntime != nil && sc.b64Track.slots[s] > v {
 		v = sc.b64Track.slots[s]
 	}
 	return v
@@ -1640,10 +1640,10 @@ func (sc *Scratch) Reg(r RegID) int32 {
 		return 0
 	}
 	v := sc.rawTrack.regs[r]
-	if sc.Stats.HasDecoded && sc.decTrack.regs[r] > v {
+	if sc.Stats.HasDecoded && sc.decTrack.trackRuntime != nil && sc.decTrack.regs[r] > v {
 		v = sc.decTrack.regs[r]
 	}
-	if sc.Stats.B64Len > 0 && sc.b64Track.regs[r] > v {
+	if sc.Stats.B64Len > 0 && sc.b64Track.trackRuntime != nil && sc.b64Track.regs[r] > v {
 		v = sc.b64Track.regs[r]
 	}
 	return v

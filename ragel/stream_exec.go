@@ -156,7 +156,46 @@ func (tr *trackRuntime) clearPendingTrim() {
 	tr.pendingSuffixUnf = [PendingFlagWords]uint64{}
 }
 
-func (tr *trackRuntime) init(nc, ns int, p *Program) {
+// Region lanes only need a complete second or third automaton when
+// normalization actually produces a track, or its grammar is configured.
+// Factories belong to the lane for its lifetime and are never pooled.
+type derivedTrack struct {
+	*trackRuntime
+	dormant []TrackState
+}
+
+func (p *Program) newSubStates() []TrackState {
+	if len(p.subFactories) == 0 {
+		return nil
+	}
+	subs := make([]TrackState, len(p.subFactories))
+	for i, fn := range p.subFactories {
+		if fn != nil {
+			subs[i] = fn()
+		}
+	}
+	return subs
+}
+
+func (tr *derivedTrack) ensure(p *Program) {
+	if tr.trackRuntime == nil {
+		tr.trackRuntime = new(trackRuntime)
+		tr.init(p.numChains, p.totalStepSlots, p, tr.dormant)
+		tr.dormant = nil
+	}
+}
+
+func (tr *derivedTrack) start(p *Program, ctx ContextFlag, opts StreamOptions, lv *scanLoopVars) {
+	tr.ensure(p)
+	tr.positions.reset(opts.CollectChainPositions)
+	if opts.CollectDecodedLayout && lv.decLimit == lv.n && lv.n > 0 {
+		tr.layout.begin(opts.ExtendedLayout)
+	}
+	tr.reset(p.numChains, p.totalStepSlots, ctx, p, opts.SkipSubMachines)
+}
+
+func (tr *trackRuntime) init(nc, ns int, p *Program, subs []TrackState) {
+	tr.subs = subs
 	tr.prog = p
 	nHist := ns * stepHistSlots
 	if nHist > 0 || nc > 0 {
@@ -186,14 +225,6 @@ func (tr *trackRuntime) init(nc, ns int, p *Program) {
 	if p != nil {
 		if len(p.prodDFAs) > 0 {
 			tr.prodStates = make([]uint16, len(p.prodDFAs))
-		}
-		if len(p.subFactories) > 0 {
-			tr.subs = make([]TrackState, len(p.subFactories))
-			for i, fn := range p.subFactories {
-				if fn != nil {
-					tr.subs[i] = fn()
-				}
-			}
 		}
 	}
 }
@@ -2425,8 +2456,6 @@ func (p *Program) prepareScanStream(data []byte, initCtx ContextFlag, opts Strea
 	ns := p.totalStepSlots
 	sc.rawTrack.reset(nc, ns, initCtx, p, opts.SkipSubMachines)
 	sc.rawTrack.positions.reset(opts.CollectChainPositions)
-	sc.decTrack.positions.reset(opts.CollectChainPositions)
-	sc.b64Track.positions.reset(opts.CollectChainPositions)
 
 	decCap := opts.MaxDecodeBytes
 	if decCap <= 0 {
@@ -2436,15 +2465,6 @@ func (p *Program) prepareScanStream(data []byte, initCtx ContextFlag, opts Strea
 	if decLimit > decCap {
 		decLimit = decCap
 	}
-	if opts.CollectDecodedLayout && decLimit == n && n > 0 {
-		if opts.EnableInlineDecode {
-			sc.decTrack.layout.begin(opts.ExtendedLayout)
-		}
-		if opts.EnableBase64Peek {
-			sc.b64Track.layout.begin(opts.ExtendedLayout)
-		}
-	}
-
 	useC99 := p.hasC99Fast() && (forceC99 || n >= c99MinBytes) && n >= 1 && n <= 0x7fffffff
 	if opts.EnableInlineDecode {
 		// Each canonicalization step emits at most one byte per input byte.
@@ -2535,8 +2555,6 @@ func (p *Program) prepareScanStream(data []byte, initCtx ContextFlag, opts Strea
 
 func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx ContextFlag, opts StreamOptions, sc *Scratch, lv *scanLoopVars) {
 	n := lv.n
-	nc := p.numChains
-	ns := p.totalStepSlots
 	freq := &sc.rawFreq
 	roleLUT := opts.RoleLUT
 
@@ -2548,11 +2566,11 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 			sc.Stats.HasDecoded = true
 			sc.statsDirtyNorm = true
 			if !lv.decTrackReady {
-				sc.decTrack.reset(nc, ns, initCtx, p, opts.SkipSubMachines)
+				sc.decTrack.start(p, initCtx, opts, lv)
 				lv.decTrackReady = true
 			}
 			normView := sc.normBuf[:normOut]
-			lv.decTrackCur = p.stepTrackSlice(sc, &sc.decTrack, TrackDecoded, data, normView, lv.decTrackCur, normOut-decLookaheadLag)
+			lv.decTrackCur = p.stepTrackSlice(sc, sc.decTrack.trackRuntime, TrackDecoded, data, normView, lv.decTrackCur, normOut-decLookaheadLag)
 		}
 	}
 
@@ -2601,11 +2619,11 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 							sc.Stats.HasDecoded = true
 							sc.statsDirtyNorm = true
 							if !lv.decTrackReady {
-								sc.decTrack.reset(nc, ns, initCtx, p, opts.SkipSubMachines)
+								sc.decTrack.start(p, initCtx, opts, lv)
 								lv.decTrackReady = true
 							}
 							normView := sc.normBuf[:normOut]
-							lv.decTrackCur = p.stepTrackSlice(sc, &sc.decTrack, TrackDecoded, data, normView, lv.decTrackCur, normOut-decLookaheadLag)
+							lv.decTrackCur = p.stepTrackSlice(sc, sc.decTrack.trackRuntime, TrackDecoded, data, normView, lv.decTrackCur, normOut-decLookaheadLag)
 							i = newI - 1
 							continue
 						}
@@ -2904,11 +2922,11 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 					sc.Stats.HasDecoded = true
 					sc.statsDirtyNorm = true
 					if !lv.decTrackReady {
-						sc.decTrack.reset(nc, ns, initCtx, p, opts.SkipSubMachines)
+						sc.decTrack.start(p, initCtx, opts, lv)
 						lv.decTrackReady = true
 					}
 					normView := sc.normBuf[:normOut]
-					lv.decTrackCur = p.stepTrackSlice(sc, &sc.decTrack, TrackDecoded, data, normView, lv.decTrackCur, normOut-decLookaheadLag)
+					lv.decTrackCur = p.stepTrackSlice(sc, sc.decTrack.trackRuntime, TrackDecoded, data, normView, lv.decTrackCur, normOut-decLookaheadLag)
 				}
 			}
 		}
@@ -2972,7 +2990,7 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 				sc.decSketch.finish(&sc.Stats.NormSketch12)
 			}
 			if !lv.decTrackReady {
-				sc.decTrack.reset(nc, ns, initCtx, p, opts.SkipSubMachines)
+				sc.decTrack.start(p, initCtx, opts, lv)
 				lv.decTrackReady = true
 			}
 		}
@@ -2980,15 +2998,13 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 }
 
 func (p *Program) finishDecodedAndB64Stage(data []byte, initCtx ContextFlag, opts StreamOptions, sc *Scratch, lv *scanLoopVars) {
-	nc := p.numChains
-	ns := p.totalStepSlots
 	if opts.EnableInlineDecode && sc.Stats.HasDecoded {
 		normView := sc.normBuf[:sc.Stats.NormLen]
-		lv.decTrackCur = p.stepTrackSlice(sc, &sc.decTrack, TrackDecoded, data, normView, lv.decTrackCur, sc.Stats.NormLen)
+		lv.decTrackCur = p.stepTrackSlice(sc, sc.decTrack.trackRuntime, TrackDecoded, data, normView, lv.decTrackCur, sc.Stats.NormLen)
 		if sc.decTrack.lexer.limit != 0 {
 			sc.decTrack.grammar.finish(&sc.decTrack.lexer, uint64(len(normView)), lv.decLimit < lv.n)
 		}
-		p.finalizeTrackEOF(sc, &sc.decTrack, TrackDecoded, data, normView)
+		p.finalizeTrackEOF(sc, sc.decTrack.trackRuntime, TrackDecoded, data, normView)
 		if sc.decTrack.totalFenceToggles > 0 || (sc.decTrack.ctx&CtxCodeFenceMask) != 0 {
 			sc.Stats.HasFences = true
 		}
@@ -2998,7 +3014,7 @@ func (p *Program) finishDecodedAndB64Stage(data []byte, initCtx ContextFlag, opt
 	if opts.EnableBase64Peek {
 		allB64Fenced := sc.b64State.finish(data, lv.decLimit, &sc.b64Buf, &sc.Stats)
 		if sc.Stats.B64Len > 0 {
-			sc.b64Track.reset(nc, ns, 0, p, opts.SkipSubMachines)
+			sc.b64Track.start(p, 0, opts, lv)
 			if allB64Fenced {
 				sc.b64Track.ctx = CtxMarkdownFence
 			} else {
@@ -3010,12 +3026,12 @@ func (p *Program) finishDecodedAndB64Stage(data []byte, initCtx ContextFlag, opt
 				sc.b64Sketch.pushSlice(b64Slice)
 				sc.b64Sketch.finish(&sc.Stats.B64Sketch12)
 			}
-			p.stepTrackSlice(sc, &sc.b64Track, TrackBase64, data, b64Slice, 0, len(b64Slice))
+			p.stepTrackSlice(sc, sc.b64Track.trackRuntime, TrackBase64, data, b64Slice, 0, len(b64Slice))
 			if sc.b64Track.lexer.limit != 0 {
 				partial := lv.decLimit < lv.n || sc.b64State.bestCut || len(b64Slice) == len(sc.b64Buf)
 				sc.b64Track.grammar.finish(&sc.b64Track.lexer, uint64(len(b64Slice)), partial)
 			}
-			p.finalizeTrackEOF(sc, &sc.b64Track, TrackBase64, data, b64Slice)
+			p.finalizeTrackEOF(sc, sc.b64Track.trackRuntime, TrackBase64, data, b64Slice)
 		}
 	}
 
@@ -3113,8 +3129,12 @@ func (p *Program) scanStream(data []byte, initCtx ContextFlag, opts StreamOption
 			sc.clearLayouts()
 			sc.rawTrack.lexer.limit = 0
 			sc.rawTrack.positions.reset(false)
-			sc.decTrack.positions.reset(false)
-			sc.b64Track.positions.reset(false)
+			if sc.decTrack.trackRuntime != nil {
+				sc.decTrack.positions.reset(false)
+			}
+			if sc.b64Track.trackRuntime != nil {
+				sc.b64Track.positions.reset(false)
+			}
 		}
 		// Fallback gracefully if Program fell back to p.db
 		if p != nil && p.db != nil {

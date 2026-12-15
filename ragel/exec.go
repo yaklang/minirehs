@@ -43,8 +43,8 @@ type Scratch struct {
 	// Streaming state-machine tracks, inline multi-layer decoder, and online statistical accumulators:
 	Stats           StreamStats
 	rawTrack        trackRuntime
-	decTrack        trackRuntime
-	b64Track        trackRuntime
+	decTrack        derivedTrack
+	b64Track        derivedTrack
 	normBuf         []byte
 	normSpan        []int32
 	normRawFrom     []int32
@@ -109,10 +109,14 @@ func (p *Program) newScratch(regionLane bool) (*Scratch, error) {
 		UnfencedSpanFrom: make([]int32, nc),
 		UnfencedSpanTo:   make([]int32, nc),
 	}
-	sc.rawTrack.init(nc, ns, p)
-	sc.decTrack.init(nc, ns, p)
-	sc.b64Track.init(nc, ns, p)
+	sc.rawTrack.init(nc, ns, p, p.newSubStates())
+	// Keep user factories in the same lane and call order, even if the
+	// corresponding transform is never taken.
+	sc.decTrack.dormant = p.newSubStates()
+	sc.b64Track.dormant = p.newSubStates()
 	if !regionLane {
+		sc.decTrack.ensure(p)
+		sc.b64Track.ensure(p)
 		ensureStreamDecodeBufs(sc, DefaultMaxDecodeBytes, false)
 		sc.initDecodeQueues()
 	}
