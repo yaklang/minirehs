@@ -902,6 +902,7 @@ func trackArenaPtrs(tr *trackRuntime) (chainI32 *C.int32_t, chainU16 *C.uint16_t
 }
 
 func marshalTrackAutomatonIn(st *C.ragel_c_scan_state, tr *trackRuntime) uint64 {
+	st.sync_lexer = boolToU8(tr.lexer.limit != 0 && tr.grammar.reduce != nil)
 	st.num_runners = C.uint8_t(len(tr.runners))
 	if len(tr.runners) != 0 {
 		dst := (*[c99RunnerCapacity]glushkovRunner)(unsafe.Pointer(&st.runners))
@@ -1089,7 +1090,7 @@ func (p *Program) marshalC99RawIn(sc *Scratch, startI int, opts StreamOptions, l
 	st.scan_limit = C.int32_t(lv.n)
 	// Preserve callback interleaving across tracks for user reducers.
 	// The former field queue yielded after 125 committed raw bytes.
-	const callbackBatch = C.RAGEL_FIELD_BATCH - 3
+	const callbackBatch = C.RAGEL_REDUCE_BYTES - 3
 	if tr.fieldLex.profile != 0 && int(tr.lexer.limit)-startI >= callbackBatch && tr.grammar.reduce != nil &&
 		(tr.fieldLex.profile == alternativeProfile || tr.fieldLex.mode == FieldIdentity) {
 		st.scan_limit = C.int32_t(min(lv.n, startI+callbackBatch))

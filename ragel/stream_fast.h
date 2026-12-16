@@ -466,6 +466,7 @@ typedef struct {
     int32_t dec_track_cursor;
 
     uint8_t  track_only;
+    uint8_t  sync_lexer;
     uint8_t  collect_morph;
     uint8_t  has_role_lut;
     uint8_t  need_quote_bracket;
@@ -591,8 +592,12 @@ typedef struct {
     uint16_t hint, unit;
 } ragel_c_syntax_token;
 
-#define RAGEL_SYNTAX_BATCH 32
-#define RAGEL_FIELD_BATCH 128
+// Keep the original cross-track yield schedule whenever a callback
+// can observe the interleaving. Only internal lexer work uses wider queues.
+#define RAGEL_REDUCE_TOKENS 32
+#define RAGEL_REDUCE_BYTES 128
+#define RAGEL_SYNTAX_BATCH 128
+#define RAGEL_FIELD_BATCH 512
 
 // Per-track byte offsets and cumulative digit counts.
 typedef struct {

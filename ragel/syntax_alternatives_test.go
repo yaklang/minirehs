@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -52,8 +53,19 @@ func verifyAlternate(t testing.TB, actual, expected FieldView) {
 	}
 	if mode != FieldIdentity {
 		a, b := actual.Mapping, expected.Mapping
-		if a == nil || a.Summary != actual.Summary || a.Encoding != mode || a.ErrorAt != b.ErrorAt || a.Changes != b.Changes || a.Mapped != b.Mapped || a.MapLimited != b.MapLimited || !reflect.DeepEqual(a.edits[:a.count], b.edits[:b.count]) {
+		if a == nil || a.Summary != actual.Summary || a.Encoding != mode || a.ErrorAt != b.ErrorAt || a.Changes != b.Changes || a.Mapped != b.Mapped || a.MapLimited != b.MapLimited || a.count != b.count {
 			t.Fatal("mapping", mode)
+		}
+		n := min(MaxSyntaxEdits, a.EditRuns())
+		if !slices.Equal(a.edits[:n], b.edits[:n]) {
+			t.Fatal("inline edits", mode)
+		}
+		for i, left := 0, a.EditRuns()-n; left > 0; i, left = i+1, left-MaxSyntaxEdits {
+			x, y := a.extra[i], b.extra[i]
+			n := min(left, MaxSyntaxEdits)
+			if x.delta != y.delta || !slices.Equal(x.runs[:n], y.runs[:n]) {
+				t.Fatal("mapping page", mode, i)
+			}
 		}
 		actual.Mapping, expected.Mapping = nil, nil
 	}
@@ -823,6 +835,68 @@ func TestFieldGramsPublishedOnDemand(t *testing.T) {
 					}
 				}
 				readers.Wait()
+			}
+		}
+	}
+}
+
+// The internal lexer can use a longer burst than the externally observable
+// reducer. Compare their complete observations across several drain points.
+func TestInternalSyntaxBatchParity(t *testing.T) {
+	p := syntaxProgram(t)
+	defer p.Close()
+	wide, err := p.NewScratch()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wide.Close()
+	callback, err := p.NewScratch()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer callback.Close()
+	opts := StreamOptions{EnableInlineDecode: true, EnableBase64Peek: true, CollectMorphology: true, EnableSketch12: true, MaxDecodeBytes: 16384}
+	o := alternateTestOptions()
+	o.FieldAlternatives = 0
+	o.FieldProfile, o.FieldGrams = true, true
+	o.MaxBytes, o.MaxTokens, o.MaxFieldEdits = 16384, 16384, MaxFieldEditRuns
+	for _, tc := range []struct {
+		field FieldEncoding
+		raw   []byte
+	}{
+		{FieldIdentity, bytes.Repeat([]byte("a.x + 3; "), 600)},
+		{FieldPercent, percentRuns(513)},
+		{FieldForm, bytes.Repeat([]byte("blue+sky%20a%41"), 200)},
+		{FieldJSONString, bytes.Repeat([]byte("blue\\uD83D\\uDC26!\\n"), 180)},
+		{FieldHTMLReferences, bytes.Repeat([]byte("sky&amp;moon&#65;"), 140)},
+		{FieldPercentBase64, bytes.Repeat([]byte("Ymx1ZXNkYXlz"), 300)},
+		{FieldDoublePercent, bytes.Repeat([]byte("%2541 sky%2521"), 250)},
+	} {
+		o.Field = tc.field
+		for _, n := range []int{len(tc.raw), 509, 510, 511, 512, 513, 124, 125, 126, 1} {
+			raw := tc.raw[:n:n]
+			if err = wide.SetSyntax(o); err != nil {
+				t.Fatal(err)
+			}
+			if err = callback.SetSyntaxReducer(o, alternateTestReduce); err != nil {
+				t.Fatal(err)
+			}
+			for _, sc := range []*Scratch{wide, callback} {
+				if _, err = p.ScanStream(raw, 0, opts, sc); err != nil {
+					t.Fatal(err)
+				}
+			}
+			a, ok := wide.FieldView(tc.field)
+			b, ref := callback.FieldView(tc.field)
+			if !ok || !ref || wide.Stats != callback.Stats {
+				t.Fatalf("field=%d n=%d summary mismatch", tc.field, n)
+			}
+			b.Reduction = nil
+			verifyAlternate(t, a, b)
+			for k := TrackRaw; k <= TrackBase64; k++ {
+				if !reflect.DeepEqual(wide.TrackSyntax(k), callback.TrackSyntax(k)) || !reflect.DeepEqual(wide.TrackSequence(k), callback.TrackSequence(k)) {
+					t.Fatalf("field=%d n=%d track=%d mismatch", tc.field, n, k)
+				}
 			}
 		}
 	}

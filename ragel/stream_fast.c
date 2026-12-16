@@ -2743,7 +2743,11 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
     uint8_t b64_class = 0;
     if (!track_only && enable_b64) b64_class = ragel_b64_skip_class(st);
 
+    unsigned token_max = 0, field_max = 0;
     if (mode == STREAM_STRUCTURAL) {
+        token_max = (st->sync_lexer ? RAGEL_REDUCE_TOKENS : RAGEL_SYNTAX_BATCH) -
+                    (tf->field_lex.mode ? 6u : 2u);
+        field_max = (st->sync_lexer ? RAGEL_REDUCE_BYTES : RAGEL_FIELD_BATCH) - 4u;
         cgo->token_count = 0;
         cgo->field_count = 0;
         cgo->syntax_yield = 0;
@@ -2753,8 +2757,7 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
         // events in order and resumes with exactly the same lexer state.
         // A single committed input byte may complete one UTF-8 scalar.
         if (mode == STREAM_STRUCTURAL &&
-            (cgo->token_count > RAGEL_SYNTAX_BATCH - (tf->field_lex.mode ? 6u : 2u) ||
-             cgo->field_count > RAGEL_FIELD_BATCH - 4u)) {
+            (cgo->token_count > token_max || cgo->field_count > field_max)) {
             cgo->syntax_yield = 1;
             break;
         }
