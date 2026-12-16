@@ -133,7 +133,7 @@ static inline void ragel_morph_events(
     uint32_t r2 = raw_bits(vandq_u8(vceqq_u8(b, vld1q_u8(d - 2)),
         vceqq_u8(vorrq_u8(b, vdupq_n_u8(1)), vdupq_n_u8('/'))));
     uint32_t r3 = raw_bits(vceqq_u8(b, vld1q_u8(d - 3)));
-    int high_bytes = vmaxvq_u8(b) >= 128;
+    uint32_t high_bytes = raw_bits(vcltq_s8(vreinterpretq_s8_u8(b), vdupq_n_s8(0)));
 #else
     __m256i b = _mm256_loadu_si256((const __m256i *)d);
     __m256i low = _mm256_and_si256(b, _mm256_set1_epi8(15));
@@ -149,7 +149,7 @@ static inline void ragel_morph_events(
     uint32_t r2 = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(b, _mm256_loadu_si256((const __m256i *)(d-2))));
     r2 &= (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_or_si256(b, _mm256_set1_epi8(1)), _mm256_set1_epi8('/')));
     uint32_t r3 = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(b, _mm256_loadu_si256((const __m256i *)(d-3))));
-    int high_bytes = _mm256_movemask_epi8(b);
+    uint32_t high_bytes = (uint32_t)_mm256_movemask_epi8(b);
 #endif
 
     uint32_t alpha = lower | upper;
@@ -171,18 +171,19 @@ static inline void ragel_morph_events(
         ragel_morph_bracket_quote(st, ragel_morph_lut[c], c);
     }
     st->prev_case = (lower >> (width - 1)) | ((upper >> (width - 1)) << 1);
-    // The UTF-8 DFA has a self-loop on ASCII only at a character
-    // boundary or in its terminal error state.
-    if (RAGEL_UNLIKELY(high_bytes || (st->utf8_state != 0 && st->utf8_state != 12))) {
+    // Count ASCII runs even after a malformed byte made the UTF-8
+    // error permanent. Avoid a branch for every byte of a binary block.
+    for (uint32_t bits = high_bytes; bits; bits &= bits - 1) {
+        int32_t at = pos + __builtin_ctz(bits);
+        int32_t run = at - st->ascii_start;
+        if (run > st->longest_ascii) st->longest_ascii = run;
+        st->ascii_start = at + 1;
+    }
+    // An ASCII byte can invalidate a multibyte sequence from the last block.
+    if (st->utf8_state != 12 && (high_bytes || st->utf8_state != 0)) {
         for (int j = 0; j < width; ++j) {
-            uint8_t c = d[j];
-            if (c >= 0x80) {
-                int32_t run = pos + j - st->ascii_start;
-                if (run > st->longest_ascii) st->longest_ascii = run;
-                st->ascii_start = pos + j + 1;
-            }
-            if (st->utf8_state != 12)
-                st->utf8_state = ragel_utf8_trans[st->utf8_state + ragel_utf8_class[c]];
+            st->utf8_state = ragel_utf8_trans[st->utf8_state + ragel_utf8_class[d[j]]];
+            if (st->utf8_state == 12) break;
         }
     }
 }

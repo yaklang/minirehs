@@ -2,9 +2,12 @@ package ragel
 
 import (
 	"bytes"
+	"encoding/base64"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 // Exercise all post-fork byte classes, including continuations that cannot
@@ -431,6 +434,105 @@ func TestQuarterSketchAcrossYields(t *testing.T) {
 			}
 			if incremental != scalar {
 				t.Fatalf("mismatch at split %d count %d", split, scalar.cnt)
+			}
+		}
+	}
+}
+
+// A silent span can end at a decoder yield, at an AC output, at the first
+// byte of a dormant runner, at a line break or at the final one-byte match.
+func TestDerivedTrackSilentSpan(t *testing.T) {
+	type event struct {
+		track                              TrackKind
+		kind, start, end, rawStart, rawEnd int
+	}
+	var log []event
+	record := func(kind int) ActionFunc {
+		return func(c *ActionCtx) {
+			log = append(log, event{c.Track(), kind, c.MatchStart(), c.MatchEnd(), c.RawStart(), c.RawEnd()})
+		}
+	}
+	b := NewBuilder()
+	b.OnMatch(b.Lit("resume"), record(1))
+	b.OnLinePrefixAfterBreak(true, record(2), "label:")
+	b.OnMatch(b.Re(`[!?][xy]?`, 0), record(3))
+	b.OnMatch(b.Re(`[:;][a-z][0-9]?`, 0), record(4))
+	p, err := b.Compile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	q := p.PureGoView()
+	got, ref := newContentScratch(t, p), newContentScratch(t, q)
+	opts := StreamOptions{EnableInlineDecode: true, EnableBase64Peek: true, EnableSketch12: true}
+	seen := [3][5]bool{}
+	check := func(data []byte) {
+		t.Helper()
+		log = nil
+		ctx, err := p.ScanStream(data, 0, opts, got)
+		if err != nil {
+			t.Fatal(err)
+		}
+		actual := log
+		log = nil
+		want, err := q.ScanStream(data, 0, opts, ref)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ctx != want || !slices.Equal(actual, log) || got.Stats != ref.Stats ||
+			!bytes.Equal(got.B64Bytes(), ref.B64Bytes()) || !bytes.Equal(got.NormBytes(), ref.NormBytes()) {
+			t.Fatalf("length %d: track or callback mismatch %v want %v", len(data), actual, log)
+		}
+		for _, e := range log {
+			seen[e.track][e.kind] = true
+		}
+	}
+	for _, n := range []int{0, 1, 15, 16, 31, 32, 127, 255, 256, 511, 1023, 1024, 1025, 1407, 1408, 2048, 4096} {
+		pad := strings.Repeat("j", n)
+		check([]byte("%20" + pad + "%72esume%0alabel: text ;a1 !y " + pad + "%3f"))
+		check([]byte("%20" + pad + "!" + pad + "%72esume?"))
+		if n < 256 {
+			msg := []byte("blue " + pad + " resume\nlabel: text ;a1 !y ?")
+			check([]byte(base64.StdEncoding.EncodeToString(msg)))
+		}
+	}
+	for _, track := range []TrackKind{TrackDecoded, TrackBase64} {
+		for kind := 1; kind <= 4; kind++ {
+			if !seen[track][kind] {
+				t.Fatalf("missing callback %d on track %d", kind, track)
+			}
+		}
+	}
+}
+
+// A leading byte can end a vector block. A malformed continuation must
+// invalidate UTF-8 without stopping the independent ASCII run counter.
+func TestMorphUTF8BlockBoundaries(t *testing.T) {
+	b := NewBuilder()
+	b.RuleFlag(b.Flag("word"), b.Lit("mark"))
+	p, err := b.Compile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	q := p.PureGoView()
+	got, ref := newContentScratch(t, p), newContentScratch(t, q)
+	opts := contentOptions()
+	opts.ContentMinBytes = 0
+	for _, n := range []int{0, 14, 15, 16, 29, 30, 31, 32, 253, 254, 255, 256} {
+		for _, edge := range []string{"🦊", "é", "\xc2", "\xe2\x82", "\xf0\x9f\x90", "\xff\x80\x81"} {
+			raw := []byte(strings.Repeat("x", n) + edge + strings.Repeat("a", 256) + "甲" + strings.Repeat("r", 317) + "乙")
+			for _, windows := range []bool{false, true} {
+				opts.EnableSyntaxWindow = windows
+				if _, err := p.ScanStream(raw, 0, opts, got); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := q.ScanStream(raw, 0, opts, ref); err != nil {
+					t.Fatal(err)
+				}
+				if got.Stats != ref.Stats || got.Stats.ValidUTF8 != utf8.Valid(raw) {
+					t.Fatalf("prefix %d edge %x windows %v: stats differ", n, edge, windows)
+				}
 			}
 		}
 	}

@@ -2791,6 +2791,22 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
             }
         }
 #endif
+        // A decoded track with no live products, runners or pending trim
+        // only advances AC until the first event. Leave that byte and the
+        // last byte (which uses the one-byte starter mask) to normal dispatch.
+        if (mode == STREAM_TRACK && !active_prod && !trie_live &&
+            !st->num_runners && !st->has_pending_trim) {
+            uint32_t stop = any_sol ? BYTE_LINE : 0;
+            int32_t end = scan_limit < n ? scan_limit : n - 1;
+            for (; i < end; ++i) {
+                uint32_t info = props[data[i]];
+                if (info & (stop | prog->starter_second[data[i + 1]])) break;
+                uint16_t next = ac_t16[((uint32_t)ac_state << ac_shift) | (uint8_t)(info >> BYTE_AC_SHIFT)];
+                if (next & 0x8000u) break;
+                ac_state = next;
+            }
+            if (i == scan_limit) break;
+        }
         uint8_t b = data[i];
 
         uint32_t info = props[b];
