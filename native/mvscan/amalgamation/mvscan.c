@@ -221,6 +221,9 @@ typedef struct {
     /* Vermicelli 加速 */
     int      hasStartByteMask;
     uint8_t  startByteMask[256];
+#ifdef MVS_NEON
+    uint8_t  startBits[16]; /* bit hi of entry lo for ASCII (hi << 4) | lo */
+#endif
 
     /* ---- DFA 转换 (小规模 NFA 的确定性化). 当 hasDFA=1 时用 dfa_run 替代 nfa_run. ---- */
     int      hasDFA;     /* 0 absent, 1 canonical blob4, 2 legacy blob3 (NFA fallback) */
@@ -228,6 +231,30 @@ typedef struct {
     int32_t *dfaNext;    /* [nstates*256] 转移表: next[state*256 + byte] (-1=死) */
     uint8_t *dfaAccept;  /* [nstates] 接受状态标记 */
 } mvs_nfa;
+
+/* Stop on every non-ASCII byte. Only the rune decoder may advance
+ * across it. No load straddles the end of a record, even in a batch. */
+static inline size_t mvs_next_start_scalar(const mvs_nfa *a, const uint8_t *data, size_t i, size_t len) {
+    while (i < len && data[i] < 128 && !a->startByteMask[data[i]]) i++;
+    return i;
+}
+
+static inline size_t mvs_next_start(const mvs_nfa *a, const uint8_t *data, size_t i, size_t len) {
+#ifdef MVS_NEON
+    if (len - i >= 16 && data[i] < 128 && !a->startByteMask[data[i]]) {
+        uint8x16_t bits = vld1q_u8(a->startBits);
+        do {
+            uint8x16_t b = vld1q_u8(data + i);
+            uint8x16_t columns = vqtbl1q_u8(bits, vandq_u8(b, vdupq_n_u8(15)));
+            uint8x16_t rows = vshlq_u8(vdupq_n_u8(1), vreinterpretq_s8_u8(vshrq_n_u8(b, 4)));
+            uint8x16_t hit = vandq_u8(columns, rows);
+            if (vmaxvq_u8(vorrq_u8(hit, vandq_u8(b, vdupq_n_u8(128))))) break;
+            i += 16;
+        } while (len - i >= 16);
+    }
+#endif
+    return mvs_next_start_scalar(a, data, i, len);
+}
 
 static inline void sparse_follow_or(const mvs_nfa *a, int p, uint64_t *cand) {
     for (uint32_t k = a->followOff[p]; k < a->followOff[p+1]; k++)
@@ -419,6 +446,7 @@ static inline size_t mvs_rune_start(const uint8_t *data, size_t len, size_t off)
 
 /* 标量孪生: nfa_run_scalar. */
 #define NFA_RUN_NAME nfa_run_scalar
+#define NEXT_START mvs_next_start_scalar
 #define ROW_COPY row_copy_s
 #define ROW_OR row_or_s
 #define ROW_AND row_and_s
@@ -427,7 +455,7 @@ static inline size_t mvs_rune_start(const uint8_t *data, size_t len, size_t off)
  * mvscan_run.inc - 位并行 Glushkov 递推体 (被 mvscan.c 以不同 ROW_* 宏 #include 两次).
  *
  * 生成两份逻辑同源的实现: 标量孪生 (nfa_run_scalar) 与 SIMD 档 (nfa_run_simd), 二者仅
- * 字向量 OR/AND/COPY 的实现不同 (其余 rune 解码 / 接受收集 / 提前停判据完全一致), 由 nfa_run
+ * 字向量 OR/AND/COPY 和空闲段跳过实现不同 (其余 rune 解码 / 接受收集 / 提前停判据完全一致), 由 nfa_run
  * 按 nword 与架构分发. 差分测试逐位对照两者 (mvscan_db_*_scalar vs 默认分发), 必恒等.
  *
  * 不要单独编译本文件; 它依赖包含处的 mvs_nfa / mvs_decode_rune / symbol_of / mvs_ctz64
@@ -534,9 +562,7 @@ static int NFA_RUN_NAME(const mvs_nfa *a, const uint8_t *data, size_t len, int m
         if (anyActive == 0 && a->hasStartByteMask) {
             /* 从当前 i 向前找第一个 startByteMask[data[j]] != 0 的 j.
              * 非 ASCII 字节 (>=0x80) 不跳过 (startByteMask 仅覆盖 ASCII). */
-            size_t j = i;
-            while (j < len && data[j] < 0x80 && !a->startByteMask[data[j]]) j++;
-            if (j > i) i = j;
+            i = NEXT_START(a, data, i, len);
         }
     }
 
@@ -546,6 +572,7 @@ done:
     return found;
 }
 /* <<< end inlined mvscan_run.inc (copy 1) <<< */
+#undef NEXT_START
 #undef NFA_RUN_NAME
 #undef ROW_COPY
 #undef ROW_OR
@@ -554,6 +581,7 @@ done:
 /* SIMD 档: nfa_run_simd (仅在有 SSE2/NEON 时生成). */
 #if defined(MVS_SSE2) || defined(MVS_NEON)
 #define NFA_RUN_NAME nfa_run_simd
+#define NEXT_START mvs_next_start
 #define ROW_COPY row_copy_v
 #define ROW_OR row_or_v
 #define ROW_AND row_and_v
@@ -562,7 +590,7 @@ done:
  * mvscan_run.inc - 位并行 Glushkov 递推体 (被 mvscan.c 以不同 ROW_* 宏 #include 两次).
  *
  * 生成两份逻辑同源的实现: 标量孪生 (nfa_run_scalar) 与 SIMD 档 (nfa_run_simd), 二者仅
- * 字向量 OR/AND/COPY 的实现不同 (其余 rune 解码 / 接受收集 / 提前停判据完全一致), 由 nfa_run
+ * 字向量 OR/AND/COPY 和空闲段跳过实现不同 (其余 rune 解码 / 接受收集 / 提前停判据完全一致), 由 nfa_run
  * 按 nword 与架构分发. 差分测试逐位对照两者 (mvscan_db_*_scalar vs 默认分发), 必恒等.
  *
  * 不要单独编译本文件; 它依赖包含处的 mvs_nfa / mvs_decode_rune / symbol_of / mvs_ctz64
@@ -669,9 +697,7 @@ static int NFA_RUN_NAME(const mvs_nfa *a, const uint8_t *data, size_t len, int m
         if (anyActive == 0 && a->hasStartByteMask) {
             /* 从当前 i 向前找第一个 startByteMask[data[j]] != 0 的 j.
              * 非 ASCII 字节 (>=0x80) 不跳过 (startByteMask 仅覆盖 ASCII). */
-            size_t j = i;
-            while (j < len && data[j] < 0x80 && !a->startByteMask[data[j]]) j++;
-            if (j > i) i = j;
+            i = NEXT_START(a, data, i, len);
         }
     }
 
@@ -681,6 +707,7 @@ done:
     return found;
 }
 /* <<< end inlined mvscan_run.inc (copy 2) <<< */
+#undef NEXT_START
 #undef NFA_RUN_NAME
 #undef ROW_COPY
 #undef ROW_OR
@@ -1005,14 +1032,13 @@ static int dfa_run(const mvs_nfa *a, const uint8_t *data, size_t len) {
     if (a->hasDFA != 1) return -1;
     const int32_t *next = a->dfaNext;
     const uint8_t *acc = a->dfaAccept;
-    /* 快速检查: 是否纯 ASCII? 若有非 ASCII 字节, 回退 NFA. */
-    for (size_t i = 0; i < len; i++) {
-        if (data[i] >= 0x80) return -1; /* 非 ASCII: 回退 NFA */
-    }
-    /* 纯 ASCII: DFA 快速扫描 (每字节一次查表). */
+    /* Eligibility excludes assertions and end anchors. An accepting
+     * ASCII prefix is conclusive even if the suffix contains UTF-8.
+     * Otherwise fall back to the full NFA on the first high byte. */
     int32_t state = 0;
     for (size_t i = 0; i < len; i++) {
         uint8_t b = data[i];
+        if (b >= 0x80) return -1;
         state = next[state * 256 + b];
         if (state < 0) {
             /* This transition already injected first. State 0 is the empty
@@ -1038,30 +1064,29 @@ static inline int mvs_byte_in_class_c(uint8_t c, int32_t cls) {
 /* mvs_nec_check: 必要条件预过滤. 返回 0 = 绝不可能命中, 可跳过 NFA 扫描.
  * 在 C 内核中执行, 与 NFA 同侧, 无跨界开销. 对不匹配记录省去整段 NFA 位递推. */
 static inline int mvs_nec_check(const mvs_nfa *a, const uint8_t *data, size_t len) {
-    /* 连续序列约束 */
+    int need = a->necRequiredByte >= 0 ? a->necRequiredCount : 0;
+    const uint8_t target = (uint8_t)a->necRequiredByte;
     if (a->necMinRunLen > 0) {
-        int maxRun = 0, curRun = 0;
+        int run = 0;
         for (size_t i = 0; i < len; i++) {
-            if (mvs_byte_in_class_c(data[i], a->necRunClass)) {
-                curRun++;
-                if (curRun > maxRun) maxRun = curRun;
-            } else {
-                curRun = 0;
+            const uint8_t b = data[i];
+            if (need > 0 && b == target) need--;
+            run = mvs_byte_in_class_c(b, a->necRunClass) ? run + 1 : 0;
+            if (run >= a->necMinRunLen) {
+                /* The run is proven. Only count outstanding bytes. */
+                data += i + 1;
+                len -= i + 1;
+                goto count_remaining;
             }
         }
-        if (maxRun < a->necMinRunLen) return 0;
+        return 0;
     }
-    /* 稀有字节计数约束 */
-    if (a->necRequiredByte >= 0 && a->necRequiredCount > 0) {
-        int cnt = 0;
-        uint8_t target = (uint8_t)a->necRequiredByte;
+count_remaining:
+    if (need > 0) {
         for (size_t i = 0; i < len; i++) {
-            if (data[i] == target) {
-                cnt++;
-                if (cnt >= a->necRequiredCount) break;
-            }
+            if (data[i] == target && --need == 0) return 1;
         }
-        if (cnt < a->necRequiredCount) return 0;
+        return 0;
     }
     return 1; /* 可能命中, 需跑 NFA */
 }
@@ -1954,6 +1979,11 @@ static int parse_unit(const uint8_t *blob, size_t blobLen, size_t off, size_t un
             }
             if (overlap) { out->startByteMask[b] = 1; anyStart = 1; }
         }
+#ifdef MVS_NEON
+        memset(out->startBits, 0, sizeof(out->startBits));
+        for (int b = 0; b < 128; b++)
+            out->startBits[b & 15] |= (uint8_t)(out->startByteMask[b] << (b >> 4));
+#endif
         out->hasStartByteMask = anyStart ? 1 : 0;
     }
 
@@ -2167,19 +2197,7 @@ MVSCAN_API int32_t mvscan_db_merged_scan(const mvscan_db *db,
     if (db->mergedUnit < 0 || db->mergedUnit >= db->nUnits) return 0;
     /* Rose-lite 必要条件预检: 数据不含任何能开始匹配的字节 => 跳过整段扫描. */
     mvs_nfa *mu = &db->units[db->mergedUnit];
-    if (mu->hasStartByteMask) {
-        int anyStart = 0;
-        int hasNonASCII = 0;
-        for (size_t i = 0; i < len; i++) {
-            uint8_t b = data[i];
-            if (b < 0x80) {
-                if (mu->startByteMask[b]) { anyStart = 1; break; }
-            } else {
-                hasNonASCII = 1; break; /* 非 ASCII: 无法用 startByteMask 判定, 不跳过 */
-            }
-        }
-        if (!anyStart && !hasNonASCII) return 0;
-    }
+    if (mu->hasStartByteMask && mvs_next_start(mu, data, 0, len) == len) return 0;
     int32_t total = 0;
     int status = nfa_run(mu, data, len, 1, seen, seenLen, out, cap, &total);
     if (status < 0) return status;
@@ -2229,19 +2247,7 @@ MVSCAN_API int32_t mvscan_db_merged_scan_batch(const mvscan_db *db,
         size_t rlen = off1 - off0;
         const uint8_t *rdata = data + off0;
         /* Rose-lite skip */
-        if (mu->hasStartByteMask) {
-            int anyStart = 0;
-            int hasNonASCII = 0;
-            for (size_t i = 0; i < rlen; i++) {
-                uint8_t b = rdata[i];
-                if (b < 0x80) {
-                    if (mu->startByteMask[b]) { anyStart = 1; break; }
-                } else {
-                    hasNonASCII = 1; break;
-                }
-            }
-            if (!anyStart && !hasNonASCII) continue;
-        }
+        if (mu->hasStartByteMask && mvs_next_start(mu, rdata, 0, rlen) == rlen) continue;
         /* 重置 seen */
         memset(seen, 0, (size_t)db->npat);
         int32_t recTotal = 0;
@@ -2411,18 +2417,7 @@ MVSCAN_API int32_t mvscan_db_combined_scan(const mvscan_db *db,
     if (db->mergedUnit >= 0 && db->mergedUnit < db->nUnits) {
         mu = &db->units[db->mergedUnit];
         /* Rose-lite skip */
-        if (mu->hasStartByteMask) {
-            int anyStart = 0, hasNonASCII = 0;
-            for (size_t i = 0; i < len; i++) {
-                uint8_t b = data[i];
-                if (b < 0x80) { if (mu->startByteMask[b]) { anyStart = 1; break; } }
-                else { hasNonASCII = 1; break; }
-            }
-            if (!anyStart && !hasNonASCII) {
-                /* merged 不会命中, 只跑 assert */
-                mu = NULL;
-            }
-        }
+        if (mu->hasStartByteMask && mvs_next_start(mu, data, 0, len) == len) mu = NULL;
     }
 
     /* 如果没有 merged 也没有 assert, 直接返回 */
@@ -2537,15 +2532,7 @@ MVSCAN_API int32_t mvscan_db_combined_scan(const mvscan_db *db,
                 }
             }
             mergedDormant = (anyActive == 0);
-            /* Vermicelli skip for merged */
-            if (anyActive == 0 && mu->hasStartByteMask) {
-                size_t j = i + 1;
-                while (j < len && data[j] < 0x80 && !mu->startByteMask[data[j]]) j++;
-                if (j > ni) {
-                    /* 跳过 — 但仍需推进 assert NFA */
-                    /* 简化: 不跳, 逐字节走 (assert NFA 需要每字节) */
-                }
-            }
+            /* The assertion lanes still need every boundary. */
         }
 
         /* ---- assert NFA 递推 (每个单字 NFA) ---- */
@@ -2755,11 +2742,8 @@ MVSCAN_API int32_t mvscan_db_dfa_scan_batch(const mvscan_db *db,
         if (u < 0 || u >= db->nUnits) continue;
         mvs_nfa *a = &db->units[u];
         if (!a->hasDFA) continue;
-        int r = dfa_run(a, data, len);
-        if (r < 0) {
-            /* 非 ASCII 回退 NFA */
-            r = nfa_run_dispatch(a, data, len, 0, NULL, 0, NULL, 0, NULL, 0);
-        }
+        /* Dispatch already tries the DFA once before the NFA fallback. */
+        int r = nfa_run_dispatch(a, data, len, 0, NULL, 0, NULL, 0, NULL, 0);
         if (r < 0) return r;
         if (r == 1) {
             if (total < cap) out[total] = idx;
@@ -3861,7 +3845,9 @@ static int32_t tr_scan(const mvscan_db *db, const mrehs_pf *pf, const uint8_t *d
                 return -2; /* use original large-unit workspace */
             switch (r->route) {
             case TR_WINDOW: {
-                int32_t lo = tr_low(end, r->width), hi = tr_high(end, r->width, len);
+                /* Keep decoded runes intact on both sides of the window. */
+                int32_t lo = tr_rune_edge(&in, tr_low(end, r->width), 0);
+                int32_t hi = tr_rune_edge(&in, tr_high(end, r->width, len), 1);
                 int rc = mvscan_db_nfa_exists(db, idx, data + lo, (size_t)(hi - lo));
                 if (rc < 0)
                     return -2;
@@ -3875,8 +3861,8 @@ static int32_t tr_scan(const mvscan_db *db, const mrehs_pf *pf, const uint8_t *d
                 if (fresh)
                     batch[nb++] = idx;
                 if (r->chain > 0 && r->clamp) {
-                    s->lo = tr_rune_edge(&in, s->chainLo, 0);
-                    s->hi = tr_rune_edge(&in, s->chainHi, 1);
+                    s->lo = s->chainLo;
+                    s->hi = s->chainHi;
                     s->done = 1;
                 } else
                     tr_union(&s->lo, &s->hi, tr_low(end, r->head), tr_high(end, r->tail, len));
@@ -3918,7 +3904,9 @@ static int32_t tr_scan(const mvscan_db *db, const mrehs_pf *pf, const uint8_t *d
     for (int32_t j = 0; j < nb; j++) {
         int32_t idx = batch[j];
         const tr_state *s = &state[idx];
-        int rc = mvscan_db_nfa_exists(db, idx, data + s->lo, (size_t)(s->hi - s->lo));
+        /* Align after union, for both ordinary literals and ordered chains. */
+        int32_t lo = tr_rune_edge(&in, s->lo, 0), hi = tr_rune_edge(&in, s->hi, 1);
+        int rc = mvscan_db_nfa_exists(db, idx, data + lo, (size_t)(hi - lo));
         if (rc)
             out[no++] = (tr_event){idx, rc < 0 ? TR_ERROR : TR_HIT, rc, 0};
     }

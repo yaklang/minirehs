@@ -4,6 +4,14 @@
 #include <stdint.h>
 #include <stddef.h>
 
+#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(__AARCH64EB__)
+#define RAGEL_RAW_WIDTH 16
+#elif defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && defined(RAGEL_ENABLE_AVX2_RAW)
+#define RAGEL_RAW_WIDTH 32
+#else
+#define RAGEL_RAW_WIDTH 0
+#endif
+
 #define RAGEL_DEAD_DFA_STATE 0xFFFFU
 #define RAGEL_MAX_PRODS 64
 #define RAGEL_MAX_FLAGS 1024
@@ -16,6 +24,13 @@
 #define RAGEL_STEP_HIST_SLOTS 4
 #define RAGEL_DIRTY_CHAIN_WORDS 4
 #define RAGEL_MAX_RUNNERS 128
+// The C fast path may yield before committing any byte. Go owns the
+// complete runner set, up to RAGEL_MAX_RUNNERS. The AC plan needs a
+// seven-bit upper bound with a distinct overflow value.
+#define RAGEL_INLINE_RUNNERS 16
+#if RAGEL_INLINE_RUNNERS > 126 || RAGEL_INLINE_RUNNERS > RAGEL_MAX_RUNNERS
+#error Invalid inline runner capacity
+#endif
 #define RAGEL_DEC_STAGE_CAP 2048
 #define RAGEL_DEC_LOOKAHEAD_LAG 384
 
@@ -237,11 +252,13 @@ typedef struct {
     uint8_t  any_trie_enabled;
     uint8_t  any_sol_trie;
     uint8_t  ac_alpha_map[256];
+    uint8_t  raw_starts[16], raw_qb[16], raw_dense, vector_stats;
+    uint8_t  raw_first_lo[16], raw_first_hi[16], raw_next_lo[16], raw_next_hi[16];
     uint16_t *ac_trans16;
     uint32_t *ac_trans32;
     uint32_t *ac_out_start;
     uint32_t *ac_out_end;
-    uint8_t  *ac_state_pure;
+    uint8_t  *ac_plan; // low bit: pure, remaining bits: saturated runner bound
     uint32_t ac_num_states;
     ragel_c_ac_out *ac_out_flat;
     uint32_t ac_out_flat_len;
@@ -270,7 +287,8 @@ typedef struct {
     uint32_t adv_pool_len;
 
     uint64_t starter_accept1_mask[4];
-    uint64_t starter_union_next[256][4];
+    uint32_t byte_props[256];
+    uint8_t starter_second[256];
     uint32_t starter_start[256];
     uint32_t starter_end[256];
     ragel_c_starter *starter_flat;
@@ -284,6 +302,15 @@ typedef struct {
     ragel_c_trie sol_indent;
     ragel_c_prod prods[RAGEL_MAX_PRODS];
 } ragel_c_prog;
+
+typedef struct {
+    int32_t cnt;
+    uint8_t b0, b1;
+    uint64_t g3;
+    float acc[12];
+} ragel_c_sketch;
+
+void ragel_sketch_block(ragel_c_sketch *s, const uint8_t *src, unsigned len);
 
 // 3-Layer Pipelined Inline Multi-Layer Transducer State (lazily initialized on fork)
 typedef struct {
@@ -317,11 +344,7 @@ typedef struct {
     int32_t  norm_stride;   /* words per endpoint table supplied by Go */
 
     // Decoded 12-d sketch accumulator
-    int32_t  dec_sk_cnt;
-    uint8_t  dec_sk_b0;
-    uint8_t  dec_sk_b1;
-    uint64_t dec_sk_g3;
-    float    dec_sk_acc[12];
+    ragel_c_sketch sketch;
 
     uint8_t  json_string;
     // Stage-0 / Stage-1 / Stage-2 lazy pipeline state (only initialized when forked transitions 0 -> 1)
@@ -387,15 +410,27 @@ typedef struct {
     int32_t  q1_tail;
     int32_t  q2_head;
     int32_t  q2_tail;
-    uint8_t  q1_data[RAGEL_DEC_STAGE_CAP];
-    int32_t  q1_rf[RAGEL_DEC_STAGE_CAP];
-    int32_t  q1_rt[RAGEL_DEC_STAGE_CAP];
-    uint8_t  q2_data[RAGEL_DEC_STAGE_CAP];
-    int32_t  q2_rf[RAGEL_DEC_STAGE_CAP];
-    int32_t  q2_rt[RAGEL_DEC_STAGE_CAP];
+    int32_t stage_cap;
+    int32_t stage_bytes;  // byte offset from norm_buf to q1 data
+    int32_t stage_words;  // int32 offset from norm_raw_to to q1 endpoints
     uint32_t content_enabled;
     uint32_t norm_freq[256];
 } ragel_c_sd_state;
+
+// Pointers last one native call only. The two output arrays have
+// disjoint tails reserved for stage 1 and 2. Go owns both allocations.
+typedef struct {
+    uint8_t *q1_data, *q2_data;
+    int32_t *q1_rf, *q1_rt, *q2_rf, *q2_rt;
+} ragel_sd_buffers;
+
+static inline ragel_sd_buffers ragel_sd_views(const ragel_c_sd_state *sd,
+                                              uint8_t *bytes, int32_t *to) {
+    int32_t n = sd->stage_cap;
+    uint8_t *b = bytes + sd->stage_bytes;
+    int32_t *p = to + sd->stage_words;
+    return (ragel_sd_buffers){b, b+n, p, p+n, p+2*n, p+3*n};
+}
 
 enum { RAGEL_SD_LOOKAHEAD = 1080 };
 
@@ -407,11 +442,13 @@ static inline int32_t sd_update_tag_age(int32_t cur_age, uint8_t out_b) {
 
 // The caller has ruled out decoder leads and reserved queue capacity.
 // Keep the raw interval even when this byte needs only case folding.
-static inline void ragel_sd_plain_byte(ragel_c_sd_state *sd, uint8_t lower, int32_t i) {
+static inline void ragel_sd_plain_byte(ragel_c_sd_state *sd, uint8_t *bytes,
+                                      int32_t *to, uint8_t lower, int32_t i) {
+    ragel_sd_buffers q = ragel_sd_views(sd, bytes, to);
     int32_t pos = sd->q1_tail++;
-    sd->q1_data[pos] = lower;
-    sd->q1_rf[pos] = i;
-    sd->q1_rt[pos] = i + 1;
+    q.q1_data[pos] = lower;
+    q.q1_rf[pos] = i;
+    q.q1_rt[pos] = i + 1;
     sd->s0_next_idx = i + 1;
     sd->s0_in_css_hex = 0;
     sd->s0_tag_age = sd_update_tag_age(sd->s0_tag_age, lower);
@@ -429,10 +466,12 @@ typedef struct {
     int32_t dec_track_cursor;
 
     uint8_t  track_only;
+    uint8_t  sync_lexer;
     uint8_t  collect_morph;
     uint8_t  has_role_lut;
     uint8_t  need_quote_bracket;
     uint8_t  enable_sketch12;
+    uint8_t  defer_raw_sketch;
     uint8_t  enable_b64;
     uint8_t  enable_inline_decode;
     uint8_t  num_runners;
@@ -483,11 +522,7 @@ typedef struct {
     double  max_win_entropy;
 
     // 12-d raw sketch
-    int32_t  sk_cnt;
-    uint8_t  sk_b0;
-    uint8_t  sk_b1;
-    uint64_t sk_g3;
-    float    sk_acc[12];
+    ragel_c_sketch sketch;
 
     // Base64 / JWT tracker
     int32_t b64_jwt_pos;
@@ -524,6 +559,8 @@ typedef struct {
     uint8_t  in_line_indent;
     uint64_t active_prod_mask;
     uint16_t prod_states[RAGEL_MAX_PRODS];
+    // Only one track per lane executes in native code at a time.
+    ragel_c_runner runners[RAGEL_INLINE_RUNNERS];
 } ragel_c_scan_state;
 
 typedef struct {
@@ -555,8 +592,12 @@ typedef struct {
     uint16_t hint, unit;
 } ragel_c_syntax_token;
 
-#define RAGEL_SYNTAX_BATCH 32
-#define RAGEL_FIELD_BATCH 128
+// Keep the original cross-track yield schedule whenever a callback
+// can observe the interleaving. Only internal lexer work uses wider queues.
+#define RAGEL_REDUCE_TOKENS 32
+#define RAGEL_REDUCE_BYTES 128
+#define RAGEL_SYNTAX_BATCH 128
+#define RAGEL_FIELD_BATCH 512
 
 // Per-track byte offsets and cumulative digit counts.
 typedef struct {
@@ -573,7 +614,6 @@ typedef struct {
     uint64_t       pend_exact_unf[RAGEL_PENDING_WORDS];
     uint64_t       pend_suffix_flags[RAGEL_PENDING_WORDS];
     uint64_t       pend_suffix_unf[RAGEL_PENDING_WORDS];
-    ragel_c_runner runner_buf[RAGEL_MAX_RUNNERS];
     int32_t        slots[RAGEL_MAX_SLOTS];
     int32_t        regs[RAGEL_MAX_REGS];
     uint16_t       cat_hits[RAGEL_MAX_CATEGORIES];
@@ -616,22 +656,31 @@ typedef struct {
     uint64_t init[8];
 } ragel_c_starter_evt;
 
+// A deferred raw sketch is available only with the syntax lexer off.
+// Each batch copies the committed keys back to the accepting Go lane
+// before this storage can be used for a different track.
+#define RAGEL_RAW_SKETCH_KEYS 126
+typedef union {
+    ragel_c_syntax_token tokens[RAGEL_SYNTAX_BATCH];
+    uint32_t raw_keys[RAGEL_RAW_SKETCH_KEYS];
+} ragel_c_events;
+
 // Per-Scratch CGO state (ptrdata == 0)
 typedef struct {
     ragel_c_scan_state  st;
     ragel_c_sd_state    sd;
     int64_t             roles48[48];
-    ragel_c_runner      scratch_runners[RAGEL_MAX_RUNNERS];
-    ragel_c_starter_evt scratch_evts[RAGEL_MAX_STARTER_EVENTS];
-    ragel_c_syntax_token tokens[RAGEL_SYNTAX_BATCH];
+    ragel_c_events      events;
     uint32_t token_count;
-    uint32_t field_count;
+    uint16_t field_count;
+    uint8_t syntax_yield;
     uint8_t field_bytes[RAGEL_FIELD_BATCH];
 } ragel_c_cgo_scratch;
 
 int ragel_c_init_tables(const uint64_t *syntax_table);
 void ragel_sd_add_letter_range(uint32_t lo, uint32_t hi, uint32_t stride);
 void ragel_c_set_win24_lut(double log2_24, const double *clog2c25);
+int32_t ragel_raw_prefix(const ragel_c_prog*, const uint8_t*, int32_t, ragel_c_scan_state*);
 ragel_c_prog *ragel_c_prog_alloc(void);
 void ragel_c_prog_free(ragel_c_prog *p);
 
@@ -655,7 +704,7 @@ int ragel_c_prog_set_chains(
     const uint16_t *entries, uint32_t entries_len,
     const ragel_c_advance_edge *advs, uint32_t advs_len
 );
-void ragel_c_prog_set_starters(ragel_c_prog *p, const uint64_t *mask4, const uint64_t *accept1_4, const uint64_t *union_next_1024);
+void ragel_c_prog_set_starters(ragel_c_prog *p, const uint64_t *accept1, const uint8_t *first, const uint8_t *second);
 int ragel_c_prog_set_starter_nfas(
     ragel_c_prog *p,
     const uint32_t *starter_start256, const uint32_t *starter_end256,

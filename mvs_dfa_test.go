@@ -298,3 +298,35 @@ func TestDFAOldCacheRefreshOnce(t *testing.T) {
 		t.Fatal("cache versions", err)
 	}
 }
+
+func TestDFABatchMixedByteBoundaries(t *testing.T) {
+	patterns := []Pattern{{ID: 0, Expr: `[ab][cd]`}, {ID: 1, Expr: `[ab]{2}`}}
+	db, err := Compile(patterns, WithBackend(BackendMVS), WithReportLocation(false), WithLogger(silentLogger{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	k := db.(*database).imageMVS().kernel
+	var sc scratch
+	for _, suffix := range []string{"雪", "\xff", "\x80", "\xc2\x80"} {
+		for _, pos := range []int{0, 1, 15, 16, 31, 32, 127, 128, 1024} {
+			for _, text := range []string{"ac%saa", "aa%s", "%sbc", "a%sc", "%s", "ac%s"} {
+				raw := []byte(strings.Repeat("x", pos) + fmt.Sprintf(text, suffix))
+				got := k.dfaScanBatch([]int32{0, 1}, raw, &sc)
+				var want []int32
+				for i, p := range patterns {
+					yes := regexp.MustCompile(p.Expr).Match(raw)
+					if k.nfaExists(i, raw) != yes {
+						t.Fatalf("single %x / %d", raw, i)
+					}
+					if yes {
+						want = append(want, int32(i))
+					}
+				}
+				if len(got) != len(want) || len(want) != 0 && !reflect.DeepEqual(got, want) {
+					t.Fatalf("batch %x got %v want %v", raw, got, want)
+				}
+			}
+		}
+	}
+}

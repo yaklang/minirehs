@@ -3,7 +3,10 @@ package ragel
 import (
 	"bytes"
 	"reflect"
+	"runtime"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"unsafe"
 )
@@ -50,8 +53,19 @@ func verifyAlternate(t testing.TB, actual, expected FieldView) {
 	}
 	if mode != FieldIdentity {
 		a, b := actual.Mapping, expected.Mapping
-		if a == nil || a.Summary != actual.Summary || a.Encoding != mode || a.ErrorAt != b.ErrorAt || a.Changes != b.Changes || a.Mapped != b.Mapped || a.MapLimited != b.MapLimited || !reflect.DeepEqual(a.edits[:a.count], b.edits[:b.count]) {
+		if a == nil || a.Summary != actual.Summary || a.Encoding != mode || a.ErrorAt != b.ErrorAt || a.Changes != b.Changes || a.Mapped != b.Mapped || a.MapLimited != b.MapLimited || a.count != b.count {
 			t.Fatal("mapping", mode)
+		}
+		n := min(MaxSyntaxEdits, a.EditRuns())
+		if !slices.Equal(a.edits[:n], b.edits[:n]) {
+			t.Fatal("inline edits", mode)
+		}
+		for i, left := 0, a.EditRuns()-n; left > 0; i, left = i+1, left-MaxSyntaxEdits {
+			x, y := a.extra[i], b.extra[i]
+			n := min(left, MaxSyntaxEdits)
+			if x.delta != y.delta || !slices.Equal(x.runs[:n], y.runs[:n]) {
+				t.Fatal("mapping page", mode, i)
+			}
 		}
 		actual.Mapping, expected.Mapping = nil, nil
 	}
@@ -624,4 +638,266 @@ func FuzzAlternativeViews(f *testing.F) {
 			verifyAlternate(t, got, want)
 		}
 	})
+}
+
+// Exercise both a batch handoff and subsequent scalar resumptions. "AS"
+// forces a Go action, including immediately after an event queue flush.
+func TestCommittedSyntaxRanges(t *testing.T) {
+	p := syntaxProgram(t)
+	defer p.Close()
+	ref := p.PureGoView()
+	var inputs [8][]byte
+	var batch [8]*Scratch
+	var roles [256]uint8
+	opts := StreamOptions{CollectMorphology: true, RoleLUT: &roles, EnableSyntaxWindow: true,
+		EnableSketch12: true, EnableInlineDecode: true, EnableBase64Peek: true}
+	limits := [...]int{124, 125, 126, 250, 251, 1024, 1039, 4096}
+	for i, n := range limits {
+		inputs[i] = []byte(strings.Repeat("x", n-2) + "AS%20x+" + strings.Repeat("a,b:(x)%20AS&#x2345;", 128))
+		sc, err := p.NewScratch()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sc.Close()
+		batch[i] = sc
+	}
+	want, err := ref.NewScratch()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer want.Close()
+	for _, alt := range []bool{true, false, true} {
+		var plans [8]SyntaxOptions
+		for i, n := range limits {
+			o := alternateTestOptions()
+			o.MaxBytes, o.FieldGrams, o.Field = n, true, FieldEncoding(i%7)
+			if alt {
+				o.SuffixStart = min(n-1, 125)
+			} else {
+				o.FieldAlternatives = 0
+			}
+			plans[i] = o
+			if err := batch[i].SetSyntax(o); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := p.ScanStreamBatch(inputs[:], 0, opts, batch[:]); err != nil {
+			t.Fatal(err)
+		}
+		for i, sc := range batch {
+			if err := want.SetSyntax(plans[i]); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := ref.ScanStream(inputs[i], 0, opts, want); err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(sc.Stats, want.Stats) || !bytes.Equal(sc.NormBytes(), want.NormBytes()) ||
+				!reflect.DeepEqual(sc.TrackSyntax(TrackDecoded), want.TrackSyntax(TrackDecoded)) ||
+				sc.TrackSlot(TrackRaw, 0) != want.TrackSlot(TrackRaw, 0) {
+				t.Fatalf("scan changed in lane %d, alternatives=%t", i, alt)
+			}
+			for mode := FieldIdentity; mode <= FieldHTMLReferences; mode++ {
+				if !alt && mode != plans[i].Field {
+					continue
+				}
+				x, ok := sc.FieldView(mode)
+				y, valid := want.FieldView(mode)
+				if !ok || !valid {
+					t.Fatal("missing view", i, mode)
+				}
+				verifyAlternate(t, x, y)
+				if alt {
+					x, start, ok := sc.SuffixView(mode)
+					y, offset, valid := want.SuffixView(mode)
+					if !ok || !valid || start != offset {
+						t.Fatal("missing suffix", i, mode)
+					}
+					verifyAlternate(t, x, y)
+				}
+			}
+		}
+	}
+}
+
+func BenchmarkAlternativeBatch(b *testing.B) {
+	p := syntaxProgram(b)
+	defer p.Close()
+	var batch [8]*Scratch
+	var inputs [8][]byte
+	for i := range batch {
+		sc, err := p.NewScratch()
+		if err != nil {
+			b.Fatal(err)
+		}
+		defer sc.Close()
+		if err := sc.SetSyntax(SyntaxOptions{Languages: SyntaxAll, FieldAlternatives: AllFieldEncodings, FieldGrams: true}); err != nil {
+			b.Fatal(err)
+		}
+		batch[i] = sc
+		inputs[i] = bytes.Repeat([]byte("blue sky and sun"), 64)
+	}
+	opts := StreamOptions{EnableSketch12: true, EnableInlineDecode: true, CollectMorphology: true}
+	run := func() {
+		if err := p.ScanStreamBatch(inputs[:], 0, opts, batch[:]); err != nil {
+			b.Fatal(err)
+		}
+	}
+	run()
+	b.SetBytes(int64(len(inputs) * len(inputs[0])))
+	b.ReportAllocs()
+	b.ResetTimer()
+	before := runtime.NumCgoCall()
+	for i := 0; i < b.N; i++ {
+		run()
+	}
+	b.StopTimer()
+	b.ReportMetric(float64(runtime.NumCgoCall()-before)/float64(b.N), "cgo/batch")
+}
+
+func TestFieldGramSnapshotOwnership(t *testing.T) {
+	o := alternateTestOptions()
+	o.FieldGrams = true
+	s, err := NewSyntaxState(o, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, data := range []string{"unchanged", "a%20b", "a%2520b+tail", "unchanged"} {
+		s.Reset()
+		s.Push([]byte(data))
+		s.Finish()
+		// Write before requesting the sibling. A delayed copy from the
+		// already published gram buffer would silently copy the mutation.
+		first, second := FieldIdentity, FieldForm
+		if data == "a%20b" {
+			first = FieldPercent
+		}
+		a, ok := s.FieldView(first)
+		if !ok || a.Grams == nil {
+			t.Fatal("missing first view")
+		}
+		*a.Grams = FieldGrams{}
+		v, ok := s.FieldView(second)
+		if !ok || v.Grams == nil || *v.Grams == (FieldGrams{}) {
+			t.Fatal("modified sibling", data)
+		}
+		want := alternateReference(t, []byte(data), o, second)
+		if *v.Grams != *want.Grams {
+			t.Fatal("stale or shared grams", data)
+		}
+	}
+}
+
+func TestFieldGramsPublishedOnDemand(t *testing.T) {
+	for _, declared := range []FieldEncoding{FieldIdentity, FieldForm, FieldPercent, FieldJSONString} {
+		o := alternateTestOptions()
+		o.Field, o.FieldGrams = declared, true
+		s, err := NewSyntaxState(o, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.Push([]byte("unmodified"))
+		s.Finish()
+		// An unchanged non-declared lane has not allocated a separate
+		// bank yet. Merely finishing the scan must not publish it.
+		if s.alternatives.lanes[FieldHTMLReferences].profile.grams != nil {
+			t.Fatal("premature gram allocation")
+		}
+		for _, text := range []string{"unmodified", "a%20b", "a%2", "%2520+b", "again"} {
+			var expected [FieldHTMLReferences + 1]FieldGrams
+			for i := range expected {
+				expected[i] = *alternateReference(t, []byte(text), o, FieldEncoding(i)).Grams
+			}
+			for shift := range expected {
+				s.Reset()
+				s.Push([]byte(text))
+				s.Finish()
+				check := func(mode FieldEncoding) {
+					v, ok := s.FieldView(mode)
+					if !ok || v.Grams == nil || *v.Grams != expected[mode] {
+						t.Errorf("declared %d input %q mode %d lost its original grams", declared, text, mode)
+						return
+					}
+					v.Grams[0] ^= uint64(1) << mode
+					w, _ := s.FieldView(mode)
+					if w.Grams != v.Grams || w.Grams[0] != expected[mode][0]^(uint64(1)<<mode) {
+						t.Errorf("mode %d changed buffer", mode)
+					}
+				}
+				check(FieldEncoding(shift))
+				var readers sync.WaitGroup
+				for i := range expected {
+					if i != shift {
+						readers.Add(1)
+						go func() {
+							defer readers.Done()
+							check(FieldEncoding(i))
+						}()
+					}
+				}
+				readers.Wait()
+			}
+		}
+	}
+}
+
+// The internal lexer can use a longer burst than the externally observable
+// reducer. Compare their complete observations across several drain points.
+func TestInternalSyntaxBatchParity(t *testing.T) {
+	p := syntaxProgram(t)
+	defer p.Close()
+	wide, err := p.NewScratch()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wide.Close()
+	callback, err := p.NewScratch()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer callback.Close()
+	opts := StreamOptions{EnableInlineDecode: true, EnableBase64Peek: true, CollectMorphology: true, EnableSketch12: true, MaxDecodeBytes: 16384}
+	o := alternateTestOptions()
+	o.FieldAlternatives = 0
+	o.FieldProfile, o.FieldGrams = true, true
+	o.MaxBytes, o.MaxTokens, o.MaxFieldEdits = 16384, 16384, MaxFieldEditRuns
+	for _, tc := range []struct {
+		field FieldEncoding
+		raw   []byte
+	}{
+		{FieldIdentity, bytes.Repeat([]byte("a.x + 3; "), 600)},
+		{FieldPercent, percentRuns(513)},
+		{FieldForm, bytes.Repeat([]byte("blue+sky%20a%41"), 200)},
+		{FieldJSONString, bytes.Repeat([]byte("blue\\uD83D\\uDC26!\\n"), 180)},
+		{FieldHTMLReferences, bytes.Repeat([]byte("sky&amp;moon&#65;"), 140)},
+		{FieldPercentBase64, bytes.Repeat([]byte("Ymx1ZXNkYXlz"), 300)},
+		{FieldDoublePercent, bytes.Repeat([]byte("%2541 sky%2521"), 250)},
+	} {
+		o.Field = tc.field
+		for _, n := range []int{len(tc.raw), 509, 510, 511, 512, 513, 124, 125, 126, 1} {
+			raw := tc.raw[:n:n]
+			if err = wide.SetSyntax(o); err != nil {
+				t.Fatal(err)
+			}
+			if err = callback.SetSyntaxReducer(o, alternateTestReduce); err != nil {
+				t.Fatal(err)
+			}
+			for _, sc := range []*Scratch{wide, callback} {
+				if _, err = p.ScanStream(raw, 0, opts, sc); err != nil {
+					t.Fatal(err)
+				}
+			}
+			a, ok := wide.FieldView(tc.field)
+			b, ref := callback.FieldView(tc.field)
+			if !ok || !ref || wide.Stats != callback.Stats {
+				t.Fatalf("field=%d n=%d summary mismatch", tc.field, n)
+			}
+			b.Reduction = nil
+			verifyAlternate(t, a, b)
+			for k := TrackRaw; k <= TrackBase64; k++ {
+				if !reflect.DeepEqual(wide.TrackSyntax(k), callback.TrackSyntax(k)) || !reflect.DeepEqual(wide.TrackSequence(k), callback.TrackSequence(k)) {
+					t.Fatalf("field=%d n=%d track=%d mismatch", tc.field, n, k)
+				}
+			}
+		}
+	}
 }

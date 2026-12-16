@@ -1,6 +1,9 @@
 package ragel
 
-import "math/bits"
+import (
+	"math/bits"
+	"sync"
+)
 
 // FieldSet selects independent decoders with one bit per FieldEncoding.
 // Use 1<<FieldPercent | 1<<FieldForm to request two views. The original
@@ -10,7 +13,7 @@ type FieldSet uint8
 const AllFieldEncodings FieldSet = (1 << (FieldHTMLReferences + 1)) - 2
 
 // alternativeProfile matches RAGEL_FIELD_ALTERNATIVES. In this mode the
-// C kernel returns committed raw bytes instead of batching syntax tokens.
+// C kernel reports the committed range instead of batching syntax tokens.
 // The same lexer in Go handles the raw and all requested interpretations.
 const alternativeProfile = 2
 
@@ -84,7 +87,7 @@ func (s *SyntaxState) FieldView(mode FieldEncoding) (FieldView, bool) {
 	if state != nil {
 		profile = &state.out
 		if state.collectGrams {
-			grams = &state.grams.out
+			grams = s.gramView(state, mode)
 		}
 	}
 	return FieldView{
@@ -123,8 +126,54 @@ type fieldAlternatives struct {
 	// Active or failed Form and DoublePercent lanes that have so far
 	// emitted exactly the same stream and edits as Percent.
 	sharedPercent FieldSet
-	raw           fieldProfileState
-	lanes         [FieldHTMLReferences + 1]*fieldAlternative
+	// Original-prefix statistics are needed only until every possible
+	// fork has occurred. Zero also disables reuse for partial scans.
+	reusePending           FieldSet
+	rawGrams, percentGrams gramGroup
+	raw                    fieldProfileState
+	lanes                  [FieldHTMLReferences + 1]*fieldAlternative
+}
+
+// There are two possible shared streams, the original and a decoded
+// percent prefix. A group owns exactly one unexposed copy until its last
+// reader. No backing array handed to a caller can be a source afterwards.
+type gramGroup struct {
+	mu      sync.Mutex
+	owner   *fieldProfileState
+	pending FieldSet // unpublished siblings other than the owner
+}
+
+func (s *SyntaxState) gramView(p *fieldProfileState, mode FieldEncoding) *FieldGrams {
+	g := p.group
+	if g == nil {
+		return &p.grams.out
+	}
+	// Multiple readers may inspect a finished observer concurrently.
+	g.mu.Lock()
+	if g.pending&(1<<mode) != 0 {
+		p.copyGrams(g.owner)
+		g.pending &^= 1 << mode
+	} else if g.owner == p && g.pending != 0 {
+		// The owner is requested first. Move the unmodified copy to
+		// one pending sibling before publishing a writable pointer.
+		next := FieldEncoding(bits.TrailingZeros8(uint8(g.pending)))
+		q := s.profile
+		if next != s.opts.Field {
+			q = &s.alternatives.lanes[next].profile
+		}
+		q.copyGrams(p)
+		g.owner = q
+		g.pending &= g.pending - 1
+	}
+	g.mu.Unlock()
+	return &p.grams.out
+}
+
+func (p *fieldProfileState) copyGrams(src *fieldProfileState) {
+	if p.grams == nil {
+		p.grams = new(fieldGramState)
+	}
+	p.grams.out = src.grams.out
 }
 
 // Keep one definition of a decoder's first distinguishing byte. In
@@ -162,7 +211,8 @@ func (s *SyntaxState) prepareAlternatives() {
 	a := s.alternatives
 	a.enabledMask = s.opts.FieldAlternatives &^ (1 << s.opts.Field)
 	a.pendingMask, a.activeMask, a.failedMask = a.enabledMask, 0, 0
-	a.sharedPercent = 0
+	a.sharedPercent, a.reusePending = 0, 0
+	a.rawGrams.pending, a.percentGrams.pending = 0, 0
 	if s.opts.SuffixStart != 0 {
 		a.resetSuffix(s.opts)
 	}
@@ -261,12 +311,42 @@ func (s *SyntaxState) splitPercent(b byte, declared *fieldLexer) {
 	f.fork(mode, parser, profile)
 }
 
+func (s *SyntaxState) rawProfile() *fieldProfileState {
+	if s.opts.Field != FieldIdentity && s.opts.FieldAlternatives != 0 {
+		return &s.alternatives.raw
+	}
+	return s.profile
+}
+
+// At the last native commit the byte set covers the complete field.
+// Exclude only decoders that cannot possibly fork in that final span.
+// The table is derived from startsField, including unconditional Base64.
+var fieldTriggerBits = func() (m [FieldHTMLReferences + 1][4]uint64) {
+	for b, modes := range fieldTriggers {
+		for ; modes != 0; modes &= modes - 1 {
+			m[bits.TrailingZeros8(uint8(modes))][b>>6] |= uint64(1) << (b & 63)
+		}
+	}
+	return
+}()
+
+func (s *SyntaxState) finalFieldSpan(seen [4]uint64) {
+	a := s.alternatives
+	for mask := a.reusePending; mask != 0; mask &= mask - 1 {
+		i := bits.TrailingZeros8(uint8(mask))
+		m := &fieldTriggerBits[i]
+		if m[0]&seen[0]|m[1]&seen[1]|m[2]&seen[2]|m[3]&seen[3] == 0 {
+			a.reusePending &^= 1 << i
+		}
+	}
+	if a.reusePending == 0 {
+		s.rawProfile().reuseRaw = true
+	}
+}
+
 func (s *SyntaxState) pushAlternatives(b byte, raw *syntaxLexer, declared *fieldLexer) {
 	a := s.alternatives
-	prefix := s.profile
-	if s.opts.Field != FieldIdentity {
-		prefix = &a.raw
-	}
+	prefix := s.rawProfile()
 	i := prefix.out.Bytes
 	if start := a.pendingMask & fieldTriggers[b]; start != 0 {
 		s.activateAlternatives(start, prefix, b)
@@ -300,6 +380,12 @@ func (s *SyntaxState) pushAlternatives(b byte, raw *syntaxLexer, declared *field
 			a.failedMask |= a.sharedPercent
 		}
 	}
+	// Every new lane now has the exact state preceding b. Later splits
+	// of the shared percent group copy its own decoded state.
+	if a.reusePending&fieldTriggers[b] != 0 {
+		a.reusePending &^= fieldTriggers[b]
+		prefix.reuseRaw = a.reusePending == 0
+	}
 	prefix.push(b)
 	raw.push(b, i, s)
 }
@@ -318,7 +404,7 @@ func (s *SyntaxState) finishAlternatives() {
 		f := a.lanes[mode]
 		f.field.view.Summary = &s.out
 		f.field.view.Mapped = p.out.Bytes
-		f.profile.snapshot(p, mode)
+		f.profile.snapshot(p, mode, &a.rawGrams)
 	}
 	for modes := (a.activeMask | a.failedMask) &^ a.sharedPercent; modes != 0; modes &= modes - 1 {
 		mode := FieldEncoding(bits.TrailingZeros8(uint8(modes)))
@@ -335,32 +421,30 @@ func (s *SyntaxState) finishAlternatives() {
 		_, profile, view := s.percentSource()
 		f.field.view.copyFrom(view)
 		f.field.view.Encoding = mode
-		f.profile.snapshot(profile, mode)
+		f.profile.snapshot(profile, mode, &a.percentGrams)
 	}
 }
 
 // Both stream kernels feed committed bytes to the same scheduler.
-func pushFieldBytes[T ~uint8](s *SyntaxState, chunk []T, raw *syntaxLexer, declared *fieldLexer) {
+func pushFieldBytes(s *SyntaxState, chunk []byte, raw *syntaxLexer, declared *fieldLexer) {
 	if s.opts.SuffixStart != 0 {
 		for _, b := range chunk {
-			s.pushWithSuffix(byte(b), raw, declared)
+			s.pushWithSuffix(b, raw, declared)
 		}
 		return
 	}
+	a, p := s.alternatives, s.rawProfile()
+	var declaredMask FieldSet
 	if s.opts.Field != FieldIdentity {
-		for _, b := range chunk {
-			s.pushAlternatives(byte(b), raw, declared)
-		}
-		return
+		declaredMask = 1 << s.opts.Field
 	}
-	a, p := s.alternatives, s.profile
 	// While every surviving decoder shares the original prefix, only
 	// the raw observer consumes ordinary bytes. A trigger forks before the
 	// byte is consumed. An active decoder must see every subsequent byte.
-	for _, x := range chunk {
-		b := byte(x)
-		if a.activeMask|a.pendingMask&fieldTriggers[b] != 0 {
-			s.pushAlternatives(b, raw, nil)
+	for _, b := range chunk {
+		if a.activeMask|(a.pendingMask|declaredMask)&fieldTriggers[b] != 0 ||
+			declaredMask != 0 && declared.state != fieldPrefix {
+			s.pushAlternatives(b, raw, declared)
 			continue
 		}
 		i := p.out.Bytes

@@ -11,7 +11,7 @@ import (
 func TestProfileEntropyCache(t *testing.T) {
 	var p FieldProfile
 	var sum float64
-	for j, n := range []uint32{0, 1, 2, 9, 127, 511, 1023, 1024, 1025, 65536, 1 << 31} {
+	for j, n := range []uint32{0, 1, 2, 9, 127, 255, 256, 257, 511, 1023, 1024, 1025, 4095, 4096, 4097, 65536, 1 << 31} {
 		p.Frequency[j], p.Bytes = n, p.Bytes+n
 		if n > 1 {
 			sum += float64(n) * math.Log2(float64(n))
@@ -22,6 +22,26 @@ func TestProfileEntropyCache(t *testing.T) {
 		}
 		if got := p.Entropy(); got != want {
 			t.Fatalf("count %d entropy %.17g want %.17g", n, got, want)
+		}
+	}
+}
+
+// Compare the original multiplication and addition order, including on
+// architectures where the compiler can use fused multiply-add.
+func TestProfileEntropyBoundaries(t *testing.T) {
+	for total := uint32(2); total <= 8192; total++ {
+		p := FieldProfile{Bytes: total}
+		p.Frequency[0], p.Frequency[127] = total/3, total/5
+		p.Frequency[255] = total - p.Frequency[0] - p.Frequency[127]
+		var sum float64
+		for _, n := range p.Frequency[:] {
+			if n > 1 {
+				sum += float64(n) * math.Log2(float64(n))
+			}
+		}
+		want := max(0, math.Log2(float64(total))-sum/float64(total))
+		if got := p.Entropy(); math.Float64bits(got) != math.Float64bits(want) {
+			t.Fatalf("bytes %d entropy %.17g want %.17g", total, got, want)
 		}
 	}
 }
@@ -257,4 +277,160 @@ func FuzzFieldProfile(f *testing.F) {
 			t.Fatal("inconsistent output")
 		}
 	})
+}
+
+func TestIdentityProfileStreamStats(t *testing.T) {
+	p := syntaxProgram(t)
+	defer p.Close()
+	for _, engine := range []*Program{p, p.PureGoView()} {
+		sc, err := engine.NewScratch()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sc.Close()
+		alphabet := make([]byte, 1024)
+		for j := range alphabet {
+			alphabet[j] = byte(j)
+		}
+		inputs := [][]byte{alphabet, bytes.Repeat([]byte("Z"), 65538), nil, []byte("a"), []byte("foo bar baz test data")}
+		for _, n := range []int{63, 64, 65, 124, 125, 126, 2048} {
+			inputs = append(inputs, bytes.Repeat([]byte("AaA 123/\x00é\xff?A\t"), n)[:n])
+		}
+		for _, limit := range []int{11, 8192, MaxSyntaxBytes} {
+			o := SyntaxOptions{Languages: SyntaxAll, MaxTokens: 4, MaxBytes: limit, FieldProfile: true, FieldGrams: true, ResourceRelations: true}
+			if err := sc.SetSyntax(o); err != nil {
+				t.Fatal(err)
+			}
+			for _, data := range inputs {
+				var want FieldProfile
+				for n, opts := range []StreamOptions{{}, {CollectMorphology: true, EnableSketch12: true}, {EnableSketch12: true}, {CollectMorphology: true}} {
+					if _, err := engine.ScanStream(data, 0, opts, sc); err != nil {
+						t.Fatal(err)
+					}
+					got := *sc.FieldProfile()
+					if n == 0 {
+						want = got
+					} else if got != want {
+						t.Fatalf("size=%d limit=%d opts=%d profile mismatch", len(data), limit, n)
+					}
+				}
+			}
+		}
+	}
+}
+
+func BenchmarkIdentityProfileStream(b *testing.B) {
+	p := syntaxProgram(b)
+	defer p.Close()
+	sc, err := p.NewScratch()
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer sc.Close()
+	if err := sc.SetSyntax(SyntaxOptions{Languages: SyntaxAll, FieldProfile: true, ResourceRelations: true}); err != nil {
+		b.Fatal(err)
+	}
+	data := bytes.Repeat([]byte("Blue summer sky"), 128)
+	o := StreamOptions{CollectMorphology: true, EnableSketch12: true}
+	b.SetBytes(int64(len(data)))
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := p.ScanStream(data, 0, o, sc); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func TestAlternativeProfileStreamStats(t *testing.T) {
+	p := syntaxProgram(t)
+	defer p.Close()
+	for _, engine := range []*Program{p, p.PureGoView()} {
+		sc, err := engine.NewScratch()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sc.Close()
+		for _, declared := range []FieldEncoding{FieldIdentity, FieldForm, FieldPercent, FieldJSONString, FieldHTMLReferences} {
+			for _, limit := range []int{65, 2048} {
+				o := SyntaxOptions{Languages: SyntaxAll, MaxTokens: 32, MaxBytes: limit, Field: declared,
+					FieldAlternatives: AllFieldEncodings, FieldGrams: true, Sequence: true}
+				if err := sc.SetSyntax(o); err != nil {
+					t.Fatal(err)
+				}
+				ref, err := NewSyntaxState(o, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, change := range []string{"", "%20", "%20+%2520&amp;\t", "\\u0020", "%2", "&amp;", "++", "\xff\x00\n"} {
+					for _, at := range []int{0, 62, 64, 125, 128, 257} {
+						prefix := strings.Repeat("AA Ab café 91 ", 20)
+						data := []byte(prefix[:at] + change + " " + prefix)
+						ref.Reset()
+						ref.Push(data)
+						ref.Finish()
+						if _, err := engine.ScanStream(data, 0, StreamOptions{CollectMorphology: true, EnableSketch12: true, EnableInlineDecode: true}, sc); err != nil {
+							t.Fatal(err)
+						}
+						for mode := FieldIdentity; mode <= FieldHTMLReferences; mode++ {
+							v, ok := sc.FieldView(mode)
+							want, has := ref.FieldView(mode)
+							if !ok || !has {
+								t.Fatal("missing view", mode)
+							}
+							verifyAlternate(t, v, want)
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+// Exercise both sides of the raw-statistics reuse threshold. A late
+// fork has to inherit every byte preceding its own first edit.
+func TestShortProfileStreamStats(t *testing.T) {
+	p := syntaxProgram(t)
+	defer p.Close()
+	for _, engine := range []*Program{p, p.PureGoView()} {
+		sc, err := engine.NewScratch()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sc.Close()
+		for _, alternatives := range []FieldSet{0, AllFieldEncodings} {
+			for _, limit := range []int{16, 63, 128} {
+				o := SyntaxOptions{Languages: SyntaxAll, FieldProfile: true, FieldGrams: true, Sequence: true, FieldAlternatives: alternatives, MaxBytes: limit}
+				if err := sc.SetSyntax(o); err != nil {
+					t.Fatal(err)
+				}
+				ref, err := NewSyntaxState(o, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, n := range []int{15, 16, 17, 31, 32, 33, 62, 63, 64, 65} {
+					for _, suffix := range []string{"", "%20", "%2", "%2520+", "&amp;", "\\u002e", "\xff\x00", "%2f+&amp;\\u0031"} {
+						data := append(bytes.Repeat([]byte("aβ/09."), 10)[:n-len(suffix)], suffix...)
+						ref.Reset()
+						ref.Push(data)
+						ref.Finish()
+						opts := StreamOptions{CollectMorphology: true, EnableSketch12: true, EnableInlineDecode: true}
+						if _, err := engine.ScanStream(data, 0, opts, sc); err != nil {
+							t.Fatal(err)
+						}
+						for mode := FieldIdentity; mode <= FieldHTMLReferences; mode++ {
+							if mode != FieldIdentity && alternatives == 0 {
+								continue
+							}
+							got, ok := sc.FieldView(mode)
+							want, has := ref.FieldView(mode)
+							if !ok || !has {
+								t.Fatalf("missing %d-byte view %d", n, mode)
+							}
+							verifyAlternate(t, got, want)
+						}
+					}
+				}
+			}
+		}
+	}
 }

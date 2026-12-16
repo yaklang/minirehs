@@ -7,6 +7,7 @@ package minirehs
 
 #define MVSCAN_API static
 #include "mvscan.h"
+// The merged kernel derives its ASCII start table at load time.
 // 默认编入 native/mvscan 多文件源; 当 minirehs_mvs_amalg 构建标签存在时 (经
 // mvs_cgo_amalg.go 注入 -DMVS_USE_AMALGAMATION), 改编入单文件 amalgamation 产物, 从而用
 // 同一套差分/oracle 测试矩阵真实验证 "宿主丢两个文件即可编" 的发行件运行期行为.
@@ -73,7 +74,7 @@ static int mvs_base_arena_layout(const mvscan_db *db, int32_t idx, uint64_t *out
 
 // Qualified singleton: retain the original merged LimEx, start-byte skipping
 // and necessary precheck. Invoke its existing scalar presence mode directly;
-// the per-rule dispatcher would select a different loop or DFA ASCII prescan.
+// the per-rule dispatcher would select a different loop or an ASCII DFA.
 static int mvs_merged_singleton_exists(const mvscan_db *db, const uint8_t *data, size_t len) {
     if (!db || (!data && len) || db->mergedUnit < 0 || db->mergedUnit >= db->nUnits)
         return MVS_ERR_INVALID;

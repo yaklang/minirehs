@@ -59,11 +59,21 @@ func (sc *Scratch) configurePlan(o SyntaxOptions, reduce TokenReducer, fieldOnly
 	if fieldOnly {
 		o.Languages = 0
 	}
-	sc.decTrack.configureSyntax(o, reduce, false)
+	sc.decTrack.configure(sc.rawTrack.prog, o, reduce)
 	if !o.IncludeBase64 {
 		o.Languages = 0
 	}
-	sc.b64Track.configureSyntax(o, reduce, false)
+	sc.b64Track.configure(sc.rawTrack.prog, o, reduce)
+}
+
+func (tr *derivedTrack) configure(p *Program, o SyntaxOptions, reduce TokenReducer) {
+	if tr.trackRuntime == nil {
+		if o.Languages == 0 || p == nil {
+			return
+		}
+		tr.ensure(p)
+	}
+	tr.configureSyntax(o, reduce, false)
 }
 
 func (tr *trackRuntime) configureSyntax(o SyntaxOptions, reduce TokenReducer, fieldOnly bool) {
@@ -90,6 +100,8 @@ func (tr *trackRuntime) configureSyntax(o SyntaxOptions, reduce TokenReducer, fi
 	tr.grammar.done = false
 }
 
+const singleProfile = 1
+
 func (tr *trackRuntime) beginSyntax() {
 	s := tr.grammar
 	if s.opts.Languages != 0 {
@@ -97,7 +109,7 @@ func (tr *trackRuntime) beginSyntax() {
 		tr.lexer = s.lex
 		tr.fieldLex = fieldLexer{mode: s.opts.Field}
 		if s.opts.FieldProfile {
-			tr.fieldLex.profile = 1
+			tr.fieldLex.profile = singleProfile
 		}
 		if s.opts.FieldAlternatives != 0 {
 			tr.fieldLex.profile = alternativeProfile

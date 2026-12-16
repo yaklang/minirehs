@@ -142,7 +142,7 @@ func (s *RegionScanner) Flush() error {
 	}
 	for i := 0; i < n; i++ {
 		if s.lanes[i] == nil {
-			sc, err := s.program.NewScratch()
+			sc, err := s.program.newScratch(true)
 			if err != nil {
 				s.abort()
 				return err
@@ -155,9 +155,9 @@ func (s *RegionScanner) Flush() error {
 	// the inputs, actions or callbacks. The normal path only uses s.lanes.
 	lanes := s.lanes[:n]
 	var ordered [8]*Scratch
-	if s.opts.EnableInlineDecode && s.opts.MaxDecodeBytes > DefaultMaxDecodeBytes && n > 1 {
+	if s.opts.EnableInlineDecode && n > 1 && (s.opts.MaxDecodeBytes <= 0 || s.opts.MaxDecodeBytes > regionDecodeMin) {
 		for i, data := range s.data[:n] {
-			if len(data) > DefaultMaxDecodeBytes {
+			if len(data) > regionDecodeMin {
 				s.placeLongLanes(&ordered, i)
 				lanes = ordered[:n]
 				break
@@ -196,7 +196,7 @@ func (s *RegionScanner) placeLongLanes(out *[8]*Scratch, first int) {
 	n := 0
 	for i := first; i < s.pending; i++ {
 		size := len(s.data[i])
-		if size <= DefaultMaxDecodeBytes {
+		if size <= regionDecodeMin {
 			continue
 		}
 		j := n

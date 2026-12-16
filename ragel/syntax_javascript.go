@@ -68,46 +68,50 @@ var jsKinds = map[uint64]byte{
 
 // A single pending token suffices to capture the receiver or callee
 // before the first anchor. Ordinary unstructured text stays dormant.
-func (p *scriptParser) candidate(s scriptContext, t syntaxToken) {
+// The primary view constructs its context only once the first
+// expression starts. A fork already has its own context and stack.
+func (p *scriptParser) candidate(host *SyntaxState, view *scriptContext, t syntaxToken) {
+	replay := false
 	if !p.active {
-		// Retain a possible comment opener before the first expression.
-		// A standalone slash or ordinary path does not wake the parser.
-		if p.wait.key == '/' && p.wait.to == t.from && (t.key == '/' || t.key == '*') {
-			p.active = true
-			p.step(s, p.wait)
-			p.step(s, t)
-			return
-		}
-		switch t.key {
-		case '/':
-			// A scheme separator in a URI is not a line comment.
-			if p.wait.key == ':' && p.wait.to == t.from {
-				p.wait = syntaxToken{}
-				return
-			}
-			p.wait = t
-			return
-		case '(', '[', '{', '.', '=', 96:
-		default:
-			if !t.name() || lookupKeyword(t.key).js == jsName {
+		// Retain the opener until the next token distinguishes a
+		// comment from a path or a URI scheme separator.
+		comment := p.wait.key == '/' && p.wait.to == t.from && (t.key == '/' || t.key == '*')
+		if !comment {
+			switch t.key {
+			case '/':
+				if p.wait.key == ':' && p.wait.to == t.from {
+					p.wait = syntaxToken{}
+					return
+				}
 				p.wait = t
 				return
+			case '(', '[', '{', '.', '=', 96:
+			default:
+				if !t.name() || lookupKeyword(t.key).js == jsName {
+					p.wait = t
+					return
+				}
 			}
 		}
 		p.active = true
-		if p.wait.name() || p.wait.number() {
-			p.step(s, p.wait)
-		}
+		replay = comment || p.wait.name() || p.wait.number()
 	}
-	p.step(s, t)
+	if view == nil {
+		primary := host.scriptContext()
+		view = &primary
+	}
+	if replay {
+		p.step(view, p.wait)
+	}
+	p.step(view, t)
 }
 
-func (p *scriptParser) emit(s scriptContext, role SyntaxRole, from, to uint32) {
+func (p *scriptParser) emit(s *scriptContext, role SyntaxRole, from, to uint32) {
 	if from < to && s.host != nil {
 		s.host.event(SyntaxJavaScript, role, from, to, p.depth)
 	}
 }
-func (p *scriptParser) recover(s scriptContext, from, to uint32) {
+func (p *scriptParser) recover(s *scriptContext, from, to uint32) {
 	v := s.out
 	if s.scriptRelations != nil {
 		s.scriptRelations.recovery(p)
@@ -129,7 +133,7 @@ func (p *scriptParser) begin(at uint32) {
 	}
 }
 
-func (p *scriptParser) receive(s scriptContext, role SyntaxRole, a, b uint32) {
+func (p *scriptParser) receive(s *scriptContext, role SyntaxRole, a, b uint32) {
 	v := s.out
 	if p.member {
 		v.Members++
@@ -150,7 +154,7 @@ func (p *scriptParser) receive(s scriptContext, role SyntaxRole, a, b uint32) {
 	}
 }
 
-func (p *scriptParser) reduce(s scriptContext, statement bool, end uint32) {
+func (p *scriptParser) reduce(s *scriptContext, statement bool, end uint32) {
 	v := s.out
 	if p.hasExpr && !p.expect && !p.member {
 		if p.pair != 0 {
@@ -180,7 +184,7 @@ func (p *scriptParser) reduce(s scriptContext, statement bool, end uint32) {
 	p.role = RoleUnknown
 }
 
-func (p *scriptParser) push(s scriptContext, t syntaxToken, kind, close byte) {
+func (p *scriptParser) push(s *scriptContext, t syntaxToken, kind, close byte) {
 	v := s.out
 	if int(p.depth) >= s.maxDepth {
 		v.Status |= SyntaxDepthLimit | SyntaxPartial
@@ -205,7 +209,7 @@ func (p *scriptParser) push(s scriptContext, t syntaxToken, kind, close byte) {
 	p.end = t.to
 }
 
-func (p *scriptParser) pop(s scriptContext, t syntaxToken) {
+func (p *scriptParser) pop(s *scriptContext, t syntaxToken) {
 	if p.depth == 0 || p.close != byte(t.key) {
 		p.recover(s, t.from, t.to)
 		return
@@ -268,7 +272,7 @@ func (p *scriptParser) pop(s scriptContext, t syntaxToken) {
 	}
 }
 
-func (p *scriptParser) stringToken(s scriptContext, t syntaxToken) {
+func (p *scriptParser) stringToken(s *scriptContext, t syntaxToken) {
 	v := s.out
 	c := t.key
 	if p.escaped {
@@ -314,7 +318,7 @@ func (p *scriptParser) stringToken(s scriptContext, t syntaxToken) {
 	}
 }
 
-func (p *scriptParser) opEnd(s scriptContext) {
+func (p *scriptParser) opEnd(s *scriptContext) {
 	x := p.op
 	p.op = syntaxToken{}
 	v := s.out
@@ -338,7 +342,7 @@ func (p *scriptParser) opEnd(s scriptContext) {
 	p.end = x.to
 }
 
-func (p *scriptParser) step(s scriptContext, t syntaxToken) {
+func (p *scriptParser) step(s *scriptContext, t syntaxToken) {
 	v := s.out
 	if v.Status&SyntaxDepthLimit != 0 {
 		return
@@ -502,7 +506,7 @@ func (p *scriptParser) step(s scriptContext, t syntaxToken) {
 	}
 }
 
-func (p *scriptParser) finish(s scriptContext, end uint32, complete bool) {
+func (p *scriptParser) finish(s *scriptContext, end uint32, complete bool) {
 	if !p.active {
 		return
 	}

@@ -28,12 +28,19 @@ type FieldProfile struct {
 
 // Cache the logarithm only. Caching n*log2(n) would also round the
 // product before adding it, changing answers on targets with FMA.
-var fieldLog2 = func() (x [256]float64) {
+var fieldLog2 = func() (x [4097]float64) {
 	for i := 1; i < len(x); i++ {
 		x[i] = math.Log2(float64(i))
 	}
 	return
 }()
+
+func fieldCountLog2(n uint32) float64 {
+	if n < uint32(len(fieldLog2)) {
+		return fieldLog2[n]
+	}
+	return math.Log2(float64(n))
+}
 
 // Entropy returns empirical Shannon entropy, in bits per output byte.
 func (p *FieldProfile) Entropy() float64 {
@@ -41,26 +48,21 @@ func (p *FieldProfile) Entropy() float64 {
 		return 0
 	}
 	var sum float64
-	for _, n := range p.Frequency {
+	for _, n := range p.Frequency[:] {
 		if n > 1 {
-			var log float64
-			if n < uint32(len(fieldLog2)) {
-				log = fieldLog2[n]
-			} else {
-				log = math.Log2(float64(n))
-			}
-			sum += float64(n) * log
+			sum += float64(n) * fieldCountLog2(n)
 		}
 	}
-	return max(0, math.Log2(float64(p.Bytes))-sum/float64(p.Bytes))
+	return max(0, fieldCountLog2(p.Bytes)-sum/float64(p.Bytes))
 }
 
 type fieldProfileState struct {
-	out               FieldProfile
-	sketch            sketchAccum
-	grams             *fieldGramState
-	collectGrams      bool
-	last, class, utf8 byte
+	out                    FieldProfile
+	sketch                 sketchAccum
+	grams                  *fieldGramState
+	group                  *gramGroup
+	collectGrams, reuseRaw bool
+	last, class, utf8      byte
 }
 
 func (p *fieldProfileState) reset(grams bool) {
@@ -77,6 +79,10 @@ func (p *fieldProfileState) reset(grams bool) {
 // The pending word can straddle the point at which a decoder forks.
 // Keep any previously allocated scratch local to the destination lane.
 func (p *fieldProfileState) fork(prefix *fieldProfileState) {
+	if prefix.out.Bytes == 0 {
+		p.reset(prefix.collectGrams)
+		return
+	}
 	grams := p.grams
 	*p = *prefix
 	p.grams = grams
@@ -90,14 +96,14 @@ func (p *fieldProfileState) fork(prefix *fieldProfileState) {
 
 // A decoder which never forked only needs the finished outputs. Preserve
 // distinct borrowed profiles and gram buffers for each requested encoding.
-func (p *fieldProfileState) snapshot(raw *fieldProfileState, mode FieldEncoding) {
+func (p *fieldProfileState) snapshot(raw *fieldProfileState, mode FieldEncoding, g *gramGroup) {
 	p.out, p.collectGrams = raw.out, raw.collectGrams
 	p.out.Encoding = mode
+	p.group = nil
 	if p.collectGrams {
-		if p.grams == nil {
-			p.grams = new(fieldGramState)
-		}
-		p.grams.out = raw.grams.out
+		g.owner = raw
+		g.pending |= 1 << mode
+		raw.group, p.group = g, g
 	}
 }
 
@@ -131,6 +137,14 @@ func (p *fieldProfileState) push(b byte) {
 		p.grams.push(q.Bytes, b)
 	}
 	k := profileClasses[b]
+	if p.reuseRaw {
+		if q.Bytes > 0 {
+			q.Transitions[p.class][k]++
+		}
+		q.Bytes++
+		p.class = k
+		return
+	}
 	if q.Bytes > 0 {
 		q.Transitions[p.class][k]++
 		if b == p.last {
@@ -178,7 +192,7 @@ func (s *SyntaxState) finishProfile() {
 			raw := &s.alternatives.raw
 			raw.finish(FieldIdentity, &s.out, true)
 			if v == &s.out {
-				s.profile.snapshot(raw, s.opts.Field)
+				s.profile.snapshot(raw, s.opts.Field, &s.alternatives.rawGrams)
 				return
 			}
 		}
@@ -194,6 +208,9 @@ func (state *fieldProfileState) finish(mode FieldEncoding, v *SyntaxSummary, ok 
 	}
 	q.Encoding = mode
 	q.Complete = ok && v.Status&(SyntaxByteLimit|SyntaxTruncated) == 0 && uint64(q.Bytes) == v.Bytes
+	if state.reuseRaw {
+		return // the raw lane already materialized the shared statistics
+	}
 	q.ValidUTF8 = state.utf8 == 0
 	state.sketch.finish(&q.Sketch)
 	state.sketch.reset()

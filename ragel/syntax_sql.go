@@ -521,6 +521,37 @@ func (p *sqlParser) step(s *SyntaxState, t syntaxToken) {
 	if p.comparisonPrefix != 0 && c != '\r' && c != '\n' && c != '-' && c != '/' && p.continueComparison(s, t) {
 		return
 	}
+	// A lexer word cannot be punctuation. Only after pending operators,
+	// sigils, comparison prefixes and quotes are resolved can an ordinary
+	// identifier take the direct operand path.
+	if c&lexWord == 0 {
+		p.symbol(s, t)
+		return
+	}
+	if t.number() {
+		start := p.left
+		p.operand(s, RoleLiteral, t.from, t.to)
+		if p.fractionAt != 0 && p.fractionAt == t.from {
+			p.pair.current = RoleLiteral
+			if s.opts.SQLRelations {
+				f := &s.relations.frames[p.depth]
+				f.decimalFrom, f.decimalTo = start, t.to
+			}
+		} else {
+			p.integerEnd = t.to
+		}
+		return
+	}
+	word := t.folded()
+	if !sqlWordAnchor(word) {
+		p.operand(s, RoleIdentifier, t.from, t.to)
+		return
+	}
+	p.keyword(s, t, word)
+}
+
+func (p *sqlParser) symbol(s *SyntaxState, t syntaxToken) {
+	v, c := &s.out.SQL, t.key
 	switch c {
 	case '\r', '\n':
 		return
@@ -687,28 +718,14 @@ func (p *sqlParser) step(s *SyntaxState, t syntaxToken) {
 		p.operand(s, RoleParameter, t.from, t.to)
 		return
 	}
-	if t.number() {
-		start := p.left
-		p.operand(s, RoleLiteral, t.from, t.to)
-		if p.fractionAt != 0 && p.fractionAt == t.from {
-			p.pair.current = RoleLiteral
-			if s.opts.SQLRelations {
-				f := &s.relations.frames[p.depth]
-				f.decimalFrom, f.decimalTo = start, t.to
-			}
-		} else {
-			p.integerEnd = t.to
-		}
-		return
-	}
-	if !t.name() {
-		p.flow.wrap()
-		p.pair.current = RoleExpression
-		p.role = RoleUnknown
-		p.expect, p.compared = false, false
-		return
-	}
-	word := t.folded()
+	p.flow.wrap()
+	p.pair.current = RoleExpression
+	p.role = RoleUnknown
+	p.expect, p.compared = false, false
+}
+
+func (p *sqlParser) keyword(s *SyntaxState, t syntaxToken, word uint64) {
+	v := &s.out.SQL
 	tag := lookupKeyword(word)
 	kind := tag.sql
 	if p.role == RoleMember {

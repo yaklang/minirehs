@@ -2,6 +2,8 @@
 
 package ragel
 
+const c99RunnerCapacity = maxRunners
+
 type cgoScratch struct{ normFreq [256]uint32 }
 
 func (sc *Scratch) normHistogram() *[256]uint32 { return &sc.cgo.normFreq }
@@ -20,7 +22,7 @@ func (p *Program) marshalC99RawIn(_ *Scratch, _ int, _ StreamOptions, _ *scanLoo
 	return 0
 }
 
-func (p *Program) unmarshalC99RawOut(_ *Scratch, startI int, _ StreamOptions, _ *scanLoopVars, _ uint64) int {
+func (p *Program) unmarshalC99RawOut(_ []byte, _ *Scratch, startI int, _ StreamOptions, _ *scanLoopVars, _ uint64) int {
 	return startI
 }
 
@@ -28,8 +30,8 @@ func (p *Program) runC99RawFast(_ []byte, i int, _ StreamOptions, _ *Scratch, _ 
 	return i
 }
 
-func (p *Program) runC99TrackFast(_ []byte, cur, _ int, _ *Scratch, _ *trackRuntime) int {
-	return cur
+func (p *Program) runC99TrackFast(_ []byte, cur, _ int, _ *Scratch, _ *trackRuntime) (int, bool) {
+	return cur, false
 }
 
 func (p *Program) runC99Batch8Fast(_ [][]byte, _ []*Scratch, _ []scanLoopVars, _ []uint64, _ StreamOptions) {
@@ -37,3 +39,5 @@ func (p *Program) runC99Batch8Fast(_ [][]byte, _ []*Scratch, _ []scanLoopVars, _
 
 func (p *Program) runC99TrackBatch8Fast(_ []*Scratch, _ []scanLoopVars, _ []int) {
 }
+
+func (p *Program) rawPrefix(data []byte, sc *Scratch, lv *scanLoopVars) int { return 0 }

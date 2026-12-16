@@ -2,9 +2,12 @@ package ragel
 
 import (
 	"bytes"
+	"encoding/base64"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 // Exercise all post-fork byte classes, including continuations that cannot
@@ -116,7 +119,7 @@ func TestStarterPairParity(t *testing.T) {
 	}
 	defer p.Close()
 	cm := &p.machines[0]
-	if cm.starterAccept1Mask[0]&(1<<'!') == 0 || cm.starterUnionNext[':'][1]&(1<<('a'-64)) == 0 {
+	if cm.starterAccept1Mask[0]&(1<<'!') == 0 || !cm.mayStart(':', []byte(":a"), 0) {
 		t.Fatal("need both single and paired dormant starters")
 	}
 	q := p.PureGoView()
@@ -282,6 +285,254 @@ func TestSmallProductCommitParity(t *testing.T) {
 			}
 			if ctx != want || a.Stats != z.Stats || a.Reg(last) != z.Reg(last) || a.Slot(seen) != z.Slot(seen) || !bytes.Equal(a.NormBytes(), z.NormBytes()) {
 				t.Fatalf("state or effects differ in order %s", order)
+			}
+		}
+	}
+}
+
+// A non-ASCII byte can be in either the current block or its three-byte
+// history. Include callback boundaries and reuse with morphology disabled.
+func TestSketchASCIIHistory(t *testing.T) {
+	b := NewBuilder()
+	calls := b.Slot("calls")
+	b.OnMatch(b.Lit("/checkpoint/"), func(c *ActionCtx) { c.AddSlot(calls, 1) })
+	p, err := b.Compile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	sc := newContentScratch(t, p)
+	var roles [256]byte
+	for i := range roles {
+		roles[i] = byte(i % 6)
+	}
+	for _, prefix := range []string{"", "abc/checkpoint/", strings.Repeat("A", 53) + "/checkpoint/"} {
+		data := append([]byte(prefix), bytes.Repeat([]byte("abcDZ12="), 25)...)
+		for high := -1; high < 132; high++ {
+			if high >= 0 {
+				data[len(prefix)+high] = 0x80 | byte(high)
+			}
+			var ref sketchAccum
+			for _, x := range data {
+				ref.push(x)
+			}
+			var want [12]float32
+			ref.finish(&want)
+			for _, opts := range []StreamOptions{
+				{EnableSketch12: true},
+				{EnableSketch12: true, CollectMorphology: true},
+				{EnableSketch12: true, CollectMorphology: true, RoleLUT: &roles,
+					EnableInlineDecode: true, EnableWindowEntropy: true, EnableBase64Peek: true},
+			} {
+				if _, err := p.ScanStream(data, 0, opts, sc); err != nil {
+					t.Fatal(err)
+				}
+				if got := sc.Stats.RawSketch12; got != want {
+					t.Fatalf("prefix=%d high=%d morphology=%t roles=%t got %v want %v",
+						len(prefix), high, opts.CollectMorphology, opts.RoleLUT != nil, got, want)
+				}
+			}
+			if high >= 0 {
+				data[len(prefix)+high] = "abcDZ12="[high%8]
+			}
+		}
+	}
+}
+
+// Exercise an interrupted sketch block, a JWT start inside a body run,
+// and the range where regrouping float additions would no longer be exact.
+func TestSketchCommittedBoundaries(t *testing.T) {
+	b := NewBuilder()
+	calls := b.Slot("callbacks")
+	b.OnMatch(b.Lit("resume"), func(c *ActionCtx) { c.AddSlot(calls, 1) })
+	p, err := b.Compile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	q := p.PureGoView()
+	got, ref := newContentScratch(t, p), newContentScratch(t, q)
+	var roles [256]byte
+	for i := range roles {
+		roles[i] = byte(i % 6)
+	}
+	o := StreamOptions{EnableInlineDecode: true, EnableBase64Peek: true, EnableSketch12: true,
+		EnableWindowEntropy: true, CollectMorphology: true, RoleLUT: &roles}
+	for _, n := range []int{0, 1, 2, 3, 11, 12, 62, 63, 64, 65, 126, 127, 128, 129, 4095, 4096, 4097, 2396746} {
+		data := bytes.Repeat([]byte("A"), n)
+		data = append(data, "resume.eyJ0aXRsZSI6ImJsdWUifQ==%20"...)
+		for _, windows := range []bool{true, false} {
+			o.EnableSyntaxWindow = windows
+			o.MaxDecodeBytes = n + 8 + n%25
+			if _, err := p.ScanStream(data, 0, o, got); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := q.ScanStream(data, 0, o, ref); err != nil {
+				t.Fatal(err)
+			}
+			if got.Slot(calls) != 1 || got.Stats != ref.Stats || !bytes.Equal(got.B64Bytes(), ref.B64Bytes()) || !bytes.Equal(got.NormBytes(), ref.NormBytes()) {
+				t.Fatalf("n=%d windows=%t callback or track mismatch", n, windows)
+			}
+		}
+	}
+}
+
+func TestStarterFilterAllPairs(t *testing.T) {
+	for _, distinct := range []int{1, 7, 8, 9, 64, 256} {
+		var m compiledMachine
+		for b := 0; b < distinct; b++ {
+			tr := starterTrigger{canAccept1: b == 0}
+			j := (17*b + 11) & 255
+			tr.nextValid[j>>6] |= uint64(1) << (j & 63)
+			m.starters[b] = append(m.starters[b], tr)
+			if tr.canAccept1 {
+				m.starterAccept1Mask[b>>6] |= uint64(1) << (b & 63)
+			} else if b%2 == 0 {
+				m.starters[b] = append(m.starters[b], starterTrigger{nextValid: [4]uint64{1}})
+			}
+		}
+		m.compileStarterPairs()
+		for b := range m.starters {
+			if m.mayStart(byte(b), []byte{byte(b)}, 0) != (b == 0) {
+				t.Fatalf("incorrect EOF filter at %d", b)
+			}
+			for next := range 256 {
+				var match bool
+				for _, tr := range m.starters[b] {
+					match = match || tr.canAccept1 || tr.nextValid[next>>6]&(uint64(1)<<(next&63)) != 0
+				}
+				got := m.mayStart(byte(b), []byte{byte(b), byte(next)}, 0)
+				if got != match && (match || distinct <= 8 || b < 7) {
+					t.Fatalf("rows=%d pair %02x %02x got %t want %t", distinct, b, next, got, match)
+				}
+			}
+		}
+	}
+}
+
+func TestQuarterSketchAcrossYields(t *testing.T) {
+	// Model a continuation of the same-sign collision stream. No
+	// prefix is replayed when crossing the float32 integer limit.
+	var a sketchAccum
+	for i := 0; i < 3; i++ {
+		a.push('r')
+	}
+	a.cnt = exactSketchBytes - 320
+	h, h4 := sketchHash3(a.g3), sketchHash4(a.g3<<8|'r')
+	if h%12 != h4%12 || (h>>5)&1 != (h4>>6)&1 {
+		t.Fatal("expected a same-sign collision")
+	}
+	a.acc[h%12] = float32(a.cnt-3) * signedGram(1.75, h>>5)
+	for _, split := range []int{0, 1, 15, 31, 32, 63, 67, 128, 256, 287, 288, 319, 320, 321, 512} {
+		buff := bytes.Repeat([]byte{'r'}, 768)
+		copy(buff[688:], bytes.Repeat([]byte("abcd"), 20))
+		incremental, scalar := a, a
+		for _, chunk := range [][]byte{buff[:split], buff[split : split+128], buff[split+128:]} {
+			incremental.pushSlice(chunk)
+			for _, b := range chunk {
+				scalar.push(b)
+			}
+			if incremental != scalar {
+				t.Fatalf("mismatch at split %d count %d", split, scalar.cnt)
+			}
+		}
+	}
+}
+
+// A silent span can end at a decoder yield, at an AC output, at the first
+// byte of a dormant runner, at a line break or at the final one-byte match.
+func TestDerivedTrackSilentSpan(t *testing.T) {
+	type event struct {
+		track                              TrackKind
+		kind, start, end, rawStart, rawEnd int
+	}
+	var log []event
+	record := func(kind int) ActionFunc {
+		return func(c *ActionCtx) {
+			log = append(log, event{c.Track(), kind, c.MatchStart(), c.MatchEnd(), c.RawStart(), c.RawEnd()})
+		}
+	}
+	b := NewBuilder()
+	b.OnMatch(b.Lit("resume"), record(1))
+	b.OnLinePrefixAfterBreak(true, record(2), "label:")
+	b.OnMatch(b.Re(`[!?][xy]?`, 0), record(3))
+	b.OnMatch(b.Re(`[:;][a-z][0-9]?`, 0), record(4))
+	p, err := b.Compile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	q := p.PureGoView()
+	got, ref := newContentScratch(t, p), newContentScratch(t, q)
+	opts := StreamOptions{EnableInlineDecode: true, EnableBase64Peek: true, EnableSketch12: true}
+	seen := [3][5]bool{}
+	check := func(data []byte) {
+		t.Helper()
+		log = nil
+		ctx, err := p.ScanStream(data, 0, opts, got)
+		if err != nil {
+			t.Fatal(err)
+		}
+		actual := log
+		log = nil
+		want, err := q.ScanStream(data, 0, opts, ref)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ctx != want || !slices.Equal(actual, log) || got.Stats != ref.Stats ||
+			!bytes.Equal(got.B64Bytes(), ref.B64Bytes()) || !bytes.Equal(got.NormBytes(), ref.NormBytes()) {
+			t.Fatalf("length %d: track or callback mismatch %v want %v", len(data), actual, log)
+		}
+		for _, e := range log {
+			seen[e.track][e.kind] = true
+		}
+	}
+	for _, n := range []int{0, 1, 15, 16, 31, 32, 127, 255, 256, 511, 1023, 1024, 1025, 1407, 1408, 2048, 4096} {
+		pad := strings.Repeat("j", n)
+		check([]byte("%20" + pad + "%72esume%0alabel: text ;a1 !y " + pad + "%3f"))
+		check([]byte("%20" + pad + "!" + pad + "%72esume?"))
+		if n < 256 {
+			msg := []byte("blue " + pad + " resume\nlabel: text ;a1 !y ?")
+			check([]byte(base64.StdEncoding.EncodeToString(msg)))
+		}
+	}
+	for _, track := range []TrackKind{TrackDecoded, TrackBase64} {
+		for kind := 1; kind <= 4; kind++ {
+			if !seen[track][kind] {
+				t.Fatalf("missing callback %d on track %d", kind, track)
+			}
+		}
+	}
+}
+
+// A leading byte can end a vector block. A malformed continuation must
+// invalidate UTF-8 without stopping the independent ASCII run counter.
+func TestMorphUTF8BlockBoundaries(t *testing.T) {
+	b := NewBuilder()
+	b.RuleFlag(b.Flag("word"), b.Lit("mark"))
+	p, err := b.Compile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	q := p.PureGoView()
+	got, ref := newContentScratch(t, p), newContentScratch(t, q)
+	opts := contentOptions()
+	opts.ContentMinBytes = 0
+	for _, n := range []int{0, 14, 15, 16, 29, 30, 31, 32, 253, 254, 255, 256} {
+		for _, edge := range []string{"🦊", "é", "\xc2", "\xe2\x82", "\xf0\x9f\x90", "\xff\x80\x81"} {
+			raw := []byte(strings.Repeat("x", n) + edge + strings.Repeat("a", 256) + "甲" + strings.Repeat("r", 317) + "乙")
+			for _, windows := range []bool{false, true} {
+				opts.EnableSyntaxWindow = windows
+				if _, err := p.ScanStream(raw, 0, opts, got); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := q.ScanStream(raw, 0, opts, ref); err != nil {
+					t.Fatal(err)
+				}
+				if got.Stats != ref.Stats || got.Stats.ValidUTF8 != utf8.Valid(raw) {
+					t.Fatalf("prefix %d edge %x windows %v: stats differ", n, edge, windows)
+				}
 			}
 		}
 	}

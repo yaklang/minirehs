@@ -119,7 +119,17 @@ type resourceState struct {
 	recoveries     uint16
 }
 
-func (r *resourceState) reset() { *r = resourceState{} }
+func (r *resourceState) reset() {
+	// Only completed attributes can populate the private pending set.
+	// Committing a tag already clears the whole set. Always clear the
+	// exposed result, including the tail of its borrowed span array.
+	r.out = ResourceRelationSet{}
+	if r.pending.Count != 0 {
+		r.pending = ResourceRelationSet{}
+	}
+	r.value, r.css = resourceValue{}, resourceCall{}
+	r.tagFrom, r.tagTo, r.recoveries = 0, 0, 0
+}
 
 func (r *resourceState) beginTag(from uint32, v *MarkupSyntax) {
 	r.tagFrom, r.tagTo = from, 0

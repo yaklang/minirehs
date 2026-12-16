@@ -1,6 +1,7 @@
 package ragel_test
 
 import (
+	"bytes"
 	"math"
 	"math/rand"
 	"testing"
@@ -45,6 +46,40 @@ func TestSketchBitsAcrossBackends(t *testing.T) {
 			check("raw", input, sc.Stats.RawSketch12)
 			if sc.Stats.HasDecoded {
 				check("decoded", sc.NormBytes(), sc.Stats.NormSketch12)
+			}
+		}
+	}
+}
+
+// Both grams of repeated 'r' contribute with the same sign in bucket 3.
+// Beyond this bound float32 additions can round at each step. The short
+// tail makes that rounding visible even after L2 normalization.
+func TestSketchLongAccumulation(t *testing.T) {
+	if testing.Short() {
+		t.Skip("multi-megabyte sketch")
+	}
+	b := ragel.NewBuilder()
+	b.RuleFlag(b.Flag("marker"), b.Lit("marker"))
+	p, err := b.Compile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	sc, err := p.NewScratch()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sc.Close()
+	const bound = (1 << 24) / 7
+	raw := bytes.Repeat([]byte("r"), bound+32768)
+	copy(raw[len(raw)-256:], bytes.Repeat([]byte("blue"), 64))
+	for _, n := range []int{bound, bound + 8, len(raw)} {
+		if _, err := p.ScanStream(raw[:n], 0, ragel.StreamOptions{EnableSketch12: true}, sc); err != nil {
+			t.Fatal(err)
+		}
+		for i, want := range refNgramSketch12(raw[:n]) {
+			if got := sc.Stats.RawSketch12[i]; math.Float32bits(got) != math.Float32bits(want) {
+				t.Fatalf("length %d bucket %d got %g want %g", n, i, got, want)
 			}
 		}
 	}

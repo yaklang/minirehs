@@ -51,6 +51,8 @@ type Program struct {
 	info          minirehs.DatabaseInfo
 	cProg         unsafe.Pointer
 	machines      []compiledMachine
+	rawPairs      *rawPairs
+	plain         *[256]uint32
 	maxGlushkov   int
 	numFlags      int
 	numSlots      int
@@ -72,10 +74,11 @@ type Program struct {
 	prodOfDFA          [MaxParallelDFAs]int8
 	prodSlotOfDFA      [MaxParallelDFAs]int8
 
-	numSubMachines   int
-	subAutoStartMask uint64
-	subEOFOnlyMask   uint64
-	subFactories     []func() TrackState
+	numSubMachines     int
+	subAutoStartMask   uint64
+	subEOFOnlyMask     uint64
+	deferredSketchMask uint64
+	subFactories       []func() TrackState
 
 	// Flat CSR layout for active per-chain step tracking in Scratch:
 	// step slot for (chain m, step k) is at chainStepBase[m] + uint32(k).

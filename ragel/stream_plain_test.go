@@ -1,0 +1,192 @@
+package ragel
+
+import (
+	"bytes"
+	"testing"
+)
+
+type productPrefixTest struct {
+	stream, scalar *Program
+	fast, slow     *Scratch
+	count, events  SlotID
+	last           RegID
+	line, run      FlagID
+	chain          ChainID
+	modes          [4]StreamOptions
+}
+
+// Coprime periods force two products. A leading x or y retires only
+// one of them. Effects can occur immediately after a full commit block.
+func newProductPrefixTest(t testing.TB) *productPrefixTest {
+	t.Helper()
+	b := NewBuilder()
+	count, events := b.Slot("count"), b.Slot("events")
+	last := b.Reg("last")
+	for _, spec := range []struct {
+		name   string
+		period int
+		stop   byte
+		value  int32
+	}{{"left", 23, 'x', 1}, {"right", 29, 'y', 100}} {
+		b.DefineParallelDFA(spec.name, true, func(d *ParallelDFABuilder) {
+			st := d.Start()
+			for i := 1; i <= spec.period; i++ {
+				next := d.Start()
+				if i < spec.period {
+					next = d.NewState("tick")
+					d.OnByte(st, 'a', next)
+				} else {
+					d.OnByte(st, 'a', next, EffectAddSlot(count, spec.value), EffectSetReg(last, spec.value))
+				}
+				d.OnByte(st, spec.stop, DeadDFAState)
+				d.OnByte(st, '!', DeadDFAState, EffectAddSlot(count, 2*spec.value))
+				d.OnDefault(st, st)
+				d.EOFAddSlot(st, count, int32(i)*spec.value)
+				st = next
+			}
+		})
+	}
+	line, run := b.Flag("line"), b.Flag("run")
+	b.LinePrefixFlag(true, false, line, "title")
+	b.RuleFlag(run, b.Re("[pqr][A-Z]{2,7}end", 0))
+	b.OnMatch(b.Lit("AS"), func(c *ActionCtx) { c.AddSlot(events, 1) })
+	chain := b.Chain("sequence", 0, b.Lit("begin"), b.Lit("end"))
+	p, err := b.Compile()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() { _ = p.Close() })
+	if p.NumProductDFAs() != 2 || p.plain == nil {
+		t.Fatal("missing prefix tables")
+	}
+	ref := p.PureGoView()
+	ref.plain = nil
+	newScratch := func(prog *Program) *Scratch {
+		s, err := prog.NewScratch()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = s.Close() })
+		return s
+	}
+	var roles [256]uint8
+	for i := range roles {
+		roles[i] = uint8(i % 6)
+	}
+	full := StreamOptions{
+		CollectMorphology: true, RoleLUT: &roles, EnableWindowEntropy: true,
+		EnableSketch12: true, EnableInlineDecode: true, EnableBase64Peek: true,
+	}
+	syntax, clean, triage := full, full, full
+	syntax.EnableSyntaxWindow = true
+	clean.EnableInlineDecode, clean.EnableBase64Peek = false, false
+	triage.RoleLUT, triage.EnableSketch12 = nil, false
+
+	return &productPrefixTest{
+		stream: p, scalar: ref, fast: newScratch(p), slow: newScratch(ref),
+		count: count, events: events, last: last, line: line, run: run, chain: chain,
+		modes: [4]StreamOptions{full, syntax, clean, triage},
+	}
+}
+
+func (x *productPrefixTest) check(t *testing.T, data []byte, ctx ContextFlag, opt StreamOptions) {
+	t.Helper()
+	a, c := x.fast, x.slow
+	ga, err := x.stream.ScanStream(data, ctx, opt, a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gc, err := x.scalar.ScanStream(data, ctx, opt, c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ga != gc || a.Stats != c.Stats || !bytes.Equal(a.NormBytes(), c.NormBytes()) || !bytes.Equal(a.B64Bytes(), c.B64Bytes()) {
+		t.Fatalf("n=%d cap=%d fast %+v scalar %+v", len(data), opt.MaxDecodeBytes, a.Stats, c.Stats)
+	}
+	for tr := TrackRaw; tr <= TrackBase64; tr++ {
+		if a.TrackSlot(tr, x.count) != c.TrackSlot(tr, x.count) || a.TrackSlot(tr, x.events) != c.TrackSlot(tr, x.events) ||
+			a.TrackReg(tr, x.last) != c.TrackReg(tr, x.last) || a.TrackHasFlag(tr, x.line) != c.TrackHasFlag(tr, x.line) ||
+			a.TrackHasFlag(tr, x.run) != c.TrackHasFlag(tr, x.run) || a.TrackChainHits(tr, x.chain) != c.TrackChainHits(tr, x.chain) ||
+			a.TrackUnfencedHits(tr, x.chain) != c.TrackUnfencedHits(tr, x.chain) {
+			t.Fatalf("n=%d cap=%d track=%d", len(data), opt.MaxDecodeBytes, tr)
+		}
+	}
+}
+
+func TestProductPrefixHandoffs(t *testing.T) {
+	x := newProductPrefixTest(t)
+	text := bytes.Repeat([]byte("a"), 768)
+	for _, opt := range x.modes {
+		for i := 0; i <= 256; i++ {
+			for k, mid := range []string{"ASbegin pQZASend", "\r\n  title!AS", " eyJABCDEFghi01234567==. AS", "%41S + %2565nd", "\t\\u0041S\x00\xff", "begin !end\n"} {
+				data := append([]byte{'x' + byte(i%3)}, text[:i]...)
+				data = append(data, mid...)
+				data = append(data, text[:129+i%67]...)
+				if k%2 == 0 {
+					data = append(data, text[:512]...)
+				}
+				opt.MaxDecodeBytes = []int{0, i + 1, i + 2, i + 3, i + 7, len(data) - 1}[i%6]
+				ctx := ContextFlag(0)
+				if i%5 == 0 {
+					ctx = CtxCodeFenceMask
+				}
+				x.check(t, data, ctx, opt)
+			}
+		}
+	}
+}
+
+func FuzzProductPrefixEvents(f *testing.F) {
+	x := newProductPrefixTest(f)
+	f.Add([]byte("AS begin pABend"), uint8(0), uint16(127))
+	f.Add([]byte("eyJ01Zabc3456== %41S+"), uint8(9), uint16(91))
+	f.Add([]byte("!\\u0041S\t"), uint8(6), uint16(45))
+	f.Fuzz(func(t *testing.T, middle []byte, mode uint8, limit uint16) {
+		if len(middle) > 8192 {
+			t.Skip()
+		}
+		data := append([]byte{"xyz"[mode%3]}, bytes.Repeat([]byte("a"), int(mode))...)
+		data = append(data, middle...)
+		data = append(data, bytes.Repeat([]byte("aAb. "), 28)...)
+		opt := x.modes[mode%4]
+		opt.MaxDecodeBytes = int(limit) % (len(data) + 1)
+		opt.EnableWindowEntropy = mode&4 == 0
+		var ctx ContextFlag
+		if mode&8 != 0 {
+			ctx = CtxCodeFenceMask
+		}
+		x.check(t, data, ctx, opt)
+	})
+}
+
+// Include arbitrary high bytes in the three-byte history. The prefix
+// itself has already passed the ASCII and quote/bracket filters.
+func TestPackedPlainHistory(t *testing.T) {
+	var input [3 + 128]byte
+	for prior := 0; prior < 256; prior++ {
+		input[0], input[1], input[2] = byte(prior), byte(prior^255), byte(prior)
+		prev := uint64(input[0]) | uint64(input[1])<<8 | uint64(input[2])<<16
+		for j := 3; j < len(input); j++ {
+			b := byte((j*31 + prior) % 128)
+			if j%11 < 5 || morphByteLUT[b] > 2 {
+				const token = "Aa..//./zZ "
+				b = token[(j+prior)%len(token)]
+			}
+			input[j] = b
+		}
+		for n := 0; n <= 128; n++ {
+			got := scanLoopVars{prevCase: uint8((prior + n) % 3)}
+			want := got
+			got.plainAdjacent(prev, input[3:3+n:3+n])
+			for i := 3; i < n+3; i++ {
+				want.observeAdjacent(input[:], i, input[i])
+				want.observeCase(morphByteLUT[input[i]])
+			}
+			if got.prevCase != want.prevCase || got.alphaAdj != want.alphaAdj || got.caseFlips != want.caseFlips ||
+				got.repeatAdj != want.repeatAdj || got.periodicAdj != want.periodicAdj {
+				t.Fatalf("plain counters differ for history %06x, n=%d", prev, n)
+			}
+		}
+	}
+}

@@ -99,9 +99,31 @@ type TrackState interface {
 // via OnMatch callbacks and/or OnEOF(ctx). When autoStart is true, ScanStream
 // records subEnteredMask so Reset() and OnEOF() execute normally while keeping
 // activeSubMask == 0 from byte 0 so the C99 fast kernel runs from index 0.
+//
+// With RegionScanner and EnableSketch12, a single active auto-start
+// EOF-only state can opt into deferred raw hashing by implementing
+//
+//	DeferRegionRawSketch12(n int) []uint32
+//
+// Returning n-2 writable words requests rolling gram keys instead of
+// RawSketch12. The first key is the first three ASCII-folded bytes,
+// most significant byte first. Each subsequent key is a four-gram
+// with the three-byte suffix in its low 24 bits. Read the keys at
+// raw EOF or in the visitor. RawSketch12 stays zero for that lane.
+// Other lengths, multiple receivers, syntax collection or a skipped
+// state leave the ordinary sketch enabled. The method need not be called
+// for every length. Reset should forget any previous transfer. Normalized
+// and base64 sketches are unaffected.
 type EOFOnlyTrackState interface {
 	TrackState
 	EOFOnly() bool
+}
+
+// regionSketchReceiver is the optional raw transfer described on
+// EOFOnlyTrackState. The same state can accept some sizes and decline others.
+type regionSketchReceiver interface {
+	EOFOnlyTrackState
+	DeferRegionRawSketch12(n int) []uint32
 }
 
 type trackStateSpec struct {
@@ -1511,12 +1533,12 @@ func (sc *Scratch) trackPtr(tr TrackKind) *trackRuntime {
 		if !sc.Stats.HasDecoded {
 			return nil
 		}
-		return &sc.decTrack
+		return sc.decTrack.trackRuntime
 	case TrackBase64:
 		if sc.Stats.B64Len <= 0 {
 			return nil
 		}
-		return &sc.b64Track
+		return sc.b64Track.trackRuntime
 	default:
 		return &sc.rawTrack
 	}
@@ -1527,17 +1549,14 @@ func (sc *Scratch) HasFlag(f FlagID) bool {
 		return false
 	}
 	w := f >> 6
-	bit := uint64(1) << (f & 63)
-	if (sc.rawTrack.flags[w] & bit) != 0 {
-		return true
+	matches := sc.rawTrack.flags[w]
+	if sc.Stats.HasDecoded && sc.decTrack.trackRuntime != nil {
+		matches |= sc.decTrack.flags[w]
 	}
-	if sc.Stats.HasDecoded && (sc.decTrack.flags[w]&bit) != 0 {
-		return true
+	if sc.Stats.B64Len > 0 && sc.b64Track.trackRuntime != nil {
+		matches |= sc.b64Track.flags[w]
 	}
-	if sc.Stats.B64Len > 0 && (sc.b64Track.flags[w]&bit) != 0 {
-		return true
-	}
-	return false
+	return matches&(uint64(1)<<(f&63)) != 0
 }
 
 func (sc *Scratch) HasUnfencedFlag(f FlagID) bool {
@@ -1545,17 +1564,14 @@ func (sc *Scratch) HasUnfencedFlag(f FlagID) bool {
 		return false
 	}
 	w := f >> 6
-	bit := uint64(1) << (f & 63)
-	if (sc.rawTrack.unfFlags[w] & bit) != 0 {
-		return true
+	matches := sc.rawTrack.unfFlags[w]
+	if sc.Stats.HasDecoded && sc.decTrack.trackRuntime != nil {
+		matches |= sc.decTrack.unfFlags[w]
 	}
-	if sc.Stats.HasDecoded && (sc.decTrack.unfFlags[w]&bit) != 0 {
-		return true
+	if sc.Stats.B64Len > 0 && sc.b64Track.trackRuntime != nil {
+		matches |= sc.b64Track.unfFlags[w]
 	}
-	if sc.Stats.B64Len > 0 && (sc.b64Track.unfFlags[w]&bit) != 0 {
-		return true
-	}
-	return false
+	return matches&(uint64(1)<<(f&63)) != 0
 }
 
 // BuildFlagMask compiles a group of flags of the same program for
@@ -1615,10 +1631,10 @@ func (sc *Scratch) Slot(s SlotID) int32 {
 		return 0
 	}
 	v := sc.rawTrack.slots[s]
-	if sc.Stats.HasDecoded && sc.decTrack.slots[s] > v {
+	if sc.Stats.HasDecoded && sc.decTrack.trackRuntime != nil && sc.decTrack.slots[s] > v {
 		v = sc.decTrack.slots[s]
 	}
-	if sc.Stats.B64Len > 0 && sc.b64Track.slots[s] > v {
+	if sc.Stats.B64Len > 0 && sc.b64Track.trackRuntime != nil && sc.b64Track.slots[s] > v {
 		v = sc.b64Track.slots[s]
 	}
 	return v
@@ -1640,10 +1656,10 @@ func (sc *Scratch) Reg(r RegID) int32 {
 		return 0
 	}
 	v := sc.rawTrack.regs[r]
-	if sc.Stats.HasDecoded && sc.decTrack.regs[r] > v {
+	if sc.Stats.HasDecoded && sc.decTrack.trackRuntime != nil && sc.decTrack.regs[r] > v {
 		v = sc.decTrack.regs[r]
 	}
-	if sc.Stats.B64Len > 0 && sc.b64Track.regs[r] > v {
+	if sc.Stats.B64Len > 0 && sc.b64Track.trackRuntime != nil && sc.b64Track.regs[r] > v {
 		v = sc.b64Track.regs[r]
 	}
 	return v

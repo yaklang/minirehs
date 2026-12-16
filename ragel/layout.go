@@ -58,8 +58,12 @@ func (a *layoutAccum) push(i int, b byte) {
 
 func (sc *Scratch) clearLayouts() {
 	sc.rawTrack.layout.limit = 0
-	sc.decTrack.layout.limit = 0
-	sc.b64Track.layout.limit = 0
+	if sc.decTrack.trackRuntime != nil {
+		sc.decTrack.layout.limit = 0
+	}
+	if sc.b64Track.trackRuntime != nil {
+		sc.b64Track.layout.limit = 0
+	}
 }
 
 // RawLayout borrows a read-only view after ScanStream or ScanStreamBatch

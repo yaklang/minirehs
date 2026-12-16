@@ -1,6 +1,7 @@
 package ragel
 
 import (
+	"slices"
 	"strings"
 	"testing"
 	"unsafe"
@@ -324,5 +325,56 @@ func TestScriptBounds(t *testing.T) {
 		}
 	}); n != 0 {
 		t.Fatalf("reused script observer allocated %g", n)
+	}
+}
+
+// The second delimiter may arrive in a later chunk. A comment must
+// replay its opener once, while a scheme separator stays inactive.
+func TestScriptPendingOpener(t *testing.T) {
+	var events []SyntaxEvent
+	s, err := NewSyntaxState(SyntaxOptions{
+		Languages: SyntaxAll, JavaScriptRelations: true, MarkupRelations: true, Sequence: true,
+	}, func(e SyntaxEvent) {
+		events = append(events, e)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		input    string
+		comments int
+	}{
+		{"// page\nrender(item)", 1},
+		{"/* draft */ view.render(row)", 1},
+		{"https://example.test/page", 0},
+		{"path / * display", 0},
+		{"page &amp; list <p>item</p>", 0},
+		{"for (item of rows) { view(item) }", 0},
+	} {
+		raw := []byte(tc.input)
+		var summary SyntaxSummary
+		var want []SyntaxEvent
+		for i := 0; i <= len(raw); i++ {
+			events = events[:0]
+			s.Reset()
+			s.Push(raw[:i])
+			s.Push(raw[i:])
+			got := *s.Finish()
+			if i == 0 {
+				summary = got
+				want = slices.Clone(events)
+				n := 0
+				for _, e := range want {
+					if e.Language == SyntaxJavaScript && e.Role == RoleComment {
+						n++
+					}
+				}
+				if n != tc.comments {
+					t.Fatalf("%q: got %d comments, want %d", tc.input, n, tc.comments)
+				}
+			} else if got != summary || !slices.Equal(events, want) {
+				t.Fatalf("%q: different summary or events at split %d", tc.input, i)
+			}
+		}
 	}
 }

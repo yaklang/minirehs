@@ -43,8 +43,8 @@ type Scratch struct {
 	// Streaming state-machine tracks, inline multi-layer decoder, and online statistical accumulators:
 	Stats           StreamStats
 	rawTrack        trackRuntime
-	decTrack        trackRuntime
-	b64Track        trackRuntime
+	decTrack        derivedTrack
+	b64Track        derivedTrack
 	normBuf         []byte
 	normSpan        []int32
 	normRawFrom     []int32
@@ -54,12 +54,16 @@ type Scratch struct {
 	curBracketDepth int
 	sd              streamDecoder
 	rawSketch       sketchAccum
+	rawSketchKeys   []uint32
+	sketchOwnerMask uint64
+	sketchOwner     regionSketchReceiver
 	decSketch       sketchAccum
 	b64Sketch       sketchAccum
 	b64State        b64Tracker
 	actx            ActionCtx
 	scratchFixed
 	cgo              cgoScratch
+	regionLane       bool
 	statsDirtyMorph  bool
 	statsDirtyRoles  bool
 	statsDirtyNorm   bool
@@ -70,6 +74,12 @@ type Scratch struct {
 
 // NewScratch allocates a reusable per-goroutine Scratch bound to this Program.
 func (p *Program) NewScratch() (*Scratch, error) {
+	return p.newScratch(false)
+}
+
+// Standalone Scratch reserves the documented default decoder capacity
+// up front. Region scanners own their lanes and grow each one on demand.
+func (p *Program) newScratch(regionLane bool) (*Scratch, error) {
 	if p == nil || (p.db == nil && len(p.machines) == 0) {
 		return nil, errors.New("ragel.NewScratch: nil Program")
 	}
@@ -83,17 +93,9 @@ func (p *Program) NewScratch() (*Scratch, error) {
 	}
 	nc := p.numChains
 	ns := p.totalStepSlots
-	normSpan := make([]int32, 2*DefaultMaxDecodeBytes)
 	sc := &Scratch{
+		regionLane:       regionLane,
 		rehsScratch:      rs,
-		hitBuf:           make([]minirehs.Match, 0, 128),
-		stepLastTo:       make([]int32, ns*stepHistSlots),
-		stepUnfencedTo:   make([]int32, ns*stepHistSlots),
-		stepUnfStart:     make([]int32, ns*stepHistSlots),
-		maxStepReached:   make([]uint8, nc),
-		maxUnfencedStep:  make([]uint8, nc),
-		lastHitEnd:       make([]int32, nc),
-		lastUnfencedEnd:  make([]int32, nc),
 		ChainDepth:       make([]float32, nc),
 		ChainHits:        make([]uint16, nc),
 		UnfencedDepth:    make([]float32, nc),
@@ -101,16 +103,31 @@ func (p *Program) NewScratch() (*Scratch, error) {
 		FencedHits:       make([]uint16, nc),
 		UnfencedSpanFrom: make([]int32, nc),
 		UnfencedSpanTo:   make([]int32, nc),
-		normBuf:          make([]byte, DefaultMaxDecodeBytes),
-		normSpan:         normSpan,
-		normRawFrom:      normSpan[:DefaultMaxDecodeBytes],
-		normRawTo:        normSpan[DefaultMaxDecodeBytes : 2*DefaultMaxDecodeBytes],
 	}
-	sc.rawTrack.init(nc, ns, p)
-	sc.decTrack.init(nc, ns, p)
-	sc.b64Track.init(nc, ns, p)
-	sc.sd.q1.ensure(decodeStageBufCap)
-	sc.sd.q2.ensure(decodeStageBufCap)
+	if !regionLane || p.db != nil {
+		sc.hitBuf = make([]minirehs.Match, 0, 128)
+		sc.initMatchHistory(nc, ns)
+	}
+	sc.rawTrack.init(nc, ns, p, p.newSubStates())
+	// Keep user factories in the same lane and call order, even if the
+	// corresponding transform is never taken.
+	sc.decTrack.dormant = p.newSubStates()
+	sc.b64Track.dormant = p.newSubStates()
+	if !regionLane {
+		sc.decTrack.ensure(p)
+		sc.b64Track.ensure(p)
+		// Standalone reuse is allocation-free even on the first dense
+		// runner set. AC-only machines can never start such a runner.
+		for i := range p.machines {
+			if len(p.machines[i].glushkovs) > 0 {
+				sc.rawTrack.reserveRunners(maxRunners)
+				sc.decTrack.reserveRunners(maxRunners)
+				sc.b64Track.reserveRunners(maxRunners)
+				break
+			}
+		}
+		ensureStreamDecodeBufs(sc, DefaultMaxDecodeBytes, false)
+	}
 	// Pre-bind method value once so p.db.Scan never escapes a per-call closure!
 	sc.onMatch = sc.collectMatch
 	return sc, nil
@@ -131,10 +148,29 @@ func (sc *Scratch) Close() error {
 	return nil
 }
 
+// Streaming regions keep their frontiers in trackRuntime. Only the
+// separate sorted-match evaluator needs this second set of histories.
+// The public result slices are still initialized for every lane.
+func (sc *Scratch) initMatchHistory(nc, ns int) {
+	n := ns * stepHistSlots
+	buf := make([]int32, 3*n+2*nc)
+	sc.stepLastTo = buf[:n:n]
+	sc.stepUnfencedTo = buf[n : 2*n : 2*n]
+	sc.stepUnfStart = buf[2*n : 3*n : 3*n]
+	sc.lastHitEnd = buf[3*n : 3*n+nc : 3*n+nc]
+	sc.lastUnfencedEnd = buf[3*n+nc:]
+	steps := make([]uint8, 2*nc)
+	sc.maxStepReached = steps[:nc:nc]
+	sc.maxUnfencedStep = steps[nc:]
+}
+
 func (sc *Scratch) resetStateOnly(nc, ns int) {
 	sc.clearLayouts()
 	sc.rawTrack.lexer.limit = 0
 	nSlots := ns * stepHistSlots
+	if len(sc.stepLastTo) < nSlots || len(sc.maxStepReached) < nc {
+		sc.initMatchHistory(nc, ns)
+	}
 	for i := 0; i < nSlots; i++ {
 		sc.stepLastTo[i] = -1
 		sc.stepUnfencedTo[i] = -1

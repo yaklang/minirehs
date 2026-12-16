@@ -89,26 +89,67 @@ func signedGram(weight float32, bit uint64) float32 {
 	return weight * float32(1-2*int32(bit&1))
 }
 
+func sketchHash3(g uint64) uint64 {
+	h := (g ^ 0x517cc1b727220a95) * 0xbf58476d1ce4e5b9
+	h ^= h >> 27
+	h *= 0x94d049bb133111eb
+	return h ^ h>>31
+}
+
+func sketchHash4(g uint64) uint64 {
+	h := (g ^ 0x9e3779b97f4a7c15) * 0x94d049bb133111eb
+	return h ^ h>>29
+}
+
 func (sa *sketchAccum) push(rawByte byte) {
 	lb := asciiLowerLUT[rawByte]
 	if sa.cnt < 3 {
 		sa.pushWarmup(lb)
 		return
 	}
-	g3 := sa.g3
-	h := (g3 ^ 0x517cc1b727220a95) * 0xbf58476d1ce4e5b9
-	h ^= h >> 27
-	h *= 0x94d049bb133111eb
-	h ^= h >> 31
-	bucket := int(h % 12)
-	sa.acc[bucket] += signedGram(1.0, h>>5)
-	g4 := (g3 << 8) | uint64(lb)
-	h4 := (g4 ^ 0x9e3779b97f4a7c15) * 0x94d049bb133111eb
-	h4 ^= h4 >> 29
-	b4 := int(h4 % 12)
-	sa.acc[b4] += signedGram(0.75, h4>>6)
+	h := sketchHash3(sa.g3)
+	sa.acc[h%12] += signedGram(1, h>>5)
+	g4 := sa.g3<<8 | uint64(lb)
+	h4 := sketchHash4(g4)
+	sa.acc[h4%12] += signedGram(.75, h4>>6)
 	sa.g3 = g4 & 0xffffff
 	sa.cnt++
+}
+
+// At most seven quarters per byte. Beyond the exact float32 integer
+// range even regrouping two contributions can affect the result.
+const exactSketchBytes = (1 << 24) / 7
+
+func sketchLane(q *[12]int32, h, h4 uint64) {
+	q[h%12] += 4 - int32((h>>5)&1)*8
+	q[h4%12] += 3 - int32((h4>>6)&1)*6
+}
+
+func (sa *sketchAccum) pushSlice(src []byte) {
+	if len(src) >= 32 && sa.cnt <= exactSketchBytes-len(src) {
+		for sa.cnt < 3 {
+			sa.pushWarmup(asciiLowerLUT[src[0]])
+			src = src[1:]
+		}
+		var q [4][12]int32
+		g := sa.g3
+		sa.cnt += len(src) &^ 3
+		for ; len(src) >= 4; src = src[4:] {
+			g = g<<32 | uint64(asciiLowerLUT[src[0]])<<24 | uint64(asciiLowerLUT[src[1]])<<16 |
+				uint64(asciiLowerLUT[src[2]])<<8 | uint64(asciiLowerLUT[src[3]])
+			sketchLane(&q[0], sketchHash3(g>>32&0xffffff), sketchHash4(g>>24&0xffffffff))
+			sketchLane(&q[1], sketchHash3(g>>24&0xffffff), sketchHash4(g>>16&0xffffffff))
+			sketchLane(&q[2], sketchHash3(g>>16&0xffffff), sketchHash4(g>>8&0xffffffff))
+			sketchLane(&q[3], sketchHash3(g>>8&0xffffff), sketchHash4(g&0xffffffff))
+		}
+		sa.g3 = g & 0xffffff
+		for i := range sa.acc {
+			sa.acc[i] += float32(q[0][i]+q[1][i]+q[2][i]+q[3][i]) * .25
+		}
+	}
+	for _, b := range src {
+		sa.push(b)
+	}
 }
 
 func (sa *sketchAccum) finish(dst *[12]float32) {
@@ -132,10 +173,7 @@ func (sa *sketchAccum) finish(dst *[12]float32) {
 		return
 	}
 	acc := sa.acc
-	h := (sa.g3 ^ 0x517cc1b727220a95) * 0xbf58476d1ce4e5b9
-	h ^= h >> 27
-	h *= 0x94d049bb133111eb
-	h ^= h >> 31
+	h := sketchHash3(sa.g3)
 	bucket := int(h % 12)
 	acc[bucket] += signedGram(1.0, h>>5)
 	var sq float64
@@ -176,10 +214,10 @@ func computeWin24EntropyBuf(seg []byte, f *[256]uint8) float64 {
 	nt := 0
 	for j := 0; j < 24; j++ {
 		b := seg[j]
-		if f[b] == 0 {
-			touched[nt] = b
-			nt++
-		}
+		// nt <= j. Counts before the increment are in [0,23], so
+		// only a first occurrence underflows and sets the high bit.
+		touched[nt] = b
+		nt += int((f[b] - 1) >> 7)
 		f[b]++
 	}
 	var sum float64
@@ -187,9 +225,7 @@ func computeWin24EntropyBuf(seg []byte, f *[256]uint8) float64 {
 		b := touched[k]
 		c := f[b]
 		f[b] = 0
-		if c > 1 {
-			sum += winEntropyCLog2CLUT[c]
-		}
+		sum += winEntropyCLog2CLUT[c] // 1 * log2(1) == 0
 	}
 	// Explicit float64() rounding barrier forbids FMA fusion (Go fuses x*y±z on arm64/ppc64/s390x),
 	// keeping Pure-Go bit-exact with the C99 path compiled with -ffp-contract=off on every GOARCH.
@@ -205,6 +241,9 @@ func computeWin24EntropyBuf(seg []byte, f *[256]uint8) float64 {
 var (
 	asciiLowerLUT [256]byte
 	escapeCandLUT [256]bool
+	// In an active decoder, additional bytes can continue an escape
+	// or depend on lookbehind. Matches ragel_sd_lead in the C kernel.
+	decodeLead [256]uint8
 )
 
 func init() {
@@ -220,6 +259,9 @@ func init() {
 			0xc0, 0xc1, 0xc4, 0xe0, 0xe2, 0xe5, 0xef, 0xf0,
 			'0', '\'', '"':
 			escapeCandLUT[i] = true
+			decodeLead[i] = 1
+		case '*', '\t', '\r', '\n', '+':
+			decodeLead[i] = 1
 		}
 	}
 }
@@ -370,33 +412,18 @@ type decodeStageBuf struct {
 	head    int
 	tail    int
 
-	inCSSHexRun      bool
-	tagOpenAge       int // -1 when outside short <tag...>
-	lastOutByte      byte
-	hasLastOut       bool
-	changed          bool
-	shortFlagsReady  bool
-	stripJSONSplit   bool
-	stripShellDblBS  bool
-	stripShellEmptyQ bool
-	stripEscELBraces bool
-	convertQueryPlus bool
+	history [2 * decodeTrail]byte
+	saved   uint8
 }
 
 func (sb *decodeStageBuf) reset() {
-	sb.head = 0
-	sb.tail = 0
-	sb.inCSSHexRun = false
-	sb.tagOpenAge = -1
-	sb.lastOutByte = 0
-	sb.hasLastOut = false
-	sb.changed = false
-	sb.shortFlagsReady = false
-	sb.stripJSONSplit = false
-	sb.stripShellDblBS = false
-	sb.stripShellEmptyQ = false
-	sb.stripEscELBraces = false
-	sb.convertQueryPlus = false
+	sb.head, sb.tail, sb.saved = 0, 0, 0
+}
+
+// Reserve room for the four-byte emit path and the ten-byte history,
+// including when reset constructs a decoder outside of Scratch.
+func decodeStageCapacity(limit int) int {
+	return min(limit, decodeStageBufCap-16) + 16
 }
 
 func (sb *decodeStageBuf) ensure(capBytes int) {
@@ -420,11 +447,38 @@ func (sb *decodeStageBuf) push(b byte, rf, rt int32) {
 	sb.tail++
 }
 
+// The next decoder stage never mutates the producer's output. Borrow
+// the last ten bytes directly until a compaction consumes part of them.
+const decodeTrail = 10
+
+func (sb *decodeStageBuf) trail() []byte {
+	if sb.tail >= decodeTrail {
+		return sb.data[sb.tail-decodeTrail : sb.tail]
+	}
+	if sb.saved == 0 {
+		return sb.data[:sb.tail]
+	}
+	return sb.trailAfterDrain()
+}
+
+func (sb *decodeStageBuf) trailAfterDrain() []byte {
+	n := int(sb.saved)
+	copy(sb.history[n:], sb.data[:sb.tail])
+	return sb.history[n+sb.tail-decodeTrail : n+sb.tail]
+}
+
 func (sb *decodeStageBuf) compact() {
 	if sb.head == 0 {
 		return
 	}
 	rem := sb.tail - sb.head
+	// A single variable-length conversion may empty the queue. Save
+	// only the consumed suffix needed for lookbehind. Keeping it live
+	// in the queue would shift subsequent drain and strip decisions.
+	// The full queue always has room for at least decodeTrail bytes.
+	if rem < decodeTrail {
+		sb.saved = uint8(copy(sb.history[:], sb.data[sb.tail-decodeTrail:sb.head]))
+	}
 	if rem > 0 {
 		copy(sb.data[:rem], sb.data[sb.head:sb.tail])
 		copy(sb.rawFrom[:rem], sb.rawFrom[sb.head:sb.tail])
@@ -681,6 +735,9 @@ type decodeStepResult struct {
 
 // decodeOneStep decodes a single escape or normalized token at src[0:].
 // prevTrail holds up to 10 recently emitted bytes for lookbehind checks.
+// Each of the three queues inlines the decodeLead == 0 case. It emits
+// one folded byte, ends a CSS hex run and preserves the input endpoints.
+// Keep the drain points and tag age transitions identical in both paths.
 func decodeOneStep(
 	src []byte,
 	prevTrail []byte,
@@ -693,6 +750,10 @@ func decodeOneStep(
 	n := len(src)
 	b := src[0]
 	var res decodeStepResult
+	if decodeLead[b] == 0 {
+		res.consumed, res.emitLen, res.emit[0] = 1, 1, asciiLowerLUT[b]
+		return res
+	}
 	var lastByte byte
 	hasLast := len(prevTrail) > 0
 	if hasLast {
@@ -1738,6 +1799,7 @@ type streamDecoder struct {
 	seenSpace   bool
 	seenPlus    bool
 	s0Changed   bool
+	q1MayDecode uint8
 	s0NextIdx   int
 	decLimit    int
 
@@ -1745,10 +1807,6 @@ type streamDecoder struct {
 	q1 decodeStageBuf
 	q2 decodeStageBuf
 
-	s0Trail    [10]byte
-	s0TrailLen uint8
-	s1Trail    [10]byte
-	s1TrailLen uint8
 	s2Trail    [10]byte
 	s2TrailLen uint8
 
@@ -1782,15 +1840,15 @@ func (sd *streamDecoder) reset(decLimit int) {
 	sd.seenSpace = false
 	sd.seenPlus = false
 	sd.s0Changed = false
+	sd.q1MayDecode = 0
 	sd.s0NextIdx = 0
 	sd.decLimit = decLimit
 	sd.s0.reset()
-	sd.q1.ensure(decodeStageBufCap)
-	sd.q2.ensure(decodeStageBufCap)
+	capacity := decodeStageCapacity(decLimit)
+	sd.q1.ensure(capacity)
+	sd.q2.ensure(capacity)
 	sd.q1.reset()
 	sd.q2.reset()
-	sd.s0TrailLen = 0
-	sd.s1TrailLen = 0
 	sd.s2TrailLen = 0
 	sd.s1CSSHexRun = false
 	sd.s1TagAge = -1
@@ -1846,6 +1904,15 @@ func (sd *streamDecoder) drainQ2(atEOF bool, normBuf []byte, normRawFrom, normRa
 	}
 	for sd.q2.tail-sd.q2.head > minKeep {
 		h := sd.q2.head
+		if ch := sd.q2.data[h]; decodeLead[ch] == 0 {
+			out := asciiLowerLUT[ch]
+			sd.q2.head++
+			sd.s2CSSHexRun = false
+			sd.s2TagAge = updateTagAge(sd.s2TagAge, out)
+			pushTrail(&sd.s2Trail, &sd.s2TrailLen, out)
+			sd.pushNormByte(out, sd.q2.rawFrom[h], sd.q2.rawTo[h], normBuf, normRawFrom, normRawTo, stats)
+			continue
+		}
 		res := decodeOneStep(
 			sd.q2.data[h:sd.q2.tail],
 			sd.s2Trail[:sd.s2TrailLen],
@@ -1886,6 +1953,13 @@ func (sd *streamDecoder) drainQ2(atEOF bool, normBuf []byte, normRawFrom, normRa
 }
 
 func (sd *streamDecoder) drainQ1(atEOF bool, normBuf []byte, normRawFrom, normRawTo []int32, stats *StreamStats) {
+	// Stage zero case-folded every emitted byte. If none can start a
+	// conversion and no part of this queue reached stage one, both
+	// subsequent stages are identities, including their source maps.
+	if atEOF && sd.q1MayDecode == 0 && !sd.s1FlagsChecked && sd.normOut == 0 {
+		sd.finishStable(&sd.q1, normBuf, normRawFrom, normRawTo, stats)
+		return
+	}
 	minKeep := 1080
 	if atEOF {
 		minKeep = 0
@@ -1900,9 +1974,20 @@ func (sd *streamDecoder) drainQ1(atEOF bool, normBuf []byte, normRawFrom, normRa
 	}
 	for sd.q1.tail-sd.q1.head > minKeep {
 		h := sd.q1.head
+		if ch := sd.q1.data[h]; decodeLead[ch] == 0 {
+			out := asciiLowerLUT[ch]
+			sd.q1.head++
+			sd.s1CSSHexRun = false
+			sd.s1TagAge = updateTagAge(sd.s1TagAge, out)
+			if sd.q2.tail >= len(sd.q2.data)-4 {
+				sd.drainQ2(false, normBuf, normRawFrom, normRawTo, stats)
+			}
+			sd.q2.push(out, sd.q1.rawFrom[h], sd.q1.rawTo[h])
+			continue
+		}
 		res := decodeOneStep(
 			sd.q1.data[h:sd.q1.tail],
-			sd.s1Trail[:sd.s1TrailLen],
+			sd.q2.trail(),
 			1,
 			false,
 			sd.s1StripJSONSplit,
@@ -1937,37 +2022,83 @@ func (sd *streamDecoder) drainQ1(atEOF bool, normBuf []byte, normRawFrom, normRa
 				sd.drainQ2(false, normBuf, normRawFrom, normRawTo, stats)
 			}
 			sd.q2.push(b, rf, rt)
-			pushTrail(&sd.s1Trail, &sd.s1TrailLen, b)
 		}
 	}
 	if atEOF && !sd.q2Changed && sd.normOut == 0 {
-		rem := sd.q2.tail - sd.q2.head
-		if rem > 0 {
-			avail := len(normBuf) - sd.normOut
-			if rem > avail {
-				rem = avail
-			}
-			copy(normBuf[sd.normOut:sd.normOut+rem], sd.q2.data[sd.q2.head:sd.q2.head+rem])
-			if len(normBuf) > denseNormLimit {
-				for k := 0; k < rem; k++ {
-					putNormEndpoint(normRawFrom, len(normBuf), sd.normOut+k, sd.q2.rawFrom[sd.q2.head+k])
-					putNormEndpoint(normRawTo, len(normBuf), sd.normOut+k, sd.q2.rawTo[sd.q2.head+k])
-				}
-			} else {
-				copy(normRawFrom[sd.normOut:sd.normOut+rem], sd.q2.rawFrom[sd.q2.head:sd.q2.head+rem])
-				copy(normRawTo[sd.normOut:sd.normOut+rem], sd.q2.rawTo[sd.q2.head:sd.q2.head+rem])
-			}
-			for k := 0; k < rem; k++ {
-				idx := sd.normOut + k
-				accumNormByteStats(normBuf[idx], idx, sd, stats)
-			}
-			sd.normOut += rem
-			sd.q2.head += rem
-			stats.NormLen = sd.normOut
-		}
+		sd.finishStable(&sd.q2, normBuf, normRawFrom, normRawTo, stats)
 		return
 	}
 	sd.drainQ2(atEOF, normBuf, normRawFrom, normRawTo, stats)
+}
+
+// Called only while the output is empty and this queue is final.
+func (sd *streamDecoder) finishStable(q *decodeStageBuf, normBuf []byte, normRawFrom, normRawTo []int32, stats *StreamStats) {
+	n := min(q.tail-q.head, len(normBuf))
+	copy(normBuf[:n], q.data[q.head:q.head+n])
+	if len(normBuf) > denseNormLimit {
+		for k := 0; k < n; k++ {
+			putNormEndpoint(normRawFrom, len(normBuf), k, q.rawFrom[q.head+k])
+			putNormEndpoint(normRawTo, len(normBuf), k, q.rawTo[q.head+k])
+		}
+	} else {
+		copy(normRawFrom[:n], q.rawFrom[q.head:q.head+n])
+		copy(normRawTo[:n], q.rawTo[q.head:q.head+n])
+	}
+	for k, b := range normBuf[:n] {
+		accumNormByteStats(b, k, sd, stats)
+	}
+	sd.normOut, stats.NormLen = n, n
+	q.head += n
+}
+
+// Complete hex escapes and an earlier translated plus always require
+// a fork. Only ambiguous triggers need a bounded lookbehind probe.
+// The actual decoder determines the output, counters and source spans.
+func (sd *streamDecoder) changesAt(raw []byte, i int, stats *StreamStats) bool {
+	if sd.s0.convertQueryPlus && sd.seenPlus ||
+		raw[i] == '%' && sd.decLimit-i >= 3 && isHexByte(raw[i+1]) && isHexByte(raw[i+2]) {
+		return true
+	}
+	var tmpTrail [10]byte
+	tLen := 0
+	startT := i - 10
+	if startT < 0 {
+		startT = 0
+	}
+	for k := startT; k < i; k++ {
+		ch := asciiLowerLUT[raw[k]]
+		if sd.s0.convertQueryPlus && ch == '+' {
+			ch = ' '
+		}
+		tmpTrail[tLen] = ch
+		tLen++
+	}
+	tagAge := -1
+	if i > 0 {
+		startTag := i - 25
+		if startTag < 0 {
+			startTag = 0
+		}
+		for k := startTag; k < i; k++ {
+			tagAge = updateTagAge(tagAge, asciiLowerLUT[raw[k]])
+		}
+	}
+	var probeStats StreamStats
+	probeStats.CommentHits = stats.CommentHits
+	res := decodeOneStep(
+		raw[i:sd.decLimit],
+		tmpTrail[:tLen],
+		0,
+		sd.s0.convertQueryPlus,
+		sd.s0.stripJSONSplit,
+		sd.s0.stripShellDblBS,
+		sd.s0.stripShellEmptyQ,
+		sd.s0.stripEscELBraces,
+		false,
+		tagAge,
+		&probeStats,
+	)
+	return res.changed
 }
 
 func (sd *streamDecoder) stepRawByte(raw []byte, i int, normBuf []byte, normRawFrom, normRawTo []int32, stats *StreamStats) {
@@ -1989,49 +2120,7 @@ func (sd *streamDecoder) stepRawByte(raw []byte, i int, normBuf []byte, normRawF
 				sd.s0.shortFlagsChecked = true
 				sd.s0.stripJSONSplit, sd.s0.stripShellDblBS, sd.s0.stripShellEmptyQ, sd.s0.stripEscELBraces = computeShortStripFlags(raw[:sd.decLimit])
 			}
-			// Build temporary lookbehind from raw[:i] to verify this trigger truly decodes at i
-			var tmpTrail [10]byte
-			tLen := 0
-			startT := i - 10
-			if startT < 0 {
-				startT = 0
-			}
-			// A rejected probe must never walk the entire prefix again.
-			hasPrePlus := sd.s0.convertQueryPlus && sd.seenPlus
-			for k := startT; k < i; k++ {
-				ch := asciiLowerLUT[raw[k]]
-				if sd.s0.convertQueryPlus && ch == '+' {
-					ch = ' '
-				}
-				tmpTrail[tLen] = ch
-				tLen++
-			}
-			tagAge := -1
-			if i > 0 {
-				startTag := i - 25
-				if startTag < 0 {
-					startTag = 0
-				}
-				for k := startTag; k < i; k++ {
-					tagAge = updateTagAge(tagAge, asciiLowerLUT[raw[k]])
-				}
-			}
-			var probeStats StreamStats
-			probeStats.CommentHits = stats.CommentHits
-			res := decodeOneStep(
-				raw[i:sd.decLimit],
-				tmpTrail[:tLen],
-				0,
-				sd.s0.convertQueryPlus,
-				sd.s0.stripJSONSplit,
-				sd.s0.stripShellDblBS,
-				sd.s0.stripShellEmptyQ,
-				sd.s0.stripEscELBraces,
-				false,
-				tagAge,
-				&probeStats,
-			)
-			if !res.changed && !hasPrePlus {
+			if !sd.changesAt(raw, i, stats) {
 				if b == ' ' {
 					sd.seenSpace = true
 				}
@@ -2049,8 +2138,8 @@ func (sd *streamDecoder) stepRawByte(raw []byte, i int, normBuf []byte, normRawF
 				if sd.q1.tail >= len(sd.q1.data)-4 {
 					sd.drainQ1(false, normBuf, normRawFrom, normRawTo, stats)
 				}
+				sd.q1MayDecode |= decodeLead[outB]
 				sd.q1.push(outB, int32(k), int32(k+1))
-				pushTrail(&sd.s0Trail, &sd.s0TrailLen, outB)
 				sd.s0.tagOpenAge = updateTagAge(sd.s0.tagOpenAge, outB)
 			}
 			sd.s0NextIdx = i
@@ -2065,9 +2154,24 @@ func (sd *streamDecoder) stepRawByte(raw []byte, i int, normBuf []byte, normRawF
 	}
 
 	if i == sd.s0NextIdx {
+		if decodeLead[b] == 0 {
+			out := asciiLowerLUT[b]
+			sd.s0.inCSSHexRun = false
+			sd.s0.tagOpenAge = updateTagAge(sd.s0.tagOpenAge, out)
+			if sd.q1.tail >= len(sd.q1.data)-4 {
+				sd.drainQ1(false, normBuf, normRawFrom, normRawTo, stats)
+			}
+			sd.q1MayDecode |= decodeLead[out]
+			sd.q1.push(out, int32(i), int32(i+1))
+			sd.s0NextIdx = i + 1
+			if sd.q1.tail-sd.q1.head >= 1080 {
+				sd.drainQ1(false, normBuf, normRawFrom, normRawTo, stats)
+			}
+			return
+		}
 		res := decodeOneStep(
 			raw[i:sd.decLimit],
-			sd.s0Trail[:sd.s0TrailLen],
+			sd.q1.trail(),
 			0,
 			sd.s0.convertQueryPlus,
 			sd.s0.stripJSONSplit,
@@ -2100,8 +2204,8 @@ func (sd *streamDecoder) stepRawByte(raw []byte, i int, normBuf []byte, normRawF
 			if sd.q1.tail >= len(sd.q1.data)-4 {
 				sd.drainQ1(false, normBuf, normRawFrom, normRawTo, stats)
 			}
+			sd.q1MayDecode |= decodeLead[outB]
 			sd.q1.push(outB, rf, rt)
-			pushTrail(&sd.s0Trail, &sd.s0TrailLen, outB)
 		}
 		sd.s0NextIdx = i + res.consumed
 		if sd.q1.tail-sd.q1.head >= 1080 {

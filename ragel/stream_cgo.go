@@ -4,6 +4,8 @@ package ragel
 
 /*
 #cgo CFLAGS: -O3 -std=c99 -Wall
+#cgo minirehs_scalar_stats CFLAGS: -DRAGEL_SCALAR_STATS
+#cgo amd64,minirehs_avx2 CFLAGS: -DRAGEL_ENABLE_AVX2_RAW
 #include "stream_fast.h"
 */
 import "C"
@@ -14,6 +16,8 @@ import (
 	"sync"
 	"unicode"
 	"unsafe"
+
+	"golang.org/x/sys/cpu"
 )
 
 var c99InitOnce sync.Once
@@ -58,15 +62,17 @@ var (
 	_ [C.RAGEL_ZW_NO_WORD_BND - int(zwNoWordBnd)]byte
 
 	// Struct size & field offset ABI verification
+	_ [maxRunners - C.RAGEL_MAX_RUNNERS]byte
+	_ [C.RAGEL_MAX_RUNNERS - maxRunners]byte
 	_ [unsafe.Sizeof(glushkovRunner{}) - unsafe.Sizeof(C.ragel_c_runner{})]byte
 	_ [unsafe.Sizeof(C.ragel_c_runner{}) - unsafe.Sizeof(glushkovRunner{})]byte
+	_ [C.RAGEL_RAW_SKETCH_KEYS - (maxDeferredBytes - 2)]byte
+	_ [unsafe.Sizeof(C.ragel_c_events{}) - C.RAGEL_SYNTAX_BATCH*unsafe.Sizeof(syntaxToken{})]byte
 	_ [unsafe.Offsetof(glushkovRunner{}.state) - unsafe.Offsetof(C.ragel_c_runner{}.state)]byte
 	_ [unsafe.Offsetof(C.ragel_c_runner{}.state) - unsafe.Offsetof(glushkovRunner{}.state)]byte
 
 	_ [unsafe.Sizeof(trackFixed{}) - unsafe.Sizeof(C.ragel_c_track_fixed{})]byte
 	_ [unsafe.Sizeof(C.ragel_c_track_fixed{}) - unsafe.Sizeof(trackFixed{})]byte
-	_ [unsafe.Offsetof(trackFixed{}.runnerBuf) - unsafe.Offsetof(C.ragel_c_track_fixed{}.runner_buf)]byte
-	_ [unsafe.Offsetof(C.ragel_c_track_fixed{}.runner_buf) - unsafe.Offsetof(trackFixed{}.runnerBuf)]byte
 	_ [unsafe.Offsetof(trackFixed{}.slots) - unsafe.Offsetof(C.ragel_c_track_fixed{}.slots)]byte
 	_ [unsafe.Offsetof(C.ragel_c_track_fixed{}.slots) - unsafe.Offsetof(trackFixed{}.slots)]byte
 	_ [unsafe.Offsetof(trackFixed{}.bigram) - unsafe.Offsetof(C.ragel_c_track_fixed{}.bigram)]byte
@@ -105,6 +111,10 @@ var (
 	_ [unsafe.Offsetof(layoutAccum{}.extraDigits) - unsafe.Offsetof(C.ragel_c_layout{}.extra_digits)]byte
 	_ [unsafe.Offsetof(C.ragel_c_layout{}.extra_digits) - unsafe.Offsetof(layoutAccum{}.extraDigits)]byte
 )
+
+// Use the ordinary Go step for dense tracks until the live set fits.
+// The native loop checks the worst-case fanout before every spawn.
+const c99RunnerCapacity = C.RAGEL_INLINE_RUNNERS
 
 type cgoScratch struct {
 	raw C.ragel_c_cgo_scratch
@@ -174,6 +184,7 @@ func (p *Program) initC99Fast() {
 		return
 	}
 
+	cp.vector_stats = boolToU8(nativeVectorSupport())
 	ok := true
 	if !cm.ac.use32 {
 		if C.ragel_c_prog_set_ac16(
@@ -287,9 +298,9 @@ func (p *Program) initC99Fast() {
 		// so ragel_c_prog_set_ac_outputs can mark pure AC-Glushkov states in ac_state_pure[s].
 		C.ragel_c_prog_set_starters(
 			cp,
-			(*C.uint64_t)(unsafe.Pointer(&cm.starterMask[0])),
 			(*C.uint64_t)(unsafe.Pointer(&cm.starterAccept1Mask[0])),
-			(*C.uint64_t)(unsafe.Pointer(&cm.starterUnionNext[0][0])),
+			(*C.uint8_t)(unsafe.Pointer(&cm.starterPairs.first[0])),
+			(*C.uint8_t)(unsafe.Pointer(&cm.starterPairs.second[0])),
 		)
 		var stStart, stEnd [256]C.uint32_t
 		var stFlat []C.ragel_c_starter
@@ -729,6 +740,10 @@ func (p *Program) initC99Decoder(sc *Scratch, decLimit, decCap int, mode regionM
 	sd.dec_limit = C.int32_t(decLimit)
 	sd.norm_cap = C.int32_t(decCap)
 	sd.norm_stride = C.int32_t(len(sc.normRawFrom))
+	// Pass offsets only, never a pointer retained across a Go handoff.
+	sd.stage_cap = C.int32_t(len(sc.sd.q1.data))
+	sd.stage_bytes = C.int32_t(cap(sc.normBuf))
+	sd.stage_words = C.int32_t(cap(sc.normSpan) - len(sc.normRawFrom))
 	sd.norm_out = 0
 	sd.url_enc_bytes = 0
 	sd.html_ent_count = 0
@@ -742,12 +757,12 @@ func (p *Program) initC99Decoder(sc *Scratch, decLimit, decCap int, mode regionM
 	sd.comment_hits = 0
 	sd.null_bytes = 0
 	sd.nested_layers = 0
-	sd.dec_sk_cnt = 0
-	sd.dec_sk_b0 = 0
-	sd.dec_sk_b1 = 0
-	sd.dec_sk_g3 = 0
+	sd.sketch.cnt = 0
+	sd.sketch.b0 = 0
+	sd.sketch.b1 = 0
+	sd.sketch.g3 = 0
 	for k := 0; k < 12; k++ {
-		sd.dec_sk_acc[k] = 0
+		sd.sketch.acc[k] = 0
 	}
 	sd.s0_query_plus_checked = boolToU8(mode != regionAuto)
 	sd.json_string = boolToU8(mode == regionJSONString)
@@ -772,6 +787,11 @@ func (p *Program) stepC99DecoderByte(sc *Scratch, data []byte, i int, enableSk b
 		} else if b == '+' {
 			sd.seen_plus = 1
 		}
+		return int(sd.norm_out)
+	}
+	// The raw automaton still visits every position within a multi-byte
+	// escape. Its decoder has already committed the entire interval.
+	if sd.forked != 0 && i < int(sd.s0_next_idx) && *decSketchCur == int(sd.norm_out) {
 		return int(sd.norm_out)
 	}
 	st := &sc.cgo.raw.st
@@ -849,12 +869,12 @@ func (p *Program) finishC99Decoder(sc *Scratch, enableSk bool, decSketchCur *int
 		}
 		sc.Stats.NormTrim = ta.finish(normOut)
 		if enableSk {
-			sc.decSketch.cnt = int(sd.dec_sk_cnt)
-			sc.decSketch.b0 = byte(sd.dec_sk_b0)
-			sc.decSketch.b1 = byte(sd.dec_sk_b1)
-			sc.decSketch.g3 = uint64(sd.dec_sk_g3)
+			sc.decSketch.cnt = int(sd.sketch.cnt)
+			sc.decSketch.b0 = byte(sd.sketch.b0)
+			sc.decSketch.b1 = byte(sd.sketch.b1)
+			sc.decSketch.g3 = uint64(sd.sketch.g3)
 			for k := 0; k < 12; k++ {
-				sc.decSketch.acc[k] = float32(sd.dec_sk_acc[k])
+				sc.decSketch.acc[k] = float32(sd.sketch.acc[k])
 			}
 			*decSketchCur = normOut
 			*decSketchReady = true
@@ -882,7 +902,12 @@ func trackArenaPtrs(tr *trackRuntime) (chainI32 *C.int32_t, chainU16 *C.uint16_t
 }
 
 func marshalTrackAutomatonIn(st *C.ragel_c_scan_state, tr *trackRuntime) uint64 {
+	st.sync_lexer = boolToU8(tr.lexer.limit != 0 && tr.grammar.reduce != nil)
 	st.num_runners = C.uint8_t(len(tr.runners))
+	if len(tr.runners) != 0 {
+		dst := (*[c99RunnerCapacity]glushkovRunner)(unsafe.Pointer(&st.runners))
+		copy(dst[:len(tr.runners)], tr.runners)
+	}
 	st.ctx = C.uint16_t(tr.ctx)
 	st.total_fence_toggles = C.uint16_t(tr.totalFenceToggles)
 	st.has_prev_cat = boolToU8(tr.hasPrevCat)
@@ -922,7 +947,15 @@ func marshalTrackAutomatonIn(st *C.ragel_c_scan_state, tr *trackRuntime) uint64 
 }
 
 func marshalTrackAutomatonOut(st *C.ragel_c_scan_state, tr *trackRuntime, preProdMask uint64) {
-	tr.runners = tr.runnerBuf[:int(st.num_runners)]
+	n := int(st.num_runners)
+	if n != 0 {
+		src := (*[c99RunnerCapacity]glushkovRunner)(unsafe.Pointer(&st.runners))
+		tr.reserveRunners(n)
+		tr.runners = tr.runners[:n]
+		copy(tr.runners, src[:n])
+	} else {
+		tr.runners = tr.runners[:0]
+	}
 	tr.ctx = ContextFlag(st.ctx)
 	tr.totalFenceToggles = uint16(st.total_fence_toggles)
 	tr.hasPrevCat = st.has_prev_cat != 0
@@ -959,22 +992,38 @@ func marshalTrackAutomatonOut(st *C.ragel_c_scan_state, tr *trackRuntime, prePro
 	}
 }
 
+// Only native field decoders need a separate output buffer. Raw bytes
+// remain borrowed from this scan, clipped to both commit and syntax limits.
+func (tr *trackRuntime) consumeRawSyntax(sc *Scratch, data []byte, start, end int) bool {
+	if tr.fieldLex.profile == alternativeProfile {
+		if stop := min(end, int(tr.lexer.limit)); start < stop {
+			if end == len(data) && tr.grammar.alternatives.reusePending != 0 {
+				m := &sc.cgo.raw.st.raw_byte_mask
+				tr.grammar.finalFieldSpan([4]uint64{uint64(m[0]), uint64(m[1]), uint64(m[2]), uint64(m[3])})
+			}
+			pushFieldBytes(tr.grammar, data[start:stop], &tr.lexer, &tr.fieldLex)
+		}
+		return false // This mode never enters the native lexer.
+	}
+	if tr.fieldLex.profile != 0 && tr.fieldLex.mode == FieldIdentity {
+		for i, stop := start, min(end, int(tr.lexer.limit)); i < stop; i++ {
+			tr.grammar.profile.push(data[i])
+		}
+	}
+	tr.consumeSyntax(sc)
+	return sc.cgo.raw.syntax_yield != 0
+}
+
 func (tr *trackRuntime) consumeSyntax(sc *Scratch) {
 	b := &sc.cgo.raw
-	if tr.fieldLex.profile != 0 && b.field_count != 0 {
-		// Bytes have already been committed by the native decoder. Fold
-		// them into the same bounded accumulator as Go action bytes.
-		if tr.fieldLex.profile == alternativeProfile {
-			pushFieldBytes(tr.grammar, b.field_bytes[:b.field_count], &tr.lexer, &tr.fieldLex)
-		} else {
-			for _, x := range b.field_bytes[:b.field_count] {
-				tr.grammar.profile.push(byte(x))
-			}
+	if b.field_count != 0 {
+		for _, x := range b.field_bytes[:b.field_count] {
+			tr.grammar.profile.push(byte(x))
 		}
 		clear(b.field_bytes[:b.field_count])
 		b.field_count = 0
 	}
-	items := (*[C.RAGEL_SYNTAX_BATCH]syntaxToken)(unsafe.Pointer(&b.tokens[0]))
+	items := (*[C.RAGEL_SYNTAX_BATCH]syntaxToken)(unsafe.Pointer(&b.events[0]))
 	for _, t := range items[:b.token_count] {
 		switch t.from >> 30 {
 		case 0:
@@ -990,9 +1039,9 @@ func (tr *trackRuntime) consumeSyntax(sc *Scratch) {
 	}
 }
 
-func (p *Program) runC99TrackFast(trackBuf []byte, cur, limit int, sc *Scratch, tr *trackRuntime) int {
+func (p *Program) runC99TrackFast(trackBuf []byte, cur, limit int, sc *Scratch, tr *trackRuntime) (int, bool) {
 	if limit <= cur || len(trackBuf) == 0 {
-		return cur
+		return cur, false
 	}
 	st := &sc.cgo.raw.st
 	st.pos = C.int32_t(cur)
@@ -1026,10 +1075,10 @@ func (p *Program) runC99TrackFast(trackBuf []byte, cur, limit int, sc *Scratch, 
 		tr.consumeSyntax(sc)
 	}
 	if newCur == cur {
-		return cur
+		return cur, false
 	}
 	marshalTrackAutomatonOut(st, tr, preProdMask)
-	return newCur
+	return newCur, tr.lexer.limit != 0 && sc.cgo.raw.syntax_yield != 0
 }
 
 const is64BitInt = unsafe.Sizeof(int(0)) == 8
@@ -1039,6 +1088,13 @@ func (p *Program) marshalC99RawIn(sc *Scratch, startI int, opts StreamOptions, l
 	st := &sc.cgo.raw.st
 	st.pos = C.int32_t(startI)
 	st.scan_limit = C.int32_t(lv.n)
+	// Preserve callback interleaving across tracks for user reducers.
+	// The former field queue yielded after 125 committed raw bytes.
+	const callbackBatch = C.RAGEL_REDUCE_BYTES - 3
+	if tr.fieldLex.profile != 0 && int(tr.lexer.limit)-startI >= callbackBatch && tr.grammar.reduce != nil &&
+		(tr.fieldLex.profile == alternativeProfile || tr.fieldLex.mode == FieldIdentity) {
+		st.scan_limit = C.int32_t(min(lv.n, startI+callbackBatch))
+	}
 	st.n = C.int32_t(lv.n)
 	st.half = C.int32_t(lv.half)
 	st.dec_limit = C.int32_t(lv.decLimit)
@@ -1097,12 +1153,13 @@ func (p *Program) marshalC99RawIn(sc *Scratch, startI int, opts StreamOptions, l
 	}
 
 	if opts.EnableSketch12 {
-		st.sk_cnt = C.int32_t(sc.rawSketch.cnt)
-		st.sk_b0 = C.uint8_t(sc.rawSketch.b0)
-		st.sk_b1 = C.uint8_t(sc.rawSketch.b1)
-		st.sk_g3 = C.uint64_t(sc.rawSketch.g3)
+		st.defer_raw_sketch = boolToU8(sc.rawSketchKeys != nil)
+		st.sketch.cnt = C.int32_t(sc.rawSketch.cnt)
+		st.sketch.b0 = C.uint8_t(sc.rawSketch.b0)
+		st.sketch.b1 = C.uint8_t(sc.rawSketch.b1)
+		st.sketch.g3 = C.uint64_t(sc.rawSketch.g3)
 		for k := 0; k < 12; k++ {
-			st.sk_acc[k] = C.float(sc.rawSketch.acc[k])
+			st.sketch.acc[k] = C.float(sc.rawSketch.acc[k])
 		}
 	}
 
@@ -1134,12 +1191,12 @@ func (p *Program) marshalC99RawIn(sc *Scratch, startI int, opts StreamOptions, l
 	return marshalTrackAutomatonIn(st, tr)
 }
 
-func (p *Program) unmarshalC99RawOut(sc *Scratch, startI int, opts StreamOptions, lv *scanLoopVars, preProdMask uint64) int {
-	if sc.rawTrack.lexer.limit != 0 {
-		sc.rawTrack.consumeSyntax(sc)
-	}
+func (p *Program) unmarshalC99RawOut(data []byte, sc *Scratch, startI int, opts StreamOptions, lv *scanLoopVars, preProdMask uint64) int {
 	st := &sc.cgo.raw.st
 	newI := int(st.pos)
+	if tr := &sc.rawTrack; tr.lexer.limit != 0 {
+		lv.syntaxYield = tr.consumeRawSyntax(sc, data, startI, newI)
+	}
 	if newI == startI {
 		return startI
 	}
@@ -1163,15 +1220,7 @@ func (p *Program) unmarshalC99RawOut(sc *Scratch, startI int, opts StreamOptions
 	}
 	lv.decSketchCur = int(st.dec_sketch_cursor)
 
-	lv.rawTrimAcc.firstNonWS = int(st.first_non_ws)
-	lv.rawTrimAcc.lastNonWS = int(st.last_non_ws)
-	lv.rawTrimAcc.firstByte = byte(st.first_byte)
-	lv.rawTrimAcc.lastByte = byte(st.last_byte)
-	lv.rawTrimAcc.blanksSeen = int(st.blanks_seen)
-	lv.rawTrimAcc.blanksCommitted = int(st.blanks_committed)
-	lv.rawTrimAcc.nlSeen = int(st.nl_seen)
-	lv.rawTrimAcc.nlCommitted = int(st.nl_committed)
-
+	unmarshalRawTrim(st, lv)
 	lv.prevRole = int(st.prev_role)
 	lv.prevCase = byte(st.prev_case)
 	lv.utf8State = byte(st.utf8_state)
@@ -1198,12 +1247,19 @@ func (p *Program) unmarshalC99RawOut(sc *Scratch, startI int, opts StreamOptions
 	}
 
 	if opts.EnableSketch12 {
-		sc.rawSketch.cnt = int(st.sk_cnt)
-		sc.rawSketch.b0 = byte(st.sk_b0)
-		sc.rawSketch.b1 = byte(st.sk_b1)
-		sc.rawSketch.g3 = uint64(st.sk_g3)
+		if sc.rawSketchKeys != nil {
+			// A callback may split a gram anywhere. Copy only newly
+			// committed keys. The prefix belongs to the same Go lane.
+			src := (*[C.RAGEL_RAW_SKETCH_KEYS]uint32)(unsafe.Pointer(&sc.cgo.raw.events[0]))
+			start, end := max(0, sc.rawSketch.cnt-2), max(0, int(st.sketch.cnt)-2)
+			copy(sc.rawSketchKeys[start:end], src[start:end])
+		}
+		sc.rawSketch.cnt = int(st.sketch.cnt)
+		sc.rawSketch.b0 = byte(st.sketch.b0)
+		sc.rawSketch.b1 = byte(st.sketch.b1)
+		sc.rawSketch.g3 = uint64(st.sketch.g3)
 		for k := 0; k < 12; k++ {
-			sc.rawSketch.acc[k] = float32(st.sk_acc[k])
+			sc.rawSketch.acc[k] = float32(st.sketch.acc[k])
 		}
 	}
 
@@ -1271,7 +1327,7 @@ func (p *Program) runC99RawFast(data []byte, i int, opts StreamOptions, sc *Scra
 		rolePtr,
 		dP, cgoP, tfP, sfP, rP, ciP, cuP, cbP, nbP, nsP,
 	)
-	return p.unmarshalC99RawOut(sc, i, opts, lv, preProdMask)
+	return p.unmarshalC99RawOut(data, sc, i, opts, lv, preProdMask)
 }
 
 func (p *Program) runC99Batch8Fast(bData [][]byte, bSc []*Scratch, bLV []scanLoopVars, _ []uint64, opts StreamOptions) {
@@ -1336,7 +1392,7 @@ func (p *Program) runC99TrackBatch8Fast(bSc []*Scratch, bLV []scanLoopVars, decI
 		idx := decIdx[0]
 		sc := bSc[idx]
 		normView := sc.normBuf[:sc.Stats.NormLen]
-		bLV[idx].decTrackCur = p.runC99TrackFast(normView, bLV[idx].decTrackCur, sc.Stats.NormLen, sc, &sc.decTrack)
+		bLV[idx].decTrackCur, _ = p.runC99TrackFast(normView, bLV[idx].decTrackCur, sc.Stats.NormLen, sc, sc.decTrack.trackRuntime)
 		return
 	}
 	var (
@@ -1352,7 +1408,7 @@ func (p *Program) runC99TrackBatch8Fast(bSc []*Scratch, bLV []scanLoopVars, decI
 	for k := 0; k < cnt; k++ {
 		idx := decIdx[k]
 		sc := bSc[idx]
-		tr := &sc.decTrack
+		tr := sc.decTrack.trackRuntime
 		cur := bLV[idx].decTrackCur
 		limit := sc.Stats.NormLen
 		prevCur[k] = cur
@@ -1399,8 +1455,41 @@ func (p *Program) runC99TrackBatch8Fast(bSc []*Scratch, bLV []scanLoopVars, decI
 			sc.decTrack.consumeSyntax(sc)
 		}
 		if newCur > prevCur[k] {
-			marshalTrackAutomatonOut(st, &sc.decTrack, preProdM[k])
+			marshalTrackAutomatonOut(st, sc.decTrack.trackRuntime, preProdM[k])
 			bLV[idx].decTrackCur = newCur
 		}
 	}
+}
+
+func unmarshalRawTrim(st *C.ragel_c_scan_state, lv *scanLoopVars) {
+	lv.rawTrimAcc.firstNonWS = int(st.first_non_ws)
+	lv.rawTrimAcc.lastNonWS = int(st.last_non_ws)
+	lv.rawTrimAcc.firstByte = byte(st.first_byte)
+	lv.rawTrimAcc.lastByte = byte(st.last_byte)
+	lv.rawTrimAcc.blanksSeen = int(st.blanks_seen)
+	lv.rawTrimAcc.blanksCommitted = int(st.blanks_committed)
+	lv.rawTrimAcc.nlSeen = int(st.nl_seen)
+	lv.rawTrimAcc.nlCommitted = int(st.nl_committed)
+
+}
+
+func nativeVectorSupport() bool {
+	return C.RAGEL_RAW_WIDTH != 0 && (runtime.GOARCH != "amd64" || cpu.X86.HasAVX2 && cpu.X86.HasPOPCNT)
+}
+
+// Stop before the first output. The general Go dispatcher owns all
+// actions, lookahead guards and newly live runners. The AVX2 build is
+// opt-in and still checks the CPU and OS vector support at runtime.
+func (p *Program) rawPrefix(data []byte, sc *Scratch, lv *scanLoopVars) int {
+	if !nativeVectorSupport() {
+		return 0
+	}
+	st := &sc.cgo.raw.st
+	st.need_quote_bracket = boolToU8(lv.needQB)
+	pos := C.ragel_raw_prefix((*C.ragel_c_prog)(p.cProg), (*C.uint8_t)(unsafe.Pointer(&data[0])), C.int32_t(len(data)), st)
+	unmarshalRawTrim(st, lv)
+	sc.curQuoteByte = byte(st.cur_quote_byte)
+	sc.curBracketDepth = int(st.cur_bracket_depth)
+	sc.rawTrack.acState = int(st.ac_state)
+	return int(pos)
 }

@@ -64,7 +64,8 @@ func (b *scriptBranch) consume(s *SyntaxState, t syntaxToken) {
 		b.relations = *s.scriptRelations
 		copy(b.stack[:s.js.depth], s.scriptStack[:s.js.depth])
 	}
-	b.step(b.context(s.opts.MaxDepth), t)
+	c := b.context(s.opts.MaxDepth)
+	b.step(&c, t)
 }
 
 // The contextual word of may itself be a name, including in a loop
