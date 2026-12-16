@@ -3845,7 +3845,9 @@ static int32_t tr_scan(const mvscan_db *db, const mrehs_pf *pf, const uint8_t *d
                 return -2; /* use original large-unit workspace */
             switch (r->route) {
             case TR_WINDOW: {
-                int32_t lo = tr_low(end, r->width), hi = tr_high(end, r->width, len);
+                /* Keep decoded runes intact on both sides of the window. */
+                int32_t lo = tr_rune_edge(&in, tr_low(end, r->width), 0);
+                int32_t hi = tr_rune_edge(&in, tr_high(end, r->width, len), 1);
                 int rc = mvscan_db_nfa_exists(db, idx, data + lo, (size_t)(hi - lo));
                 if (rc < 0)
                     return -2;
@@ -3859,8 +3861,8 @@ static int32_t tr_scan(const mvscan_db *db, const mrehs_pf *pf, const uint8_t *d
                 if (fresh)
                     batch[nb++] = idx;
                 if (r->chain > 0 && r->clamp) {
-                    s->lo = tr_rune_edge(&in, s->chainLo, 0);
-                    s->hi = tr_rune_edge(&in, s->chainHi, 1);
+                    s->lo = s->chainLo;
+                    s->hi = s->chainHi;
                     s->done = 1;
                 } else
                     tr_union(&s->lo, &s->hi, tr_low(end, r->head), tr_high(end, r->tail, len));
@@ -3902,7 +3904,9 @@ static int32_t tr_scan(const mvscan_db *db, const mrehs_pf *pf, const uint8_t *d
     for (int32_t j = 0; j < nb; j++) {
         int32_t idx = batch[j];
         const tr_state *s = &state[idx];
-        int rc = mvscan_db_nfa_exists(db, idx, data + s->lo, (size_t)(s->hi - s->lo));
+        /* Align after union, for both ordinary literals and ordered chains. */
+        int32_t lo = tr_rune_edge(&in, s->lo, 0), hi = tr_rune_edge(&in, s->hi, 1);
+        int rc = mvscan_db_nfa_exists(db, idx, data + lo, (size_t)(hi - lo));
         if (rc)
             out[no++] = (tr_event){idx, rc < 0 ? TR_ERROR : TR_HIT, rc, 0};
     }

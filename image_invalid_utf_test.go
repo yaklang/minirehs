@@ -38,7 +38,14 @@ func TestInvalidUTFRequiredLiterals(t *testing.T) {
 						for _, data := range [][]byte{nil, []byte("�foo! foo�! �SK K�foo"),
 							{'\xff', 'f', 'o', 'o', '!'}, {'f', 'o', 'o', '\xff', '!'},
 							{0xc0, 0xaf, 'f', 'o', 'o', '!'}, {0xe2, 0x82, 'f', 'o', 'o', '!'},
-							{'\xff', 'S', 'K'}, {'K', '\xff', 'f', 'o', 'o'}} {
+							{'\xff', 'S', 'K'}, {'K', '\xff', 'f', 'o', 'o'},
+							// A byte window can start or end inside a valid rune. Exercise the
+							// narrow span, overlapping hits and actual malformed neighbours.
+							[]byte("🦊foo"), []byte("foo🦊"), []byte("éfooxxxxxfoo"),
+							[]byte("文fooxxxxfoo"), []byte("🦊fooxxxfoo"),
+							[]byte("fooxxxxxxxxfooé"), []byte("fooxxxxxxxfoo文"),
+							[]byte("fooxxxxxxfoo🦊"), []byte("\x80🦊foo\x80foo"),
+							[]byte("foo\x80 foo🦊"), []byte("K🦊foo! K\xfffoo!")} {
 							for _, stop := range []int{0, 1, 2} {
 								got := programScan(t, candidate, data, stop)
 								want := programOracle(patterns, data, backend, locate, stop)
@@ -186,7 +193,7 @@ func FuzzInvalidUTFRequiredLiterals(f *testing.F) {
 		locate   bool
 	}
 	var candidates []candidate
-	for _, expr := range []string{`\x{FFFD}foo`, `foo\x{FFFD}(?=!)`, `(?i)K\x{FFFD}foo`} {
+	for _, expr := range []string{`\x{FFFD}foo`, `foo\x{FFFD}`, `foo\x{FFFD}(?=!)`, `(?i)K\x{FFFD}foo`} {
 		for _, backend := range []BackendKind{BackendEngine, BackendMVS} {
 			for _, locate := range []bool{false, true} {
 				patterns := []Pattern{{ID: 17, Expr: expr}}
@@ -199,7 +206,8 @@ func FuzzInvalidUTFRequiredLiterals(f *testing.F) {
 			}
 		}
 	}
-	for _, data := range [][]byte{nil, []byte("�foo! foo�! K�foo"), {'\xff', 'f', 'o', 'o', '!'},
+	for _, data := range [][]byte{nil, []byte("�foo! foo�! K�foo"),
+		[]byte("🦊foo"), []byte("foo🦊"), []byte("éfooxxxxxfoo"), []byte("fooxxxxxxxxfooé"), {'\xff', 'f', 'o', 'o', '!'},
 		{'f', 'o', 'o', 0xe2, 0x82, '!'}, {'K', '\xff', 'f', 'o', 'o'}} {
 		f.Add(data)
 	}

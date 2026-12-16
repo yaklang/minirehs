@@ -832,7 +832,7 @@ func (d *mvsDB) scan(data []byte, sc *scratch, handler MatchHandler) (stopped bo
 						if sc.batchSeen[idx] {
 							continue
 						}
-						lo, hi = chainRuneSpan(data, int(chain.lo), int(chain.hi))
+						lo, hi = int(chain.lo), int(chain.hi)
 					}
 					if !sc.batchSeen[idx] {
 						sc.batchSeen[idx] = true
@@ -946,7 +946,9 @@ func (d *mvsDB) scan(data []byte, sc *scratch, handler MatchHandler) (stopped bo
 		for _, idx32 := range batch {
 			idx := int(idx32)
 			sc.fullDone[idx] = true
-			lo, hi := int(sc.winLo[idx]), int(sc.winHi[idx])
+			// A literal window can cut a valid rune in half. Align the final union
+			// once so existence and location see the same text as the full record.
+			lo, hi := chainRuneSpan(data, int(sc.winLo[idx]), int(sc.winHi[idx]))
 			hit, nativeErr := d.kernel.nfaExistsErr(idx, data[lo:hi])
 			if nativeErr != nil {
 				return false, nativeErr
@@ -1431,6 +1433,8 @@ func (d *mvsDB) windowExists(idx int, data []byte, h litHit) bool {
 	if we > len(data) {
 		we = len(data)
 	}
+	// Do not synthesize U+FFFD at an artificial byte boundary.
+	ws, we = chainRuneSpan(data, ws, we)
 	return d.nfas[idx].existsIn(data[ws:we])
 }
 
