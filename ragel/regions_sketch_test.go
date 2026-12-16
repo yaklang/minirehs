@@ -121,3 +121,46 @@ func TestDeferredRegionSketch(t *testing.T) {
 		}
 	}
 }
+
+func TestRegionSketchReceiverSwitch(t *testing.T) {
+	b := NewBuilder()
+	b.RuleFlag(b.Flag("word"), b.Lit("blue"))
+	newReceiver := func() TrackState { return &testRegionKeys{} }
+	a := b.RegisterTrackState("first", true, newReceiver)
+	z := b.RegisterTrackState("second", true, newReceiver)
+	p, err := b.Compile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	r, err := p.NewRegionScanner()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	for _, active := range []SubMachineID{a, z, a, z} {
+		opts := StreamOptions{EnableSketch12: true, SkipSubMachines: (1<<a | 1<<z) &^ (1 << active)}
+		for _, raw := range []string{"blue sky", "short", "green", "abcdef", "blue fields"} {
+			visited := false
+			if err := r.Begin(0, opts, RegionLimits{}, func(_ int, input []byte, sc *Scratch) {
+				visited = true
+				state := sc.TrackSubState(TrackRaw, active).(*testRegionKeys)
+				if len(input) < 7 {
+					if state.n != 0 || sc.Stats.RawSketch12 == [12]float32{} {
+						t.Fatalf("size %d: missing eager sketch", len(input))
+					}
+				} else if state.n != len(input)-2 || sc.Stats.RawSketch12 != [12]float32{} {
+					t.Fatalf("active %d got %d keys for %q", active, state.n, input)
+				}
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if ok, err := r.Push(0, []byte(raw)); !ok || err != nil {
+				t.Fatalf("push %v %v", ok, err)
+			}
+			if _, err := r.Finish(); err != nil || !visited {
+				t.Fatalf("finish %v %v", visited, err)
+			}
+		}
+	}
+}

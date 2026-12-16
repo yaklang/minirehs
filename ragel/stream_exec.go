@@ -2472,16 +2472,21 @@ type scanLoopVars struct {
 // and owns the same native transfer buffer, so it always takes the eager path.
 const maxDeferredBytes = 128
 
-func (tr *trackRuntime) deferredKeys(mask uint64, n int) []uint32 {
-	if n < 5 || n > maxDeferredBytes || tr.lexer.limit != 0 || mask&(mask-1) != 0 {
+func (sc *Scratch) deferredKeys(mask uint64, n int) []uint32 {
+	if n < 5 || n > maxDeferredBytes || sc.rawTrack.lexer.limit != 0 || mask == 0 || mask&(mask-1) != 0 {
 		return nil
 	}
-	r, ok := tr.subs[bits.TrailingZeros64(mask)].(regionSketchReceiver)
-	if !ok {
-		return nil
+	// A lane owns the same raw substates for its lifetime. Cache only
+	// their interface conversion, never an output buffer or a size decision.
+	// SkipSubMachines may change the sole receiver between scans.
+	if sc.sketchOwnerMask != mask {
+		sc.sketchOwner, _ = sc.rawTrack.subs[bits.TrailingZeros64(mask)].(regionSketchReceiver)
+		sc.sketchOwnerMask = mask
 	}
-	if keys := r.DeferRegionRawSketch12(n); len(keys) == n-2 {
-		return keys
+	if sc.sketchOwner != nil {
+		if keys := sc.sketchOwner.DeferRegionRawSketch12(n); len(keys) == n-2 {
+			return keys
+		}
 	}
 	return nil
 }
@@ -2569,7 +2574,7 @@ func (p *Program) prepareScanStream(data []byte, initCtx ContextFlag, opts Strea
 	sc.rawSketchKeys = nil
 	if opts.EnableSketch12 {
 		if m := p.deferredSketchMask & sc.rawTrack.subEnteredMask; m != 0 && sc.regionLane {
-			sc.rawSketchKeys = sc.rawTrack.deferredKeys(m, n)
+			sc.rawSketchKeys = sc.deferredKeys(m, n)
 		}
 		sc.rawSketch.reset()
 		sc.statsDirtySketch = true

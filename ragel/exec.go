@@ -55,6 +55,8 @@ type Scratch struct {
 	sd              streamDecoder
 	rawSketch       sketchAccum
 	rawSketchKeys   []uint32
+	sketchOwnerMask uint64
+	sketchOwner     regionSketchReceiver
 	decSketch       sketchAccum
 	b64Sketch       sketchAccum
 	b64State        b64Tracker
