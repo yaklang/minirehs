@@ -9,10 +9,10 @@
 两种构建都用 VillanCh/go-pcre2-lite 确认 PCRE2 规则。
 `CGO_ENABLED=0` 使用纯 Go 实现，`CGO_ENABLED=1` 使用 C 工具链编译自带的原生实现。
 
-## Go 安装与 v0.2.4
+## Go 安装与 v0.2.5
 
 ```sh
-go get github.com/yaklang/minirehs@v0.2.4
+go get github.com/yaklang/minirehs@v0.2.5
 ```
 
 Go 1.22 及以上版本可用。CGO 和纯 Go 都使用 `github.com/VillanCh/go-pcre2-lite v0.3.1`。
@@ -258,7 +258,7 @@ CGO_ENABLED=1 go test -tags minirehs_mvs . \
 
 ## 历史基准结果 (darwin/arm64, Apple Silicon)
 
-下方数据来自早期版本。当前版本的依赖、分派策略和计时结果见 [v0.2.4 发布说明](https://github.com/yaklang/minirehs/releases/tag/v0.2.4)。
+下方数据来自早期版本。当前版本的变更和验证范围见 [v0.2.5 发布说明](https://github.com/yaklang/minirehs/releases/tag/v0.2.5)。
 
 ### 合成规模: 固定约 1MB 语料 (256 x 4KB 报文), N 条字面量正则
 
