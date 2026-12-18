@@ -41,6 +41,7 @@ type callFrame struct {
 }
 
 const maxRunners = 128
+const maxSameRunners = 6 // also used by the C runner pool
 
 type glushkovRunner struct {
 	gIdx  uint16
@@ -936,7 +937,7 @@ func spawnGlushkovRunner(tr *trackRuntime, gIdx uint16, nword uint8, start int32
 			sameG++
 		}
 	}
-	if sameG >= 6 && oldestSameIdx >= 0 {
+	if sameG >= maxSameRunners && oldestSameIdx >= 0 {
 		// Merge excess concurrent runners of identical pattern to bound work O(1) against ReDoS
 		r := &tr.runners[oldestSameIdx]
 		for w := 0; w < int(nword); w++ {

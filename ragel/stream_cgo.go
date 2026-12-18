@@ -167,18 +167,20 @@ const (
 	probeFirst          = 2
 	probeMaxRows        = 256 - probeFirst // one byte per transition, <64 KiB per program
 	probeRowsPerPattern = 16
+	probeExtended       = 40 // rows and bytes of lookahead for low-overlap paths
 )
+
+func (gp *glushkovProg) probeReach(b int) []uint64 {
+	if gp.single {
+		return gp.reach1[b : b+1]
+	}
+	return gp.reachFlat[b*gp.nword:][:gp.nword]
+}
 
 // Compute the union of the successors of every matching position.
 // This is valid only for expressions without zero-width assertions.
 func (gp *glushkovProg) probeNext(state *[8]uint64, b int) (next [8]uint64, accept bool) {
-	for w := 0; w < gp.nword; w++ {
-		var reach uint64
-		if gp.single {
-			reach = gp.reach1[b]
-		} else {
-			reach = gp.reachFlat[b*gp.nword+w]
-		}
+	for w, reach := range gp.probeReach(b) {
 		live := state[w] & reach
 		if live&gp.lastAny[w] != 0 {
 			return next, true
@@ -191,16 +193,66 @@ func (gp *glushkovProg) probeNext(state *[8]uint64, b int) (next [8]uint64, acce
 	return next, false
 }
 
+// A longer negative proof removes a runner earlier. Only extend rules
+// where the starter byte can occur at most maxSameRunners times along
+// any live path. In particular, avoid changing which start is retained
+// when overlapping runners of one rule would otherwise be merged.
+//
+// Count positions admitting any first byte. A backwards edge into or
+// before that prefix could revisit one of them, so decline in that case.
+func (gp *glushkovProg) boundedRestarts() bool {
+	var starts [8]uint64
+	for b := 0; b < 256; b++ {
+		reach := gp.probeReach(b)
+		for w, r := range reach {
+			if gp.first[w]&r != 0 {
+				for i, m := range reach {
+					starts[i] |= m
+				}
+				break
+			}
+		}
+	}
+	count, last := 0, -1
+	for w, m := range starts {
+		if m != 0 {
+			count += bits.OnesCount64(m)
+			last = 64*w + bits.Len64(m) - 1
+		}
+	}
+	if count > maxSameRunners {
+		return false
+	}
+	for i, row := range gp.follow {
+		for w, m := range row {
+			if 64*w > min(i, last) {
+				break
+			}
+			if m != 0 && 64*w+bits.TrailingZeros64(m) <= min(i, last) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // Compile a small prefix of each dormant NFA. Each rule has a local
 // budget so a large expression cannot monopolize the shared table.
-func starterProbes(cm *compiledMachine) (rows [][256]byte, roots []byte) {
+func starterProbes(cm *compiledMachine) (rows [][256]byte, roots, limits []byte) {
 	roots = make([]byte, len(cm.glushkovs))
+	limits = make([]byte, len(cm.glushkovs))
 	for gi := range cm.glushkovs {
 		gp := &cm.glushkovs[gi]
 		if gp.acTriggered || gp.hasZW || len(rows) >= probeMaxRows {
 			continue
 		}
 		base := len(rows)
+		budget := probeRowsPerPattern
+
+		if gp.boundedRestarts() {
+			budget = probeExtended
+		}
+		limits[gi] = byte(budget)
 		roots[gi] = byte(base + probeFirst)
 		states := [][8]uint64{gp.first}
 		index := map[[8]uint64]byte{gp.first: roots[gi]}
@@ -215,7 +267,12 @@ func starterProbes(cm *compiledMachine) (rows [][256]byte, roots []byte) {
 					continue
 				case index[next] != 0:
 					row[b] = index[next]
-				case len(states) >= probeRowsPerPattern || base+len(states) >= probeMaxRows:
+				case b >= 128 && budget == probeExtended:
+					// Case folding may introduce many UTF-8 side paths.
+					// Reserve new rows for ASCII. Any other live edge
+					// continues in the full NFA from the original start.
+					row[b] = probeFallback
+				case len(states) >= budget || base+len(states) >= probeMaxRows:
 					row[b] = probeFallback
 				default:
 					row[b] = byte(base + len(states) + probeFirst)
@@ -226,7 +283,7 @@ func starterProbes(cm *compiledMachine) (rows [][256]byte, roots []byte) {
 			rows = append(rows, row)
 		}
 	}
-	return rows, roots
+	return rows, roots, limits
 }
 
 func (p *Program) initC99Fast() {
@@ -414,7 +471,7 @@ func (p *Program) initC99Fast() {
 		)
 		var stStart, stEnd [256]C.uint32_t
 		var stFlat []C.ragel_c_starter
-		probes, roots := starterProbes(cm)
+		probes, roots, limits := starterProbes(cm)
 		var probePtr *C.uint8_t
 		if len(probes) > 0 {
 			probePtr = (*C.uint8_t)(unsafe.Pointer(&probes[0][0]))
@@ -426,6 +483,7 @@ func (p *Program) initC99Fast() {
 				s := &cm.starters[b][si]
 				var cs C.ragel_c_starter
 				cs.g_idx = C.uint16_t(s.gIdx)
+				cs.probe_limit = C.uint8_t(limits[s.gIdx])
 				cs.can_accept1 = boolToU8(s.canAccept1)
 				if root := roots[s.gIdx]; root >= probeFirst {
 					cs.probe = C.uint8_t(probes[root-probeFirst][b])

@@ -1068,8 +1068,8 @@ static RAGEL_NOINLINE int ragel_starters_precheck(
             // Bounded lookahead only. Running out of visible bytes or
             // table space must keep the runner, even on a decoded prefix.
             uint8_t probe = st_trig->probe;
-            enum { PROBE_BYTES = 16 };
-            int32_t limit = n - i - 1 < PROBE_BYTES ? n - i - 1 : PROBE_BYTES;
+            const int32_t depth = st_trig->probe_limit;
+            int32_t limit = n - i - 1 < depth ? n - i - 1 : depth;
             for (int32_t j = 1; probe >= 2 && j <= limit; ++j)
                 probe = prog->starter_probe[((unsigned)(probe - 2) << 8) | data[i + j]];
             if (!probe) continue;

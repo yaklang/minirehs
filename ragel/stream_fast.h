@@ -270,6 +270,7 @@ typedef struct {
     uint16_t g_idx;         // index into prog->glushkovs
     uint8_t  can_accept1;
     uint8_t  probe;
+    uint8_t  probe_limit;
     uint8_t  has_zw;
     uint64_t init_bits[8];
     uint64_t next_valid[4];
