@@ -1198,6 +1198,24 @@ static inline void sd_store_counters(ragel_c_sd_state *sd, const sd_counters *c)
     sd->null_bytes = c->null_bytes;
 }
 
+// No decoded-layer '+' conversion. Other leads below need an
+// adjacent byte from the same queue to be anything but a literal.
+static inline int sd_queued_literal(const uint8_t *data, int32_t h, int32_t tail) {
+    uint8_t b = data[h];
+    if (!ragel_sd_lead[b]) return 1;
+    uint8_t next = h + 1 < tail ? data[h + 1] : 0;
+    switch (b) {
+        case '+': return 1;
+        case '0': return (next | 32) != 'x';
+        case '/': return next != '*';
+        case '*': return next != '/';
+        case '\'': case '"': return b != next;
+        case '$': return next != '{';
+        case '<': return (unsigned)((next | 32) - 'x') > 2;
+        default: return 0;
+    }
+}
+
 static void sd_drain_q2(
     ragel_c_sd_state *sd, int at_eof,
     uint8_t *norm_buf, int32_t *norm_raw_from, int32_t *norm_raw_to
@@ -1217,7 +1235,7 @@ static void sd_drain_q2(
     while (sd->q2_tail - sd->q2_head > min_keep) {
         int32_t h = sd->q2_head;
         uint8_t b = q.q2_data[h];
-        if (!ragel_sd_lead[b]) {
+        if (sd_queued_literal(q.q2_data, h, sd->q2_tail)) {
             sd->q2_head++;
             sd->s2_css_hex_run = 0;
             sd->s2_tag_age = sd_update_tag_age(sd->s2_tag_age, b);
@@ -1341,15 +1359,18 @@ static inline void sd_forward_plain(ragel_c_sd_state *sd, ragel_sd_buffers q) {
  * At EOF it is also the final view up to the first possible second
  * substitution. A zero, slash or quote alone cannot start one. */
 static inline int32_t sd_stable_prefix(const uint8_t *data, int32_t n) {
+    int32_t tag = n;
     for (int32_t i = 0; i < n; ++i) {
         uint8_t b = data[i];
-        if (!ragel_sd_lead[b] || b == '+') continue;
-        uint8_t next = i + 1 < n ? data[i + 1] : 0;
-        if ((b == '0' && (next | 32) != 'x') ||
-            (b == '/' && next != '*') || (b == '*' && next != '/') ||
-            ((b == '\'' || b == '"') && next != b) ||
-            (b == '$' && next != '{')) continue;
-        return i;
+        if (!ragel_sd_lead[b]) continue;
+        // A literal '<' affects subsequent backslashes. If a later
+        // substitution is possible, replay from the first tag boundary
+        // in the normal decoder to keep the exact age and trail.
+        if (b == '<' && tag == n) tag = i;
+        if (sd_queued_literal(data, i, n)) continue;
+        if (b == '&' && !ragel_sd_has_amp_entity(data, i, n)) continue;
+        if (b == '<' && (n - i < 3 || data[i+2] != '>')) continue;
+        return i < tag ? i : tag;
     }
     return n;
 }
@@ -1366,7 +1387,7 @@ static void sd_drain_q1(
         sd->q2_tail - sd->q2_head < RAGEL_SD_LOOKAHEAD &&
         sd->q1_tail < sd->stage_cap - (RAGEL_SD_DRAIN_BATCH + 32) &&
         sd->q2_tail + 1 < sd->stage_cap - (RAGEL_SD_DRAIN_BATCH + 32) &&
-        !ragel_sd_lead[q.q1_data[sd->q1_head]]) {
+        sd_queued_literal(q.q1_data, sd->q1_head, sd->q1_tail)) {
         sd_forward_plain(sd, q);
         return;
     }
@@ -1401,8 +1422,7 @@ static void sd_drain_q1(
     sd_counters cnt = sd_load_counters(sd);
     while (sd->q1_tail - sd->q1_head > min_keep) {
         int32_t h = sd->q1_head;
-        uint8_t b = q.q1_data[h];
-        if (!ragel_sd_lead[b] && sd->q2_tail < sd->stage_cap - 4) {
+        if (sd_queued_literal(q.q1_data, h, sd->q1_tail) && sd->q2_tail < sd->stage_cap - 4) {
             sd_forward_plain(sd, q);
             continue;
         }

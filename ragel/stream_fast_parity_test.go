@@ -76,6 +76,18 @@ func TestDecoderAndProductParity(t *testing.T) {
 	}
 	opts.EnableBase64Peek = true
 	opts.RoleLUT = &roles
+	// A literal tag may be followed by an unrelated escape that reads
+	// the tag age. A later entity must also survive a non-entity prefix.
+	for _, suffix := range []string{
+		"%3Citem%5Cz", "%3Citem%20%5Cz", "a%3Cz%3Eb", "%3Cxyz%3E",
+		"%26page=1%26amp%3Btail", "%26q=%26%2335%3B", "%26amp",
+		"%3Cn%26k%2520v", "%3Ca" + strings.Repeat("a", 24) + "%5Cz",
+		"%22%22%26", "%24%7Bv%7D", "%2F%2A%2A%2F", "%30x2e0x2e",
+	} {
+		for _, n := range []int{0, 1079, 2200} {
+			check("queued-lookahead", []byte("%20"+strings.Repeat("a", n)+suffix+"resume"))
+		}
+	}
 	// Exercise event-free raw spans, raw DFA actions on hex digits,
 	// identity on the second layer, and a late change after a stable prefix.
 	for x := 0; x < 256; x++ {
