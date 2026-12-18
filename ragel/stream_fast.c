@@ -3252,6 +3252,58 @@ static inline int ragel_plain_can_ignore_fork(const uint8_t *data, int32_t i, in
     }
 }
 
+#if defined(RAGEL_RAW_AVX2) || defined(RAGEL_RAW_NEON)
+// Only changes between token and delimiter, padding and JWT leads can
+// change an idle tracker. While padding or a JWT is live, the next byte
+// must be delivered too. Resume skipping as soon as the state settles.
+static inline uint8_t ragel_b64_block(ragel_c_scan_state *st, const uint8_t *data,
+                                      int32_t i, int32_t limit, uint8_t fence,
+                                      uint8_t body, uint32_t bits, uint32_t special,
+                                      uint32_t mask) {
+    uint32_t edges = (bits ^ ((bits << 1) | (uint32_t)(body == 1))) & mask;
+    if (RAGEL_UNLIKELY(body > 1 || special)) {
+        if (st->b64_jwt_active && !st->b64_cur_pad && st->b64_cur_start >= 0 && bits == mask) {
+            // No delimiter, so neither the final JWT length nor its
+            // validity is known yet. Keep both starts and their fences.
+            st->b64_jwt_end = i + (mask == UINT32_MAX ? 32 : 16);
+            return 2;
+        }
+        uint32_t events = edges | special | (body > 1);
+        while (events) {
+            unsigned bit = (unsigned)__builtin_ctz(events);
+            events &= events - 1;
+            int32_t at = i + (int32_t)bit;
+            uint8_t b = data[at];
+            if (((bits >> bit) & 1u) != body ||
+                (b == 'e' && limit - at > 2 && data[at + 1] == 'y' && data[at + 2] == 'J')) {
+                ragel_b64_step(st, b, at, fence);
+                body = ragel_b64_skip_class(st);
+                if (body > 1) events |= ((2u << bit) & mask);
+            }
+        }
+        return body;
+    }
+    while (edges) {
+        unsigned bit = (unsigned)__builtin_ctz(edges);
+        edges &= edges - 1;
+        int32_t at = i + (int32_t)bit;
+        if ((bits >> bit) & 1u) {
+            st->b64_cur_start = at;
+            st->b64_cur_in_fence = fence;
+        } else if (st->b64_cur_start >= 0) {
+            int32_t len = at - st->b64_cur_start;
+            if (len > st->b64_best_to - st->b64_best_from) {
+                st->b64_best_from = st->b64_cur_start;
+                st->b64_best_to = at;
+                st->b64_best_in_fence = st->b64_cur_in_fence;
+            }
+            st->b64_cur_start = -1;
+        }
+    }
+    return (uint8_t)((bits >> (mask == UINT32_MAX ? 31 : 15)) & 1u);
+}
+#endif
+
 #ifdef RAGEL_RAW_AVX2
 RAW_AVX
 static void ragel_b64_avx2_range(
@@ -3261,7 +3313,7 @@ static void ragel_b64_avx2_range(
     uint8_t body = *b64_class;
     int32_t i = pos;
 
-    if (body <= 1 && end - i >= 32 && i + 33 <= n) {
+    if (end - i >= 32 && n - i > 32) {
         const __m256i mask15 = _mm256_set1_epi8(15);
         const __m256i zero = _mm256_setzero_si256();
         const __m256i tbl_hi = raw_table(raw_high);
@@ -3270,49 +3322,19 @@ static void ragel_b64_avx2_range(
         const __m256i v_e = _mm256_set1_epi8('e');
         const __m256i v_y = _mm256_set1_epi8('y');
 
-        while (end - i >= 32 && i + 33 <= n && body <= 1) {
+        while (end - i >= 32 && n - i > 32) {
             __m256i v = _mm256_loadu_si256((const __m256i *)(data + i));
-            __m256i vn = _mm256_loadu_si256((const __m256i *)(data + i + 1));
             uint32_t hi_m = (uint32_t)_mm256_movemask_epi8(v);
-            uint32_t eq_m = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, v_eq));
-            uint32_t ey_m = (uint32_t)_mm256_movemask_epi8(_mm256_and_si256(_mm256_cmpeq_epi8(v, v_e), _mm256_cmpeq_epi8(vn, v_y)));
-            if (RAGEL_UNLIKELY((eq_m | ey_m) != 0)) {
-                int32_t blk_end = i + 32;
-                for (; i < blk_end; ++i) {
-                    uint8_t b = data[i];
-                    uint32_t info = p->byte_props[b];
-                    if ((info & BYTE_B64) != (uint32_t)body * BYTE_B64 ||
-                        ((info & BYTE_JWT) && dec_limit - i > 2 && data[i + 1] == 'y' && data[i + 2] == 'J')) {
-                        ragel_b64_step(st, b, i, in_fence);
-                        body = ragel_b64_skip_class(st);
-                    }
-                }
-                continue;
-            }
             __m256i lo = _mm256_and_si256(v, mask15);
             __m256i idx = _mm256_and_si256(_mm256_srli_epi16(v, 4), mask15);
             __m256i hi = _mm256_shuffle_epi8(tbl_hi, idx);
             __m256i bm = _mm256_and_si256(_mm256_shuffle_epi8(tbl_b64, lo), hi);
             uint32_t b64m = (~(uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(bm, zero))) & ~hi_m;
-            uint32_t edges = b64m ^ ((b64m << 1) | (uint32_t)body);
-            while (edges) {
-                uint32_t bit = (uint32_t)__builtin_ctz(edges);
-                edges &= edges - 1u;
-                int32_t at = i + (int32_t)bit;
-                if ((b64m >> bit) & 1u) {
-                    st->b64_cur_start = at;
-                    st->b64_cur_in_fence = in_fence;
-                } else if (st->b64_cur_start >= 0) {
-                    int32_t l = at - st->b64_cur_start;
-                    if (l > st->b64_best_to - st->b64_best_from) {
-                        st->b64_best_from = st->b64_cur_start;
-                        st->b64_best_to = at;
-                        st->b64_best_in_fence = st->b64_cur_in_fence;
-                    }
-                    st->b64_cur_start = -1;
-                }
-            }
-            body = (uint8_t)((b64m >> 31) & 1u);
+            __m256i vn = _mm256_loadu_si256((const __m256i *)(data + i + 1));
+            uint32_t eq_m = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, v_eq));
+            uint32_t ey_m = (uint32_t)_mm256_movemask_epi8(_mm256_and_si256(_mm256_cmpeq_epi8(v, v_e), _mm256_cmpeq_epi8(vn, v_y)));
+            body = ragel_b64_block(st, data, i, dec_limit, in_fence, body, b64m,
+                                   eq_m | ey_m, UINT32_MAX);
             i += 32;
         }
     }
@@ -3336,7 +3358,7 @@ static void ragel_b64_neon_range(
     uint8_t body = *b64_class;
     int32_t i = pos;
 
-    if (body <= 1 && end - i >= 16 && i + 17 <= n) {
+    if (end - i >= 16 && n - i > 16) {
         const uint8x16_t mask15 = vdupq_n_u8(15);
         const uint8x16_t tbl_hi = vld1q_u8(raw_high);
         const uint8x16_t tbl_b64 = vld1q_u8(p->raw_b64_nibble);
@@ -3344,48 +3366,18 @@ static void ragel_b64_neon_range(
         const uint8x16_t v_e = vdupq_n_u8('e');
         const uint8x16_t v_y = vdupq_n_u8('y');
 
-        while (end - i >= 16 && i + 17 <= n && body <= 1) {
+        while (end - i >= 16 && n - i > 16) {
             uint8x16_t v = vld1q_u8(data + i);
+            uint8x16_t lo = vandq_u8(v, mask15);
+            uint8x16_t hi = vqtbl1q_u8(tbl_hi, vshrq_n_u8(v, 4));
+            uint32_t b64m = raw_bits(vtstq_u8(vqtbl1q_u8(tbl_b64, lo), hi));
             uint8x16_t vn = vld1q_u8(data + i + 1);
             uint8x16_t special = vorrq_u8(
                 vceqq_u8(v, v_eq),
                 vandq_u8(vceqq_u8(v, v_e), vceqq_u8(vn, v_y))
             );
-            if (RAGEL_UNLIKELY(vmaxvq_u8(special) != 0)) {
-                int32_t blk_end = i + 16;
-                for (; i < blk_end; ++i) {
-                    uint8_t b = data[i];
-                    uint32_t info = p->byte_props[b];
-                    if ((info & BYTE_B64) != (uint32_t)body * BYTE_B64 ||
-                        ((info & BYTE_JWT) && dec_limit - i > 2 && data[i + 1] == 'y' && data[i + 2] == 'J')) {
-                        ragel_b64_step(st, b, i, in_fence);
-                        body = ragel_b64_skip_class(st);
-                    }
-                }
-                continue;
-            }
-            uint8x16_t lo = vandq_u8(v, mask15);
-            uint8x16_t hi = vqtbl1q_u8(tbl_hi, vshrq_n_u8(v, 4));
-            uint32_t b64m = raw_bits(vtstq_u8(vqtbl1q_u8(tbl_b64, lo), hi));
-            uint32_t edges = (b64m ^ ((b64m << 1) | (uint32_t)body)) & 0xFFFFu;
-            while (edges) {
-                uint32_t bit = (uint32_t)__builtin_ctz(edges);
-                edges &= edges - 1u;
-                int32_t at = i + (int32_t)bit;
-                if ((b64m >> bit) & 1u) {
-                    st->b64_cur_start = at;
-                    st->b64_cur_in_fence = in_fence;
-                } else if (st->b64_cur_start >= 0) {
-                    int32_t l = at - st->b64_cur_start;
-                    if (l > st->b64_best_to - st->b64_best_from) {
-                        st->b64_best_from = st->b64_cur_start;
-                        st->b64_best_to = at;
-                        st->b64_best_in_fence = st->b64_cur_in_fence;
-                    }
-                    st->b64_cur_start = -1;
-                }
-            }
-            body = (uint8_t)((b64m >> 15) & 1u);
+            body = ragel_b64_block(st, data, i, dec_limit, in_fence, body, b64m,
+                                   raw_bits(special), UINT16_MAX);
             i += 16;
         }
     }

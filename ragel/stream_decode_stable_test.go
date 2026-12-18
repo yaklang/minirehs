@@ -1,6 +1,7 @@
 package ragel
 
 import (
+	"bytes"
 	"reflect"
 	"strings"
 	"testing"
@@ -247,6 +248,44 @@ func TestBase64CandidateHistogram(t *testing.T) {
 			f1 := t1.finish(raw, limit, &b, &s1, true)
 			if f0 != f1 || t0 != t1 || s0.B64Len != s1.B64Len || a != b {
 				t.Fatalf("Base64 projection changed for length %d limit %d", len(raw), limit)
+			}
+		}
+	}
+}
+
+func TestBase64ResumeAfterPaddingAndJWT(t *testing.T) {
+	b := NewBuilder()
+	b.GateToggle(CtxMarkdownFence, b.Lit("\x60\x60\x60"))
+	b.RuleFlag(b.Flag("text"), b.Lit("text"))
+	p, err := b.Compile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	ref := p.PureGoView()
+	got, want := newContentScratch(t, p), newContentScratch(t, ref)
+	opts := contentOptions()
+	opts.ContentMinBytes = 0
+	const suffix = ".eyJrZXkiOjF9. ZGVtbyB0ZXh0IHNhbXBsZQ== "
+	for pad := 0; pad < 32; pad++ {
+		head := strings.Repeat("!", pad)
+		for _, token := range []string{"Y29udGVudA==", "QWxwaGEtYmV0YQ=", "abcdey=", "eyJ" + strings.Repeat("a", 8),
+			"eyJ" + strings.Repeat("A", 9), "eyJ" + strings.Repeat("z", 317), "eyJ" + strings.Repeat("a", 318),
+			"eyJ" + strings.Repeat("z", 512) + "eyJrZXkiOjF9"} {
+			raw := []byte(head + token + suffix + "\x60\x60\x60" + token + "==" + suffix)
+			for _, limit := range []int{pad + len(token), pad + len(token) + 2, len(raw)} {
+				opts.MaxDecodeBytes = limit
+				if _, err := p.ScanStream(raw, 0, opts, got); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := ref.ScanStream(raw, 0, opts, want); err != nil {
+					t.Fatal(err)
+				}
+				if got.Stats != want.Stats || !bytes.Equal(got.B64Bytes(), want.B64Bytes()) ||
+					got.b64State.jwtMatched != want.b64State.jwtMatched ||
+					got.b64State.jwtMatched && (got.b64State.jwtStart != want.b64State.jwtStart || got.b64State.jwtEnd != want.b64State.jwtEnd || got.b64State.jwtInFence != want.b64State.jwtInFence) {
+					t.Fatalf("padding=%d token=%d limit=%d changed Base64 or JWT evidence", pad, len(token), limit)
+				}
 			}
 		}
 	}
