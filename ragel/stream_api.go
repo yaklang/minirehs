@@ -435,7 +435,8 @@ func (d *ParallelDFABuilder) EOFAction(st DFAState, fn ActionFunc) {
 }
 
 type machineRuleSpec struct {
-	expr Expr
+	captureEnd uint8
+	expr       Expr
 }
 
 type machineSpec struct {
@@ -792,6 +793,28 @@ func (b *Builder) RuleCount(slot SlotID, delta int32, e Expr) {
 	}
 	ms := b.ensureMachine(MachineMain)
 	ms.rules = append(ms.rules, machineRuleSpec{expr: b.Count(slot, delta, e)})
+}
+
+// CaptureEndOrCall stores the exclusive track end of a match in a zero
+// register. When the register is occupied, or the end is not representable
+// as a positive int32, it calls fn instead. The callback can read or clear
+// the register just like a regular OnMatch action.
+func (b *Builder) CaptureEndOrCall(r RegID, e Expr, fn ActionFunc) {
+	if e == nil || fn == nil {
+		return
+	}
+	if r >= MaxRegs {
+		panic("ragel: invalid capture register")
+	}
+	act := func(c *ActionCtx) {
+		if end := c.MatchEnd(); c.Reg(r) == 0 && end > 0 && end <= 0x7fffffff {
+			c.SetReg(r, int32(end))
+			return
+		}
+		fn(c)
+	}
+	ms := b.ensureMachine(MachineMain)
+	ms.rules = append(ms.rules, machineRuleSpec{expr: b.Action(act, e), captureEnd: uint8(r + 1)})
 }
 
 // OnMatch registers a standalone rule inside MachineMain that invokes fn whenever e matches.

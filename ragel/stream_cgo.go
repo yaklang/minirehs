@@ -352,6 +352,7 @@ func (p *Program) initC99Fast() {
 				compChain = compChain || cc
 				var cb C.ragel_c_pure_bind
 				cb.has_action = boolToU8(len(b.actions) > 0)
+				cb.capture_end = C.uint8_t(b.captureEnd)
 				cb.mutates_fence = boolToU8(mf)
 				cb.can_complete_chain = boolToU8(cc)
 				cb.guard_start = C.uint32_t(len(cGuards))

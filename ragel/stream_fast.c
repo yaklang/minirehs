@@ -1314,6 +1314,10 @@ static RAGEL_NOINLINE int ragel_ac_check_yield(
     int has_post_zw = 0;
     int ctx_uncertain = (st->num_runners != 0) || (starter_evt_cnt != 0);
     int chain_uncertain = ctx_uncertain;
+    // A match-end write is a commit effect, never a speculative one.
+    // If another callback might read that write through a register
+    // guard, yield before this byte. Pure bindings see the normal order.
+    unsigned captured = 0;
 
     for (uint32_t oi = os; oi < oe; oi++) {
         const ragel_c_ac_out *ent = &prog->ac_out_flat[oi];
@@ -1341,11 +1345,20 @@ static RAGEL_NOINLINE int ragel_ac_check_yield(
                     if (pb->can_complete_chain) chain_uncertain = 1;
                     continue;
                 }
+                if (captured) {
+                    for (uint32_t gi = pb->guard_start; gi < pb->guard_end; gi++)
+                        if (prog->guards[gi].kind == RAGEL_GUARD_OFFSET_BELOW_REG &&
+                            prog->guards[gi].arg_reg == captured - 1) return 1;
+                }
                 if (pb->guard_start < pb->guard_end) {
                     if (!ragel_eval_c_guards(prog, st, pb->guard_start, pb->guard_end, data, n,
                                              flags16, regs128, unfenced_hits, 1, ctx_uncertain, chain_uncertain, m_from, i + 1)) {
                         continue;
                     }
+                }
+                if (!captured && pb->capture_end && !regs128[pb->capture_end - 1]) {
+                    captured = pb->capture_end;
+                    continue;
                 }
                 return 1;
             }
@@ -1572,7 +1585,7 @@ static RAGEL_NOINLINE void ragel_apply_pure_binds(
     int32_t m_from, int32_t m_to,
     ragel_c_scan_state *st,
     uint64_t *flags16, uint64_t *unf_flags16,
-    int32_t *slots128, const int32_t *regs128,
+    int32_t *slots128, int32_t *regs128,
     uint16_t *cat_hits16, uint16_t *bigram256,
     int32_t *step_last_to, int32_t *step_unfenced_to, int32_t *step_unf_start,
     uint8_t *max_step_reached, uint8_t *max_unfenced_step,
@@ -1582,7 +1595,7 @@ static RAGEL_NOINLINE void ragel_apply_pure_binds(
 ) {
     for (uint32_t bi = bind_start; bi < bind_end; bi++) {
         const ragel_c_pure_bind *pb = &prog->pure_binds[bi];
-        if (pb->has_action) continue;
+        if (pb->has_action && !pb->capture_end) continue;
         if (pb->guard_start < pb->guard_end) {
             if (!ragel_eval_c_guards(prog, st, pb->guard_start, pb->guard_end, data, n,
                                      flags16, regs128, unfenced_hits, 0, 0, 0, m_from, m_to)) {
@@ -1590,6 +1603,12 @@ static RAGEL_NOINLINE void ragel_apply_pure_binds(
             }
         }
 
+        if (pb->capture_end) {
+            unsigned r = pb->capture_end - 1;
+            regs128[r] = m_to;
+            st->dirty_reg_mask[r >> 6] |= UINT64_C(1) << (r & 63);
+            continue;
+        }
         // 1. Inline ContextFlag Gate transitions
         if (pb->g_op != RAGEL_GATE_NONE) {
             uint16_t gf = pb->g_flag;
@@ -1763,7 +1782,7 @@ static RAGEL_NOINLINE void ragel_ac_commit(
     ragel_c_scan_state *st,
     ragel_c_runner *runners,
     uint64_t *flags16, uint64_t *unf_flags16,
-    int32_t *slots128, const int32_t *regs128,
+    int32_t *slots128, int32_t *regs128,
     uint64_t *pend_suffix_flags, uint64_t *pend_suffix_unf,
     uint16_t *cat_hits16, uint16_t *bigram256,
     int32_t *step_last_to, int32_t *step_unfenced_to, int32_t *step_unf_start,

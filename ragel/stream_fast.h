@@ -149,6 +149,7 @@ typedef struct {
     uint8_t  has_action;
     uint8_t  mutates_fence;
     uint8_t  can_complete_chain;
+    uint8_t  capture_end;  // one-based destination, zero if not a capture
 } ragel_c_pure_bind;
 
 typedef struct {
