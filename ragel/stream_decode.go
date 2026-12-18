@@ -1498,7 +1498,32 @@ func tokenClasses(seg []byte) (classes byte) {
 	return
 }
 
-func (bt *b64Tracker) finish(raw []byte, limit int, b64Buf *[512]byte, stats *StreamStats) bool {
+// The candidate contains only Base64 characters. When it accounts for
+// every such byte of the raw input, even surrounding delimiters cannot
+// change the character classes. Otherwise inspect the actual candidate.
+func candidateClasses(seg []byte, stats *StreamStats, haveHistogram bool) byte {
+	if haveHistogram {
+		if stats.Uppers == 0 || stats.Uppers == stats.B64Chars {
+			return 0
+		}
+		if stats.B64Chars == len(seg) {
+			v := byte(b64Upper | b64Other)
+			if stats.Freq['-']|stats.Freq['_'] != 0 {
+				v |= b64Punct | b64URL
+			}
+			if stats.Freq['+']|stats.Freq['/'] != 0 {
+				v |= b64Punct | b64Std
+			}
+			if stats.Freq['='] != 0 {
+				v |= b64Punct
+			}
+			return v
+		}
+	}
+	return tokenClasses(seg)
+}
+
+func (bt *b64Tracker) finish(raw []byte, limit int, b64Buf *[512]byte, stats *StreamStats, haveHistogram bool) bool {
 	if limit > len(raw) {
 		limit = len(raw)
 	}
@@ -1537,7 +1562,7 @@ func (bt *b64Tracker) finish(raw []byte, limit int, b64Buf *[512]byte, stats *St
 		bestLen = 680
 	}
 	seg := raw[bt.bestFrom : bt.bestFrom+bestLen]
-	classes := tokenClasses(seg)
+	classes := candidateClasses(seg, stats, haveHistogram)
 	plain := classes&b64Punct == 0
 	if plain && bestLen < 24 || classes&(b64Upper|b64Other) != b64Upper|b64Other {
 		return wroteJWT && bt.jwtInFence

@@ -215,3 +215,39 @@ func TestOrdinaryDecodeStep(t *testing.T) {
 		}
 	}
 }
+
+// Compare the final candidate, including JWT placement, against the full
+// classifier without trusting a histogram outside the candidate's bounds.
+func TestBase64CandidateHistogram(t *testing.T) {
+	for _, s := range []string{
+		"abcdefghijklmnopqrstuvwx", "ABCDEFGHIJKLMNOPQRSTUVWX",
+		"Ab0123456789_-+/abcd==", "///::::a-ZZZZZZZzzzzzzzzz=",
+		"  ZXN0YWJsaXNoZWQgdGV4dA== ", "eyJrZXkiOjF9",
+		"eyJrZXkiOjF9.ZXN0YWJsaXNoZWQgdGV4dA==",
+		strings.Repeat("ZGVtbyB0ZXh0", 57) + "_",
+		strings.Repeat("a", 680) + "A", "A." + strings.Repeat("x", 65536),
+	} {
+		var sc Scratch
+		raw := []byte(s)
+		for _, b := range raw {
+			sc.rawFreq[b]++
+			sc.Stats.RawByteMask[b>>6] |= 1 << (b & 63)
+		}
+		sc.finishHistogram(len(raw))
+		for _, limit := range []int{12, 16, 24, 64, 679, 680, 681, len(raw)} {
+			var t0 b64Tracker
+			t0.reset()
+			for i, b := range raw[:min(len(raw), limit)] {
+				t0.step(b, i, i%2 == 0)
+			}
+			t1 := t0
+			var a, b [512]byte
+			s0, s1 := sc.Stats, sc.Stats
+			f0 := t0.finish(raw, limit, &a, &s0, false)
+			f1 := t1.finish(raw, limit, &b, &s1, true)
+			if f0 != f1 || t0 != t1 || s0.B64Len != s1.B64Len || a != b {
+				t.Fatalf("Base64 projection changed for length %d limit %d", len(raw), limit)
+			}
+		}
+	}
+}
