@@ -160,6 +160,20 @@ func TestDecoderAndProductParity(t *testing.T) {
 	} {
 		check(fmt.Sprintf("strip-%d", i), []byte(s))
 	}
+	// Adjacent blocks can combine packed offsets, a >255-byte source
+	// gap, UTF-8 and a late substitution. Exercise all three endpoint
+	// layouts, reusing the scratch with a partial final block.
+	unit := "v%252520" + strings.Repeat("ab音", 13) + "/*" + strings.Repeat("z", 291) +
+		"*/<x data=中文>Field_%25%32%30a/  end " + strings.Repeat("Pq", 31) + "resume"
+	runs := []byte(strings.Repeat(unit, 255))
+	for _, tc := range []struct {
+		n      int
+		bitmap bool
+	}{{2267, false}, {46243, false}, {len(runs) - 3, true}, {61441, false}, {1631, false}} {
+		opts.CompactLargeOffsets = tc.bitmap
+		opts.MaxDecodeBytes = tc.n
+		check(fmt.Sprintf("literal-span-%d", tc.n), runs[:tc.n])
+	}
 	// Stop partway through a plain run, including the byte that would
 	// wake a decoded track. A later callback must still fire on raw.
 	opts.CompactLargeOffsets = true

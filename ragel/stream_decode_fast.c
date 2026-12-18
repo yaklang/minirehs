@@ -1048,7 +1048,7 @@ void ragel_sd_init_classes(void) {
     }
 }
 
-static inline void sd_accum_norm_byte_stats(ragel_c_sd_state *sd, uint8_t b, int32_t idx) {
+static inline void sd_accum_norm_state(ragel_c_sd_state *sd, uint8_t b, int32_t idx) {
     if (sd->content_enabled) {
         if (idx == 0) memset(sd->norm_freq, 0, sizeof(sd->norm_freq));
         sd->norm_freq[b]++;
@@ -1083,6 +1083,10 @@ static inline void sd_accum_norm_byte_stats(ragel_c_sd_state *sd, uint8_t b, int
                 sd->norm_letter_bytes += 2 + (r >= 0x800) + (r >= 0x10000);
         }
     }
+}
+
+static inline void sd_accum_norm_byte_stats(ragel_c_sd_state *sd, uint8_t b, int32_t idx) {
+    sd_accum_norm_state(sd, b, idx);
     const sd_byte_class *c = &sd_classes[b];
     sd->norm_digits += c->digits;
     sd->norm_alphas += c->alphas;
@@ -1216,6 +1220,59 @@ static inline int sd_queued_literal(const uint8_t *data, int32_t h, int32_t tail
     }
 }
 
+// Each 16-bit lane accumulates at most UINT16_MAX bytes. A queued
+// literal run can start after an earlier prefix, so add to existing sums.
+static inline void sd_add_counts(ragel_c_sd_state *sd, uint64_t a, uint64_t b) {
+    sd->norm_digits += (uint16_t)a;
+    sd->norm_alphas += (uint16_t)(a >> 16);
+    sd->norm_vowels += (uint16_t)(a >> 32);
+    sd->norm_symbols += (uint16_t)(a >> 48);
+    sd->norm_blanks += (uint16_t)b;
+    sd->norm_spaces += (uint16_t)(b >> 16);
+    sd->norm_newlines += (uint16_t)(b >> 32);
+    sd->norm_slashes += (uint16_t)(b >> 48);
+}
+
+// A literal cannot inspect a pending escape beyond this run. Keep the
+// exact UTF-8, trimming, content and tag states for the next substitution.
+// Its decoder still sees the original lookahead and committed history.
+static inline void sd_emit_literals(ragel_c_sd_state *sd, ragel_sd_buffers q, int32_t end,
+                                    uint8_t *buf, int32_t *from, int32_t *to) {
+    int32_t start = sd->norm_out, h = sd->q2_head, j = h;
+    int32_t age = sd->s2_tag_age;
+    uint64_t a = 0, b = 0;
+    uint32_t high = 0, overlong = 0;
+    if (end - h > UINT16_MAX) end = h + UINT16_MAX;
+    if (end - h > sd->norm_cap - start) end = h + (sd->norm_cap - start);
+    do {
+        uint8_t v = sd_lower(q.q2_data[j]);
+        age = sd_update_tag_age(age, v);
+        buf[start + (j - h)] = v;
+        sd_accum_norm_state(sd, v, start + (j - h));
+        a += sd_counts[v][0];
+        b += sd_counts[v][1];
+        high += v >= 128;
+        overlong += (v & 0xfe) == 0xc0;
+        ++j;
+    } while (j < end && sd_queued_literal(q.q2_data, j, sd->q2_tail));
+    sd_add_counts(sd, a, b);
+    sd->norm_high_bytes += high;
+    sd->norm_overlong_leads += overlong;
+    if (sd->norm_stride == sd->norm_cap) {
+        memcpy(from + start, q.q2_rf + h, (size_t)(j - h) * sizeof(*from));
+        memcpy(to + start, q.q2_rt + h, (size_t)(j - h) * sizeof(*to));
+    } else {
+        for (int32_t i = h; i < j; i++) {
+            sd_put_endpoint(from, sd->norm_cap, sd->norm_stride, start + (i - h), q.q2_rf[i]);
+            sd_put_endpoint(to, sd->norm_cap, sd->norm_stride, start + (i - h), q.q2_rt[i]);
+        }
+    }
+    sd->q2_head = j;
+    sd->s2_tag_age = age;
+    sd->s2_css_hex_run = 0;
+    sd->norm_out = start + (j - h);
+}
+
 static void sd_drain_q2(
     ragel_c_sd_state *sd, int at_eof,
     uint8_t *norm_buf, int32_t *norm_raw_from, int32_t *norm_raw_to
@@ -1236,6 +1293,10 @@ static void sd_drain_q2(
         int32_t h = sd->q2_head;
         uint8_t b = q.q2_data[h];
         if (sd_queued_literal(q.q2_data, h, sd->q2_tail)) {
+            if (sd->q2_tail - min_keep - h >= 16 && sd->norm_cap - sd->norm_out >= 16) {
+                sd_emit_literals(sd, q, sd->q2_tail - min_keep, norm_buf, norm_raw_from, norm_raw_to);
+                continue;
+            }
             sd->q2_head++;
             sd->s2_css_hex_run = 0;
             sd->s2_tag_age = sd_update_tag_age(sd->s2_tag_age, b);
@@ -1321,14 +1382,7 @@ static inline void sd_finish_stable(
         }
         sd->norm_byte_mask[0] = lo;
         sd->norm_byte_mask[1] = hi;
-        sd->norm_digits = (uint16_t)a;
-        sd->norm_alphas = (uint16_t)(a >> 16);
-        sd->norm_vowels = (uint16_t)(a >> 32);
-        sd->norm_symbols = (uint16_t)(a >> 48);
-        sd->norm_blanks = (uint16_t)b;
-        sd->norm_spaces = (uint16_t)(b >> 16);
-        sd->norm_newlines = (uint16_t)(b >> 32);
-        sd->norm_slashes = (uint16_t)(b >> 48);
+        sd_add_counts(sd, a, b);
         if (begin >= 0) {
             sd->nt_first_non_ws = begin;
             sd->nt_last_non_ws = end;
