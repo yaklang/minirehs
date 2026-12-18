@@ -76,6 +76,16 @@ func TestDecoderAndProductParity(t *testing.T) {
 	}
 	opts.EnableBase64Peek = true
 	opts.RoleLUT = &roles
+	// Compare first-occurrence accumulation against the independent Go
+	// implementation, with both native-only and split windows. Reuse the
+	// same frequency buffer across all-distinct and repeated inputs.
+	for _, window := range []string{
+		"abcdefghijklmnopqrstuvwx", strings.Repeat("\x00", 24),
+		"aaabbbbbbbcccccddxxxyyzz", "yrzrt0123456789\xffaaaaaaxy",
+	} {
+		check("win24", []byte(window+window+window))
+		check("win24-resume", []byte(window+"resume"+window+window))
+	}
 	// A literal tag may be followed by an unrelated escape that reads
 	// the tag age. A later entity must also survive a non-entity prefix.
 	for _, suffix := range []string{

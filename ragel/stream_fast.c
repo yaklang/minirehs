@@ -2231,20 +2231,28 @@ static inline RAGEL_FORCEINLINE uint64_t ragel_dfas_step(
 }
 
 static RAGEL_NOINLINE double ragel_win24_entropy(const uint8_t *seg, uint8_t *f) {
-    uint8_t touched[24];
-    int nt = 0;
-    for (int j = 0; j < 24; j++) {
-        uint8_t b = seg[j];
-        /* nt <= j < 24. Keep first-occurrence order without a data-dependent branch. */
-        touched[nt] = b;
-        nt += f[b]++ == 0;
+    // Map each byte to its one-based first position. Only a repeat
+    // sets a nonzero bit: a singleton contributes exactly +0. Visit
+    // those bits in order to preserve the original floating-point sum.
+    uint8_t counts[32] = {0};
+    uint32_t repeated = 0;
+#if defined(__clang__)
+#pragma clang loop unroll(full)
+#elif defined(__GNUC__) && __GNUC__ >= 8
+#pragma GCC unroll 24
+#endif
+    for (unsigned i = 1; i <= 24; i++) {
+        uint8_t b = seg[i - 1], first = f[b];
+        uint8_t slot = first ? first : (uint8_t)i;
+        f[b] = slot;
+        counts[slot]++;
+        repeated |= 1u << first;
     }
+    memset(f, 0, 256);
     double sum = 0.0;
-    for (int k = 0; k < nt; k++) {
-        uint8_t b = touched[k];
-        int c = (int)f[b];
-        f[b] = 0;
-        sum += ragel_win24_clog2c[c]; /* 1 * log2(1) == 0 */
+    for (repeated &= ~1u; repeated; repeated &= repeated - 1) {
+        unsigned slot = __builtin_ctz(repeated);
+        sum += ragel_win24_clog2c[counts[slot]];
     }
     /* volatile rounding barrier: forbid FMA contraction (GCC defaults to -ffp-contract=fast on
      * arm64), keeping C99 bit-exact with the Pure-Go float64() barrier on every GOARCH. */
