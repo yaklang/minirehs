@@ -3750,7 +3750,7 @@ static RAGEL_NOINLINE int32_t ragel_plain_prefix(
 static RAGEL_NOINLINE int32_t ragel_fork_prefix(
     const ragel_c_prog *p, const uint8_t *data, int32_t pos, int32_t end,
     int32_t *ac, uint64_t active_prod, uint8_t any_sol, ragel_c_scan_state *st,
-    ragel_c_sd_state *sd, uint8_t *norm_buf, int32_t *norm_to
+    ragel_c_sd_state *sd, uint8_t *norm_buf, int32_t *norm_from, int32_t *norm_to
 ) {
     int32_t queued = sd->q1_tail - sd->q1_head;
     int32_t room = (sd->s2_flags_checked ? RAGEL_SD_DRAIN_HIGH - 1 : RAGEL_SD_LOOKAHEAD) - queued;
@@ -3770,15 +3770,20 @@ static RAGEL_NOINLINE int32_t ragel_fork_prefix(
         uint8_t b = data[i];
         uint32_t info = p->byte_props[b];
         if (info & (stop | p->starter_second[data[i + 1]])) break;
-        uint8_t escaped = 0;
+        int escaped = 0;
         if (i == sd->s0_next_idx && (info & (3u << BYTE_LEAD_SHIFT))) {
             if (b == '%') {
                 uint8_t ascii = ragel_sd_percent_ascii(data + i, end - i);
-                if (!ascii) break;
-                escaped = ragel_lower_lut[ascii];
+                escaped = ascii ? ragel_lower_lut[ascii] : -1;
             } else if (b != '0' || (data[i + 1] | 32) == 'x') {
-                break;
+                escaped = -1;
             }
+            // A negative value asks the ordinary decoder to handle the
+            // lead, but only after all raw transitions have committed.
+            // It may consume several bytes. Each step emits at most as
+            // many bytes as it consumes, never more than MAX_EMIT.
+            // Reserve that final step inside the same queue/wakeup bound.
+            if (escaped < 0 && end - i < RAGEL_SD_MAX_EMIT) break;
         }
         uint16_t a = p->ac_trans16[(state << p->ac_alpha_shift) | (uint8_t)(info >> BYTE_AC_SHIFT)];
         if (a & 0x8000u) break;
@@ -3790,7 +3795,9 @@ static RAGEL_NOINLINE int32_t ragel_fork_prefix(
         s0 = (uint16_t)x;
         s1 = (uint16_t)y;
         if (i != sd->s0_next_idx) continue;
-        if (!escaped) {
+        if (escaped < 0) {
+            ragel_sd_step_raw_byte(sd, data, i, norm_buf, norm_from, norm_to);
+        } else if (!escaped) {
             // A later substitution can still place an 'x' after this zero.
             if (b == '0') sd->q1_may_decode = 1;
             ragel_sd_plain_byte(sd, norm_buf, norm_to, ragel_lower_lut[b], i);
@@ -3992,10 +3999,9 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
             if (decode && dec_limit < end) end = dec_limit;
             if (decode && sd->forked) {
                 if (!st->num_runners && !active_dfa && active_prod <= 3 && end - i >= 2 &&
-                    i <= sd->s0_next_idx &&
-                    (i < sd->s0_next_idx || !ragel_sd_lead[data[i]] || data[i] == '%')) {
+                    i <= sd->s0_next_idx) {
                     i = ragel_fork_prefix(prog, data, i, end, &ac_state, active_prod, any_sol,
-                                          st, sd, norm_buf, norm_raw_to);
+                                          st, sd, norm_buf, norm_raw_from, norm_raw_to);
                     if (i == scan_limit) break;
                 }
             } else if (end - i >= 8) {

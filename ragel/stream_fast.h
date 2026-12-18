@@ -476,7 +476,7 @@ static inline ragel_sd_buffers ragel_sd_views(const ragel_c_sd_state *sd,
     return (ragel_sd_buffers){b, b+n, p, p+n, p+2*n, p+3*n};
 }
 
-enum { RAGEL_SD_LOOKAHEAD = 1080, RAGEL_SD_DRAIN_BATCH = 256, RAGEL_SD_DRAIN_HIGH = RAGEL_SD_LOOKAHEAD + RAGEL_SD_DRAIN_BATCH };
+enum { RAGEL_SD_MAX_EMIT = 3, RAGEL_SD_LOOKAHEAD = 1080, RAGEL_SD_DRAIN_BATCH = 256, RAGEL_SD_DRAIN_HIGH = RAGEL_SD_LOOKAHEAD + RAGEL_SD_DRAIN_BATCH };
 
 static inline int sd_unhex(uint8_t b) {
     if (b >= '0' && b <= '9') return (int)(b - '0');

@@ -408,7 +408,7 @@ typedef struct {
 typedef struct {
     int32_t consumed;
     int32_t emit_len;
-    uint8_t emit[3];
+    uint8_t emit[RAGEL_SD_MAX_EMIT];
     uint8_t changed;
     uint8_t in_css_hex;
 } sd_step_res;

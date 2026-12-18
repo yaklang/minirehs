@@ -88,6 +88,16 @@ func TestDecoderAndProductParity(t *testing.T) {
 			check("queued-lookahead", []byte("%20"+strings.Repeat("a", n)+suffix+"resume"))
 		}
 	}
+	// In a forked span, zero, one or three emitted bytes can precede
+	// a raw callback. Check offsets and decoded state around each drain.
+	for _, n := range []int{8, 1076, 1077, 1078, 1079, 1080, 1333, 1335, 2159, 3519} {
+		for _, suffix := range []string{
+			"\ufffd\ufeffz", "\ufffdA\ufffd", "0x2e0x2e0x2f", "0X2E0x2E0X5c",
+			"%00%2526amp;", "\\41\\42", "a&amp;b", "%EF%BF%BD", "\xe2\x80\x8f",
+		} {
+			check("fork-step", []byte("%20"+strings.Repeat("a", n)+suffix+"resume%2Ftail"))
+		}
+	}
 	// Exercise event-free raw spans, raw DFA actions on hex digits,
 	// identity on the second layer, and a late change after a stable prefix.
 	for x := 0; x < 256; x++ {
