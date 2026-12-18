@@ -18,6 +18,7 @@ func compileRunePrefix(t testing.TB, opt, action bool) (*Program, ChainID, RegID
 	b := NewBuilder()
 	if opt {
 		b.EnableRunePrefixes()
+		b.EnableACLookbehind()
 	}
 	pos := b.Reg("start")
 	re := b.Re(prefixPattern, minirehs.FlagCaseless)
@@ -166,4 +167,32 @@ func FuzzRunePrefixes(f *testing.F) {
 			}
 		}
 	})
+}
+
+func TestACLookbehindEligibility(t *testing.T) {
+	rows := func(enable, hook, machines bool) int {
+		t.Helper()
+		b := NewBuilder()
+		b.EnableRunePrefixes()
+		if enable {
+			b.EnableACLookbehind()
+		}
+		if hook {
+			b.InMachine(MachineMain, func(m *MachineBuilder) { m.OnAnyByte(func(*ActionCtx) {}) })
+		}
+		if machines {
+			b.DefineMachine("child")
+		}
+		b.Chain("hit", 0, Step(b.Re(prefixPattern, minirehs.FlagCaseless)))
+		p, err := b.Compile()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer p.Close()
+		return p.machines[0].ac.numStates
+	}
+	base := rows(false, false, false)
+	if rows(true, false, false) <= base || rows(true, true, false) != base || rows(true, false, true) != base {
+		t.Fatal("AC lookbehind must be opt-in and confined to contiguous machines")
+	}
 }

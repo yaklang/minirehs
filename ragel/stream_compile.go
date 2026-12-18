@@ -1885,10 +1885,150 @@ func minRequiredLiteralBytes(re *syntax.Regexp) int {
 
 // ==================== Aho-Corasick Flat Alphabet-Compressed DFA Builder ====================
 
-func buildACDFA(items []struct {
+type acItem struct {
 	keyBytes []byte
 	entry    acOutEntry
-}) acDFA {
+}
+
+// The high bit tells the executor whether to visit the output list.
+// Keep the same suffix state if a mandatory lookbehind rules out all
+// entries. On fallback to a trigger's own prefix the predecessor would
+// be lost. A second row of that prefix carries a failed lookbehind.
+const (
+	acLeftLimit = 4 // four alphabet classes fit in a uint32
+	acExtraRows = 32
+)
+
+func (e *acOutEntry) acLeftCandidate() bool {
+	return e.isGlushkov && e.hasPreClass && !e.isTrimSuffix && 2 <= e.litLen && e.litLen <= acLeftLimit
+}
+
+func (a *acDFA) compileACBoundary(items []acItem) {
+	var allowed [256]*[256]bool
+	var columns []byte
+	type prefix struct {
+		duplicate  uint16
+		length     byte
+		outputLens uint8
+	}
+	var prefixes []prefix
+	var originals []int
+	width := 1 << a.alphaShift
+	n := a.numStates
+	for i := range items {
+		it := &items[i]
+		e := &it.entry
+		if !e.acLeftCandidate() {
+			continue
+		}
+		first := a.alphaMap[it.keyBytes[0]]
+		if allowed[first] == nil {
+			allowed[first] = new([256]bool)
+		}
+		// Folded input classes can include both cases. Always leave
+		// non-ASCII predecessors to the full UTF-8 prefix classifier.
+		for b, c := range a.alphaMap {
+			if b >= 128 || e.preClass[b>>6]&(1<<uint(b&63)) != 0 {
+				allowed[first][c] = true
+			}
+		}
+		if prefixes == nil {
+			prefixes = make([]prefix, n)
+		}
+		state := 0
+		for j, b := range it.keyBytes {
+			k := a.alphaMap[b]
+			if !slices.Contains(columns, k) {
+				if len(columns) == acExtraRows {
+					return
+				}
+				columns = append(columns, k)
+			}
+			if j == len(it.keyBytes)-1 {
+				break
+			}
+			state = int(a.trans16[state*width+int(k)] & 0x7fff)
+			if prefixes[state].duplicate != 0 {
+				continue
+			}
+			if n+len(originals) == cap(a.outStart) {
+				return
+			}
+			prefixes[state] = prefix{duplicate: uint16(n + len(originals)), length: byte(j + 1)}
+			originals = append(originals, state)
+		}
+	}
+	if len(originals) == 0 {
+		return
+	}
+	// Recover the suffix of every original trie state. Class 0
+	// denotes an unknown predecessor or the start of input.
+	tail := make([]uint32, n+len(originals))
+	for i := range items {
+		state := 0
+		for _, b := range items[i].keyBytes {
+			k := a.alphaMap[b]
+			dst := int(a.trans16[state*width+int(k)] & 0x7fff)
+			tail[dst] = tail[state]<<8 | uint32(k)
+			state = dst
+		}
+	}
+	for _, u := range originals {
+		tail[a.numStates] = tail[u]
+		a.numStates++
+		a.outStart = append(a.outStart, a.outStart[u])
+		a.outEnd = append(a.outEnd, a.outEnd[u])
+		a.trans16 = append(a.trans16, a.trans16[u*width:(u+1)*width]...)
+	}
+	// Collapse repeated tests in shared output lists before processing
+	// incoming edges. A mixed list must always run in its original order.
+	for v := range prefixes {
+		for j := a.outStart[v]; j < a.outEnd[v]; j++ {
+			e := &a.outFlat[j]
+			if !e.acLeftCandidate() {
+				prefixes[v].outputLens = 0
+				break
+			}
+			prefixes[v].outputLens |= 1 << e.litLen
+		}
+	}
+	for u, h := range tail {
+		row := a.trans16[u*width : (u+1)*width]
+		for _, k := range columns {
+			v := row[k] & 0x7fff
+			if v == 0 {
+				continue
+			}
+			// Include k when checking suffix matches reached by a failure
+			// link. Only inherit a failed boundary from a copy if this
+			// transition extends that prefix from the very same start.
+			history := uint64(h)<<8 | uint64(k)
+			blocked := func(length int) bool {
+				pre := byte(history >> (8 * length))
+				if pre == 0 {
+					return u >= n && int(prefixes[originals[u-n]].length)+1 == length
+				}
+				first := byte(history >> (8 * (length - 1)))
+				return allowed[first] != nil && !allowed[first][pre]
+			}
+			if next := prefixes[v]; next.duplicate != 0 && blocked(int(next.length)) {
+				row[k] = row[k]&0x8000 | next.duplicate
+			}
+			checks := prefixes[v].outputLens
+			if checks == 0 {
+				continue
+			}
+			for checks != 0 && blocked(bits.TrailingZeros8(checks)) {
+				checks &= checks - 1
+			}
+			if checks == 0 {
+				row[k] &= 0x7fff
+			}
+		}
+	}
+}
+
+func buildACDFA(items []acItem, contiguous bool) acDFA {
 	var dfa acDFA
 	if len(items) == 0 {
 		// Trivial 1-state empty DFA (class 0 for all bytes -> state 0)
@@ -2007,8 +2147,24 @@ func buildACDFA(items []struct {
 
 	// Sort each BFS-ordered state's output list canonically:
 	dfa.numStates = numStates
-	dfa.outStart = make([]uint32, numStates)
-	dfa.outEnd = make([]uint32, numStates)
+	rows := numStates
+	if contiguous && numStates < 32767 {
+		// Bound the cost of duplicated proper prefixes. Fall back to
+		// ordinary AC for oversized programs or inconsistent metadata.
+		for i := range items {
+			it := &items[i]
+			if !it.entry.acLeftCandidate() {
+				continue
+			}
+			if int(it.entry.litLen) != len(it.keyBytes) {
+				rows = numStates
+				break
+			}
+			rows = min(rows+len(it.keyBytes)-1, numStates+acExtraRows, 32767)
+		}
+	}
+	dfa.outStart = make([]uint32, numStates, rows)
+	dfa.outEnd = make([]uint32, numStates, rows)
 	for newSt := 0; newSt < numStates; newSt++ {
 		outs := nodeOuts[newToOld[newSt]]
 		if len(outs) > 1 {
@@ -2032,7 +2188,7 @@ func buildACDFA(items []struct {
 
 	if numStates <= 32767 {
 		dfa.use32 = false
-		dfa.trans16 = make([]uint16, numStates*stride)
+		dfa.trans16 = make([]uint16, numStates*stride, rows*stride)
 		for newSt := 0; newSt < numStates; newSt++ {
 			oldBase := newToOld[newSt] << shift
 			newBase := newSt << shift
@@ -2044,6 +2200,9 @@ func buildACDFA(items []struct {
 				}
 				dfa.trans16[newBase|c] = v
 			}
+		}
+		if rows > numStates {
+			dfa.compileACBoundary(items)
 		}
 	} else {
 		dfa.use32 = true
@@ -3223,20 +3382,14 @@ func (b *Builder) compileStreaming(opts ...minirehs.Option) (*Program, error) {
 		cm.localPatBinds = perMachineBinds[mid]
 		cm.localPatGlobal = perMachinePatOrder[mid]
 
-		var acItems []struct {
-			keyBytes []byte
-			entry    acOutEntry
-		}
+		var acItems []acItem
 
 		for lidx, pid := range perMachinePatOrder[mid] {
 			pat := cs.patterns[pid]
 			// 1. Check pure literal decomposition
 			if lits, ok := extractPureLiterals(pat.Expr, pat.Flags); ok {
 				for _, lc := range lits {
-					acItems = append(acItems, struct {
-						keyBytes []byte
-						entry    acOutEntry
-					}{
+					acItems = append(acItems, acItem{
 						keyBytes: lc.bytes,
 						entry: acOutEntry{
 							isGlushkov: false,
@@ -3267,10 +3420,7 @@ func (b *Builder) compileStreaming(opts ...minirehs.Option) (*Program, error) {
 			if prefs, prefOK := extractGlushkovPrefTriggers(root, &gp, b.runePrefixes); prefOK {
 				gp.acTriggered = true
 				for _, pr := range prefs {
-					acItems = append(acItems, struct {
-						keyBytes []byte
-						entry    acOutEntry
-					}{
+					acItems = append(acItems, acItem{
 						keyBytes: pr.litBytes,
 						entry: acOutEntry{
 							isGlushkov:    true,
@@ -3556,10 +3706,7 @@ func (b *Builder) compileStreaming(opts ...minirehs.Option) (*Program, error) {
 						rawB = kb
 					}
 					cm.hasTrimSuffixes = true
-					acItems = append(acItems, struct {
-						keyBytes []byte
-						entry    acOutEntry
-					}{
+					acItems = append(acItems, acItem{
 						keyBytes: kb,
 						entry: acOutEntry{
 							isTrimSuffix: true,
@@ -3573,7 +3720,7 @@ func (b *Builder) compileStreaming(opts ...minirehs.Option) (*Program, error) {
 			}
 		}
 
-		cm.ac = buildACDFA(acItems)
+		cm.ac = buildACDFA(acItems, b.acLookbehind && numMachines == 1 && cm.onAnyByte == nil)
 		if len(cm.glushkovs) > maxGlushkov {
 			maxGlushkov = len(cm.glushkovs)
 		}
