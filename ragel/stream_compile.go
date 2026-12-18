@@ -258,6 +258,22 @@ type pairFilter struct {
 	first, second [256]byte
 }
 
+// A begin-text assertion is relative to the track, not to a new
+// invocation of the native loop. Keep these starts out of the eight
+// shared pair classes. Begin-line and mixed alternatives still need
+// the normal per-byte filter.
+func (gp *glushkovProg) textStartOnly() bool {
+	if len(gp.condFirst) == 0 || gp.first != [8]uint64{} {
+		return false
+	}
+	for _, edge := range gp.condFirst {
+		if edge.reqMask&zwBeginText == 0 {
+			return false
+		}
+	}
+	return true
+}
+
 func (cm *compiledMachine) compileStarterPairs() {
 	var rows [8][4]uint64
 	var count int
@@ -265,6 +281,10 @@ func (cm *compiledMachine) compileStarterPairs() {
 		var row [4]uint64
 		for i := range triggers {
 			t := &triggers[i]
+			if t.hasZW && cm.glushkovs[t.gIdx].textStartOnly() {
+				cm.soiStarters[b] = true
+				continue
+			}
 			if t.canAccept1 {
 				for j := range row {
 					row[j] = ^uint64(0)
@@ -320,6 +340,7 @@ type compiledMachine struct {
 	starterMask        [4]uint64
 	starterAccept1Mask [4]uint64
 	starterPairs       pairFilter
+	soiStarters        [256]bool
 	starters           [256][]starterTrigger
 	localPatBinds      [][]patBinding       // indexed by machine-local pattern index
 	localPatGlobal     []minirehs.PatternID // maps local pat idx -> global PatternID

@@ -113,6 +113,7 @@ int ragel_c_init_tables(const uint64_t *syntax_table) {
     ragel_morph_lut['\''] = 9;
     ragel_morph_lut['"'] = 9;
     ragel_morph_lut['`'] = 9;
+    ragel_sd_init_classes();
     ragel_tables_ready = 1;
     return 0;
 }
@@ -155,6 +156,7 @@ void ragel_c_prog_free(ragel_c_prog *p) {
     free(p->entry_pool);
     free(p->adv_pool);
     free(p->starter_flat);
+    free(p->starter_probe);
     if (p->glushkovs) {
         for (uint32_t i = 0; i < p->glushkovs_len; i++) {
             free(p->glushkovs[i].reach_flat);
@@ -372,6 +374,7 @@ int ragel_c_prog_set_starter_nfas(
     ragel_c_prog *p,
     const uint32_t *starter_start256, const uint32_t *starter_end256,
     const ragel_c_starter *starter_flat, uint32_t starter_flat_len,
+    const uint8_t *probe, uint32_t probe_rows,
     uint32_t num_glushkovs
 ) {
     if (!p) return -1;
@@ -383,6 +386,10 @@ int ragel_c_prog_set_starter_nfas(
         p->starter_flat = (ragel_c_starter *)ragel_dup_buf(starter_flat, (size_t)starter_flat_len * sizeof(ragel_c_starter));
         if (!p->starter_flat) return -1;
         p->starter_flat_len = starter_flat_len;
+    }
+    if (probe_rows) {
+        p->starter_probe = (uint8_t *)ragel_dup_buf(probe, (size_t)probe_rows * 256);
+        if (!p->starter_probe) return -1;
     }
     if (num_glushkovs > 0) {
         p->glushkovs = (ragel_c_glushkov *)calloc((size_t)num_glushkovs, sizeof(ragel_c_glushkov));
@@ -1000,6 +1007,14 @@ static RAGEL_NOINLINE int ragel_starters_precheck(
             if (i + 1 >= n) continue;
             uint8_t bn = data[i + 1];
             if (((st_trig->next_valid[bn >> 6] >> (bn & 63)) & 1ULL) == 0) continue;
+            // Bounded lookahead only. Running out of visible bytes or
+            // table space must keep the runner, even on a decoded prefix.
+            uint8_t probe = st_trig->probe;
+            enum { PROBE_BYTES = 16 };
+            int32_t limit = n - i - 1 < PROBE_BYTES ? n - i - 1 : PROBE_BYTES;
+            for (int32_t j = 1; probe >= 2 && j <= limit; ++j)
+                probe = prog->starter_probe[((unsigned)(probe - 2) << 8) | data[i + j]];
+            if (!probe) continue;
         }
         if (st_trig->g_idx >= prog->glushkovs_len) return 1;
         const ragel_c_glushkov *gp = &prog->glushkovs[st_trig->g_idx];
@@ -3690,6 +3705,49 @@ finish_fast:
     }
     return i;
 }
+
+// After the first substitution the decoder must consume every ordinary
+// byte too. Advance only event-free, one-to-one spans. Leave the byte
+// that would drain q1 or wake the decoded track to the ordered loop.
+static RAGEL_NOINLINE int32_t ragel_fork_prefix(
+    const ragel_c_prog *p, const uint8_t *data, int32_t pos, int32_t end,
+    int32_t *ac, uint64_t active_prod, uint8_t any_sol, ragel_c_scan_state *st,
+    ragel_c_sd_state *sd, uint8_t *norm_buf, int32_t *norm_to
+) {
+    int32_t queued = sd->q1_tail - sd->q1_head;
+    int32_t room = (sd->s2_flags_checked ? RAGEL_SD_DRAIN_HIGH - 1 : RAGEL_SD_LOOKAHEAD) - queued;
+    if (room > sd->stage_cap - 4 - sd->q1_tail) room = sd->stage_cap - 4 - sd->q1_tail;
+    int32_t wake = 1024 + RAGEL_DEC_LOOKAHEAD_LAG - 1 - (sd->norm_out - st->dec_track_cursor);
+    if (wake < 0) return pos;
+    if (room > wake + RAGEL_SD_LOOKAHEAD - queued) room = wake + RAGEL_SD_LOOKAHEAD - queued;
+    if (room <= 0) return pos;
+    if (end - pos > room) end = pos + room;
+
+    const uint32_t stop = (any_sol ? BYTE_LINE : 0) | (3u << BYTE_LEAD_SHIFT);
+    const ragel_c_prod *pr = p->prods;
+    uint32_t state = (uint32_t)*ac;
+    uint16_t s0 = st->prod_states[0], s1 = st->prod_states[1];
+    int32_t i = pos;
+    for (; i < end; ++i) {
+        uint8_t b = data[i];
+        uint32_t info = p->byte_props[b];
+        if (info & (stop | p->starter_second[data[i + 1]])) break;
+        uint16_t a = p->ac_trans16[(state << p->ac_alpha_shift) | (uint8_t)(info >> BYTE_AC_SHIFT)];
+        if (a & 0x8000u) break;
+        uint32_t x = (active_prod & 1) ? ragel_prod_next(pr, s0, b) : 0;
+        uint32_t y = (active_prod & 2) ? ragel_prod_next(pr + 1, s1, b) : 0;
+        if (((x | y) >> 31) || ((active_prod & 1) && x == pr[0].dead_state) ||
+            ((active_prod & 2) && y == pr[1].dead_state)) break;
+        state = a;
+        s0 = (uint16_t)x;
+        s1 = (uint16_t)y;
+        ragel_sd_plain_byte(sd, norm_buf, norm_to, ragel_lower_lut[b], i);
+    }
+    *ac = (int32_t)state;
+    if (active_prod & 1) st->prod_states[0] = s0;
+    if (active_prod & 2) st->prod_states[1] = s1;
+    return i;
+}
 #endif
 
 // Constants keep the hot variants branch free without duplicating the
@@ -3848,6 +3906,7 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
         cgo->syntax_yield = 0;
     }
     for (; i < scan_limit; i++) {
+        int soi_starter = i == 0 && prog->soi_starters[data[0]];
         // Yield before any speculative lexical action. Go drains these
         // events in order and resumes with exactly the same lexer state.
         // A single committed input byte may complete one UTF-8 scalar.
@@ -3859,13 +3918,21 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
 #ifdef RAGEL_BLOCK_STATS
         // Leave a lookahead byte for starter checks, including on the
         // second byte of a pair. Only committed spans feed block stats.
-        if (block_stats && active_prod <= 7 && (active_dfa & (active_dfa - 1ULL)) == 0 &&
+        if ((block_stats || (mode == STREAM_TRACK && (active_prod || active_dfa || st->num_runners))) &&
+            !soi_starter && active_prod <= 7 && (active_dfa & (active_dfa - 1ULL)) == 0 &&
             !trie_live && st->num_runners <= 1 && !st->has_pending_trim &&
-            (!enable_dec || i >= dec_limit || !sd->forked) && scan_limit - i >= 8) {
+            scan_limit - i >= 8) {
             int decode = enable_dec && i < dec_limit;
             int32_t end = scan_limit < n - 1 ? scan_limit : n - 1;
             if (decode && dec_limit < end) end = dec_limit;
-            if (end - i >= 8) {
+            if (decode && sd->forked) {
+                if (!st->num_runners && !active_dfa && active_prod <= 3 && end - i >= 2 &&
+                    i == sd->s0_next_idx && !ragel_sd_lead[data[i]]) {
+                    i = ragel_fork_prefix(prog, data, i, end, &ac_state, active_prod, any_sol,
+                                          st, sd, norm_buf, norm_raw_to);
+                    if (i == scan_limit) break;
+                }
+            } else if (end - i >= 8) {
                 int32_t old_i = i;
                 if (RAGEL_UNLIKELY(st->num_runners == 1) && active_dfa == 0) {
                     int32_t radv = ragel_plain_runner1_prefix(
@@ -3891,8 +3958,8 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
             }
         }
 #endif
-        // Decoded track fast path using 2-byte ac_hot2 across all 256 byte values!
-        if (mode == STREAM_TRACK && !active_prod && !active_dfa && !trie_live &&
+        // The AC-only track can advance even when less than a block remains.
+        if (mode == STREAM_TRACK && !soi_starter && !active_prod && !active_dfa && !trie_live &&
             !st->num_runners && !st->has_pending_trim) {
             uint32_t stop = any_sol ? BYTE_LINE : 0;
             int32_t end = scan_limit < n ? scan_limit : n - 1;
@@ -3952,7 +4019,9 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
 
         // 2. Dormant Glushkov starter precheck.
         int starter_hit;
-        if (RAGEL_LIKELY(i + 1 < n)) {
+        if (soi_starter) {
+            starter_hit = 1;
+        } else if (RAGEL_LIKELY(i + 1 < n)) {
             uint8_t bn = data[i + 1];
             starter_hit = info & prog->starter_second[bn];
         } else {

@@ -159,6 +159,76 @@ func convertZWSlice(src []glushkovZW) []C.ragel_c_zw_edge {
 	return out
 }
 
+// Probe rows never commit a match. A dead path is the only reason
+// to suppress a starter. Any accepting path or exhausted budget sends
+// the byte through the normal dispatcher.
+const (
+	probeFallback       = 1
+	probeFirst          = 2
+	probeMaxRows        = 256 - probeFirst // one byte per transition, <64 KiB per program
+	probeRowsPerPattern = 16
+)
+
+// Compute the union of the successors of every matching position.
+// This is valid only for expressions without zero-width assertions.
+func (gp *glushkovProg) probeNext(state *[8]uint64, b int) (next [8]uint64, accept bool) {
+	for w := 0; w < gp.nword; w++ {
+		var reach uint64
+		if gp.single {
+			reach = gp.reach1[b]
+		} else {
+			reach = gp.reachFlat[b*gp.nword+w]
+		}
+		live := state[w] & reach
+		if live&gp.lastAny[w] != 0 {
+			return next, true
+		}
+		for ; live != 0; live &= live - 1 {
+			pos := 64*w + bits.TrailingZeros64(live)
+			orBits(&next, &gp.follow[pos], gp.nword)
+		}
+	}
+	return next, false
+}
+
+// Compile a small prefix of each dormant NFA. Each rule has a local
+// budget so a large expression cannot monopolize the shared table.
+func starterProbes(cm *compiledMachine) (rows [][256]byte, roots []byte) {
+	roots = make([]byte, len(cm.glushkovs))
+	for gi := range cm.glushkovs {
+		gp := &cm.glushkovs[gi]
+		if gp.acTriggered || gp.hasZW || len(rows) >= probeMaxRows {
+			continue
+		}
+		base := len(rows)
+		roots[gi] = byte(base + probeFirst)
+		states := [][8]uint64{gp.first}
+		index := map[[8]uint64]byte{gp.first: roots[gi]}
+		for j := 0; j < len(states); j++ {
+			var row [256]byte
+			for b := range row {
+				next, accept := gp.probeNext(&states[j], b)
+				switch {
+				case accept:
+					row[b] = probeFallback
+				case next == [8]uint64{}:
+					continue
+				case index[next] != 0:
+					row[b] = index[next]
+				case len(states) >= probeRowsPerPattern || base+len(states) >= probeMaxRows:
+					row[b] = probeFallback
+				default:
+					row[b] = byte(base + len(states) + probeFirst)
+					index[next] = row[b]
+					states = append(states, next)
+				}
+			}
+			rows = append(rows, row)
+		}
+	}
+	return rows, roots
+}
+
 func (p *Program) initC99Fast() {
 	if p == nil || len(p.machines) == 0 || len(p.prodDFAs) > C.RAGEL_MAX_PRODS {
 		return
@@ -343,13 +413,24 @@ func (p *Program) initC99Fast() {
 		)
 		var stStart, stEnd [256]C.uint32_t
 		var stFlat []C.ragel_c_starter
+		probes, roots := starterProbes(cm)
+		var probePtr *C.uint8_t
+		if len(probes) > 0 {
+			probePtr = (*C.uint8_t)(unsafe.Pointer(&probes[0][0]))
+		}
 		for b := 0; b < 256; b++ {
+			cp.soi_starters[b] = boolToU8(cm.soiStarters[b])
 			stStart[b] = C.uint32_t(len(stFlat))
 			for si := range cm.starters[b] {
 				s := &cm.starters[b][si]
 				var cs C.ragel_c_starter
 				cs.g_idx = C.uint16_t(s.gIdx)
 				cs.can_accept1 = boolToU8(s.canAccept1)
+				if root := roots[s.gIdx]; root >= probeFirst {
+					cs.probe = C.uint8_t(probes[root-probeFirst][b])
+				} else {
+					cs.probe = probeFallback
+				}
 				cs.has_zw = boolToU8(s.hasZW)
 				for w := 0; w < 8; w++ {
 					cs.init_bits[w] = C.uint64_t(s.initBits[w])
@@ -370,6 +451,7 @@ func (p *Program) initC99Fast() {
 				cp,
 				&stStart[0], &stEnd[0],
 				stFlatPtr, C.uint32_t(len(stFlat)),
+				probePtr, C.uint32_t(len(probes)),
 				C.uint32_t(len(cm.glushkovs)),
 			) != 0 {
 				ok = false

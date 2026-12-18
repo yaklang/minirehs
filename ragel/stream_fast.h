@@ -266,6 +266,7 @@ typedef struct {
 typedef struct {
     uint16_t g_idx;         // index into prog->glushkovs
     uint8_t  can_accept1;
+    uint8_t  probe;
     uint8_t  has_zw;
     uint64_t init_bits[8];
     uint64_t next_valid[4];
@@ -317,9 +318,11 @@ typedef struct {
     uint64_t starter_accept1_mask[4];
     uint32_t byte_props[256];
     uint8_t starter_second[256];
+    uint8_t soi_starters[256];
     uint32_t starter_start[256];
     uint32_t starter_end[256];
     ragel_c_starter *starter_flat;
+    uint8_t *starter_probe;
     uint32_t starter_flat_len;
     ragel_c_glushkov *glushkovs;
     uint32_t glushkovs_len;
@@ -399,9 +402,6 @@ typedef struct {
     uint8_t  s0_strip_shell_dbl_bs;
     uint8_t  s0_strip_shell_empty_q;
     uint8_t  s0_strip_esc_el_braces;
-
-    uint8_t  s2_trail[10];
-    uint8_t  s2_trail_len;
 
     uint8_t  s1_css_hex_run;
     int32_t  s1_tag_age;
@@ -723,6 +723,7 @@ typedef struct {
 } ragel_c_cgo_scratch;
 
 int ragel_c_init_tables(const uint64_t *syntax_table);
+void ragel_sd_init_classes(void);
 void ragel_sd_add_letter_range(uint32_t lo, uint32_t hi, uint32_t stride);
 void ragel_c_set_win24_lut(double log2_24, const double *clog2c25);
 int32_t ragel_raw_prefix(const ragel_c_prog*, const uint8_t*, int32_t, ragel_c_scan_state*);
@@ -754,6 +755,7 @@ int ragel_c_prog_set_starter_nfas(
     ragel_c_prog *p,
     const uint32_t *starter_start256, const uint32_t *starter_end256,
     const ragel_c_starter *starter_flat, uint32_t starter_flat_len,
+    const uint8_t *probe, uint32_t probe_rows,
     uint32_t num_glushkovs
 );
 int ragel_c_prog_set_glushkov(

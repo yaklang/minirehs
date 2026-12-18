@@ -1313,6 +1313,9 @@ func (tr *trackRuntime) livePrefix() bool {
 }
 
 func (cm *compiledMachine) mayStart(b byte, data []byte, i int) bool {
+	if i == 0 && cm.soiStarters[b] {
+		return true
+	}
 	if i+1 < len(data) {
 		return cm.starterPairs.first[b]&cm.starterPairs.second[data[i+1]] != 0
 	}
@@ -3520,10 +3523,18 @@ func (sc *Scratch) resetStats(bytesTotal int, opts StreamOptions) {
 	st.RawTrim = TrackTrimStats{FirstNonWS: -1, LastNonWS: -1}
 }
 
+// Only chains and category counters merge across tracks. A decoded
+// value that contributed neither still has its own flags, offsets and
+// statistics, but needs no merge of the legacy arrays.
+func (tr *trackRuntime) hasLegacyResults(nc int) bool {
+	return nc > DirtyChainWords*64 || tr.dirtyChainMask != [DirtyChainWords]uint64{} ||
+		tr.dirtyCatMask != 0 || tr.dirtyBigramRow != 0
+}
+
 func (p *Program) materializeLegacyOutputs(sc *Scratch) {
 	nc := p.numChains
-	hasDec := sc.Stats.HasDecoded
-	hasB64 := sc.Stats.B64Len > 0
+	hasDec := sc.Stats.HasDecoded && sc.decTrack.hasLegacyResults(nc)
+	hasB64 := sc.Stats.B64Len > 0 && sc.b64Track.hasLegacyResults(nc)
 
 	rawChainsDirty := sc.rawTrack.dirtyChainMask != [DirtyChainWords]uint64{} || nc > DirtyChainWords*64
 	rawCatsDirty := sc.rawTrack.dirtyCatMask != 0 || sc.rawTrack.dirtyBigramRow != 0
