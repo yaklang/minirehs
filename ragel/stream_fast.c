@@ -4441,7 +4441,10 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
         if (enable_sk) ragel_commit_raw(st, cgo->events.raw_keys, sketch_bytes, buffered);
     }
     if (!track_only && enable_dec && i == n) {
-        ragel_sd_finish(sd, st, enable_sk, norm_buf, norm_raw_from, norm_raw_to);
+        // On an opted-in initial normalized span the receiver gets keys
+        // instead of a sketch. Any already-hashed prefix stays eager.
+        ragel_sd_finish(sd, st, enable_sk && (!st->defer_norm_sketch || st->dec_sketch_cursor != 0),
+                        norm_buf, norm_raw_from, norm_raw_to);
     }
 
     st->pos = i;

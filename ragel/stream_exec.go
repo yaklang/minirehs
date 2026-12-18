@@ -2552,6 +2552,7 @@ func (sc *Scratch) deferredKeys(mask uint64, n int) []uint32 {
 	// SkipSubMachines may change the sole receiver between scans.
 	if sc.sketchOwnerMask != mask {
 		sc.sketchOwner, _ = sc.rawTrack.subs[bits.TrailingZeros64(mask)].(regionSketchReceiver)
+		sc.normKeyOwner, _ = sc.sketchOwner.(regionNormSketchReceiver)
 		sc.sketchOwnerMask = mask
 	}
 	if sc.sketchOwner != nil {
@@ -2566,6 +2567,25 @@ func (sc *Scratch) deferredKeys(mask uint64, n int) []uint32 {
 		}
 	}
 	return nil
+}
+
+// Replace the final sketch update, never an already consumed prefix.
+// The receiver decides on this lane only, after seeing its raw EOF.
+func (sc *Scratch) saveNormalizedKeys(n int) bool {
+	if sc.rawSketchKeys == nil || sc.normKeyOwner == nil || n < 3 {
+		return false
+	}
+	dst := sc.normKeyOwner.DeferRegionNormSketch12(n)
+	if len(dst) != n-2 {
+		return false
+	}
+	data := sc.normBuf[:n]
+	k := uint32(asciiLowerLUT[data[0]])<<8 | uint32(asciiLowerLUT[data[1]])
+	for i, b := range data[2:] {
+		k = k<<8 | uint32(asciiLowerLUT[b])
+		dst[i] = k
+	}
+	return true
 }
 
 func (sa *sketchAccum) saveKey(keys []uint32, b byte) {
@@ -3128,7 +3148,7 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 		}
 		if sc.Stats.HasDecoded {
 			sc.statsDirtyNorm = true
-			if opts.EnableSketch12 {
+			if opts.EnableSketch12 && (lv.decSketchCur != 0 || !sc.saveNormalizedKeys(sc.Stats.NormLen)) {
 				if !lv.decSketchReady {
 					sc.decSketch.reset()
 					lv.decSketchReady = true

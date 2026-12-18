@@ -1093,9 +1093,11 @@ func (p *Program) finishC99Decoder(sc *Scratch, enableSk bool, decSketchCur *int
 	if sd.finished == 0 {
 		st := &sc.cgo.raw.st
 		st.dec_sketch_cursor = C.int32_t(*decSketchCur)
+		// Same choice as native EOF, including a Go callback on the last byte.
+		deferNorm := *decSketchCur == 0 && sc.rawSketchKeys != nil && sc.normKeyOwner != nil
 		C.ragel_sd_finish(
 			sd, st,
-			boolToU8(enableSk),
+			boolToU8(enableSk && !deferNorm),
 			(*C.uint8_t)(unsafe.Pointer(&sc.normBuf[0])),
 			(*C.int32_t)(unsafe.Pointer(&sc.normRawFrom[0])),
 			(*C.int32_t)(unsafe.Pointer(&sc.normRawTo[0])),
@@ -1147,7 +1149,11 @@ func (p *Program) finishC99Decoder(sc *Scratch, enableSk bool, decSketchCur *int
 			nlCommitted:     int(sd.nt_nl_committed),
 		}
 		sc.Stats.NormTrim = ta.finish(normOut)
-		if enableSk {
+		// The decoder cursor can reach EOF before a deferred sketch starts.
+		if enableSk && sd.sketch.cnt == 0 {
+			*decSketchReady = false
+			*decSketchCur = 0
+		} else if enableSk {
 			sc.decSketch.cnt = int(sd.sketch.cnt)
 			sc.decSketch.b0 = byte(sd.sketch.b0)
 			sc.decSketch.b1 = byte(sd.sketch.b1)
@@ -1155,7 +1161,7 @@ func (p *Program) finishC99Decoder(sc *Scratch, enableSk bool, decSketchCur *int
 			for k := 0; k < 12; k++ {
 				sc.decSketch.acc[k] = float32(sd.sketch.acc[k])
 			}
-			*decSketchCur = normOut
+			*decSketchCur = int(sd.sketch.cnt)
 			*decSketchReady = true
 		}
 	} else {
@@ -1446,6 +1452,7 @@ func (p *Program) marshalC99RawIn(sc *Scratch, startI int, opts StreamOptions, l
 
 	if opts.EnableSketch12 {
 		st.defer_raw_sketch = boolToU8(sc.rawSketchKeys != nil)
+		st.defer_norm_sketch = boolToU8(sc.rawSketchKeys != nil && sc.normKeyOwner != nil)
 		st.sketch.cnt = C.int32_t(sc.rawSketch.cnt)
 		st.sketch.b0 = C.uint8_t(sc.rawSketch.b0)
 		st.sketch.b1 = C.uint8_t(sc.rawSketch.b1)

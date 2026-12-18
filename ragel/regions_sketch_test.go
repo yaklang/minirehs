@@ -175,3 +175,97 @@ func TestRegionSketchReceiverSwitch(t *testing.T) {
 		}
 	}
 }
+
+type testRegionNormKeys struct {
+	testWideRegionKeys
+	eof, early bool
+	norm       int
+}
+
+func (r *testRegionNormKeys) Reset() {
+	r.n, r.norm, r.eof, r.early = 0, 0, false, false
+}
+func (r *testRegionNormKeys) OnEOF(c *ActionCtx) { r.eof = c.Track() == TrackRaw }
+func (r *testRegionNormKeys) DeferRegionNormSketch12(n int) []uint32 {
+	r.early = !r.eof
+	if n == 4 {
+		return r.keys[:1]
+	} // decline with a short slice
+	r.norm = n - 2
+	return r.keys[:r.norm]
+}
+
+func TestDeferredRegionNormalizedSketch(t *testing.T) {
+	b := NewBuilder()
+	slot := b.Slot("calls")
+	b.OnMatch(b.Lit("AS"), func(c *ActionCtx) { c.AddSlot(slot, 1) })
+	id := b.RegisterTrackState("views", true, func() TrackState { return &testRegionNormKeys{} })
+	p, err := b.Compile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	r, err := p.NewRegionScanner()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	ref := p.PureGoView()
+	eager, err := ref.NewScratch()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eager.Close()
+	inputs := []string{"red%20fox", "%2541%2542", "%41%42%43", "%41%42%43%44", "%41%42AS", "a%20b", "a%20bc", "notEncoded", "A%2BB+C", "A%00%FEZ", "%25%32%46x%41y", "%zzAS"}
+	for _, n := range []int{32, 64, 127, 128, 129, 255, 256, 257, 383, 384, 510, 767, 768, 769} {
+		pad := string(bytes.Repeat([]byte{'p'}, n-5))
+		inputs = append(inputs, "AS"+pad+"%41", pad+"%41AS")
+	}
+	for _, cap := range []int{0, 7, 64} {
+		seen, accepted := 0, 0
+		opt := StreamOptions{EnableSketch12: true, EnableInlineDecode: true, EnableBase64Peek: true, CollectMorphology: true, MaxDecodeBytes: cap}
+		visit := func(i int, raw []byte, sc *Scratch) {
+			seen++
+			if _, err := ref.ScanStream(raw, 0, opt, eager); err != nil {
+				t.Fatal(err)
+			}
+			state := sc.TrackSubState(TrackRaw, id).(*testRegionNormKeys)
+			if state.early || !bytes.Equal(sc.NormBytes(), eager.NormBytes()) {
+				t.Fatalf("late raw EOF or wrong decoding at %d", i)
+			}
+			got := sc.Stats
+			want := state.n > 0 && got.HasDecoded && got.NormLen >= 3 && got.NormLen != 4
+			if (state.norm != 0) != want {
+				t.Fatalf("size %d cap %d input %d: norm keys=%d, want transfer=%t", len(raw), cap, i, state.norm, want)
+			}
+			if state.n != 0 {
+				got.RawSketch12 = eager.Stats.RawSketch12
+			}
+			if want {
+				accepted++
+				if state.norm != got.NormLen-2 || got.NormSketch12 != [12]float32{} {
+					t.Fatalf("duplicate or partial transfer at %d", i)
+				}
+				a := sketchAccum{cnt: 3, g3: uint64(state.keys[0])}
+				for _, key := range state.keys[1:state.norm] {
+					a.push(byte(key))
+				}
+				a.finish(&got.NormSketch12)
+			}
+			if got != eager.Stats || sc.TrackSlot(TrackRaw, slot) != eager.TrackSlot(TrackRaw, slot) || sc.TrackSlot(TrackDecoded, slot) != eager.TrackSlot(TrackDecoded, slot) {
+				t.Fatalf("input %d, cap %d: eager and deferred outputs differ", i, cap)
+			}
+		}
+		if err := r.Begin(0, opt, RegionLimits{}, visit); err != nil {
+			t.Fatal(err)
+		}
+		for i, s := range inputs {
+			if ok, err := r.Push(i, []byte(s)); !ok || err != nil {
+				t.Fatalf("push %d: %v", i, err)
+			}
+		}
+		if _, err := r.Finish(); err != nil || seen != len(inputs) || accepted == 0 {
+			t.Fatalf("visited %d, accepted %d, error %v", seen, accepted, err)
+		}
+	}
+}

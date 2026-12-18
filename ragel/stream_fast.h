@@ -534,6 +534,7 @@ typedef struct {
     uint8_t  need_quote_bracket;
     uint8_t  enable_sketch12;
     uint8_t  defer_raw_sketch;
+    uint8_t  defer_norm_sketch;
     uint8_t  enable_b64;
     uint8_t  enable_inline_decode;
     uint8_t  num_runners;

@@ -122,8 +122,18 @@ type TrackState interface {
 // raw EOF or in the visitor. RawSketch12 stays zero for that lane.
 // Other lengths, multiple receivers, syntax collection or a skipped
 // state leave the ordinary sketch enabled. The method need not be called
-// for every length. Reset should forget any previous transfer. Normalized
-// and base64 sketches are unaffected.
+// for every length. Reset should forget any previous transfer.
+//
+// The same receiver can optionally defer the normalized sketch with
+//
+//	DeferRegionNormSketch12(n int) []uint32
+//
+// After raw EOF, a normalized view with at least three bytes and no
+// previously hashed prefix may be offered. The receiver may reuse its
+// raw storage if it no longer needs the raw keys. Accept by returning
+// n-2 words as above. Then NormSketch12 stays zero and the visitor reads
+// the normalized keys. Otherwise the ordinary normalized sketch is
+// returned. Base64 sketches are unaffected.
 //
 // By default the receiver is offered fields of at most 128 bytes. To
 // accept longer fields in the same transfer buffer it can also implement
@@ -138,6 +148,10 @@ type EOFOnlyTrackState interface {
 type regionSketchReceiver interface {
 	EOFOnlyTrackState
 	DeferRegionRawSketch12(n int) []uint32
+}
+
+type regionNormSketchReceiver interface {
+	DeferRegionNormSketch12(n int) []uint32
 }
 
 type trackStateSpec struct {
