@@ -290,3 +290,53 @@ func TestBase64ResumeAfterPaddingAndJWT(t *testing.T) {
 		}
 	}
 }
+
+func TestWholeTokenBase64Parity(t *testing.T) {
+	b := NewBuilder()
+	hits := b.Slot("hits")
+	b.OnMatch(b.Lit("yield"), func(c *ActionCtx) { c.AddSlot(hits, 1) })
+	b.GateToggle(CtxMarkdownFence, b.Lit("\x60\x60\x60"))
+	p, err := b.Compile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	ref := p.PureGoView()
+	got, want := newContentScratch(t, p), newContentScratch(t, ref)
+	opts := contentOptions()
+	opts.ContentMinBytes = 0
+	const token = "ZGVtbyB0ZXh0IHNhbXBsZQ"
+	parts := []string{
+		strings.Repeat("abc123", 50), strings.Repeat("a", 96) + "Z",
+		"ey" + strings.Repeat("a", 32), "eyJrZXkiOjF9",
+		token, token + "==", token + "-_", strings.Repeat(token, 34), "abc\x80" + token,
+	}
+	for _, prefix := range []string{"", "yield", "eyJrZXkiOjF9. ", ".\x60\x60\x60."} {
+		for _, part := range parts {
+			raw := []byte(prefix + part)
+			for _, n := range []int{11, 12, 16, len(raw) - 1, len(raw)} {
+				opts.MaxDecodeBytes = n
+				if _, err := p.ScanStream(raw, 0, opts, got); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := ref.ScanStream(raw, 0, opts, want); err != nil {
+					t.Fatal(err)
+				}
+				splitA, repA := got.Base64Boundary()
+				splitB, repB := want.Base64Boundary()
+				if got.Stats != want.Stats || got.Slot(hits) != want.Slot(hits) || splitA != splitB || repA != repB ||
+					!bytes.Equal(got.B64Bytes(), want.B64Bytes()) || got.b64State.jwtMatched != want.b64State.jwtMatched ||
+					got.Stats.B64Len > 0 && got.b64State.bestFrom != want.b64State.bestFrom {
+					t.Fatalf("prefix=%d bytes=%d limit=%d changed token evidence", len(prefix), len(raw), n)
+				}
+				for k := 0; k < got.Stats.B64Len; k++ {
+					lo, hi, ok := got.TrackRawRange(TrackBase64, k, k+1)
+					x, y, valid := want.TrackRawRange(TrackBase64, k, k+1)
+					if lo != x || hi != y || ok != valid {
+						t.Fatalf("prefix=%d bytes=%d limit=%d mapping at %d", len(prefix), len(raw), n, k)
+					}
+				}
+			}
+		}
+	}
+}

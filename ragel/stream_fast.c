@@ -3426,6 +3426,27 @@ static RAGEL_NOINLINE void ragel_b64_range(
 #endif
 }
 
+#ifdef RAGEL_BLOCK_STATS
+// Called after morphology has committed a superset of the full peek
+// window and before any of it was passed to the Base64 tracker.
+// No uppercase means neither an eyJ header nor an eligible best run.
+// For a single unpadded body, leave length and decoding to finish.
+static inline int ragel_b64_whole(ragel_c_scan_state *st, uint8_t in_fence) {
+    const uint64_t *mask = st->raw_byte_mask;
+    const uint64_t upper = UINT64_C(0x3ffffff) << ('A' - 64);
+    if (!(mask[1] & upper)) return 1;
+    const uint64_t jwt = (UINT64_C(1) << ('J' - 64)) | (UINT64_C(1) << ('e' - 64)) |
+                         (UINT64_C(1) << ('y' - 64));
+    const uint64_t low = (UINT64_C(0x3ff) << '0') | (UINT64_C(1) << '+') |
+                         (UINT64_C(1) << '-') | (UINT64_C(1) << '/');
+    const uint64_t high = upper | (UINT64_C(0x3ffffff) << ('a' - 64)) | (UINT64_C(1) << ('_' - 64));
+    if ((mask[1] & jwt) == jwt || ((mask[0] & ~low) | (mask[1] & ~high) | mask[2] | mask[3])) return 0;
+    st->b64_cur_start = 0;
+    st->b64_cur_in_fence = in_fence;
+    return 1;
+}
+#endif
+
 // Fast register-resident stepper when 1 pure <=4-word Glushkov runner is live (e.g. HTTP query params):
 static RAGEL_NOINLINE int32_t ragel_plain_runner1_prefix(
     const ragel_c_prog *restrict p, const uint8_t *restrict data, int32_t pos, int32_t end,
@@ -4361,10 +4382,6 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
     }
 #ifdef RAGEL_BLOCK_STATS
     if (block_stats && i > commit_start) {
-        if (b64_deferred && b64_cursor < i && b64_cursor < dec_limit) {
-            int32_t b64_end = i < dec_limit ? i : dec_limit;
-            ragel_b64_range(prog, st, data, b64_cursor, b64_end, dec_limit, n, b64_fence, &b64_class);
-        }
         if ((mode == STREAM_LAYOUT || mode == STREAM_CONTENT) && tf->layout.limit) {
             for (int32_t lk = commit_start; lk < i && tf->layout.limit; ++lk) {
                 layout_push(&tf->layout, lk, data[lk]);
@@ -4409,6 +4426,11 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
         if (m_cur < i) {
             ragel_morph_chunk(prog, st, freq256, roles48, triage ? NULL : role_lut,
                               data + m_cur, m_cur, (unsigned)(i - m_cur), syntax);
+        }
+        if (b64_deferred && b64_cursor < i && b64_cursor < dec_limit &&
+            !(b64_cursor == 0 && i >= dec_limit && ragel_b64_whole(st, b64_fence))) {
+            int32_t b64_end = i < dec_limit ? i : dec_limit;
+            ragel_b64_range(prog, st, data, b64_cursor, b64_end, dec_limit, n, b64_fence, &b64_class);
         }
         if (enable_sk) {
             ragel_commit_raw(st, cgo->events.raw_keys, data + commit_start, (unsigned)(i - commit_start));
