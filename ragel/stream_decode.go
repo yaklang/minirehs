@@ -126,7 +126,7 @@ func sketchLane(q *[12]int32, h, h4 uint64) {
 }
 
 func (sa *sketchAccum) pushSlice(src []byte) {
-	if len(src) >= 32 && sa.cnt <= exactSketchBytes-len(src) {
+	if len(src) >= 12 && sa.cnt <= exactSketchBytes-len(src) {
 		for sa.cnt < 3 {
 			sa.pushWarmup(asciiLowerLUT[src[0]])
 			src = src[1:]
@@ -380,11 +380,8 @@ func hasEscapeTriggerAt(src []byte, i, n int) bool {
 		}
 	case '&':
 		if i+3 < n {
-			nx := src[i+1]
-			return nx == '#' || nx == 'l' || nx == 'L' || nx == 'g' || nx == 'G' ||
-				nx == 'q' || nx == 'Q' || nx == 'a' || nx == 'A' ||
-				nx == 't' || nx == 'T' || nx == 'n' || nx == 'N' ||
-				nx == 'c' || nx == 'C' || nx == 's' || nx == 'S' || nx == 'r' || nx == 'R'
+			_, adv := decodeHTMLEntity(src[i:n])
+			return adv > 0
 		}
 	case '/':
 		if i+3 < n && src[i+1] == '*' {

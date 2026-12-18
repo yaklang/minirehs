@@ -173,11 +173,22 @@ static inline void ragel_morph_events(
     st->prev_case = (lower >> (width - 1)) | ((upper >> (width - 1)) << 1);
     // Count ASCII runs even after a malformed byte made the UTF-8
     // error permanent. Avoid a branch for every byte of a binary block.
-    for (uint32_t bits = high_bytes; bits; bits &= bits - 1) {
-        int32_t at = pos + __builtin_ctz(bits);
-        int32_t run = at - st->ascii_start;
+    if (RAGEL_UNLIKELY(high_bytes != 0)) {
+        int lo = __builtin_ctz(high_bytes);
+        int hi = 31 - __builtin_clz(high_bytes);
+        int32_t run = (pos + lo) - st->ascii_start;
         if (run > st->longest_ascii) st->longest_ascii = run;
-        st->ascii_start = at + 1;
+        if (RAGEL_UNLIKELY(hi - lo - 1 > st->longest_ascii)) {
+            st->ascii_start = pos + lo + 1;
+            for (uint32_t bits = high_bytes & (high_bytes - 1u); bits; bits &= bits - 1u) {
+                int32_t at = pos + __builtin_ctz(bits);
+                int32_t gap = at - st->ascii_start;
+                if (gap > st->longest_ascii) st->longest_ascii = gap;
+                st->ascii_start = at + 1;
+            }
+        } else {
+            st->ascii_start = pos + hi + 1;
+        }
     }
     // An ASCII byte can invalidate a multibyte sequence from the last block.
     if (st->utf8_state != 12 && (high_bytes || st->utf8_state != 0)) {
@@ -194,13 +205,94 @@ static inline void ragel_morph_bins(ragel_c_scan_state *restrict st,
     uint32_t *restrict freq, int64_t *restrict roles, const uint8_t *restrict lut,
     const uint8_t *restrict d, int32_t pos, int32_t n, int syntax
 ) {
+    int pr = st->prev_role;
+    int32_t end = pos + n;
+    if (n >= 1024) {
+        uint32_t f1[256] = {0}, f2[256] = {0}, f3[256] = {0};
+        while (pos < end) {
+            int32_t limit = end;
+            if (pos < st->half && st->half < limit) limit = st->half;
+            if (syntax && limit - pos > 32 - (pos & 31)) limit = pos + (32 - (pos & 31));
+            int64_t *counts = roles + (pos < st->half ? 0 : 6);
+            uint64_t window = st->syntax_cur;
+            int switches = 0;
+            for (; limit - pos >= 4; pos += 4, d += 4) {
+                uint8_t b0 = d[0], b1 = d[1], b2 = d[2], b3 = d[3];
+                int r0 = lut[b0], r1 = lut[b1], r2 = lut[b2], r3 = lut[b3];
+                freq[b0]++;
+                f1[b1]++;
+                f2[b2]++;
+                f3[b3]++;
+                if (syntax) {
+                    window += ragel_syntax_lut[b0] + ragel_syntax_lut[b1] +
+                              ragel_syntax_lut[b2] + ragel_syntax_lut[b3];
+                }
+                if (RAGEL_LIKELY(pr >= 0)) {
+                    roles[12 + pr * 6 + r0]++;
+                    switches += pr != r0;
+                }
+                if (!((r1 ^ r0) | (r2 ^ r1) | (r3 ^ r2))) {
+                    counts[r0] += 4;
+                    roles[12 + r0 * 7] += 3;
+                } else {
+                    counts[r0]++;
+                    counts[r1]++;
+                    counts[r2]++;
+                    counts[r3]++;
+                    roles[12 + r0 * 6 + r1]++;
+                    roles[12 + r1 * 6 + r2]++;
+                    roles[12 + r2 * 6 + r3]++;
+                    switches += (r1 != r0) + (r2 != r1) + (r3 != r2);
+                }
+                pr = r3;
+            }
+            for (; pos < limit; ++pos) {
+                uint8_t b = *d++;
+                int role = lut[b];
+                freq[b]++;
+                counts[role]++;
+                if (RAGEL_LIKELY(pr >= 0)) {
+                    roles[12 + pr * 6 + role]++;
+                    switches += pr != role;
+                }
+                pr = role;
+                if (syntax) window += ragel_syntax_lut[b];
+            }
+            st->token_switches += switches;
+            if (syntax) {
+                st->syntax_cur = window;
+                if (!(pos & 31)) {
+                    uint64_t w = st->syntax_prev + window;
+                    if (pos >= 64 && (st->syntax_end == 0 || (w >> 56) > (st->syntax_best >> 56))) {
+                        st->syntax_best = w;
+                        st->syntax_end = pos;
+                    }
+                    st->syntax_prev = window;
+                    st->syntax_cur = 0;
+                }
+            }
+        }
+        for (int w = 0; w < 4; ++w) {
+            uint64_t m = st->raw_byte_mask[w];
+            int base = w * 64;
+            for (int k = 0; k < 64; ++k) {
+                uint32_t tot = freq[base + k] + f1[base + k] + f2[base + k] + f3[base + k];
+                freq[base + k] = tot;
+                if (tot != 0) m |= UINT64_C(1) << k;
+            }
+            st->raw_byte_mask[w] = m;
+        }
+        st->prev_role = pr;
+        return;
+    }
+
 #ifdef RAGEL_RAW_NEON
     // Independent OR accumulators avoid a serial read/modify/write
     // chain for bytes in the same quarter of the alphabet.
-    uint64_t mask[4][4] = {0};
+    uint64_t mask[4][4] = {{0}};
+#else
+    uint64_t mask[4] = {0};
 #endif
-    int pr = st->prev_role;
-    int32_t end = pos + n;
     while (pos < end) {
         int32_t limit = end;
         if (pos < st->half && st->half < limit) limit = st->half;
@@ -208,9 +300,6 @@ static inline void ragel_morph_bins(ragel_c_scan_state *restrict st,
         int64_t *counts = roles + (pos < st->half ? 0 : 6);
         uint64_t window = st->syntax_cur;
         int switches = 0;
-#ifdef RAGEL_RAW_NEON
-        // The limit already splits both the half histograms and the
-        // 32-byte syntax windows. Count the incoming edge separately.
         for (; limit - pos >= 4; pos += 4, d += 4) {
             uint8_t b0 = d[0], b1 = d[1], b2 = d[2], b3 = d[3];
             int r0 = lut[b0], r1 = lut[b1], r2 = lut[b2], r3 = lut[b3];
@@ -218,10 +307,17 @@ static inline void ragel_morph_bins(ragel_c_scan_state *restrict st,
             freq[b1]++;
             freq[b2]++;
             freq[b3]++;
+#ifdef RAGEL_RAW_NEON
             mask[0][b0 >> 6] |= UINT64_C(1) << (b0 & 63);
             mask[1][b1 >> 6] |= UINT64_C(1) << (b1 & 63);
             mask[2][b2 >> 6] |= UINT64_C(1) << (b2 & 63);
             mask[3][b3 >> 6] |= UINT64_C(1) << (b3 & 63);
+#else
+            mask[b0 >> 6] |= UINT64_C(1) << (b0 & 63);
+            mask[b1 >> 6] |= UINT64_C(1) << (b1 & 63);
+            mask[b2 >> 6] |= UINT64_C(1) << (b2 & 63);
+            mask[b3 >> 6] |= UINT64_C(1) << (b3 & 63);
+#endif
             if (syntax) {
                 window += ragel_syntax_lut[b0] + ragel_syntax_lut[b1] +
                           ragel_syntax_lut[b2] + ragel_syntax_lut[b3];
@@ -231,7 +327,6 @@ static inline void ragel_morph_bins(ragel_c_scan_state *restrict st,
                 switches += pr != r0;
             }
             if (!((r1 ^ r0) | (r2 ^ r1) | (r3 ^ r2))) {
-                // A uniform group has exactly three internal self-edges.
                 counts[r0] += 4;
                 roles[12 + r0 * 7] += 3;
             } else {
@@ -246,12 +341,15 @@ static inline void ragel_morph_bins(ragel_c_scan_state *restrict st,
             }
             pr = r3;
         }
-#endif
         for (; pos < limit; ++pos) {
             uint8_t b = *d++;
             int role = lut[b];
             freq[b]++;
-            st->raw_byte_mask[b >> 6] |= UINT64_C(1) << (b & 63);
+#ifdef RAGEL_RAW_NEON
+            mask[0][b >> 6] |= UINT64_C(1) << (b & 63);
+#else
+            mask[b >> 6] |= UINT64_C(1) << (b & 63);
+#endif
             counts[role]++;
             if (RAGEL_LIKELY(pr >= 0)) {
                 roles[12 + pr * 6 + role]++;
@@ -277,6 +375,8 @@ static inline void ragel_morph_bins(ragel_c_scan_state *restrict st,
 #ifdef RAGEL_RAW_NEON
     for (int j = 0; j < 4; ++j)
         st->raw_byte_mask[j] |= mask[0][j] | mask[1][j] | mask[2][j] | mask[3][j];
+#else
+    for (int j = 0; j < 4; ++j) st->raw_byte_mask[j] |= mask[j];
 #endif
     st->prev_role = pr;
 }
@@ -296,10 +396,47 @@ static RAGEL_NOINLINE void ragel_morph_chunk(
             ragel_morph_bins(st, freq, roles, lut, d, pos, (int32_t)full, syntax);
         } else {
             // Triage has no role alphabet or syntax window.
-            for (unsigned j = 0; j < full; ++j) {
-                uint8_t b = d[j];
-                freq[b]++;
-                st->raw_byte_mask[b >> 6] |= UINT64_C(1) << (b & 63);
+            if (full >= 1024) {
+                uint32_t f1[256] = {0}, f2[256] = {0}, f3[256] = {0};
+                unsigned j = 0;
+                for (; j + 4 <= full; j += 4) {
+                    freq[d[j]]++;
+                    f1[d[j + 1]]++;
+                    f2[d[j + 2]]++;
+                    f3[d[j + 3]]++;
+                }
+                for (; j < full; ++j) freq[d[j]]++;
+                for (int w = 0; w < 4; ++w) {
+                    uint64_t m = st->raw_byte_mask[w];
+                    int base = w * 64;
+                    for (int k = 0; k < 64; ++k) {
+                        uint32_t tot = freq[base + k] + f1[base + k] + f2[base + k] + f3[base + k];
+                        freq[base + k] = tot;
+                        if (tot != 0) m |= UINT64_C(1) << k;
+                    }
+                    st->raw_byte_mask[w] = m;
+                }
+            } else {
+                uint64_t mask[4][4] = {{0}};
+                unsigned j = 0;
+                for (; j + 4 <= full; j += 4) {
+                    uint8_t b0 = d[j], b1 = d[j + 1], b2 = d[j + 2], b3 = d[j + 3];
+                    freq[b0]++;
+                    freq[b1]++;
+                    freq[b2]++;
+                    freq[b3]++;
+                    mask[0][b0 >> 6] |= UINT64_C(1) << (b0 & 63);
+                    mask[1][b1 >> 6] |= UINT64_C(1) << (b1 & 63);
+                    mask[2][b2 >> 6] |= UINT64_C(1) << (b2 & 63);
+                    mask[3][b3 >> 6] |= UINT64_C(1) << (b3 & 63);
+                }
+                for (; j < full; ++j) {
+                    uint8_t b = d[j];
+                    freq[b]++;
+                    mask[0][b >> 6] |= UINT64_C(1) << (b & 63);
+                }
+                for (int w = 0; w < 4; ++w)
+                    st->raw_byte_mask[w] |= mask[0][w] | mask[1][w] | mask[2][w] | mask[3][w];
             }
         }
     }

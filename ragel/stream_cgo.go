@@ -5,7 +5,7 @@ package ragel
 /*
 #cgo CFLAGS: -O3 -std=c99 -Wall
 #cgo minirehs_scalar_stats CFLAGS: -DRAGEL_SCALAR_STATS
-#cgo amd64,minirehs_avx2 CFLAGS: -DRAGEL_ENABLE_AVX2_RAW
+#cgo amd64,!minirehs_no_avx2 CFLAGS: -DRAGEL_ENABLE_AVX2_RAW
 #include "stream_fast.h"
 */
 import "C"
@@ -60,6 +60,10 @@ var (
 	_ [C.RAGEL_ZW_WORD_BOUND - int(zwWordBound)]byte
 	_ [int(zwNoWordBnd) - C.RAGEL_ZW_NO_WORD_BND]byte
 	_ [C.RAGEL_ZW_NO_WORD_BND - int(zwNoWordBnd)]byte
+	_ [int(guardTrack) - C.RAGEL_GUARD_TRACK]byte
+	_ [C.RAGEL_GUARD_TRACK - int(guardTrack)]byte
+	_ [int(guardPrevTrimInSet) - C.RAGEL_GUARD_PREV_TRIM_IN_SET]byte
+	_ [C.RAGEL_GUARD_PREV_TRIM_IN_SET - int(guardPrevTrimInSet)]byte
 
 	// Struct size & field offset ABI verification
 	_ [maxRunners - C.RAGEL_MAX_RUNNERS]byte
@@ -232,21 +236,54 @@ func (p *Program) initC99Fast() {
 			return off
 		}
 
+		chainCanCompleteAtEntry := func(cid int) bool {
+			if cid < 0 || cid >= p.numChains {
+				return false
+			}
+			L := int(p.totalSteps[cid])
+			if L <= 1 {
+				return true
+			}
+			reqAfter0 := (uint64(1) << L) - 2
+			return (uint64(p.chainOptMask[cid]) & reqAfter0) == reqAfter0
+		}
+		bindCanCompleteChain := func(b *patBinding) bool {
+			if b.advanceStart < b.advanceEnd {
+				return true
+			}
+			for ei := b.entryStart; ei < b.entryEnd; ei++ {
+				if chainCanCompleteAtEntry(int(p.entryTable[ei].chainID)) {
+					return true
+				}
+			}
+			return false
+		}
+
 		// 1. Pre-build deduplicated pattern binding ranges (including guard specs for impure OnMatch rules)
 		type patBindRange struct {
-			start  C.uint32_t
-			end    C.uint32_t
-			pureOK bool
+			start            C.uint32_t
+			end              C.uint32_t
+			pureOK           bool
+			mutatesFence     bool
+			canCompleteChain bool
 		}
 		patRanges := make([]patBindRange, len(cm.localPatBinds))
 		for patIdx := range cm.localPatBinds {
 			binds := cm.localPatBinds[patIdx]
 			pureOK := isPureLocalPat(binds)
+			mutFence := false
+			compChain := false
 			bs := C.uint32_t(len(cBinds))
 			for bi := range binds {
 				b := &binds[bi]
+				mf := b.gOp != gateNone && (b.gFlag&CtxCodeFenceMask) != 0
+				cc := bindCanCompleteChain(b)
+				mutFence = mutFence || mf
+				compChain = compChain || cc
 				var cb C.ragel_c_pure_bind
 				cb.has_action = boolToU8(len(b.actions) > 0)
+				cb.mutates_fence = boolToU8(mf)
+				cb.can_complete_chain = boolToU8(cc)
 				cb.guard_start = C.uint32_t(len(cGuards))
 				for gi := range b.guards {
 					g := &b.guards[gi]
@@ -255,7 +292,7 @@ func (p *Program) initC99Fast() {
 					cg.arg_byte = C.uint8_t(g.argByte)
 					cg.arg_reg = C.uint16_t(g.argReg)
 					cg.arg_limit = C.int32_t(g.argLimit)
-					if g.kind == guardPrevInSet || g.kind == guardNextInSet || g.kind == guardPrevBoundary || g.kind == guardNextBoundary {
+					if g.kind == guardPrevInSet || g.kind == guardNextInSet || g.kind == guardPrevBoundary || g.kind == guardNextBoundary || g.kind == guardPrevTrimInSet {
 						cg.mask_idx = addMask(g.argMask)
 					}
 					cGuards = append(cGuards, cg)
@@ -288,9 +325,11 @@ func (p *Program) initC99Fast() {
 				cBinds = append(cBinds, cb)
 			}
 			patRanges[patIdx] = patBindRange{
-				start:  bs,
-				end:    C.uint32_t(len(cBinds)),
-				pureOK: pureOK,
+				start:            bs,
+				end:              C.uint32_t(len(cBinds)),
+				pureOK:           pureOK,
+				mutatesFence:     mutFence,
+				canCompleteChain: compChain,
 			}
 		}
 
@@ -475,6 +514,11 @@ func (p *Program) initC99Fast() {
 				case ent.isGlushkov:
 					co.kind = C.RAGEL_AC_GLUSHKOV
 					co.g_idx = C.uint16_t(ent.targetIdx)
+					if int(ent.targetIdx) < len(cm.glushkovs) {
+						pr := patRanges[cm.glushkovs[ent.targetIdx].localPat]
+						co.mutates_fence = boolToU8(pr.mutatesFence)
+						co.can_complete_chain = boolToU8(pr.canCompleteChain)
+					}
 					co.has_pre_class = boolToU8(ent.hasPreClass)
 					if ent.hasPreClass {
 						co.pre_mask_idx = addMask(ent.preClass)
@@ -492,6 +536,8 @@ func (p *Program) initC99Fast() {
 					pr := patRanges[ent.targetIdx]
 					co.bind_start = pr.start
 					co.bind_end = pr.end
+					co.mutates_fence = boolToU8(pr.mutatesFence)
+					co.can_complete_chain = boolToU8(pr.canCompleteChain)
 					if pr.pureOK {
 						co.kind = C.RAGEL_AC_PURE_LEAF
 					} else {
@@ -609,12 +655,18 @@ func (p *Program) initC99Fast() {
 		cTrieOut := make([]C.ragel_c_trie_out, len(tr.outFlat))
 		for oi := range tr.outFlat {
 			e := &tr.outFlat[oi]
+			tm := e.trackMask
+			if tm == 0 {
+				tm = uint8(TrackMaskAll)
+			}
 			cTrieOut[oi] = C.ragel_c_trie_out{
-				pure_ok:    boolToU8(e.fn == nil),
-				exact_trim: boolToU8(e.exactTrim),
-				exact_bit:  C.uint8_t(e.exactBit),
-				has_flag:   boolToU8(e.hasFlag),
-				flag:       C.uint16_t(e.flag),
+				pure_ok:     boolToU8(e.fn == nil),
+				exact_trim:  boolToU8(e.exactTrim),
+				exact_bit:   C.uint8_t(e.exactBit),
+				has_flag:    boolToU8(e.hasFlag),
+				track_mask:  C.uint8_t(tm),
+				after_break: boolToU8(e.afterBreak),
+				flag:        C.uint16_t(e.flag),
 			}
 		}
 		var osPtr, oePtr *C.uint32_t
@@ -626,9 +678,15 @@ func (p *Program) initC99Fast() {
 		if len(cTrieOut) > 0 {
 			ofPtr = &cTrieOut[0]
 		}
+		tm := tr.trackMask
+		if tm == 0 {
+			tm = uint8(TrackMaskAll)
+		}
 		if C.ragel_c_prog_set_trie(
 			cp,
 			C.int(which),
+			C.uint8_t(tm),
+			C.uint8_t(tr.soiTrackMask),
 			C.uint8_t(tr.alphaShift),
 			(*C.uint8_t)(unsafe.Pointer(&tr.alphaMap[0])),
 			(*C.uint32_t)(unsafe.Pointer(&tr.trans[0])),
@@ -700,11 +758,78 @@ func (p *Program) initC99Fast() {
 		}
 	}
 
+	var pureDFAMask uint64
+	if ok {
+		for si := range p.standaloneDFAs {
+			dfa := &p.standaloneDFAs[si]
+			if len(dfa.trans) == 0 || int(dfa.id) >= C.RAGEL_MAX_PRODS {
+				continue
+			}
+			allPure := true
+			cEffTab := make([]C.ragel_c_dfa_trans_eff, len(dfa.effTable))
+			for ei := range dfa.effTable {
+				ed := &dfa.effTable[ei]
+				for k := ed.effStart; k < ed.effEnd; k++ {
+					if dfa.effects[k].op > dfaEffSetRegMax {
+						allPure = false
+						break
+					}
+				}
+				if !allPure {
+					break
+				}
+				cEffTab[ei] = C.ragel_c_dfa_trans_eff{
+					next_state: C.uint16_t(ed.nextState),
+					pure_ok:    1,
+					eff_start:  C.uint32_t(ed.effStart),
+					eff_end:    C.uint32_t(ed.effEnd),
+				}
+			}
+			if !allPure {
+				continue
+			}
+			var cEffs []C.ragel_c_dfa_eff
+			if len(dfa.effTable) > 0 && len(dfa.effects) > 0 {
+				cEffs = make([]C.ragel_c_dfa_eff, len(dfa.effects))
+				for k := range dfa.effects {
+					e := &dfa.effects[k]
+					cEffs[k] = C.ragel_c_dfa_eff{
+						op:  C.uint8_t(e.op),
+						id:  C.uint16_t(e.id),
+						val: C.int32_t(e.val),
+					}
+				}
+			}
+			var etPtr *C.ragel_c_dfa_trans_eff
+			var efPtr *C.ragel_c_dfa_eff
+			if len(cEffTab) > 0 {
+				etPtr = &cEffTab[0]
+			}
+			if len(cEffs) > 0 {
+				efPtr = &cEffs[0]
+			}
+			if C.ragel_c_prog_set_standalone_dfa(
+				cp,
+				C.uint32_t(dfa.id),
+				C.uint8_t(dfa.alphaShift),
+				(*C.uint8_t)(unsafe.Pointer(&dfa.alphaMap[0])),
+				(*C.uint32_t)(unsafe.Pointer(&dfa.trans[0])),
+				C.uint32_t(len(dfa.trans)),
+				etPtr, C.uint32_t(len(cEffTab)),
+				efPtr, C.uint32_t(len(cEffs)),
+			) == 0 {
+				pureDFAMask |= uint64(1) << dfa.id
+			}
+		}
+	}
+
 	if !ok {
 		C.ragel_c_prog_free(cp)
 		return
 	}
 
+	C.ragel_c_prog_finalize(cp)
+	p.cPureDFAMask = pureDFAMask
 	p.cProg = unsafe.Pointer(cp)
 	runtime.SetFinalizer(p, (*Program).freeC99Fast)
 }
@@ -727,23 +852,34 @@ func boolToU8(v bool) C.uint8_t {
 
 func (p *Program) initC99Decoder(sc *Scratch, decLimit, decCap int, mode regionMode) {
 	sd := &sc.cgo.raw.sd
+	wasForked := sd.forked != 0 || sd.has_decoded != 0 || sd.used_query_plus != 0
 	sd.content_enabled = C.uint32_t(sc.content.enabled)
-	sd.forked = 0
 	sd.seen_space = 0
 	sd.seen_plus = 0
-	sd.used_query_plus = 0
-	sd.s0_changed = 0
 	sd.finished = 0
-	sd.has_decoded = 0
-	sd.norm_valid_utf8 = 1
-	sd.s0_next_idx = 0
 	sd.dec_limit = C.int32_t(decLimit)
 	sd.norm_cap = C.int32_t(decCap)
 	sd.norm_stride = C.int32_t(len(sc.normRawFrom))
-	// Pass offsets only, never a pointer retained across a Go handoff.
 	sd.stage_cap = C.int32_t(len(sc.sd.q1.data))
 	sd.stage_bytes = C.int32_t(cap(sc.normBuf))
 	sd.stage_words = C.int32_t(cap(sc.normSpan) - len(sc.normRawFrom))
+	sd.s0_query_plus_checked = boolToU8(mode != regionAuto)
+	sd.json_string = boolToU8(mode == regionJSONString)
+	sd.s0_convert_query_plus = 0
+	sd.s0_short_flags_checked = 0
+	sd.s0_strip_json_split = 0
+	sd.s0_strip_shell_dbl_bs = 0
+	sd.s0_strip_shell_empty_q = 0
+	sd.s0_strip_esc_el_braces = 0
+	if !wasForked && sd.norm_valid_utf8 == 1 {
+		return
+	}
+	sd.forked = 0
+	sd.used_query_plus = 0
+	sd.s0_changed = 0
+	sd.has_decoded = 0
+	sd.norm_valid_utf8 = 1
+	sd.s0_next_idx = 0
 	sd.norm_out = 0
 	sd.url_enc_bytes = 0
 	sd.html_ent_count = 0
@@ -764,14 +900,6 @@ func (p *Program) initC99Decoder(sc *Scratch, decLimit, decCap int, mode regionM
 	for k := 0; k < 12; k++ {
 		sd.sketch.acc[k] = 0
 	}
-	sd.s0_query_plus_checked = boolToU8(mode != regionAuto)
-	sd.json_string = boolToU8(mode == regionJSONString)
-	sd.s0_convert_query_plus = 0
-	sd.s0_short_flags_checked = 0
-	sd.s0_strip_json_split = 0
-	sd.s0_strip_shell_dbl_bs = 0
-	sd.s0_strip_shell_empty_q = 0
-	sd.s0_strip_esc_el_braces = 0
 }
 
 func (p *Program) c99NormOut(sc *Scratch) int {
@@ -811,6 +939,15 @@ func (p *Program) stepC99DecoderByte(sc *Scratch, data []byte, i int, enableSk b
 
 func (p *Program) finishC99Decoder(sc *Scratch, enableSk bool, decSketchCur *int, decSketchReady *bool) {
 	sd := &sc.cgo.raw.sd
+	if sd.finished != 0 && sd.forked == 0 && sd.used_query_plus == 0 {
+		sc.Stats.QueryPlusDecoded = false
+		sc.Stats.HasDecoded = false
+		sc.Stats.NormLen = 0
+		sc.Stats.NestedLayers = 0
+		sc.Stats.NormTrim = TrackTrimStats{FirstNonWS: -1, LastNonWS: -1}
+		sc.Stats.NormValidUTF8 = true
+		return
+	}
 	if sd.finished == 0 {
 		st := &sc.cgo.raw.st
 		st.dec_sketch_cursor = C.int32_t(*decSketchCur)
@@ -888,20 +1025,15 @@ func (p *Program) finishC99Decoder(sc *Scratch, enableSk bool, decSketchCur *int
 	}
 }
 
-func trackArenaPtrs(tr *trackRuntime) (chainI32 *C.int32_t, chainU16 *C.uint16_t, chainU8 *C.uint8_t) {
-	if len(tr.chainI32) > 0 {
-		chainI32 = (*C.int32_t)(unsafe.Pointer(&tr.chainI32[0]))
+func trackArenaPtr(tr *trackRuntime) *C.int32_t {
+	if len(tr.chainArena) > 0 {
+		return (*C.int32_t)(unsafe.Pointer(&tr.chainArena[0]))
 	}
-	if len(tr.chainU16) > 0 {
-		chainU16 = (*C.uint16_t)(unsafe.Pointer(&tr.chainU16[0]))
-	}
-	if len(tr.chainU8) > 0 {
-		chainU8 = (*C.uint8_t)(unsafe.Pointer(&tr.chainU8[0]))
-	}
-	return
+	return nil
 }
 
-func marshalTrackAutomatonIn(st *C.ragel_c_scan_state, tr *trackRuntime) uint64 {
+func marshalTrackAutomatonIn(st *C.ragel_c_scan_state, tr *trackRuntime) c99AutoMasks {
+	st.track_kind = C.uint8_t(tr.trackKind)
 	st.sync_lexer = boolToU8(tr.lexer.limit != 0 && tr.grammar.reduce != nil)
 	st.num_runners = C.uint8_t(len(tr.runners))
 	if len(tr.runners) != 0 {
@@ -943,10 +1075,17 @@ func marshalTrackAutomatonIn(st *C.ragel_c_scan_state, tr *trackRuntime) uint64 
 		pm &= pm - 1
 		st.prod_states[pi] = C.uint16_t(tr.prodStates[pi])
 	}
-	return preProdMask
+	preDFAMask := tr.activeDFAMask
+	st.active_dfa_mask = C.uint64_t(preDFAMask)
+	for dm := preDFAMask; dm != 0; {
+		id := bits.TrailingZeros64(dm)
+		dm &= dm - 1
+		st.dfa_states[id] = C.uint16_t(tr.dfaStates[id])
+	}
+	return c99AutoMasks{prod: preProdMask, dfa: preDFAMask}
 }
 
-func marshalTrackAutomatonOut(st *C.ragel_c_scan_state, tr *trackRuntime, preProdMask uint64) {
+func marshalTrackAutomatonOut(st *C.ragel_c_scan_state, tr *trackRuntime, pre c99AutoMasks) {
 	n := int(st.num_runners)
 	if n != 0 {
 		src := (*[c99RunnerCapacity]glushkovRunner)(unsafe.Pointer(&st.runners))
@@ -985,10 +1124,16 @@ func marshalTrackAutomatonOut(st *C.ragel_c_scan_state, tr *trackRuntime, prePro
 	tr.solIndentStart = int(st.sol_indent_start)
 	tr.inLineIndent = st.in_line_indent != 0
 	tr.activeProdMask = uint64(st.active_prod_mask)
-	for pm := preProdMask; pm != 0; {
+	for pm := pre.prod; pm != 0; {
 		pi := bits.TrailingZeros64(pm)
 		pm &= pm - 1
 		tr.prodStates[pi] = uint16(st.prod_states[pi])
+	}
+	tr.activeDFAMask = uint64(st.active_dfa_mask)
+	for dm := pre.dfa; dm != 0; {
+		id := bits.TrailingZeros64(dm)
+		dm &= dm - 1
+		tr.dfaStates[id] = DFAState(st.dfa_states[id])
 	}
 }
 
@@ -1058,7 +1203,7 @@ func (p *Program) runC99TrackFast(trackBuf []byte, cur, limit int, sc *Scratch, 
 	st.enable_inline_decode = 0
 
 	preProdMask := marshalTrackAutomatonIn(st, tr)
-	chainI32, chainU16, chainU8 := trackArenaPtrs(tr)
+	chainArena := trackArenaPtr(tr)
 
 	newCur := int(C.ragel_scan_raw_fast(
 		(*C.ragel_c_prog)(p.cProg),
@@ -1068,7 +1213,7 @@ func (p *Program) runC99TrackFast(trackBuf []byte, cur, limit int, sc *Scratch, 
 		(*C.ragel_c_track_fixed)(unsafe.Pointer(&tr.trackFixed)),
 		nil,
 		nil,
-		chainI32, chainU16, chainU8,
+		chainArena,
 		nil, nil,
 	))
 	if tr.lexer.limit != 0 {
@@ -1083,7 +1228,7 @@ func (p *Program) runC99TrackFast(trackBuf []byte, cur, limit int, sc *Scratch, 
 
 const is64BitInt = unsafe.Sizeof(int(0)) == 8
 
-func (p *Program) marshalC99RawIn(sc *Scratch, startI int, opts StreamOptions, lv *scanLoopVars) uint64 {
+func (p *Program) marshalC99RawIn(sc *Scratch, startI int, opts StreamOptions, lv *scanLoopVars) c99AutoMasks {
 	tr := &sc.rawTrack
 	st := &sc.cgo.raw.st
 	st.pos = C.int32_t(startI)
@@ -1191,7 +1336,7 @@ func (p *Program) marshalC99RawIn(sc *Scratch, startI int, opts StreamOptions, l
 	return marshalTrackAutomatonIn(st, tr)
 }
 
-func (p *Program) unmarshalC99RawOut(data []byte, sc *Scratch, startI int, opts StreamOptions, lv *scanLoopVars, preProdMask uint64) int {
+func (p *Program) unmarshalC99RawOut(data []byte, sc *Scratch, startI int, opts StreamOptions, lv *scanLoopVars, preProdMask c99AutoMasks) int {
 	st := &sc.cgo.raw.st
 	newI := int(st.pos)
 	if tr := &sc.rawTrack; tr.lexer.limit != 0 {
@@ -1288,9 +1433,7 @@ func rawItemPtrs(data []byte, sc *Scratch, collectMorph, hasRoles, enableDec boo
 	tfPtr *C.ragel_c_track_fixed,
 	sfPtr *C.ragel_c_scratch_fixed,
 	rolesPtr *C.int64_t,
-	ciPtr *C.int32_t,
-	cuPtr *C.uint16_t,
-	cbPtr *C.uint8_t,
+	caPtr *C.int32_t,
 	nbPtr *C.uint8_t,
 	nsPtr *C.int32_t,
 ) {
@@ -1305,7 +1448,7 @@ func rawItemPtrs(data []byte, sc *Scratch, collectMorph, hasRoles, enableDec boo
 			rolesPtr = &sc.cgo.raw.roles48[0]
 		}
 	}
-	ciPtr, cuPtr, cbPtr = trackArenaPtrs(&sc.rawTrack)
+	caPtr = trackArenaPtr(&sc.rawTrack)
 	if enableDec && len(sc.normBuf) > 0 {
 		nbPtr = (*C.uint8_t)(unsafe.Pointer(&sc.normBuf[0]))
 		nsPtr = (*C.int32_t)(unsafe.Pointer(&sc.normSpan[0]))
@@ -1319,18 +1462,18 @@ func (p *Program) runC99RawFast(data []byte, i int, opts StreamOptions, sc *Scra
 	if opts.RoleLUT != nil {
 		rolePtr = (*C.uint8_t)(unsafe.Pointer(&opts.RoleLUT[0]))
 	}
-	dP, cgoP, tfP, sfP, rP, ciP, cuP, cbP, nbP, nsP := rawItemPtrs(
+	dP, cgoP, tfP, sfP, rP, caP, nbP, nsP := rawItemPtrs(
 		data, sc, lv.collectMorph, opts.RoleLUT != nil, opts.EnableInlineDecode,
 	)
 	C.ragel_scan_raw_fast(
 		(*C.ragel_c_prog)(p.cProg),
 		rolePtr,
-		dP, cgoP, tfP, sfP, rP, ciP, cuP, cbP, nbP, nsP,
+		dP, cgoP, tfP, sfP, rP, caP, nbP, nsP,
 	)
 	return p.unmarshalC99RawOut(data, sc, i, opts, lv, preProdMask)
 }
 
-func (p *Program) runC99Batch8Fast(bData [][]byte, bSc []*Scratch, bLV []scanLoopVars, _ []uint64, opts StreamOptions) {
+func (p *Program) runC99Batch8Fast(bData [][]byte, bSc []*Scratch, bLV []scanLoopVars, _ []c99AutoMasks, opts StreamOptions) {
 	cnt := len(bData)
 	if cnt == 0 {
 		return
@@ -1340,13 +1483,13 @@ func (p *Program) runC99Batch8Fast(bData [][]byte, bSc []*Scratch, bLV []scanLoo
 		rolePtr = (*C.uint8_t)(unsafe.Pointer(&opts.RoleLUT[0]))
 	}
 	if cnt == 1 {
-		d0, cgo0, tf0, sf0, r0, ci0, cu0, cb0, nb0, ns0 := rawItemPtrs(
+		d0, cgo0, tf0, sf0, r0, ca0, nb0, ns0 := rawItemPtrs(
 			bData[0], bSc[0], bLV[0].collectMorph, opts.RoleLUT != nil, opts.EnableInlineDecode,
 		)
 		C.ragel_scan_raw_fast(
 			(*C.ragel_c_prog)(p.cProg),
 			rolePtr,
-			d0, cgo0, tf0, sf0, r0, ci0, cu0, cb0, nb0, ns0,
+			d0, cgo0, tf0, sf0, r0, ca0, nb0, ns0,
 		)
 		return
 	}
@@ -1356,15 +1499,13 @@ func (p *Program) runC99Batch8Fast(bData [][]byte, bSc []*Scratch, bLV []scanLoo
 		tf  [8]*C.ragel_c_track_fixed
 		sf  [8]*C.ragel_c_scratch_fixed
 		r   [8]*C.int64_t
-		ci  [8]*C.int32_t
-		cu  [8]*C.uint16_t
-		cb  [8]*C.uint8_t
+		ca  [8]*C.int32_t
 		nb  [8]*C.uint8_t
 		ns  [8]*C.int32_t
 	)
 	hasRoles := opts.RoleLUT != nil
 	for k := 0; k < cnt; k++ {
-		d[k], cgo[k], tf[k], sf[k], r[k], ci[k], cu[k], cb[k], nb[k], ns[k] = rawItemPtrs(
+		d[k], cgo[k], tf[k], sf[k], r[k], ca[k], nb[k], ns[k] = rawItemPtrs(
 			bData[k], bSc[k], bLV[k].collectMorph, hasRoles, opts.EnableInlineDecode,
 		)
 	}
@@ -1372,14 +1513,14 @@ func (p *Program) runC99Batch8Fast(bData [][]byte, bSc []*Scratch, bLV []scanLoo
 		(*C.ragel_c_prog)(p.cProg),
 		rolePtr,
 		C.int32_t(cnt),
-		d[0], cgo[0], tf[0], sf[0], r[0], ci[0], cu[0], cb[0], nb[0], ns[0],
-		d[1], cgo[1], tf[1], sf[1], r[1], ci[1], cu[1], cb[1], nb[1], ns[1],
-		d[2], cgo[2], tf[2], sf[2], r[2], ci[2], cu[2], cb[2], nb[2], ns[2],
-		d[3], cgo[3], tf[3], sf[3], r[3], ci[3], cu[3], cb[3], nb[3], ns[3],
-		d[4], cgo[4], tf[4], sf[4], r[4], ci[4], cu[4], cb[4], nb[4], ns[4],
-		d[5], cgo[5], tf[5], sf[5], r[5], ci[5], cu[5], cb[5], nb[5], ns[5],
-		d[6], cgo[6], tf[6], sf[6], r[6], ci[6], cu[6], cb[6], nb[6], ns[6],
-		d[7], cgo[7], tf[7], sf[7], r[7], ci[7], cu[7], cb[7], nb[7], ns[7],
+		d[0], cgo[0], tf[0], sf[0], r[0], ca[0], nb[0], ns[0],
+		d[1], cgo[1], tf[1], sf[1], r[1], ca[1], nb[1], ns[1],
+		d[2], cgo[2], tf[2], sf[2], r[2], ca[2], nb[2], ns[2],
+		d[3], cgo[3], tf[3], sf[3], r[3], ca[3], nb[3], ns[3],
+		d[4], cgo[4], tf[4], sf[4], r[4], ca[4], nb[4], ns[4],
+		d[5], cgo[5], tf[5], sf[5], r[5], ca[5], nb[5], ns[5],
+		d[6], cgo[6], tf[6], sf[6], r[6], ca[6], nb[6], ns[6],
+		d[7], cgo[7], tf[7], sf[7], r[7], ca[7], nb[7], ns[7],
 	)
 }
 
@@ -1399,10 +1540,8 @@ func (p *Program) runC99TrackBatch8Fast(bSc []*Scratch, bLV []scanLoopVars, decI
 		d        [8]*C.uint8_t
 		cgo      [8]*C.ragel_c_cgo_scratch
 		tf       [8]*C.ragel_c_track_fixed
-		ci       [8]*C.int32_t
-		cu       [8]*C.uint16_t
-		cb       [8]*C.uint8_t
-		preProdM [8]uint64
+		ca       [8]*C.int32_t
+		preProdM [8]c99AutoMasks
 		prevCur  [8]int
 	)
 	for k := 0; k < cnt; k++ {
@@ -1431,20 +1570,20 @@ func (p *Program) runC99TrackBatch8Fast(bSc []*Scratch, bLV []scanLoopVars, decI
 		d[k] = (*C.uint8_t)(unsafe.Pointer(&sc.normBuf[0]))
 		cgo[k] = &sc.cgo.raw
 		tf[k] = (*C.ragel_c_track_fixed)(unsafe.Pointer(&tr.trackFixed))
-		ci[k], cu[k], cb[k] = trackArenaPtrs(tr)
+		ca[k] = trackArenaPtr(tr)
 	}
 	C.ragel_scan_raw_batch8_fast(
 		(*C.ragel_c_prog)(p.cProg),
 		nil,
 		C.int32_t(cnt),
-		d[0], cgo[0], tf[0], nil, nil, ci[0], cu[0], cb[0], nil, nil,
-		d[1], cgo[1], tf[1], nil, nil, ci[1], cu[1], cb[1], nil, nil,
-		d[2], cgo[2], tf[2], nil, nil, ci[2], cu[2], cb[2], nil, nil,
-		d[3], cgo[3], tf[3], nil, nil, ci[3], cu[3], cb[3], nil, nil,
-		d[4], cgo[4], tf[4], nil, nil, ci[4], cu[4], cb[4], nil, nil,
-		d[5], cgo[5], tf[5], nil, nil, ci[5], cu[5], cb[5], nil, nil,
-		d[6], cgo[6], tf[6], nil, nil, ci[6], cu[6], cb[6], nil, nil,
-		d[7], cgo[7], tf[7], nil, nil, ci[7], cu[7], cb[7], nil, nil,
+		d[0], cgo[0], tf[0], nil, nil, ca[0], nil, nil,
+		d[1], cgo[1], tf[1], nil, nil, ca[1], nil, nil,
+		d[2], cgo[2], tf[2], nil, nil, ca[2], nil, nil,
+		d[3], cgo[3], tf[3], nil, nil, ca[3], nil, nil,
+		d[4], cgo[4], tf[4], nil, nil, ca[4], nil, nil,
+		d[5], cgo[5], tf[5], nil, nil, ca[5], nil, nil,
+		d[6], cgo[6], tf[6], nil, nil, ca[6], nil, nil,
+		d[7], cgo[7], tf[7], nil, nil, ca[7], nil, nil,
 	)
 	for k := 0; k < cnt; k++ {
 		idx := decIdx[k]

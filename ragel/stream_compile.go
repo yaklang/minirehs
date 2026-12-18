@@ -135,6 +135,7 @@ type trieOutEntry struct {
 	exactTrim  bool
 	exactBit   uint8
 	hasFlag    bool
+	trackMask  uint8
 	flag       FlagID
 	fn         ActionFunc
 	litLen     uint16
@@ -145,6 +146,8 @@ type trieOutEntry struct {
 type pureTrieDFA struct {
 	afterBreakOnly bool
 	enabled        bool
+	trackMask      uint8
+	soiTrackMask   uint8
 	alphaMap       [256]uint8
 	alphaShift     uint8
 	numStates      int
@@ -1957,14 +1960,73 @@ func buildACDFA(items []struct {
 		}
 	}
 
-	// Sort each state's output list canonically:
-	// First non-Glushkov leaf matches (longer litLen first -> earlier mFrom first, then ascending targetIdx),
-	// then Glushkov prefix triggers!
+	// Renumber states in exact BFS depth order so depth-0/1 states pack into L1d (<48KB)
+	// and depth-2/3 states pack contiguously into L2 cache instead of scattering across L3.
+	oldToNew := make([]int, numStates)
+	newToOld := make([]int, numStates)
+	if len(q)+1 == numStates {
+		for idx, oldSt := range q {
+			newSt := idx + 1
+			oldToNew[oldSt] = newSt
+			newToOld[newSt] = oldSt
+		}
+	} else {
+		for st := 0; st < numStates; st++ {
+			oldToNew[st] = st
+			newToOld[st] = st
+		}
+	}
+
+	// Exact post-DFA column equivalence compression across raw classes [0..numClasses-1].
+	// Collapses UTF-8 continuation bytes and symbols sharing identical transition columns.
+	colSig := make([]byte, numStates*4)
+	for u := 0; u < numStates; u++ {
+		dst0 := oldToNew[flatTrans[newToOld[u]<<shift]]
+		colSig[u*4+0] = byte(dst0)
+		colSig[u*4+1] = byte(dst0 >> 8)
+		colSig[u*4+2] = byte(dst0 >> 16)
+		colSig[u*4+3] = byte(dst0 >> 24)
+	}
+	colMap := make(map[string]uint8, numClasses)
+	colMap[string(colSig)] = 0
+	repRawClass := make([]int, 1, numClasses)
+	repRawClass[0] = 0
+	rawToFinal := make([]uint8, numClasses)
+	for c := 1; c < numClasses; c++ {
+		for u := 0; u < numStates; u++ {
+			dst := oldToNew[flatTrans[(newToOld[u]<<shift)|c]]
+			colSig[u*4+0] = byte(dst)
+			colSig[u*4+1] = byte(dst >> 8)
+			colSig[u*4+2] = byte(dst >> 16)
+			colSig[u*4+3] = byte(dst >> 24)
+		}
+		sig := string(colSig)
+		if fc, ok := colMap[sig]; ok {
+			rawToFinal[c] = fc
+		} else {
+			fc := uint8(len(repRawClass))
+			colMap[sig] = fc
+			repRawClass = append(repRawClass, c)
+			rawToFinal[c] = fc
+		}
+	}
+	for b := 0; b < 256; b++ {
+		dfa.alphaMap[b] = rawToFinal[dfa.alphaMap[b]]
+	}
+	finalClasses := len(repRawClass)
+	finalShift := uint8(1)
+	for (1 << finalShift) < finalClasses {
+		finalShift++
+	}
+	dfa.alphaShift = finalShift
+	finalStride := 1 << finalShift
+
+	// Sort each BFS-ordered state's output list canonically:
 	dfa.numStates = numStates
 	dfa.outStart = make([]uint32, numStates)
 	dfa.outEnd = make([]uint32, numStates)
-	for st := 0; st < numStates; st++ {
-		outs := nodeOuts[st]
+	for newSt := 0; newSt < numStates; newSt++ {
+		outs := nodeOuts[newToOld[newSt]]
 		if len(outs) > 1 {
 			sort.Slice(outs, func(i, j int) bool {
 				if outs[i].isGlushkov != outs[j].isGlushkov {
@@ -1979,30 +2041,40 @@ func buildACDFA(items []struct {
 				return outs[i].targetIdx < outs[j].targetIdx
 			})
 		}
-		dfa.outStart[st] = uint32(len(dfa.outFlat))
+		dfa.outStart[newSt] = uint32(len(dfa.outFlat))
 		dfa.outFlat = append(dfa.outFlat, outs...)
-		dfa.outEnd[st] = uint32(len(dfa.outFlat))
+		dfa.outEnd[newSt] = uint32(len(dfa.outFlat))
 	}
 
 	if numStates <= 32767 {
 		dfa.use32 = false
-		dfa.trans16 = make([]uint16, len(flatTrans))
-		for idx, dst := range flatTrans {
-			v := uint16(dst)
-			if dfa.outEnd[dst] > dfa.outStart[dst] {
-				v |= 0x8000
+		dfa.trans16 = make([]uint16, numStates*finalStride)
+		for newSt := 0; newSt < numStates; newSt++ {
+			oldBase := newToOld[newSt] << shift
+			newBase := newSt << finalShift
+			for fc, rc := range repRawClass {
+				dst := oldToNew[flatTrans[oldBase|rc]]
+				v := uint16(dst)
+				if dfa.outEnd[dst] > dfa.outStart[dst] {
+					v |= 0x8000
+				}
+				dfa.trans16[newBase|fc] = v
 			}
-			dfa.trans16[idx] = v
 		}
 	} else {
 		dfa.use32 = true
-		dfa.trans32 = make([]uint32, len(flatTrans))
-		for idx, dst := range flatTrans {
-			v := uint32(dst)
-			if dfa.outEnd[dst] > dfa.outStart[dst] {
-				v |= 0x80000000
+		dfa.trans32 = make([]uint32, numStates*finalStride)
+		for newSt := 0; newSt < numStates; newSt++ {
+			oldBase := newToOld[newSt] << shift
+			newBase := newSt << finalShift
+			for fc, rc := range repRawClass {
+				dst := oldToNew[flatTrans[oldBase|rc]]
+				v := uint32(dst)
+				if dfa.outEnd[dst] > dfa.outStart[dst] {
+					v |= 0x80000000
+				}
+				dfa.trans32[newBase|fc] = v
 			}
-			dfa.trans32[idx] = v
 		}
 	}
 	return dfa
@@ -2051,6 +2123,14 @@ func buildPureTrieDFA(items []trieBuildItem) (pureTrieDFA, error) {
 		if len(it.lit) == 0 {
 			continue
 		}
+		m := it.out.trackMask
+		if m == 0 {
+			m = uint8(TrackMaskAll)
+		}
+		dfa.trackMask |= m
+		if !it.out.afterBreak {
+			dfa.soiTrackMask |= m
+		}
 		activeCount++
 		cur := 0
 		for i := 0; i < len(it.lit); i++ {
@@ -2073,6 +2153,9 @@ func buildPureTrieDFA(items []trieBuildItem) (pureTrieDFA, error) {
 			cur = nxt
 		}
 		out := it.out
+		if out.trackMask == 0 {
+			out.trackMask = uint8(TrackMaskAll)
+		}
 		out.litLen = uint16(len(it.lit))
 		nfa[cur].outs = append(nfa[cur].outs, out)
 	}
@@ -3361,9 +3444,14 @@ func (b *Builder) compileStreaming(opts ...minirehs.Option) (*Program, error) {
 			var rawSOIItems, trimSOIItems []trieBuildItem
 			exactMap := make(map[FlagID]uint8)
 			for _, pr := range ms.prefixes {
+				tm := pr.tracks
+				if tm == 0 {
+					tm = TrackMaskAll
+				}
 				out := trieOutEntry{
 					exactTrim: pr.exactTrim,
 					hasFlag:   pr.hasFlag && !pr.exactTrim,
+					trackMask: uint8(tm),
 					flag:      pr.flag,
 					fn:        pr.fn,
 				}
@@ -3410,9 +3498,14 @@ func (b *Builder) compileStreaming(opts ...minirehs.Option) (*Program, error) {
 			var solStrictItems, solIndentItems []trieBuildItem
 			afterBreakOnly := true
 			for _, ls := range ms.lineStarts {
+				tm := ls.tracks
+				if tm == 0 {
+					tm = TrackMaskAll
+				}
 				out := trieOutEntry{
 					afterBreak: ls.afterBreak,
 					hasFlag:    ls.hasFlag,
+					trackMask:  uint8(tm),
 					flag:       ls.flag,
 					fn:         ls.fn,
 				}

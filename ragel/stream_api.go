@@ -72,6 +72,16 @@ const (
 	TrackBase64  TrackKind = 2
 )
 
+// TrackMask selects one or more byte-stream tracks (TrackMaskRaw, TrackMaskDecoded, TrackMaskBase64).
+type TrackMask uint8
+
+const (
+	TrackMaskRaw     TrackMask = 1 << TrackRaw
+	TrackMaskDecoded TrackMask = 1 << TrackDecoded
+	TrackMaskBase64  TrackMask = 1 << TrackBase64
+	TrackMaskAll     TrackMask = TrackMaskRaw | TrackMaskDecoded | TrackMaskBase64
+)
+
 // PrefixMode selects where a declarative prefix-tree rule is anchored.
 type PrefixMode uint8
 
@@ -169,6 +179,11 @@ const (
 	guardNextNot
 	guardOffsetBelowReg
 	guardMinRemaining
+	guardTrack
+	guardNotInFence
+	guardFlagClear
+	guardChainUnfencedHit
+	guardPrevTrimInSet
 )
 
 type flagWrapExpr struct {
@@ -206,6 +221,7 @@ func (*guardWrapExpr) isRagelExpr() {}
 
 type prefixRuleSpec struct {
 	mode      PrefixMode
+	tracks    TrackMask
 	caseless  bool
 	exactTrim bool
 	hasFlag   bool
@@ -217,6 +233,7 @@ type prefixRuleSpec struct {
 type linePrefixRuleSpec struct {
 	afterBreak     bool
 	allowLeadingWS bool
+	tracks         TrackMask
 	caseless       bool
 	hasFlag        bool
 	flag           FlagID
@@ -679,6 +696,55 @@ func (b *Builder) GuardOffsetBelowReg(reg RegID, defaultLimit int32, e Expr) Exp
 	return &guardWrapExpr{kind: guardOffsetBelowReg, argReg: reg, argLimit: defaultLimit, inner: e}
 }
 
+// GuardTrack constrains e to match only on tracks enabled in tracks.
+func (b *Builder) GuardTrack(tracks TrackMask, e Expr) Expr {
+	if e == nil {
+		return nil
+	}
+	tracks &= TrackMaskAll
+	if tracks == TrackMaskAll {
+		return e
+	}
+	return &guardWrapExpr{kind: guardTrack, argByte: byte(tracks), inner: e}
+}
+
+// GuardNotInFence constrains e to match only when the track is outside Markdown/HTML code fences.
+func (b *Builder) GuardNotInFence(e Expr) Expr {
+	if e == nil {
+		return nil
+	}
+	return &guardWrapExpr{kind: guardNotInFence, inner: e}
+}
+
+// GuardFlagClear constrains e to match only when flag has not yet been set on the current track.
+func (b *Builder) GuardFlagClear(flag FlagID, e Expr) Expr {
+	if e == nil {
+		return nil
+	}
+	return &guardWrapExpr{kind: guardFlagClear, argReg: RegID(flag), inner: e}
+}
+
+// GuardChainUnfencedHit constrains e to match only after chain has recorded at least one unfenced completion on the current track.
+func (b *Builder) GuardChainUnfencedHit(chain ChainID, e Expr) Expr {
+	if e == nil {
+		return nil
+	}
+	return &guardWrapExpr{kind: guardChainUnfencedHit, argReg: RegID(chain), inner: e}
+}
+
+// GuardPrevTrimInSet constrains e to match only when MatchStart() < orBelowOffset, or when skipping
+// backward past ASCII spaces/tabs (up to 40 bytes) reaches offset 0 (if allowSOI) or a byte in mask.
+func (b *Builder) GuardPrevTrimInSet(mask [4]uint64, allowSOI bool, orBelowOffset int32, e Expr) Expr {
+	if e == nil {
+		return nil
+	}
+	var ab byte
+	if allowSOI {
+		ab = 1
+	}
+	return &guardWrapExpr{kind: guardPrevTrimInSet, argByte: ab, argLimit: orBelowOffset, argMask: mask, inner: e}
+}
+
 func (b *Builder) ensureMachine(id MachineID) *machineSpec {
 	for len(b.machines) <= int(id) {
 		mid := MachineID(len(b.machines))
@@ -754,6 +820,12 @@ func (b *Builder) OnPrefix(mode PrefixMode, caseless bool, fn ActionFunc, lits .
 	(&MachineBuilder{b: b, m: &b.machines[MachineMain]}).OnPrefix(mode, caseless, fn, lits...)
 }
 
+// OnPrefixTrack registers declarative prefix-tree literals restricted to tracks.
+func (b *Builder) OnPrefixTrack(mode PrefixMode, tracks TrackMask, caseless bool, fn ActionFunc, lits ...string) {
+	b.ensureMachine(MachineMain)
+	(&MachineBuilder{b: b, m: &b.machines[MachineMain]}).OnPrefixTrack(mode, tracks, caseless, fn, lits...)
+}
+
 // LinePrefixFlag registers declarative line-start prefix-tree literals in MachineMain.
 func (b *Builder) LinePrefixFlag(allowLeadingWS bool, caseless bool, flag FlagID, lits ...string) {
 	b.ensureMachine(MachineMain)
@@ -766,12 +838,24 @@ func (b *Builder) OnLinePrefix(allowLeadingWS bool, caseless bool, fn ActionFunc
 	(&MachineBuilder{b: b, m: &b.machines[MachineMain]}).OnLinePrefix(allowLeadingWS, caseless, fn, lits...)
 }
 
+// OnLinePrefixTrack registers declarative line-start prefix-tree literals restricted to tracks.
+func (b *Builder) OnLinePrefixTrack(allowLeadingWS bool, tracks TrackMask, caseless bool, fn ActionFunc, lits ...string) {
+	b.ensureMachine(MachineMain)
+	(&MachineBuilder{b: b, m: &b.machines[MachineMain]}).OnLinePrefixTrack(allowLeadingWS, tracks, caseless, fn, lits...)
+}
+
 // OnLinePrefixAfterBreak invokes fn only for strict line prefixes
 // immediately after CR or LF. The start of a track is not a line break.
 // The match excludes the delimiter and uses offsets in the current track.
 func (b *Builder) OnLinePrefixAfterBreak(caseless bool, fn ActionFunc, lits ...string) {
 	b.ensureMachine(MachineMain)
 	(&MachineBuilder{b: b, m: &b.machines[MachineMain]}).OnLinePrefixAfterBreak(caseless, fn, lits...)
+}
+
+// OnLinePrefixAfterBreakTrack restricts OnLinePrefixAfterBreak to tracks.
+func (b *Builder) OnLinePrefixAfterBreakTrack(tracks TrackMask, caseless bool, fn ActionFunc, lits ...string) {
+	b.ensureMachine(MachineMain)
+	(&MachineBuilder{b: b, m: &b.machines[MachineMain]}).OnLinePrefixAfterBreakTrack(tracks, caseless, fn, lits...)
 }
 
 // TrimSuffixFlag registers declarative suffix literals in MachineMain equivalent to HasSuffix(TrimSpace(b), lit).
@@ -841,11 +925,18 @@ func (mb *MachineBuilder) ExactTrimFlag(caseless bool, flag FlagID, lits ...stri
 
 // OnPrefix compiles lits into the SOI or TrimSOI prefix-tree DFA and invokes fn(ctx) on match.
 func (mb *MachineBuilder) OnPrefix(mode PrefixMode, caseless bool, fn ActionFunc, lits ...string) {
-	if len(lits) == 0 || fn == nil {
+	mb.OnPrefixTrack(mode, TrackMaskAll, caseless, fn, lits...)
+}
+
+// OnPrefixTrack compiles lits into the SOI or TrimSOI prefix-tree DFA restricted to tracks.
+func (mb *MachineBuilder) OnPrefixTrack(mode PrefixMode, tracks TrackMask, caseless bool, fn ActionFunc, lits ...string) {
+	tracks &= TrackMaskAll
+	if len(lits) == 0 || fn == nil || tracks == 0 {
 		return
 	}
 	mb.m.prefixes = append(mb.m.prefixes, prefixRuleSpec{
 		mode:     mode,
+		tracks:   tracks,
 		caseless: caseless,
 		fn:       fn,
 		lits:     append([]string(nil), lits...),
@@ -859,6 +950,7 @@ func (mb *MachineBuilder) LinePrefixFlag(allowLeadingWS bool, caseless bool, fla
 	}
 	mb.m.lineStarts = append(mb.m.lineStarts, linePrefixRuleSpec{
 		allowLeadingWS: allowLeadingWS,
+		tracks:         TrackMaskAll,
 		caseless:       caseless,
 		hasFlag:        true,
 		flag:           flag,
@@ -868,15 +960,23 @@ func (mb *MachineBuilder) LinePrefixFlag(allowLeadingWS bool, caseless bool, fla
 
 // OnLinePrefix compiles lits into the line-start prefix-tree DFA and invokes fn(ctx) on match.
 func (mb *MachineBuilder) OnLinePrefix(allowLeadingWS bool, caseless bool, fn ActionFunc, lits ...string) {
-	mb.onLinePrefix(allowLeadingWS, false, caseless, fn, lits)
+	mb.onLinePrefix(allowLeadingWS, false, TrackMaskAll, caseless, fn, lits)
 }
-func (mb *MachineBuilder) onLinePrefix(allowLeadingWS, afterBreak, caseless bool, fn ActionFunc, lits []string) {
-	if len(lits) == 0 || fn == nil {
+
+// OnLinePrefixTrack compiles lits into the line-start prefix-tree DFA restricted to tracks.
+func (mb *MachineBuilder) OnLinePrefixTrack(allowLeadingWS bool, tracks TrackMask, caseless bool, fn ActionFunc, lits ...string) {
+	mb.onLinePrefix(allowLeadingWS, false, tracks, caseless, fn, lits)
+}
+
+func (mb *MachineBuilder) onLinePrefix(allowLeadingWS, afterBreak bool, tracks TrackMask, caseless bool, fn ActionFunc, lits []string) {
+	tracks &= TrackMaskAll
+	if len(lits) == 0 || fn == nil || tracks == 0 {
 		return
 	}
 	mb.m.lineStarts = append(mb.m.lineStarts, linePrefixRuleSpec{
 		afterBreak:     afterBreak,
 		allowLeadingWS: allowLeadingWS,
+		tracks:         tracks,
 		caseless:       caseless,
 		fn:             fn,
 		lits:           append([]string(nil), lits...),
@@ -885,7 +985,12 @@ func (mb *MachineBuilder) onLinePrefix(allowLeadingWS, afterBreak, caseless bool
 
 // OnLinePrefixAfterBreak is the sub-machine version of Builder.OnLinePrefixAfterBreak.
 func (mb *MachineBuilder) OnLinePrefixAfterBreak(caseless bool, fn ActionFunc, lits ...string) {
-	mb.onLinePrefix(false, true, caseless, fn, lits)
+	mb.onLinePrefix(false, true, TrackMaskAll, caseless, fn, lits)
+}
+
+// OnLinePrefixAfterBreakTrack restricts OnLinePrefixAfterBreak to tracks.
+func (mb *MachineBuilder) OnLinePrefixAfterBreakTrack(tracks TrackMask, caseless bool, fn ActionFunc, lits ...string) {
+	mb.onLinePrefix(false, true, tracks, caseless, fn, lits)
 }
 
 // TrimSuffixFlag compiles lits into this sub-machine's Aho-Corasick DFA as trailing-whitespace-tolerant
