@@ -1960,8 +1960,8 @@ func buildACDFA(items []struct {
 		}
 	}
 
-	// Renumber states in exact BFS depth order so depth-0/1 states pack into L1d (<48KB)
-	// and depth-2/3 states pack contiguously into L2 cache instead of scattering across L3.
+	// Put shallow states first so the bounded two-byte table covers
+	// the most common prefixes regardless of rule insertion order.
 	oldToNew := make([]int, numStates)
 	newToOld := make([]int, numStates)
 	if len(q)+1 == numStates {
@@ -1977,49 +1977,10 @@ func buildACDFA(items []struct {
 		}
 	}
 
-	// Exact post-DFA column equivalence compression across raw classes [0..numClasses-1].
-	// Collapses UTF-8 continuation bytes and symbols sharing identical transition columns.
-	colSig := make([]byte, numStates*4)
-	for u := 0; u < numStates; u++ {
-		dst0 := oldToNew[flatTrans[newToOld[u]<<shift]]
-		colSig[u*4+0] = byte(dst0)
-		colSig[u*4+1] = byte(dst0 >> 8)
-		colSig[u*4+2] = byte(dst0 >> 16)
-		colSig[u*4+3] = byte(dst0 >> 24)
-	}
-	colMap := make(map[string]uint8, numClasses)
-	colMap[string(colSig)] = 0
-	repRawClass := make([]int, 1, numClasses)
-	repRawClass[0] = 0
-	rawToFinal := make([]uint8, numClasses)
-	for c := 1; c < numClasses; c++ {
-		for u := 0; u < numStates; u++ {
-			dst := oldToNew[flatTrans[(newToOld[u]<<shift)|c]]
-			colSig[u*4+0] = byte(dst)
-			colSig[u*4+1] = byte(dst >> 8)
-			colSig[u*4+2] = byte(dst >> 16)
-			colSig[u*4+3] = byte(dst >> 24)
-		}
-		sig := string(colSig)
-		if fc, ok := colMap[sig]; ok {
-			rawToFinal[c] = fc
-		} else {
-			fc := uint8(len(repRawClass))
-			colMap[sig] = fc
-			repRawClass = append(repRawClass, c)
-			rawToFinal[c] = fc
-		}
-	}
-	for b := 0; b < 256; b++ {
-		dfa.alphaMap[b] = rawToFinal[dfa.alphaMap[b]]
-	}
-	finalClasses := len(repRawClass)
-	finalShift := uint8(1)
-	for (1 << finalShift) < finalClasses {
-		finalShift++
-	}
-	dfa.alphaShift = finalShift
-	finalStride := 1 << finalShift
+	// Each used class labels a trie edge to a distinct non-root state.
+	// Failure transitions preserve the last class of every non-root
+	// destination, so no two of these columns can be identical. Unused
+	// bytes and case variants already share classes in alphaMap above.
 
 	// Sort each BFS-ordered state's output list canonically:
 	dfa.numStates = numStates
@@ -2048,32 +2009,32 @@ func buildACDFA(items []struct {
 
 	if numStates <= 32767 {
 		dfa.use32 = false
-		dfa.trans16 = make([]uint16, numStates*finalStride)
+		dfa.trans16 = make([]uint16, numStates*stride)
 		for newSt := 0; newSt < numStates; newSt++ {
 			oldBase := newToOld[newSt] << shift
-			newBase := newSt << finalShift
-			for fc, rc := range repRawClass {
-				dst := oldToNew[flatTrans[oldBase|rc]]
+			newBase := newSt << shift
+			for c := 0; c < numClasses; c++ {
+				dst := oldToNew[flatTrans[oldBase|c]]
 				v := uint16(dst)
 				if dfa.outEnd[dst] > dfa.outStart[dst] {
 					v |= 0x8000
 				}
-				dfa.trans16[newBase|fc] = v
+				dfa.trans16[newBase|c] = v
 			}
 		}
 	} else {
 		dfa.use32 = true
-		dfa.trans32 = make([]uint32, numStates*finalStride)
+		dfa.trans32 = make([]uint32, numStates*stride)
 		for newSt := 0; newSt < numStates; newSt++ {
 			oldBase := newToOld[newSt] << shift
-			newBase := newSt << finalShift
-			for fc, rc := range repRawClass {
-				dst := oldToNew[flatTrans[oldBase|rc]]
+			newBase := newSt << shift
+			for c := 0; c < numClasses; c++ {
+				dst := oldToNew[flatTrans[oldBase|c]]
 				v := uint32(dst)
 				if dfa.outEnd[dst] > dfa.outStart[dst] {
 					v |= 0x80000000
 				}
-				dfa.trans32[newBase|fc] = v
+				dfa.trans32[newBase|c] = v
 			}
 		}
 	}

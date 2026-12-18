@@ -644,9 +644,6 @@ func evalGuards(guards []guardSpec, tr *trackRuntime, trackKind TrackKind, buf [
 				}
 				break
 			}
-			if mFrom-k >= 40 {
-				break
-			}
 			pb := buf[k-1]
 			if (g.argMask[pb>>6] & (uint64(1) << (pb & 63))) == 0 {
 				return false

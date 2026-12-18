@@ -184,7 +184,6 @@ void ragel_c_prog_free(ragel_c_prog *p) {
         free(p->s_dfas[i].effects);
     }
     free(p->ac_class_pair_col);
-    free(p->ac_all16);
     free(p->ac_hot2);
     free(p);
 }
@@ -611,19 +610,10 @@ void ragel_c_prog_finalize(ragel_c_prog *p) {
     if (n_cls > 180u) return;
     p->ac_num_classes = (uint8_t)n_cls;
 
-    // 1. Compact all-256-byte transition table (covers ASCII, UTF-8 Chinese, and arbitrary binary!)
-    p->ac_all16 = (uint16_t *)malloc((size_t)p->ac_num_states * (size_t)n_cls * sizeof(uint16_t));
-    if (!p->ac_all16) return;
+    // Reuse the dispatcher's single-byte table. The pair index uses
+    // n_cls as its stride, but AC rows are padded to a power of two.
     const uint8_t shift = p->ac_alpha_shift;
-    for (uint32_t s = 0; s < p->ac_num_states; ++s) {
-        uint16_t *dst_row = p->ac_all16 + (size_t)s * n_cls;
-        const uint16_t *src_row = p->ac_trans16 + ((size_t)s << shift);
-        for (uint32_t c = 0; c < n_cls; ++c) {
-            dst_row[c] = src_row[c];
-        }
-    }
-
-    // 2. Column-compressed 2-byte super-transition table across top 768 BFS states (100% of depth 0, 1, and 2!):
+    // Column-compressed two-byte transitions for the first 96 BFS states.
     uint32_t hot_lim = p->ac_num_states < 96u ? p->ac_num_states : 96u;
     uint32_t n_pairs = n_cls * n_cls;
     enum { HT_SIZE = 65536, HT_MASK = HT_SIZE - 1 };
@@ -640,8 +630,6 @@ void ragel_c_prog_finalize(ragel_c_prog *p) {
         free(ht_hash);
         free(class_pair_col);
         free(tmp_col);
-        free(p->ac_all16);
-        p->ac_all16 = NULL;
         return;
     }
     memset(ht_slot, 0xFF, (size_t)HT_SIZE * sizeof(uint32_t));
@@ -652,8 +640,8 @@ void ragel_c_prog_finalize(ragel_c_prog *p) {
         for (uint32_t c1 = 0; c1 < n_cls; ++c1) {
             uint64_t h = 14695981039346656037ULL;
             for (uint32_t s = 0; s < hot_lim; ++s) {
-                uint16_t t1 = p->ac_all16[(size_t)s * n_cls + c0];
-                uint16_t v = (t1 & 0x8000u) ? 0x8000u : p->ac_all16[(size_t)t1 * n_cls + c1];
+                uint16_t t1 = p->ac_trans16[((size_t)s << shift) | c0];
+                uint16_t v = (t1 & 0x8000u) ? 0x8000u : p->ac_trans16[((size_t)t1 << shift) | c1];
                 tmp_col[s] = v;
                 h ^= (uint64_t)v;
                 h *= 1099511628211ULL;
@@ -688,8 +676,6 @@ void ragel_c_prog_finalize(ragel_c_prog *p) {
         free(ht_hash);
         free(class_pair_col);
         free(tmp_col);
-        free(p->ac_all16);
-        p->ac_all16 = NULL;
         return;
     }
 
@@ -700,8 +686,6 @@ void ragel_c_prog_finalize(ragel_c_prog *p) {
         free(ht_hash);
         free(class_pair_col);
         free(tmp_col);
-        free(p->ac_all16);
-        p->ac_all16 = NULL;
         return;
     }
 
@@ -1202,7 +1186,6 @@ static RAGEL_NOINLINE int ragel_eval_c_guards(
                     if (!g->arg_byte) return 0;
                     break;
                 }
-                if (m_from - k >= 40) break;
                 uint8_t pb = buf[k - 1];
                 const uint64_t *m = prog->mask_pool + ((size_t)g->mask_idx << 2);
                 if (((m[pb >> 6] >> (pb & 63)) & 1ULL) == 0) return 0;
@@ -1504,6 +1487,12 @@ static inline void ragel_record_position(ragel_c_positions *p, int32_t from, int
     p->last_to = to;
 }
 
+// Match Go's int32 counters even when repeated effects wrap around.
+static inline void ragel_add_counter(int32_t *dst, int32_t delta) {
+    uint32_t sum = (uint32_t)*dst + (uint32_t)delta;
+    memcpy(dst, &sum, sizeof(sum));
+}
+
 static RAGEL_NOINLINE void ragel_apply_pure_binds(
     const ragel_c_prog *prog, const uint8_t *data, int32_t n,
     uint32_t bind_start, uint32_t bind_end,
@@ -1569,7 +1558,7 @@ static RAGEL_NOINLINE void ragel_apply_pure_binds(
         for (uint32_t si = pb->slot_start; si < pb->slot_end; si++) {
             const ragel_c_slot_delta *sd = &prog->slot_pool[si];
             if (sd->slot < RAGEL_MAX_SLOTS) {
-                slots128[sd->slot] += sd->delta;
+                ragel_add_counter(&slots128[sd->slot], sd->delta);
                 st->dirty_slot_mask[sd->slot >> 6] |= 1ULL << (sd->slot & 63);
             }
         }
@@ -2016,7 +2005,7 @@ static RAGEL_NOINLINE uint64_t ragel_dfa_bank_commit(
                         break;
                     case RAGEL_DFA_EFF_ADD_SLOT:
                         if (eff->id < RAGEL_MAX_SLOTS) {
-                            slots128[eff->id] += eff->val;
+                            ragel_add_counter(&slots128[eff->id], eff->val);
                             st->dirty_slot_mask[eff->id >> 6] |= 1ULL << (eff->id & 63);
                         }
                         break;
@@ -2034,7 +2023,7 @@ static RAGEL_NOINLINE uint64_t ragel_dfa_bank_commit(
                         break;
                     case RAGEL_DFA_EFF_ADD_REG:
                         if (eff->id < RAGEL_MAX_REGS) {
-                            regs128[eff->id] += eff->val;
+                            ragel_add_counter(&regs128[eff->id], eff->val);
                             st->dirty_reg_mask[eff->id >> 6] |= 1ULL << (eff->id & 63);
                         }
                         break;
@@ -3350,8 +3339,6 @@ static RAGEL_NOINLINE int32_t ragel_plain_runner1_prefix(
     const uint64_t *restrict reach_flat = gp->reach_flat;
 
     uint32_t ac_state = (uint32_t)*ac;
-    const uint16_t *restrict all16 = p->ac_all16;
-    const uint32_t n_cls = p->ac_num_classes;
     const uint32_t *restrict props = p->byte_props;
     const uint8_t *restrict st2 = p->starter_second;
     const uint32_t stop_line = any_sol ? BYTE_LINE : 0;
@@ -3372,7 +3359,7 @@ static RAGEL_NOINLINE int32_t ragel_plain_runner1_prefix(
         uint32_t info = props[b];
         if (info & (stop_line | st2[data[i + 1]])) break;
         if (decode && (info & BYTE_SD_FORK) && !ragel_plain_can_ignore_fork(data, i, dec_limit, b)) break;
-        uint16_t a = all16[(size_t)ac_state * n_cls + (uint8_t)(info >> BYTE_AC_SHIFT)];
+        uint16_t a = p->ac_trans16[(ac_state << p->ac_alpha_shift) | (uint8_t)(info >> BYTE_AC_SHIFT)];
         if (a & 0x8000u) break;
 
         uint16_t next_s0 = s0, next_s1 = s1;
@@ -3452,9 +3439,50 @@ static RAGEL_NOINLINE int32_t ragel_plain_runner1_prefix(
     return i;
 }
 
-// Fused Zero-Wasted-Lookahead 2-Byte/Load + 1-Byte Super-Automaton Engine:
-// Advances AC (via Hot-96 2-byte column-compressed ac_hot2 + compact ac_all16 across all 256 byte values)
-// and active ProductDFAs/standalone-DFAs (via 2-byte trans2) in lockstep with zero speculative wasted work.
+// A single lookup is cheaper for the short spans between AC outputs on
+// large machines. Keep two-byte advances when the entire DFA is hot.
+static RAGEL_NOINLINE int32_t ragel_plain_ac_prefix(
+    const ragel_c_prog *restrict p, const uint8_t *restrict data, int32_t pos, int32_t end,
+    int32_t *restrict ac, uint8_t any_sol, int32_t dec_limit, ragel_c_sd_state *restrict sd, int decode
+) {
+    uint32_t state = (uint32_t)*ac;
+    const uint32_t stop = any_sol ? BYTE_LINE : 0;
+    uint32_t seen = 0;
+    int32_t i = pos;
+    if (p->fast_skip_ready && p->ac_num_states == p->ac_hot_limit) {
+        const uint32_t mask = stop | (decode ? BYTE_SD_FORK : 0);
+        const uint32_t n_cls = p->ac_num_classes;
+        for (; end - i >= 2; i += 2) {
+            uint8_t b1 = data[i + 1];
+            uint32_t x = p->byte_props[data[i]], y = p->byte_props[b1];
+            if (((x | y) & mask) | (x & p->starter_second[b1]) | (y & p->starter_second[data[i + 2]])) break;
+            uint32_t pair = (uint8_t)(x >> BYTE_AC_SHIFT) * n_cls + (uint8_t)(y >> BYTE_AC_SHIFT);
+            uint16_t v = p->ac_hot2[(size_t)state * p->ac_pair_cols + p->ac_class_pair_col[pair]];
+            if (v & 0x8000u) break;
+            state = v;
+            seen |= x | y;
+        }
+    }
+    for (; i < end; ++i) {
+        uint8_t b = data[i];
+        uint32_t info = p->byte_props[b];
+        if (info & (stop | p->starter_second[data[i + 1]])) break;
+        if (decode && (info & BYTE_SD_FORK) && !ragel_plain_can_ignore_fork(data, i, dec_limit, b)) break;
+        uint16_t v = p->ac_trans16[(state << p->ac_alpha_shift) | (uint8_t)(info >> BYTE_AC_SHIFT)];
+        if (v & 0x8000u) break;
+        state = v;
+        seen |= info;
+    }
+    if (decode) {
+        if (seen & BYTE_SPACE) sd->seen_space = 1;
+        if (seen & BYTE_PLUS) sd->seen_plus = 1;
+    }
+    *ac = (int32_t)state;
+    return i;
+}
+
+// Advance the AC and active DFAs together. Leave the first event
+// unconsumed for the ordered dispatcher.
 static RAGEL_NOINLINE int32_t ragel_plain_prefix(
     const ragel_c_prog *restrict p, const uint8_t *restrict data, int32_t pos, int32_t end,
     int32_t *restrict ac, uint64_t active_prod, uint64_t active_dfa, uint8_t any_sol,
@@ -3471,7 +3499,6 @@ static RAGEL_NOINLINE int32_t ragel_plain_prefix(
     if (RAGEL_LIKELY(p->fast_skip_ready && active_dfa == 0 && active_prod <= 3)) {
         const uint16_t *restrict hot2 = p->ac_hot2;
         const uint16_t *restrict pair_col = p->ac_class_pair_col;
-        const uint16_t *restrict all16 = p->ac_all16;
         const uint32_t hot_lim = p->ac_hot_limit;
         const uint32_t n_cols = p->ac_pair_cols;
         const uint32_t n_cls = p->ac_num_classes;
@@ -3487,7 +3514,7 @@ static RAGEL_NOINLINE int32_t ragel_plain_prefix(
             uint16_t s1 = st->prod_states[1];
 
             while (i < end) {
-                while (i + 2 <= end && ac_state < hot_lim) {
+                while (end - i >= 2 && ac_state < hot_lim) {
                     uint8_t b0 = data[i], b1 = data[i + 1];
                     uint32_t p0 = props[b0], p1 = props[b1];
                     uint32_t ev = (p0 & st2[b1]) | (p1 & st2[data[i + 2]]) | ((p0 | p1) & stop_mask);
@@ -3518,7 +3545,7 @@ static RAGEL_NOINLINE int32_t ragel_plain_prefix(
                 uint32_t info = props[b];
                 if ((any_sol && (info & BYTE_LINE)) || (info & st2[data[i + 1]])) break;
                 if (decode && (info & BYTE_SD_FORK) && !ragel_plain_can_ignore_fork(data, i, dec_limit, b)) break;
-                uint16_t a = all16[(size_t)ac_state * n_cls + (uint8_t)(info >> BYTE_AC_SHIFT)];
+                uint16_t a = p->ac_trans16[(ac_state << p->ac_alpha_shift) | (uint8_t)(info >> BYTE_AC_SHIFT)];
                 uint32_t v1 = p1_t1[((uint32_t)s1 << p1_sh) | ((info >> BYTE_PROD_SHIFT) & 0x7fu)];
                 if ((a & 0x8000u) || (v1 & 0x80000000u) || v1 == p1_dead) break;
                 ac_state = a;
@@ -3550,7 +3577,7 @@ done_p2:
             uint16_t s1 = st->prod_states[1];
 
             while (i < end) {
-                while (i + 2 <= end && ac_state < hot_lim) {
+                while (end - i >= 2 && ac_state < hot_lim) {
                     uint8_t b0 = data[i], b1 = data[i + 1];
                     uint32_t p0 = props[b0], p1 = props[b1];
                     uint32_t ev = (p0 & st2[b1]) | (p1 & st2[data[i + 2]]) | ((p0 | p1) & stop_mask);
@@ -3583,7 +3610,7 @@ done_p2:
                 uint32_t info = props[b];
                 if ((any_sol && (info & BYTE_LINE)) || (info & st2[data[i + 1]])) break;
                 if (decode && (info & BYTE_SD_FORK) && !ragel_plain_can_ignore_fork(data, i, dec_limit, b)) break;
-                uint16_t a = all16[(size_t)ac_state * n_cls + (uint8_t)(info >> BYTE_AC_SHIFT)];
+                uint16_t a = p->ac_trans16[(ac_state << p->ac_alpha_shift) | (uint8_t)(info >> BYTE_AC_SHIFT)];
                 uint32_t v0 = p0_t1[((uint32_t)s0 << p0_sh) | p0_amap[b]];
                 uint32_t v1 = p1_t1[((uint32_t)s1 << p1_sh) | ((info >> BYTE_PROD_SHIFT) & 0x7fu)];
                 if ((a & 0x8000u) || ((v0 | v1) & 0x80000000u) || v0 == p0_dead || v1 == p1_dead) break;
@@ -3596,44 +3623,6 @@ done_p2:
 done_p3:
             st->prod_states[0] = s0;
             st->prod_states[1] = s1;
-            goto finish_fast;
-        }
-
-        if (active_prod == 0) {
-            while (i < end) {
-                while (i + 2 <= end && ac_state < hot_lim) {
-                    uint8_t b0 = data[i], b1 = data[i + 1];
-                    uint32_t p0 = props[b0], p1 = props[b1];
-                    uint32_t ev = (p0 & st2[b1]) | (p1 & st2[data[i + 2]]) | ((p0 | p1) & stop_mask);
-                    if (RAGEL_UNLIKELY(ev != 0)) {
-                        if ((any_sol && (p0 & BYTE_LINE)) || (p0 & st2[b1]) ||
-                            (decode && (p0 & BYTE_SD_FORK) && !ragel_plain_can_ignore_fork(data, i, dec_limit, b0))) {
-                            goto finish_fast;
-                        }
-                        if ((any_sol && (p1 & BYTE_LINE)) || (p1 & st2[data[i + 2]]) ||
-                            (decode && (p1 & BYTE_SD_FORK) && !ragel_plain_can_ignore_fork(data, i + 1, dec_limit, b1))) {
-                            break;
-                        }
-                    }
-                    uint32_t c0 = (uint8_t)(p0 >> BYTE_AC_SHIFT);
-                    uint32_t c1 = (uint8_t)(p1 >> BYTE_AC_SHIFT);
-                    uint16_t nxt_ac = hot2[(size_t)ac_state * n_cols + pair_col[c0 * n_cls + c1]];
-                    if (RAGEL_UNLIKELY(nxt_ac & 0x8000u)) break;
-                    ac_state = nxt_ac;
-                    seen |= p0 | p1;
-                    i += 2;
-                }
-                if (i >= end) break;
-                uint8_t b = data[i];
-                uint32_t info = props[b];
-                if ((any_sol && (info & BYTE_LINE)) || (info & st2[data[i + 1]])) break;
-                if (decode && (info & BYTE_SD_FORK) && !ragel_plain_can_ignore_fork(data, i, dec_limit, b)) break;
-                uint16_t a = all16[(size_t)ac_state * n_cls + (uint8_t)(info >> BYTE_AC_SHIFT)];
-                if (a & 0x8000u) break;
-                ac_state = a;
-                seen |= info;
-                i++;
-            }
             goto finish_fast;
         }
     }
@@ -3660,6 +3649,14 @@ done_p3:
             uint16_t a = p->ac_trans16[(ac_state << p->ac_alpha_shift) | (uint8_t)(info >> BYTE_AC_SHIFT)];
             if (a & 0x8000u) break;
 
+            // A break replays this byte in the normal loop. Validate the
+            // standalone transition before committing any product state.
+            uint16_t next_dfa_s = dfa_s;
+            if (dfa_pr != NULL) {
+                uint32_t vd = dfa_pr->trans[((uint32_t)dfa_s << dfa_pr->alpha_shift) | dfa_pr->alpha_map[b]];
+                if ((vd & 0x80000000u) || vd == dfa_pr->dead_state) break;
+                next_dfa_s = (uint16_t)vd;
+            }
             if (active_prod != 0) {
                 const ragel_c_prod *pr0 = &p->prods[0];
                 const ragel_c_prod *pr1 = &p->prods[1];
@@ -3676,11 +3673,7 @@ done_p3:
                 if (active_prod & 2u) st->prod_states[1] = (uint16_t)v1;
                 if (active_prod & 4u) st->prod_states[2] = (uint16_t)v2;
             }
-            if (dfa_pr != NULL) {
-                uint32_t vd = dfa_pr->trans[((uint32_t)dfa_s << dfa_pr->alpha_shift) | dfa_pr->alpha_map[b]];
-                if ((vd & 0x80000000u) || vd == dfa_pr->dead_state) break;
-                dfa_s = (uint16_t)vd;
-            }
+            dfa_s = next_dfa_s;
             ac_state = a;
             seen |= info;
         }
@@ -3864,8 +3857,8 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
             break;
         }
 #ifdef RAGEL_BLOCK_STATS
-        // Inlined fused 2-byte/load automaton fast path (completely decoupled from morph/sketch/win24!):
-        // Note: end <= n - 2 guarantees data[i + 2] is always inside data[0..n-1] during 2-byte stepping!
+        // Leave a lookahead byte for starter checks, including on the
+        // second byte of a pair. Only committed spans feed block stats.
         if (block_stats && active_prod <= 7 && (active_dfa & (active_dfa - 1ULL)) == 0 &&
             !trie_live && st->num_runners <= 1 && !st->has_pending_trim &&
             (!enable_dec || i >= dec_limit || !sd->forked) && scan_limit - i >= 8) {
@@ -3883,11 +3876,12 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
                     if (i == scan_limit) break;
                 }
                 if (st->num_runners == 0 && end - i >= 8) {
-                    int32_t adv = ragel_plain_prefix(
-                        prog, data, i, end, &ac_state, active_prod, active_dfa, any_sol,
-                        st, sd, decode
-                    );
-                    i = adv;
+                    if (!active_prod && !active_dfa) {
+                        i = ragel_plain_ac_prefix(prog, data, i, end, &ac_state, any_sol, dec_limit, sd, decode);
+                    } else {
+                        i = ragel_plain_prefix(prog, data, i, end, &ac_state, active_prod, active_dfa, any_sol,
+                                               st, sd, decode);
+                    }
                     if (i == scan_limit) break;
                 }
                 if (i > old_i && i == dec_limit && i < scan_limit && i < n - 1) {
@@ -3906,13 +3900,12 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
             if (prog->fast_skip_ready && end - i >= 4) {
                 const uint16_t *restrict hot2 = prog->ac_hot2;
                 const uint16_t *restrict pair_col = prog->ac_class_pair_col;
-                const uint16_t *restrict all16 = prog->ac_all16;
                 const uint8_t *restrict st2 = prog->starter_second;
                 const uint32_t hot_lim = prog->ac_hot_limit;
                 const uint32_t n_cols = prog->ac_pair_cols;
                 const uint32_t n_cls = prog->ac_num_classes;
                 uint32_t uac = (uint32_t)ac_state;
-                while (i + 2 < n && i + 2 <= end && uac < hot_lim) {
+                while (n - i > 2 && end - i >= 2 && uac < hot_lim) {
                     uint8_t b0 = data[i], b1 = data[i + 1];
                     uint32_t p0 = props[b0], p1 = props[b1];
                     if (RAGEL_UNLIKELY((p0 & (stop | st2[b1])) | (p1 & (stop | st2[data[i + 2]])))) break;
@@ -3926,7 +3919,7 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
                 for (; i < end; ++i) {
                     uint32_t info = props[data[i]];
                     if (info & (stop | st2[data[i + 1]])) break;
-                    uint16_t next = all16[(size_t)uac * n_cls + (uint8_t)(info >> BYTE_AC_SHIFT)];
+                    uint16_t next = ac_t16[(uac << ac_shift) | (uint8_t)(info >> BYTE_AC_SHIFT)];
                     if (next & 0x8000u) break;
                     uac = next;
                 }

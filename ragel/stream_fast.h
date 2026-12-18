@@ -338,7 +338,6 @@ typedef struct {
     uint16_t ac_hot_limit;
     uint16_t ac_pair_cols;
     uint16_t *ac_class_pair_col;      // [ac_num_classes * ac_num_classes] (~16KB L1d) -> 2-step column ID
-    uint16_t *ac_all16;               // [ac_num_states * ac_num_classes] compact all-byte table
     uint16_t *ac_hot2;                // [ac_hot_limit * ac_pair_cols] L1/L2 2-byte super-transition table
     uint8_t  raw_b64_nibble[16];
 } ragel_c_prog;

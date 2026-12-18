@@ -168,6 +168,9 @@ func (sc *Scratch) initMatchHistory(nc, ns int) {
 }
 
 func (sc *Scratch) resetStateOnly(nc, ns int) {
+	// The sorted-match evaluator writes the public results independently
+	// of the stream dirty masks. Refresh both groups on the next stream scan.
+	sc.legacyInitDone = false
 	sc.clearLayouts()
 	sc.rawTrack.lexer.limit = 0
 	nSlots := ns * stepHistSlots

@@ -500,3 +500,200 @@ func TestDeferredB64FenceTogglesAndBoundariesParity(t *testing.T) {
 	}
 	assertStreamParity(t, prog, inputs, optsTriage)
 }
+
+// A byte that ends a speculative run must be consumed exactly once by all
+// machines, even if only the standalone DFA requires the normal step.
+func TestPlainPrefixProductAndStandaloneCommitTogether(t *testing.T) {
+	b := ragel.NewBuilder()
+	pair, single := b.Flag("pair"), b.Flag("single")
+	b.DefineParallelDFA("pair", true, func(d *ragel.ParallelDFABuilder) {
+		start, afterX := d.Start(), d.NewState("afterX")
+		d.OnByte(start, 'X', afterX)
+		d.OnDefault(start, start)
+		d.OnByte(afterX, 'Y', ragel.DeadDFAState, ragel.EffectSetFlag(pair))
+		d.OnDefault(afterX, ragel.DeadDFAState)
+	})
+	standalone := b.DefineParallelDFA("single", false, func(d *ragel.ParallelDFABuilder) {
+		start := d.Start()
+		d.OnByte(start, 'X', ragel.DeadDFAState, ragel.EffectSetFlag(single))
+		d.OnDefault(start, start)
+	})
+	b.OnMatch(b.Lit("="), func(ctx *ragel.ActionCtx) { ctx.EnterDFA(standalone) })
+	prog, err := b.Compile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer prog.Close()
+	sc, err := prog.NewScratch()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sc.Close()
+	var roles [256]uint8
+	opts := ragel.StreamOptions{
+		EnableInlineDecode: true, EnableBase64Peek: true,
+		CollectMorphology: true, RoleLUT: &roles,
+		EnableSyntaxWindow: true, EnableWindowEntropy: true, EnableSketch12: true,
+	}
+	var inputs [][]byte
+	for _, tc := range []struct {
+		prefix string
+		pair   bool
+	}{{"=aaaaaaaaaaXY", true}, {"=XY", true}, {"=aaaaaaaaaaXXY", false}} {
+		data := append([]byte(tc.prefix), bytes.Repeat([]byte("b"), 64)...)
+		inputs = append(inputs, data)
+		if _, err := prog.ScanStream(data, 0, opts, sc); err != nil {
+			t.Fatal(err)
+		}
+		gotPair, gotSingle := sc.TrackHasFlag(ragel.TrackRaw, pair), sc.TrackHasFlag(ragel.TrackRaw, single)
+		if gotPair != tc.pair || !gotSingle {
+			t.Errorf("%q: pair=%v (want %v), single=%v (want true)", tc.prefix, gotPair, tc.pair, gotSingle)
+		}
+	}
+	assertStreamParity(t, prog, inputs, opts)
+}
+
+func TestStreamAfterSegmentClearsLegacyOutputs(t *testing.T) {
+	b := ragel.NewBuilder()
+	id := b.Chain("token", 0, ragel.Step(b.Cat(3, b.Lit("foo"))))
+	prog, err := b.Compile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer prog.Close()
+	sc, err := prog.NewScratch()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sc.Close()
+	quiet := func() {
+		t.Helper()
+		if _, err := prog.ScanStream([]byte("quiet"), 0, ragel.StreamOptions{}, sc); err != nil {
+			t.Fatal(err)
+		}
+		if sc.ChainHits[id] != 0 || sc.UnfencedSpanFrom[id] != -1 || sc.CatHits[3] != 0 || sc.Bigram[3][3] != 0 {
+			t.Fatalf("unexpected hit after quiet scan: hits=%d span=%d categories=%d bigram=%d", sc.ChainHits[id], sc.UnfencedSpanFrom[id], sc.CatHits[3], sc.Bigram[3][3])
+		}
+	}
+	quiet()
+	data := []byte("foo foo")
+	hits, err := prog.ScanAllMatches(data, sc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prog.EvalSegmentMatches(hits, 0, len(data), 0, sc)
+	if sc.ChainHits[id] == 0 || sc.CatHits[3] == 0 {
+		t.Fatal("missing segment result")
+	}
+	quiet()
+}
+
+func TestGuardPrevTrimInSetLimit(t *testing.T) {
+	b := ragel.NewBuilder()
+	var mask [4]uint64
+	mask[':'>>6] = 1 << (':' & 63)
+	flag := b.Flag("key")
+	b.RuleFlag(flag, b.GuardPrevTrimInSet(mask, true, 2, b.Lit("key")))
+	prog, err := b.Compile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer prog.Close()
+	for _, p := range []*ragel.Program{prog, prog.PureGoView()} {
+		sc, err := p.NewScratch()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sc.Close()
+		for _, c := range []struct {
+			prefix string
+			tabs   int
+			want   bool
+		}{{"x", 0, true}, {"", 40, true}, {"x", 39, false}, {":", 40, true}, {"x", 40, false}, {":", 41, false}} {
+			data := append([]byte(c.prefix), bytes.Repeat([]byte{'\t'}, c.tabs)...)
+			data = append(data, "key suffix padding"...)
+			if _, err := p.ScanStream(data, 0, ragel.StreamOptions{}, sc); err != nil {
+				t.Fatal(err)
+			}
+			if got := sc.TrackHasFlag(ragel.TrackRaw, flag); got != c.want {
+				t.Errorf("prefix=%q tabs=%d: got %v, want %v", c.prefix, c.tabs, got, c.want)
+			}
+		}
+	}
+}
+
+func TestStandaloneDFAWrappingCounters(t *testing.T) {
+	b := ragel.NewBuilder()
+	slot, reg := b.Slot("sum"), b.Reg("offset")
+	literal := b.Slot("literal")
+	b.RuleCount(literal, math.MaxInt32, b.Lit("x"))
+	id := b.DefineParallelDFA("counters", false, func(d *ragel.ParallelDFABuilder) {
+		start := d.Start()
+		d.OnByte(start, 'x', start, ragel.EffectAddSlot(slot, math.MaxInt32), ragel.EffectAddReg(reg, math.MinInt32))
+		d.OnDefault(start, start)
+	})
+	b.OnMatch(b.Lit("="), func(ctx *ragel.ActionCtx) { ctx.EnterDFA(id) })
+	prog, err := b.Compile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer prog.Close()
+	data := []byte("=..............xx..............")
+	sc, err := prog.NewScratch()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sc.Close()
+	if _, err := prog.ScanStream(data, 0, ragel.StreamOptions{}, sc); err != nil {
+		t.Fatal(err)
+	}
+	if got := sc.TrackSlot(ragel.TrackRaw, literal); got != -2 {
+		t.Fatalf("wrapped literal slot=%d, want -2", got)
+	}
+	if s, r := sc.TrackSlot(ragel.TrackRaw, slot), sc.TrackReg(ragel.TrackRaw, reg); s != -2 || r != 0 {
+		t.Fatalf("wrapped slot=%d reg=%d, want -2 and 0", s, r)
+	}
+}
+
+// Both backends share the compiler. Check the result against the literals
+// themselves across the hot table boundary and the 16/32-bit state cutoff.
+func TestACPrefixTableLiteralOracle(t *testing.T) {
+	for _, n := range []int{8, 128, 32768} {
+		b := ragel.NewBuilder()
+		long := append(bytes.Repeat([]byte("a"), n), 'b')
+		keys := [][]byte{long, []byte("Aab"), []byte("ab"), []byte("abb"), {0xff, 'b'}, {0, 'a'}}
+		var flags []ragel.FlagID
+		for i, key := range keys {
+			f := b.Flag(string(rune('a' + i)))
+			flags = append(flags, f)
+			b.RuleFlag(f, b.Lit(string(key)))
+		}
+		prog, err := b.Compile()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer prog.Close()
+		sc, err := prog.NewScratch()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sc.Close()
+		var roles [256]uint8
+		opts := ragel.StreamOptions{CollectMorphology: true, RoleLUT: &roles, EnableSketch12: true}
+		for _, data := range [][]byte{
+			append(append([]byte("padding-"), long...), "b more padding"...),
+			[]byte("padding-\xffb\x00aAab more padding"),
+			[]byte("padding-\xffa\x00xAB more padding"),
+		} {
+			if _, err := prog.ScanStream(data, 0, opts, sc); err != nil {
+				t.Fatal(err)
+			}
+			for i, key := range keys {
+				want := bytes.Contains(data, key)
+				if got := sc.TrackHasFlag(ragel.TrackRaw, flags[i]); got != want {
+					t.Errorf("length %d, literal %d: got %v, want %v", n, i, got, want)
+				}
+			}
+		}
+	}
+}
