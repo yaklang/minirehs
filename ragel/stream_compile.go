@@ -131,6 +131,7 @@ type acDFA struct {
 }
 
 type trieOutEntry struct {
+	enterDFA   uint8
 	afterBreak bool
 	exactTrim  bool
 	exactBit   uint8
@@ -3431,6 +3432,7 @@ func (b *Builder) compileStreaming(opts ...minirehs.Option) (*Program, error) {
 					tm = TrackMaskAll
 				}
 				out := trieOutEntry{
+					enterDFA:  pr.enterDFA,
 					exactTrim: pr.exactTrim,
 					hasFlag:   pr.hasFlag && !pr.exactTrim,
 					trackMask: uint8(tm),

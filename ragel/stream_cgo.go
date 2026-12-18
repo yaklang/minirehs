@@ -743,6 +743,7 @@ func (p *Program) initC99Fast() {
 			}
 			cTrieOut[oi] = C.ragel_c_trie_out{
 				pure_ok:     boolToU8(e.fn == nil),
+				enter_dfa:   C.uint8_t(e.enterDFA),
 				exact_trim:  boolToU8(e.exactTrim),
 				exact_bit:   C.uint8_t(e.exactBit),
 				has_flag:    boolToU8(e.hasFlag),
@@ -1159,6 +1160,7 @@ func marshalTrackAutomatonIn(st *C.ragel_c_scan_state, tr *trackRuntime) c99Auto
 	}
 	preDFAMask := tr.activeDFAMask
 	st.active_dfa_mask = C.uint64_t(preDFAMask)
+	st.new_dfa_mask = 0
 	for dm := preDFAMask; dm != 0; {
 		id := bits.TrailingZeros64(dm)
 		dm &= dm - 1
@@ -1212,7 +1214,11 @@ func marshalTrackAutomatonOut(st *C.ragel_c_scan_state, tr *trackRuntime, pre c9
 		tr.prodStates[pi] = uint16(st.prod_states[pi])
 	}
 	tr.activeDFAMask = uint64(st.active_dfa_mask)
-	for dm := pre.dfa; dm != 0; {
+	// A prefix can start and retire a DFA in one native span. Return
+	// those terminal states too, for EOF effects and TrackDFAState.
+	entered := uint64(st.new_dfa_mask)
+	tr.dfaEnteredMask |= entered
+	for dm := pre.dfa | entered; dm != 0; {
 		id := bits.TrailingZeros64(dm)
 		dm &= dm - 1
 		tr.dfaStates[id] = DFAState(st.dfa_states[id])

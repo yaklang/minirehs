@@ -173,6 +173,7 @@ typedef struct {
 
 typedef struct {
     uint8_t  pure_ok;
+    uint8_t  enter_dfa; // one-based, zero for a non-DFA action
     uint8_t  exact_trim;
     uint8_t  exact_bit;
     uint8_t  has_flag;
@@ -619,6 +620,7 @@ typedef struct {
     uint64_t active_prod_mask;
     uint16_t prod_states[RAGEL_MAX_PRODS];
     uint64_t active_dfa_mask;
+    uint64_t new_dfa_mask;
     uint16_t dfa_states[RAGEL_MAX_PRODS];
     // Only one track per lane executes in native code at a time.
     ragel_c_runner runners[RAGEL_INLINE_RUNNERS];

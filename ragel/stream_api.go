@@ -220,6 +220,7 @@ type guardWrapExpr struct {
 func (*guardWrapExpr) isRagelExpr() {}
 
 type prefixRuleSpec struct {
+	enterDFA  uint8 // DFA id + 1 for a declarative EnterDFA action
 	mode      PrefixMode
 	tracks    TrackMask
 	caseless  bool
@@ -824,6 +825,23 @@ func (b *Builder) OnPrefix(mode PrefixMode, caseless bool, fn ActionFunc, lits .
 func (b *Builder) OnPrefixTrack(mode PrefixMode, tracks TrackMask, caseless bool, fn ActionFunc, lits ...string) {
 	b.ensureMachine(MachineMain)
 	(&MachineBuilder{b: b, m: &b.machines[MachineMain]}).OnPrefixTrack(mode, tracks, caseless, fn, lits...)
+}
+
+// PrefixEnterDFA is equivalent to OnPrefixTrack with a single EnterDFA
+// action. A dormant DFA starts with the byte following the prefix. An
+// already active DFA keeps its state and consumes the current byte.
+// The native scanner can execute this action without yielding to Go.
+func (b *Builder) PrefixEnterDFA(mode PrefixMode, tracks TrackMask, caseless bool, id DFAID, lits ...string) {
+	if len(lits) == 0 || tracks&TrackMaskAll == 0 || id >= MaxParallelDFAs {
+		return
+	}
+	b.ensureMachine(MachineMain)
+	m := &b.machines[MachineMain]
+	m.prefixes = append(m.prefixes, prefixRuleSpec{
+		mode: mode, tracks: tracks & TrackMaskAll, caseless: caseless, enterDFA: uint8(id) + 1,
+		fn:   func(c *ActionCtx) { c.EnterDFA(id) },
+		lits: append([]string(nil), lits...),
+	})
 }
 
 // LinePrefixFlag registers declarative line-start prefix-tree literals in MachineMain.

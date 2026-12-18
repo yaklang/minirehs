@@ -597,6 +597,17 @@ int ragel_c_prog_set_standalone_dfa(
 
 void ragel_c_prog_finalize(ragel_c_prog *p) {
     if (!p) return;
+    // Tries are installed before the standalone tables. Keep the Go
+    // callback for targets with unsupported transitions or no native table.
+    ragel_c_trie *prefixes[] = {&p->raw_soi, &p->trim_soi};
+    for (int k = 0; k < 2; ++k) {
+        ragel_c_trie *t = prefixes[k];
+        for (uint32_t i = 0; i < t->out_flat_len; ++i) {
+            ragel_c_trie_out *e = t->out_flat + i;
+            if (e->enter_dfa && e->enter_dfa <= RAGEL_MAX_PRODS)
+                e->pure_ok = (p->pure_dfa_mask >> (e->enter_dfa - 1)) & 1u;
+        }
+    }
 
     memset(p->raw_b64_nibble, 0, sizeof(p->raw_b64_nibble));
     for (int x = 0; x < 128; ++x) {
@@ -1917,12 +1928,13 @@ static RAGEL_NOINLINE int ragel_tries_precheck(
     return 0;
 }
 
-static RAGEL_NOINLINE void ragel_trie_apply_one(
+static RAGEL_NOINLINE uint64_t ragel_trie_apply_one(
     const ragel_c_trie *t, uint16_t state, int is_exact_soi, int32_t start_idx, uint8_t in_fence,
     ragel_c_scan_state *st,
     uint64_t *flags16, uint64_t *unf_flags16,
     uint64_t *pend_exact_flags, uint64_t *pend_exact_unf
 ) {
+    uint64_t enter = 0;
     uint8_t tbit = (uint8_t)(1u << st->track_kind);
     uint32_t os = t->out_start[state];
     uint32_t oe = t->out_end[state];
@@ -1930,6 +1942,7 @@ static RAGEL_NOINLINE void ragel_trie_apply_one(
         const ragel_c_trie_out *ent = &t->out_flat[oi];
         if ((ent->track_mask & tbit) == 0) continue;
         if (ent->after_break && start_idx == 0) continue;
+        if (ent->enter_dfa) enter |= UINT64_C(1) << (ent->enter_dfa - 1);
         if (is_exact_soi && ent->exact_trim) {
             uint8_t w = ent->exact_bit >> 6;
             uint64_t bit = 1ULL << (ent->exact_bit & 63);
@@ -1946,14 +1959,16 @@ static RAGEL_NOINLINE void ragel_trie_apply_one(
             st->dirty_flag_words |= 1U << w;
         }
     }
+    return enter;
 }
 
-static RAGEL_NOINLINE void ragel_tries_commit(
+static RAGEL_NOINLINE uint64_t ragel_tries_commit(
     const ragel_c_prog *prog, const ragel_trie_step_res *tres, uint8_t in_fence,
-    ragel_c_scan_state *st,
+    ragel_c_scan_state *st, uint64_t active_dfa,
     uint64_t *flags16, uint64_t *unf_flags16,
     uint64_t *pend_exact_flags, uint64_t *pend_exact_unf
 ) {
+    uint64_t enter = 0;
     st->raw_soi_state = tres->raw_soi;
     st->trim_soi_state = tres->trim_soi;
     st->in_lead_trim = tres->in_lead_trim;
@@ -1964,10 +1979,10 @@ static RAGEL_NOINLINE void ragel_tries_commit(
     st->sol_indent_start = tres->sol_indent_start;
     st->in_line_indent = tres->in_line_indent;
     if (tres->raw_soi_hit != RAGEL_DEAD_DFA_STATE) {
-        ragel_trie_apply_one(&prog->raw_soi, tres->raw_soi_hit, 0, 0, in_fence, st, flags16, unf_flags16, pend_exact_flags, pend_exact_unf);
+        enter |= ragel_trie_apply_one(&prog->raw_soi, tres->raw_soi_hit, 0, 0, in_fence, st, flags16, unf_flags16, pend_exact_flags, pend_exact_unf);
     }
     if (tres->trim_soi_hit != RAGEL_DEAD_DFA_STATE) {
-        ragel_trie_apply_one(&prog->trim_soi, tres->trim_soi_hit, 1, tres->trim_start, in_fence, st, flags16, unf_flags16, pend_exact_flags, pend_exact_unf);
+        enter |= ragel_trie_apply_one(&prog->trim_soi, tres->trim_soi_hit, 1, tres->trim_start, in_fence, st, flags16, unf_flags16, pend_exact_flags, pend_exact_unf);
     }
     if (tres->sol_strict_hit != RAGEL_DEAD_DFA_STATE) {
         ragel_trie_apply_one(&prog->sol_strict, tres->sol_strict_hit, 0, tres->sol_strict_start, in_fence, st, flags16, unf_flags16, pend_exact_flags, pend_exact_unf);
@@ -1975,6 +1990,13 @@ static RAGEL_NOINLINE void ragel_tries_commit(
     if (tres->sol_indent_hit != RAGEL_DEAD_DFA_STATE) {
         ragel_trie_apply_one(&prog->sol_indent, tres->sol_indent_hit, 0, tres->sol_indent_start, in_fence, st, flags16, unf_flags16, pend_exact_flags, pend_exact_unf);
     }
+    enter &= ~active_dfa;
+    if (enter) {
+        st->new_dfa_mask |= enter;
+        for (uint64_t bits = enter; bits; bits &= bits - 1)
+            st->dfa_states[__builtin_ctzll(bits)] = 0;
+    }
+    return enter;
 }
 
 /* Only pure transitions reach this loop. Apply each active product once,
@@ -4104,9 +4126,10 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
             ragel_clear_pending_trim(st, pend_exact_flags, pend_exact_unf, pend_suffix_flags, pend_suffix_unf);
         }
 
+        uint64_t enter_dfa = 0;
         if (RAGEL_UNLIKELY(tries_active)) {
             uint8_t pre_fence = (st->ctx & RAGEL_CTX_CODE_FENCE_MASK) != 0;
-            ragel_tries_commit(prog, &tres, pre_fence, st, flags16, unf_flags16, pend_exact_flags, pend_exact_unf);
+            enter_dfa = ragel_tries_commit(prog, &tres, pre_fence, st, active_dfa, flags16, unf_flags16, pend_exact_flags, pend_exact_unf);
             trie_live = ragel_trie_live(st);
         }
 
@@ -4183,6 +4206,10 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
             active_dfa = ragel_dfas_step(prog, st, active_dfa, b, post_fence,
                                          flags16, unf_flags16, slots128, regs128);
         }
+
+        // Newly entered machines start on the next byte. An already
+        // active target that just died must not be restarted here.
+        active_dfa |= enter_dfa;
 
         if (mode == STREAM_STRUCTURAL && (uint32_t)i < tf->lexer.limit) {
             if (tf->field_lex.mode) {
