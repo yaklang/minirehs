@@ -4,9 +4,15 @@ import (
 	"bytes"
 	"errors"
 	"math/bits"
+	"unsafe"
 
 	"github.com/yaklang/minirehs"
 )
+
+type c99AutoMasks struct {
+	prod uint64
+	dfa  uint64
+}
 
 var morphByteLUT [256]uint8
 
@@ -63,6 +69,7 @@ type trackFixed struct {
 type trackRuntime struct {
 	prog       *Program
 	ctx        ContextFlag
+	trackKind  TrackKind
 	curMachine MachineID
 	callTop    int
 	callStack  [MaxCallStack]callFrame
@@ -94,6 +101,7 @@ type trackRuntime struct {
 
 	hasPendingTrim bool
 
+	chainArena      []int32
 	chainI32        []int32
 	chainU16        []uint16
 	chainU8         []uint8
@@ -186,8 +194,9 @@ func (tr *derivedTrack) ensure(p *Program) {
 	}
 }
 
-func (tr *derivedTrack) start(p *Program, ctx ContextFlag, opts StreamOptions, lv *scanLoopVars) {
+func (tr *derivedTrack) start(p *Program, kind TrackKind, ctx ContextFlag, opts StreamOptions, lv *scanLoopVars) {
 	tr.ensure(p)
+	tr.trackKind = kind
 	tr.positions.reset(opts.CollectChainPositions)
 	if opts.CollectDecodedLayout && lv.decLimit == lv.n && lv.n > 0 {
 		tr.layout.begin(opts.ExtendedLayout)
@@ -199,12 +208,16 @@ func (tr *trackRuntime) init(nc, ns int, p *Program, subs []TrackState) {
 	tr.subs = subs
 	tr.prog = p
 	nHist := ns * stepHistSlots
-	if nHist > 0 || nc > 0 {
-		tr.chainI32 = make([]int32, 3*nHist+4*nc)
-	}
-	if nc > 0 {
-		tr.chainU16 = make([]uint16, 3*nc)
-		tr.chainU8 = make([]uint8, 2*nc)
+	i32Words := 3*nHist + 4*nc
+	u16Words := (3*nc + 1) >> 1
+	u8Words := (2*nc + 3) >> 2
+	if totalWords := i32Words + u16Words + u8Words; totalWords > 0 {
+		tr.chainArena = make([]int32, totalWords)
+		tr.chainI32 = tr.chainArena[:i32Words:i32Words]
+		if nc > 0 {
+			tr.chainU16 = unsafe.Slice((*uint16)(unsafe.Pointer(&tr.chainArena[i32Words])), 3*nc)
+			tr.chainU8 = unsafe.Slice((*uint8)(unsafe.Pointer(&tr.chainArena[i32Words+u16Words])), 2*nc)
+		}
 	}
 	tr.stepLastTo = tr.chainI32[0:nHist]
 	tr.stepUnfencedTo = tr.chainI32[nHist : 2*nHist]
@@ -414,12 +427,13 @@ func (tr *trackRuntime) reset(nc, ns int, initCtx ContextFlag, p *Program, skipS
 	}
 	if p != nil && len(p.machines) > 0 {
 		cm0 := &p.machines[0]
-		if cm0.rawSOITrie.enabled {
+		tbit := uint8(1) << tr.trackKind
+		if cm0.rawSOITrie.enabled && (cm0.rawSOITrie.trackMask&tbit) != 0 {
 			tr.rawSOIState = 0
 		} else {
 			tr.rawSOIState = uint16(DeadDFAState)
 		}
-		if cm0.trimSOITrie.enabled {
+		if cm0.trimSOITrie.enabled && (cm0.trimSOITrie.trackMask&tbit) != 0 {
 			tr.trimSOIState = 0
 			tr.inLeadTrim = true
 		} else {
@@ -428,12 +442,12 @@ func (tr *trackRuntime) reset(nc, ns int, initCtx ContextFlag, p *Program, skipS
 		}
 		// An after-break-only trie is dormant until CR or LF. C99
 		// receives the same initial state and needs no callback at SOI.
-		if cm0.solStrictTrie.enabled && !cm0.solStrictTrie.afterBreakOnly {
+		if cm0.solStrictTrie.enabled && (cm0.solStrictTrie.soiTrackMask&tbit) != 0 {
 			tr.solStrictState = 0
 		} else {
 			tr.solStrictState = uint16(DeadDFAState)
 		}
-		if cm0.solIndentTrie.enabled {
+		if cm0.solIndentTrie.enabled && (cm0.solIndentTrie.trackMask&tbit) != 0 {
 			tr.solIndentState = 0
 			tr.inLineIndent = true
 		} else {
@@ -523,7 +537,8 @@ func evalGuardNotEntitySemicolon(buf []byte, mFrom int) bool {
 	return true
 }
 
-func evalGuards(guards []guardSpec, buf []byte, regs *[MaxRegs]int32, mFrom, mTo int) bool {
+func evalGuards(guards []guardSpec, tr *trackRuntime, trackKind TrackKind, buf []byte, mFrom, mTo int) bool {
+	regs := &tr.regs
 	for i := 0; i < len(guards); i++ {
 		g := &guards[i]
 		switch g.kind {
@@ -593,6 +608,46 @@ func evalGuards(guards []guardSpec, buf []byte, regs *[MaxRegs]int32, mFrom, mTo
 			if mFrom >= lim {
 				return false
 			}
+		case guardTrack:
+			if (g.argByte & (uint8(1) << trackKind)) == 0 {
+				return false
+			}
+		case guardNotInFence:
+			if (tr.ctx & CtxCodeFenceMask) != 0 {
+				return false
+			}
+		case guardFlagClear:
+			f := FlagID(g.argReg)
+			if int(f) < MaxFlags && (tr.flags[f>>6]&(uint64(1)<<(f&63))) != 0 {
+				return false
+			}
+		case guardChainUnfencedHit:
+			cid := int(g.argReg)
+			if cid >= len(tr.unfencedHits) || tr.unfencedHits[cid] == 0 {
+				return false
+			}
+		case guardPrevTrimInSet:
+			if mFrom < int(g.argLimit) {
+				break
+			}
+			k := mFrom
+			minK := 0
+			if mFrom > 40 {
+				minK = mFrom - 40
+			}
+			for k > minK && (buf[k-1] == ' ' || buf[k-1] == '\t') {
+				k--
+			}
+			if k == 0 {
+				if g.argByte == 0 {
+					return false
+				}
+				break
+			}
+			pb := buf[k-1]
+			if (g.argMask[pb>>6] & (uint64(1) << (pb & 63))) == 0 {
+				return false
+			}
 		}
 	}
 	return true
@@ -625,7 +680,7 @@ func (p *Program) fireLocalPattern(
 
 	for bi := 0; bi < len(binds); bi++ {
 		b := &binds[bi]
-		if len(b.guards) > 0 && !evalGuards(b.guards, trackBuf, &tr.regs, mFrom, mTo) {
+		if len(b.guards) > 0 && !evalGuards(b.guards, tr, trackKind, trackBuf, mFrom, mTo) {
 			continue
 		}
 
@@ -984,9 +1039,13 @@ func (p *Program) fireTrieOutputs(
 ) (jmpOp uint8, jmpTarget MachineID, hold bool) {
 	os := trie.outStart[state]
 	oe := trie.outEnd[state]
+	tbit := uint8(1) << trackKind
 	isFenced := (tr.ctx & CtxCodeFenceMask) != 0
 	for oi := os; oi < oe; oi++ {
 		ent := &trie.outFlat[oi]
+		if (ent.trackMask & tbit) == 0 {
+			continue
+		}
 		if ent.afterBreak && startIdx == 0 { // shared trie with ordinary prefixes
 			continue
 		}
@@ -1049,7 +1108,8 @@ func (p *Program) stepTrackTries(
 	i int,
 	b byte,
 ) (jmpOp uint8, jmpTarget MachineID, hold bool) {
-	if cm.rawSOITrie.enabled && tr.rawSOIState != uint16(DeadDFAState) {
+	tbit := uint8(1) << trackKind
+	if (cm.rawSOITrie.trackMask&tbit) != 0 && tr.rawSOIState != uint16(DeadDFAState) {
 		v := cm.rawSOITrie.trans[(int(tr.rawSOIState)<<int(cm.rawSOITrie.alphaShift))|int(cm.rawSOITrie.alphaMap[b])]
 		tr.rawSOIState = uint16(v)
 		if (v & 0x80000000) != 0 {
@@ -1058,7 +1118,7 @@ func (p *Program) stepTrackTries(
 			}
 		}
 	}
-	if cm.trimSOITrie.enabled {
+	if (cm.trimSOITrie.trackMask & tbit) != 0 {
 		if tr.inLeadTrim {
 			if !trimWSLUT[b] {
 				tr.inLeadTrim = false
@@ -1083,7 +1143,7 @@ func (p *Program) stepTrackTries(
 			}
 		}
 	}
-	if cm.solStrictTrie.enabled {
+	if (cm.solStrictTrie.trackMask & tbit) != 0 {
 		if tr.solStrictState != uint16(DeadDFAState) {
 			v := cm.solStrictTrie.trans[(int(tr.solStrictState)<<int(cm.solStrictTrie.alphaShift))|int(cm.solStrictTrie.alphaMap[b])]
 			tr.solStrictState = uint16(v)
@@ -1098,7 +1158,7 @@ func (p *Program) stepTrackTries(
 			tr.solStrictStart = i + 1
 		}
 	}
-	if cm.solIndentTrie.enabled {
+	if (cm.solIndentTrie.trackMask & tbit) != 0 {
 		if b == '\n' || b == '\r' {
 			if tr.solIndentState != uint16(DeadDFAState) && !tr.inLineIndent {
 				v := cm.solIndentTrie.trans[(int(tr.solIndentState)<<int(cm.solIndentTrie.alphaShift))|int(cm.solIndentTrie.alphaMap[b])]
@@ -1253,6 +1313,9 @@ func (tr *trackRuntime) livePrefix() bool {
 }
 
 func (cm *compiledMachine) mayStart(b byte, data []byte, i int) bool {
+	if i == 0 && cm.soiStarters[b] {
+		return true
+	}
 	if i+1 < len(data) {
 		return cm.starterPairs.first[b]&cm.starterPairs.second[data[i+1]] != 0
 	}
@@ -1468,8 +1531,10 @@ func (p *Program) stepTrackByte(
 	}
 
 	cm := &p.machines[tr.curMachine]
+	tbit := uint8(1) << trackKind
+	solTrack := ((cm.solStrictTrie.trackMask | cm.solIndentTrie.trackMask) & tbit) != 0
 	if (cm.rawSOITrie.enabled || cm.trimSOITrie.enabled || cm.solStrictTrie.enabled || cm.solIndentTrie.enabled) &&
-		(tr.inLeadTrim || tr.inLineIndent || ((b == '\n' || b == '\r') && (cm.solStrictTrie.enabled || cm.solIndentTrie.enabled)) || (tr.rawSOIState&tr.trimSOIState&tr.solStrictState&tr.solIndentState) != uint16(DeadDFAState)) {
+		(tr.inLeadTrim || tr.inLineIndent || ((b == '\n' || b == '\r') && solTrack) || (tr.rawSOIState&tr.trimSOIState&tr.solStrictState&tr.solIndentState) != uint16(DeadDFAState)) {
 		if jOp, jTgt, hold := p.stepTrackTries(sc, tr, trackKind, raw, trackBuf, cm, i, b); jOp != jmpNone {
 			applyMachineJump(tr, jOp, jTgt, len(p.machines))
 			if hold {
@@ -2398,6 +2463,7 @@ var (
 )
 
 func (p *Program) stepTrackSlice(sc *Scratch, tr *trackRuntime, trackKind TrackKind, raw, trackBuf []byte, cur, limit int) int {
+	tr.trackKind = trackKind
 	// The C decoder can hand off a prefix before finishC99Decoder publishes
 	// its final statistics. Callbacks already need NormRawRange on it.
 	if trackKind == TrackDecoded {
@@ -2408,7 +2474,7 @@ func (p *Program) stepTrackSlice(sc *Scratch, tr *trackRuntime, trackKind TrackK
 	for cur < limit {
 		if useC99 && cur >= skipUntil && limit-cur >= c99MinChunk &&
 			tr.curMachine == MachineMain && len(tr.runners) <= c99RunnerCapacity &&
-			tr.activeDFAMask == 0 && tr.activeSubMask == 0 {
+			(tr.activeDFAMask&^p.cPureDFAMask) == 0 && tr.activeSubMask == 0 {
 			newCur, syntaxYield := p.runC99TrackFast(trackBuf, cur, limit, sc, tr)
 			if newCur == cur {
 				skipUntil = cur + 1
@@ -2526,6 +2592,7 @@ func (p *Program) prepareScanStream(data []byte, initCtx ContextFlag, opts Strea
 
 	nc := p.numChains
 	ns := p.totalStepSlots
+	sc.rawTrack.trackKind = TrackRaw
 	sc.rawTrack.reset(nc, ns, initCtx, p, opts.SkipSubMachines)
 	sc.rawTrack.positions.reset(opts.CollectChainPositions)
 
@@ -2639,7 +2706,7 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 			sc.Stats.HasDecoded = true
 			sc.statsDirtyNorm = true
 			if !lv.decTrackReady {
-				sc.decTrack.start(p, initCtx, opts, lv)
+				sc.decTrack.start(p, TrackDecoded, initCtx, opts, lv)
 				lv.decTrackReady = true
 			}
 			normView := sc.normBuf[:normOut]
@@ -2682,7 +2749,7 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 		for i := startI; i < n; i++ {
 			if useC99 && i >= c99SkipUntil && n-i >= c99MinChunk &&
 				sc.rawTrack.curMachine == MachineMain && len(sc.rawTrack.runners) <= c99RunnerCapacity &&
-				sc.rawTrack.activeDFAMask == 0 && sc.rawTrack.activeSubMask == 0 {
+				(sc.rawTrack.activeDFAMask&^p.cPureDFAMask) == 0 && sc.rawTrack.activeSubMask == 0 {
 				newI := p.runC99RawFast(data, i, opts, sc, lv)
 				live = sc.rawTrack.livePrefix()
 				if newI == i {
@@ -2694,7 +2761,7 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 							sc.Stats.HasDecoded = true
 							sc.statsDirtyNorm = true
 							if !lv.decTrackReady {
-								sc.decTrack.start(p, initCtx, opts, lv)
+								sc.decTrack.start(p, TrackDecoded, initCtx, opts, lv)
 								lv.decTrackReady = true
 							}
 							normView := sc.normBuf[:normOut]
@@ -2890,7 +2957,7 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 				live = sc.rawTrack.livePrefix()
 			}
 			trieHandled := false
-			if live || ((b == '\n' || b == '\r') && (cm.solStrictTrie.enabled || cm.solIndentTrie.enabled)) {
+			if live || ((b == '\n' || b == '\r') && ((cm.solStrictTrie.trackMask|cm.solIndentTrie.trackMask)&uint8(TrackMaskRaw)) != 0) {
 				if jOp, jTgt, hold := p.stepTrackTries(sc, &sc.rawTrack, TrackRaw, data, data, cm, i, b); jOp != jmpNone {
 					applyMachineJump(&sc.rawTrack, jOp, jTgt, len(p.machines))
 					if hold {
@@ -2991,7 +3058,7 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 					sc.Stats.HasDecoded = true
 					sc.statsDirtyNorm = true
 					if !lv.decTrackReady {
-						sc.decTrack.start(p, initCtx, opts, lv)
+						sc.decTrack.start(p, TrackDecoded, initCtx, opts, lv)
 						lv.decTrackReady = true
 					}
 					normView := sc.normBuf[:normOut]
@@ -3059,7 +3126,7 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 				sc.decSketch.finish(&sc.Stats.NormSketch12)
 			}
 			if !lv.decTrackReady {
-				sc.decTrack.start(p, initCtx, opts, lv)
+				sc.decTrack.start(p, TrackDecoded, initCtx, opts, lv)
 				lv.decTrackReady = true
 			}
 		}
@@ -3083,7 +3150,7 @@ func (p *Program) finishDecodedAndB64Stage(data []byte, initCtx ContextFlag, opt
 	if opts.EnableBase64Peek {
 		allB64Fenced := sc.b64State.finish(data, lv.decLimit, &sc.b64Buf, &sc.Stats)
 		if sc.Stats.B64Len > 0 {
-			sc.b64Track.start(p, 0, opts, lv)
+			sc.b64Track.start(p, TrackBase64, 0, opts, lv)
 			if allB64Fenced {
 				sc.b64Track.ctx = CtxMarkdownFence
 			} else {
@@ -3293,7 +3360,7 @@ func (p *Program) scanStreamBatch(inputs [][]byte, initCtx ContextFlag, opts Str
 		bData  [batchChunk][]byte
 		bSc    [batchChunk]*Scratch
 		bLV    [batchChunk]scanLoopVars
-		bProdM [batchChunk]uint64
+		bProdM [batchChunk]c99AutoMasks
 		decIdx [batchChunk]int
 		bCount int
 	)
@@ -3311,7 +3378,7 @@ func (p *Program) scanStreamBatch(inputs [][]byte, initCtx ContextFlag, opts Str
 			p.finishRawAndDecodeStage(bData[k], newI, initCtx, opts, sc, lv)
 			if opts.EnableInlineDecode && sc.Stats.HasDecoded && lv.decTrackCur < sc.Stats.NormLen &&
 				sc.decTrack.curMachine == MachineMain && len(sc.decTrack.runners) <= c99RunnerCapacity &&
-				sc.decTrack.activeDFAMask == 0 && sc.decTrack.activeSubMask == 0 {
+				(sc.decTrack.activeDFAMask&^p.cPureDFAMask) == 0 && sc.decTrack.activeSubMask == 0 {
 				decIdx[dCount] = k
 				dCount++
 			}
@@ -3334,7 +3401,7 @@ func (p *Program) scanStreamBatch(inputs [][]byte, initCtx ContextFlag, opts Str
 			continue
 		}
 		p.prepareScanStream(data, initCtx, opts, sc, &bLV[bCount], true, modes.at(idx))
-		if sc.rawTrack.curMachine != MachineMain || sc.rawTrack.activeDFAMask != 0 || sc.rawTrack.activeSubMask != 0 {
+		if sc.rawTrack.curMachine != MachineMain || (sc.rawTrack.activeDFAMask&^p.cPureDFAMask) != 0 || sc.rawTrack.activeSubMask != 0 {
 			p.finishAndTailScanStream(data, 0, initCtx, opts, sc, &bLV[bCount])
 			continue
 		}
@@ -3456,24 +3523,44 @@ func (sc *Scratch) resetStats(bytesTotal int, opts StreamOptions) {
 	st.RawTrim = TrackTrimStats{FirstNonWS: -1, LastNonWS: -1}
 }
 
+// Only chains and category counters merge across tracks. A decoded
+// value that contributed neither still has its own flags, offsets and
+// statistics, but needs no merge of the legacy arrays.
+func (tr *trackRuntime) hasLegacyResults(nc int) bool {
+	return nc > DirtyChainWords*64 || tr.dirtyChainMask != [DirtyChainWords]uint64{} ||
+		tr.dirtyCatMask != 0 || tr.dirtyBigramRow != 0
+}
+
 func (p *Program) materializeLegacyOutputs(sc *Scratch) {
 	nc := p.numChains
-	hasDec := sc.Stats.HasDecoded
-	hasB64 := sc.Stats.B64Len > 0
+	hasDec := sc.Stats.HasDecoded && sc.decTrack.hasLegacyResults(nc)
+	hasB64 := sc.Stats.B64Len > 0 && sc.b64Track.hasLegacyResults(nc)
 
+	rawChainsDirty := sc.rawTrack.dirtyChainMask != [DirtyChainWords]uint64{} || nc > DirtyChainWords*64
+	rawCatsDirty := sc.rawTrack.dirtyCatMask != 0 || sc.rawTrack.dirtyBigramRow != 0
 	if !hasDec && !hasB64 {
-		copy(sc.ChainDepth[:nc], sc.rawTrack.chainDepth[:nc])
-		copy(sc.ChainHits[:nc], sc.rawTrack.chainHits[:nc])
-		copy(sc.UnfencedDepth[:nc], sc.rawTrack.unfencedDepth[:nc])
-		copy(sc.UnfencedHits[:nc], sc.rawTrack.unfencedHits[:nc])
-		copy(sc.FencedHits[:nc], sc.rawTrack.fencedHits[:nc])
-		copy(sc.UnfencedSpanFrom[:nc], sc.rawTrack.unfencedSpanFrom[:nc])
-		copy(sc.UnfencedSpanTo[:nc], sc.rawTrack.unfencedSpanTo[:nc])
-		sc.CatHits = sc.rawTrack.catHits
-		sc.Bigram = sc.rawTrack.bigram
+		if !sc.legacyInitDone || rawChainsDirty || sc.legacyChainsDirty {
+			copy(sc.ChainDepth[:nc], sc.rawTrack.chainDepth[:nc])
+			copy(sc.ChainHits[:nc], sc.rawTrack.chainHits[:nc])
+			copy(sc.UnfencedDepth[:nc], sc.rawTrack.unfencedDepth[:nc])
+			copy(sc.UnfencedHits[:nc], sc.rawTrack.unfencedHits[:nc])
+			copy(sc.FencedHits[:nc], sc.rawTrack.fencedHits[:nc])
+			copy(sc.UnfencedSpanFrom[:nc], sc.rawTrack.unfencedSpanFrom[:nc])
+			copy(sc.UnfencedSpanTo[:nc], sc.rawTrack.unfencedSpanTo[:nc])
+			sc.legacyChainsDirty = rawChainsDirty
+		}
+		if !sc.legacyInitDone || rawCatsDirty || sc.legacyCatsDirty {
+			sc.CatHits = sc.rawTrack.catHits
+			sc.Bigram = sc.rawTrack.bigram
+			sc.legacyCatsDirty = rawCatsDirty
+		}
+		sc.legacyInitDone = true
 		sc.TotalFenceToggles = sc.rawTrack.totalFenceToggles
 		return
 	}
+	sc.legacyInitDone = true
+	sc.legacyChainsDirty = true
+	sc.legacyCatsDirty = true
 
 	sc.TotalFenceToggles = sc.rawTrack.totalFenceToggles
 	for cid := 0; cid < nc; cid++ {

@@ -166,6 +166,14 @@ static int sd_has_utf8_evasion_at(const uint8_t *src, int32_t i, int32_t n) {
     }
 }
 
+static int32_t sd_decode_html_entity(const uint8_t *s, int32_t n, uint8_t *out_b);
+
+int ragel_sd_has_amp_entity(const uint8_t *src, int32_t i, int32_t n) {
+    if (i + 3 >= n) return 0;
+    uint8_t dummy = 0;
+    return sd_decode_html_entity(src + i, n - i, &dummy) > 0;
+}
+
 static int sd_has_escape_trigger_at(const uint8_t *src, int32_t i, int32_t n) {
     uint8_t b = src[i];
     switch (b) {
@@ -209,11 +217,8 @@ static int sd_has_escape_trigger_at(const uint8_t *src, int32_t i, int32_t n) {
             return 0;
         case '&':
             if (i + 3 < n) {
-                uint8_t nx = src[i + 1];
-                return nx == '#' || nx == 'l' || nx == 'L' || nx == 'g' || nx == 'G' ||
-                       nx == 'q' || nx == 'Q' || nx == 'a' || nx == 'A' ||
-                       nx == 't' || nx == 'T' || nx == 'n' || nx == 'N' ||
-                       nx == 'c' || nx == 'C' || nx == 's' || nx == 'S' || nx == 'r' || nx == 'R';
+                uint8_t dummy = 0;
+                return sd_decode_html_entity(src + i, n - i, &dummy) > 0;
             }
             return 0;
         case '/':
@@ -965,30 +970,18 @@ static inline sd_step_res sd_decode_one_step(
                              strip_esc_el_braces, in_css_hex_run, tag_open_age, cnt);
 }
 
-static inline void sd_push_trail(uint8_t *trail, uint8_t *tlen, uint8_t b) {
-    if (*tlen < 10) {
-        trail[*tlen] = b;
-        (*tlen)++;
-        return;
-    }
-    memmove(trail, trail + 1, 9);
-    trail[9] = b;
-}
-
 /* The producer needs only its last ten output bytes at the next
  * escape. Use the queue suffix as immutable history, including when
  * the consumer drained the queue at a compaction boundary. */
 enum { SD_TRAIL = 10 };
 
-static inline void sd_q_push(
-    int32_t capacity,
-    uint8_t *qdata, int32_t *qrf, int32_t *qrt, int32_t *head, int32_t *tail,
-    uint8_t b, int32_t rf, int32_t rt
+static inline void sd_compact_queue(
+    uint8_t *qdata, int32_t *qrf, int32_t *qrt, int32_t *head, int32_t *tail
 ) {
-    if (*tail >= capacity) {
-        if (*head > 0) {
-            int32_t base = *head;
-            if (base > *tail - SD_TRAIL) base = *tail - SD_TRAIL;
+    if (*head > 0) {
+        int32_t base = *head;
+        if (base > *tail - SD_TRAIL) base = *tail - SD_TRAIL;
+        if (base > 0) {
             int32_t rem = *tail - base;
             if (rem > 0) {
                 memmove(qdata, qdata + base, (size_t)rem);
@@ -998,6 +991,16 @@ static inline void sd_q_push(
             *head -= base;
             *tail = rem;
         }
+    }
+}
+
+static inline void sd_q_push(
+    int32_t capacity,
+    uint8_t *qdata, int32_t *qrf, int32_t *qrt, int32_t *head, int32_t *tail,
+    uint8_t b, int32_t rf, int32_t rt
+) {
+    if (*tail >= capacity) {
+        sd_compact_queue(qdata, qrf, qrt, head, tail);
         if (*tail >= capacity) return;
     }
     int32_t t = *tail;
@@ -1015,6 +1018,36 @@ void ragel_sd_add_letter_range(uint32_t lo, uint32_t hi, uint32_t stride) {
     if (!stride || stride > 0x110000 || hi >= 0x110000) return;
     for (uint32_t r = lo; r <= hi; r += stride)
         sd_letters[r >> 6] |= UINT64_C(1) << (r & 63);
+}
+
+// Classification is independent of the UTF-8 decoder and trim state.
+// Initialize once alongside the other byte tables.
+typedef struct {
+    uint8_t digits, alphas, vowels, blanks, spaces, newlines, slashes, high_bytes, overlong_leads, symbols;
+} sd_byte_class;
+
+static sd_byte_class sd_classes[256];
+
+void ragel_sd_init_classes(void) {
+    for (unsigned b = 0; b < 256; b++) {
+        sd_byte_class *c = &sd_classes[b];
+        // Fold ASCII for classification only. The five set bits in the
+        // vowel mask correspond to a, e, i, o and u. Mask the shift even
+        // for nonletters, which can be arbitrary binary input.
+        unsigned letter = (b | 32u) - 'a';
+        unsigned digit = b - (unsigned)'0' < 10;
+        unsigned alpha = letter < 26;
+        c->digits = digit;
+        c->alphas = alpha;
+        c->vowels = alpha & (0x104111u >> (letter & 31));
+        c->symbols = ((unsigned)b - 33u < 94) & !(alpha | digit);
+        c->blanks = b == ' ';
+        c->spaces = sd_is_trim_ws(b);
+        c->newlines = b == '\n';
+        c->slashes = b == '/';
+        c->high_bytes = b >= 0x80;
+        c->overlong_leads = (b & 0xfe) == 0xc0;
+    }
 }
 
 static inline void sd_accum_norm_byte_stats(ragel_c_sd_state *sd, uint8_t b, int32_t idx) {
@@ -1052,22 +1085,17 @@ static inline void sd_accum_norm_byte_stats(ragel_c_sd_state *sd, uint8_t b, int
                 sd->norm_letter_bytes += 2 + (r >= 0x800) + (r >= 0x10000);
         }
     }
-    // Fold ASCII for classification only. The five set bits in the
-    // vowel mask correspond to a, e, i, o and u. Mask the shift even
-    // for nonletters, which can be arbitrary binary input.
-    unsigned letter = (b | 32u) - 'a';
-    unsigned digit = b - (unsigned)'0' < 10;
-    unsigned alpha = letter < 26;
-    sd->norm_digits += digit;
-    sd->norm_alphas += alpha;
-    sd->norm_vowels += alpha & (0x104111u >> (letter & 31));
-    sd->norm_symbols += ((unsigned)b - 33u < 94) & !(alpha | digit);
-    sd->norm_blanks += b == ' ';
-    sd->norm_spaces += sd_is_trim_ws(b);
-    sd->norm_newlines += b == '\n';
-    sd->norm_slashes += b == '/';
-    sd->norm_high_bytes += b >= 0x80;
-    sd->norm_overlong_leads += (b & 0xfe) == 0xc0;
+    const sd_byte_class *c = &sd_classes[b];
+    sd->norm_digits += c->digits;
+    sd->norm_alphas += c->alphas;
+    sd->norm_vowels += c->vowels;
+    sd->norm_blanks += c->blanks;
+    sd->norm_spaces += c->spaces;
+    sd->norm_newlines += c->newlines;
+    sd->norm_slashes += c->slashes;
+    sd->norm_high_bytes += c->high_bytes;
+    sd->norm_overlong_leads += c->overlong_leads;
+    sd->norm_symbols += c->symbols;
 }
 
 /* Append a bit at v+i and a page count. Reuse storage while keeping
@@ -1190,9 +1218,21 @@ static void sd_drain_q2(
     sd_counters cnt = sd_load_counters(sd);
     while (sd->q2_tail - sd->q2_head > min_keep) {
         int32_t h = sd->q2_head;
+        uint8_t b = q.q2_data[h];
+        if (!ragel_sd_lead[b]) {
+            sd->q2_head++;
+            sd->s2_css_hex_run = 0;
+            sd->s2_tag_age = sd_update_tag_age(sd->s2_tag_age, b);
+            sd_push_norm_byte(sd, sd_lower(b), q.q2_rf[h], q.q2_rt[h], norm_buf, norm_raw_from, norm_raw_to);
+            continue;
+        }
+        // Every step emits at most as many bytes as it consumes. The
+        // normalized buffer covers dec_limit and never slides, so its
+        // committed suffix is also the exact history across queue drains.
+        int32_t trail_len = sd->norm_out < SD_TRAIL ? sd->norm_out : SD_TRAIL;
         sd_step_res res = sd_decode_one_step(
             q.q2_data + h, sd->q2_tail - h,
-            sd->s2_trail, sd->s2_trail_len,
+            norm_buf + (sd->norm_out - trail_len), trail_len,
             2, 0,
             sd->s2_strip_json_split, sd->s2_strip_shell_dbl_bs,
             sd->s2_strip_shell_empty_q, sd->s2_strip_esc_el_braces,
@@ -1212,11 +1252,13 @@ static void sd_drain_q2(
         }
         for (int32_t e = 0; e < res.emit_len; e++) {
             uint8_t eb = res.emit[e];
-            sd_push_trail(sd->s2_trail, &sd->s2_trail_len, eb);
             sd_push_norm_byte(sd, eb, rf, rt, norm_buf, norm_raw_from, norm_raw_to);
         }
     }
     sd_store_counters(sd, &cnt);
+    if (!at_eof && sd->q2_head > SD_TRAIL && sd->q2_tail >= sd->stage_cap - (RAGEL_SD_DRAIN_BATCH + 32)) {
+        sd_compact_queue(q.q2_data, q.q2_rf, q.q2_rt, &sd->q2_head, &sd->q2_tail);
+    }
 }
 
 /* Finish a stable queue directly, preserving the source range of every
@@ -1243,11 +1285,32 @@ static inline void sd_finish_stable(
     *head += n;
 }
 
+static inline void sd_forward_plain(ragel_c_sd_state *sd, ragel_sd_buffers q) {
+    int32_t src = sd->q1_head++, dst = sd->q2_tail++;
+    uint8_t b = q.q1_data[src];
+    q.q2_data[dst] = sd_lower(b);
+    q.q2_rf[dst] = q.q1_rf[src];
+    q.q2_rt[dst] = q.q1_rt[src];
+    sd->s1_css_hex_run = 0;
+    sd->s1_tag_age = sd_update_tag_age(sd->s1_tag_age, b);
+}
+
 static void sd_drain_q1(
     ragel_c_sd_state *sd, int at_eof,
     uint8_t *norm_buf, int32_t *norm_raw_from, int32_t *norm_raw_to
 ) {
     ragel_sd_buffers q = ragel_sd_views(sd, norm_buf, norm_raw_to);
+    // During warmup a single ordinary byte often leaves q1 per call.
+    // Keep the same lookahead and compaction points as the full drain.
+    if (!at_eof && sd->s1_flags_checked &&
+        sd->q1_tail - sd->q1_head == RAGEL_SD_LOOKAHEAD + 1 &&
+        sd->q2_tail - sd->q2_head < RAGEL_SD_LOOKAHEAD &&
+        sd->q1_tail < sd->stage_cap - (RAGEL_SD_DRAIN_BATCH + 32) &&
+        sd->q2_tail + 1 < sd->stage_cap - (RAGEL_SD_DRAIN_BATCH + 32) &&
+        !ragel_sd_lead[q.q1_data[sd->q1_head]]) {
+        sd_forward_plain(sd, q);
+        return;
+    }
     /* Stage zero already folded case. If it never emitted even a potential
      * decode lead and no byte has flowed downstream, stage one is identity. */
     if (at_eof && !sd->q1_may_decode && !sd->s1_flags_checked && sd->norm_out == 0) {
@@ -1270,13 +1333,7 @@ static void sd_drain_q1(
         int32_t h = sd->q1_head;
         uint8_t b = q.q1_data[h];
         if (!ragel_sd_lead[b] && sd->q2_tail < sd->stage_cap - 4) {
-            int32_t pos = sd->q2_tail++;
-            q.q2_data[pos] = sd_lower(b);
-            q.q2_rf[pos] = q.q1_rf[h];
-            q.q2_rt[pos] = q.q1_rt[h];
-            sd->q1_head++;
-            sd->s1_css_hex_run = 0;
-            sd->s1_tag_age = sd_update_tag_age(sd->s1_tag_age, b);
+            sd_forward_plain(sd, q);
             continue;
         }
         int32_t trail_len = sd->q2_tail < SD_TRAIL ? sd->q2_tail : SD_TRAIL;
@@ -1318,12 +1375,25 @@ static void sd_drain_q1(
         return;
     }
     sd_drain_q2(sd, at_eof, norm_buf, norm_raw_from, norm_raw_to);
+    if (!at_eof && sd->q1_head > SD_TRAIL && sd->q1_tail >= sd->stage_cap - (RAGEL_SD_DRAIN_BATCH + 32)) {
+        sd_compact_queue(q.q1_data, q.q1_rf, q.q1_rt, &sd->q1_head, &sd->q1_tail);
+    }
+}
+
+void ragel_sd_drain_live(
+    ragel_c_sd_state *sd,
+    uint8_t *norm_buf,
+    int32_t *norm_raw_from,
+    int32_t *norm_raw_to
+) {
+    if (sd->forked && !sd->finished && sd->q1_tail - sd->q1_head > RAGEL_SD_LOOKAHEAD) {
+        sd_drain_q1(sd, 0, norm_buf, norm_raw_from, norm_raw_to);
+    }
 }
 
 static void sd_lazy_init_pipeline(ragel_c_sd_state *sd) {
     sd->s0_in_css_hex = 0;
     sd->s0_tag_age = -1;
-    sd->s2_trail_len = 0;
     sd->s1_css_hex_run = 0;
     sd->s1_tag_age = -1;
     sd->s2_css_hex_run = 0;
@@ -1478,7 +1548,8 @@ RAGEL_SD_NOINLINE void ragel_sd_step_raw_byte(
     if (i == sd->s0_next_idx) {
         if (!ragel_sd_lead[b] && sd->q1_tail < sd->stage_cap - 4) {
             ragel_sd_plain_byte(sd, norm_buf, norm_raw_to, sd_lower(b), i);
-            if (sd->q1_tail - sd->q1_head > RAGEL_SD_LOOKAHEAD) {
+            int32_t drain_thr = sd->s2_flags_checked ? RAGEL_SD_DRAIN_HIGH : (RAGEL_SD_LOOKAHEAD + 1);
+            if (sd->q1_tail - sd->q1_head >= drain_thr || sd->q1_tail >= sd->stage_cap - 4) {
                 sd_drain_q1(sd, 0, norm_buf, norm_raw_from, norm_raw_to);
             }
             return;
@@ -1516,7 +1587,8 @@ RAGEL_SD_NOINLINE void ragel_sd_step_raw_byte(
             sd->q1_may_decode |= ragel_sd_lead[out_b];
         }
         sd->s0_next_idx = i + res.consumed;
-        if (sd->q1_tail - sd->q1_head >= RAGEL_SD_LOOKAHEAD) {
+        int32_t drain_thr = sd->s2_flags_checked ? RAGEL_SD_DRAIN_HIGH : (RAGEL_SD_LOOKAHEAD + 1);
+        if (sd->q1_tail - sd->q1_head >= drain_thr || sd->q1_tail >= sd->stage_cap - 4) {
             sd_drain_q1(sd, 0, norm_buf, norm_raw_from, norm_raw_to);
         }
     }
@@ -1533,6 +1605,7 @@ void ragel_sd_step_one_and_sketch(
     int32_t *norm_raw_to
 ) {
     ragel_sd_step_raw_byte(sd, raw, i, norm_buf, norm_raw_from, norm_raw_to);
+    ragel_sd_drain_live(sd, norm_buf, norm_raw_from, norm_raw_to);
     if (sd->norm_out > st->dec_sketch_cursor) {
         if (enable_sk) {
             ragel_sketch_block(&sd->sketch, norm_buf + st->dec_sketch_cursor,

@@ -48,7 +48,7 @@ static inline uint32_t raw_mask(uint8x16_t lo, uint8x16_t hi, const uint8_t *tab
 #elif RAGEL_RAW_WIDTH == 32
 #include <immintrin.h>
 #define RAGEL_RAW_AVX2 1
-#define RAW_AVX __attribute__((target("avx2")))
+#define RAW_AVX __attribute__((target("avx2,popcnt")))
 static inline RAW_AVX __m256i raw_table(const uint8_t *t) {
     return _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)t));
 }
@@ -115,8 +115,8 @@ static inline void raw_observe(ragel_c_scan_state *st, const uint8_t *data, int3
 #ifdef RAGEL_RAW_AVX2
 RAW_AVX
 #endif
-static int32_t raw_prefix_blocks(const ragel_c_prog *p, const uint8_t *data, int32_t n,
-                                 ragel_c_scan_state *st) {
+static RAGEL_NOINLINE int32_t raw_prefix_blocks(const ragel_c_prog *p, const uint8_t *data, int32_t n,
+                                                ragel_c_scan_state *st) {
     uint32_t state = 0;
     const uint16_t *trans = p->ac_trans16;
     const uint8_t *map = p->ac_alpha_map;

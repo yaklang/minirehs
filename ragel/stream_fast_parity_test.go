@@ -106,6 +106,14 @@ func TestDecoderAndProductParity(t *testing.T) {
 	} {
 		check(fmt.Sprintf("strip-%d", i), []byte(s))
 	}
+	// Stop partway through a plain run, including the byte that would
+	// wake a decoded track. A later callback must still fire on raw.
+	opts.CompactLargeOffsets = true
+	buf := []byte("%252520" + strings.Repeat("xyz9", 17000) + "resume")
+	for _, limit := range []int{1080, 1336, 2160, 3200, 65536, len(buf) - 4} {
+		opts.MaxDecodeBytes = limit
+		check(fmt.Sprintf("budget-%d", limit), buf)
+	}
 }
 
 func TestStarterPairParity(t *testing.T) {
@@ -534,6 +542,152 @@ func TestMorphUTF8BlockBoundaries(t *testing.T) {
 					t.Fatalf("prefix %d edge %x windows %v: stats differ", n, edge, windows)
 				}
 			}
+		}
+	}
+}
+
+// Anchors are relative to the entire track. Resuming after an action
+// or a line break must not re-arm a begin-text expression.
+func TestStarterAnchorScope(t *testing.T) {
+	b := NewBuilder()
+	start, line, mixed := b.Slot("start"), b.Slot("line"), b.Slot("mixed")
+	b.RuleCount(start, 1, b.Re(`^[xy][a-z]+!`, 0))
+	b.RuleCount(line, 1, b.Re(`(?m)^[xy][a-z]+!`, 0))
+	b.RuleCount(mixed, 1, b.Re(`(?:^[xy][a-z]+!|[xy][0-9]+!)`, 0))
+	b.OnMatch(b.Lit("pause"), func(c *ActionCtx) {})
+	p, err := b.Compile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	if !p.machines[0].soiStarters['x'] {
+		t.Fatal("expected a start-only candidate")
+	}
+	for _, engine := range []*Program{p, p.PureGoView()} {
+		sc := newContentScratch(t, engine)
+		for _, tc := range []struct {
+			raw                string
+			track              TrackKind
+			start, line, mixed int32
+		}{
+			{"xabc! pause xyz!\nyabc! x123! end of test", TrackRaw, 1, 2, 2},
+			{"pausexabc! x123! yabc! and more", TrackRaw, 0, 0, 1},
+			{"%78abc! pause xyz!%0ayabc! x123! end of test", TrackDecoded, 1, 2, 2},
+		} {
+			if _, err := engine.ScanStream([]byte(tc.raw), 0, contentOptions(), sc); err != nil {
+				t.Fatal(err)
+			}
+			a, z, m := sc.TrackSlot(tc.track, start), sc.TrackSlot(tc.track, line), sc.TrackSlot(tc.track, mixed)
+			if a != tc.start || z != tc.line || m != tc.mixed {
+				t.Fatalf("%q: got %d/%d/%d, want %d/%d/%d", tc.raw, a, z, m, tc.start, tc.line, tc.mixed)
+			}
+		}
+	}
+}
+
+// Every acceptance and every unresolved prefix must reach the normal
+// dispatcher. Include a multiword expression and overlapping starts.
+func TestDormantPrefixBoundaries(t *testing.T) {
+	b := NewBuilder()
+	key, long, count := b.Slot("key"), b.Slot("long"), b.Slot("overlap")
+	b.RuleCount(key, 1, b.Re(`[?&][a-z]+=[0-9]`, 0))
+	b.RuleCount(long, 1, b.Re(`[?&][a-z]{1,96}:[0-9]`, 0))
+	b.OnMatch(b.Re(`[ab]+!`, 0), func(c *ActionCtx) { c.AddSlot(count, 1) })
+	p, err := b.Compile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	ref := p.PureGoView()
+	sc, want := newContentScratch(t, p), newContentScratch(t, ref)
+	opts := contentOptions()
+	opts.MaxDecodeBytes = 1 << 16
+	for _, n := range []int{1, 2, 12, 13, 14, 15, 16, 17, 18, 31, 63, 64, 95, 96, 97} {
+		name := strings.Repeat("k", n)
+		for _, pad := range []int{0, 1021, 2159, 4093} {
+			raw := []byte("%20" + strings.Repeat("z", pad) + "&" + name + "=1&" + name + ":2&" + name + "=z&" + name + "%3D3&ababa!" + strings.Repeat("x", 32))
+			for _, v := range []struct {
+				p  *Program
+				sc *Scratch
+			}{{p, sc}, {ref, want}} {
+				if _, err := v.p.ScanStream(raw, 0, opts, v.sc); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if sc.Stats != want.Stats || !bytes.Equal(sc.NormBytes(), want.NormBytes()) {
+				t.Fatalf("n=%d pad=%d stats or bytes changed", n, pad)
+			}
+			for _, tr := range []TrackKind{TrackRaw, TrackDecoded} {
+				for _, id := range []SlotID{key, long, count} {
+					got, w := sc.TrackSlot(tr, id), want.TrackSlot(tr, id)
+					if got != w {
+						t.Fatalf("n=%d pad=%d track=%d slot=%d got %d, want %d", n, pad, tr, id, got, w)
+					}
+				}
+			}
+			if sc.TrackSlot(TrackRaw, key) != 1 || sc.TrackSlot(TrackDecoded, key) != 2 || sc.TrackSlot(TrackRaw, count) != 5 || (sc.TrackSlot(TrackRaw, long) != 0) != (n <= 96) {
+				t.Fatalf("missed match n=%d pad=%d", n, pad)
+			}
+		}
+	}
+}
+
+// Fill the shared probe table with disjoint, bounded expressions. Even
+// the last rule must run when the compiler has no rows left for it.
+func TestDormantPrefixTableLimit(t *testing.T) {
+	b := NewBuilder()
+	hits := b.Slot("hits")
+	var raw strings.Builder
+	for c := 'a'; c <= 't'; c++ {
+		b.RuleCount(hits, 1, b.Re(fmt.Sprintf(`[%c%c][0-9]{1,24}[?!]`, c, c-'a'+'A'), 0))
+		fmt.Fprintf(&raw, "%c12345678901234567890! %c12345. ", c, c)
+	}
+	p, err := b.Compile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	for _, engine := range []*Program{p, p.PureGoView()} {
+		sc := newContentScratch(t, engine)
+		if _, err := engine.ScanStream([]byte(raw.String()), 0, contentOptions(), sc); err != nil {
+			t.Fatal(err)
+		}
+		if n := sc.TrackSlot(TrackRaw, hits); n != 20 {
+			t.Fatalf("got %d matches, want 20", n)
+		}
+	}
+}
+
+func TestLegacyMergeAcrossQuietTracks(t *testing.T) {
+	b := NewBuilder()
+	id := b.Chain("word", 0, Step(b.Cat(3, b.Lit("foo"))))
+	seen := b.Flag("seen")
+	b.RuleFlag(seen, b.Lit("plain"))
+	p, err := b.Compile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	sc := newContentScratch(t, p)
+	for _, tc := range []struct {
+		raw     string
+		hits    uint16
+		decoded bool
+	}{
+		{"%66oo %66oo", 2, true},
+		{"%70lain", 0, true},
+		{"foo foo", 2, false},
+		{"%70lain", 0, true},
+		{"foo %20", 2, true},
+		{"unrelated", 0, false},
+	} {
+		if _, err := p.ScanStream([]byte(tc.raw), 0, contentOptions(), sc); err != nil {
+			t.Fatal(err)
+		}
+		if sc.Stats.HasDecoded != tc.decoded || sc.ChainHits[id] != tc.hits || sc.CatHits[3] != tc.hits ||
+			(tc.hits == 0 && (sc.Bigram[3][3] != 0 || sc.UnfencedSpanFrom[id] != -1)) ||
+			(tc.raw == "%70lain" && !sc.TrackHasFlag(TrackDecoded, seen)) {
+			t.Fatalf("%q: hits=%d cat=%d span=%d", tc.raw, sc.ChainHits[id], sc.CatHits[3], sc.UnfencedSpanFrom[id])
 		}
 	}
 }

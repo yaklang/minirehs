@@ -62,14 +62,17 @@ type Scratch struct {
 	b64State        b64Tracker
 	actx            ActionCtx
 	scratchFixed
-	cgo              cgoScratch
-	regionLane       bool
-	statsDirtyMorph  bool
-	statsDirtyRoles  bool
-	statsDirtyNorm   bool
-	statsDirtySketch bool
-	bitmapNorm       bool
-	longestASCII     int
+	cgo               cgoScratch
+	regionLane        bool
+	statsDirtyMorph   bool
+	statsDirtyRoles   bool
+	statsDirtyNorm    bool
+	statsDirtySketch  bool
+	bitmapNorm        bool
+	legacyInitDone    bool
+	legacyChainsDirty bool
+	legacyCatsDirty   bool
+	longestASCII      int
 }
 
 // NewScratch allocates a reusable per-goroutine Scratch bound to this Program.
@@ -165,6 +168,9 @@ func (sc *Scratch) initMatchHistory(nc, ns int) {
 }
 
 func (sc *Scratch) resetStateOnly(nc, ns int) {
+	// The sorted-match evaluator writes the public results independently
+	// of the stream dirty masks. Refresh both groups on the next stream scan.
+	sc.legacyInitDone = false
 	sc.clearLayouts()
 	sc.rawTrack.lexer.limit = 0
 	nSlots := ns * stepHistSlots

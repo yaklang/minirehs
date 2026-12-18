@@ -135,6 +135,7 @@ type trieOutEntry struct {
 	exactTrim  bool
 	exactBit   uint8
 	hasFlag    bool
+	trackMask  uint8
 	flag       FlagID
 	fn         ActionFunc
 	litLen     uint16
@@ -145,6 +146,8 @@ type trieOutEntry struct {
 type pureTrieDFA struct {
 	afterBreakOnly bool
 	enabled        bool
+	trackMask      uint8
+	soiTrackMask   uint8
 	alphaMap       [256]uint8
 	alphaShift     uint8
 	numStates      int
@@ -255,6 +258,22 @@ type pairFilter struct {
 	first, second [256]byte
 }
 
+// A begin-text assertion is relative to the track, not to a new
+// invocation of the native loop. Keep these starts out of the eight
+// shared pair classes. Begin-line and mixed alternatives still need
+// the normal per-byte filter.
+func (gp *glushkovProg) textStartOnly() bool {
+	if len(gp.condFirst) == 0 || gp.first != [8]uint64{} {
+		return false
+	}
+	for _, edge := range gp.condFirst {
+		if edge.reqMask&zwBeginText == 0 {
+			return false
+		}
+	}
+	return true
+}
+
 func (cm *compiledMachine) compileStarterPairs() {
 	var rows [8][4]uint64
 	var count int
@@ -262,6 +281,10 @@ func (cm *compiledMachine) compileStarterPairs() {
 		var row [4]uint64
 		for i := range triggers {
 			t := &triggers[i]
+			if t.hasZW && cm.glushkovs[t.gIdx].textStartOnly() {
+				cm.soiStarters[b] = true
+				continue
+			}
 			if t.canAccept1 {
 				for j := range row {
 					row[j] = ^uint64(0)
@@ -317,6 +340,7 @@ type compiledMachine struct {
 	starterMask        [4]uint64
 	starterAccept1Mask [4]uint64
 	starterPairs       pairFilter
+	soiStarters        [256]bool
 	starters           [256][]starterTrigger
 	localPatBinds      [][]patBinding       // indexed by machine-local pattern index
 	localPatGlobal     []minirehs.PatternID // maps local pat idx -> global PatternID
@@ -1957,14 +1981,34 @@ func buildACDFA(items []struct {
 		}
 	}
 
-	// Sort each state's output list canonically:
-	// First non-Glushkov leaf matches (longer litLen first -> earlier mFrom first, then ascending targetIdx),
-	// then Glushkov prefix triggers!
+	// Put shallow states first so the bounded two-byte table covers
+	// the most common prefixes regardless of rule insertion order.
+	oldToNew := make([]int, numStates)
+	newToOld := make([]int, numStates)
+	if len(q)+1 == numStates {
+		for idx, oldSt := range q {
+			newSt := idx + 1
+			oldToNew[oldSt] = newSt
+			newToOld[newSt] = oldSt
+		}
+	} else {
+		for st := 0; st < numStates; st++ {
+			oldToNew[st] = st
+			newToOld[st] = st
+		}
+	}
+
+	// Each used class labels a trie edge to a distinct non-root state.
+	// Failure transitions preserve the last class of every non-root
+	// destination, so no two of these columns can be identical. Unused
+	// bytes and case variants already share classes in alphaMap above.
+
+	// Sort each BFS-ordered state's output list canonically:
 	dfa.numStates = numStates
 	dfa.outStart = make([]uint32, numStates)
 	dfa.outEnd = make([]uint32, numStates)
-	for st := 0; st < numStates; st++ {
-		outs := nodeOuts[st]
+	for newSt := 0; newSt < numStates; newSt++ {
+		outs := nodeOuts[newToOld[newSt]]
 		if len(outs) > 1 {
 			sort.Slice(outs, func(i, j int) bool {
 				if outs[i].isGlushkov != outs[j].isGlushkov {
@@ -1979,30 +2023,40 @@ func buildACDFA(items []struct {
 				return outs[i].targetIdx < outs[j].targetIdx
 			})
 		}
-		dfa.outStart[st] = uint32(len(dfa.outFlat))
+		dfa.outStart[newSt] = uint32(len(dfa.outFlat))
 		dfa.outFlat = append(dfa.outFlat, outs...)
-		dfa.outEnd[st] = uint32(len(dfa.outFlat))
+		dfa.outEnd[newSt] = uint32(len(dfa.outFlat))
 	}
 
 	if numStates <= 32767 {
 		dfa.use32 = false
-		dfa.trans16 = make([]uint16, len(flatTrans))
-		for idx, dst := range flatTrans {
-			v := uint16(dst)
-			if dfa.outEnd[dst] > dfa.outStart[dst] {
-				v |= 0x8000
+		dfa.trans16 = make([]uint16, numStates*stride)
+		for newSt := 0; newSt < numStates; newSt++ {
+			oldBase := newToOld[newSt] << shift
+			newBase := newSt << shift
+			for c := 0; c < numClasses; c++ {
+				dst := oldToNew[flatTrans[oldBase|c]]
+				v := uint16(dst)
+				if dfa.outEnd[dst] > dfa.outStart[dst] {
+					v |= 0x8000
+				}
+				dfa.trans16[newBase|c] = v
 			}
-			dfa.trans16[idx] = v
 		}
 	} else {
 		dfa.use32 = true
-		dfa.trans32 = make([]uint32, len(flatTrans))
-		for idx, dst := range flatTrans {
-			v := uint32(dst)
-			if dfa.outEnd[dst] > dfa.outStart[dst] {
-				v |= 0x80000000
+		dfa.trans32 = make([]uint32, numStates*stride)
+		for newSt := 0; newSt < numStates; newSt++ {
+			oldBase := newToOld[newSt] << shift
+			newBase := newSt << shift
+			for c := 0; c < numClasses; c++ {
+				dst := oldToNew[flatTrans[oldBase|c]]
+				v := uint32(dst)
+				if dfa.outEnd[dst] > dfa.outStart[dst] {
+					v |= 0x80000000
+				}
+				dfa.trans32[newBase|c] = v
 			}
-			dfa.trans32[idx] = v
 		}
 	}
 	return dfa
@@ -2051,6 +2105,14 @@ func buildPureTrieDFA(items []trieBuildItem) (pureTrieDFA, error) {
 		if len(it.lit) == 0 {
 			continue
 		}
+		m := it.out.trackMask
+		if m == 0 {
+			m = uint8(TrackMaskAll)
+		}
+		dfa.trackMask |= m
+		if !it.out.afterBreak {
+			dfa.soiTrackMask |= m
+		}
 		activeCount++
 		cur := 0
 		for i := 0; i < len(it.lit); i++ {
@@ -2073,6 +2135,9 @@ func buildPureTrieDFA(items []trieBuildItem) (pureTrieDFA, error) {
 			cur = nxt
 		}
 		out := it.out
+		if out.trackMask == 0 {
+			out.trackMask = uint8(TrackMaskAll)
+		}
 		out.litLen = uint16(len(it.lit))
 		nfa[cur].outs = append(nfa[cur].outs, out)
 	}
@@ -3361,9 +3426,14 @@ func (b *Builder) compileStreaming(opts ...minirehs.Option) (*Program, error) {
 			var rawSOIItems, trimSOIItems []trieBuildItem
 			exactMap := make(map[FlagID]uint8)
 			for _, pr := range ms.prefixes {
+				tm := pr.tracks
+				if tm == 0 {
+					tm = TrackMaskAll
+				}
 				out := trieOutEntry{
 					exactTrim: pr.exactTrim,
 					hasFlag:   pr.hasFlag && !pr.exactTrim,
+					trackMask: uint8(tm),
 					flag:      pr.flag,
 					fn:        pr.fn,
 				}
@@ -3410,9 +3480,14 @@ func (b *Builder) compileStreaming(opts ...minirehs.Option) (*Program, error) {
 			var solStrictItems, solIndentItems []trieBuildItem
 			afterBreakOnly := true
 			for _, ls := range ms.lineStarts {
+				tm := ls.tracks
+				if tm == 0 {
+					tm = TrackMaskAll
+				}
 				out := trieOutEntry{
 					afterBreak: ls.afterBreak,
 					hasFlag:    ls.hasFlag,
+					trackMask:  uint8(tm),
 					flag:       ls.flag,
 					fn:         ls.fn,
 				}

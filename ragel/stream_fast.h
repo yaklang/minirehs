@@ -4,6 +4,18 @@
 #include <stdint.h>
 #include <stddef.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#define RAGEL_FORCEINLINE __attribute__((always_inline))
+#define RAGEL_NOINLINE __attribute__((noinline))
+#define RAGEL_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#define RAGEL_LIKELY(x)   __builtin_expect(!!(x), 1)
+#else
+#define RAGEL_FORCEINLINE
+#define RAGEL_NOINLINE
+#define RAGEL_UNLIKELY(x) (x)
+#define RAGEL_LIKELY(x)   (x)
+#endif
+
 #if defined(__aarch64__) && defined(__ARM_NEON) && !defined(__AARCH64EB__)
 #define RAGEL_RAW_WIDTH 16
 #elif defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && defined(RAGEL_ENABLE_AVX2_RAW)
@@ -75,7 +87,12 @@ enum {
     RAGEL_GUARD_NEXT_BOUNDARY = 9,
     RAGEL_GUARD_NEXT_NOT = 10,
     RAGEL_GUARD_OFFSET_BELOW_REG = 11,
-    RAGEL_GUARD_MIN_REMAINING = 12
+    RAGEL_GUARD_MIN_REMAINING = 12,
+    RAGEL_GUARD_TRACK = 13,
+    RAGEL_GUARD_NOT_IN_FENCE = 14,
+    RAGEL_GUARD_FLAG_CLEAR = 15,
+    RAGEL_GUARD_CHAIN_UNFENCED_HIT = 16,
+    RAGEL_GUARD_PREV_TRIM_IN_SET = 17
 };
 
 enum {
@@ -129,6 +146,8 @@ typedef struct {
     uint8_t  g_op;
     uint8_t  primary_cat;
     uint8_t  has_action;
+    uint8_t  mutates_fence;
+    uint8_t  can_complete_chain;
 } ragel_c_pure_bind;
 
 typedef struct {
@@ -141,6 +160,8 @@ typedef struct {
     uint8_t  can_continue;
     uint8_t  lead_zw;
     uint8_t  nword;
+    uint8_t  mutates_fence;
+    uint8_t  can_complete_chain;
     uint16_t g_idx;
     uint16_t lit_len;
     uint32_t raw_off;
@@ -155,11 +176,15 @@ typedef struct {
     uint8_t  exact_trim;
     uint8_t  exact_bit;
     uint8_t  has_flag;
+    uint8_t  track_mask;
+    uint8_t  after_break;
     uint16_t flag;
 } ragel_c_trie_out;
 
 typedef struct {
     uint8_t  enabled;
+    uint8_t  track_mask;
+    uint8_t  soi_track_mask;
     uint8_t  alpha_shift;
     uint8_t  alpha_map[256];
     uint32_t *trans;
@@ -190,6 +215,8 @@ typedef struct {
     uint8_t  alpha_map[256];
     uint32_t *trans;
     uint32_t trans_len;
+    uint16_t *trans2;
+    uint32_t num_states;
     ragel_c_dfa_trans_eff *eff_table;
     uint32_t eff_table_len;
     ragel_c_dfa_eff *effects;
@@ -239,6 +266,7 @@ typedef struct {
 typedef struct {
     uint16_t g_idx;         // index into prog->glushkovs
     uint8_t  can_accept1;
+    uint8_t  probe;
     uint8_t  has_zw;
     uint64_t init_bits[8];
     uint64_t next_valid[4];
@@ -251,6 +279,7 @@ typedef struct {
     uint8_t  num_prods;
     uint8_t  any_trie_enabled;
     uint8_t  any_sol_trie;
+    uint8_t  sol_track_mask;
     uint8_t  ac_alpha_map[256];
     uint8_t  raw_starts[16], raw_qb[16], raw_dense, vector_stats;
     uint8_t  raw_first_lo[16], raw_first_hi[16], raw_next_lo[16], raw_next_hi[16];
@@ -289,9 +318,11 @@ typedef struct {
     uint64_t starter_accept1_mask[4];
     uint32_t byte_props[256];
     uint8_t starter_second[256];
+    uint8_t soi_starters[256];
     uint32_t starter_start[256];
     uint32_t starter_end[256];
     ragel_c_starter *starter_flat;
+    uint8_t *starter_probe;
     uint32_t starter_flat_len;
     ragel_c_glushkov *glushkovs;
     uint32_t glushkovs_len;
@@ -301,7 +332,21 @@ typedef struct {
     ragel_c_trie sol_strict;
     ragel_c_trie sol_indent;
     ragel_c_prod prods[RAGEL_MAX_PRODS];
+    uint64_t     pure_dfa_mask;
+    ragel_c_prod s_dfas[RAGEL_MAX_PRODS];
+
+    // Compile-time synthesized all-256-byte 2-byte/load super-automaton tables (<15ms compile cost):
+    uint8_t  fast_skip_ready;
+    uint8_t  ac_num_classes;
+    uint16_t ac_hot_limit;
+    uint16_t ac_pair_cols;
+    uint16_t *ac_class_pair_col;      // [ac_num_classes * ac_num_classes] (~16KB L1d) -> 2-step column ID
+    uint16_t *ac_hot2;                // [ac_hot_limit * ac_pair_cols] L1/L2 2-byte super-transition table
+    uint8_t  raw_b64_nibble[16];
 } ragel_c_prog;
+
+void ragel_c_prog_finalize(ragel_c_prog *p);
+int ragel_sd_has_amp_entity(const uint8_t *src, int32_t i, int32_t n);
 
 typedef struct {
     int32_t cnt;
@@ -357,9 +402,6 @@ typedef struct {
     uint8_t  s0_strip_shell_dbl_bs;
     uint8_t  s0_strip_shell_empty_q;
     uint8_t  s0_strip_esc_el_braces;
-
-    uint8_t  s2_trail[10];
-    uint8_t  s2_trail_len;
 
     uint8_t  s1_css_hex_run;
     int32_t  s1_tag_age;
@@ -432,7 +474,7 @@ static inline ragel_sd_buffers ragel_sd_views(const ragel_c_sd_state *sd,
     return (ragel_sd_buffers){b, b+n, p, p+n, p+2*n, p+3*n};
 }
 
-enum { RAGEL_SD_LOOKAHEAD = 1080 };
+enum { RAGEL_SD_LOOKAHEAD = 1080, RAGEL_SD_DRAIN_BATCH = 256, RAGEL_SD_DRAIN_HIGH = RAGEL_SD_LOOKAHEAD + RAGEL_SD_DRAIN_BATCH };
 
 static inline int32_t sd_update_tag_age(int32_t cur_age, uint8_t out_b) {
     if (out_b == '<') return 0;
@@ -466,6 +508,7 @@ typedef struct {
     int32_t dec_track_cursor;
 
     uint8_t  track_only;
+    uint8_t  track_kind;
     uint8_t  sync_lexer;
     uint8_t  collect_morph;
     uint8_t  has_role_lut;
@@ -559,6 +602,8 @@ typedef struct {
     uint8_t  in_line_indent;
     uint64_t active_prod_mask;
     uint16_t prod_states[RAGEL_MAX_PRODS];
+    uint64_t active_dfa_mask;
+    uint16_t dfa_states[RAGEL_MAX_PRODS];
     // Only one track per lane executes in native code at a time.
     ragel_c_runner runners[RAGEL_INLINE_RUNNERS];
 } ragel_c_scan_state;
@@ -678,6 +723,7 @@ typedef struct {
 } ragel_c_cgo_scratch;
 
 int ragel_c_init_tables(const uint64_t *syntax_table);
+void ragel_sd_init_classes(void);
 void ragel_sd_add_letter_range(uint32_t lo, uint32_t hi, uint32_t stride);
 void ragel_c_set_win24_lut(double log2_24, const double *clog2c25);
 int32_t ragel_raw_prefix(const ragel_c_prog*, const uint8_t*, int32_t, ragel_c_scan_state*);
@@ -709,6 +755,7 @@ int ragel_c_prog_set_starter_nfas(
     ragel_c_prog *p,
     const uint32_t *starter_start256, const uint32_t *starter_end256,
     const ragel_c_starter *starter_flat, uint32_t starter_flat_len,
+    const uint8_t *probe, uint32_t probe_rows,
     uint32_t num_glushkovs
 );
 int ragel_c_prog_set_glushkov(
@@ -724,7 +771,8 @@ int ragel_c_prog_set_glushkov(
     const ragel_c_zw_edge *cond_accept, uint32_t cond_accept_len
 );
 int ragel_c_prog_set_trie(
-    ragel_c_prog *p, int which, uint8_t shift, const uint8_t *alpha_map,
+    ragel_c_prog *p, int which, uint8_t track_mask, uint8_t soi_track_mask,
+    uint8_t shift, const uint8_t *alpha_map,
     const uint32_t *trans, uint32_t trans_len,
     const uint32_t *out_start, const uint32_t *out_end, uint32_t num_states,
     const ragel_c_trie_out *out_flat, uint32_t out_flat_len
@@ -735,7 +783,19 @@ int ragel_c_prog_add_prod(
     const ragel_c_dfa_trans_eff *eff_table, uint32_t eff_table_len,
     const ragel_c_dfa_eff *effects, uint32_t effects_len
 );
+int ragel_c_prog_set_standalone_dfa(
+    ragel_c_prog *p, uint32_t dfa_id, uint8_t shift, const uint8_t *alpha_map,
+    const uint32_t *trans, uint32_t trans_len,
+    const ragel_c_dfa_trans_eff *eff_table, uint32_t eff_table_len,
+    const ragel_c_dfa_eff *effects, uint32_t effects_len
+);
 
+void ragel_sd_drain_live(
+    ragel_c_sd_state *sd,
+    uint8_t *norm_buf,
+    int32_t *norm_raw_from,
+    int32_t *norm_raw_to
+);
 void ragel_sd_step_raw_byte(
     ragel_c_sd_state *sd,
     const uint8_t *raw,
@@ -771,9 +831,7 @@ int32_t ragel_scan_raw_fast(
     ragel_c_track_fixed *tf,
     ragel_c_scratch_fixed *sf,
     int64_t *roles48,
-    int32_t *chain_i32,
-    uint16_t *chain_u16,
-    uint8_t *chain_u8,
+    int32_t *chain_arena,
     uint8_t *norm_buf,
     int32_t *norm_span
 );
@@ -782,14 +840,14 @@ void ragel_scan_raw_batch8_fast(
     const ragel_c_prog *prog,
     const uint8_t *role_lut,
     int32_t count,
-    const uint8_t *d0, ragel_c_cgo_scratch *cgo0, ragel_c_track_fixed *tf0, ragel_c_scratch_fixed *sf0, int64_t *r0, int32_t *ci0, uint16_t *cu0, uint8_t *cb0, uint8_t *nb0, int32_t *ns0,
-    const uint8_t *d1, ragel_c_cgo_scratch *cgo1, ragel_c_track_fixed *tf1, ragel_c_scratch_fixed *sf1, int64_t *r1, int32_t *ci1, uint16_t *cu1, uint8_t *cb1, uint8_t *nb1, int32_t *ns1,
-    const uint8_t *d2, ragel_c_cgo_scratch *cgo2, ragel_c_track_fixed *tf2, ragel_c_scratch_fixed *sf2, int64_t *r2, int32_t *ci2, uint16_t *cu2, uint8_t *cb2, uint8_t *nb2, int32_t *ns2,
-    const uint8_t *d3, ragel_c_cgo_scratch *cgo3, ragel_c_track_fixed *tf3, ragel_c_scratch_fixed *sf3, int64_t *r3, int32_t *ci3, uint16_t *cu3, uint8_t *cb3, uint8_t *nb3, int32_t *ns3,
-    const uint8_t *d4, ragel_c_cgo_scratch *cgo4, ragel_c_track_fixed *tf4, ragel_c_scratch_fixed *sf4, int64_t *r4, int32_t *ci4, uint16_t *cu4, uint8_t *cb4, uint8_t *nb4, int32_t *ns4,
-    const uint8_t *d5, ragel_c_cgo_scratch *cgo5, ragel_c_track_fixed *tf5, ragel_c_scratch_fixed *sf5, int64_t *r5, int32_t *ci5, uint16_t *cu5, uint8_t *cb5, uint8_t *nb5, int32_t *ns5,
-    const uint8_t *d6, ragel_c_cgo_scratch *cgo6, ragel_c_track_fixed *tf6, ragel_c_scratch_fixed *sf6, int64_t *r6, int32_t *ci6, uint16_t *cu6, uint8_t *cb6, uint8_t *nb6, int32_t *ns6,
-    const uint8_t *d7, ragel_c_cgo_scratch *cgo7, ragel_c_track_fixed *tf7, ragel_c_scratch_fixed *sf7, int64_t *r7, int32_t *ci7, uint16_t *cu7, uint8_t *cb7, uint8_t *nb7, int32_t *ns7
+    const uint8_t *d0, ragel_c_cgo_scratch *cgo0, ragel_c_track_fixed *tf0, ragel_c_scratch_fixed *sf0, int64_t *r0, int32_t *ca0, uint8_t *nb0, int32_t *ns0,
+    const uint8_t *d1, ragel_c_cgo_scratch *cgo1, ragel_c_track_fixed *tf1, ragel_c_scratch_fixed *sf1, int64_t *r1, int32_t *ca1, uint8_t *nb1, int32_t *ns1,
+    const uint8_t *d2, ragel_c_cgo_scratch *cgo2, ragel_c_track_fixed *tf2, ragel_c_scratch_fixed *sf2, int64_t *r2, int32_t *ca2, uint8_t *nb2, int32_t *ns2,
+    const uint8_t *d3, ragel_c_cgo_scratch *cgo3, ragel_c_track_fixed *tf3, ragel_c_scratch_fixed *sf3, int64_t *r3, int32_t *ca3, uint8_t *nb3, int32_t *ns3,
+    const uint8_t *d4, ragel_c_cgo_scratch *cgo4, ragel_c_track_fixed *tf4, ragel_c_scratch_fixed *sf4, int64_t *r4, int32_t *ca4, uint8_t *nb4, int32_t *ns4,
+    const uint8_t *d5, ragel_c_cgo_scratch *cgo5, ragel_c_track_fixed *tf5, ragel_c_scratch_fixed *sf5, int64_t *r5, int32_t *ca5, uint8_t *nb5, int32_t *ns5,
+    const uint8_t *d6, ragel_c_cgo_scratch *cgo6, ragel_c_track_fixed *tf6, ragel_c_scratch_fixed *sf6, int64_t *r6, int32_t *ca6, uint8_t *nb6, int32_t *ns6,
+    const uint8_t *d7, ragel_c_cgo_scratch *cgo7, ragel_c_track_fixed *tf7, ragel_c_scratch_fixed *sf7, int64_t *r7, int32_t *ca7, uint8_t *nb7, int32_t *ns7
 );
 
 #endif
