@@ -49,6 +49,7 @@
 /* A lead can start a fork, continue a previously forked decode or
  * represent a form space only at the first stage. */
 enum { RAGEL_SD_FORK = 1, RAGEL_SD_CONTINUE, RAGEL_SD_PLUS };
+enum { RAGEL_SD_QUOTE_LIMIT = 512 };
 extern const uint8_t ragel_sd_lead[256];
 
 enum {
@@ -336,13 +337,12 @@ typedef struct {
     uint64_t     pure_dfa_mask;
     ragel_c_prod s_dfas[RAGEL_MAX_PRODS];
 
-    // Compile-time synthesized all-256-byte 2-byte/load super-automaton tables (<15ms compile cost):
-    uint8_t  fast_skip_ready;
+    // Byte-pair event masks, compressed alphabets and decoder observations.
+    uint64_t plain_props[256];
     uint8_t  ac_num_classes;
-    uint16_t ac_hot_limit;
     uint16_t ac_pair_cols;
     uint16_t *ac_class_pair_col;      // [ac_num_classes * ac_num_classes] (~16KB L1d) -> 2-step column ID
-    uint16_t *ac_hot2;                // [ac_hot_limit * ac_pair_cols] L1/L2 2-byte super-transition table
+    uint16_t *ac_hot2;                // [ac_num_states * ac_pair_cols] for small machines
     uint8_t  raw_b64_nibble[16];
 } ragel_c_prog;
 

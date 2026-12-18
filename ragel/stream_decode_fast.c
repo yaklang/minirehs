@@ -179,7 +179,7 @@ static int sd_has_escape_trigger_at(const uint8_t *src, int32_t i, int32_t n) {
                     src[i + 4] == '0' && (src[i + 5] | 0x20) == 'x' && src[i + 6] == '2' && (src[i + 7] | 0x20) == 'e');
         case '\'':
         case '"':
-            return (n < 512 && i > 0 && i + 1 < n && src[i + 1] == b &&
+            return (n < RAGEL_SD_QUOTE_LIMIT && i > 0 && i + 1 < n && src[i + 1] == b &&
                     (sd_is_alpha(src[i - 1]) || src[i - 1] == '/' || src[i - 1] == '*'));
         case '<':
             return (i > 0 && i + 2 < n && sd_is_alpha(src[i - 1]) && src[i + 2] == '>' &&

@@ -50,6 +50,7 @@ func newProductPrefixTest(t testing.TB) *productPrefixTest {
 	b.LinePrefixFlag(true, false, line, "title")
 	b.RuleFlag(run, b.Re("[pqr][A-Z]{2,7}end", 0))
 	b.OnMatch(b.Lit("AS"), func(c *ActionCtx) { c.AddSlot(events, 1) })
+	b.OnMatch(b.Lit(string(bytes.Repeat([]byte("k"), 130))), func(c *ActionCtx) { c.AddSlot(events, 3) })
 	chain := b.Chain("sequence", 0, b.Lit("begin"), b.Lit("end"))
 	p, err := b.Compile()
 	if err != nil {
@@ -132,6 +133,38 @@ func TestProductPrefixHandoffs(t *testing.T) {
 					ctx = CtxCodeFenceMask
 				}
 				x.check(t, data, ctx, opt)
+			}
+		}
+	}
+}
+
+// The match can end on either byte of a pair, beyond the shallow states
+// of the AC machine. A decoder can start at either alignment too.
+func TestProductPairLookahead(t *testing.T) {
+	x := newProductPrefixTest(t)
+	fill := bytes.Repeat([]byte("m"), 520)
+	for _, first := range []byte{'x', 'y', 'z'} {
+		for _, at := range []int{17, 18} {
+			for _, event := range []string{
+				"0x2e0x2e", "0X2E0X2E", "0a0x", "/abc", "/*begin*/", "''", "\"\"", "'\"",
+				"${AS}", "$AS", "<x>", "<q>", "&amp;", "&no", "%41S+", "+%20AS", "\\x41S",
+				"\r\ntitle", "pAZend", "\xc0\xaf", "\x00", "!", "AS", string(bytes.Repeat([]byte("k"), 130)) + "!",
+			} {
+				data := append([]byte{first}, fill[:at-1]...)
+				data = append(data, event...)
+				data = append(data, fill[:520-len(data)]...)
+				opts := x.modes[1]
+				for _, n := range []int{at + 1, at + 2, at + 8, 511, 512, len(data)} {
+					opts.MaxDecodeBytes = n
+					x.check(t, data[:len(data):len(data)], 0, opts)
+					for i := range x.fast.NormBytes() {
+						a, b := x.fast.NormRawRange(i, i+1)
+						c, d := x.slow.NormRawRange(i, i+1)
+						if a != c || b != d {
+							t.Fatalf("event %q offset %d cap %d byte %d: [%d,%d) want [%d,%d)", event, at, n, i, a, b, c, d)
+						}
+					}
+				}
 			}
 		}
 	}
