@@ -608,7 +608,9 @@ enum {
     PAIR_BRACE = 1u << 13,
     PAIR_OTHER = 1u << 14,
     PAIR_DECODE = PAIR_HEX | PAIR_COMMENT | PAIR_DQUOTE | PAIR_SQUOTE | PAIR_BRACE | PAIR_OTHER,
-    PAIR_AC = 32, PAIR_P0 = 40, PAIR_P1 = 48, PAIR_SEEN = 56
+    // Bit 15 in each half is outside the event mask.
+    PAIR_SPACE = 15, PAIR_PLUS = 31,
+    PAIR_AC = 32, PAIR_P0 = 40, PAIR_P1 = 48, PAIR_ROOT = 56
 };
 
 static void ragel_compile_plain(ragel_c_prog *p) {
@@ -632,11 +634,15 @@ static void ragel_compile_plain(ragel_c_prog *p) {
         if (b == '"') tail |= PAIR_DQUOTE;
         if (b == 0x27) tail |= PAIR_SQUOTE;
         if (b == '{') tail |= PAIR_BRACE;
+        // The low byte of the root transition always names a valid row:
+        // truncation removes the output bit and can only lower the index.
+        // It is used exclusively to predict an incoming state.
         p->plain_props[b] = head | (tail << 16) |
             ((uint64_t)p->ac_alpha_map[b] << PAIR_AC) |
             ((uint64_t)p->prods[0].alpha_map[b] << PAIR_P0) |
             ((uint64_t)p->prods[1].alpha_map[b] << PAIR_P1) |
-            ((uint64_t)(b == ' ') << PAIR_SEEN) | ((uint64_t)(b == '+') << (PAIR_SEEN + 1));
+            ((uint64_t)(b == ' ') << PAIR_SPACE) | ((uint64_t)(b == '+') << PAIR_PLUS) |
+            ((uint64_t)(uint8_t)p->ac_trans16[p->ac_alpha_map[b]] << PAIR_ROOT);
     }
 }
 
@@ -3605,10 +3611,15 @@ static inline RAGEL_FORCEINLINE int32_t ragel_plain_products(
 
     int32_t i = pos;
     while (i < end) {
+        // Overlap consecutive pairs by predicting the state from just the
+        // previous two bytes. Long matches can retain more history. In
+        // that case replay the two table lookups from the exact state
+        // before committing any effects or advancing the input.
+        uint32_t predicted = state;
         while (end - i >= 2) {
             uint64_t x = keys[data[i]], y = keys[data[i + 1]], z = keys[data[i + 2]];
             unsigned event = (unsigned)((x & (y >> 16)) | (y & (z >> 16))) & watch;
-            uint16_t mid = ac16[(state << ash) | (uint8_t)(x >> PAIR_AC)];
+            uint16_t mid = ac16[(predicted << ash) | (uint8_t)(x >> PAIR_AC)];
             // Bit 15 marks an output. Neither step may consume it, even
             // when the following transition falls back to the root.
             uint16_t next = ac16[((uint32_t)(mid & 0x7fffu) << ash) | (uint8_t)(y >> PAIR_AC)];
@@ -3621,8 +3632,16 @@ static inline RAGEL_FORCEINLINE int32_t ragel_plain_products(
                 unsigned col = ((unsigned)(uint8_t)(x >> PAIR_P1) << sh1) | (uint8_t)(y >> PAIR_P1);
                 b = pr1->trans2[((uint32_t)s1 << (2 * sh1)) | col];
             }
-            if (RAGEL_UNLIKELY(event | ((mid | next | a | b) & 0x8000u))) break;
+            if (RAGEL_UNLIKELY(event | ((a | b) & 0x8000u))) break;
+            if (RAGEL_UNLIKELY(predicted != state)) {
+                mid = ac16[(state << ash) | (uint8_t)(x >> PAIR_AC)];
+                if (mid & 0x8000u) break;
+                next = ac16[((uint32_t)mid << ash) | (uint8_t)(y >> PAIR_AC)];
+            }
+            if (RAGEL_UNLIKELY((mid | next) & 0x8000u)) break;
             state = next;
+            unsigned root = (uint32_t)(x >> PAIR_ROOT);
+            predicted = ac16[(root << ash) | (uint8_t)(y >> PAIR_AC)] & 0x7fffu;
             s0 = a;
             s1 = b;
             seen |= x | y;
@@ -3645,8 +3664,8 @@ static inline RAGEL_FORCEINLINE int32_t ragel_plain_products(
         i++;
     }
     if (decode) {
-        if (seen & (UINT64_C(1) << PAIR_SEEN)) sd->seen_space = 1;
-        if (seen & (UINT64_C(2) << PAIR_SEEN)) sd->seen_plus = 1;
+        if (seen & (UINT64_C(1) << PAIR_SPACE)) sd->seen_space = 1;
+        if (seen & (UINT64_C(1) << PAIR_PLUS)) sd->seen_plus = 1;
     }
     if (active & 1u) st->prod_states[0] = s0;
     if (active & 2u) st->prod_states[1] = s1;

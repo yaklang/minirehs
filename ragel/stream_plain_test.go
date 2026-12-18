@@ -51,6 +51,9 @@ func newProductPrefixTest(t testing.TB) *productPrefixTest {
 	b.RuleFlag(run, b.Re("[pqr][A-Z]{2,7}end", 0))
 	b.OnMatch(b.Lit("AS"), func(c *ActionCtx) { c.AddSlot(events, 1) })
 	b.OnMatch(b.Lit(string(bytes.Repeat([]byte("k"), 130))), func(c *ActionCtx) { c.AddSlot(events, 3) })
+	b.OnMatch(b.Lit("march"), func(c *ActionCtx) { c.AddSlot(events, 5) })
+	b.OnMatch(b.Lit("archer"), func(c *ActionCtx) { c.AddSlot(events, 7) })
+	b.OnMatch(b.Lit("orchard"), func(c *ActionCtx) { c.AddSlot(events, 11) })
 	chain := b.Chain("sequence", 0, b.Lit("begin"), b.Lit("end"))
 	p, err := b.Compile()
 	if err != nil {
@@ -164,6 +167,25 @@ func TestProductPairLookahead(t *testing.T) {
 							t.Fatalf("event %q offset %d cap %d byte %d: [%d,%d) want [%d,%d)", event, at, n, i, a, b, c, d)
 						}
 					}
+				}
+			}
+		}
+	}
+}
+
+// A two-byte suffix alone cannot distinguish the long prefixes. Check
+// output on either byte, a failed continuation, and a second match
+// reached through a failure edge, including after a decoder fork.
+func TestProductPairLongPrefix(t *testing.T) {
+	x := newProductPrefixTest(t)
+	for _, pad := range []int{8, 9, 30, 31, 95, 96} {
+		for _, lead := range []string{"", "x", "y", "+", " +", "+%20", "%61%61"} {
+			for _, word := range []string{"marcher", "marchAS", "marc!", "orchard", "orcharAS", "orcharcher", "ma%72cher", "beginmarcherend", "k" + string(bytes.Repeat([]byte{'k'}, 130))} {
+				data := append([]byte(lead), bytes.Repeat([]byte{'m'}, pad)...)
+				data = append(data, word...)
+				data = append(data, "+%41S%20beginend++++++++++++"...)
+				for _, opt := range x.modes[:2] {
+					x.check(t, data, 0, opt)
 				}
 			}
 		}
