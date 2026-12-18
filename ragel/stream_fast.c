@@ -3834,12 +3834,12 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
     const uint8_t full = mode == STREAM_FULL || mode == STREAM_PAYLOAD || mode == STREAM_CONTENT || mode == STREAM_LAYOUT;
     const uint8_t content = mode == STREAM_CONTENT || (general && !track_only && sf->content.enabled);
     const uint8_t clean = mode == STREAM_CLEAN;  // roles + sketch, no decoding
-    const uint8_t triage = mode == STREAM_TRIAGE; // decoding, no roles or sketch
+    const uint8_t triage = mode == STREAM_TRIAGE; // decoding without a role LUT, optional sketch and base64
     const uint8_t collect_morph = full || clean || triage || st->collect_morph;
     const uint8_t has_role_lut = full || clean || (general && st->has_role_lut && role_lut);
     const uint8_t need_qb = st->need_quote_bracket;
     const uint8_t enable_sk = st->enable_sketch12 != 0;
-    const uint8_t enable_b64 = full || triage || (general && st->enable_b64);
+    const uint8_t enable_b64 = full || ((general || triage) && st->enable_b64);
     const uint8_t enable_dec = full || triage || (general && st->enable_inline_decode && norm_buf);
     const uint8_t syntax = mode == STREAM_FULL ||
         ((general || mode == STREAM_CONTENT || mode == STREAM_LAYOUT) && st->enable_syntax);
@@ -4391,8 +4391,7 @@ int32_t ragel_scan_raw_fast(SCAN_PARAMS) {
             if (st->has_role_lut && role_lut && st->enable_sketch12 &&
                 !st->enable_b64 && !st->enable_inline_decode)
                 return SCAN(STREAM_CLEAN);
-            if (!st->has_role_lut && !st->enable_sketch12 &&
-                st->enable_b64 && st->enable_inline_decode && norm_buf)
+            if (!st->has_role_lut && st->enable_inline_decode && norm_buf)
                 return SCAN(STREAM_TRIAGE);
         }
 #ifdef RAGEL_RAW_AVX2

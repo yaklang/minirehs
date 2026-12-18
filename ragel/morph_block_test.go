@@ -49,7 +49,13 @@ func TestMorphologyAcrossHandoffs(t *testing.T) {
 	syntax.EnableSyntaxWindow = true
 	clean.EnableInlineDecode, clean.EnableBase64Peek = false, false
 	triage.RoleLUT, triage.EnableSketch12 = nil, false
-	for mode, opt := range []StreamOptions{full, syntax, clean, triage} {
+	// Role-free decoding shares the block kernel. Neither sketch nor
+	// base64 collection implies the other, even on a reused scratch.
+	decode, sketch, both := triage, triage, triage
+	decode.EnableBase64Peek = false
+	sketch.EnableSketch12, sketch.EnableBase64Peek = true, false
+	both.EnableSketch12 = true
+	for mode, opt := range []StreamOptions{full, syntax, clean, triage, decode, sketch, both} {
 		for k, patt := range cases {
 			line := bytes.Repeat(patt, 1088/len(patt)+1)
 			for i := 0; i <= 1032; i++ {
