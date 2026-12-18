@@ -2,6 +2,7 @@ package ragel
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"math/bits"
 	"unsafe"
@@ -3283,6 +3284,27 @@ func (p *Program) scanRawAC(data []byte, sc *Scratch, lv *scanLoopVars) {
 	tr.acState = state
 }
 
+var errInvalidRoleLUT = errors.New("ragel: RoleLUT values must be in [0,5]")
+
+// Role IDs index six histogram columns in both Go and native code.
+// Check once before any lane starts, even for a table changed between calls.
+func (opts *StreamOptions) validRoles() bool {
+	lut := opts.RoleLUT
+	if lut == nil || (!opts.CollectMorphology && opts.ContentMinBytes <= 0) {
+		return true
+	}
+	// Values >=128 already have their high bit set. For the low seven
+	// bits, adding 128-6 sets it exactly for values >=6, without carry
+	// between bytes. Byte order does not affect this test.
+	const high = 0x8080808080808080
+	var bad uint64
+	for i := 0; i < len(lut); i += 8 {
+		v := binary.LittleEndian.Uint64(lut[i:])
+		bad |= v | ((v &^ high) + 0x7a7a7a7a7a7a7a7a)
+	}
+	return bad&high == 0
+}
+
 // ScanStream executes the complete Ragel-style single-pass engine over data:
 //   - Optional online byte morphology, UTF-8 validity, sliding window entropy, and 12-d N-gram sketches
 //   - Causal TrackRaw pattern/chain/flag/slot/callback/sub-machine state transitions
@@ -3291,6 +3313,9 @@ func (p *Program) scanRawAC(data []byte, sc *Scratch, lv *scanLoopVars) {
 //
 // Zero heap allocations when Scratch is reused and MaxDecodeBytes <= DefaultMaxDecodeBytes.
 func (p *Program) ScanStream(data []byte, initCtx ContextFlag, opts StreamOptions, sc *Scratch) (ContextFlag, error) {
+	if !opts.validRoles() {
+		return initCtx, errInvalidRoleLUT
+	}
 	return p.scanStream(data, initCtx, opts, sc, regionAuto)
 }
 
@@ -3354,6 +3379,9 @@ func (p *Program) scanStreamBatch(inputs [][]byte, initCtx ContextFlag, opts Str
 	}
 	if len(inputs) == 0 {
 		return nil
+	}
+	if !opts.validRoles() {
+		return errInvalidRoleLUT
 	}
 	if p == nil || len(p.machines) == 0 || !p.hasC99Fast() || p.rawACMachine(opts) {
 		for k, data := range inputs {

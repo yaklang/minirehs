@@ -745,3 +745,70 @@ func TestLegacyMergeAcrossQuietTracks(t *testing.T) {
 		}
 	}
 }
+
+func TestMorphRoleTableBounds(t *testing.T) {
+	// Include every position and every possible high bit. An invalid
+	// byte near the end must not be hidden by a carry from its neighbor.
+	var lut [256]byte
+	opts := StreamOptions{CollectMorphology: true, RoleLUT: &lut}
+	for i := range lut {
+		for v := 0; v < 256; v++ {
+			lut[i] = byte(v)
+			if opts.validRoles() != (v < 6) {
+				t.Fatalf("role[%d]=%d", i, v)
+			}
+		}
+		lut[i] = 5
+	}
+	p := contentProgram(t)
+	raw := []byte(strings.Repeat("a", 256))
+	sc := newContentScratch(t, p)
+	if _, err := p.ScanStream(raw, 0, opts, sc); err != nil {
+		t.Fatal(err)
+	}
+	before := sc.Stats
+	lut['a'] = 6
+	if _, err := p.ScanStream(raw, 0, opts, sc); err != errInvalidRoleLUT {
+		t.Fatalf("single: %v", err)
+	}
+	opts.CollectMorphology, opts.ContentMinBytes = false, 1
+	if err := p.ScanStreamBatch([][]byte{raw}, 0, opts, []*Scratch{sc}); err != errInvalidRoleLUT {
+		t.Fatalf("batch: %v", err)
+	}
+	if sc.Stats != before {
+		t.Fatal("invalid table accepted into a scanner lane")
+	}
+}
+
+func TestMorphRoleCountBoundaries(t *testing.T) {
+	p := contentProgram(t)
+	q := p.PureGoView()
+	got, ref := newContentScratch(t, p), newContentScratch(t, q)
+	opts := contentOptions()
+	opts.ContentMinBytes = 0
+	for _, n := range []int{95, 96, 97, 127, 128, 191, 192, 1007, 1008, 1023, 1024, 1025, 2016, 2049, 65537} {
+		raw := make([]byte, n)
+		for _, constant := range []bool{true, false} {
+			for i := range raw {
+				raw[i] = 'A' // role 5, the highest packed column
+				if !constant {
+					raw[i] = byte(i * 197)
+				}
+			}
+			for _, windows := range []bool{true, false} {
+				opts.EnableSyntaxWindow = windows
+				for _, data := range [][]byte{raw, append([]byte("a.pausetrim"), raw...)} {
+					if _, err := p.ScanStream(data, 0, opts, got); err != nil {
+						t.Fatal(err)
+					}
+					if _, err := q.ScanStream(data, 0, opts, ref); err != nil {
+						t.Fatal(err)
+					}
+					if got.Stats != ref.Stats {
+						t.Fatalf("n=%d prefix=%d constant=%v syntax=%v", n, len(data)-n, constant, windows)
+					}
+				}
+			}
+		}
+	}
+}

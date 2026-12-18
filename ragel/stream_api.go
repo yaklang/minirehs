@@ -1068,8 +1068,8 @@ type StreamOptions struct {
 	MaxDecodeBytes        int
 	EnableBase64Peek      bool
 	CollectMorphology     bool
-	RoleLUT               *[256]uint8
-	EnableSyntaxWindow    bool // track the densest raw punctuation window
+	RoleLUT               *[256]uint8 // byte to role 0..5, checked before collecting morphology
+	EnableSyntaxWindow    bool        // track the densest raw punctuation window
 	EnableWindowEntropy   bool
 	EnableSketch12        bool
 	SkipSubMachines       uint64
