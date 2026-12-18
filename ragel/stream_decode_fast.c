@@ -50,13 +50,6 @@ static inline int sd_is_hex(uint8_t b) {
     return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F');
 }
 
-static inline int sd_unhex(uint8_t b) {
-    if (b >= '0' && b <= '9') return (int)(b - '0');
-    if (b >= 'a' && b <= 'f') return (int)(b - 'a' + 10);
-    if (b >= 'A' && b <= 'F') return (int)(b - 'A' + 10);
-    return -1;
-}
-
 static inline int sd_is_trim_ws(uint8_t b) {
     return b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\v' || b == '\f';
 }
@@ -954,13 +947,13 @@ static inline sd_step_res sd_decode_one_step(
     }
     /* Ordinary percent-encoded ASCII. Leave NUL, whitespace
      * controls and multibyte forms to the contextual decoder. */
-    if (b == '%' && n >= 3 && (unsigned)(src[1] - '2') <= 5) {
-        int lo = sd_unhex(src[2]);
-        if (lo >= 0) {
+    if (b == '%') {
+        uint8_t ascii = ragel_sd_percent_ascii(src, n);
+        if (ascii) {
             sd_step_res r = {0};
             r.consumed = 3;
             r.emit_len = r.changed = 1;
-            r.emit[0] = sd_lower((uint8_t)(((src[1] - '0') << 4) | lo));
+            r.emit[0] = sd_lower(ascii);
             if (!pass) cnt->url_enc_bytes += 3;
             return r;
         }
@@ -1027,6 +1020,7 @@ typedef struct {
 } sd_byte_class;
 
 static sd_byte_class sd_classes[256];
+static uint64_t sd_counts[256][2];
 
 void ragel_sd_init_classes(void) {
     for (unsigned b = 0; b < 256; b++) {
@@ -1047,6 +1041,10 @@ void ragel_sd_init_classes(void) {
         c->slashes = b == '/';
         c->high_bytes = b >= 0x80;
         c->overlong_leads = (b & 0xfe) == 0xc0;
+        sd_counts[b][0] = c->digits | ((uint64_t)c->alphas << 16) |
+                          ((uint64_t)c->vowels << 32) | ((uint64_t)c->symbols << 48);
+        sd_counts[b][1] = c->blanks | ((uint64_t)c->spaces << 16) |
+                          ((uint64_t)c->newlines << 32) | ((uint64_t)c->slashes << 48);
     }
 }
 
@@ -1280,7 +1278,51 @@ static inline void sd_finish_stable(
         memcpy(from, rf + *head, (size_t)n * sizeof(int32_t));
         memcpy(to, rt + *head, (size_t)n * sizeof(int32_t));
     }
-    for (int32_t i = 0; i < n; ++i) sd_accum_norm_byte_stats(sd, buf[i], i);
+    // Fold a bounded ASCII prefix using two groups of four counters.
+    // Continue from the first non-ASCII byte with the original UTF-8 state.
+    int32_t i = 0;
+    if (!sd->content_enabled && n <= UINT16_MAX) {
+        uint64_t a = 0, b = 0, lo = 0, hi = 0, first = 0, last = 0;
+        int32_t begin = -1, end = -1;
+        for (; i < n; ++i) {
+            unsigned c = buf[i];
+            if (c >= 128) break;
+            uint64_t f = sd_counts[c][1];
+            a += sd_counts[c][0];
+            b += f;
+            if (c < 64) lo |= UINT64_C(1) << c;
+            else hi |= UINT64_C(1) << (c - 64);
+            if (!(f & (1u << 16))) {
+                if (begin < 0) {
+                    begin = i;
+                    first = b;
+                }
+                end = i;
+                last = b;
+            }
+        }
+        sd->norm_byte_mask[0] = lo;
+        sd->norm_byte_mask[1] = hi;
+        sd->norm_digits = (uint16_t)a;
+        sd->norm_alphas = (uint16_t)(a >> 16);
+        sd->norm_vowels = (uint16_t)(a >> 32);
+        sd->norm_symbols = (uint16_t)(a >> 48);
+        sd->norm_blanks = (uint16_t)b;
+        sd->norm_spaces = (uint16_t)(b >> 16);
+        sd->norm_newlines = (uint16_t)(b >> 32);
+        sd->norm_slashes = (uint16_t)(b >> 48);
+        if (begin >= 0) {
+            sd->nt_first_non_ws = begin;
+            sd->nt_last_non_ws = end;
+            sd->nt_first_byte = buf[begin];
+            sd->nt_last_byte = buf[end];
+            sd->nt_blanks_committed = (uint16_t)(last - first);
+            sd->nt_nl_committed = (uint16_t)((last - first) >> 32);
+            sd->nt_blanks_seen = (uint16_t)(b - last);
+            sd->nt_nl_seen = (uint16_t)((b - last) >> 32);
+        }
+    }
+    for (; i < n; ++i) sd_accum_norm_byte_stats(sd, buf[i], i);
     sd->norm_out = n;
     *head += n;
 }
@@ -1293,6 +1335,23 @@ static inline void sd_forward_plain(ragel_c_sd_state *sd, ragel_sd_buffers q) {
     q.q2_rt[dst] = q.q1_rt[src];
     sd->s1_css_hex_run = 0;
     sd->s1_tag_age = sd_update_tag_age(sd->s1_tag_age, b);
+}
+
+/* The first queue already owns folded bytes and exact source spans.
+ * At EOF it is also the final view up to the first possible second
+ * substitution. A zero, slash or quote alone cannot start one. */
+static inline int32_t sd_stable_prefix(const uint8_t *data, int32_t n) {
+    for (int32_t i = 0; i < n; ++i) {
+        uint8_t b = data[i];
+        if (!ragel_sd_lead[b] || b == '+') continue;
+        uint8_t next = i + 1 < n ? data[i + 1] : 0;
+        if ((b == '0' && (next | 32) != 'x') ||
+            (b == '/' && next != '*') || (b == '*' && next != '/') ||
+            ((b == '\'' || b == '"') && next != b) ||
+            (b == '$' && next != '{')) continue;
+        return i;
+    }
+    return n;
 }
 
 static void sd_drain_q1(
@@ -1311,12 +1370,15 @@ static void sd_drain_q1(
         sd_forward_plain(sd, q);
         return;
     }
-    /* Stage zero already folded case. If it never emitted even a potential
-     * decode lead and no byte has flowed downstream, stage one is identity. */
-    if (at_eof && !sd->q1_may_decode && !sd->s1_flags_checked && sd->norm_out == 0) {
-        sd_finish_stable(sd, q.q1_data, q.q1_rf, q.q1_rt, &sd->q1_head,
-                         sd->q1_tail, norm_buf, norm_raw_from, norm_raw_to);
-        return;
+    int32_t prefix = 0;
+    if (at_eof && !sd->s1_flags_checked && sd->norm_out == 0 &&
+        sd->q1_head == 0 && sd->q2_tail == 0) {
+        prefix = sd->q1_may_decode ? sd_stable_prefix(q.q1_data, sd->q1_tail) : sd->q1_tail;
+        if (prefix == sd->q1_tail) {
+            sd_finish_stable(sd, q.q1_data, q.q1_rf, q.q1_rt, &sd->q1_head,
+                             sd->q1_tail, norm_buf, norm_raw_from, norm_raw_to);
+            return;
+        }
     }
     int32_t min_keep = at_eof ? 0 : RAGEL_SD_LOOKAHEAD;
     if (!sd->s1_flags_checked && sd->q1_tail - sd->q1_head > min_keep) {
@@ -1327,6 +1389,14 @@ static void sd_drain_q1(
         sd->s1_strip_shell_dbl_bs = sd->s0_strip_shell_dbl_bs || dbs;
         sd->s1_strip_shell_empty_q = sd->s0_strip_shell_empty_q || eq;
         sd->s1_strip_esc_el_braces = sd->s0_strip_esc_el_braces || el;
+    }
+    // No '<' occurs in the prefix, so the initial tag age remains -1.
+    // Carry the suffix history and both endpoints into the general path.
+    if (prefix > 0) {
+        memcpy(q.q2_data, q.q1_data, (size_t)prefix);
+        memcpy(q.q2_rf, q.q1_rf, (size_t)prefix * sizeof(int32_t));
+        memcpy(q.q2_rt, q.q1_rt, (size_t)prefix * sizeof(int32_t));
+        sd->q1_head = sd->q2_tail = prefix;
     }
     sd_counters cnt = sd_load_counters(sd);
     while (sd->q1_tail - sd->q1_head > min_keep) {

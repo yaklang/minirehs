@@ -476,6 +476,22 @@ static inline ragel_sd_buffers ragel_sd_views(const ragel_c_sd_state *sd,
 
 enum { RAGEL_SD_LOOKAHEAD = 1080, RAGEL_SD_DRAIN_BATCH = 256, RAGEL_SD_DRAIN_HIGH = RAGEL_SD_LOOKAHEAD + RAGEL_SD_DRAIN_BATCH };
 
+static inline int sd_unhex(uint8_t b) {
+    if (b >= '0' && b <= '9') return (int)(b - '0');
+    if (b >= 'a' && b <= 'f') return (int)(b - 'a' + 10);
+    if (b >= 'A' && b <= 'F') return (int)(b - 'A' + 10);
+    return -1;
+}
+
+// This subset consumes exactly three raw bytes and emits one byte.
+// Zero means the contextual decoder must decide. Its controls, Unicode,
+// multibyte forms and invalid triplets must stay on the general path.
+static inline uint8_t ragel_sd_percent_ascii(const uint8_t *src, int32_t n) {
+    if (n < 3 || (unsigned)(src[1] - '2') > 5) return 0;
+    int lo = sd_unhex(src[2]);
+    return lo < 0 ? 0 : (uint8_t)(((src[1] - '0') << 4) | lo);
+}
+
 static inline int32_t sd_update_tag_age(int32_t cur_age, uint8_t out_b) {
     if (out_b == '<') return 0;
     if (out_b == '>' || out_b == ' ' || out_b == '\n') return -1;

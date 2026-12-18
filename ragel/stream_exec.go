@@ -3424,12 +3424,12 @@ func (sc *Scratch) resetStats(bytesTotal int, opts StreamOptions) {
 	st.QueryPlusDecoded = false
 	st.SyntaxWindow = SyntaxWindow{}
 	if sc.statsDirtyMorph {
+		// Keep full-width counts through the callback. On reuse clear
+		// occupied 64-bucket histogram ranges without touching cold ranges.
 		for w, m := range st.RawByteMask {
-			for ; m != 0; m &= m - 1 {
-				b := uint8(w<<6 | bits.TrailingZeros64(m))
-				st.Freq[b] = 0
-				// Keep full-width counts available through the lane callback.
-				sc.rawFreq[b] = 0
+			if m != 0 {
+				clear(st.Freq[w*64 : w*64+64])
+				clear(sc.rawFreq[w*64 : w*64+64])
 			}
 		}
 		if !opts.CollectMorphology || bytesTotal == 0 {

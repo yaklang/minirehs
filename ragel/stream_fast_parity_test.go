@@ -76,6 +76,28 @@ func TestDecoderAndProductParity(t *testing.T) {
 	}
 	opts.EnableBase64Peek = true
 	opts.RoleLUT = &roles
+	// Exercise event-free raw spans, raw DFA actions on hex digits,
+	// identity on the second layer, and a late change after a stable prefix.
+	for x := 0; x < 256; x++ {
+		check(fmt.Sprintf("cookie-byte-%02x", x),
+			[]byte(fmt.Sprintf("v0%%20item%%2Fkey%02d%%%02x%%20X%%2Cnext%%20resume-tail", x, x)))
+	}
+	for _, text := range []string{
+		"%20%200%20%2F%22tag%22+0%2A%20x%20%20",
+		"%20%20%20%20", "%20%20abc+0%20雪%20x%20%20",
+		"%20%22%22%3B%20alpha%2F%2A%2A%2Fomega",
+		"%20a%2Fb0%22xyz%22%252541%20tail",
+		"%20a0%78%32%650%78%32%65", "%20a%2A%2F%252B",
+		"%20a%20b%20c%0a%0D%20", "%20%00bad%80%22%20text",
+	} {
+		check("stable-or-fallback", []byte(text))
+		check("resume-after-span", []byte(text+"resume"+text))
+	}
+	for _, n := range []int{7, 8, 9, 15, 31, 32, 63, 64, 65, 511, 512, 1079, 1080, 1081, 1336} {
+		pad := strings.Repeat("0", n)
+		check("nested-boundary", []byte("%20"+pad+"%2520abc%20resume"))
+		check("packed-prefix", []byte("%20"+pad+"%20%20雪\tword +%20"))
+	}
 	for _, suffix := range []string{"0", "0x", "0x2e0x2e", "/", "/*", "/**/", "'", "''", "\"", "\"\""} {
 		check("trigger-at-end", []byte("plain"+suffix))
 		check("trigger-before-fork", []byte("plain"+suffix+"resume%20<item\ntext>"))

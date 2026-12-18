@@ -3707,7 +3707,8 @@ finish_fast:
 }
 
 // After the first substitution the decoder must consume every ordinary
-// byte too. Advance only event-free, one-to-one spans. Leave the byte
+// byte too. Advance raw automata for every byte, including both
+// digits already consumed by an ordinary percent escape. Leave the byte
 // that would drain q1 or wake the decoded track to the ordered loop.
 static RAGEL_NOINLINE int32_t ragel_fork_prefix(
     const ragel_c_prog *p, const uint8_t *data, int32_t pos, int32_t end,
@@ -3716,14 +3717,14 @@ static RAGEL_NOINLINE int32_t ragel_fork_prefix(
 ) {
     int32_t queued = sd->q1_tail - sd->q1_head;
     int32_t room = (sd->s2_flags_checked ? RAGEL_SD_DRAIN_HIGH - 1 : RAGEL_SD_LOOKAHEAD) - queued;
-    if (room > sd->stage_cap - 4 - sd->q1_tail) room = sd->stage_cap - 4 - sd->q1_tail;
+    if (room > sd->stage_cap - 5 - sd->q1_tail) room = sd->stage_cap - 5 - sd->q1_tail;
     int32_t wake = 1024 + RAGEL_DEC_LOOKAHEAD_LAG - 1 - (sd->norm_out - st->dec_track_cursor);
     if (wake < 0) return pos;
     if (room > wake + RAGEL_SD_LOOKAHEAD - queued) room = wake + RAGEL_SD_LOOKAHEAD - queued;
     if (room <= 0) return pos;
     if (end - pos > room) end = pos + room;
 
-    const uint32_t stop = (any_sol ? BYTE_LINE : 0) | (3u << BYTE_LEAD_SHIFT);
+    const uint32_t stop = any_sol ? BYTE_LINE : 0;
     const ragel_c_prod *pr = p->prods;
     uint32_t state = (uint32_t)*ac;
     uint16_t s0 = st->prod_states[0], s1 = st->prod_states[1];
@@ -3732,6 +3733,16 @@ static RAGEL_NOINLINE int32_t ragel_fork_prefix(
         uint8_t b = data[i];
         uint32_t info = p->byte_props[b];
         if (info & (stop | p->starter_second[data[i + 1]])) break;
+        uint8_t escaped = 0;
+        if (i == sd->s0_next_idx && (info & (3u << BYTE_LEAD_SHIFT))) {
+            if (b == '%') {
+                uint8_t ascii = ragel_sd_percent_ascii(data + i, end - i);
+                if (!ascii) break;
+                escaped = ragel_lower_lut[ascii];
+            } else if (b != '0' || (data[i + 1] | 32) == 'x') {
+                break;
+            }
+        }
         uint16_t a = p->ac_trans16[(state << p->ac_alpha_shift) | (uint8_t)(info >> BYTE_AC_SHIFT)];
         if (a & 0x8000u) break;
         uint32_t x = (active_prod & 1) ? ragel_prod_next(pr, s0, b) : 0;
@@ -3741,7 +3752,24 @@ static RAGEL_NOINLINE int32_t ragel_fork_prefix(
         state = a;
         s0 = (uint16_t)x;
         s1 = (uint16_t)y;
-        ragel_sd_plain_byte(sd, norm_buf, norm_to, ragel_lower_lut[b], i);
+        if (i != sd->s0_next_idx) continue;
+        if (!escaped) {
+            // A later substitution can still place an 'x' after this zero.
+            if (b == '0') sd->q1_may_decode = 1;
+            ragel_sd_plain_byte(sd, norm_buf, norm_to, ragel_lower_lut[b], i);
+        } else {
+            ragel_sd_buffers q = ragel_sd_views(sd, norm_buf, norm_to);
+            int32_t k = sd->q1_tail++;
+            q.q1_data[k] = escaped;
+            q.q1_rf[k] = i;
+            q.q1_rt[k] = i + 3;
+            sd->s0_next_idx = i + 3;
+            sd->s0_changed = 1;
+            sd->s0_in_css_hex = 0;
+            if (sd->s0_tag_age >= 0) sd->s0_tag_age++;
+            sd->url_enc_bytes += 3;
+            sd->q1_may_decode |= ragel_sd_lead[escaped];
+        }
     }
     *ac = (int32_t)state;
     if (active_prod & 1) st->prod_states[0] = s0;
@@ -3927,7 +3955,8 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
             if (decode && dec_limit < end) end = dec_limit;
             if (decode && sd->forked) {
                 if (!st->num_runners && !active_dfa && active_prod <= 3 && end - i >= 2 &&
-                    i == sd->s0_next_idx && !ragel_sd_lead[data[i]]) {
+                    i <= sd->s0_next_idx &&
+                    (i < sd->s0_next_idx || !ragel_sd_lead[data[i]] || data[i] == '%')) {
                     i = ragel_fork_prefix(prog, data, i, end, &ac_state, active_prod, any_sol,
                                           st, sd, norm_buf, norm_raw_to);
                     if (i == scan_limit) break;
