@@ -68,6 +68,7 @@ type Program struct {
 	numParallelDFAs    int
 	dfaAutoStartMask   uint64
 	standaloneAutoMask uint64
+	standaloneEOFMask  uint64
 	cPureDFAMask       uint64
 	prodDFAs           []compiledProductDFA
 	standaloneDFAs     []compiledParallelDFA

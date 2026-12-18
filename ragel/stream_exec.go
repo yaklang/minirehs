@@ -2028,7 +2028,7 @@ func (p *Program) finalizeTrackEOF(sc *Scratch, tr *trackRuntime, trackKind Trac
 	}
 
 	// 3. Apply standalone ParallelDFA EOF effects for all DFAs entered during this track.
-	if len(p.standaloneDFAs) > 0 {
+	if tr.dfaEnteredMask&p.standaloneEOFMask != 0 {
 		for sIdx := range p.standaloneDFAs {
 			dfa := &p.standaloneDFAs[sIdx]
 			id := dfa.id

@@ -812,3 +812,45 @@ func TestMorphRoleCountBoundaries(t *testing.T) {
 		}
 	}
 }
+
+// EOF runs for a parked machine. Its callback can enter a later machine
+// on this same track, without visiting an earlier registration twice.
+func TestStandaloneEOFEntryOrder(t *testing.T) {
+	b := NewBuilder()
+	n := b.Slot("terminal visits")
+	var last DFAID
+	first := b.DefineParallelDFA("parked", false, func(d *ParallelDFABuilder) {
+		parked := d.NewState("parked")
+		d.OnByte(d.Start(), 'p', parked, EffectPark())
+		d.EOFAction(parked, func(c *ActionCtx) { c.AddSlot(n, 1); c.EnterDFA(last) })
+		d.EOFAddSlot(d.Start(), n, 100)
+	})
+	for i := 1; i < MaxParallelDFAs-1; i++ {
+		b.DefineParallelDFA(fmt.Sprintf("empty-%d", i), false, nil)
+	}
+	last = b.DefineParallelDFA("last", false, func(d *ParallelDFABuilder) {
+		d.OnEOFState(d.Start(), EffectAddSlot(n, 10), EffectRestartDFA(first))
+	})
+	b.OnMatch(b.Lit("!"), func(c *ActionCtx) { c.EnterDFA(first) })
+	p, err := b.Compile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	for _, pr := range []*Program{p, p.PureGoView()} {
+		sc := newContentScratch(t, pr)
+		for _, tc := range []struct {
+			raw  string
+			want int32
+		}{
+			{"!p" + strings.Repeat("z", 256), 11}, {"", 0}, {"!p", 11}, {"!", 100}, {"!x", 0}, {"x", 0},
+		} {
+			if _, err := pr.ScanStream([]byte(tc.raw), 0, StreamOptions{}, sc); err != nil {
+				t.Fatal(err)
+			}
+			if v := sc.Slot(n); v != tc.want {
+				t.Fatalf("%q: slot %d, want %d", tc.raw, v, tc.want)
+			}
+		}
+	}
+}

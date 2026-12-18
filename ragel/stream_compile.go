@@ -3612,6 +3612,16 @@ func (b *Builder) compileStreaming(opts ...minirehs.Option) (*Program, error) {
 
 	prodDFAs, standaloneDFAs, dfaAutoStartMask, standaloneAutoMask, dfaToStandalone, prodOfDFA, prodSlotOfDFA := compileParallelAndProductDFAs(b.parallelDFAs)
 
+	// Only registered DFA state tables with terminal actions need
+	// an EOF pass. Parked machines still participate after entry.
+	var standaloneEOFMask uint64
+	for i := range standaloneDFAs {
+		dfa := &standaloneDFAs[i]
+		if len(dfa.eofStart) != 0 {
+			standaloneEOFMask |= uint64(1) << dfa.id
+		}
+	}
+
 	subFactories := make([]func() TrackState, len(b.trackStateSpecs))
 	var subAutoStartMask, subEOFOnlyMask, deferredSketchMask uint64
 	for i, spec := range b.trackStateSpecs {
@@ -3681,6 +3691,7 @@ func (b *Builder) compileStreaming(opts ...minirehs.Option) (*Program, error) {
 		numParallelDFAs:    len(b.parallelDFAs),
 		dfaAutoStartMask:   dfaAutoStartMask,
 		standaloneAutoMask: standaloneAutoMask,
+		standaloneEOFMask:  standaloneEOFMask,
 		prodDFAs:           prodDFAs,
 		standaloneDFAs:     standaloneDFAs,
 		dfaToStandalone:    dfaToStandalone,
