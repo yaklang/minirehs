@@ -124,6 +124,10 @@ type TrackState interface {
 // state leave the ordinary sketch enabled. The method need not be called
 // for every length. Reset should forget any previous transfer. Normalized
 // and base64 sketches are unaffected.
+//
+// By default the receiver is offered fields of at most 128 bytes. To
+// accept longer fields in the same transfer buffer it can also implement
+// RegionRawSketchLimit() int. The scanner may apply a smaller bound.
 type EOFOnlyTrackState interface {
 	TrackState
 	EOFOnly() bool

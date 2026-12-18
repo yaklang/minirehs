@@ -723,7 +723,7 @@ typedef struct {
 // A deferred raw sketch is available only with the syntax lexer off.
 // Each batch copies the committed keys back to the accepting Go lane
 // before this storage can be used for a different track.
-#define RAGEL_RAW_SKETCH_KEYS 126
+#define RAGEL_RAW_SKETCH_KEYS 766
 typedef union {
     ragel_c_syntax_token tokens[RAGEL_SYNTAX_BATCH];
     uint32_t raw_keys[RAGEL_RAW_SKETCH_KEYS];

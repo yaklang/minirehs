@@ -6,7 +6,7 @@ import (
 )
 
 type testRegionKeys struct {
-	keys [maxDeferredBytes - 2]uint32
+	keys [maxWideDeferredBytes - 2]uint32
 	n    int
 }
 
@@ -25,11 +25,15 @@ func (p *testRegionKeys) DeferRegionRawSketch12(n int) []uint32 {
 	return p.keys[:p.n]
 }
 
+type testWideRegionKeys struct{ testRegionKeys }
+
+func (*testWideRegionKeys) RegionRawSketchLimit() int { return maxWideDeferredBytes }
+
 func TestDeferredRegionSketch(t *testing.T) {
 	b := NewBuilder()
 	slot := b.Slot("callbacks")
 	b.OnMatch(b.LitI("AS"), func(c *ActionCtx) { c.AddSlot(slot, 1) })
-	newReceiver := func() TrackState { return &testRegionKeys{} }
+	newReceiver := func() TrackState { return &testWideRegionKeys{} }
 	id := b.RegisterTrackState("keys", true, newReceiver)
 	other := b.RegisterTrackState("also keys", true, newReceiver)
 	p, err := b.Compile()
@@ -59,6 +63,13 @@ func TestDeferredRegionSketch(t *testing.T) {
 			inputs = append(inputs, raw)
 		}
 	}
+	for _, n := range []int{130, 255, 256, 257, 511, 512, maxWideDeferredBytes - 1, maxWideDeferredBytes, maxWideDeferredBytes + 1} {
+		for _, split := range []int{0, 1, 3, 31, 64, 127, n / 2, n - 3, n - 2, n - 1} {
+			raw := bytes.Repeat([]byte{'x'}, n)
+			copy(raw[split:], "AS")
+			inputs = append(inputs, raw)
+		}
+	}
 	for _, opt := range []StreamOptions{
 		{EnableSketch12: true, EnableInlineDecode: true, EnableBase64Peek: true, CollectMorphology: true, SkipSubMachines: 1 << other},
 		{EnableSketch12: true}, // ambiguous ownership
@@ -79,9 +90,9 @@ func TestDeferredRegionSketch(t *testing.T) {
 			if _, err := ref.ScanStream(raw, 0, opt, eager); err != nil {
 				t.Fatal(err)
 			}
-			state := sc.TrackSubState(TrackRaw, id).(*testRegionKeys)
+			state := sc.TrackSubState(TrackRaw, id).(*testWideRegionKeys)
 			n := len(raw)
-			want := opt.EnableSketch12 && opt.SkipSubMachines != 0 && n >= 7 && n <= maxDeferredBytes && i%13 != 7
+			want := opt.EnableSketch12 && opt.SkipSubMachines != 0 && n >= 7 && n <= maxWideDeferredBytes && i%13 != 7
 			got := sc.Stats
 			if (state.n != 0) != want || want && state.n != n-2 {
 				t.Fatalf("input %d size %d keys %d want transfer %t", i, n, state.n, want)
@@ -140,12 +151,12 @@ func TestRegionSketchReceiverSwitch(t *testing.T) {
 	defer r.Close()
 	for _, active := range []SubMachineID{a, z, a, z} {
 		opts := StreamOptions{EnableSketch12: true, SkipSubMachines: (1<<a | 1<<z) &^ (1 << active)}
-		for _, raw := range []string{"blue sky", "short", "green", "abcdef", "blue fields"} {
+		for _, raw := range []string{"blue sky", "short", "green", "abcdef", "blue fields", string(bytes.Repeat([]byte("x"), maxDeferredBytes+1))} {
 			visited := false
 			if err := r.Begin(0, opts, RegionLimits{}, func(_ int, input []byte, sc *Scratch) {
 				visited = true
 				state := sc.TrackSubState(TrackRaw, active).(*testRegionKeys)
-				if len(input) < 7 {
+				if len(input) < 7 || len(input) > maxDeferredBytes {
 					if state.n != 0 || sc.Stats.RawSketch12 == [12]float32{} {
 						t.Fatalf("size %d: missing eager sketch", len(input))
 					}

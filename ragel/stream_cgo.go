@@ -70,7 +70,7 @@ var (
 	_ [C.RAGEL_MAX_RUNNERS - maxRunners]byte
 	_ [unsafe.Sizeof(glushkovRunner{}) - unsafe.Sizeof(C.ragel_c_runner{})]byte
 	_ [unsafe.Sizeof(C.ragel_c_runner{}) - unsafe.Sizeof(glushkovRunner{})]byte
-	_ [C.RAGEL_RAW_SKETCH_KEYS - (maxDeferredBytes - 2)]byte
+	_ [C.RAGEL_RAW_SKETCH_KEYS - (maxWideDeferredBytes - 2)]byte
 	_ [unsafe.Sizeof(C.ragel_c_events{}) - C.RAGEL_SYNTAX_BATCH*unsafe.Sizeof(syntaxToken{})]byte
 	_ [unsafe.Offsetof(glushkovRunner{}.state) - unsafe.Offsetof(C.ragel_c_runner{}.state)]byte
 	_ [unsafe.Offsetof(C.ragel_c_runner{}.state) - unsafe.Offsetof(glushkovRunner{}.state)]byte

@@ -2534,12 +2534,15 @@ type scanLoopVars struct {
 	syntaxYield    bool
 }
 
-// Bound the key storage to one short field. Syntax can reuse RawSketch12
+// Bound the key storage to the native transfer buffer. Syntax can reuse RawSketch12
 // and owns the same native transfer buffer, so it always takes the eager path.
-const maxDeferredBytes = 128
+const (
+	maxDeferredBytes     = 128
+	maxWideDeferredBytes = 768
+)
 
 func (sc *Scratch) deferredKeys(mask uint64, n int) []uint32 {
-	if n < 5 || n > maxDeferredBytes || sc.rawTrack.lexer.limit != 0 || mask == 0 || mask&(mask-1) != 0 {
+	if n < 5 || n > maxWideDeferredBytes || sc.rawTrack.lexer.limit != 0 || mask == 0 || mask&(mask-1) != 0 {
 		return nil
 	}
 	// A lane owns the same raw substates for its lifetime. Cache only
@@ -2550,6 +2553,12 @@ func (sc *Scratch) deferredKeys(mask uint64, n int) []uint32 {
 		sc.sketchOwnerMask = mask
 	}
 	if sc.sketchOwner != nil {
+		if n > maxDeferredBytes {
+			wide, ok := sc.sketchOwner.(interface{ RegionRawSketchLimit() int })
+			if !ok || n > wide.RegionRawSketchLimit() {
+				return nil
+			}
+		}
 		if keys := sc.sketchOwner.DeferRegionRawSketch12(n); len(keys) == n-2 {
 			return keys
 		}
