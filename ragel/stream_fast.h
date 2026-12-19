@@ -24,6 +24,10 @@
 #define RAGEL_RAW_WIDTH 0
 #endif
 
+#if RAGEL_RAW_WIDTH && !defined(RAGEL_SCALAR_STATS)
+#define RAGEL_BLOCK_STATS 1
+#endif
+
 #define RAGEL_DEAD_DFA_STATE 0xFFFFU
 #define RAGEL_MAX_PRODS 64
 #define RAGEL_MAX_FLAGS 1024
@@ -295,6 +299,7 @@ typedef struct {
     uint32_t *ac_out_end;
     uint16_t *ac_plan; // Bit 15: single flag, otherwise pure bit and runner bound.
     uint32_t ac_num_states;
+    uint32_t ac16_cells;
     ragel_c_ac_out *ac_out_flat;
     uint32_t ac_out_flat_len;
 
@@ -345,6 +350,7 @@ typedef struct {
 
     // Byte-pair event masks, compressed alphabets and decoder observations.
     uint64_t plain_props[256];
+    uint64_t *plain_pairs;
     uint8_t  ac_num_classes;
     uint16_t ac_pair_cols;
     uint16_t *ac_class_pair_col;      // [ac_num_classes * ac_num_classes] (~16KB L1d) -> 2-step column ID

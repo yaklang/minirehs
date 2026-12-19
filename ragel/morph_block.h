@@ -100,8 +100,7 @@ static inline RAGEL_FORCEINLINE uint32_t ragel_observe_byte(
     return history;
 }
 
-#if RAGEL_RAW_WIDTH && !defined(RAGEL_SCALAR_STATS)
-#define RAGEL_BLOCK_STATS 1
+#ifdef RAGEL_BLOCK_STATS
 
 // The previous three bytes precede d in the same bounded scratch array.
 // Ignore their padding at the start of a stream. No load crosses either

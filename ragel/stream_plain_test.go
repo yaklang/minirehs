@@ -19,6 +19,11 @@ type productPrefixTest struct {
 // one of them. Effects can occur immediately after a full commit block.
 func newProductPrefixTest(t testing.TB) *productPrefixTest {
 	t.Helper()
+	return productPrefixMachine(t, false)
+}
+
+func productPrefixMachine(t testing.TB, large bool) *productPrefixTest {
+	t.Helper()
 	b := NewBuilder()
 	count, events := b.Slot("count"), b.Slot("events")
 	last := b.Reg("last")
@@ -59,6 +64,12 @@ func newProductPrefixTest(t testing.TB) *productPrefixTest {
 	b.OnMatch(b.Lit("archer"), func(c *ActionCtx) { c.AddSlot(events, 7) })
 	b.OnMatch(b.Lit("orchard"), func(c *ActionCtx) { c.AddSlot(events, 11) })
 	chain := b.Chain("sequence", 0, b.Lit("begin"), b.Lit("end"))
+	if large {
+		// Use distinct paths for all 256 input bytes to fill a large matrix.
+		for j := 0; j <= 255; j++ {
+			b.RuleFlag(run, b.Lit(string(bytes.Repeat([]byte{byte(j)}, 52))))
+		}
+	}
 	p, err := b.Compile()
 	if err != nil {
 		t.Fatal(err)
@@ -567,6 +578,33 @@ func TestQueuedUTF8Lookahead(t *testing.T) {
 							t.Fatalf("part=%q pad=%d cut=%d: mismatched interval at %d", part, pos+k, cut, j)
 						}
 					}
+				}
+			}
+		}
+	}
+}
+
+// Exercise a compiled pair plan with two, one and zero live products.
+// Use a one-byte offset to put events on both sides of a pair. Check
+// the next pair's first byte even at the final admissible boundary.
+func TestProductPairLargeAlphabet(t *testing.T) {
+	x := productPrefixMachine(t, true)
+	ac := &x.stream.machines[0].ac
+	if ac.use32 || len(ac.trans16) < 1<<21 {
+		t.Fatalf("expected a large 16-bit machine, got %d by %d", ac.numStates, ac.stride)
+	}
+	for _, pre := range []string{"zz", "zx", "zy", "xy"} {
+		for _, padding := range []int{20, 21, 568, 569} {
+			head := append([]byte(pre), bytes.Repeat([]byte("a"), padding)...)
+			for _, v := range []string{
+				"marcher", "marcvz", "AS%41S", "a\r\ntitle", "pABend",
+				"\x00\xf0\x80\x80\x80", "\xe5\x98\x8a", " +0x2e", "'\"\"''", "%2541+S",
+				"/*begin*/xyzend", string(bytes.Repeat([]byte{0xd8}, 53)),
+			} {
+				data := append(head, v...)
+				data = append(data, " begin AS end !text"...)
+				for _, opt := range x.modes {
+					x.check(t, data, 0, opt)
 				}
 			}
 		}

@@ -211,6 +211,7 @@ void ragel_c_prog_free(ragel_c_prog *p) {
         free(p->s_dfas[i].effects);
     }
     free(p->ac_class_pair_col);
+    free(p->plain_pairs);
     free(p->ac_hot2);
     free(p);
 }
@@ -237,6 +238,7 @@ int ragel_c_prog_set_ac16(ragel_c_prog *p, uint16_t stride, const uint8_t *alpha
     p->ac_stride = stride;
     memcpy(p->ac_alpha_map, alpha_map, 256);
     p->ac_trans16 = cp;
+    p->ac16_cells = trans_len;
 #if RAGEL_RAW_WIDTH
     raw_compile_pairs(p);
     for (uint32_t x = 0; x < 128; ++x) {
@@ -742,6 +744,65 @@ static void ragel_compile_plain(ragel_c_prog *p) {
     }
 }
 
+#ifdef RAGEL_BLOCK_STATS
+// Keep the two potential events separate. Line and decoder leads can
+// be disabled independently, and short quote handling has its own gate.
+enum {
+    ADJ_P0 = 16, ADJ_EVENT = 26, ADJ_X = 32, ADJ_Y = 40, ADJ_P1 = 48,
+    ADJ_COLUMN_MASK = 1023
+};
+static const uint32_t ragel_adj_seen = (1u << PAIR_SPACE) | (1u << PAIR_PLUS);
+static inline uint32_t ragel_adj_events(uint32_t flags) {
+    return ((!!(flags & PAIR_START)) |
+            ((!!(flags & PAIR_LINE)) << 1) |
+            ((!!(flags & (PAIR_HEX | PAIR_COMMENT | PAIR_BRACE | PAIR_OTHER))) << 2) |
+            ((!!(flags & (PAIR_DQUOTE | PAIR_SQUOTE))) << 3)) << ADJ_EVENT;
+}
+
+static unsigned ragel_adj_column(const ragel_c_prod *pr, uint8_t x, uint8_t y) {
+    if (!pr->trans2) return 0;
+    if (pr->alpha_shift > 5 || (pr->alpha_map[x] | pr->alpha_map[y]) >= (1u << pr->alpha_shift))
+        return ADJ_COLUMN_MASK + 1;
+    unsigned col = ((unsigned)pr->alpha_map[x] << pr->alpha_shift) | pr->alpha_map[y];
+    return pr->pair_index ? pr->pair_index[col] : col;
+}
+
+// A large 16-bit AC can share one read-only pair plan across all lanes.
+// Limit its 512 KiB cost to 1/8 of the transition matrix. Never store
+// dynamic state or rule outputs. The low 15 bits are a prediction only.
+static void ragel_compile_adjacent(ragel_c_prog *p) {
+    // The predictor uses only the low byte of a root state. At this
+    // size even the widest alphabet has more than 256 complete rows.
+    if (p->plain_pairs || p->ac16_cells < (1u << 21)) return;
+    uint64_t *table = malloc(65536 * sizeof(*table));
+    if (!table) return;
+    for (uint32_t i = 0; i < 65536; i++) {
+        uint16_t word = (uint16_t)i;
+        const uint8_t *in = (const uint8_t *)&word;
+        uint64_t x = p->plain_props[in[0]], y = p->plain_props[in[1]];
+        unsigned a = (uint8_t)(x >> PAIR_AC), b = (uint8_t)(y >> PAIR_AC);
+        unsigned root = (uint8_t)(x >> PAIR_ROOT);
+        unsigned next = p->ac_trans16[root * p->ac_stride + b] & 0x7fffu;
+        uint64_t u = ragel_adj_column(&p->prods[0], in[0], in[1]);
+        uint64_t v = ragel_adj_column(&p->prods[1], in[0], in[1]);
+        if ((u | v) > ADJ_COLUMN_MASK) {
+            free(table);
+            return;
+        }
+        table[i] = next | ((x | y) & ragel_adj_seen) |
+                   (u << ADJ_P0) | (v << ADJ_P1) | ((uint64_t)a << ADJ_X) | ((uint64_t)b << ADJ_Y) |
+                   ragel_adj_events((uint32_t)(x & (y >> 16)));
+    }
+    p->plain_pairs = table;
+}
+
+static inline uint16_t ragel_adj_key(const uint8_t *data) {
+    uint16_t word;
+    memcpy(&word, data, sizeof(word));
+    return word;
+}
+#endif
+
 void ragel_c_prog_finalize(ragel_c_prog *p) {
     if (!p) return;
     // Tries are installed before the standalone tables. Keep the Go
@@ -800,6 +861,9 @@ void ragel_c_prog_finalize(ragel_c_prog *p) {
     if (p->ac_use32 || !p->ac_trans16) return;
 
     ragel_compile_plain(p);
+#ifdef RAGEL_BLOCK_STATS
+    ragel_compile_adjacent(p);
+#endif
     // Product loops keep the intermediate state and need no compressed
     // pair matrix. Only build one when all AC-only transitions fit.
     if (p->ac_num_states == 0 || p->ac_num_states > 96u) return;
@@ -3875,10 +3939,10 @@ static inline uint16_t ragel_product_pair(const ragel_c_prod *pr, uint16_t state
 // Specialize for zero, one or two active products. The caller
 // leaves one lookahead byte after end. A pair is committed only if both
 // AC steps, both product steps and both event tests permit it.
-static inline RAGEL_FORCEINLINE int32_t ragel_plain_products(
+static inline RAGEL_FORCEINLINE int32_t ragel_step_products(
     const ragel_c_prog *restrict p, const uint8_t *restrict data, int32_t pos, int32_t end,
     int32_t *restrict ac, unsigned active, uint8_t any_sol,
-    ragel_c_scan_state *restrict st, ragel_c_sd_state *restrict sd, int decode, ragel_flag_sink sink
+    ragel_c_scan_state *restrict st, ragel_c_sd_state *restrict sd, int decode, ragel_flag_sink sink, const uint64_t *pairs
 ) {
     const uint64_t *keys = p->plain_props;
     const uint16_t *ac16 = p->ac_trans16;
@@ -3891,6 +3955,9 @@ static inline RAGEL_FORCEINLINE int32_t ragel_plain_products(
     unsigned watch = PAIR_START | (any_sol ? PAIR_LINE : 0) | (decode ? PAIR_DECODE : 0);
     if (st->dec_limit >= RAGEL_SD_QUOTE_LIMIT) watch &= ~(PAIR_DQUOTE | PAIR_SQUOTE);
 
+    const unsigned events = ragel_adj_events(watch);
+    const unsigned qa = pr0->pair_index ? 8 : 2 * sh0;
+    const unsigned qb = pr1->pair_index ? 8 : 2 * sh1;
     int32_t i = pos;
     while (i < end) {
         // Speculate from the previous two bytes, then compare the
@@ -3899,27 +3966,42 @@ static inline RAGEL_FORCEINLINE int32_t ragel_plain_products(
         // lookup if the states still differ. No action has fired yet.
         uint32_t predicted = state;
         while (end - i >= 2) {
-            uint64_t x = keys[data[i]], y = keys[data[i + 1]], z = keys[data[i + 2]];
-            unsigned event = (unsigned)((x & (y >> 16)) | (y & (z >> 16))) & watch;
-            uint16_t mid = ac16[(predicted * stride) + (uint8_t)(x >> PAIR_AC)];
-            // Keep both output bits until the prediction and every
-            // product have been validated. Only then may a flag fire.
-            uint16_t next = ac16[((uint32_t)(mid & 0x7fffu) * stride) + (uint8_t)(y >> PAIR_AC)];
             uint16_t a = 0, b = 0;
-            if (active & 1u) {
-                unsigned col = ((unsigned)(uint8_t)(x >> PAIR_P0) << sh0) | (uint8_t)(y >> PAIR_P0);
-                a = ragel_product_pair(pr0, s0, col);
+            unsigned cx, cy, event;
+            uint64_t item;
+            if (pairs) {
+                // Check x/y and y/lookahead before committing either byte.
+                // Only x/y contributes state, product columns or seen bits.
+                item = pairs[ragel_adj_key(data + i)];
+                event = (unsigned)(item | pairs[ragel_adj_key(data + i + 1)]) & events;
+                cx = (uint8_t)(item >> ADJ_X);
+                cy = (uint8_t)(item >> ADJ_Y);
+                if (active & 1u) a = pr0->trans2[((unsigned)s0 << qa) | ((item >> ADJ_P0) & ADJ_COLUMN_MASK)];
+                if (active & 2u) b = pr1->trans2[((unsigned)s1 << qb) | ((item >> ADJ_P1) & ADJ_COLUMN_MASK)];
+            } else {
+                uint64_t x = keys[data[i]], y = keys[data[i + 1]], z = keys[data[i + 2]];
+                event = (unsigned)((x & (y >> 16)) | (y & (z >> 16))) & watch;
+                cx = (uint8_t)(x >> PAIR_AC);
+                cy = (uint8_t)(y >> PAIR_AC);
+                if (active & 1u) {
+                    unsigned col = ((unsigned)(uint8_t)(x >> PAIR_P0) << sh0) | (uint8_t)(y >> PAIR_P0);
+                    a = ragel_product_pair(pr0, s0, col);
+                }
+                if (active & 2u) {
+                    unsigned col = ((unsigned)(uint8_t)(x >> PAIR_P1) << sh1) | (uint8_t)(y >> PAIR_P1);
+                    b = ragel_product_pair(pr1, s1, col);
+                }
+                unsigned root = (unsigned)(x >> PAIR_ROOT);
+                item = ((x | y) & ragel_adj_seen) | (ac16[root * stride + cy] & 0x7fffu);
             }
-            if (active & 2u) {
-                unsigned col = ((unsigned)(uint8_t)(x >> PAIR_P1) << sh1) | (uint8_t)(y >> PAIR_P1);
-                b = ragel_product_pair(pr1, s1, col);
-            }
+            uint16_t mid = ac16[predicted * stride + cx];
+            uint16_t next = ac16[(mid & 0x7fffu) * stride + cy];
             if (RAGEL_UNLIKELY(event | ((a | b) & 0x8000u))) break;
-            uint16_t actual = ac16[(state * stride) + (uint8_t)(x >> PAIR_AC)];
+            uint16_t actual = ac16[(state * stride) + cx];
             if (RAGEL_UNLIKELY(actual != mid)) {
                 mid = actual;
                 if (mid & 0x8000u) break;
-                next = ac16[(uint32_t)mid * stride + (uint8_t)(y >> PAIR_AC)];
+                next = ac16[(uint32_t)mid * stride + cy];
             }
             if (RAGEL_UNLIKELY((mid | next) & 0x8000u)) {
                 // Two outputs must both go through ordered dispatch.
@@ -3929,11 +4011,10 @@ static inline RAGEL_FORCEINLINE int32_t ragel_plain_products(
                 next &= 0x7fffu;
             }
             state = next;
-            unsigned root = (uint32_t)(x >> PAIR_ROOT);
-            predicted = ac16[(root * stride) + (uint8_t)(y >> PAIR_AC)] & 0x7fffu;
+            predicted = item & 0x7fffu;
             s0 = a;
             s1 = b;
-            seen |= x | y;
+            seen |= item;
             i += 2;
         }
         if (i == end) break;
@@ -3963,6 +4044,28 @@ static inline RAGEL_FORCEINLINE int32_t ragel_plain_products(
     if (active & 2u) st->prod_states[1] = s1;
     *ac = (int32_t)state;
     return i;
+}
+
+// Share the unplanned loop across product combinations. An absent
+// plan (including a failed allocation) uses the same exact transitions.
+static RAGEL_NOINLINE int32_t ragel_fallback_products(
+    const ragel_c_prog *restrict p, const uint8_t *restrict data, int32_t pos, int32_t end,
+    int32_t *restrict ac, unsigned active, uint8_t any_sol,
+    ragel_c_scan_state *restrict st, ragel_c_sd_state *restrict sd, int decode, ragel_flag_sink sink
+) {
+    return ragel_step_products(p, data, pos, end, ac, active, any_sol, st, sd, decode, sink, NULL);
+}
+
+static inline RAGEL_FORCEINLINE int32_t ragel_plain_products(
+    const ragel_c_prog *restrict p, const uint8_t *restrict data, int32_t pos, int32_t end,
+    int32_t *restrict ac, unsigned active, uint8_t any_sol,
+    ragel_c_scan_state *restrict st, ragel_c_sd_state *restrict sd, int decode, ragel_flag_sink sink
+) {
+    if (p->plain_pairs) {
+        return ragel_step_products(p, data, pos, end, ac, active, any_sol, st, sd,
+                                   decode, sink, p->plain_pairs);
+    }
+    return ragel_fallback_products(p, data, pos, end, ac, active, any_sol, st, sd, decode, sink);
 }
 
 static RAGEL_NOINLINE int32_t ragel_plain_ac_prefix(
