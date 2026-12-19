@@ -1228,9 +1228,8 @@ static inline void sd_store_counters(ragel_c_sd_state *sd, const sd_counters *c)
 // ASCII letters before enqueueing them. A literal on either queue can
 // therefore be copied unchanged. New substitutions still fold their own
 // output, and advancing a literal still updates the current tag age.
-static inline int sd_queued_literal(const uint8_t *data, int32_t h, int32_t tail) {
+static int sd_queued_lead(const uint8_t *data, int32_t h, int32_t tail) {
     uint8_t b = data[h];
-    if (!ragel_sd_lead[b]) return 1;
     // Both queues keep the full lookahead (or have reached EOF).
     // Check all required continuation bytes on this layer only.
     if (b >= 128) return !sd_has_utf8_evasion_at(data + h, 0, tail - h);
@@ -1243,14 +1242,28 @@ static inline int sd_queued_literal(const uint8_t *data, int32_t h, int32_t tail
             if (available > SD_SCHEME_LOOKAHEAD) available = SD_SCHEME_LOOKAHEAD;
             return !memchr(data + h, ':', (size_t)available);
         }
-        case '0': return (next | 32) != 'x';
         case '/': return next != '*';
         case '*': return next != '/';
         case '\'': case '"': return b != next;
         case '$': return next != '{';
-        case '<': return (unsigned)((next | 32) - 'x') > 2;
+        case '<':
+            return (unsigned)((next | 32) - 'x') > 2 || tail - h < 3 || data[h + 2] != '>';
+        case '0': case '%': case '&':
+            // These three leads depend only on this queue's suffix.
+            // Recheck the emitted byte on the next layer with its new neighbors.
+            return !sd_has_escape_trigger_at(data + h, 0, tail - h);
+        case '\\':
+            // Only the raw pass unescapes a backslash before a slash or quote.
+            // A later layer can still join a split JSON token.
+            return next == '/' || (next == '"' && (tail - h < 6 || data[h + 2] != ','));
         default: return 0;
     }
+}
+
+static inline RAGEL_FORCEINLINE int sd_queued_literal(const uint8_t *data, int32_t h, int32_t tail) {
+    uint8_t b = data[h];
+    if (!ragel_sd_lead[b]) return 1;
+    return sd_queued_lead(data, h, tail);
 }
 
 #if RAGEL_RAW_WIDTH == 16
@@ -1573,12 +1586,6 @@ static inline int32_t sd_stable_prefix(const uint8_t *data, int32_t n) {
         // in the normal decoder to keep the exact age and trail.
         if (b == '<' && tag == n) tag = i;
         if (sd_queued_literal(data, i, n)) continue;
-        // The entire queue is visible at EOF. An incomplete triplet
-        // or an invalid escape is literal on this layer. A later change
-        // still sends this prefix to the following queue, with its map.
-        if (b == '%' && !sd_has_escape_trigger_at(data, i, n)) continue;
-        if (b == '&' && !ragel_sd_has_amp_entity(data, i, n)) continue;
-        if (b == '<' && (n - i < 3 || data[i+2] != '>')) continue;
         return i < tag ? i : tag;
     }
     return n;

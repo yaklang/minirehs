@@ -456,13 +456,18 @@ func TestPercentByteBoundaries(t *testing.T) {
 // case, since replacing the suffix can complete an earlier escape.
 func TestStableQueueIncompleteLead(t *testing.T) {
 	x := newProductPrefixTest(t)
-	for _, pad := range []int{0, 8, 12, 13, 14, 30, 63, 1005} {
+	for _, pad := range []int{0, 8, 12, 13, 14, 30, 63, 1005, 1078, 1334, 2157} {
 		for _, suffix := range []string{
 			"%", "%0", "%Z", "%u", "%Aq", "%20%25", "%%34%31", "%25%2534%2531",
 			"%25u00%2534%2531", "%25%25u0025%2520", "%25bG%25QF", "%25%25%2531",
 			"%e5%ad%97", "%C4%8A", "%C4%258D", "%ef%bc%8E", "%e2%80%8e",
 			"%e2%80%258e", "%25%2543%2534%2580", "%25%2525%25", "%3C%25q%255C",
 			"0x4142", "0x2e0x2E", "%30x2e0x2e",
+			// A later substitution can complete an otherwise literal
+			// entity, compound hex sequence, tag or JSON join.
+			"%26q=a%26v=b", "%26amp;", "%26%2561mp;", "%26%2523x41;",
+			"%30x2e0%25782e", "%3Cx%253E", "%5C%2F", "%5C%22part",
+			"a%5C%22,%5C%22b%5C%22,%5C%22c", "%255C%252F%255C%2522",
 		} {
 			start := "%41" + string(bytes.Repeat([]byte("t"), pad))
 			raw := []byte(start + suffix + " tail")
