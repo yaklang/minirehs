@@ -970,3 +970,114 @@ func TestAnchoredPrefixLookahead(t *testing.T) {
 		}
 	}
 }
+
+// A silent product span can still contain AC flag writes. Compare flags at
+// callbacks as well as EOF: a later write must not hide an early publication.
+func TestFlagPrefixAndDecodeOrder(t *testing.T) {
+	b := NewBuilder()
+	exact, guarded, suffix := b.Flag("exact"), b.Flag("guarded"), b.Flag("suffix")
+	for i := 3; i < MaxFlags-1; i++ {
+		b.Flag(fmt.Sprint(i))
+	}
+	mark := b.Flag("mark")
+	hits, seen := b.Slot("hits"), b.Slot("seen")
+	b.RuleFlag(mark, b.AnyLitI("%41", "word", "xword", "%2f", "%3c", "%3e"))
+	b.RuleFlag(exact, b.Lit("Mark"))
+	b.RuleFlag(guarded, b.GuardFlagClear(mark, b.LitI("next")))
+	b.RuleFlag(suffix, b.LitI("word!"))
+	b.GateToggle(CtxMarkdownFence, b.Lit("~~~"))
+	b.OnMatch(b.Lit("check"), func(c *ActionCtx) {
+		if c.HasFlag(mark) {
+			c.AddSlot(seen, 1)
+		}
+		c.ClearFlag(mark)
+	})
+	// Co-prime lengths exceed a single product's capacity. Both paths
+	// keep advancing through the literal matches and fire together at '!'.
+	for _, period := range []int{23, 29} {
+		b.DefineParallelDFA(fmt.Sprint("ring", period), true, func(d *ParallelDFABuilder) {
+			cur := d.Start()
+			for j := 1; j <= period; j++ {
+				next := d.Start()
+				if j < period {
+					next = d.NewState("")
+				}
+				d.OnByte(cur, '!', next, EffectAddSlot(hits, int32(j)))
+				d.OnDefault(cur, next)
+				cur = next
+			}
+		})
+	}
+	p, err := b.Compile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	if len(p.prodDFAs) != 2 {
+		t.Fatalf("products=%d", len(p.prodDFAs))
+	}
+	other := p.PureGoView()
+	got, err := p.NewScratch()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer got.Close()
+	want, err := other.NewScratch()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer want.Close()
+	var roles [256]uint8
+	for i := range roles {
+		roles[i] = uint8(i % 6)
+	}
+	opt := StreamOptions{CollectMorphology: true, RoleLUT: &roles, EnableInlineDecode: true, EnableSyntaxWindow: true,
+		EnableSketch12: true, EnableBase64Peek: true, EnableWindowEntropy: true}
+	for _, lead := range []int{0, 1, 7, 16, 31, 127, 253, 254, 255, 256, 257, 1021, 1336} {
+		for _, value := range []string{
+			"next-check-%41next-check-MARK-Word!",
+			"%41%41%2F%3cAB%3e+Before-check%41check-Mark",
+			"%20~~~WORD-next-check~~~%41next-!xWORD!",
+			"check~~~WORD!~~~next-mark-check",
+			"%25%34%31%41%253cx%253E%20abc%2",
+			"%20%20\\41bbXYZ0x43%3czzz%2F%3e+check",
+			"checkxxxx",
+		} {
+			raw := []byte("%20" + strings.Repeat("z", lead) + value + "1234567890123456789")
+			for _, limit := range []int{lead + 5, len(raw)} {
+				opt.MaxDecodeBytes = limit
+				a, e := p.ScanStream(raw, 0, opt, got)
+				if e != nil {
+					t.Fatal(e)
+				}
+				refCtx, e := other.ScanStream(raw, 0, opt, want)
+				if e != nil {
+					t.Fatal(e)
+				}
+				if a != refCtx || got.Stats != want.Stats || !bytes.Equal(got.NormBytes(), want.NormBytes()) {
+					t.Fatalf("scan at %d limit %d: %q", lead, limit, value)
+				}
+				for _, tr := range []TrackKind{TrackRaw, TrackDecoded} {
+					if tr == TrackDecoded && !want.Stats.HasDecoded {
+						continue
+					}
+					if got.TrackSlot(tr, hits) != want.TrackSlot(tr, hits) || got.TrackSlot(tr, seen) != want.TrackSlot(tr, seen) {
+						t.Fatalf("track %d callback or product at %d limit %d: %q", tr, lead, limit, value)
+					}
+					for _, f := range []FlagID{mark, exact, guarded, suffix} {
+						if got.TrackHasFlag(tr, f) != want.TrackHasFlag(tr, f) || got.TrackHasUnfencedFlag(tr, f) != want.TrackHasUnfencedFlag(tr, f) {
+							t.Fatalf("track %d flag %d at %d limit %d: %q", tr, f, lead, limit, value)
+						}
+					}
+				}
+				for j := range got.NormBytes() {
+					r, t1 := got.NormRawRange(j, j+1)
+					u, v := want.NormRawRange(j, j+1)
+					if r != u || t1 != v {
+						t.Fatalf("map at %d limit %d index %d", lead, limit, j)
+					}
+				}
+			}
+		}
+	}
+}

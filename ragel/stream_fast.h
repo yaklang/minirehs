@@ -291,7 +291,7 @@ typedef struct {
     uint32_t *ac_trans32;
     uint32_t *ac_out_start;
     uint32_t *ac_out_end;
-    uint8_t  *ac_plan; // low bit: pure, remaining bits: saturated runner bound
+    uint16_t *ac_plan; // Bit 15: single flag, otherwise pure bit and runner bound.
     uint32_t ac_num_states;
     ragel_c_ac_out *ac_out_flat;
     uint32_t ac_out_flat_len;
