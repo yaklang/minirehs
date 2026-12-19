@@ -1795,20 +1795,63 @@ static inline void ragel_add_counter(int32_t *dst, int32_t delta) {
     memcpy(dst, &sum, sizeof(sum));
 }
 
+// The packed arena mirrors trackRuntime.init. Only a guard or a committed
+// binding needs the chain counters. Keep the individual histories and
+// counters out of the byte loop and its calls into the action dispatcher.
+static inline size_t ragel_chain_count_offset(const ragel_c_prog *prog) {
+    size_t hist = (size_t)prog->total_step_slots * RAGEL_STEP_HIST_SLOTS;
+    return 3 * hist + 4 * (size_t)prog->num_chains;
+}
+
 static RAGEL_NOINLINE void ragel_apply_pure_binds(
-    const ragel_c_prog *prog, const uint8_t *data, int32_t n,
+    const ragel_c_prog *prog, const uint8_t *data,
     uint32_t bind_start, uint32_t bind_end,
     int32_t m_from, int32_t m_to,
-    ragel_c_scan_state *st,
-    uint64_t *flags16, uint64_t *unf_flags16,
-    int32_t *slots128, int32_t *regs128,
-    uint16_t *cat_hits16, uint16_t *bigram256,
-    int32_t *step_last_to, int32_t *step_unfenced_to, int32_t *step_unf_start,
-    uint8_t *max_step_reached, uint8_t *max_unfenced_step,
-    int32_t *last_hit_end, int32_t *last_unfenced_end,
-    uint16_t *chain_hits, uint16_t *unfenced_hits, uint16_t *fenced_hits,
-    int32_t *unfenced_span_from, int32_t *unfenced_span_to, ragel_c_positions *positions
+    ragel_c_scan_state *st, ragel_c_track_fixed *tf, int32_t *chain_arena
 ) {
+    const int32_t n = st->n;
+    ragel_c_positions *positions = &tf->positions;
+    uint64_t *restrict flags16 = tf->flags;
+    uint64_t *restrict unf_flags16 = tf->unf_flags;
+    int32_t *restrict slots128 = tf->slots;
+    int32_t *restrict regs128 = tf->regs;
+    uint16_t *restrict cat_hits16 = tf->cat_hits;
+    uint16_t *restrict bigram256 = &tf->bigram[0][0];
+
+    int32_t *restrict step_last_to = NULL;
+    int32_t *restrict step_unfenced_to = NULL;
+    int32_t *restrict step_unf_start = NULL;
+    int32_t *restrict last_hit_end = NULL;
+    int32_t *restrict last_unfenced_end = NULL;
+    int32_t *restrict unfenced_span_from = NULL;
+    int32_t *restrict unfenced_span_to = NULL;
+    uint16_t *restrict chain_hits = NULL;
+    uint16_t *restrict unfenced_hits = NULL;
+    uint16_t *restrict fenced_hits = NULL;
+    uint8_t *restrict max_step_reached = NULL;
+    uint8_t *restrict max_unfenced_step = NULL;
+
+    if (prog->num_chains > 0 && chain_arena != NULL) {
+        size_t n_hist = (size_t)prog->total_step_slots * RAGEL_STEP_HIST_SLOTS;
+        size_t nc = (size_t)prog->num_chains;
+        size_t i32_words = ragel_chain_count_offset(prog);
+        size_t u16_words = (3 * nc + 1) >> 1;
+        uint16_t *chain_u16 = (uint16_t *)(chain_arena + i32_words);
+        uint8_t *chain_u8 = (uint8_t *)(chain_arena + i32_words + u16_words);
+        step_last_to = chain_arena;
+        step_unfenced_to = chain_arena + n_hist;
+        step_unf_start = chain_arena + 2 * n_hist;
+        last_hit_end = chain_arena + 3 * n_hist;
+        last_unfenced_end = last_hit_end + nc;
+        unfenced_span_from = last_hit_end + 2 * nc;
+        unfenced_span_to = last_hit_end + 3 * nc;
+        chain_hits = chain_u16;
+        unfenced_hits = chain_u16 + nc;
+        fenced_hits = chain_u16 + 2 * nc;
+        max_step_reached = chain_u8;
+        max_unfenced_step = chain_u8 + nc;
+    }
+
     for (uint32_t bi = bind_start; bi < bind_end; bi++) {
         const ragel_c_pure_bind *pb = &prog->pure_binds[bi];
         if (pb->has_action && !pb->capture_end) continue;
@@ -1994,19 +2037,14 @@ static RAGEL_NOINLINE void ragel_apply_pure_binds(
 }
 
 static RAGEL_NOINLINE void ragel_ac_commit(
-    const ragel_c_prog *prog, const uint8_t *data, int32_t i, int32_t n, int32_t ac_state,
-    ragel_c_scan_state *st,
-    ragel_c_runner *runners,
-    uint64_t *flags16, uint64_t *unf_flags16,
-    int32_t *slots128, int32_t *regs128,
-    uint64_t *pend_suffix_flags, uint64_t *pend_suffix_unf,
-    uint16_t *cat_hits16, uint16_t *bigram256,
-    int32_t *step_last_to, int32_t *step_unfenced_to, int32_t *step_unf_start,
-    uint8_t *max_step_reached, uint8_t *max_unfenced_step,
-    int32_t *last_hit_end, int32_t *last_unfenced_end,
-    uint16_t *chain_hits, uint16_t *unfenced_hits, uint16_t *fenced_hits,
-    int32_t *unfenced_span_from, int32_t *unfenced_span_to, ragel_c_positions *positions
+    const ragel_c_prog *prog, const uint8_t *data, int32_t i, int32_t ac_state,
+    ragel_c_scan_state *st, ragel_c_track_fixed *tf, int32_t *chain_arena
 ) {
+    const int32_t n = st->n;
+    ragel_c_runner *runners = st->runners;
+    uint64_t *pend_suffix_flags = tf->pend_suffix_flags;
+    uint64_t *pend_suffix_unf = tf->pend_suffix_unf;
+
     uint32_t os = prog->ac_out_start[ac_state];
     uint32_t oe = prog->ac_out_end[ac_state];
     uint8_t post_zw = 0;
@@ -2049,30 +2087,14 @@ static RAGEL_NOINLINE void ragel_ac_commit(
             }
             if (acc) {
                 ragel_apply_pure_binds(
-                    prog, data, n, gp->bind_start, gp->bind_end, m_from, i + 1, st,
-                    flags16, unf_flags16, slots128, regs128,
-                    cat_hits16, bigram256,
-                    step_last_to, step_unfenced_to, step_unf_start,
-                    max_step_reached, max_unfenced_step,
-                    last_hit_end, last_unfenced_end,
-                    chain_hits, unfenced_hits, fenced_hits,
-                    unfenced_span_from, unfenced_span_to, positions
-                );
+                    prog, data, gp->bind_start, gp->bind_end, m_from, i + 1, st, tf, chain_arena);
             } else if (ent->can_continue) {
                 ragel_spawn_runner(runners, &st->num_runners, ent->g_idx, ent->nword, m_from, iw);
             }
             continue;
         }
         ragel_apply_pure_binds(
-            prog, data, n, ent->bind_start, ent->bind_end, m_from, i + 1, st,
-            flags16, unf_flags16, slots128, regs128,
-            cat_hits16, bigram256,
-            step_last_to, step_unfenced_to, step_unf_start,
-            max_step_reached, max_unfenced_step,
-            last_hit_end, last_unfenced_end,
-            chain_hits, unfenced_hits, fenced_hits,
-            unfenced_span_from, unfenced_span_to, positions
-        );
+            prog, data, ent->bind_start, ent->bind_end, m_from, i + 1, st, tf, chain_arena);
     }
 }
 
@@ -4360,55 +4382,10 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
 ) {
     ragel_c_scan_state *restrict st = &cgo->st;
     ragel_c_sd_state *restrict sd = &cgo->sd;
-    ragel_c_runner *restrict runners = st->runners;
-
-    uint64_t *restrict flags16 = tf->flags;
-    uint64_t *restrict unf_flags16 = tf->unf_flags;
-    uint64_t *restrict pend_exact_flags = tf->pend_exact_flags;
-    uint64_t *restrict pend_exact_unf = tf->pend_exact_unf;
-    uint64_t *restrict pend_suffix_flags = tf->pend_suffix_flags;
-    uint64_t *restrict pend_suffix_unf = tf->pend_suffix_unf;
-    int32_t *restrict slots128 = tf->slots;
-    int32_t *restrict regs128 = tf->regs;
-    uint16_t *restrict cat_hits16 = tf->cat_hits;
-    uint16_t *restrict bigram256 = &tf->bigram[0][0];
+    ragel_c_runner *runners = st->runners;
 
     uint32_t *restrict freq256 = (sf != NULL) ? sf->freq256 : NULL;
     uint8_t *restrict win24_freq256 = (sf != NULL) ? sf->win24_freq256 : NULL;
-    int32_t *restrict step_last_to = NULL;
-    int32_t *restrict step_unfenced_to = NULL;
-    int32_t *restrict step_unf_start = NULL;
-    int32_t *restrict last_hit_end = NULL;
-    int32_t *restrict last_unfenced_end = NULL;
-    int32_t *restrict unfenced_span_from = NULL;
-    int32_t *restrict unfenced_span_to = NULL;
-    uint16_t *restrict chain_hits = NULL;
-    uint16_t *restrict unfenced_hits = NULL;
-    uint16_t *restrict fenced_hits = NULL;
-    uint8_t *restrict max_step_reached = NULL;
-    uint8_t *restrict max_unfenced_step = NULL;
-
-    if (prog->num_chains > 0 && chain_arena != NULL) {
-        size_t n_hist = (size_t)prog->total_step_slots * RAGEL_STEP_HIST_SLOTS;
-        size_t nc = (size_t)prog->num_chains;
-        size_t i32_words = 3 * n_hist + 4 * nc;
-        size_t u16_words = (3 * nc + 1) >> 1;
-        uint16_t *chain_u16 = (uint16_t *)(chain_arena + i32_words);
-        uint8_t *chain_u8 = (uint8_t *)(chain_arena + i32_words + u16_words);
-        step_last_to = chain_arena;
-        step_unfenced_to = chain_arena + n_hist;
-        step_unf_start = chain_arena + 2 * n_hist;
-        last_hit_end = chain_arena + 3 * n_hist;
-        last_unfenced_end = last_hit_end + nc;
-        unfenced_span_from = last_hit_end + 2 * nc;
-        unfenced_span_to = last_hit_end + 3 * nc;
-        chain_hits = chain_u16;
-        unfenced_hits = chain_u16 + nc;
-        fenced_hits = chain_u16 + 2 * nc;
-        max_step_reached = chain_u8;
-        max_unfenced_step = chain_u8 + nc;
-    }
-
     int32_t *restrict norm_raw_from = norm_span;
     int32_t *restrict norm_raw_to = (norm_span != NULL) ? (norm_span + sd->norm_stride) : NULL;
 
@@ -4525,7 +4502,7 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
                 if (!st->num_runners && !active_dfa && active_prod <= 3 && end - i >= 2 &&
                     i <= sd->s0_next_idx) {
                     i = ragel_fork_prefix(prog, data, i, end, &ac_state, &active_prod, any_sol,
-                                          st, sd, norm_buf, norm_raw_from, norm_raw_to, (ragel_flag_sink){flags16, unf_flags16});
+                                          st, sd, norm_buf, norm_raw_from, norm_raw_to, (ragel_flag_sink){tf->flags, tf->unf_flags});
                     if (i == scan_limit) break;
                 }
             } else if (end - i >= 8) {
@@ -4541,7 +4518,7 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
                 if (st->num_runners == 0 && end - i >= 8) {
                     if (!active_prod && !active_dfa) {
                         i = ragel_plain_ac_prefix(prog, data, i, end, &ac_state, any_sol, st, sd, decode,
-                                                  (ragel_flag_sink){flags16, unf_flags16});
+                                                  (ragel_flag_sink){tf->flags, tf->unf_flags});
                     } else {
                         i = ragel_plain_prefix(prog, data, i, end, &ac_state, &active_prod, active_dfa, any_sol,
                                                st, sd, decode, (ragel_flag_sink){0});
@@ -4563,7 +4540,7 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
 #ifdef RAGEL_BLOCK_STATS
             if (end - i >= 8 || (prog->ac_hot2 && end - i >= 4)) {
                 i = ragel_plain_ac_prefix(prog, data, i, end, &ac_state, any_sol, st, sd, 0,
-                                          (ragel_flag_sink){flags16, unf_flags16});
+                                          (ragel_flag_sink){tf->flags, tf->unf_flags});
                 if (i == scan_limit) break;
             } else
 #endif
@@ -4628,9 +4605,14 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
             unsigned pending = st->num_runners + (starter_hit ? starter_evt_cnt : 0);
             if (RAGEL_UNLIKELY(pending + (plan >> 1) > RAGEL_INLINE_RUNNERS)) break;
             if (RAGEL_UNLIKELY(!(plan & 1))) {
+                const uint16_t *unfenced_hits = NULL;
+                if (prog->num_chains > 0 && chain_arena) {
+                    size_t offset = ragel_chain_count_offset(prog);
+                    unfenced_hits = (const uint16_t *)(chain_arena + offset) + prog->num_chains;
+                }
                 uint8_t scnt = starter_hit ? starter_evt_cnt : 0;
                 if (RAGEL_UNLIKELY(ragel_ac_check_yield(prog, st, data, i, n, next_ac, scnt,
-                                                        flags16, regs128, unfenced_hits))) {
+                                                        tf->flags, tf->regs, unfenced_hits))) {
                     break;
                 }
             }
@@ -4646,13 +4628,14 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
         // ==================== COMMIT BYTE i IN C99 (EXACT CAUSAL ORDER) ====================
 
         if (RAGEL_UNLIKELY(st->has_pending_trim) && !(info & BYTE_TRIM)) {
-            ragel_clear_pending_trim(st, pend_exact_flags, pend_exact_unf, pend_suffix_flags, pend_suffix_unf);
+            ragel_clear_pending_trim(st, tf->pend_exact_flags, tf->pend_exact_unf, tf->pend_suffix_flags, tf->pend_suffix_unf);
         }
 
         uint64_t enter_dfa = 0;
         if (RAGEL_UNLIKELY(tries_active)) {
             uint8_t pre_fence = (st->ctx & RAGEL_CTX_CODE_FENCE_MASK) != 0;
-            enter_dfa = ragel_tries_commit(prog, &tres, pre_fence, st, active_dfa, flags16, unf_flags16, pend_exact_flags, pend_exact_unf);
+            enter_dfa = ragel_tries_commit(prog, &tres, pre_fence, st, active_dfa,
+                                           tf->flags, tf->unf_flags, tf->pend_exact_flags, tf->pend_exact_unf);
             trie_live = ragel_trie_live(st);
         }
 
@@ -4661,15 +4644,7 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
             for (uint8_t ai = 0; ai < rres.acc_count; ai++) {
                 const ragel_c_glushkov *gp = &prog->glushkovs[rres.acc_g_idx[ai]];
                 ragel_apply_pure_binds(
-                    prog, data, n, gp->bind_start, gp->bind_end, rres.acc_start[ai], i + 1, st,
-                    flags16, unf_flags16, slots128, regs128,
-                    cat_hits16, bigram256,
-                    step_last_to, step_unfenced_to, step_unf_start,
-                    max_step_reached, max_unfenced_step,
-                    last_hit_end, last_unfenced_end,
-                    chain_hits, unfenced_hits, fenced_hits,
-                    unfenced_span_from, unfenced_span_to, &tf->positions
-                );
+                    prog, data, gp->bind_start, gp->bind_end, rres.acc_start[ai], i + 1, st, tf, chain_arena);
             }
         }
 
@@ -4681,32 +4656,14 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
                 } else {
                     const ragel_c_glushkov *gp = &prog->glushkovs[ev->g_idx];
                     ragel_apply_pure_binds(
-                        prog, data, n, gp->bind_start, gp->bind_end, i, i + 1, st,
-                        flags16, unf_flags16, slots128, regs128,
-                        cat_hits16, bigram256,
-                        step_last_to, step_unfenced_to, step_unf_start,
-                        max_step_reached, max_unfenced_step,
-                        last_hit_end, last_unfenced_end,
-                        chain_hits, unfenced_hits, fenced_hits,
-                        unfenced_span_from, unfenced_span_to, &tf->positions
-                    );
+                        prog, data, gp->bind_start, gp->bind_end, i, i + 1, st, tf, chain_arena);
                 }
             }
         }
 
         ac_state = next_ac;
         if (RAGEL_UNLIKELY(ac_has_out)) {
-            ragel_ac_commit(
-                prog, data, i, n, ac_state, st, runners,
-                flags16, unf_flags16, slots128, regs128,
-                pend_suffix_flags, pend_suffix_unf,
-                cat_hits16, bigram256,
-                step_last_to, step_unfenced_to, step_unf_start,
-                max_step_reached, max_unfenced_step,
-                last_hit_end, last_unfenced_end,
-                chain_hits, unfenced_hits, fenced_hits,
-                unfenced_span_from, unfenced_span_to, &tf->positions
-            );
+            ragel_ac_commit(prog, data, i, ac_state, st, tf, chain_arena);
         }
 
         uint8_t post_fence = (st->ctx & RAGEL_CTX_CODE_FENCE_MASK) != 0;
@@ -4723,11 +4680,11 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
 
         if (RAGEL_UNLIKELY(active_prod != 0)) {
             active_prod = ragel_prods_step(prog, st, active_prod, b, post_fence,
-                                             flags16, unf_flags16, slots128, regs128);
+                                             tf->flags, tf->unf_flags, tf->slots, tf->regs);
         }
         if (RAGEL_UNLIKELY(active_dfa != 0)) {
             active_dfa = ragel_dfas_step(prog, st, active_dfa, b, post_fence,
-                                         flags16, unf_flags16, slots128, regs128);
+                                         tf->flags, tf->unf_flags, tf->slots, tf->regs);
         }
 
         // Newly entered machines start on the next byte. An already

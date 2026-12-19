@@ -1334,3 +1334,103 @@ func TestProductRetirementAcrossCallbacks(t *testing.T) {
 		}
 	}
 }
+
+// A lookahead that already saw the mismatch in "cataloz" must not retire
+// either anchored trie when control returns to Go at the earlier "tal".
+func TestAnchoredPrefixAtCallback(t *testing.T) {
+	b := NewBuilder()
+	mark := b.Flag("prefix")
+	b.PrefixFlag(PrefixSOI, true, mark, "catalog/item")
+	b.PrefixFlag(PrefixTrimSOI, true, mark, "catalog/")
+	var visits [][2]bool
+	b.OnMatch(b.LitI("tal"), func(c *ActionCtx) {
+		visits = append(visits, [2]bool{
+			c.tr.rawSOIState != uint16(DeadDFAState),
+			c.tr.trimSOIState != uint16(DeadDFAState),
+		})
+	})
+	p, err := b.Compile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	var roles [256]uint8
+	opts := StreamOptions{CollectMorphology: true, RoleLUT: &roles,
+		EnableInlineDecode: true, EnableBase64Peek: true, EnableSyntaxWindow: true}
+	for _, prog := range []*Program{p, p.PureGoView()} {
+		sc := newContentScratch(t, prog)
+		for _, input := range []string{"cataloz!0123", "catalog/item"} {
+			visits = visits[:0]
+			if _, err := prog.ScanStream([]byte(input), 0, opts, sc); err != nil {
+				t.Fatal(err)
+			}
+			if len(visits) != 1 || visits[0] != [2]bool{true, true} ||
+				sc.TrackHasFlag(TrackRaw, mark) != (input == "catalog/item") {
+				t.Fatalf("input %q: active tries at callback %v, final flag %v", input, visits, sc.TrackHasFlag(TrackRaw, mark))
+			}
+		}
+	}
+}
+
+// A three-chain arena puts the guard's counters between two other sets
+// of uint16 counters and leaves one uint16 of padding before the depth bytes.
+// Reuse it across a callback, fences, decoded matches and unmatched tracks.
+func TestChainGuardUsesCurrentTrack(t *testing.T) {
+	b := NewBuilder()
+	b.GateToggle(CtxMarkdownFence, b.Lit("~~~"))
+	b.Chain("one", 0, Step(b.Lit("left")))
+	b.Chain("two", 0, Step(b.Lit("right")))
+	id := b.Chain("pair", 0, Step(b.Cat(1, b.Lit("left"))), Gap(4), Step(b.Cat(2, b.Re("ri[gh]+t", 0))))
+	seen, calls := b.Slot("seen"), b.Slot("calls")
+	b.RuleCount(seen, 1, b.GuardChainUnfencedHit(id, b.Lit("also")))
+	b.OnMatch(b.GuardChainUnfencedHit(id, b.Lit("done")), func(c *ActionCtx) { c.AddSlot(calls, 1) })
+	p, err := b.Compile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	opts := StreamOptions{CollectChainPositions: true, EnableInlineDecode: true, SkipLegacyMaterialize: true}
+	for _, prog := range []*Program{p, p.PureGoView()} {
+		sc := newContentScratch(t, prog)
+		for _, tc := range []struct {
+			raw                string
+			rawHit, decodedHit bool
+		}{
+			{"left right also done", true, false},
+			{"~~~left right~~~ also done", false, false},
+			{"left %72ight also done", false, true},
+			{"left ..... right also done", false, false},
+			{"done left right also done", true, false},
+			{"left also done", false, false},
+		} {
+			if _, err := prog.ScanStream([]byte(tc.raw), 0, opts, sc); err != nil {
+				t.Fatal(err)
+			}
+			if tc.decodedHit && !sc.Stats.HasDecoded {
+				t.Fatal("test requires a decoded match")
+			}
+			for _, track := range []TrackKind{TrackRaw, TrackDecoded} {
+				hit := tc.rawHit
+				if track == TrackDecoded {
+					if !sc.Stats.HasDecoded {
+						continue
+					}
+					hit = tc.decodedHit
+				}
+				want := int32(0)
+				if hit {
+					want = 1
+				}
+				if sc.TrackSlot(track, seen) != want || sc.TrackSlot(track, calls) != want || sc.TrackUnfencedHits(track, id) != uint16(want) {
+					t.Fatalf("input %q track %d: count %d callbacks %d hits %d, want %d", tc.raw, track, sc.TrackSlot(track, seen), sc.TrackSlot(track, calls), sc.TrackUnfencedHits(track, id), want)
+				}
+				if hit {
+					start, end := sc.TrackUnfencedSpan(track, id)
+					if start < 0 || end-start != 10 || sc.TrackUnfencedDepth(track, id) != 1 {
+						t.Fatalf("input %q track %d: span [%d,%d) depth %v", tc.raw, track, start, end, sc.TrackUnfencedDepth(track, id))
+					}
+				}
+			}
+		}
+	}
+}
