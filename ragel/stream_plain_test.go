@@ -532,6 +532,34 @@ func TestQueuedLiteralCaseFolding(t *testing.T) {
 	}
 }
 
+// A literal run can restart after a substitution or a partial rune. Spaces
+// at the ends of groups remain pending until the next non-space arrives.
+func TestQueuedLiteralResume(t *testing.T) {
+	x := newProductPrefixTest(t)
+	for _, lead := range []string{"中文", "\xff", "\xe4\xb8", "<term>", "\t"} {
+		for _, n := range []int{0, 3, 4, 15, 16, 1077, 2158} {
+			data := append([]byte("%25%32%30"), bytes.Repeat([]byte("r"), n)...)
+			data = append(data, lead...)
+			data = append(data, "a bcdefghijklm nabc xyz  %25%34%31\t  "...)
+			opt := x.modes[n&1]
+			opt.CompactLargeOffsets = n&2 == 0
+			x.check(t, data, 0, opt)
+			norm := x.fast.NormBytes()
+			trim := x.fast.Stats.NormTrim
+			if trim.TrimSpaces != 5 || trim.TrailWS != 3 || !bytes.HasSuffix(norm, []byte("xyz  a\t  ")) {
+				t.Fatalf("n=%d lead=%q trim=%+v", n, lead, trim)
+			}
+			for j := range norm {
+				a, b := x.fast.NormRawRange(j, j+1)
+				c, d := x.slow.NormRawRange(j, j+1)
+				if a != c || b != d {
+					t.Fatalf("n=%d lead=%q source interval at %d", n, lead, j)
+				}
+			}
+		}
+	}
+}
+
 func TestQueuedUTF8Carry(t *testing.T) {
 	x := newProductPrefixTest(t)
 	for _, text := range []string{
