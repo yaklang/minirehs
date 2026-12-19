@@ -65,6 +65,10 @@ func productPrefixMachine(t testing.TB, large bool) *productPrefixTest {
 	b.OnMatch(b.Lit("orchard"), func(c *ActionCtx) { c.AddSlot(events, 11) })
 	chain := b.Chain("sequence", 0, b.Lit("begin"), b.Lit("end"))
 	if large {
+		b.RuleCount(events, 1, b.GuardOffsetBelowReg(last, 31, b.LitI("memo")))
+		b.RuleCount(events, 7, b.Lit("NEWS"))
+		b.RuleFlag(run, b.LitI("ews"))
+		b.RuleCount(events, 2, b.LitI("ews"))
 		// Use distinct paths for all 256 input bytes to fill a large matrix.
 		for j := 0; j <= 255; j++ {
 			b.RuleFlag(run, b.Lit(string(bytes.Repeat([]byte{byte(j)}, 52))))
@@ -604,7 +608,7 @@ func TestProductPairLargeAlphabet(t *testing.T) {
 			for _, v := range []string{
 				"marcher", "marcvz", "AS%41S", "a\r\ntitle", "pABend",
 				"\x00\xf0\x80\x80\x80", "\xe5\x98\x8a", " +0x2e", "'\"\"''", "%2541+S",
-				"/*begin*/xyzend", string(bytes.Repeat([]byte{0xd8}, 53)),
+				"/*begin*/xyzend", "mEmoNEWSAS", "m%65moNews begin end", "memoNEWS\r\ntitle", string(bytes.Repeat([]byte{0xd8}, 53)),
 			} {
 				data := append(head, v...)
 				data = append(data, " begin AS end !text"...)
@@ -614,6 +618,30 @@ func TestProductPairLargeAlphabet(t *testing.T) {
 			}
 		}
 	}
+	// A bounded count, an exact leaf with a folded suffix, then a Go
+	// action. The first product sets the limit to 1 and the second to
+	// 100. Without those transitions the start must be below 31.
+	for _, tc := range []struct {
+		padding int
+		fill    byte
+		want    int32
+	}{{22, 'a', 11}, {23, 'a', 10}, {28, 'a', 10}, {29, 'a', 11}, {30, 'z', 11}, {31, 'z', 10}} {
+		data := append(bytes.Repeat([]byte{tc.fill}, tc.padding), "memoNEWS-AS"...)
+		data = append(data, bytes.Repeat([]byte("z"), 32)...)
+		for _, opt := range x.modes {
+			x.check(t, data, 0, opt)
+			if got := x.fast.TrackSlot(TrackRaw, x.events); got != tc.want {
+				t.Fatalf("%c x %d: count %d, want %d", tc.fill, tc.padding, got, tc.want)
+			}
+			data[tc.padding+4] = 'n'
+			x.check(t, data, CtxMarkdownFence, opt)
+			if got := x.fast.TrackSlot(TrackRaw, x.events); got != tc.want-7 {
+				t.Fatalf("case mismatch: count %d, want %d", got, tc.want-7)
+			}
+			data[tc.padding+4] = 'N'
+		}
+	}
+
 }
 
 // The left neighbor is the preceding emitted byte, even across an
