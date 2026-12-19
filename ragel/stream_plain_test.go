@@ -470,3 +470,41 @@ func TestStableQueueIncompleteLead(t *testing.T) {
 		}
 	}
 }
+
+// Every stage must fold the bytes it produces, including replacements
+// whose literal output crosses a drain boundary on the next stage.
+func TestQueuedLiteralCaseFolding(t *testing.T) {
+	x := newProductPrefixTest(t)
+	const upper = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+	const hex = "0123456789ABCDEF"
+	var encoded []byte
+	for i := range upper {
+		hi, lo := hex[upper[i]>>4], hex[upper[i]&15]
+		for _, lead := range []string{"%", "%25", "%2525", "%u00", `\u00`, `\x`, "&#x"} {
+			encoded = append(encoded, lead...)
+			encoded = append(encoded, hi, lo, ';')
+		}
+	}
+	for _, pad := range []int{0, 15, 16, 31, 255, 1079, 1080, 1336, 2175, 4097} {
+		raw := append(bytes.Repeat([]byte(upper), 1+pad/len(upper))[:pad], "%41<AS>"...)
+		raw = append(raw, encoded...)
+		raw = append(raw, bytes.Repeat([]byte(upper+"%2541."), 45)...)
+		for _, limit := range []int{pad + 16, pad + len(encoded), len(raw)} {
+			opts := x.modes[pad&1]
+			opts.MaxDecodeBytes = limit
+			opts.CompactLargeOffsets = pad&1 == 0
+			x.check(t, raw, 0, opts)
+			norm := x.fast.NormBytes()
+			if len(norm) == 0 || bytes.ContainsAny(norm, upper) {
+				t.Fatalf("pad=%d limit=%d: missing or unfolded normalized bytes", pad, limit)
+			}
+			for j := range norm {
+				a, b := x.fast.NormRawRange(j, j+1)
+				c, d := x.slow.NormRawRange(j, j+1)
+				if a != c || b != d {
+					t.Fatalf("pad=%d limit=%d: different source interval at %d", pad, limit, j)
+				}
+			}
+		}
+	}
+}

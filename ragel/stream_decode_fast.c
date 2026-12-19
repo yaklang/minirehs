@@ -1262,6 +1262,10 @@ static inline void sd_store_counters(ragel_c_sd_state *sd, const sd_counters *c)
 
 // No decoded-layer '+' conversion. Other leads below need an
 // adjacent byte from the same queue to be anything but a literal.
+// The fork prefix, literal writer and each substitution already fold
+// ASCII letters before enqueueing them. A literal on either queue can
+// therefore be copied unchanged. New substitutions still fold their own
+// output, and advancing a literal still updates the current tag age.
 static inline int sd_queued_literal(const uint8_t *data, int32_t h, int32_t tail) {
     uint8_t b = data[h];
     if (!ragel_sd_lead[b]) return 1;
@@ -1308,11 +1312,6 @@ static inline int sd_literal16(const uint8_t *data) {
     hit = vorrq_u8(hit, vorrq_u8(x, need));
     return !(vmaxvq_u8(hit) & 128);
 }
-
-static inline uint8x16_t sd_lower16(uint8x16_t bytes) {
-    uint8x16_t upper = vcltq_u8(vsubq_u8(bytes, vdupq_n_u8('A')), vdupq_n_u8(26));
-    return vorrq_u8(bytes, vandq_u8(upper, vdupq_n_u8(32)));
-}
 #endif
 
 // Each 16-bit lane accumulates at most UINT16_MAX bytes. A queued
@@ -1348,7 +1347,7 @@ static inline void sd_emit_literals(ragel_c_sd_state *sd, ragel_sd_buffers q, in
         while (end - j >= 16 && sd->q2_tail - j >= 17 &&
                !sd_is_trim_ws(q.q2_data[j + 15]) && sd_literal16(q.q2_data + j)) {
             uint8_t *dst = buf + start + (j - h);
-            vst1q_u8(dst, sd_lower16(vld1q_u8(q.q2_data + j)));
+            vst1q_u8(dst, vld1q_u8(q.q2_data + j));
             for (int k = 0; k < 16; ++k) {
                 unsigned c = dst[k];
                 lo |= sd_presence[c][0];
@@ -1377,7 +1376,7 @@ static inline void sd_emit_literals(ragel_c_sd_state *sd, ragel_sd_buffers q, in
     // check the next byte before consuming any scalar tail.
     if (j == h || (j < end && sd_queued_literal(q.q2_data, j, sd->q2_tail))) {
         do {
-            uint8_t v = sd_lower(q.q2_data[j]);
+            uint8_t v = q.q2_data[j];
             age = sd_update_tag_age(age, v);
             buf[start + (j - h)] = v;
             sd_accum_norm_state(sd, v, start + (j - h));
@@ -1430,7 +1429,7 @@ static void sd_drain_q2(
             sd->q2_head++;
             sd->s2_css_hex_run = 0;
             sd->s2_tag_age = sd_update_tag_age(sd->s2_tag_age, b);
-            sd_push_norm_byte(sd, sd_lower(b), q.q2_rf[h], q.q2_rt[h], norm_buf, norm_raw_from, norm_raw_to);
+            sd_push_norm_byte(sd, b, q.q2_rf[h], q.q2_rt[h], norm_buf, norm_raw_from, norm_raw_to);
             continue;
         }
         // Every step emits at most as many bytes as it consumes. The
@@ -1547,7 +1546,7 @@ static inline void sd_finish_stable(
 static inline void sd_forward_plain(ragel_c_sd_state *sd, ragel_sd_buffers q) {
     int32_t src = sd->q1_head++, dst = sd->q2_tail++;
     uint8_t b = q.q1_data[src];
-    q.q2_data[dst] = sd_lower(b);
+    q.q2_data[dst] = b;
     q.q2_rf[dst] = q.q1_rf[src];
     q.q2_rt[dst] = q.q1_rt[src];
     sd->s1_css_hex_run = 0;
@@ -1663,7 +1662,7 @@ static void sd_drain_q1(
             if (sd->q1_tail - min_keep - h >= 16 && sd->q1_tail - h >= 17 &&
                 sd->stage_cap - 4 - sd->q2_tail >= 16 && sd_literal16(src)) {
                 int32_t dst = sd->q2_tail;
-                vst1q_u8(q.q2_data + dst, sd_lower16(vld1q_u8(src)));
+                vst1q_u8(q.q2_data + dst, vld1q_u8(src));
                 memcpy(q.q2_rf + dst, q.q1_rf + h, 16 * sizeof(int32_t));
                 memcpy(q.q2_rt + dst, q.q1_rt + h, 16 * sizeof(int32_t));
                 sd->q1_head = h + 16;
@@ -1674,7 +1673,7 @@ static void sd_drain_q1(
 #endif
             if (!(ragel_sd_lead[src[0]] | ragel_sd_lead[src[1]] | ragel_sd_lead[src[2]] | ragel_sd_lead[src[3]])) {
                 int32_t dst = sd->q2_tail;
-                for (int j = 0; j < 4; j++) q.q2_data[dst + j] = sd_lower(src[j]);
+                memcpy(q.q2_data + dst, src, 4);
                 memcpy(q.q2_rf + dst, q.q1_rf + h, 4 * sizeof(int32_t));
                 memcpy(q.q2_rt + dst, q.q1_rt + h, 4 * sizeof(int32_t));
                 sd->q1_head = h + 4;
