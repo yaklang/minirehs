@@ -1091,3 +1091,46 @@ func TestFlagPrefixAndDecodeOrder(t *testing.T) {
 		}
 	}
 }
+
+// A lead with a matching second byte can still be disproved by its
+// third byte. No action from the preceding lead may survive that veto.
+func TestStarterEventIsolation(t *testing.T) {
+	b := NewBuilder()
+	one := b.Slot("one")
+	var groups []SlotID
+	b.RuleCount(one, 1, b.Re(`[?!]x?`, 0))
+	for _, pattern := range []string{`[;|][aA][bc]`, `[;|][dD][ef]`, `[;|][gG][hi]`} {
+		group := b.Slot(pattern)
+		groups = append(groups, group)
+		b.RuleCount(group, 1, b.Re(pattern, 0))
+	}
+	p, err := b.Compile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	cm := &p.machines[0]
+	if len(cm.starters[';']) < 3 || !cm.mayStart(';', []byte(";az"), 0) {
+		t.Fatal("fixture must have overlapping starters that accept the pair ;a")
+	}
+	for _, pr := range []*Program{p.PureGoView(), p} {
+		sc := newContentScratch(t, pr)
+		for _, tc := range []struct {
+			text string
+			want int32
+		}{
+			{"?k;az", 0},
+			{"!k;de;az", 1},
+			{"?k|gi;dz;ab", 2},
+			{"?k;a", 0},
+		} {
+			raw := []byte("ordinary prefix " + tc.text)
+			if _, err := pr.ScanStream(raw, 0, StreamOptions{CollectMorphology: true}, sc); err != nil {
+				t.Fatal(err)
+			}
+			if a, g := sc.Slot(one), sc.Slot(groups[0])+sc.Slot(groups[1])+sc.Slot(groups[2]); a != 1 || g != tc.want {
+				t.Fatalf("%q consumed %d singles and %d group events, want 1 and %d", tc.text, a, g, tc.want)
+			}
+		}
+	}
+}
