@@ -1571,6 +1571,10 @@ static inline int32_t sd_stable_prefix(const uint8_t *data, int32_t n) {
         // in the normal decoder to keep the exact age and trail.
         if (b == '<' && tag == n) tag = i;
         if (sd_queued_literal(data, i, n)) continue;
+        // The entire queue is visible at EOF. An incomplete triplet
+        // or an invalid escape is literal on this layer. A later change
+        // still sends this prefix to the following queue, with its map.
+        if (b == '%' && !sd_has_escape_trigger_at(data, i, n)) continue;
         if (b == '&' && !ragel_sd_has_amp_entity(data, i, n)) continue;
         if (b == '<' && (n - i < 3 || data[i+2] != '>')) continue;
         return i < tag ? i : tag;

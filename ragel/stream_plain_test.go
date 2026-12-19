@@ -439,3 +439,34 @@ func TestPercentByteBoundaries(t *testing.T) {
 		}
 	}
 }
+
+// The first queue can end with a literal lead or contain one before
+// a real substitution. Keep the prefix in the next queue in the latter
+// case, since replacing the suffix can complete an earlier escape.
+func TestStableQueueIncompleteLead(t *testing.T) {
+	x := newProductPrefixTest(t)
+	for _, pad := range []int{0, 8, 12, 13, 14, 30, 63, 1005} {
+		for _, suffix := range []string{
+			"%", "%0", "%Z", "%u", "%Aq", "%20%25", "%%34%31", "%25%2534%2531",
+			"%25u00%2534%2531", "%25%25u0025%2520", "%25bG%25QF", "%25%25%2531",
+			"%e5%ad%97", "%C4%8A", "%C4%258D", "%ef%bc%8E", "%e2%80%8e",
+			"%e2%80%258e", "%25%2543%2534%2580", "%25%2525%25", "%3C%25q%255C",
+			"0x4142", "0x2e0x2E", "%30x2e0x2e",
+		} {
+			start := "%41" + string(bytes.Repeat([]byte("t"), pad))
+			raw := []byte(start + suffix + " tail")
+			for _, n := range []int{len(start) + len(suffix) - 1, len(start) + len(suffix), len(raw)} {
+				opts := x.modes[pad&1]
+				opts.MaxDecodeBytes = n
+				x.check(t, raw, 0, opts)
+				for j := range x.fast.NormBytes() {
+					f, t0 := x.fast.NormRawRange(j, j+1)
+					g, t1 := x.slow.NormRawRange(j, j+1)
+					if f != g || t0 != t1 {
+						t.Fatalf("%q pad=%d limit=%d left a different map at %d", suffix, pad, n, j)
+					}
+				}
+			}
+		}
+	}
+}
