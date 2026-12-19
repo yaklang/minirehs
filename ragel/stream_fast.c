@@ -4108,14 +4108,18 @@ static RAGEL_NOINLINE int32_t ragel_fork_prefix(
     int32_t wake = 1024 + RAGEL_DEC_LOOKAHEAD_LAG - 1 - (sd->norm_out - st->dec_track_cursor);
     if (wake < 0) return pos;
     if (room > wake + RAGEL_SD_LOOKAHEAD - queued) room = wake + RAGEL_SD_LOOKAHEAD - queued;
-    // Reserve extra emission space only against capacity. The raw
-    // transition boundary need not coincide with a decoder step.
-    room -= RAGEL_SD_MAX_EMIT - 1;
     if (room <= 0) return pos;
+    // A decode step emits at most as many bytes as it consumes. Only
+    // the compound hex form starting with '0' can emit more than one.
+    // Protect the final two positions when such a step could consume
+    // beyond this prefix, retaining the original drain and wake points.
+    if (room <= RAGEL_SD_DRAIN_BATCH + 1 && end - pos >= room - 1) {
+        if (room >= 2 && data[pos + room - 2] == '0') room -= 2;
+        else if (room <= end - pos && data[pos + room - 1] == '0') --room;
+        if (!room) return pos;
+    }
     if (room > RAGEL_SD_DRAIN_BATCH) room = RAGEL_SD_DRAIN_BATCH;
     int32_t last = end - pos > room ? pos + room : end;
-    // No decoder drain or callback is possible inside this bounded
-    // prefix. A raw event stops it before any side effects on that byte.
     int32_t committed;
     if (active_prod) {
         committed = ragel_plain_prefix(p, data, pos, last, ac, active_prod, 0, any_sol, st, sd, 0, sink);

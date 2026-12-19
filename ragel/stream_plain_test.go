@@ -320,3 +320,31 @@ func TestProductWindowUnequalRepeatMasks(t *testing.T) {
 		}
 	}
 }
+
+// A decoder step may consume beyond the last committed AC transition.
+// Compare plain bytes and multi-byte emissions as the queues fill, drain
+// and wake the decoded track. Reuse both scratch buffers across cases.
+func TestProductPrefixEmissionLimit(t *testing.T) {
+	x := newProductPrefixTest(t)
+	for _, boundary := range []int{256, decodeLookahead, decodeLookahead + 256, decodeStageBufCap - 4, decodeStageBufCap, 2*decodeLookahead + 1024 + decLookaheadLag} {
+		for shift := -3; shift <= 3; shift++ {
+			for j, tail := range []string{"A0", "0x2e0X2E", "0x2e0x2e0x2f", "%25%34%31", "%2541S"} {
+				data := append([]byte("%41"), bytes.Repeat([]byte("b"), boundary-1+shift)...)
+				data = append(data, tail...)
+				data = append(data, "AS begin title! %2565nd 0123456789"...)
+				opt := x.modes[j%2]
+				if shift == -3 {
+					opt.MaxDecodeBytes = boundary + len(tail) - 2
+				}
+				x.check(t, data, 0, opt)
+				for k := range x.fast.NormBytes() {
+					a, b := x.fast.NormRawRange(k, k+1)
+					c, d := x.slow.NormRawRange(k, k+1)
+					if a != c || b != d {
+						t.Fatalf("boundary=%d shift=%d tail=%q norm[%d] got [%d,%d) want [%d,%d)", boundary, shift, tail, k, a, b, c, d)
+					}
+				}
+			}
+		}
+	}
+}

@@ -549,6 +549,8 @@ static RAGEL_SD_NOINLINE sd_step_res sd_decode_special(
             return res;
         }
     }
+    // This is the only step that emits multiple bytes. Keep the
+    // queue-end reservation in ragel_fork_prefix in sync with it.
     if (b == '0' && n >= 8 && (src[1] == 'x' || src[1] == 'X') && src[2] == '2' && (src[3] == 'e' || src[3] == 'E') &&
         src[4] == '0' && (src[5] == 'x' || src[5] == 'X') && src[6] == '2' && (src[7] == 'e' || src[7] == 'E')) {
         cnt->hex_uni_esc += 2;
