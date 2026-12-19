@@ -415,3 +415,45 @@ func TestLocalFieldTokenPlan(t *testing.T) {
 		}
 	}
 }
+
+// Compare the state on each side of the split, before EOF can turn
+// unfinished words, failed escapes or different offsets into the same token.
+func TestLocalPercentSpanBoundaries(t *testing.T) {
+	makeTrack := func() *trackRuntime {
+		s, err := NewSyntaxState(SyntaxOptions{Languages: SyntaxAll, Field: FieldPercent}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.fieldOnly = true
+		return &trackRuntime{grammar: s}
+	}
+	fast, ref := makeTrack(), makeTrack()
+	for _, str := range []string{
+		"title%20uCAfe%41xFaZe%20XabcD",
+		"ab%43defghijKLM%4Eop%20onabcdefghIJK",
+		"0mes%31%20a23letter%20mixed_ABC%2",
+		"prefix%G1%41suffix", "a中bc%20%F0%80tag%20UAAaa",
+	} {
+		raw := []byte(str)
+		for cut := 0; cut <= len(raw); cut++ {
+			fast.beginSyntax()
+			ref.beginSyntax()
+			start := 0
+			for _, end := range []int{cut, len(raw)} {
+				fast.consumeFieldSpan(raw[start:end], uint32(start))
+				for i := start; i < end; i++ {
+					ref.fieldLex.push(raw[i], uint32(i), &ref.lexer, ref.grammar)
+					if ref.fieldLex.state == fieldPrefix {
+						ref.lexer.push(raw[i], uint32(i), ref.grammar)
+					}
+				}
+				a, b := &fast.grammar.field.view, &ref.grammar.field.view
+				if fast.lexer != ref.lexer || fast.fieldLex != ref.fieldLex || fast.grammar.out != ref.grammar.out ||
+					a.Changes != b.Changes || a.count != b.count || !slices.Equal(a.edits[:a.count], b.edits[:b.count]) {
+					t.Fatalf("input %q split %d, lexer or edit state differs at %d", str, cut, end)
+				}
+				start = end
+			}
+		}
+	}
+}
