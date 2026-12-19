@@ -58,6 +58,7 @@ type Scratch struct {
 	sketchOwnerMask uint64
 	sketchOwner     regionSketchReceiver
 	normKeyOwner    regionNormSketchReceiver
+	compactOwner    regionCompactReceiver
 	decSketch       sketchAccum
 	b64Sketch       sketchAccum
 	b64State        b64Tracker

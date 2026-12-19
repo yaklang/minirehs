@@ -428,3 +428,127 @@ func TestRegionNormalizedSketchPreference(t *testing.T) {
 		}
 	}
 }
+
+type testCompactRegionKeys struct {
+	testRegionNormKeys
+	raw, decoded   [maxPackedDeferredBytes / 4]uint32
+	rawN, decodedN int
+	outOfOrder     bool
+}
+
+func (r *testCompactRegionKeys) Reset() {
+	r.testRegionNormKeys.Reset()
+	r.rawN, r.decodedN, r.outOfOrder = 0, 0, false
+}
+
+func (r *testCompactRegionKeys) DeferRegionCompactSketch12(track TrackKind, n int) []uint32 {
+	if (track == TrackDecoded) != r.eof || n < 5 {
+		r.outOfOrder = true
+	}
+	if n == 6 || n == 8 {
+		return r.decoded[:1] // decline before either an eager or an ordinary fallback
+	}
+	if track == TrackRaw {
+		r.rawN = n
+		return r.raw[:(n+3)/4]
+	}
+	r.decodedN = n
+	return r.decoded[:(n+3)/4]
+}
+
+func TestCompactRegionSketchViews(t *testing.T) {
+	b := NewBuilder()
+	slot := b.Slot("calls")
+	b.OnMatch(b.Lit("AS"), func(c *ActionCtx) { c.AddSlot(slot, 1) })
+	id := b.RegisterTrackState("views", true, func() TrackState { return &testCompactRegionKeys{} })
+	p, err := b.Compile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	r, err := p.NewRegionScanner()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	ref := p.PureGoView()
+	eager, err := ref.NewScratch()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eager.Close()
+	check := func(view []byte, words []uint32) {
+		t.Helper()
+		var k uint32
+		for j, b := range view {
+			k = k<<8 | uint32(asciiLowerLUT[b])
+			if (j%4 == 3 || j+1 == len(view)) && words[j/4] != k {
+				t.Fatalf("view length %d position %d: got %08x want %08x", len(view), j, words[j/4], k)
+			}
+		}
+	}
+	inputs := [][]byte{[]byte("a%00%feB%41s"), []byte("Z3JlZW4gYmFza2V0IGxpc3Q=")}
+	for n := 3; n <= maxPackedDeferredBytes+1; n++ {
+		if n > 260 && n < maxPackedDeferredBytes-3 && n != maxWideDeferredBytes {
+			continue
+		}
+		raw := bytes.Repeat([]byte("AbcdEfgH"), (n+7)/8)[:n]
+		copy(raw[n-3:], "%41")
+		copy(raw[(n-3)/2:n-3], "AS")
+		inputs = append(inputs, raw)
+	}
+	for _, limit := range []int{0, 7} {
+		opt := StreamOptions{EnableSketch12: true, EnableInlineDecode: true, EnableBase64Peek: true, MaxDecodeBytes: limit}
+		seen := 0
+		visit := func(i int, raw []byte, sc *Scratch) {
+			seen++
+			if _, err := ref.ScanStream(raw, 0, opt, eager); err != nil {
+				t.Fatal(err)
+			}
+			st := sc.TrackSubState(TrackRaw, id).(*testCompactRegionKeys)
+			got := sc.Stats
+			if st.early || st.outOfOrder || !bytes.Equal(sc.NormBytes(), eager.NormBytes()) {
+				t.Fatalf("view order at %d", i)
+			}
+			canPack := func(n int) bool { return n >= 5 && n <= maxPackedDeferredBytes && n != 6 && n != 8 }
+			if (st.rawN != 0) != canPack(len(raw)) {
+				t.Fatalf("unexpected raw offer at %d", i)
+			}
+			if st.rawN != 0 {
+				if st.rawN != len(raw) || st.n != 0 || got.RawSketch12 != [12]float32{} {
+					t.Fatalf("invalid raw transfer at %d", i)
+				}
+				check(raw, st.raw[:])
+			}
+			if st.rawN != 0 || st.n != 0 {
+				got.RawSketch12 = eager.Stats.RawSketch12
+			}
+			if st.decodedN != 0 {
+				if st.decodedN != got.NormLen || st.norm != 0 || got.NormSketch12 != [12]float32{} {
+					t.Fatalf("invalid normalized transfer at %d", i)
+				}
+				check(sc.NormBytes(), st.decoded[:])
+			}
+			if (st.rawN != 0 || st.n != 0) && got.HasDecoded && canPack(got.NormLen) && got.NormLen <= 256 && st.decodedN == 0 {
+				t.Fatalf("missing normalized transfer at %d len %d", i, got.NormLen)
+			}
+			if st.decodedN != 0 || st.norm != 0 {
+				got.NormSketch12 = eager.Stats.NormSketch12
+			}
+			if got != eager.Stats || sc.TrackSlot(TrackRaw, slot) != eager.TrackSlot(TrackRaw, slot) || sc.TrackSlot(TrackDecoded, slot) != eager.TrackSlot(TrackDecoded, slot) {
+				t.Fatalf("eager and deferred differ at %d limit %d", i, limit)
+			}
+		}
+		if err := r.Begin(0, opt, RegionLimits{}, visit); err != nil {
+			t.Fatal(err)
+		}
+		for i, raw := range inputs {
+			if ok, err := r.Push(i, raw); !ok || err != nil {
+				t.Fatalf("push %d: %v", i, err)
+			}
+		}
+		if _, err := r.Finish(); err != nil || seen != len(inputs) {
+			t.Fatalf("finish visits %d: %v", seen, err)
+		}
+	}
+}

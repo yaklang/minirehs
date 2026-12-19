@@ -2596,6 +2596,7 @@ func (sc *Scratch) deferredKeys(mask uint64, n int, decode bool) []uint32 {
 	if sc.sketchOwnerMask != mask {
 		sc.sketchOwner, _ = sc.rawTrack.subs[bits.TrailingZeros64(mask)].(regionSketchReceiver)
 		sc.normKeyOwner, _ = sc.sketchOwner.(regionNormSketchReceiver)
+		sc.compactOwner, _ = sc.sketchOwner.(regionCompactReceiver)
 		sc.sketchOwnerMask = mask
 	}
 	if sc.sketchOwner != nil {
@@ -2604,6 +2605,12 @@ func (sc *Scratch) deferredKeys(mask uint64, n int, decode bool) []uint32 {
 				sc.preferNormSketch = r.PreferRegionNormalizedSketch12(n)
 			}
 			return nil
+		}
+		if sc.compactOwner != nil {
+			if keys := sc.compactOwner.DeferRegionCompactSketch12(TrackRaw, n); len(keys) == (n+3)/4 {
+				sc.packedRawKeys = true
+				return keys
+			}
 		}
 		if n > 2*maxDeferredBytes {
 			if r, ok := sc.sketchOwner.(interface{ DeferRegionPackedSketch12(int) []uint32 }); ok {
@@ -2634,6 +2641,20 @@ func (sc *Scratch) deferredKeys(mask uint64, n int, decode bool) []uint32 {
 func (sc *Scratch) saveNormalizedKeys(n int) bool {
 	if sc.rawSketchKeys == nil || sc.normKeyOwner == nil || n < 3 {
 		return false
+	}
+	if sc.compactOwner != nil && n >= 5 && n <= maxPackedDeferredBytes {
+		if dst := sc.compactOwner.DeferRegionCompactSketch12(TrackDecoded, n); len(dst) == (n+3)/4 {
+			data := sc.normBuf[:n]
+			for i := range dst {
+				// The last partial group is the rolling word ending
+				// at EOF, including its overlap with the previous word.
+				j := min(4*i, n-4)
+				b := data[j : j+4]
+				dst[i] = uint32(asciiLowerLUT[b[0]])<<24 | uint32(asciiLowerLUT[b[1]])<<16 |
+					uint32(asciiLowerLUT[b[2]])<<8 | uint32(asciiLowerLUT[b[3]])
+			}
+			return true
+		}
 	}
 	dst := sc.normKeyOwner.DeferRegionNormSketch12(n)
 	if len(dst) != n-2 {

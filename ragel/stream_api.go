@@ -147,6 +147,19 @@ type TrackState interface {
 // the normalized keys. Otherwise the ordinary normalized sketch is
 // returned. Base64 sketches are unaffected.
 //
+// To accept packed keys for short raw regions and normalized views
+// as well, the raw receiver can additionally implement
+//
+//	DeferRegionCompactSketch12(track TrackKind, n int) []uint32
+//
+// This offer comes first for eligible views of at least five bytes.
+// Return (n+3)/4 words in the packed format above, or decline without
+// changing the previous view. TrackRaw follows the raw transfer rules.
+// TrackDecoded is offered only to a normalized receiver after raw EOF
+// and a successful raw transfer. Its n counts normalized bytes. A
+// decline leaves the existing transfer methods and eager fallback in
+// effect. The scanner does not keep any input bytes for later replay.
+//
 // For longer regions that do not fit the transfer buffer, a raw
 // receiver can also implement
 //
@@ -177,6 +190,10 @@ type regionSketchReceiver interface {
 
 type regionNormSketchReceiver interface {
 	DeferRegionNormSketch12(n int) []uint32
+}
+
+type regionCompactReceiver interface {
+	DeferRegionCompactSketch12(TrackKind, int) []uint32
 }
 
 type trackStateSpec struct {
