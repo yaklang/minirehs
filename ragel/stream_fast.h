@@ -346,6 +346,7 @@ typedef struct {
     uint16_t *ac_class_pair_col;      // [ac_num_classes * ac_num_classes] (~16KB L1d) -> 2-step column ID
     uint16_t *ac_hot2;                // [ac_num_states * ac_pair_cols] for small machines
     uint8_t  raw_b64_nibble[16];
+    uint64_t soi_possible[256]; // SOI follow sets for offsets 1 and 2
 } ragel_c_prog;
 
 void ragel_c_prog_finalize(ragel_c_prog *p);

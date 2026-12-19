@@ -888,3 +888,75 @@ func TestStandaloneEOFEntryOrder(t *testing.T) {
 		}
 	}
 }
+
+// Keep accepting short prefixes even when the remaining bytes cannot
+// continue the trie. The other two tries must still see line breaks.
+func TestAnchoredPrefixLookahead(t *testing.T) {
+	type event struct {
+		track                    TrackKind
+		id, start, end, from, to int
+	}
+	var calls []event
+	on := func(id int) ActionFunc {
+		return func(c *ActionCtx) {
+			calls = append(calls, event{c.Track(), id, c.MatchStart(), c.MatchEnd(), c.RawStart(), c.RawEnd()})
+		}
+	}
+	b := NewBuilder()
+	exact := b.Flag("exact")
+	b.ExactTrimFlag(true, exact, "go", "hint")
+	b.OnPrefix(PrefixSOI, false, on(1), "A", "Abcd")
+	b.OnPrefix(PrefixSOI, true, on(2), "xy", "xyzp", "cat")
+	b.OnPrefix(PrefixTrimSOI, false, on(3), "fox", "foo", "m", "pb")
+	b.OnPrefixTrack(PrefixSOI, TrackMaskDecoded, true, on(4), "dog")
+	b.OnPrefixTrack(PrefixSOI, TrackMaskBase64, false, on(5), "blue")
+	b.OnLinePrefixAfterBreak(false, on(6), "line")
+	b.OnLinePrefix(true, false, on(7), "other")
+	b.OnMatch(b.Lit("tail"), on(8))
+	p, err := b.Compile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	q := p.PureGoView()
+	a, z := newContentScratch(t, p), newContentScratch(t, q)
+	opts := StreamOptions{EnableInlineDecode: true, EnableBase64Peek: true, CollectMorphology: true}
+	var seen [9]bool
+	check := func(s string) {
+		t.Helper()
+		data := []byte(s)
+		calls = nil
+		state, err := p.ScanStream(data, 0, opts, a)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := calls
+		calls = nil
+		want, err := q.ScanStream(data, 0, opts, z)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if state != want || a.Stats != z.Stats || !slices.Equal(got, calls) ||
+			a.TrackHasFlag(TrackRaw, exact) != z.TrackHasFlag(TrackRaw, exact) {
+			t.Fatalf("%q got %v want %v", s, got, calls)
+		}
+		for _, e := range calls {
+			seen[e.id] = true
+		}
+	}
+	for _, s := range []string{"GO ", "ghi", "Go!", "hint", "  hint\t", "A", "xy", "fo", "xyZp", "m??", "pb?", " cAt", "  \tfoo!", "other", "%44og tail", "abc\nline", "nope\r\n  other", base64.StdEncoding.EncodeToString([]byte("blue stream with line breaks\nline and a tail"))} {
+		check(s)
+	}
+	for i := 0; i < 256; i++ {
+		c := string([]byte{byte(i)})
+		check("A" + c + "x tail")
+		check("XY" + c + "p")
+		check("c" + c + "t tail")
+		check("fo" + c + "\nline")
+	}
+	for id := 1; id < len(seen); id++ {
+		if !seen[id] {
+			t.Fatalf("missing callback %d", id)
+		}
+	}
+}

@@ -660,6 +660,40 @@ void ragel_c_prog_finalize(ragel_c_prog *p) {
         }
     }
 
+    // Union of the second and third byte sets of anchored prefixes.
+    // Accepting states admit every suffix, including for callback actions.
+    // Leading whitespace may postpone the first trim transition. Merging
+    // both tries and folding modulo 32 can only retain extra candidates.
+    for (unsigned b = 0; b < 256; ++b) {
+        uint64_t follow = ragel_trim_ws_lut[b] ? UINT64_MAX : 0;
+        for (unsigned k = 0; k < 2; ++k) {
+            const ragel_c_trie *t = prefixes[k];
+            if (!t->trans) continue;
+            uint32_t first = t->trans[t->alpha_map[b]];
+            if (first & 0x80000000u) {
+                follow = UINT64_MAX;
+                break;
+            }
+            if ((uint16_t)first == RAGEL_DEAD_DFA_STATE) continue;
+            const uint32_t *row = t->trans + ((uint32_t)(uint16_t)first << t->alpha_shift);
+            for (unsigned c = 0; c < 256; ++c) {
+                uint32_t next = row[t->alpha_map[c]];
+                if ((uint16_t)next == RAGEL_DEAD_DFA_STATE) continue;
+                follow |= UINT64_C(1) << (c & 31);
+                if ((next & 0x80000000u) || (follow >> 32) == UINT32_MAX) {
+                    follow |= UINT64_C(0xffffffff00000000);
+                    continue;
+                }
+                const uint32_t *last = t->trans + ((uint32_t)(uint16_t)next << t->alpha_shift);
+                for (unsigned z = 0; z < 256; ++z) {
+                    if ((uint16_t)last[t->alpha_map[z]] != RAGEL_DEAD_DFA_STATE)
+                        follow |= UINT64_C(1) << ((z & 31) + 32);
+                }
+            }
+        }
+        p->soi_possible[b] = follow;
+    }
+
     memset(p->raw_b64_nibble, 0, sizeof(p->raw_b64_nibble));
     for (int x = 0; x < 128; ++x) {
         if (ragel_b64_body_lut[x]) {
@@ -3962,6 +3996,14 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
     const uint16_t *restrict ac_t16 = prog->ac_trans16;
     const uint32_t *restrict ac_t32 = prog->ac_trans32;
     const uint8_t *restrict ac_plan = prog->ac_plan;
+    // Retire only the anchored tries. All input bytes, including the
+    // lookahead, still run through the normal ordered dispatcher.
+    if (i == 0 && scan_limit >= 3 &&
+        (~prog->soi_possible[data[0]] & ((UINT64_C(1) << (data[1] & 31)) |
+                                         (UINT64_C(1) << (32 + (data[2] & 31)))))) {
+        st->raw_soi_state = st->trim_soi_state = RAGEL_DEAD_DFA_STATE;
+        st->in_lead_trim = 0;
+    }
     int trie_live = prog->any_trie_enabled && ragel_trie_live(st);
     const uint8_t any_sol = (prog->sol_track_mask & (uint8_t)(1u << st->track_kind)) != 0;
 
