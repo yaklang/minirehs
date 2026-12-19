@@ -4031,13 +4031,16 @@ static inline RAGEL_FORCEINLINE int32_t ragel_step_products(
         uint32_t a = (active & 1u) ? pr0->trans[((uint32_t)s0 << sh0) | pr0->alpha_map[byte]] : 0;
         uint32_t b = (active & 2u) ? pr1->trans[((uint32_t)s1 << sh1) | pr1->alpha_map[byte]] : 0;
         if (((a | b) & 0x80000000u) ||
-            ((active & 1u) && a == pr0->dead_state) || ((active & 2u) && b == pr1->dead_state)) break;
+            (active == 1u && a == pr0->dead_state) || ((active & 2u) && b == pr1->dead_state)) break;
         if ((next & 0x8000u) && !ragel_fast_flag(p, next, st, sink, i + 1)) break;
         state = next & 0x7fffu;
         s0 = (uint16_t)a;
         s1 = (uint16_t)b;
         seen |= keys[byte];
         i++;
+        // A silent first product can retire on this byte only after
+        // the other product and AC have committed their steps too.
+        if (active == 3u && a == pr0->dead_state) break;
     }
     if (decode) {
         if (seen & (UINT64_C(1) << PAIR_SPACE)) sd->seen_space = 1;
@@ -4118,9 +4121,10 @@ static RAGEL_NOINLINE int32_t ragel_plain_ac_prefix(
 // unconsumed for the ordered dispatcher.
 static RAGEL_NOINLINE int32_t ragel_plain_prefix(
     const ragel_c_prog *restrict p, const uint8_t *restrict data, int32_t pos, int32_t end,
-    int32_t *restrict ac, uint64_t active_prod, uint64_t active_dfa, uint8_t any_sol,
+    int32_t *restrict ac, uint64_t *live, uint64_t active_dfa, uint8_t any_sol,
     ragel_c_scan_state *restrict st, ragel_c_sd_state *restrict sd, int decode, ragel_flag_sink sink
 ) {
+    uint64_t active_prod = *live;
     uint32_t ac_state = (uint32_t)*ac;
     const uint32_t *restrict props = p->byte_props;
     const uint8_t *restrict st2 = p->starter_second;
@@ -4133,7 +4137,12 @@ static RAGEL_NOINLINE int32_t ragel_plain_prefix(
         if ((!(active_prod & 1u) || (pr[0].trans2 && st->prod_states[0] < pr[0].num_states)) &&
             (!(active_prod & 2u) || (pr[1].trans2 && st->prod_states[1] < pr[1].num_states))) {
             switch (active_prod) {
-                case 3: return ragel_plain_products(p, data, pos, end, ac, 3, any_sol, st, sd, decode, sink);
+                case 3:
+                    pos = ragel_plain_products(p, data, pos, end, ac, 3, any_sol, st, sd, decode, sink);
+                    if (st->prod_states[0] != pr[0].dead_state) return pos;
+                    *live = 2;
+                    if (pos == end) return pos;
+                    /* fall through */
                 case 2: return ragel_plain_products(p, data, pos, end, ac, 2, any_sol, st, sd, decode, sink);
                 case 1: return ragel_plain_products(p, data, pos, end, ac, 1, any_sol, st, sd, decode, sink);
             }
@@ -4209,7 +4218,7 @@ static RAGEL_NOINLINE int32_t ragel_plain_prefix(
 // that would drain q1 or wake the decoded track to the ordered loop.
 static RAGEL_NOINLINE int32_t ragel_fork_prefix(
     const ragel_c_prog *p, const uint8_t *data, int32_t pos, int32_t end,
-    int32_t *ac, uint64_t active_prod, uint8_t any_sol, ragel_c_scan_state *st,
+    int32_t *ac, uint64_t *live, uint8_t any_sol, ragel_c_scan_state *st,
     ragel_c_sd_state *sd, uint8_t *norm_buf, int32_t *norm_from, int32_t *norm_to, ragel_flag_sink sink
 ) {
     int32_t queued = sd->q1_tail - sd->q1_head;
@@ -4231,8 +4240,8 @@ static RAGEL_NOINLINE int32_t ragel_fork_prefix(
     if (room > RAGEL_SD_DRAIN_BATCH) room = RAGEL_SD_DRAIN_BATCH;
     int32_t last = end - pos > room ? pos + room : end;
     int32_t committed;
-    if (active_prod) {
-        committed = ragel_plain_prefix(p, data, pos, last, ac, active_prod, 0, any_sol, st, sd, 0, sink);
+    if (*live) {
+        committed = ragel_plain_prefix(p, data, pos, last, ac, live, 0, any_sol, st, sd, 0, sink);
     } else {
         committed = ragel_plain_ac_prefix(p, data, pos, last, ac, any_sol, st, sd, 0, sink);
     }
@@ -4515,7 +4524,7 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
             if (decode && sd->forked) {
                 if (!st->num_runners && !active_dfa && active_prod <= 3 && end - i >= 2 &&
                     i <= sd->s0_next_idx) {
-                    i = ragel_fork_prefix(prog, data, i, end, &ac_state, active_prod, any_sol,
+                    i = ragel_fork_prefix(prog, data, i, end, &ac_state, &active_prod, any_sol,
                                           st, sd, norm_buf, norm_raw_from, norm_raw_to, (ragel_flag_sink){flags16, unf_flags16});
                     if (i == scan_limit) break;
                 }
@@ -4534,7 +4543,7 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
                         i = ragel_plain_ac_prefix(prog, data, i, end, &ac_state, any_sol, st, sd, decode,
                                                   (ragel_flag_sink){flags16, unf_flags16});
                     } else {
-                        i = ragel_plain_prefix(prog, data, i, end, &ac_state, active_prod, active_dfa, any_sol,
+                        i = ragel_plain_prefix(prog, data, i, end, &ac_state, &active_prod, active_dfa, any_sol,
                                                st, sd, decode, (ragel_flag_sink){0});
                     }
                     if (i == scan_limit) break;

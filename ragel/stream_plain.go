@@ -145,8 +145,8 @@ func (p *Program) plainPrefix(data []byte, start int, dst []byte, sc *Scratch, l
 	return i
 }
 
-// advancePlain commits only transitions that cannot trigger actions or
-// retire products. Keep the boundary byte for the ordered dispatcher.
+// advancePlain commits transitions without actions. Retire products on
+// the same byte as the scalar loop, only after all machines accept it.
 // The raw track also captures the span for its statistics and sketch.
 func (p *Program) advancePlain(data []byte, start, end int, stop uint32, tr *trackRuntime, dst []byte) int {
 	cm := &p.machines[MachineMain]
@@ -165,22 +165,29 @@ func (p *Program) advancePlain(data []byte, start, end int, stop uint32, tr *tra
 		if a >= 0x8000 {
 			break
 		}
+		activeNext := active
 		next0, next1 := a0, a1
 		if active&1 != 0 {
 			v := left.trans[int(a0)<<left.alphaShift|int(left.alphaMap[b])]
-			if v >= 0x80000000 || uint16(v) == left.deadState {
+			if v >= 0x80000000 {
 				break
 			}
 			next0 = uint16(v)
+			if next0 == left.deadState {
+				activeNext &^= 1
+			}
 		}
 		if active&2 != 0 {
 			v := right.trans[int(a1)<<right.alphaShift|int(byte(info>>plainProduct))]
-			if v >= 0x80000000 || uint16(v) == right.deadState {
+			if v >= 0x80000000 {
 				break
 			}
 			next1 = uint16(v)
+			if next1 == right.deadState {
+				activeNext &^= 2
+			}
 		}
-		ac, a0, a1 = int(a), next0, next1
+		ac, a0, a1, active = int(a), next0, next1, activeNext
 		if dst != nil {
 			dst[i-start] = b
 		}
@@ -188,6 +195,7 @@ func (p *Program) advancePlain(data []byte, start, end int, stop uint32, tr *tra
 	if i > start {
 		tr.acState, tr.prodStates[0], tr.prodStates[1] = ac, a0, a1
 		tr.dfaStartedMask = 0
+		tr.activeProdMask = active
 	}
 	return i
 }

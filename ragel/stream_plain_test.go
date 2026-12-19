@@ -654,3 +654,37 @@ func TestProductPrefixTripleNeighbors(t *testing.T) {
 		}
 	}
 }
+
+// A product can retire at a plain byte, while the other still has
+// pending effects. A stop before that byte must preserve both machines.
+func TestProductPrefixRetirement(t *testing.T) {
+	x := newProductPrefixTest(t)
+	for _, pos := range []int{0, 3, 4, 5, 10, 22, 28, 58, 111, 1023, 1091} {
+		for _, edge := range []string{"x", "y", "xy", "!", "x!", "%78", "x%41S", "%41x", "x\ntitle", "xAS", "AxS", "xrcvz"} {
+			for _, prefix := range []string{"", "%41"} {
+				raw := append([]byte(prefix), bytes.Repeat([]byte{'a'}, pos)...)
+				raw = append(raw, edge+"aaaASbegin end aaaaaaaaaaaaa"...)
+				o := x.modes[1]
+				o.MaxDecodeBytes = len(raw)
+				x.check(t, raw, 0, o)
+				for tr := TrackRaw; tr <= TrackBase64; tr++ {
+					a, b := x.fast.trackPtr(tr), x.slow.trackPtr(tr)
+					if a == nil || b == nil {
+						continue
+					}
+					if a.activeProdMask != b.activeProdMask {
+						t.Fatalf("track %d pos %d at %q: active %b want %b", tr, pos, edge, a.activeProdMask, b.activeProdMask)
+					}
+					for _, pr := range x.stream.prodDFAs {
+						for _, id := range pr.compIDs {
+							got, want := x.fast.TrackDFAState(tr, id), x.slow.TrackDFAState(tr, id)
+							if got != want {
+								t.Fatalf("track %d pos %d at %q: dfa %d state %d want %d", tr, pos, edge, id, got, want)
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+}
