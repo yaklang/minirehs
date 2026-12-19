@@ -120,6 +120,15 @@ func TestDecoderAndProductParity(t *testing.T) {
 			check("queued-block", []byte(prefix+value+"aa%20b%20%09c%20%0A%20"))
 		}
 	}
+	// Cross the live drain watermark. A block ends at the last
+	// unambiguous byte even if a later stage creates another escape.
+	for _, prefix := range []string{"%20%20", "%41%20%20", "%41%0A", "%E4", "%3Ctag"} {
+		for _, edge := range []string{"%252541", "%20", "%0A", "雪", "%3E%2526amp%253B"} {
+			group := strings.Repeat("Ab/0'd+*", 4)
+			text := prefix + group + edge + strings.Repeat(group, 72) + "resume%250A"
+			check("live-literal-block", []byte(text))
+		}
+	}
 	// The first whitespace can see a colon 23 bytes ahead, but not
 	// 24. Introduce it on different passes, including a live drain.
 	for _, colon := range []string{"%3A", "%253A", "%25253A", "x"} {

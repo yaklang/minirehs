@@ -1283,6 +1283,37 @@ static inline int sd_queued_literal(const uint8_t *data, int32_t h, int32_t tail
     }
 }
 
+#if RAGEL_RAW_WIDTH == 16
+// One byte of lookahead is available after this block.
+static inline int sd_literal16(const uint8_t *data) {
+    // Below 64, encode an unconditional stop in the high bit or
+    // require the next byte after OR with 32. The latter can only
+    // add false positives (e.g. control bytes folding to symbols).
+    // Keep '<' for tag age even if no substitution follows. Above
+    // 63 only backslash and non-ASCII bytes need the scalar path.
+    static const uint8_t lead[64] = {
+        [0] = 128, ['%'] = 128, ['&'] = 128, ['<'] = 128,
+        ['\t'] = 128, ['\n'] = 128, ['\r'] = 128,
+        ['/'] = '*', ['*'] = '/', ['0'] = 'x', ['$'] = '{',
+        ['\''] = '\'', ['"'] = '"'
+    };
+    uint8x16x4_t leads = {{vld1q_u8(lead), vld1q_u8(lead + 16),
+                          vld1q_u8(lead + 32), vld1q_u8(lead + 48)}};
+    uint8x16_t x = vld1q_u8(data);
+    uint8x16_t y = vld1q_u8(data + 1);
+    uint8x16_t need = vqtbl4q_u8(leads, x);
+    uint8x16_t hit = vceqq_u8(need, vorrq_u8(y, vdupq_n_u8(32)));
+    hit = vorrq_u8(hit, vceqq_u8(x, vdupq_n_u8('\\')));
+    hit = vorrq_u8(hit, vorrq_u8(x, need));
+    return !(vmaxvq_u8(hit) & 128);
+}
+
+static inline uint8x16_t sd_lower16(uint8x16_t bytes) {
+    uint8x16_t upper = vcltq_u8(vsubq_u8(bytes, vdupq_n_u8('A')), vdupq_n_u8(26));
+    return vorrq_u8(bytes, vandq_u8(upper, vdupq_n_u8(32)));
+}
+#endif
+
 // Each 16-bit lane accumulates at most UINT16_MAX bytes. A queued
 // literal run can start after an earlier prefix, so add to existing sums.
 static inline void sd_add_counts(ragel_c_sd_state *sd, uint64_t a, uint64_t b) {
@@ -1307,17 +1338,55 @@ static inline void sd_emit_literals(ragel_c_sd_state *sd, ragel_sd_buffers q, in
     uint32_t high = 0, overlong = 0;
     if (end - h > UINT16_MAX) end = h + UINT16_MAX;
     if (end - h > sd->norm_cap - start) end = h + (sd->norm_cap - start);
-    do {
-        uint8_t v = sd_lower(q.q2_data[j]);
-        age = sd_update_tag_age(age, v);
-        buf[start + (j - h)] = v;
-        sd_accum_norm_state(sd, v, start + (j - h));
-        a += sd_counts[v][0];
-        b += sd_counts[v][1];
-        high += v >= 128;
-        overlong += (v & 0xfe) == 0xc0;
-        ++j;
-    } while (j < end && sd_queued_literal(q.q2_data, j, sd->q2_tail));
+#if RAGEL_RAW_WIDTH == 16
+    // At a clean UTF-8 and tag boundary, closed ASCII groups can
+    // commit their trim counters and presence masks together.
+    if (age < 0 && !sd->content_enabled && sd->dec_utf8_state == 0 &&
+        (sd->nt_first_non_ws >= 0 || !sd_is_trim_ws(q.q2_data[h]))) {
+        uint64_t lo = 0, hi = 0;
+        while (end - j >= 16 && sd->q2_tail - j >= 17 &&
+               !sd_is_trim_ws(q.q2_data[j + 15]) && sd_literal16(q.q2_data + j)) {
+            uint8_t *dst = buf + start + (j - h);
+            vst1q_u8(dst, sd_lower16(vld1q_u8(q.q2_data + j)));
+            for (int k = 0; k < 16; ++k) {
+                unsigned c = dst[k];
+                lo |= sd_presence[c][0];
+                hi |= sd_presence[c][1];
+                a += sd_counts[c][0];
+                b += sd_counts[c][1];
+            }
+            j += 16;
+        }
+        if (j > h) {
+            sd->norm_byte_mask[0] |= lo;
+            sd->norm_byte_mask[1] |= hi;
+            if (sd->nt_first_non_ws < 0) {
+                sd->nt_first_non_ws = start;
+                sd->nt_first_byte = buf[start];
+            }
+            sd->nt_last_non_ws = start + (j - h) - 1;
+            sd->nt_last_byte = buf[sd->nt_last_non_ws];
+            sd->nt_blanks_committed += sd->nt_blanks_seen + (uint16_t)b;
+            sd->nt_nl_committed += sd->nt_nl_seen + (uint16_t)(b >> 32);
+            sd->nt_blanks_seen = sd->nt_nl_seen = 0;
+        }
+    }
+#endif
+    // The caller already checked h. On exiting the block loop,
+    // check the next byte before consuming any scalar tail.
+    if (j == h || (j < end && sd_queued_literal(q.q2_data, j, sd->q2_tail))) {
+        do {
+            uint8_t v = sd_lower(q.q2_data[j]);
+            age = sd_update_tag_age(age, v);
+            buf[start + (j - h)] = v;
+            sd_accum_norm_state(sd, v, start + (j - h));
+            a += sd_counts[v][0];
+            b += sd_counts[v][1];
+            high += v >= 128;
+            overlong += (v & 0xfe) == 0xc0;
+            ++j;
+        } while (j < end && sd_queued_literal(q.q2_data, j, sd->q2_tail));
+    }
     sd_add_counts(sd, a, b);
     sd->norm_high_bytes += high;
     sd->norm_overlong_leads += overlong;
@@ -1491,31 +1560,7 @@ static inline int32_t sd_stable_prefix(const uint8_t *data, int32_t n) {
     int32_t tag = n;
     int32_t i = 0;
 #if RAGEL_RAW_WIDTH == 16
-    // Below 64, encode an unconditional stop in the high bit or
-    // require the next byte after OR with 32. The latter can only
-    // add false positives (e.g. control bytes folding to symbols).
-    // Keep '<' for tag age even if no substitution follows. Above
-    // 63 only backslash and non-ASCII bytes need the scalar path.
-    static const uint8_t lead[64] = {
-        [0] = 128, ['%'] = 128, ['&'] = 128, ['<'] = 128,
-        ['\t'] = 128, ['\n'] = 128, ['\r'] = 128,
-        ['/'] = '*', ['*'] = '/', ['0'] = 'x', ['$'] = '{',
-        ['\''] = '\'', ['"'] = '"'
-    };
-    if (n >= 17) {
-        uint8x16x4_t leads = {{vld1q_u8(lead), vld1q_u8(lead + 16),
-                              vld1q_u8(lead + 32), vld1q_u8(lead + 48)}};
-        while (n - i >= 17) {
-            uint8x16_t x = vld1q_u8(data + i);
-            uint8x16_t y = vld1q_u8(data + i + 1);
-            uint8x16_t need = vqtbl4q_u8(leads, x);
-            uint8x16_t hit = vceqq_u8(need, vorrq_u8(y, vdupq_n_u8(32)));
-            hit = vorrq_u8(hit, vceqq_u8(x, vdupq_n_u8('\\')));
-            hit = vorrq_u8(hit, vorrq_u8(x, need));
-            if (vmaxvq_u8(hit) & 128) break;
-            i += 16;
-        }
-    }
+    while (n - i >= 17 && sd_literal16(data + i)) i += 16;
 #endif
     for (; i < n; ++i) {
         uint8_t b = data[i];
@@ -1609,6 +1654,19 @@ static void sd_drain_q1(
         if (sd->s1_tag_age < 0 && sd->q1_tail - min_keep - h >= 4 &&
             sd->stage_cap - 4 - sd->q2_tail >= 4) {
             const uint8_t *src = q.q1_data + h;
+#if RAGEL_RAW_WIDTH == 16
+            if (sd->q1_tail - min_keep - h >= 16 && sd->q1_tail - h >= 17 &&
+                sd->stage_cap - 4 - sd->q2_tail >= 16 && sd_literal16(src)) {
+                int32_t dst = sd->q2_tail;
+                vst1q_u8(q.q2_data + dst, sd_lower16(vld1q_u8(src)));
+                memcpy(q.q2_rf + dst, q.q1_rf + h, 16 * sizeof(int32_t));
+                memcpy(q.q2_rt + dst, q.q1_rt + h, 16 * sizeof(int32_t));
+                sd->q1_head = h + 16;
+                sd->q2_tail = dst + 16;
+                sd->s1_css_hex_run = 0;
+                continue;
+            }
+#endif
             if (!(ragel_sd_lead[src[0]] | ragel_sd_lead[src[1]] | ragel_sd_lead[src[2]] | ragel_sd_lead[src[3]])) {
                 int32_t dst = sd->q2_tail;
                 for (int j = 0; j < 4; j++) q.q2_data[dst + j] = sd_lower(src[j]);
