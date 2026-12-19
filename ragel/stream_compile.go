@@ -3816,6 +3816,7 @@ func (b *Builder) compileStreaming(opts ...minirehs.Option) (*Program, error) {
 		prodSlotOfDFA:      prodSlotOfDFA,
 		numSubMachines:     len(b.trackStateSpecs),
 		subAutoStartMask:   subAutoStartMask,
+		regionEOF:          b.regionEOF,
 		subEOFOnlyMask:     subEOFOnlyMask,
 		deferredSketchMask: deferredSketchMask,
 		subFactories:       subFactories,

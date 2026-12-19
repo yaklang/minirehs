@@ -78,6 +78,7 @@ type Program struct {
 
 	numSubMachines     int
 	subAutoStartMask   uint64
+	regionEOF          func(*ActionCtx, uint64, uint64) uint64
 	subEOFOnlyMask     uint64
 	deferredSketchMask uint64
 	subFactories       []func() TrackState

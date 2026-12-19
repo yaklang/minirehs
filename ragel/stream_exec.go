@@ -105,6 +105,7 @@ type trackRuntime struct {
 	subs           []TrackState
 	activeSubMask  uint64
 	subEnteredMask uint64
+	subAccessMask  uint64
 
 	rawSOIState    uint16
 	trimSOIState   uint16
@@ -427,6 +428,7 @@ func (tr *trackRuntime) reset(nc, ns int, initCtx ContextFlag, p *Program, skipS
 		tr.dfaEnteredMask = 0
 	}
 	if p != nil && len(tr.subs) > 0 {
+		tr.subAccessMask = 0
 		autoSubs := p.subAutoStartMask &^ skipSubMask
 		m := autoSubs
 		for m != 0 {
@@ -2111,6 +2113,9 @@ func (p *Program) finalizeTrackEOF(sc *Scratch, tr *trackRuntime, trackKind Trac
 			rawTo:     len(raw),
 		}
 		sm := tr.subEnteredMask
+		if sc.regionLane && p.regionEOF != nil {
+			sm &= p.regionEOF(&sc.actx, sm, tr.subAccessMask) | ^p.subEOFOnlyMask
+		}
 		for sm != 0 {
 			id := bits.TrailingZeros64(sm)
 			sm &= sm - 1

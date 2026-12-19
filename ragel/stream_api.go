@@ -609,6 +609,22 @@ func (b *Builder) RegisterTrackState(name string, autoStart bool, factory func()
 	return id
 }
 
+// SetRegionEOFFilter selects EOF-only callbacks on RegionScanner lanes.
+// fn runs after all DFA end effects, before any TrackState.OnEOF. It sees
+// the entered states and the states looked up via ActionCtx.TrackState on
+// this track. Each bit corresponds to a SubMachineID. Clearing a bit must
+// be safe even after earlier OnEOF callbacks have executed. Keep a bit
+// when the decision depends on such a callback. fn must be read-only.
+//
+// The filter cannot wake an excluded state, filter a stepping observer,
+// change Reset or reorder callbacks. Ordinary scans are unaffected.
+func (b *Builder) SetRegionEOFFilter(fn func(ctx *ActionCtx, entered, accessed uint64) uint64) {
+	if fn == nil || b.regionEOF != nil {
+		panic("ragel: expected a single non-nil region EOF filter")
+	}
+	b.regionEOF = fn
+}
+
 // DefineParallelDFA declaratively defines a finite-state machine stepped in parallel per track.
 // Pure autoStart ParallelDFAs with compatible effects are automatically product-merged at compile time.
 func (b *Builder) DefineParallelDFA(name string, autoStart bool, fn func(d *ParallelDFABuilder)) DFAID {
@@ -1621,6 +1637,7 @@ func (c *ActionCtx) TrackState(id SubMachineID) TrackState {
 	if int(id) >= len(c.tr.subs) {
 		return nil
 	}
+	c.tr.subAccessMask |= uint64(1) << id
 	return c.tr.subs[id]
 }
 

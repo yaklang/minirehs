@@ -135,6 +135,7 @@ type Builder struct {
 	regNames        []string
 	parallelDFAs    []parallelDFASpec
 	trackStateSpecs []trackStateSpec
+	regionEOF       func(*ActionCtx, uint64, uint64) uint64
 	modules         []string
 	runePrefixes    bool
 	acLookbehind    bool
