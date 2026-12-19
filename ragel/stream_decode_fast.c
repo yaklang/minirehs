@@ -234,6 +234,10 @@ static int sd_has_escape_trigger_at(const uint8_t *src, int32_t i, int32_t n) {
     }
 }
 
+// Same lookahead as isSplitURISchemeAt. The queued negative check
+// and the recognizer must always use the same horizon.
+enum { SD_SCHEME_LOOKAHEAD = 24 };
+
 static int sd_is_split_uri_scheme_at(const uint8_t *prev_bytes, int32_t prev_len, const uint8_t *src, int32_t n) {
     if (prev_len == 0 || !sd_is_alpha(prev_bytes[prev_len - 1])) return 0;
     uint8_t word[16];
@@ -247,7 +251,7 @@ static int sd_is_split_uri_scheme_at(const uint8_t *prev_bytes, int32_t prev_len
     }
     int32_t j = 0;
     int found_colon = 0;
-    while (j < n && j < 24 && wl < 15) {
+    while (j < n && j < SD_SCHEME_LOOKAHEAD && wl < 15) {
         uint8_t c = src[j];
         if (c == '\t' || c == '\r' || c == '\n') {
             j++;
@@ -1258,6 +1262,12 @@ static inline int sd_queued_literal(const uint8_t *data, int32_t h, int32_t tail
     uint8_t next = h + 1 < tail ? data[h + 1] : 0;
     switch (b) {
         case '+': return 1;
+        case '\r': case '\n': case '\t': {
+            // Only a split URI scheme can consume this whitespace.
+            int32_t available = tail - h;
+            if (available > SD_SCHEME_LOOKAHEAD) available = SD_SCHEME_LOOKAHEAD;
+            return !memchr(data + h, ':', (size_t)available);
+        }
         case '0': return (next | 32) != 'x';
         case '/': return next != '*';
         case '*': return next != '/';

@@ -108,6 +108,16 @@ func TestDecoderAndProductParity(t *testing.T) {
 			check("queued-lookahead", []byte("%20"+strings.Repeat("a", n)+suffix+"resume"))
 		}
 	}
+	// The first whitespace can see a colon 23 bytes ahead, but not
+	// 24. Introduce it on different passes, including a live drain.
+	for _, colon := range []string{"%3A", "%253A", "%25253A", "x"} {
+		for _, width := range []int{1, 22, 23} {
+			for _, sep := range []string{"\r", "\n", "\t"} {
+				piece := " htt" + strings.Repeat(sep, width) + "p" + colon + "//example.test/"
+				check("queued-scheme", []byte("%20"+piece+"resume"+strings.Repeat("a", 2313)+piece))
+			}
+		}
+	}
 	// In a forked span, zero, one or three emitted bytes can precede
 	// a raw callback. Check offsets and decoded state around each drain.
 	for _, n := range []int{8, 1076, 1077, 1078, 1079, 1080, 1333, 1335, 2159, 3519} {
