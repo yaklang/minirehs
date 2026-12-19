@@ -77,7 +77,8 @@ type trackRuntime struct {
 	callStack  [MaxCallStack]callFrame
 
 	trackFixed
-	grammar *SyntaxState
+	grammar     *SyntaxState
+	localTokens bool
 
 	prodStates     []uint16
 	activeProdMask uint64

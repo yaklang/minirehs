@@ -4194,9 +4194,9 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
 
     unsigned token_max = 0, field_max = 0;
     if (mode == STREAM_STRUCTURAL) {
-        token_max = (st->sync_lexer ? RAGEL_REDUCE_TOKENS : RAGEL_SYNTAX_BATCH) -
+        token_max = (st->lexer_mode ? RAGEL_REDUCE_TOKENS : RAGEL_SYNTAX_BATCH) -
                     (tf->field_lex.mode ? 6u : 2u);
-        field_max = (st->sync_lexer ? RAGEL_REDUCE_BYTES : RAGEL_FIELD_BATCH) - 4u;
+        field_max = (st->lexer_mode ? RAGEL_REDUCE_BYTES : RAGEL_FIELD_BATCH) - 4u;
         cgo->token_count = 0;
         cgo->field_count = 0;
         cgo->syntax_yield = 0;
@@ -4679,9 +4679,10 @@ DEFINE_SCAN(STREAM_TRIAGE)
 int32_t ragel_scan_raw_fast(SCAN_PARAMS) {
     const ragel_c_scan_state *st = &cgo->st;
 #define SCAN(mode) scan_##mode(SCAN_ARGS)
-    // Alternative decoders share a Go lexer. The committed range is
+    // Local reducers and alternative decoders use a Go lexer. The committed range is
     // already in data, so they require neither native lexer nor queue.
-    if (tf->lexer.limit && tf->field_lex.profile != RAGEL_FIELD_ALTERNATIVES)
+    if (tf->lexer.limit && st->lexer_mode != RAGEL_LEXER_LOCAL &&
+        tf->field_lex.profile != RAGEL_FIELD_ALTERNATIVES)
         return SCAN(STREAM_STRUCTURAL);
     if (!prog->ac_use32) {
         if (st->track_only) {

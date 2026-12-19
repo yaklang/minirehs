@@ -536,7 +536,7 @@ typedef struct {
 
     uint8_t  track_only;
     uint8_t  track_kind;
-    uint8_t  sync_lexer;
+    uint8_t  lexer_mode;
     uint8_t  collect_morph;
     uint8_t  has_role_lut;
     uint8_t  need_quote_bracket;
@@ -651,6 +651,7 @@ typedef struct {
 } ragel_c_syntax_lexer;
 
 #define RAGEL_FIELD_ALTERNATIVES 2
+#define RAGEL_LEXER_LOCAL 2
 typedef struct {
     ragel_c_syntax_lexer lexer;
     uint32_t pos, from;

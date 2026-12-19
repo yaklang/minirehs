@@ -626,3 +626,43 @@ func (l *fieldLexer) sextet(c byte) (byte, bool) {
 	l.bits = v << (2 + 2*k)
 	return out, k != 0
 }
+
+// consumeFieldSpan feeds a single-view observer once per committed byte.
+// A complete percent triplet after the initial fork has one edit and one
+// output. Leave the first trigger, split triplets and malformed escapes
+// to push so a return to the scalar loop preserves the decoder state.
+func (tr *trackRuntime) consumeFieldSpan(data []byte, start uint32) {
+	s, l := tr.grammar, &tr.fieldLex
+	for j := 0; j < len(data); j++ {
+		b, at := data[j], start+uint32(j)
+		if l.mode == FieldPercent {
+			if l.state == fieldPrefix && b != '%' {
+				tr.lexer.push(b, at, s)
+				continue
+			}
+			if l.state == fieldText {
+				if b != '%' {
+					l.from = at
+					l.emitByte(s, b)
+					continue
+				}
+				if len(data)-j >= 3 {
+					hi, lo := unhexByte(data[j+1]), unhexByte(data[j+2])
+					if hi >= 0 && lo >= 0 {
+						l.from, l.value = at, uint16(hi<<4|lo)
+						s.field.view.edit(l.pos, 3, 1)
+						l.emitByte(s, byte(l.value))
+						j += 2
+						continue
+					}
+				}
+			}
+		}
+		if l.mode != FieldIdentity {
+			l.push(b, at, &tr.lexer, s)
+		}
+		if l.only == 0 || l.state == fieldPrefix {
+			tr.lexer.push(b, at, s)
+		}
+	}
+}

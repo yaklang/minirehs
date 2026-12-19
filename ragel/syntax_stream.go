@@ -77,6 +77,7 @@ func (tr *derivedTrack) configure(p *Program, o SyntaxOptions, reduce TokenReduc
 }
 
 func (tr *trackRuntime) configureSyntax(o SyntaxOptions, reduce TokenReducer, fieldOnly bool) {
+	tr.localTokens = false
 	tr.lexer = syntaxLexer{}
 	tr.fieldLex = fieldLexer{}
 	if tr.grammar == nil {
@@ -135,12 +136,16 @@ func (sc *Scratch) TrackSyntax(track TrackKind) *SyntaxSummary {
 	return &tr.grammar.out
 }
 
+// One bounded commit can hold 128 three-byte percent escapes.
+const maxLocalFieldBytes = 3 * 128
+
 type regionSyntax struct {
 	opts         SyntaxOptions
 	selectRegion func(index int) bool
 	plan         func(index int) SyntaxOptions
 	tokenPlan    func(index int) (SyntaxOptions, TokenReducer)
 	fieldOnly    bool
+	localTokens  bool
 }
 
 func (r *regionSyntax) active() bool {
@@ -218,6 +223,19 @@ func (s *RegionScanner) SetFieldTokenPlan(plan func(index int) (SyntaxOptions, T
 	return nil
 }
 
+// SetLocalFieldTokenPlan is like SetFieldTokenPlan for reducers that
+// read only the token and their own registers, and modify only those
+// registers. They must not depend on interleaving with other callbacks.
+// Each field still receives its tokens in order, before its region visit.
+// A nil plan disables collection.
+func (s *RegionScanner) SetLocalFieldTokenPlan(plan func(index int) (SyntaxOptions, TokenReducer)) error {
+	if err := s.SetFieldTokenPlan(plan); err != nil {
+		return err
+	}
+	s.syntax.localTokens = plan != nil
+	return nil
+}
+
 func (s *RegionScanner) selectSyntax(lanes []*Scratch) error {
 	for i, sc := range lanes {
 		o := s.syntax.opts
@@ -247,6 +265,10 @@ func (s *RegionScanner) selectSyntax(lanes []*Scratch) error {
 			continue
 		}
 		sc.configurePlan(o, reduce, s.syntax.fieldOnly)
+		// Keep the synchronous lexer for large fields and observers that
+		// need the profile queue. This choice belongs to this input only.
+		sc.rawTrack.localTokens = s.syntax.localTokens && reduce != nil && o.Languages != 0 &&
+			!o.FieldProfile && len(s.data[i]) <= maxLocalFieldBytes
 	}
 	return nil
 }

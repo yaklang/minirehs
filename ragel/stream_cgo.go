@@ -1182,7 +1182,10 @@ func trackArenaPtr(tr *trackRuntime) *C.int32_t {
 
 func marshalTrackAutomatonIn(st *C.ragel_c_scan_state, tr *trackRuntime) c99AutoMasks {
 	st.track_kind = C.uint8_t(tr.trackKind)
-	st.sync_lexer = boolToU8(tr.lexer.limit != 0 && tr.grammar.reduce != nil)
+	st.lexer_mode = boolToU8(tr.lexer.limit != 0 && tr.grammar.reduce != nil)
+	if tr.localTokens {
+		st.lexer_mode = C.RAGEL_LEXER_LOCAL
+	}
 	st.num_runners = C.uint8_t(len(tr.runners))
 	if len(tr.runners) != 0 {
 		dst := (*[c99RunnerCapacity]glushkovRunner)(unsafe.Pointer(&st.runners))
@@ -1293,6 +1296,12 @@ func marshalTrackAutomatonOut(st *C.ragel_c_scan_state, tr *trackRuntime, pre c9
 // Only native field decoders need a separate output buffer. Raw bytes
 // remain borrowed from this scan, clipped to both commit and syntax limits.
 func (tr *trackRuntime) consumeRawSyntax(sc *Scratch, data []byte, start, end int) bool {
+	if tr.localTokens {
+		if stop := min(end, int(tr.lexer.limit)); start < stop {
+			tr.consumeFieldSpan(data[start:stop], uint32(start))
+		}
+		return false
+	}
 	if tr.fieldLex.profile == alternativeProfile {
 		if stop := min(end, int(tr.lexer.limit)); start < stop {
 			if end == len(data) && tr.grammar.alternatives.reusePending != 0 {

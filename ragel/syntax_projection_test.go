@@ -303,3 +303,102 @@ func FuzzSyntaxProjection(f *testing.F) {
 		}
 	})
 }
+
+// A local plan may use the Go lexer on a committed span. Compare it to
+// the synchronous lexer with the same reducer across cutoffs, callbacks
+// inside ordinary words and percent sequences, and reused lanes.
+func TestLocalFieldTokenPlan(t *testing.T) {
+	p := syntaxProgram(t)
+	defer p.Close()
+	opts := contentOptions()
+	opts.ContentMinBytes = 0
+	inputs := [][]byte{
+		[]byte("item%20AS%20title%3D%34%32"),
+		[]byte("%20%2AS%0Aas%2"),
+		[]byte("book%20AS%G1part"),
+		[]byte("AS+%2B%25%30%00%FF"),
+		[]byte("AS%20x%41%42%43"),
+		[]byte("unit%20AS%09amount"),
+		[]byte("title\\u0020AS\\u0020item"),
+		[]byte("AS 2e4"),
+	}
+	for _, n := range []int{maxLocalFieldBytes - 1, maxLocalFieldBytes, maxLocalFieldBytes + 1} {
+		inputs = append(inputs, bytes.Repeat([]byte("a%20AS%2B"), (n+8)/9)[:n])
+	}
+	plan := func(i int) (SyntaxOptions, TokenReducer) {
+		o := SyntaxOptions{Languages: SyntaxAll, Field: FieldPercent}
+		switch i {
+		case 3:
+			o.MaxTokens = 3
+		case 4:
+			o.MaxBytes = 8 // cut in the second escape
+		case 5:
+			o.FieldProfile = true
+		case 6:
+			o.Field = FieldJSONString
+		case 7:
+			o.Field = FieldIdentity
+		}
+		return o, testReduce
+	}
+	for _, engine := range []*Program{p, p.PureGoView()} {
+		reg, err := engine.NewRegionScanner()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer reg.Close()
+		ref, err := engine.NewScratch()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ref.Close()
+		for _, local := range []bool{true, false, true} {
+			set := reg.SetFieldTokenPlan
+			if local {
+				set = reg.SetLocalFieldTokenPlan
+			}
+			if err := set(plan); err != nil {
+				t.Fatal(err)
+			}
+			seen := 0
+			visit := func(i int, b []byte, sc *Scratch) {
+				o, reduce := plan(i)
+				if i != seen || sc.rawTrack.localTokens != (local && len(b) <= maxLocalFieldBytes && !o.FieldProfile) {
+					t.Fatalf("field %d, local plan %t", i, local)
+				}
+				seen++
+				if err := ref.SetSyntaxReducer(o, reduce); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := engine.ScanStream(b, 0, opts, ref); err != nil {
+					t.Fatal(err)
+				}
+				checkProjectedLane(t, ref, sc, o, true)
+				for j := 0; j < sc.Stats.NormLen; j++ {
+					a, z := ref.NormRawRange(j, j+1)
+					lo, hi := sc.NormRawRange(j, j+1)
+					if a != lo || z != hi {
+						t.Fatalf("field %d normalized position %d", i, j)
+					}
+				}
+			}
+			if err = reg.Begin(0, opts, RegionLimits{}, visit); err != nil {
+				t.Fatal(err)
+			}
+			if reg.SetLocalFieldTokenPlan(nil) == nil {
+				t.Fatal("changed a running plan")
+			}
+			for i, b := range inputs {
+				if ok, err := reg.Push(i, b); err != nil || !ok {
+					t.Fatal(i, err)
+				}
+			}
+			if _, err = reg.Finish(); err != nil || seen != len(inputs) {
+				t.Fatal(seen, err)
+			}
+		}
+		if err = reg.SetLocalFieldTokenPlan(nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
