@@ -387,3 +387,55 @@ func TestProductPrefixEscapedTagAge(t *testing.T) {
 		}
 	}
 }
+
+// Secondary-byte filters may over-dispatch, but a valid decoder lead
+// must reach the ordered step in either position of a paired transition.
+func TestProductPrefixHighLookahead(t *testing.T) {
+	x := newProductPrefixTest(t)
+	forms := []string{
+		"\xc0\x80", "\xc1\x81", "\xc4\x8a", "\xc4\x8d", "\xe0\x80\x81", "\xe2\x80\x8b", "\xe2\x80\xae",
+		"\xe5\x98\x8a", "\xe5\x98\x8d", "\xef\xbb\xbf", "\xef\xbf\xbd", "\xef\xbc\x8e", "\xef\xbc\x8f",
+		"\xef\xbc\x9c", "\xef\xbc\x9e", "\xf0\x80\x80\x81", "資料", "%41", "\xe5x", "\xe0*", "\xef{",
+	}
+	for _, s := range forms {
+		for _, prefix := range []string{"zzzzzzzzzzzz", "zzzzzzzzzzzzz", "xyzzzzzzzzzz", "yzzzzzzzzzzzz", "%41zzzzzzzzzz"} {
+			raw := []byte(prefix + s + "AS begin end 0123456789")
+			opt := x.modes[1]
+			for n := 0; n <= len(s)+1; n++ {
+				opt.MaxDecodeBytes = len(prefix) + n
+				if n > len(s) {
+					opt.MaxDecodeBytes = len(raw)
+				}
+				x.check(t, raw, 0, opt)
+			}
+		}
+	}
+}
+
+// A valid %HH may be the first byte of a multi-triplet form. Vary
+// the next byte and the decode budget independently of the raw suffix.
+func TestPercentByteBoundaries(t *testing.T) {
+	x := newProductPrefixTest(t)
+	const hex = "0123456789aBcDeF"
+	for v := 0; v < 256; v++ {
+		for _, suffix := range []string{"%80%80%81", "%20", "%2e", "%BF", "%q5", "Z"} {
+			raw := []byte("%41eyebook%")
+			raw = append(raw, hex[v>>4], hex[v&15])
+			end := len(raw)
+			raw = append(raw, suffix...)
+			raw = append(raw, " data AS 0123456789"...)
+			for _, limit := range []int{end - 1, end, len(raw)} {
+				opt := x.modes[v&1]
+				opt.MaxDecodeBytes = limit
+				x.check(t, raw, 0, opt)
+				for k := range x.fast.NormBytes() {
+					a, b := x.fast.NormRawRange(k, k+1)
+					c, d := x.slow.NormRawRange(k, k+1)
+					if a != c || b != d {
+						t.Fatalf("byte=%02x tail=%s limit=%d at %d mapped to [%d,%d), want [%d,%d)", v, suffix, limit, k, a, b, c, d)
+					}
+				}
+			}
+		}
+	}
+}

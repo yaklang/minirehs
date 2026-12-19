@@ -954,15 +954,14 @@ static inline sd_step_res sd_decode_one_step(
         r.emit[0] = sd_lower(b);
         return r;
     }
-    /* Ordinary percent-encoded ASCII. Leave NUL, whitespace
-     * controls and multibyte forms to the contextual decoder. */
+    // Keep this fast path identical to direct first-queue emission.
     if (b == '%') {
-        uint8_t ascii = ragel_sd_percent_ascii(src, n);
-        if (ascii) {
+        uint8_t decoded = ragel_sd_percent_byte(src, n);
+        if (decoded) {
             sd_step_res r = {0};
             r.consumed = 3;
             r.emit_len = r.changed = 1;
-            r.emit[0] = sd_lower(ascii);
+            r.emit[0] = sd_lower(decoded);
             if (!pass) cnt->url_enc_bytes += 3;
             return r;
         }

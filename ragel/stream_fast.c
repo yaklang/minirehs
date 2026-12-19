@@ -712,20 +712,24 @@ static void ragel_compile_plain(ragel_c_prog *p) {
         if (prop & BYTE_LINE) head |= PAIR_LINE;
         if (prop & BYTE_SD_FORK) {
             switch (b) {
-                case '0': head |= PAIR_HEX; break;
-                case '/': head |= PAIR_COMMENT; break;
+                // Mirror sd_has_utf8_evasion_at for leads with a narrow
+                // continuation set. Share bits with ASCII pairs. An
+                // alias only requests a closer look by the decoder.
+                case '0': case 0xe5: head |= PAIR_HEX; break;
+                case '/': case 0xe0: case 0xe2: case 0xf0: head |= PAIR_COMMENT; break;
                 case '"': head |= PAIR_DQUOTE; break;
                 case 0x27: head |= PAIR_SQUOTE; break;
-                case '$': head |= PAIR_BRACE; break;
+                case '$': case 0xc4: case 0xef: head |= PAIR_BRACE; break;
                 default: head |= PAIR_OTHER; break;
             }
         }
         unsigned tail = p->starter_second[b] | PAIR_LINE | PAIR_OTHER;
-        if ((b | 32u) == 'x') tail |= PAIR_HEX;
-        if (b == '*') tail |= PAIR_COMMENT;
+        if ((b | 32u) == 'x' || b == 0x98) tail |= PAIR_HEX;
+        if (b == '*' || b == 0x80) tail |= PAIR_COMMENT;
         if (b == '"') tail |= PAIR_DQUOTE;
         if (b == 0x27) tail |= PAIR_SQUOTE;
-        if (b == '{') tail |= PAIR_BRACE;
+        if (b == '{' || b == 0x8a || b == 0x8d || b == 0xbb || b == 0xbc || b == 0xbf)
+            tail |= PAIR_BRACE;
         // The low byte of the root transition always names a valid row:
         // truncation removes the output bit and can only lower the index.
         // It is used exclusively to predict an incoming state.
@@ -4161,7 +4165,7 @@ static RAGEL_NOINLINE int32_t ragel_fork_prefix(
                 // A later substitution can still supply an 'x'.
                 sd->q1_may_decode = 1;
             } else {
-                uint8_t escaped = b == '%' ? ragel_sd_percent_ascii(data + i, st->dec_limit - i) : 0;
+                uint8_t escaped = b == '%' ? ragel_sd_percent_byte(data + i, st->dec_limit - i) : 0;
                 if (escaped == 0) {
                     sd->q1_tail = k;
                     sd->s0_next_idx = i;

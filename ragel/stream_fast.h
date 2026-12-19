@@ -492,19 +492,26 @@ static inline ragel_sd_buffers ragel_sd_views(const ragel_c_sd_state *sd,
 enum { RAGEL_SD_MAX_EMIT = 3, RAGEL_SD_LOOKAHEAD = 1080, RAGEL_SD_DRAIN_BATCH = 256 };
 
 static inline int sd_unhex(uint8_t b) {
-    if (b >= '0' && b <= '9') return (int)(b - '0');
-    if (b >= 'a' && b <= 'f') return (int)(b - 'a' + 10);
-    if (b >= 'A' && b <= 'F') return (int)(b - 'A' + 10);
-    return -1;
+    // Store one plus the nibble. Invalid bytes map to zero.
+    static const uint8_t digit[256] = {
+        ['0']=1, ['1']=2, ['2']=3, ['3']=4, ['4']=5,
+        ['5']=6, ['6']=7, ['7']=8, ['8']=9, ['9']=10,
+        ['a']=11, ['b']=12, ['c']=13, ['d']=14, ['e']=15, ['f']=16,
+        ['A']=11, ['B']=12, ['C']=13, ['D']=14, ['E']=15, ['F']=16
+    };
+    return (int)digit[b] - 1;
 }
 
-// This subset consumes exactly three raw bytes and emits one byte.
-// Zero means the contextual decoder must decide. Its controls, Unicode,
-// multibyte forms and invalid triplets must stay on the general path.
-static inline uint8_t ragel_sd_percent_ascii(const uint8_t *src, int32_t n) {
-    if (n < 3 || (unsigned)(src[1] - '2') > 5) return 0;
-    int lo = sd_unhex(src[2]);
-    return lo < 0 ? 0 : (uint8_t)(((src[1] - '0') << 4) | lo);
+// One ordinary encoded byte. The contextual decoder handles controls,
+// malformed triplets and leads that can consume a following triplet.
+// The resulting byte is still submitted to every later decoder stage.
+static inline uint8_t ragel_sd_percent_byte(const uint8_t *src, int32_t n) {
+    if (n < 3) return 0;
+    int hi = sd_unhex(src[1]), lo = sd_unhex(src[2]);
+    if (hi < 2 || lo < 0) return 0;
+    uint8_t b = (uint8_t)((hi << 4) | lo);
+    if ((b & 0xfeu) == 0xc0 || b == 0xe0 || b == 0xf0) return 0;
+    return b;
 }
 
 static inline int32_t sd_update_tag_age(int32_t cur_age, uint8_t out_b) {
