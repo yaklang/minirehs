@@ -267,3 +267,32 @@ func TestPackedPlainHistory(t *testing.T) {
 		}
 	}
 }
+
+// An escape can consume a suffix that still needs raw transitions. The
+// following literal run must neither enqueue it again nor defer a drain.
+func TestProductPrefixQueueBoundaries(t *testing.T) {
+	x := newProductPrefixTest(t)
+	x.stream = x.stream.PureGoView()
+	fill := bytes.Repeat([]byte("zA.a"), 560)
+	for _, lead := range []string{"x", "y", "xy", "z"} {
+		for _, size := range []int{11, 12, 13, 63, 64, 65, 127, 128, 129, 1078, 1079, 1080, 1081, 1084, 2163} {
+			data := append([]byte(lead+"%41"), fill[:size]...)
+			data = append(data, "+\t*%2561%20\r\n title\x00!"...)
+			for k, opt := range x.modes {
+				opt.EnableWindowEntropy = k%2 == 0
+				x.check(t, data[:size:size], 0, opt)
+				for _, n := range []int{size - 1, size + 2, len(data)} {
+					opt.MaxDecodeBytes = n
+					x.check(t, data[:len(data):len(data)], 0, opt)
+					for j := range x.fast.NormBytes() {
+						a, b := x.fast.NormRawRange(j, j+1)
+						c, d := x.slow.NormRawRange(j, j+1)
+						if a != c || b != d {
+							t.Fatalf("prefix=%q n=%d cap=%d norm[%d] range [%d,%d), want [%d,%d)", lead, size, n, j, a, b, c, d)
+						}
+					}
+				}
+			}
+		}
+	}
+}

@@ -2507,7 +2507,15 @@ func (p *Program) stepTrackSlice(sc *Scratch, tr *trackRuntime, trackKind TrackK
 	}
 	useC99 := p.hasC99Fast() && limit-cur >= c99MinChunk && len(trackBuf) <= 0x7fffffff
 	skipUntil := cur
+	end := min(limit, len(trackBuf)-1)
+	plain := !useC99 && p.plain != nil && tr.lexer.limit == 0 && tr.layout.limit == 0 && end-cur >= 6
 	for cur < limit {
+		if plain && cur > 0 && end-cur >= 6 && !tr.livePrefix() && tr.activeProdMask <= 3 && tr.activeDFAMask|tr.activeSubMask == 0 && len(tr.runners) == 0 && !tr.hasPendingTrim {
+			cur = p.advancePlain(trackBuf, cur, end, plainLine, tr, nil)
+			if cur >= limit {
+				break
+			}
+		}
 		if useC99 && cur >= skipUntil && limit-cur >= c99MinChunk &&
 			tr.curMachine == MachineMain && len(tr.runners) <= c99RunnerCapacity &&
 			(tr.activeDFAMask&^p.cPureDFAMask) == 0 && tr.activeSubMask == 0 {
@@ -2822,7 +2830,7 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 		// the raw accumulator current at each possible native handoff.
 		var sketchBytes [128]byte
 		buffered := 0
-		batchSketch := !useC99 && n >= 64
+		batchSketch := !useC99 && n >= 12
 		plain := batchSketch && p.plain != nil && opts.EnableInlineDecode == opts.EnableBase64Peek &&
 			collectMorph && sc.rawTrack.lexer.limit == 0 &&
 			sc.rawTrack.layout.limit == 0 && sc.content.enabled == 0
@@ -2866,7 +2874,8 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 
 			// A prefix contains no possible callback. Process its last
 			// boundary byte below, with the same observers as any event.
-			if plain && !live && sc.rawTrack.activeProdMask == 2 && (!opts.EnableInlineDecode || !sc.sd.forked) && i >= 3 &&
+			if plain && !live && sc.rawTrack.activeProdMask <= 3 && i >= 3 &&
+				(!opts.EnableInlineDecode || !sc.sd.forked || sc.sd.q1.tail-sc.sd.q1.head < decodeLookahead-6) &&
 				sc.rawTrack.activeDFAMask|sc.rawTrack.activeSubMask == 0 &&
 				len(sc.rawTrack.runners) == 0 && !sc.rawTrack.hasPendingTrim && lv.utf8State == 0 {
 				advanced := p.plainPrefix(data, i, sketchBytes[buffered:], sc, lv, roleLUT, opts.EnableSyntaxWindow, opts.EnableInlineDecode)

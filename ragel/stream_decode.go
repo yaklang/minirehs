@@ -10,6 +10,7 @@ import (
 
 const (
 	decLookaheadLag   = 384
+	decodeLookahead   = 1080
 	decodeStageBufCap = 2048
 )
 
@@ -1912,7 +1913,7 @@ func (sd *streamDecoder) pushNormByte(b byte, rf, rt int32, normBuf []byte, norm
 }
 
 func (sd *streamDecoder) drainQ2(atEOF bool, normBuf []byte, normRawFrom, normRawTo []int32, stats *StreamStats) {
-	minKeep := 1080
+	minKeep := decodeLookahead
 	if atEOF {
 		minKeep = 0
 	}
@@ -1982,7 +1983,7 @@ func (sd *streamDecoder) drainQ1(atEOF bool, normBuf []byte, normRawFrom, normRa
 		sd.finishStable(&sd.q1, normBuf, normRawFrom, normRawTo, stats)
 		return
 	}
-	minKeep := 1080
+	minKeep := decodeLookahead
 	if atEOF {
 		minKeep = 0
 	}
@@ -2186,7 +2187,7 @@ func (sd *streamDecoder) stepRawByte(raw []byte, i int, normBuf []byte, normRawF
 			sd.q1MayDecode |= decodeLead[out]
 			sd.q1.push(out, int32(i), int32(i+1))
 			sd.s0NextIdx = i + 1
-			if sd.q1.tail-sd.q1.head >= 1080 {
+			if sd.q1.tail-sd.q1.head >= decodeLookahead {
 				sd.drainQ1(false, normBuf, normRawFrom, normRawTo, stats)
 			}
 			return
@@ -2230,7 +2231,7 @@ func (sd *streamDecoder) stepRawByte(raw []byte, i int, normBuf []byte, normRawF
 			sd.q1.push(outB, rf, rt)
 		}
 		sd.s0NextIdx = i + res.consumed
-		if sd.q1.tail-sd.q1.head >= 1080 {
+		if sd.q1.tail-sd.q1.head >= decodeLookahead {
 			sd.drainQ1(false, normBuf, normRawFrom, normRawTo, stats)
 		}
 	}

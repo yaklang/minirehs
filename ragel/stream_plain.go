@@ -10,7 +10,7 @@ import (
 // pipeline benefits. The byte-at-a-time path remains the reference.
 const packedPlainStats = runtime.GOARCH == "arm64"
 
-// An effect-free prefix can update the two automata in registers.
+// An effect-free prefix can update the automata in registers.
 // The low byte is the starter class. The other two bytes encode the
 // compressed AC and product alphabets. Only bytes passing every filter
 // can advance without the full event dispatcher.
@@ -20,11 +20,13 @@ const (
 	plainCase    = 24
 	plainB64     = 1 << 26
 	plainStop    = 1 << 27
+	plainLead    = 1 << 28
+	plainLine    = 1 << 29
 )
 
-// Compile the case where the first product has retired and the second
-// is still active. Programs with per-byte actions or machine jumps use
-// the ordered dispatcher throughout.
+// Most long spans have only the second product active, so keep
+// its alphabet in the byte table. Per-byte actions and machine
+// jumps still require the ordered dispatcher throughout.
 func (p *Program) compilePlain() {
 	if len(p.machines) != 1 || len(p.prodDFAs) < 2 {
 		return
@@ -47,6 +49,12 @@ func (p *Program) compilePlain() {
 				mask |= plainB64
 			}
 		}
+		if decodeLead[b] != 0 {
+			mask |= plainLead
+		}
+		if b == '\r' || b == '\n' {
+			mask |= plainLine
+		}
 		t[b] = mask
 	}
 	p.plain = t
@@ -64,6 +72,20 @@ func (p *Program) plainPrefix(data []byte, start int, dst []byte, sc *Scratch, l
 			end = min(end, lv.decLimit)
 		}
 	}
+	// Bound a forked run before any queue drain, which can wake the
+	// decoded track and fire an action. A prior escape may already
+	// have consumed the first raw bytes of this run.
+	stop := uint32(plainStop)
+	fork := decode && sc.sd.forked
+	if fork {
+		stop |= plainLead
+		q := &sc.sd.q1
+		room := min(decodeLookahead-1-(q.tail-q.head), len(q.data)-4-q.tail)
+		if room <= 0 || sc.sd.s0NextIdx < start {
+			return start
+		}
+		end = min(end, sc.sd.s0NextIdx+room)
+	}
 	if lv.nextWinEnd >= start {
 		end = min(end, lv.nextWinEnd)
 	}
@@ -71,24 +93,14 @@ func (p *Program) plainPrefix(data []byte, start int, dst []byte, sc *Scratch, l
 		return start
 	}
 	tr := &sc.rawTrack
-	cm := &p.machines[MachineMain]
-	prod := &p.prodDFAs[1]
-	ac, ps := tr.acState, tr.prodStates[1]
+	i := p.advancePlain(data, start, end, stop, tr, dst)
+	if i == start {
+		return start
+	}
 	props := p.plain
-	i := start
-	for ; i < end; i++ {
-		b := data[i]
+	for j, b := range dst[:i-start] {
+		i := start + j
 		info := props[b]
-		if info&(plainStop|uint32(cm.starterPairs.second[data[i+1]])) != 0 {
-			break
-		}
-		a := cm.ac.trans16[ac*cm.ac.stride+int(byte(info>>plainAC))]
-		v := prod.trans[int(ps)<<prod.alphaShift|int(byte(info>>plainProduct))]
-		if a >= 0x8000 || v >= 0x80000000 || uint16(v) == prod.deadState {
-			break
-		}
-		ac, ps = int(a), uint16(v)
-		dst[i-start] = b
 		lv.rawTrimAcc.step(i, b)
 		if syntax {
 			lv.syntax.push(i, b)
@@ -112,19 +124,69 @@ func (p *Program) plainPrefix(data []byte, start int, dst []byte, sc *Scratch, l
 		}
 		switch b {
 		case ' ':
-			sc.sd.seenSpace = true
+			if !fork {
+				sc.sd.seenSpace = true
+			}
 		case '+':
+			// A plus in an active decoder did not pass plainLead.
 			sc.sd.seenPlus = true
 		}
 	}
-	if i > start {
-		if packedPlainStats {
-			// The caller requires start >= 3. The scratch block contains only
-			// committed ASCII bytes and cannot have triggered a callback.
-			prev := uint64(data[start-3]) | uint64(data[start-2])<<8 | uint64(data[start-1])<<16
-			lv.plainAdjacent(prev, dst[:i-start])
+
+	if fork && i > sc.sd.s0NextIdx {
+		sc.sd.queuePlain(dst[sc.sd.s0NextIdx-start : i-start])
+	}
+	if packedPlainStats {
+		// The caller requires start >= 3. The scratch block contains only
+		// committed ASCII bytes and cannot have triggered a callback.
+		prev := uint64(data[start-3]) | uint64(data[start-2])<<8 | uint64(data[start-1])<<16
+		lv.plainAdjacent(prev, dst[:i-start])
+	}
+	return i
+}
+
+// advancePlain commits only transitions that cannot trigger actions or
+// retire products. Keep the boundary byte for the ordered dispatcher.
+// The raw track also captures the span for its statistics and sketch.
+func (p *Program) advancePlain(data []byte, start, end int, stop uint32, tr *trackRuntime, dst []byte) int {
+	cm := &p.machines[MachineMain]
+	left, right := &p.prodDFAs[0], &p.prodDFAs[1]
+	active := tr.activeProdMask
+	ac, a0, a1 := tr.acState, tr.prodStates[0], tr.prodStates[1]
+	props := p.plain
+	i := start
+	for ; i < end; i++ {
+		b := data[i]
+		info := props[b]
+		if info&(stop|uint32(cm.starterPairs.second[data[i+1]])) != 0 {
+			break
 		}
-		tr.acState, tr.prodStates[1] = ac, ps
+		a := cm.ac.trans16[ac*cm.ac.stride+int(byte(info>>plainAC))]
+		if a >= 0x8000 {
+			break
+		}
+		next0, next1 := a0, a1
+		if active&1 != 0 {
+			v := left.trans[int(a0)<<left.alphaShift|int(left.alphaMap[b])]
+			if v >= 0x80000000 || uint16(v) == left.deadState {
+				break
+			}
+			next0 = uint16(v)
+		}
+		if active&2 != 0 {
+			v := right.trans[int(a1)<<right.alphaShift|int(byte(info>>plainProduct))]
+			if v >= 0x80000000 || uint16(v) == right.deadState {
+				break
+			}
+			next1 = uint16(v)
+		}
+		ac, a0, a1 = int(a), next0, next1
+		if dst != nil {
+			dst[i-start] = b
+		}
+	}
+	if i > start {
+		tr.acState, tr.prodStates[0], tr.prodStates[1] = ac, a0, a1
 		tr.dfaStartedMask = 0
 	}
 	return i
@@ -140,9 +202,8 @@ func (lv *scanLoopVars) observeRole(stats *StreamStats, i, role int) {
 	}
 	if lv.prevRole >= 0 {
 		stats.Trans[lv.prevRole*6+role]++
-		if role != lv.prevRole {
-			lv.tokenSwitches++
-		}
+		// Two roles in [0,5] differ iff their three-bit XOR is nonzero.
+		lv.tokenSwitches += ((role ^ lv.prevRole) + 7) >> 3
 	}
 	lv.prevRole = role
 }
@@ -157,12 +218,11 @@ func (lv *scanLoopVars) observeAdjacent(data []byte, i int, b byte) {
 }
 
 func (lv *scanLoopVars) observeCase(mb uint8) {
-	if mb != 0 && lv.prevCase != 0 {
-		lv.alphaAdj++
-		if mb != lv.prevCase {
-			lv.caseFlips++
-		}
-	}
+	// Nonletters, lowercase and uppercase are 0, 1 and 2. The four
+	// possible products are 0, 1, 2 and 4. Only 2 changes case.
+	pair := int(mb * lv.prevCase)
+	lv.alphaAdj += (pair + 7) >> 3
+	lv.caseFlips += (pair >> 1) & 1
 	lv.prevCase = mb
 }
 
@@ -218,4 +278,21 @@ func (lv *scanLoopVars) plainAdjacent(prev uint64, src []byte) {
 		prev = (prev >> 8) | uint64(b)<<16
 		lv.observeCase(morphByteLUT[b])
 	}
+}
+
+// queuePlain receives committed ASCII literals only, with room already
+// reserved before the next drain. Folding a letter cannot introduce an escape.
+func (sd *streamDecoder) queuePlain(src []byte) {
+	q := &sd.q1
+	j, pos, age := q.tail, sd.s0NextIdx, sd.s0.tagOpenAge
+	for _, b := range src {
+		c := asciiLowerLUT[b]
+		q.data[j] = c
+		q.rawFrom[j], q.rawTo[j] = int32(pos), int32(pos+1)
+		age = updateTagAge(age, c)
+		pos++
+		j++
+	}
+	q.tail, sd.s0NextIdx, sd.s0.tagOpenAge = j, pos, age
+	sd.s0.inCSSHexRun = false
 }
