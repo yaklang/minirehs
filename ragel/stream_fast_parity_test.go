@@ -1216,3 +1216,73 @@ func TestProductColumnParity(t *testing.T) {
 		}
 	}
 }
+
+// Let one product die inside an ordinary prefix, then observe both
+// states on a callback. Exercise either ordering and a later dual exit.
+func TestProductRetirementAcrossCallbacks(t *testing.T) {
+	b := NewBuilder()
+	flag := b.Flag("marked")
+	b.RuleFlag(flag, b.LitI("mark"))
+	slot := b.Slot("edge")
+	var ids [2]DFAID
+	for q, period := range []int{23, 29} {
+		ids[q] = b.DefineParallelDFA(fmt.Sprintf("cycle%d", q), true, func(d *ParallelDFABuilder) {
+			states := []DFAState{d.Start()}
+			for len(states) < period {
+				states = append(states, d.NewState(""))
+			}
+			for j, from := range states {
+				d.OnByte(from, 'a', states[(j+1)%period])
+				d.OnByte(from, byte('x'+q), DeadDFAState)
+				d.OnByte(from, '!', DeadDFAState, EffectAddSlot(slot, int32(q+1)))
+				d.OnDefault(from, from)
+			}
+		})
+	}
+	var mask uint64
+	seen := false
+	b.OnMatch(b.Lit("check"), func(ctx *ActionCtx) {
+		if ctx.Track() != TrackRaw {
+			return
+		}
+		seen = true
+		for j, id := range ids {
+			if dead := ctx.DFAState(id) == DeadDFAState; dead != (mask&(1<<j) == 0) {
+				t.Fatalf("product %d dead=%v, want live mask %d", j, dead, mask)
+			}
+		}
+	})
+	p, err := b.Compile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { p.Close() })
+	if len(p.prodDFAs) != 2 {
+		t.Fatalf("want two products, got %d", len(p.prodDFAs))
+	}
+	sc := newContentScratch(t, p)
+	for _, kill := range []string{"x", "y", "xy", ""} {
+		mask = 3
+		for i := range kill {
+			mask &^= 1 << (kill[i] - 'x')
+		}
+		for _, suffix := range []string{"", "!"} {
+			for _, prefix := range []string{"", "%20"} {
+				for n := 0; n < 18; n++ {
+					seen = false
+					raw := []byte(prefix + strings.Repeat("a", n) + kill + strings.Repeat("a", 32) + "mARkcheck" + strings.Repeat("a", 11) + suffix)
+					if _, err := p.ScanStream(raw, 0, contentOptions(), sc); err != nil {
+						t.Fatal(err)
+					}
+					wantLive, wantSlot := mask, int32(0)
+					if suffix != "" {
+						wantLive, wantSlot = 0, int32(mask)
+					}
+					if !seen || !sc.TrackHasFlag(TrackRaw, flag) || sc.rawTrack.activeProdMask != wantLive || sc.TrackSlot(TrackRaw, slot) != wantSlot {
+						t.Fatalf("%q: seen=%v live=%d slot=%d want live=%d slot=%d", raw, seen, sc.rawTrack.activeProdMask, sc.TrackSlot(TrackRaw, slot), wantLive, wantSlot)
+					}
+				}
+			}
+		}
+	}
+}

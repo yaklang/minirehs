@@ -3900,7 +3900,7 @@ static RAGEL_NOINLINE int32_t ragel_plain_ac_prefix(
 static RAGEL_NOINLINE int32_t ragel_plain_prefix(
     const ragel_c_prog *restrict p, const uint8_t *restrict data, int32_t pos, int32_t end,
     int32_t *restrict ac, uint64_t active_prod, uint64_t active_dfa, uint8_t any_sol,
-    ragel_c_scan_state *restrict st, ragel_c_sd_state *restrict sd, int decode
+    ragel_c_scan_state *restrict st, ragel_c_sd_state *restrict sd, int decode, ragel_flag_sink sink
 ) {
     uint32_t ac_state = (uint32_t)*ac;
     const uint32_t *restrict props = p->byte_props;
@@ -3914,9 +3914,9 @@ static RAGEL_NOINLINE int32_t ragel_plain_prefix(
         if ((!(active_prod & 1u) || (pr[0].trans2 && st->prod_states[0] < pr[0].num_states)) &&
             (!(active_prod & 2u) || (pr[1].trans2 && st->prod_states[1] < pr[1].num_states))) {
             switch (active_prod) {
-                case 3: return ragel_plain_products(p, data, pos, end, ac, 3, any_sol, st, sd, decode, (ragel_flag_sink){0});
-                case 2: return ragel_plain_products(p, data, pos, end, ac, 2, any_sol, st, sd, decode, (ragel_flag_sink){0});
-                case 1: return ragel_plain_products(p, data, pos, end, ac, 1, any_sol, st, sd, decode, (ragel_flag_sink){0});
+                case 3: return ragel_plain_products(p, data, pos, end, ac, 3, any_sol, st, sd, decode, sink);
+                case 2: return ragel_plain_products(p, data, pos, end, ac, 2, any_sol, st, sd, decode, sink);
+                case 1: return ragel_plain_products(p, data, pos, end, ac, 1, any_sol, st, sd, decode, sink);
             }
         }
     }
@@ -4008,14 +4008,8 @@ static RAGEL_NOINLINE int32_t ragel_fork_prefix(
     // No decoder drain or callback is possible inside this bounded
     // prefix. A raw event stops it before any side effects on that byte.
     int32_t committed;
-    const ragel_c_prod *pr = p->prods;
-    // Only the two-product and AC-only paths carry flag destinations.
-    // Other combinations keep using ordered event dispatch.
-    if (active_prod == 3 && pr[0].trans2 && pr[1].trans2 &&
-        st->prod_states[0] < pr[0].num_states && st->prod_states[1] < pr[1].num_states) {
-        committed = ragel_plain_products(p, data, pos, last, ac, 3, any_sol, st, sd, 0, sink);
-    } else if (active_prod) {
-        committed = ragel_plain_prefix(p, data, pos, last, ac, active_prod, 0, any_sol, st, sd, 0);
+    if (active_prod) {
+        committed = ragel_plain_prefix(p, data, pos, last, ac, active_prod, 0, any_sol, st, sd, 0, sink);
     } else {
         committed = ragel_plain_ac_prefix(p, data, pos, last, ac, any_sol, st, sd, 0, sink);
     }
@@ -4292,7 +4286,7 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
                                                   (ragel_flag_sink){flags16, unf_flags16});
                     } else {
                         i = ragel_plain_prefix(prog, data, i, end, &ac_state, active_prod, active_dfa, any_sol,
-                                               st, sd, decode);
+                                               st, sd, decode, (ragel_flag_sink){0});
                     }
                     if (i == scan_limit) break;
                 }
