@@ -65,6 +65,9 @@ var (
 	_ [int(guardPrevTrimInSet) - C.RAGEL_GUARD_PREV_TRIM_IN_SET]byte
 	_ [C.RAGEL_GUARD_PREV_TRIM_IN_SET - int(guardPrevTrimInSet)]byte
 
+	_ [int(guardTagAttribute) - C.RAGEL_GUARD_TAG_ATTRIBUTE]byte
+	_ [C.RAGEL_GUARD_TAG_ATTRIBUTE - int(guardTagAttribute)]byte
+
 	// Struct size & field offset ABI verification
 	_ [maxRunners - C.RAGEL_MAX_RUNNERS]byte
 	_ [C.RAGEL_MAX_RUNNERS - maxRunners]byte

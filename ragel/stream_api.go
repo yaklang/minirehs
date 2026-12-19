@@ -213,6 +213,7 @@ const (
 	guardFlagClear
 	guardChainUnfencedHit
 	guardPrevTrimInSet
+	guardTagAttribute
 )
 
 type flagWrapExpr struct {
@@ -761,6 +762,22 @@ func (b *Builder) GuardChainUnfencedHit(chain ChainID, e Expr) Expr {
 		return nil
 	}
 	return &guardWrapExpr{kind: guardChainUnfencedHit, argReg: RegID(chain), inner: e}
+}
+
+// GuardTagAttribute requires a preceding '<' and ASCII tag name within
+// lookbehind bytes of the match, with no intervening '>'. The name must
+// start with a letter and may continue with letters, digits, '-' or ':'.
+// A control, space, slash or quote must follow the name, possibly as the
+// first byte of the match. The match must end within reach bytes of the
+// name's end. It matches only non-empty spans and never crosses '>'.
+func (b *Builder) GuardTagAttribute(lookbehind uint16, maxName uint8, reach uint16, e Expr) Expr {
+	if e == nil {
+		return nil
+	}
+	return &guardWrapExpr{
+		kind: guardTagAttribute, inner: e, argByte: maxName,
+		argLimit: int32(lookbehind), argReg: RegID(reach),
+	}
 }
 
 // GuardPrevTrimInSet constrains e to match only when MatchStart() < orBelowOffset, or when skipping

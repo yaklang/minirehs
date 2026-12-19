@@ -540,6 +540,35 @@ func evalGuardNotEntitySemicolon(buf []byte, mFrom int) bool {
 	return true
 }
 
+// Search backwards to the closing delimiter or the configured limit.
+// A malformed inner '<' does not close an earlier tag.
+func inTagAttribute(buf []byte, from, to, back, width, reach int) bool {
+	if from < 2 || to <= from || to > len(buf) || width == 0 || to-from > reach {
+		return false
+	}
+	lo := max(0, from-back)
+	for k := from - 1; k >= lo; k-- {
+		if buf[k] == '>' {
+			return false
+		}
+		if buf[k] != '<' || k+1 == from || (buf[k+1]|32)-'a' >= 26 {
+			continue
+		}
+		j := k + 2
+		for j < from && j-k <= width {
+			b := buf[j]
+			if (b|32)-'a' >= 26 && b-'0' >= 10 && b != '-' && b != ':' {
+				break
+			}
+			j++
+		}
+		if b := buf[j]; to-j <= reach && (b <= ' ' || b == '/' || b == '"' || b == '\'') {
+			return true
+		}
+	}
+	return false
+}
+
 func evalGuards(guards []guardSpec, tr *trackRuntime, trackKind TrackKind, buf []byte, mFrom, mTo int) bool {
 	regs := &tr.regs
 	for i := 0; i < len(guards); i++ {
@@ -627,6 +656,10 @@ func evalGuards(guards []guardSpec, tr *trackRuntime, trackKind TrackKind, buf [
 		case guardChainUnfencedHit:
 			cid := int(g.argReg)
 			if cid >= len(tr.unfencedHits) || tr.unfencedHits[cid] == 0 {
+				return false
+			}
+		case guardTagAttribute:
+			if !inTagAttribute(buf, mFrom, mTo, int(g.argLimit), int(g.argByte), int(g.argReg)) {
 				return false
 			}
 		case guardPrevTrimInSet:

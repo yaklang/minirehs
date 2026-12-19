@@ -1240,6 +1240,25 @@ static RAGEL_NOINLINE int ragel_starters_precheck(
     return 0;
 }
 
+// Keep the same bounded, track-relative coordinates as inTagAttribute.
+static int ragel_in_tag_attribute(const uint8_t *buf, int32_t n, int32_t from, int32_t to,
+                                  int32_t back, uint8_t width, uint16_t reach) {
+    if (from < 2 || to <= from || to > n || !width || to - from > reach) return 0;
+    int32_t lo = from > back ? from - back : 0;
+    for (int32_t k = from - 1; k >= lo; --k) {
+        if (buf[k] == '>') return 0;
+        if (buf[k] != '<' || k + 1 == from || (unsigned)((buf[k+1] | 32) - 'a') >= 26) continue;
+        int32_t j = k + 2;
+        for (; j < from && j - k <= width; ++j) {
+            uint8_t c = buf[j];
+            if ((unsigned)((c | 32) - 'a') >= 26 && (unsigned)(c - '0') >= 10 && c != '-' && c != ':') break;
+        }
+        uint8_t b = buf[j];
+        if (to - j <= reach && (b <= ' ' || b == '/' || b == '"' || b == 0x27)) return 1;
+    }
+    return 0;
+}
+
 static RAGEL_NOINLINE int ragel_eval_c_guards(
     const ragel_c_prog *prog,
     const ragel_c_scan_state *st,
@@ -1348,6 +1367,9 @@ static RAGEL_NOINLINE int ragel_eval_c_guards(
             case RAGEL_GUARD_CHAIN_UNFENCED_HIT:
                 if (for_yield_precheck && (chain_uncertain || unfenced_hits == NULL)) break;
                 if (unfenced_hits == NULL || g->arg_reg >= prog->num_chains || unfenced_hits[g->arg_reg] == 0) return 0;
+                break;
+            case RAGEL_GUARD_TAG_ATTRIBUTE:
+                if (!ragel_in_tag_attribute(buf, n, m_from, m_to, g->arg_limit, g->arg_byte, g->arg_reg)) return 0;
                 break;
             case RAGEL_GUARD_PREV_TRIM_IN_SET: {
                 if (m_from < g->arg_limit) break;

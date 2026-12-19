@@ -124,3 +124,63 @@ func TestGuardedBatchAndDecodedLanes(t *testing.T) {
 		t.Fatal("lost raw segment transition")
 	}
 }
+
+func TestTagAttributeGuard(t *testing.T) {
+	b := ragel.NewBuilder()
+	flag, plain := b.Flag("in tag"), b.Flag("physical")
+	token := b.Lit(" id")
+	b.RuleFlag(flag, b.GuardTagAttribute(7, 3, 6, token))
+	b.RuleFlag(plain, token)
+	p, err := b.Compile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	cases := []struct {
+		in       string
+		raw, dec bool
+	}{
+		{"<a id", true, false},
+		{"<A:2   id", true, false},
+		{"<a:3    id", true, false},
+		{"<a:3     id", false, false},
+		{"<a:4x id", false, false},
+		{"<a:4. id", false, false},
+		{"<a <2 id", true, false},
+		{"<a > id", false, false},
+		{"<1a id", false, false},
+		{"<a:x%20id", false, true},
+		{"not a tag id", false, false},
+		{"%3ca:x id", false, true},
+	}
+	for _, prog := range []*ragel.Program{p, p.PureGoView()} {
+		lanes := make([]*ragel.Scratch, len(cases))
+		inputs := make([][]byte, len(cases))
+		for i := range lanes {
+			lanes[i], err = prog.NewScratch()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer lanes[i].Close()
+		}
+		for offset := range cases {
+			for i := range cases {
+				inputs[i] = []byte(cases[(i+offset)%len(cases)].in)
+			}
+			if err := prog.ScanStreamBatch(inputs, 0, ragel.StreamOptions{EnableInlineDecode: true}, lanes); err != nil {
+				t.Fatal(err)
+			}
+			for i, s := range lanes {
+				tc := cases[(i+offset)%len(cases)]
+				a := s.TrackHasFlag(ragel.TrackRaw, flag)
+				d := s.Stats.HasDecoded && s.TrackHasFlag(ragel.TrackDecoded, flag)
+				if a != tc.raw || d != tc.dec {
+					t.Fatalf("%q raw=%v decoded=%v, want %v %v", tc.in, a, d, tc.raw, tc.dec)
+				}
+				if tc.in != "<a:x%20id" && !s.TrackHasFlag(ragel.TrackRaw, plain) {
+					t.Fatalf("guard affected independent flag on %q", tc.in)
+				}
+			}
+		}
+	}
+}
