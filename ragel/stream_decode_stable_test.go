@@ -22,7 +22,7 @@ func TestStableQueueMatchesStagedDecode(t *testing.T) {
 			sd.stepRawByte(raw, i, x.norm, x.from, x.to, &x.stats)
 		}
 		if staged {
-			sd.q1MayDecode = 1
+			sd.drainStaged(true, x.norm, x.from, x.to, &x.stats)
 		}
 		sd.finish(x.norm, x.from, x.to, &x.stats)
 		return x, x.stats.HasDecoded && !sd.s1FlagsChecked
@@ -39,6 +39,17 @@ func TestStableQueueMatchesStagedDecode(t *testing.T) {
 		{strings.Repeat("A", 2048) + "%41", false},
 		{"%2b%2F%2a", false},
 		{"%41%42%43", true},
+		{"%41/one/02/name+field&count=0%2B", true},
+		{"%26amp%3B", false},
+		{"%2Fnote%2A%2F", false},
+		{"%3Cx%3E", false},
+		{"%3Cname%3E", true},
+		{"%41%20%20%20%20%20%20%20", true},
+		{"%20%20%20%20%20%20%20%20", true},
+		{"%41%3A%20%20%20%20%20%20雪", true},
+		{"%30x2e%30x2e", false},
+		{"%27abc%27", true},
+		{"%27%27", false},
 	} {
 		raw := []byte(tc.text)
 		for _, capacity := range []int{len(raw), denseNormLimit + 1} {
@@ -378,6 +389,35 @@ func TestBase64BlockRunOrdering(t *testing.T) {
 					t.Fatalf("mask=%04x before=%d after=%d: got [%d,%d), want [%d,%d)", bits,
 						before, after, a.bestFrom, a.bestTo, z.bestFrom, z.bestTo)
 				}
+			}
+		}
+	}
+}
+
+func TestQueueCountersResume(t *testing.T) {
+	var input [decodeStageBufCap]byte
+	for _, b := range []byte{' ', '\n', 'a', 0, 255} {
+		for i := range input {
+			if i%5 < 2 {
+				input[i] = b
+			} else {
+				input[i] = byte(i % 128)
+			}
+		}
+		for _, n := range []int{0, 1, 3, 4, 7, 8, 9, 127, 128, 131, 512, 1079, 1080, len(input)} {
+			var fast, slow streamDecoder
+			fast.normTrimAcc.reset()
+			slow.normTrimAcc.reset()
+			var got, want StreamStats
+			at := fast.foldNormASCII(input[:n], &got)
+			for i, c := range input[:n] {
+				if i >= at {
+					accumNormByteStats(c, i, &fast, &got)
+				}
+				accumNormByteStats(c, i, &slow, &want)
+			}
+			if got != want || fast.normTrimAcc != slow.normTrimAcc || fast.decUTF8State != slow.decUTF8State || fast.decRune != slow.decRune {
+				t.Fatalf("byte=%x len=%d committed=%d got %+v want %+v", b, n, at, fast.normTrimAcc, slow.normTrimAcc)
 			}
 		}
 	}

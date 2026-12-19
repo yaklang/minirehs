@@ -1975,14 +1975,71 @@ func (sd *streamDecoder) drainQ2(atEOF bool, normBuf []byte, normRawFrom, normRa
 	}
 }
 
+// stableQueue is a conservative finality check on the folded queue.
+// Query plus substitution is only enabled for the raw stage. Other
+// punctuation needs a neighbour before it can affect a later stage.
+// An uncertain byte gives the entire queue to the regular decoder.
+func stableQueue(data []byte) bool {
+	for i, b := range data {
+		if decodeLead[b] == 0 {
+			continue
+		}
+		var next byte
+		if i+1 < len(data) {
+			next = data[i+1]
+		}
+		switch b {
+		case '+':
+		case '0':
+			if next|32 == 'x' {
+				return false
+			}
+		case '/':
+			if next == '*' {
+				return false
+			}
+		case '*':
+			if next == '/' {
+				return false
+			}
+		case '\'', '"':
+			if next == b {
+				return false
+			}
+		case '$':
+			if next == '{' {
+				return false
+			}
+		case '<':
+			if i+2 < len(data) && data[i+2] == '>' {
+				return false
+			}
+		case '&':
+			if len(data)-i >= 4 {
+				if _, n := decodeHTMLEntity(data[i:]); n > 0 {
+					return false
+				}
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 func (sd *streamDecoder) drainQ1(atEOF bool, normBuf []byte, normRawFrom, normRawTo []int32, stats *StreamStats) {
 	// Stage zero case-folded every emitted byte. If none can start a
 	// conversion and no part of this queue reached stage one, both
 	// subsequent stages are identities, including their source maps.
-	if atEOF && sd.q1MayDecode == 0 && !sd.s1FlagsChecked && sd.normOut == 0 {
+	if atEOF && !sd.s1FlagsChecked && sd.normOut == 0 &&
+		(sd.q1MayDecode == 0 || stableQueue(sd.q1.data[sd.q1.head:sd.q1.tail])) {
 		sd.finishStable(&sd.q1, normBuf, normRawFrom, normRawTo, stats)
 		return
 	}
+	sd.drainStaged(atEOF, normBuf, normRawFrom, normRawTo, stats)
+}
+
+func (sd *streamDecoder) drainStaged(atEOF bool, normBuf []byte, normRawFrom, normRawTo []int32, stats *StreamStats) {
 	minKeep := decodeLookahead
 	if atEOF {
 		minKeep = 0
@@ -2054,6 +2111,64 @@ func (sd *streamDecoder) drainQ1(atEOF bool, normBuf []byte, normRawFrom, normRa
 	sd.drainQ2(atEOF, normBuf, normRawFrom, normRawTo, stats)
 }
 
+// Derive the byte contribution from the scalar counter. A queue holds
+// at most decodeStageBufCap bytes, so 16-bit additions never carry.
+var normASCII [128]struct{ a, b, lo, hi uint64 }
+
+func init() {
+	for i := range normASCII {
+		var st StreamStats
+		var sd streamDecoder
+		sd.normTrimAcc.reset()
+		accumNormByteStats(byte(i), 0, &sd, &st)
+		c := &normASCII[i]
+		c.a = uint64(st.NormDigits) | uint64(st.NormAlphas)<<16 | uint64(st.NormVowels)<<32 | uint64(st.NormSymbols)<<48
+		c.b = uint64(st.NormBlanks) | uint64(st.NormSpaces)<<16 | uint64(st.NormNewlines)<<32 | uint64(st.NormSlashes)<<48
+		c.lo, c.hi = st.NormByteMask[0], st.NormByteMask[1]
+	}
+}
+
+// Fold only the initial ASCII span. Snapshot whitespace totals at the
+// first and last non-space so a UTF-8 continuation can resume trimming.
+func (sd *streamDecoder) foldNormASCII(src []byte, st *StreamStats) int {
+	var a, b, lo, hi, first, last uint64
+	begin, end, i := -1, -1, 0
+	for ; i < len(src); i++ {
+		v := src[i]
+		if v >= 128 {
+			break
+		}
+		c := &normASCII[v]
+		a += c.a
+		b += c.b
+		lo |= c.lo
+		hi |= c.hi
+		if !trimWSLUT[v] {
+			if begin < 0 {
+				begin, first = i, b
+			}
+			end, last = i, b
+		}
+	}
+	st.NormByteMask[0], st.NormByteMask[1] = lo, hi
+	st.NormDigits += int(uint16(a))
+	st.NormAlphas += int(uint16(a >> 16))
+	st.NormVowels += int(uint16(a >> 32))
+	st.NormSymbols += int(uint16(a >> 48))
+	st.NormBlanks += int(uint16(b))
+	st.NormSpaces += int(uint16(b >> 16))
+	st.NormNewlines += int(uint16(b >> 32))
+	st.NormSlashes += int(uint16(b >> 48))
+	if begin >= 0 {
+		t := &sd.normTrimAcc
+		t.firstNonWS, t.lastNonWS = begin, end
+		t.firstByte, t.lastByte = src[begin], src[end]
+		t.blanksCommitted, t.nlCommitted = int(uint16(last-first)), int(uint16((last-first)>>32))
+		t.blanksSeen, t.nlSeen = int(uint16(b-last)), int(uint16((b-last)>>32))
+	}
+	return i
+}
+
 // Called only while the output is empty and this queue is final.
 func (sd *streamDecoder) finishStable(q *decodeStageBuf, normBuf []byte, normRawFrom, normRawTo []int32, stats *StreamStats) {
 	n := min(q.tail-q.head, len(normBuf))
@@ -2067,8 +2182,12 @@ func (sd *streamDecoder) finishStable(q *decodeStageBuf, normBuf []byte, normRaw
 		copy(normRawFrom[:n], q.rawFrom[q.head:q.head+n])
 		copy(normRawTo[:n], q.rawTo[q.head:q.head+n])
 	}
-	for k, b := range normBuf[:n] {
-		accumNormByteStats(b, k, sd, stats)
+	k := 0
+	if n >= 8 && sd.contentFreq == nil {
+		k = sd.foldNormASCII(normBuf[:n], stats)
+	}
+	for ; k < n; k++ {
+		accumNormByteStats(normBuf[k], k, sd, stats)
 	}
 	sd.normOut, stats.NormLen = n, n
 	q.head += n
