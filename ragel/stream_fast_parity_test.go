@@ -1153,3 +1153,66 @@ func TestStarterEventIsolation(t *testing.T) {
 		}
 	}
 }
+
+// A 19-symbol alphabet gives 361 two-step offsets. They collapse
+// modulo 23 but not modulo 383. Exercise both a compact product and
+// the dense fallback, including effects and a final dead state.
+func TestProductColumnParity(t *testing.T) {
+	for _, period := range []int{23, 383} {
+		b := NewBuilder()
+		acc := b.Slot("sum")
+		b.RuleFlag(b.Flag("found"), b.LitI("left"))
+		id := b.DefineParallelDFA("columns", true, func(d *ParallelDFABuilder) {
+			states := make([]DFAState, period)
+			states[0] = d.Start()
+			for i := 1; i < period; i++ {
+				states[i] = d.NewState("")
+			}
+			for i, from := range states {
+				for j := 0; j < 19; j++ {
+					d.OnByte(from, 'a'+byte(j), states[(i*19+j+1)%period])
+				}
+				d.OnByte(from, '!', from, EffectAddSlot(acc, int32(i+1)))
+				d.OnByte(from, '|', DeadDFAState)
+				d.OnDefault(from, from)
+			}
+		})
+		p, err := b.Compile()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { p.Close() })
+		if len(p.prodDFAs) != 1 || p.prodDFAs[0].alphaShift != 5 {
+			t.Fatalf("period %d did not yield a five-bit product", period)
+		}
+		sc := newContentScratch(t, p)
+		raw := []byte("left!zzzz")
+		for i := range 19 {
+			for j := range 19 {
+				raw = append(raw, 'a'+byte(i), 'a'+byte(j), '!', 'z')
+			}
+		}
+		state, sum := 0, 0
+		for _, c := range raw {
+			if c >= 'a' && c <= 's' {
+				state = (state*19 + int(c-'a') + 1) % period
+			} else if c == '!' {
+				sum += state + 1
+			}
+		}
+		for _, want := range []DFAState{DFAState(state), DeadDFAState} {
+			if want == DeadDFAState {
+				raw = append(raw, '|')
+			}
+			if _, err := p.ScanStream(raw, 0, contentOptions(), sc); err != nil {
+				t.Fatal(err)
+			}
+			if got := sc.TrackDFAState(TrackRaw, id); got != want {
+				t.Fatalf("period %d: state %d want %d", period, got, want)
+			}
+			if got := sc.TrackSlot(TrackRaw, acc); got != int32(sum) {
+				t.Fatalf("period %d: sum %d want %d", period, got, sum)
+			}
+		}
+	}
+}

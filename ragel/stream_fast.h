@@ -216,14 +216,15 @@ typedef struct {
     uint8_t  alpha_shift;
     uint16_t dead_state;
     uint8_t  alpha_map[256];
-    uint32_t *trans;
-    uint32_t trans_len;
-    uint16_t *trans2;
     uint32_t num_states;
-    ragel_c_dfa_trans_eff *eff_table;
+    uint32_t trans_len;
     uint32_t eff_table_len;
-    ragel_c_dfa_eff *effects;
     uint32_t effects_len;
+    uint32_t *trans;
+    uint16_t *trans2;
+    uint8_t  *pair_index; // Optional remap at the end of trans2.
+    ragel_c_dfa_trans_eff *eff_table;
+    ragel_c_dfa_eff *effects;
 } ragel_c_prod;
 
 typedef struct {

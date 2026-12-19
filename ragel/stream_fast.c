@@ -520,6 +520,46 @@ int ragel_c_prog_set_trie(
     return 0;
 }
 
+// Five-bit alphabets have 1024 pair columns. Fold identical columns
+// into a byte index when that saves space. A pair that needs ordered
+// dispatch is a distinct transition, just like any destination state.
+static void ragel_pack_product(ragel_c_prod *pr) {
+    enum { WIDTH = 1024, ROW = 256 };
+    if (pr->alpha_shift != 5 || pr->num_states < 2) return;
+    uint8_t index[WIDTH];
+    unsigned representatives[ROW], count = 0;
+    // Hash in row order. A hash match only nominates a column for
+    // comparison. Stops and ordinary destinations must agree in every row.
+    uint32_t hashes[WIDTH] = {0};
+    for (unsigned i = 0; i < pr->num_states; ++i)
+        for (unsigned c = 0; c < WIDTH; ++c)
+            hashes[c] = hashes[c] * 65599u + pr->trans2[i * WIDTH + c];
+    for (unsigned c = 0; c < WIDTH; ++c) {
+        unsigned j;
+        for (j = 0; j < count; ++j) {
+            if (hashes[representatives[j]] != hashes[c]) continue;
+            unsigned i = 0;
+            while (i < pr->num_states && pr->trans2[i * WIDTH + c] ==
+                   pr->trans2[i * WIDTH + representatives[j]]) ++i;
+            if (i == pr->num_states) break;
+        }
+        if (j == count) {
+            if (count == ROW) return;
+            representatives[count++] = c;
+        }
+        index[c] = (uint8_t)j;
+    }
+    uint16_t *packed = malloc(pr->num_states * ROW * sizeof(*packed) + sizeof(index));
+    if (!packed) return;
+    pr->pair_index = (uint8_t *)(packed + pr->num_states * ROW);
+    memcpy(pr->pair_index, index, sizeof(index));
+    for (unsigned i = 0; i < pr->num_states; ++i)
+        for (unsigned c = 0; c < count; ++c)
+            packed[i * ROW + c] = pr->trans2[i * WIDTH + representatives[c]];
+    free(pr->trans2);
+    pr->trans2 = packed;
+}
+
 int ragel_c_prog_add_prod(
     ragel_c_prog *p, uint8_t shift, uint16_t dead_state, const uint8_t *alpha_map,
     const uint32_t *trans, uint32_t trans_len,
@@ -579,6 +619,7 @@ int ragel_c_prog_add_prod(
             }
         }
     }
+    if (p->num_prods <= 2 && pr->trans2) ragel_pack_product(pr);
     if (p->num_prods == 2 && shift <= 7) {
         for (unsigned b = 0; b < 256; ++b)
             p->byte_props[b] |= ((uint32_t)(alpha_map[b] & 0x7fu)) << BYTE_PROD_SHIFT;
@@ -3715,6 +3756,12 @@ static inline int ragel_fast_flag(const ragel_c_prog *p, uint16_t next,
     return 1;
 }
 
+static inline uint16_t ragel_product_pair(const ragel_c_prod *pr, uint16_t state, unsigned col) {
+    if (pr->pair_index)
+        return pr->trans2[((uint32_t)state << 8) | pr->pair_index[col]];
+    return pr->trans2[((uint32_t)state << (2 * pr->alpha_shift)) | col];
+}
+
 // Specialize for zero, one or two active products. The caller
 // leaves one lookahead byte after end. A pair is committed only if both
 // AC steps, both product steps and both event tests permit it.
@@ -3751,11 +3798,11 @@ static inline RAGEL_FORCEINLINE int32_t ragel_plain_products(
             uint16_t a = 0, b = 0;
             if (active & 1u) {
                 unsigned col = ((unsigned)(uint8_t)(x >> PAIR_P0) << sh0) | (uint8_t)(y >> PAIR_P0);
-                a = pr0->trans2[((uint32_t)s0 << (2 * sh0)) | col];
+                a = ragel_product_pair(pr0, s0, col);
             }
             if (active & 2u) {
                 unsigned col = ((unsigned)(uint8_t)(x >> PAIR_P1) << sh1) | (uint8_t)(y >> PAIR_P1);
-                b = pr1->trans2[((uint32_t)s1 << (2 * sh1)) | col];
+                b = ragel_product_pair(pr1, s1, col);
             }
             if (RAGEL_UNLIKELY(event | ((a | b) & 0x8000u))) break;
             if (RAGEL_UNLIKELY(predicted != state)) {
