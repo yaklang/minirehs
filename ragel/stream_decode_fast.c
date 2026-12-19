@@ -1274,6 +1274,9 @@ static inline void sd_store_counters(ragel_c_sd_state *sd, const sd_counters *c)
 static inline int sd_queued_literal(const uint8_t *data, int32_t h, int32_t tail) {
     uint8_t b = data[h];
     if (!ragel_sd_lead[b]) return 1;
+    // Both queues keep the full lookahead (or have reached EOF).
+    // Check all required continuation bytes on this layer only.
+    if (b >= 128) return !sd_has_utf8_evasion_at(data + h, 0, tail - h);
     uint8_t next = h + 1 < tail ? data[h + 1] : 0;
     switch (b) {
         case '+': return 1;
@@ -1295,12 +1298,12 @@ static inline int sd_queued_literal(const uint8_t *data, int32_t h, int32_t tail
 
 #if RAGEL_RAW_WIDTH == 16
 // One byte of lookahead is available after this block.
-static inline int sd_literal16(const uint8_t *data) {
+static inline int sd_literal16(const uint8_t *data, int ascii_only) {
     // Below 64, encode an unconditional stop in the high bit or
     // require the next byte after OR with 32. The latter can only
     // add false positives (e.g. control bytes folding to symbols).
     // Keep '<' for tag age even if no substitution follows. Above
-    // 63 only backslash and non-ASCII bytes need the scalar path.
+    // 63 also check backslashes and possible UTF-8 substitutions.
     static const uint8_t lead[64] = {
         [0] = 128, ['%'] = 128, ['&'] = 128, ['<'] = 128,
         ['\t'] = 128, ['\n'] = 128, ['\r'] = 128,
@@ -1314,6 +1317,19 @@ static inline int sd_literal16(const uint8_t *data) {
     uint8x16_t need = vqtbl4q_u8(leads, x);
     uint8x16_t hit = vceqq_u8(need, vorrq_u8(y, vdupq_n_u8(32)));
     hit = vorrq_u8(hit, vceqq_u8(x, vdupq_n_u8('\\')));
+    if (!ascii_only) {
+        // Byte copies retain each source span. Only the final histogram
+        // path requires ASCII. Index the same lead table as the decoder:
+        // XOR maps 0xc0..0xff to 0..63 and all other bytes out of range.
+        // Ordinary 0xe5 sequences are common and only 0xe5 0x98 can
+        // start a substitution. Let that pair go to the scalar decoder.
+        const uint8_t *lead_hi = ragel_sd_lead + 192;
+        uint8x16x4_t table = {{vld1q_u8(lead_hi), vld1q_u8(lead_hi + 16),
+                              vld1q_u8(lead_hi + 32), vld1q_u8(lead_hi + 48)}};
+        uint8x16_t special = vqtbl4q_u8(table, veorq_u8(x, vdupq_n_u8(192)));
+        uint8x16_t plain = vbicq_u8(vceqq_u8(x, vdupq_n_u8(0xe5)), vceqq_u8(y, vdupq_n_u8(0x98)));
+        x = vbicq_u8(vcgtq_u8(special, vdupq_n_u8(0)), plain);
+    }
     hit = vorrq_u8(hit, vorrq_u8(x, need));
     return !(vmaxvq_u8(hit) & 128);
 }
@@ -1359,7 +1375,7 @@ static inline void sd_emit_literals(ragel_c_sd_state *sd, ragel_sd_buffers q, in
         (sd->nt_first_non_ws >= 0 || !sd_is_trim_ws(q.q2_data[h]))) {
         uint64_t lo = 0, hi = 0;
         while (end - j >= 16 && sd->q2_tail - j >= 17 &&
-               !sd_is_trim_ws(q.q2_data[j + 15]) && sd_literal16(q.q2_data + j)) {
+               !sd_is_trim_ws(q.q2_data[j + 15]) && sd_literal16(q.q2_data + j, 1)) {
             uint8_t *dst = buf + start + (j - h);
             vst1q_u8(dst, vld1q_u8(q.q2_data + j));
             for (int k = 0; k < 16; ++k) {
@@ -1590,7 +1606,7 @@ static inline int32_t sd_stable_prefix(const uint8_t *data, int32_t n) {
     int32_t tag = n;
     int32_t i = 0;
 #if RAGEL_RAW_WIDTH == 16
-    while (n - i >= 17 && sd_literal16(data + i)) i += 16;
+    while (n - i >= 17 && sd_literal16(data + i, 0)) i += 16;
 #endif
     for (; i < n; ++i) {
         uint8_t b = data[i];
@@ -1690,7 +1706,7 @@ static void sd_drain_q1(
             const uint8_t *src = q.q1_data + h;
 #if RAGEL_RAW_WIDTH == 16
             if (sd->q1_tail - min_keep - h >= 16 && sd->q1_tail - h >= 17 &&
-                sd->stage_cap - 4 - sd->q2_tail >= 16 && sd_literal16(src)) {
+                sd->stage_cap - 4 - sd->q2_tail >= 16 && sd_literal16(src, 0)) {
                 int32_t dst = sd->q2_tail;
                 vst1q_u8(q.q2_data + dst, vld1q_u8(src));
                 memcpy(q.q2_rf + dst, q.q1_rf + h, 16 * sizeof(int32_t));

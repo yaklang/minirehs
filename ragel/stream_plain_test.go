@@ -537,3 +537,38 @@ func TestQueuedUTF8Carry(t *testing.T) {
 		}
 	}
 }
+
+// Check the literal decision at every position of a vector, including the
+// lookahead from its final byte into the following block. Several inputs
+// only become special after normalization joins the two pieces.
+func TestQueuedUTF8Lookahead(t *testing.T) {
+	x := newProductPrefixTest(t)
+	for _, part := range []string{
+		"学习数据", "日本語한국어", "！．／＜＞", "\u2026\u200b\u200e\u202a",
+		"\ufffd\ufeff\ufffd", "\xe5\x98\x8a", "\xe5\x98\x8d", "\xe5\x98\x80",
+		"\xe5%98%8a", "%25e5%2598%258d", "\xe5\x98", "\xe2\x80", "\xef\xbc",
+		"\xc1\x9f\xc4\x8a", "\xe0\x80\x83", "\xf0\x80\x80\x87",
+	} {
+		for k := 0; k < 16; k++ {
+			for _, pos := range []int{0, 1070} {
+				raw := append([]byte("%41"), bytes.Repeat([]byte{'t'}, pos+k)...)
+				at := len(raw)
+				raw = append(raw, part...)
+				raw = append(raw, "文 <tag%3e\\name %2541 %2520end"...)
+				opt := x.modes[k&1]
+				opt.CompactLargeOffsets = k&2 == 0
+				for _, cut := range []int{at + 1 + k%len(part), len(raw)} {
+					opt.MaxDecodeBytes = cut
+					x.check(t, raw, 0, opt)
+					for j := range x.fast.NormBytes() {
+						a, b := x.fast.NormRawRange(j, j+1)
+						c, d := x.slow.NormRawRange(j, j+1)
+						if a != c || b != d {
+							t.Fatalf("part=%q pad=%d cut=%d: mismatched interval at %d", part, pos+k, cut, j)
+						}
+					}
+				}
+			}
+		}
+	}
+}
