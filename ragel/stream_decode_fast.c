@@ -1071,6 +1071,21 @@ void ragel_sd_init_classes(void) {
     }
 }
 
+static inline void sd_commit_non_ws(ragel_c_sd_state *sd, int32_t idx, int32_t width,
+                                    uint8_t first, uint8_t last) {
+    if (sd->nt_first_non_ws < 0) {
+        sd->nt_first_non_ws = idx;
+        sd->nt_first_byte = first;
+    } else if ((sd->nt_blanks_seen | sd->nt_nl_seen) != 0) {
+        sd->nt_blanks_committed += sd->nt_blanks_seen;
+        sd->nt_nl_committed += sd->nt_nl_seen;
+        sd->nt_blanks_seen = 0;
+        sd->nt_nl_seen = 0;
+    }
+    sd->nt_last_non_ws = idx + width - 1;
+    sd->nt_last_byte = last;
+}
+
 static inline void sd_accum_norm_state(ragel_c_sd_state *sd, uint8_t b, int32_t idx) {
     if (sd->content_enabled) {
         if (idx == 0) memset(sd->norm_freq, 0, sizeof(sd->norm_freq));
@@ -1083,17 +1098,7 @@ static inline void sd_accum_norm_state(ragel_c_sd_state *sd, uint8_t b, int32_t 
             else if (b == '\n') sd->nt_nl_seen++;
         }
     } else {
-        if (sd->nt_first_non_ws < 0) {
-            sd->nt_first_non_ws = idx;
-            sd->nt_first_byte = b;
-        } else if ((sd->nt_blanks_seen | sd->nt_nl_seen) != 0) {
-            sd->nt_blanks_committed += sd->nt_blanks_seen;
-            sd->nt_nl_committed += sd->nt_nl_seen;
-            sd->nt_blanks_seen = 0;
-            sd->nt_nl_seen = 0;
-        }
-        sd->nt_last_non_ws = idx;
-        sd->nt_last_byte = b;
+        sd_commit_non_ws(sd, idx, 1, b, b);
     }
     if (b >= 0x80 || sd->dec_utf8_state != 0) {
         if (sd->dec_utf8_state != 12) {
@@ -1327,6 +1332,15 @@ static inline void sd_add_counts(ragel_c_sd_state *sd, uint64_t a, uint64_t b) {
     sd->norm_slashes += (uint16_t)(b >> 48);
 }
 
+static inline void sd_commit_utf8_triple(ragel_c_sd_state *sd, int32_t idx, uint8_t v, uint8_t x, uint8_t y) {
+    uint32_t r = ((v & 15u) << 12) | ((x & 63u) << 6) | (y & 63u);
+    sd->dec_rune = r;
+    sd->norm_letter_bytes += 3 * ((sd_letters[r >> 6] >> (r & 63)) & 1);
+    sd_commit_non_ws(sd, idx, 3, v, y);
+    sd->norm_byte_mask[3] |= UINT64_C(1) << (v & 63);
+    sd->norm_byte_mask[2] |= (UINT64_C(1) << (x & 63)) | (UINT64_C(1) << (y & 63));
+}
+
 // A literal cannot inspect a pending escape beyond this run. Keep the
 // exact UTF-8, trimming, content and tag states for the next substitution.
 // Its decoder still sees the original lookahead and committed history.
@@ -1377,6 +1391,22 @@ static inline void sd_emit_literals(ragel_c_sd_state *sd, ragel_sd_buffers q, in
     if (j == h || (j < end && sd_queued_literal(q.q2_data, j, sd->q2_tail))) {
         do {
             uint8_t v = q.q2_data[j];
+            // From a UTF-8 boundary, E1..EF (except ED) and two
+            // continuations are one scalar. Leave overlong and surrogate
+            // checks to the DFA. Continuations cannot trigger decoding.
+            // All three bytes are non-space with zero ASCII counts.
+            if (v >= 0xe1 && v < 0xf0 && v != 0xed && end - j >= 3 &&
+                !sd->content_enabled && !sd->dec_utf8_state) {
+                uint8_t x = q.q2_data[j + 1], y = q.q2_data[j + 2];
+                if ((x & 192) == 128 && (y & 192) == 128) {
+                    sd_commit_utf8_triple(sd, start + (j - h), v, x, y);
+                    if (age >= 0) age += 3;
+                    memcpy(buf + start + (j - h), q.q2_data + j, 3);
+                    high += 3;
+                    j += 3;
+                    continue;
+                }
+            }
             age = sd_update_tag_age(age, v);
             buf[start + (j - h)] = v;
             sd_accum_norm_state(sd, v, start + (j - h));

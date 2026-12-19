@@ -508,3 +508,32 @@ func TestQueuedLiteralCaseFolding(t *testing.T) {
 		}
 	}
 }
+
+func TestQueuedUTF8Carry(t *testing.T) {
+	x := newProductPrefixTest(t)
+	for _, text := range []string{
+		"中あ한界", "\xe1\x80\x80\xee\xbf\xbf", "\xe0\x80\x80", "\xed\xa0\x80",
+		"\xe4\xb8%AD", "\xe4%25B8%25AD", "\xe4\xb8A", "\xff中", "\xf0\x90\x80\x80",
+	} {
+		for _, pad := range []int{0, 15, 16, 254, 1078, 1080, 1335, 2175} {
+			raw := append([]byte("%25%32%30<"), bytes.Repeat([]byte("p"), pad)...)
+			n := len(raw)
+			raw = append(raw, text...)
+			raw = append(raw, "> %25%34%31  \n"...)
+			raw = append(raw, bytes.Repeat([]byte("文 あ"), 24)...)
+			for _, limit := range []int{n + 1, n + 2, n + 3, len(raw)} {
+				opts := x.modes[pad&1]
+				opts.MaxDecodeBytes = limit
+				opts.CompactLargeOffsets = pad&1 == 0
+				x.check(t, raw, 0, opts)
+				for j := range x.fast.NormBytes() {
+					a, b := x.fast.NormRawRange(j, j+1)
+					c, d := x.slow.NormRawRange(j, j+1)
+					if a != c || b != d {
+						t.Fatalf("pad=%d limit=%d: different source interval at %d", pad, limit, j)
+					}
+				}
+			}
+		}
+	}
+}
