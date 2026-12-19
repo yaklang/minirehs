@@ -75,6 +75,25 @@ static uint8_t ragel_word_lut[256];
 
 static uint64_t ragel_syntax_lut[256];
 
+#ifdef RAGEL_RAW_NEON
+// High nibble: longest closed length. Low nibble: its first byte
+// in a 16-byte block. The zero entry describes an empty interior.
+static uint8_t ragel_b64_runs[1u << 14];
+
+static void ragel_b64_init_runs(void) {
+    // Closed interior runs occupy at most the middle 14 positions.
+    // Removing the leftmost run leaves a previously summarized mask.
+    for (unsigned bits = 1; bits < (1u << 14); bits++) {
+        unsigned low = bits & (0u - bits);
+        unsigned end = bits + low;
+        unsigned other = ragel_b64_runs[bits & end];
+        unsigned first = __builtin_ctz(low);
+        unsigned len = __builtin_ctz(end) - first;
+        ragel_b64_runs[bits] = len >= (other >> 4) ? (uint8_t)((len << 4) | (first + 1)) : (uint8_t)other;
+    }
+}
+#endif
+
 int ragel_c_init_tables(const uint64_t *syntax_table) {
     if (ragel_tables_ready) {
         return 0;
@@ -116,6 +135,9 @@ int ragel_c_init_tables(const uint64_t *syntax_table) {
     ragel_morph_lut['\''] = 9;
     ragel_morph_lut['"'] = 9;
     ragel_morph_lut['`'] = 9;
+#ifdef RAGEL_RAW_NEON
+    ragel_b64_init_runs();
+#endif
     ragel_sd_init_classes();
     ragel_tables_ready = 1;
     return 0;
@@ -3476,6 +3498,40 @@ static inline uint8_t ragel_b64_block(ragel_c_scan_state *st, const uint8_t *dat
         }
         return body;
     }
+#ifdef RAGEL_RAW_NEON
+    if (mask == UINT16_MAX) {
+        if (!edges) return body;
+        if (bits == UINT16_MAX) {
+            st->b64_cur_start = i;
+            st->b64_cur_in_fence = fence;
+            return 1;
+        }
+        // Clear the leading ones and the open suffix before lookup.
+        // Only the leading run can carry a start and fence from a
+        // previous block. A tie always keeps the earlier witness.
+        unsigned gaps = bits ^ UINT16_MAX;
+        int32_t suffix = (int32_t)__builtin_clz(gaps) - 16;
+        unsigned middle = ((bits & (bits + 1u)) >> 1) & (0x3fffu >> suffix);
+        unsigned r = ragel_b64_runs[middle];
+        int32_t end = i + (int32_t)__builtin_ctz(gaps);
+        int32_t start = body ? st->b64_cur_start : i;
+        int32_t interior = (int32_t)(r >> 4);
+        uint8_t first_fence = body ? st->b64_cur_in_fence : fence;
+        if (interior > end - start) {
+            start = i + (int32_t)(r & 15u);
+            end = start + interior;
+            first_fence = fence;
+        }
+        if (end - start > st->b64_best_to - st->b64_best_from) {
+            st->b64_best_from = start;
+            st->b64_best_to = end;
+            st->b64_best_in_fence = first_fence;
+        }
+        if (edges & bits) st->b64_cur_in_fence = fence;
+        st->b64_cur_start = suffix ? i + (16 - suffix) : -1;
+        return suffix != 0;
+    }
+#endif
     while (edges) {
         unsigned bit = (unsigned)__builtin_ctz(edges);
         edges &= edges - 1;
@@ -3563,14 +3619,15 @@ static void ragel_b64_neon_range(
             uint8x16_t v = vld1q_u8(data + i);
             uint8x16_t lo = vandq_u8(v, mask15);
             uint8x16_t hi = vqtbl1q_u8(tbl_hi, vshrq_n_u8(v, 4));
-            uint32_t b64m = raw_bits(vtstq_u8(vqtbl1q_u8(tbl_b64, lo), hi));
+            uint8x16_t b64m = vtstq_u8(vqtbl1q_u8(tbl_b64, lo), hi);
             uint8x16_t vn = vld1q_u8(data + i + 1);
             uint8x16_t special = vorrq_u8(
                 vceqq_u8(v, v_eq),
                 vandq_u8(vceqq_u8(v, v_e), vceqq_u8(vn, v_y))
             );
-            body = ragel_b64_block(st, data, i, dec_limit, in_fence, body, b64m,
-                                   raw_bits(special), UINT16_MAX);
+            uint32_t both = raw_bits_pair(b64m, special);
+            body = ragel_b64_block(st, data, i, dec_limit, in_fence, body, both & UINT16_MAX,
+                                   both >> 16, UINT16_MAX);
             i += 16;
         }
     }

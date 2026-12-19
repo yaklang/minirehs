@@ -34,13 +34,16 @@ static inline void raw_compile_pairs(ragel_c_prog *p) {
 #if RAGEL_RAW_WIDTH == 16
 #include <arm_neon.h>
 #define RAGEL_RAW_NEON 1
-static inline uint32_t raw_bits(uint8x16_t v) {
+static inline uint32_t raw_bits_pair(uint8x16_t a, uint8x16_t b) {
     static const uint8_t bits[16] = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
-    uint8x16_t s = vandq_u8(v, vld1q_u8(bits));
+    uint8x16_t weights = vld1q_u8(bits);
+    uint8x16_t s = vpaddq_u8(vandq_u8(a, weights), vandq_u8(b, weights));
     s = vpaddq_u8(s, s);
     s = vpaddq_u8(s, s);
-    s = vpaddq_u8(s, s);
-    return vgetq_lane_u16(vreinterpretq_u16_u8(s), 0);
+    return vgetq_lane_u32(vreinterpretq_u32_u8(s), 0);
+}
+static inline uint32_t raw_bits(uint8x16_t v) {
+    return (uint16_t)raw_bits_pair(v, v);
 }
 static inline uint32_t raw_mask(uint8x16_t lo, uint8x16_t hi, const uint8_t *table) {
     return raw_bits(vtstq_u8(vqtbl1q_u8(vld1q_u8(table), lo), hi));

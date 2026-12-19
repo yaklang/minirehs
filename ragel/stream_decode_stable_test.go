@@ -340,3 +340,45 @@ func TestWholeTokenBase64Parity(t *testing.T) {
 		}
 	}
 }
+
+func TestBase64BlockRunOrdering(t *testing.T) {
+	b := NewBuilder()
+	b.RuleFlag(b.Flag("punctuation"), b.Lit("!!"))
+	p, err := b.Compile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	ref := p.PureGoView()
+	got, want := newContentScratch(t, p), newContentScratch(t, ref)
+	opts := contentOptions()
+	opts.ContentMinBytes = 0
+
+	// The middle block can finish an earlier token, hold tied interior
+	// runs, or start a token continuing into the last block. Keep the
+	// earliest maximum and its byte interval even below the decode cutoff.
+	for _, before := range []int{0, 1, 7, 12, 15} {
+		for _, after := range []int{0, 1, 8, 12, 15} {
+			raw := []byte(strings.Repeat("!", 16-before) + strings.Repeat("A", before) +
+				strings.Repeat(".", 16) + strings.Repeat("B", after) + strings.Repeat("!", 16-after))
+			for _, bits := range []uint16{0, 1, 2, 0x8000, 0x7ffe, 0xfffe, 0x7fff, 0xffff,
+				0x5555, 0xaaaa, 0xf00f, 0x06cd, 0x3e7c, 0x7f7f, 0xe7ce, 0xc3fc} {
+				for j := 0; j < 16; j++ {
+					raw[16+j] = ".C"[bits>>j&1]
+				}
+				if _, err := p.ScanStream(raw, 0, opts, got); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := ref.ScanStream(raw, 0, opts, want); err != nil {
+					t.Fatal(err)
+				}
+				a, z := &got.b64State, &want.b64State
+				if a.bestFrom != z.bestFrom || a.bestTo != z.bestTo || a.bestInFence != z.bestInFence ||
+					got.Stats != want.Stats || !bytes.Equal(got.B64Bytes(), want.B64Bytes()) {
+					t.Fatalf("mask=%04x before=%d after=%d: got [%d,%d), want [%d,%d)", bits,
+						before, after, a.bestFrom, a.bestTo, z.bestFrom, z.bestTo)
+				}
+			}
+		}
+	}
+}
