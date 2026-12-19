@@ -422,3 +422,15 @@ func TestQueueCountersResume(t *testing.T) {
 		}
 	}
 }
+
+func TestPercentHexAlphabet(t *testing.T) {
+	for b := 0; b <= 255; b++ {
+		want := strings.IndexByte("0123456789abcdef", byte(b))
+		if b >= 'A' && b <= 'F' {
+			want = b - 'A' + 10
+		}
+		if got := unhexByte(byte(b)); got != want || isHexByte(byte(b)) != (want >= 0) {
+			t.Fatalf("hex byte %02x: digit %d valid %t, want %d", b, got, isHexByte(byte(b)), want)
+		}
+	}
+}

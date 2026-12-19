@@ -275,21 +275,14 @@ func init() {
 }
 
 func unhexByte(b byte) int {
-	switch {
-	case b >= '0' && b <= '9':
-		return int(b - '0')
-	case b >= 'a' && b <= 'f':
-		return int(b - 'a' + 10)
-	case b >= 'A' && b <= 'F':
-		return int(b - 'A' + 10)
-	default:
+	v := syntaxBytes[b].hex
+	if v >= 16 {
 		return -1
 	}
+	return int(v)
 }
 
-func isHexByte(c byte) bool {
-	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
-}
+func isHexByte(b byte) bool { return syntaxBytes[b].hex < 16 }
 
 func isWordByteASCII(b byte) bool {
 	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
