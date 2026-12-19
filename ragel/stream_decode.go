@@ -1499,10 +1499,51 @@ func tokenClasses(seg []byte) (classes byte) {
 	return
 }
 
+// A sextet can force the next byte outside printable ASCII, tab, CR and
+// LF regardless of the next sextet. The low byte keeps the token classes.
+// The upper three bytes mark these proofs for positions 0, 1 and 2 in
+// a quartet. Each lane can count at most 170 quartets on a bounded run.
+var b64Quartet = func() (q [3][256]uint32) {
+	for _, alphabet := range []string{
+		"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/",
+		"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_",
+	} {
+		for i := 0; i < len(alphabet); i++ {
+			c := alphabet[i]
+			// The three bytes have 6, 4 and 2 leading bits known.
+			// 0x08..0x0f can still include a tab, CR or LF.
+			if i >= 32 || i < 8 && i != 2 && i != 3 {
+				q[0][c] = 1 << 8
+			}
+			if i&15 >= 8 || i&15 == 1 {
+				q[1][c] = 1 << 16
+			}
+			if i&2 != 0 {
+				q[2][c] = 1 << 24
+			}
+		}
+	}
+	for i := range q {
+		for c, v := range tokenClass {
+			q[i][c] |= uint32(v)
+		}
+	}
+	return
+}()
+
+func b64ClassWord(s []byte) uint32 {
+	return b64Quartet[0][s[0]] | b64Quartet[1][s[1]] | b64Quartet[2][s[2]] | uint32(tokenClass[s[3]])
+}
+
+func minNonPrintable(counts uint32) int {
+	return int(byte(counts>>8)) + int(byte(counts>>16)) + int(byte(counts>>24))
+}
+
+// eligibleB64Classes returns zero for a provably ineligible candidate.
 // The candidate contains only Base64 characters. When it accounts for
 // every such byte of the raw input, even surrounding delimiters cannot
 // change the character classes. Otherwise inspect the actual candidate.
-func candidateClasses(seg []byte, stats *StreamStats, haveHistogram bool) byte {
+func eligibleB64Classes(seg []byte, stats *StreamStats, haveHistogram bool) byte {
 	if haveHistogram {
 		if stats.Uppers == 0 || stats.Uppers == stats.B64Chars {
 			return 0
@@ -1521,7 +1562,29 @@ func candidateClasses(seg []byte, stats *StreamStats, haveHistogram bool) byte {
 			return v
 		}
 	}
-	return tokenClasses(seg)
+	// The tracked run has no CR/LF or internal padding. Leave its
+	// final two possible '=' bytes outside complete quartets.
+	n := len(seg) * 3 / 4
+	var flags, counts uint32
+	rem := seg
+	for len(rem) >= 6 {
+		word := b64ClassWord(rem)
+		flags |= word
+		counts += word &^ 255
+		rem = rem[4:]
+	}
+	classes := byte(flags) | tokenClasses(rem)
+	// 72% printable permits 7/25 exceptions. The plain alphanumeric
+	// case requires 88%. Use the maximum possible decoded length and
+	// preserve the binary magic exception, which starts with sextet 'r'.
+	limit := 7
+	if classes&b64Punct == 0 {
+		limit = 3
+	}
+	if minNonPrintable(counts)*25 > n*limit && seg[0] != 'r' {
+		return 0
+	}
+	return classes
 }
 
 func (bt *b64Tracker) finish(raw []byte, limit int, b64Buf *[512]byte, stats *StreamStats, haveHistogram bool) bool {
@@ -1563,9 +1626,14 @@ func (bt *b64Tracker) finish(raw []byte, limit int, b64Buf *[512]byte, stats *St
 		bestLen = 680
 	}
 	seg := raw[bt.bestFrom : bt.bestFrom+bestLen]
-	classes := candidateClasses(seg, stats, haveHistogram)
+	// Even raw encoding needs at least two symbols in a final group.
+	if bestLen%4 == 1 && seg[bestLen-1] != '=' {
+		return wroteJWT && bt.jwtInFence
+	}
+	classes := eligibleB64Classes(seg, stats, haveHistogram)
 	plain := classes&b64Punct == 0
-	if plain && bestLen < 24 || classes&(b64Upper|b64Other) != b64Upper|b64Other {
+	if classes&(b64Upper|b64Other) != b64Upper|b64Other || plain && bestLen < 24 ||
+		classes&(b64Std|b64URL) == b64Std|b64URL {
 		return wroteJWT && bt.jwtInFence
 	}
 	nextPos := appendDecodedB64TokenInto(seg, b64Buf, writePos, plain, classes, stats)

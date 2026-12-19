@@ -86,6 +86,52 @@ func TestPeekTokenAlphabetAndPrintability(t *testing.T) {
 	}
 }
 
+func TestBase64QuartetBounds(t *testing.T) {
+	check := func(enc *base64.Encoding, src []byte, want int) {
+		t.Helper()
+		raw := []byte(enc.EncodeToString(src))
+		var bt b64Tracker
+		bt.reset()
+		for i, b := range raw {
+			bt.step(b, i, true)
+		}
+		var dst [512]byte
+		var st StreamStats
+		fenced := bt.finish(raw, len(raw), &dst, &st, false)
+		if st.B64Len != want || fenced != (want > 0) {
+			t.Fatalf("source length %d, token length %d: decoded %d fenced=%t, want %d", len(src), len(raw), st.B64Len, fenced, want)
+		}
+	}
+	// With and without punctuation, exactly 7 or 3 binary bytes per
+	// 25 are permitted. Tabs and line breaks count as printable.
+	for _, n := range []int{25, 50, 75, 500} {
+		for _, limit := range []int{3, 7} {
+			for _, extra := range []int{0, 1} {
+				k := limit*n/25 + extra
+				b := bytes.Repeat([]byte("A"), n)
+				enc, binary := base64.RawStdEncoding, byte(0x80)
+				if limit == 7 {
+					enc, binary = base64.StdEncoding, 0xff
+				}
+				for j := 0; j < k; j++ {
+					b[j] = binary
+				}
+				copy(b[k:], " \t\r\n")
+				want := n
+				if extra != 0 {
+					want = 0
+				}
+				check(enc, b, want)
+			}
+		}
+	}
+	// A binary object with the magic prefix is eligible independently
+	// of its printable ratio, including at the 680-symbol cap.
+	b := bytes.Repeat([]byte{0xff}, 511)
+	b[0], b[1] = 0xac, 0xed
+	check(base64.URLEncoding, b, 510)
+}
+
 func TestRegionScannerReusesLongLanesInSubmissionOrder(t *testing.T) {
 	b := NewBuilder()
 	b.RuleFlag(b.Flag("end"), b.LitI("end"))
