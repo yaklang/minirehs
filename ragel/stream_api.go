@@ -146,6 +146,19 @@ type TrackState interface {
 // the normalized keys. Otherwise the ordinary normalized sketch is
 // returned. Base64 sketches are unaffected.
 //
+// For longer regions that do not fit the transfer buffer, a raw
+// receiver can also implement
+//
+//	PreferRegionNormalizedSketch12(n int) bool
+//
+// With inline decoding enabled, returning true asks for a single view.
+// RawSketch12 stays zero through raw EOF. At the region visitor, use
+// NormSketch12 if HasDecoded && NormLen > 0, otherwise RawSketch12.
+// In particular, an edit with empty output still requires the raw
+// sketch. Only opt in if no raw action needs that sketch at EOF.
+// Syntax collection, multiple receivers and non-region scans keep
+// their existing eager behavior.
+//
 // By default the ordinary transfer is offered up to 128 bytes. To
 // accept longer fields in the same transfer buffer it can also implement
 // RegionRawSketchLimit() int. The scanner may apply a smaller bound.

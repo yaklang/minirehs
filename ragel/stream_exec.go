@@ -2586,8 +2586,8 @@ const (
 	maxPackedDeferredBytes = (maxWideDeferredBytes - 2) * 4
 )
 
-func (sc *Scratch) deferredKeys(mask uint64, n int) []uint32 {
-	if n < 5 || n > maxPackedDeferredBytes || sc.rawTrack.lexer.limit != 0 || mask == 0 || mask&(mask-1) != 0 {
+func (sc *Scratch) deferredKeys(mask uint64, n int, decode bool) []uint32 {
+	if n < 5 || sc.rawTrack.lexer.limit != 0 || mask == 0 || mask&(mask-1) != 0 {
 		return nil
 	}
 	// A lane owns the same raw substates for its lifetime. Cache only
@@ -2599,6 +2599,12 @@ func (sc *Scratch) deferredKeys(mask uint64, n int) []uint32 {
 		sc.sketchOwnerMask = mask
 	}
 	if sc.sketchOwner != nil {
+		if n > maxPackedDeferredBytes {
+			if r, ok := sc.sketchOwner.(interface{ PreferRegionNormalizedSketch12(int) bool }); ok && decode {
+				sc.preferNormSketch = r.PreferRegionNormalizedSketch12(n)
+			}
+			return nil
+		}
 		if n > 2*maxDeferredBytes {
 			if r, ok := sc.sketchOwner.(interface{ DeferRegionPackedSketch12(int) []uint32 }); ok {
 				if keys := r.DeferRegionPackedSketch12(n); len(keys) == (n+3)/4 {
@@ -2655,6 +2661,11 @@ func (sa *sketchAccum) saveKey(keys []uint32, b byte, packed bool) {
 
 func (sc *Scratch) pushRawSketchBatch(data []byte) {
 	if sc.rawSketchKeys == nil {
+		// Only Go decoding uses this batch. An edit and a committed
+		// byte in the append-only output guarantee a normalized view.
+		if sc.preferNormSketch && sc.sd.s0Changed && sc.sd.normOut > 0 {
+			return
+		}
 		sc.rawSketch.pushSlice(data)
 		return
 	}
@@ -2727,9 +2738,10 @@ func (p *Program) prepareScanStream(data []byte, initCtx ContextFlag, opts Strea
 	}
 	sc.rawSketchKeys = nil
 	sc.packedRawKeys = false
+	sc.preferNormSketch = false
 	if opts.EnableSketch12 {
 		if m := p.deferredSketchMask & sc.rawTrack.subEnteredMask; m != 0 && sc.regionLane {
-			sc.rawSketchKeys = sc.deferredKeys(m, n)
+			sc.rawSketchKeys = sc.deferredKeys(m, n, opts.EnableInlineDecode)
 		}
 		sc.rawSketch.reset()
 		sc.statsDirtySketch = true
@@ -3189,7 +3201,7 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 		sc.Stats.LexUnclosedQuote = (sc.Stats.QuotesSingle&1) == 1 || (sc.Stats.QuotesDouble&1) == 1 || (sc.Stats.QuotesTick&1) == 1
 		sc.Stats.LexBracketImb = sc.Stats.RawBracketImb
 	}
-	if opts.EnableSketch12 && sc.rawSketchKeys == nil {
+	if opts.EnableSketch12 && sc.rawSketchKeys == nil && !sc.preferNormSketch {
 		sc.rawSketch.finish(&sc.Stats.RawSketch12)
 	}
 	p.finalizeTrackEOF(sc, &sc.rawTrack, TrackRaw, data, data)
@@ -3203,6 +3215,11 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 			p.finishC99Decoder(sc, opts.EnableSketch12, &lv.decSketchCur, &lv.decSketchReady)
 		} else {
 			sc.sd.finish(sc.normBuf, sc.normRawFrom, sc.normRawTo, &sc.Stats)
+		}
+		// A late edit can produce empty output. Commit the complete raw
+		// fallback only after the decoder has drained its pending bytes.
+		if sc.preferNormSketch && (!sc.Stats.HasDecoded || sc.Stats.NormLen == 0) {
+			sc.rawSketch.finish(&sc.Stats.RawSketch12)
 		}
 		if sc.Stats.HasDecoded {
 			sc.statsDirtyNorm = true

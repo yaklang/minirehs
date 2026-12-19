@@ -1563,6 +1563,7 @@ func (p *Program) marshalC99RawIn(sc *Scratch, startI int, opts StreamOptions, l
 	}
 
 	if opts.EnableSketch12 {
+		st.prefer_norm_sketch = boolToU8(sc.preferNormSketch)
 		st.defer_raw_sketch = boolToU8(sc.rawSketchKeys != nil)
 		if sc.packedRawKeys {
 			st.defer_raw_sketch = 2

@@ -3018,10 +3018,13 @@ RAGEL_NOINLINE void ragel_sketch_block(ragel_c_sketch *s, const uint8_t *src, un
 }
 
 static inline void ragel_commit_raw(
-    ragel_c_scan_state *st, uint32_t *keys,
+    ragel_c_scan_state *st, const ragel_c_sd_state *sd, uint32_t *keys,
     const uint8_t *src, unsigned len
 ) {
     if (!st->defer_raw_sketch) {
+        // s0_changed is sticky. Once the decoder emits a byte, EOF
+        // cannot change this edit back into an empty or raw view.
+        if (st->prefer_norm_sketch && sd && sd->s0_changed && sd->norm_out > 0) return;
         ragel_sketch_block(&st->sketch, src, len);
         return;
     }
@@ -4622,7 +4625,7 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
             if (enable_sk) {
                 sketch_bytes[buffered++] = b;
                 if (RAGEL_UNLIKELY(buffered == chunk_size)) {
-                    ragel_commit_raw(st, cgo->events.raw_keys, sketch_bytes, buffered);
+                    ragel_commit_raw(st, sd, cgo->events.raw_keys, sketch_bytes, buffered);
                     buffered = 0;
                 }
             }
@@ -4750,12 +4753,12 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
             ragel_b64_range(prog, st, data, b64_cursor, b64_end, dec_limit, n, b64_fence, &b64_class);
         }
         if (enable_sk) {
-            ragel_commit_raw(st, cgo->events.raw_keys, data + commit_start, (unsigned)(i - commit_start));
+            ragel_commit_raw(st, sd, cgo->events.raw_keys, data + commit_start, (unsigned)(i - commit_start));
         }
     } else
 #endif
     if (buffered) {
-        if (enable_sk) ragel_commit_raw(st, cgo->events.raw_keys, sketch_bytes, buffered);
+        if (enable_sk) ragel_commit_raw(st, sd, cgo->events.raw_keys, sketch_bytes, buffered);
     }
     if (!track_only && enable_dec && i == n) {
         // On an opted-in initial normalized span the receiver gets keys

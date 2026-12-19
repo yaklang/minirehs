@@ -66,6 +66,7 @@ type Scratch struct {
 	cgo               cgoScratch
 	regionLane        bool
 	packedRawKeys     bool
+	preferNormSketch  bool
 	statsDirtyMorph   bool
 	statsDirtyRoles   bool
 	statsDirtyNorm    bool

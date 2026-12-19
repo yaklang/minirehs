@@ -310,3 +310,121 @@ func TestDeferredRegionNormalizedSketch(t *testing.T) {
 		}
 	}
 }
+
+type testRegionPreference struct {
+	testRegionKeys
+	opted, rawEOF bool
+	raw           [12]float32
+}
+
+func (r *testRegionPreference) Reset() { *r = testRegionPreference{} }
+func (r *testRegionPreference) PreferRegionNormalizedSketch12(n int) bool {
+	r.opted = n != maxPackedDeferredBytes+2
+	return r.opted
+}
+func (r *testRegionPreference) OnEOF(c *ActionCtx) {
+	if c.Track() == TrackRaw {
+		r.rawEOF = true
+		r.raw = c.Stats().RawSketch12
+	}
+}
+
+func TestRegionNormalizedSketchPreference(t *testing.T) {
+	b := NewBuilder()
+	hit := b.Slot("hit")
+	b.OnMatch(b.Lit("AS"), func(c *ActionCtx) { c.AddSlot(hit, 1) })
+	id := b.RegisterTrackState("preferred", true, func() TrackState { return &testRegionPreference{} })
+	other := b.RegisterTrackState("other", true, func() TrackState { return &testRegionKeys{} })
+	p, err := b.Compile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	r, err := p.NewRegionScanner()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	ref := p.PureGoView()
+	eager, err := ref.NewScratch()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eager.Close()
+	if err := r.SetSyntaxPlan(func(i int) SyntaxOptions {
+		if i == 16 {
+			return SyntaxOptions{Languages: SyntaxAll, FieldProfile: true, Field: FieldIdentity}
+		}
+		return SyntaxOptions{}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Move an edit across the raw callbacks, EOF and the decode cap.
+	// Repeat with empty output, a declined transfer and a reused lane.
+	const limit = maxPackedDeferredBytes
+	mid := bytes.Repeat([]byte("Az28c"), 1540)
+	copy(mid[37:], "AS")
+	copy(mid[3801:], "AS")
+	var inputs [][]byte
+	for _, n := range []int{limit, limit + 1, limit + 2, len(mid)} {
+		for _, at := range []int{0, 35, 1079, n - 3, -1} {
+			raw := bytes.Clone(mid[:n])
+			if at >= 0 {
+				copy(raw[at:], "%41")
+			}
+			inputs = append(inputs, raw)
+		}
+	}
+	inputs = append(inputs, bytes.Repeat([]byte("%00"), 1300), bytes.Repeat([]byte("\u200b"), 1300))
+	for _, opt := range []StreamOptions{
+		{EnableSketch12: true, EnableInlineDecode: true, SkipSubMachines: 1 << other, CollectMorphology: true, EnableBase64Peek: true},
+		{EnableSketch12: true, EnableInlineDecode: true, SkipSubMachines: 1 << other, MaxDecodeBytes: 8},
+		{EnableSketch12: true, EnableInlineDecode: true},
+		{EnableSketch12: true, SkipSubMachines: 1 << other},
+		{EnableInlineDecode: true, SkipSubMachines: 1 << other},
+	} {
+		seen := 0
+		visit := func(i int, raw []byte, sc *Scratch) {
+			seen++
+			if _, err := ref.ScanStream(raw, 0, opt, eager); err != nil {
+				t.Fatal(err)
+			}
+			got := sc.Stats
+			state := sc.TrackSubState(TrackRaw, id).(*testRegionPreference)
+			want := opt.EnableInlineDecode && opt.EnableSketch12 && opt.SkipSubMachines != 0 && len(raw) > limit && len(raw) != limit+2 && i != 16
+			if state.opted != want || !state.rawEOF {
+				t.Fatalf("input %d: opted %v, want %v, EOF %v", i, state.opted, want, state.rawEOF)
+			}
+			if want {
+				if i == len(inputs)-1 && opt.MaxDecodeBytes == 0 && (!got.HasDecoded || got.NormLen != 0) {
+					t.Fatal("test did not exercise an empty normalized view")
+				}
+				if state.raw != [12]float32{} {
+					t.Fatalf("input %d: premature raw sketch", i)
+				}
+				if eager.Stats.HasDecoded && eager.Stats.NormLen > 0 {
+					if got.RawSketch12 != [12]float32{} {
+						t.Fatalf("input %d: incomplete raw prefix exposed", i)
+					}
+					got.RawSketch12 = eager.Stats.RawSketch12
+				}
+			} else if state.raw != eager.Stats.RawSketch12 {
+				t.Fatalf("input %d: raw sketch hidden", i)
+			}
+			if got != eager.Stats || !bytes.Equal(sc.NormBytes(), eager.NormBytes()) || sc.TrackSlot(TrackRaw, hit) != eager.TrackSlot(TrackRaw, hit) || sc.TrackSlot(TrackDecoded, hit) != eager.TrackSlot(TrackDecoded, hit) {
+				t.Fatalf("input %d: eager mismatch with %+v", i, opt)
+			}
+		}
+		if err := r.Begin(0, opt, RegionLimits{}, visit); err != nil {
+			t.Fatal(err)
+		}
+		for i, raw := range inputs {
+			if ok, err := r.Push(i, raw); err != nil || !ok {
+				t.Fatalf("push %d: %v", i, err)
+			}
+		}
+		if _, err := r.Finish(); err != nil || seen != len(inputs) {
+			t.Fatalf("finish %v, visited %d", err, seen)
+		}
+	}
+}

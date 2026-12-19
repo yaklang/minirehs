@@ -556,6 +556,7 @@ typedef struct {
     // 1st-order Category & 2nd-order Bigram state
     uint8_t  has_prev_cat;
     uint8_t  prev_cat;
+    uint8_t  prefer_norm_sketch;
     int32_t  prev_cat_from;
     uint16_t dirty_cat_mask;
     uint16_t dirty_bigram_row;
