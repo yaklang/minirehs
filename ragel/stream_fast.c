@@ -2375,17 +2375,21 @@ static inline RAGEL_FORCEINLINE uint64_t ragel_dfas_step(
                                  in_fence, flags16, unf_flags16, slots128, regs128);
 }
 
+static inline double ragel_win24_finish(double sum) {
+    /* volatile rounding barrier: forbid FMA contraction (GCC defaults to -ffp-contract=fast on
+     * arm64), keeping C99 bit-exact with the Pure-Go float64() barrier on every GOARCH. */
+    volatile double scaled = sum * (1.0 / 24.0);
+    double h = ragel_win24_log2_24 - scaled;
+    return h < 0.0 ? 0.0 : h;
+}
+
 static inline double ragel_win24_reduce(const uint8_t *counts, uint32_t repeated) {
     double sum = 0.0;
     for (repeated &= ~1u; repeated; repeated &= repeated - 1) {
         unsigned slot = __builtin_ctz(repeated);
         sum += ragel_win24_clog2c[counts[slot]];
     }
-    /* volatile rounding barrier: forbid FMA contraction (GCC defaults to -ffp-contract=fast on
-     * arm64), keeping C99 bit-exact with the Pure-Go float64() barrier on every GOARCH. */
-    volatile double scaled = sum * (1.0 / 24.0);
-    double h = ragel_win24_log2_24 - scaled;
-    return h < 0.0 ? 0.0 : h;
+    return ragel_win24_finish(sum);
 }
 
 static RAGEL_NOINLINE double ragel_win24_entropy(const uint8_t *seg, uint8_t *f) {
@@ -2578,8 +2582,20 @@ static RAGEL_NOINLINE void ragel_win24_pair(const uint8_t *a, const uint8_t *b, 
         mb |= 1u << q;
     }
     memset(f, 0, 256);
-    double ha = ragel_win24_reduce(left, ma);
-    double hb = ragel_win24_reduce(right, mb);
+    // Retire one repeated byte per window in first-occurrence order.
+    // Slots 1..24 hold the counts. Slot 31 supplies a zero contribution
+    // once either mask is empty and keeps both trailing-zero tests defined.
+    double sa = 0.0, sb = 0.0;
+    ma &= ~1u;
+    mb &= ~1u;
+    while (ma | mb) {
+        sa += ragel_win24_clog2c[left[__builtin_ctz(ma | (1u << 31))]];
+        sb += ragel_win24_clog2c[right[__builtin_ctz(mb | (1u << 31))]];
+        ma &= ma - 1;
+        mb &= mb - 1;
+    }
+    double ha = ragel_win24_finish(sa);
+    double hb = ragel_win24_finish(sb);
     if (ha < st->min_win_entropy) st->min_win_entropy = ha;
     if (ha > st->max_win_entropy) st->max_win_entropy = ha;
     if (hb < st->min_win_entropy) st->min_win_entropy = hb;

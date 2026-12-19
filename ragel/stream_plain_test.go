@@ -296,3 +296,27 @@ func TestProductPrefixQueueBoundaries(t *testing.T) {
 		}
 	}
 }
+
+// One window can exhaust its repeated symbols long before the other.
+// Cover overlapping and disjoint windows, including an odd final window.
+func TestProductWindowUnequalRepeatMasks(t *testing.T) {
+	x := newProductPrefixTest(t)
+	for _, n := range []int{48, 60, 511, 512, 513, 767, 768, 1024, 1567} {
+		step := 12
+		if n > 512 {
+			step = n / 32
+		}
+		data := make([]byte, n)
+		for _, period := range []int{1, 2, 3, 4, 5, 7, 12, 19, 24} {
+			for _, side := range []int{0, 1} {
+				for i := range data {
+					data[i] = byte('a' + i%24)
+					if (i/step)&1 == side {
+						data[i] = byte('a' + i%period)
+					}
+				}
+				x.check(t, data, 0, x.modes[1])
+			}
+		}
+	}
+}
