@@ -2539,12 +2539,13 @@ type scanLoopVars struct {
 // Bound the key storage to the native transfer buffer. Syntax can reuse RawSketch12
 // and owns the same native transfer buffer, so it always takes the eager path.
 const (
-	maxDeferredBytes     = 128
-	maxWideDeferredBytes = 768
+	maxDeferredBytes       = 128
+	maxWideDeferredBytes   = 768
+	maxPackedDeferredBytes = (maxWideDeferredBytes - 2) * 4
 )
 
 func (sc *Scratch) deferredKeys(mask uint64, n int) []uint32 {
-	if n < 5 || n > maxWideDeferredBytes || sc.rawTrack.lexer.limit != 0 || mask == 0 || mask&(mask-1) != 0 {
+	if n < 5 || n > maxPackedDeferredBytes || sc.rawTrack.lexer.limit != 0 || mask == 0 || mask&(mask-1) != 0 {
 		return nil
 	}
 	// A lane owns the same raw substates for its lifetime. Cache only
@@ -2556,6 +2557,17 @@ func (sc *Scratch) deferredKeys(mask uint64, n int) []uint32 {
 		sc.sketchOwnerMask = mask
 	}
 	if sc.sketchOwner != nil {
+		if n > 2*maxDeferredBytes {
+			if r, ok := sc.sketchOwner.(interface{ DeferRegionPackedSketch12(int) []uint32 }); ok {
+				if keys := r.DeferRegionPackedSketch12(n); len(keys) == (n+3)/4 {
+					sc.packedRawKeys = true
+					return keys
+				}
+			}
+			if n > maxWideDeferredBytes {
+				return nil
+			}
+		}
 		if n > maxDeferredBytes {
 			wide, ok := sc.sketchOwner.(interface{ RegionRawSketchLimit() int })
 			if !ok || n > wide.RegionRawSketchLimit() {
@@ -2588,9 +2600,11 @@ func (sc *Scratch) saveNormalizedKeys(n int) bool {
 	return true
 }
 
-func (sa *sketchAccum) saveKey(keys []uint32, b byte) {
+func (sa *sketchAccum) saveKey(keys []uint32, b byte, packed bool) {
 	k := uint32(sa.g3)<<8 | uint32(asciiLowerLUT[b])
-	if sa.cnt >= 2 {
+	if packed {
+		keys[sa.cnt/4] = k
+	} else if sa.cnt >= 2 {
 		keys[sa.cnt-2] = k
 	}
 	sa.g3 = uint64(k)
@@ -2603,7 +2617,7 @@ func (sc *Scratch) pushRawSketchBatch(data []byte) {
 		return
 	}
 	for _, b := range data {
-		sc.rawSketch.saveKey(sc.rawSketchKeys, b)
+		sc.rawSketch.saveKey(sc.rawSketchKeys, b, sc.packedRawKeys)
 	}
 }
 
@@ -2670,6 +2684,7 @@ func (p *Program) prepareScanStream(data []byte, initCtx ContextFlag, opts Strea
 		sc.b64State.reset()
 	}
 	sc.rawSketchKeys = nil
+	sc.packedRawKeys = false
 	if opts.EnableSketch12 {
 		if m := p.deferredSketchMask & sc.rawTrack.subEnteredMask; m != 0 && sc.regionLane {
 			sc.rawSketchKeys = sc.deferredKeys(m, n)
@@ -2968,7 +2983,7 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 						buffered = 0
 					}
 				} else if sc.rawSketchKeys != nil {
-					sc.rawSketch.saveKey(sc.rawSketchKeys, b)
+					sc.rawSketch.saveKey(sc.rawSketchKeys, b, sc.packedRawKeys)
 				} else {
 					sc.rawSketch.push(b)
 				}

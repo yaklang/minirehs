@@ -124,6 +124,17 @@ type TrackState interface {
 // state leave the ordinary sketch enabled. The method need not be called
 // for every length. Reset should forget any previous transfer.
 //
+// For regions longer than 256 bytes the same receiver can also implement
+//
+//	DeferRegionPackedSketch12(n int) []uint32
+//
+// Returning (n+3)/4 words requests the same keys with overlapping
+// bytes elided. Each word is the rolling key at the end of four
+// bytes or at EOF, whichever comes first. The final partial group
+// contributes only its low n%4 bytes. A receiver can decline by
+// returning nil. The scanner may offer ordinary keys on a decline.
+// Neither form requires retaining the input slice.
+//
 // The same receiver can optionally defer the normalized sketch with
 //
 //	DeferRegionNormSketch12(n int) []uint32
@@ -135,7 +146,7 @@ type TrackState interface {
 // the normalized keys. Otherwise the ordinary normalized sketch is
 // returned. Base64 sketches are unaffected.
 //
-// By default the receiver is offered fields of at most 128 bytes. To
+// By default the ordinary transfer is offered up to 128 bytes. To
 // accept longer fields in the same transfer buffer it can also implement
 // RegionRawSketchLimit() int. The scanner may apply a smaller bound.
 type EOFOnlyTrackState interface {

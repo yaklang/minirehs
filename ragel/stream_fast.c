@@ -2906,6 +2906,35 @@ static inline void ragel_commit_raw(
     }
     uint32_t key = (uint32_t)st->sketch.g3;
     unsigned n = (unsigned)st->sketch.cnt;
+    if (st->defer_raw_sketch == 2) {
+        unsigned k = 0;
+#ifdef RAGEL_RAW_NEON
+        // Complete a partial word before emitting four independent keys.
+        // Each word is the last rolling key of one four-byte group.
+        unsigned lead = (0u - n) & 3u;
+        if (len >= 16 + lead && n + len <= 4 * RAGEL_RAW_SKETCH_KEYS) {
+            for (; k < lead; k++, n++) {
+                key = key << 8 | ragel_lower_lut[src[k]];
+                keys[n / 4] = key;
+            }
+            for (; k + 16 <= len; k += 16, n += 16) {
+                uint8x16_t in = vld1q_u8(src + k);
+                uint8x16_t az = vcltq_u8(vsubq_u8(in, vdupq_n_u8('A')), vdupq_n_u8(26));
+                uint8x16_t out = vorrq_u8(in, vandq_u8(az, vdupq_n_u8(32)));
+                vst1q_u32(keys + n / 4, vreinterpretq_u32_u8(vrev32q_u8(out)));
+            }
+            key = keys[n / 4 - 1];
+        }
+#endif
+        for (; k < len; k++, n++) {
+            key = key << 8 | ragel_lower_lut[src[k]];
+            if (n / 4 < RAGEL_RAW_SKETCH_KEYS)
+                keys[n / 4] = key;
+        }
+        st->sketch.g3 = key;
+        st->sketch.cnt = (int32_t)n;
+        return;
+    }
     for (unsigned k = 0; k < len; k++, n++) {
         key = key << 8 | ragel_lower_lut[src[k]];
         if (n >= 2 && n - 2 < RAGEL_RAW_SKETCH_KEYS)

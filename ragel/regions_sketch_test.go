@@ -29,11 +29,32 @@ type testWideRegionKeys struct{ testRegionKeys }
 
 func (*testWideRegionKeys) RegionRawSketchLimit() int { return maxWideDeferredBytes }
 
+type testPackedRegionKeys struct {
+	testWideRegionKeys
+	packed int
+}
+
+func (s *testPackedRegionKeys) Reset() {
+	s.testWideRegionKeys.Reset()
+	s.packed = 0
+}
+
+func (s *testPackedRegionKeys) DeferRegionPackedSketch12(n int) []uint32 {
+	if n <= 256 || n == 511 {
+		return nil
+	}
+	if n == maxWideDeferredBytes || n == 777 {
+		return s.keys[:(n+3)/4-1]
+	}
+	s.packed = n
+	return s.keys[:(n+3)/4]
+}
+
 func TestDeferredRegionSketch(t *testing.T) {
 	b := NewBuilder()
 	slot := b.Slot("callbacks")
 	b.OnMatch(b.LitI("AS"), func(c *ActionCtx) { c.AddSlot(slot, 1) })
-	newReceiver := func() TrackState { return &testWideRegionKeys{} }
+	newReceiver := func() TrackState { return &testPackedRegionKeys{} }
 	id := b.RegisterTrackState("keys", true, newReceiver)
 	other := b.RegisterTrackState("also keys", true, newReceiver)
 	p, err := b.Compile()
@@ -63,9 +84,12 @@ func TestDeferredRegionSketch(t *testing.T) {
 			inputs = append(inputs, raw)
 		}
 	}
-	for _, n := range []int{130, 255, 256, 257, 511, 512, maxWideDeferredBytes - 1, maxWideDeferredBytes, maxWideDeferredBytes + 1} {
+	for _, n := range []int{130, 255, 256, 257, 511, 512, maxWideDeferredBytes - 1, maxWideDeferredBytes, maxWideDeferredBytes + 1, 770, 771, 772, 777, 1025, 3061, 3062, 3063, 3064, 3065} {
 		for _, split := range []int{0, 1, 3, 31, 64, 127, n / 2, n - 3, n - 2, n - 1} {
-			raw := bytes.Repeat([]byte{'x'}, n)
+			raw := make([]byte, n)
+			for j := range raw {
+				raw[j] = byte(23*j + split)
+			}
 			copy(raw[split:], "AS")
 			inputs = append(inputs, raw)
 		}
@@ -90,12 +114,29 @@ func TestDeferredRegionSketch(t *testing.T) {
 			if _, err := ref.ScanStream(raw, 0, opt, eager); err != nil {
 				t.Fatal(err)
 			}
-			state := sc.TrackSubState(TrackRaw, id).(*testWideRegionKeys)
+			state := sc.TrackSubState(TrackRaw, id).(*testPackedRegionKeys)
 			n := len(raw)
-			want := opt.EnableSketch12 && opt.SkipSubMachines != 0 && n >= 7 && n <= maxWideDeferredBytes && i%13 != 7
+			eligible := opt.EnableSketch12 && opt.SkipSubMachines != 0 && i%13 != 7
+			compact := eligible && n > 256 && n <= maxPackedDeferredBytes && n != 511 && n != maxWideDeferredBytes && n != 777
+			want := eligible && n >= 7 && n <= maxWideDeferredBytes && !compact
 			got := sc.Stats
 			if (state.n != 0) != want || want && state.n != n-2 {
 				t.Fatalf("input %d size %d keys %d want transfer %t", i, n, state.n, want)
+			}
+			if compact {
+				if state.packed != n || got.RawSketch12 != [12]float32{} {
+					t.Fatalf("input %d, size %d, invalid transfer %d", i, n, state.packed)
+				}
+				var key uint32
+				for j, b := range raw {
+					key = key<<8 | uint32(asciiLowerLUT[b])
+					if (j%4 == 3 || j == n-1) && state.keys[j/4] != key {
+						t.Fatalf("input %d byte %d key %x want %x", i, j, state.keys[j/4], key)
+					}
+				}
+				got.RawSketch12 = eager.Stats.RawSketch12
+			} else if state.packed != 0 {
+				t.Fatalf("input %d unexpected packed transfer", i)
 			}
 			if want {
 				if got.RawSketch12 != [12]float32{} {

@@ -541,7 +541,7 @@ typedef struct {
     uint8_t  has_role_lut;
     uint8_t  need_quote_bracket;
     uint8_t  enable_sketch12;
-    uint8_t  defer_raw_sketch;
+    uint8_t  defer_raw_sketch; /* 0 eager, 1 rolling keys, 2 packed keys */
     uint8_t  defer_norm_sketch;
     uint8_t  enable_b64;
     uint8_t  enable_inline_decode;

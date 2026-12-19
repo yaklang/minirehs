@@ -1452,6 +1452,9 @@ func (p *Program) marshalC99RawIn(sc *Scratch, startI int, opts StreamOptions, l
 
 	if opts.EnableSketch12 {
 		st.defer_raw_sketch = boolToU8(sc.rawSketchKeys != nil)
+		if sc.packedRawKeys {
+			st.defer_raw_sketch = 2
+		}
 		st.defer_norm_sketch = boolToU8(sc.rawSketchKeys != nil && sc.normKeyOwner != nil)
 		st.sketch.cnt = C.int32_t(sc.rawSketch.cnt)
 		st.sketch.b0 = C.uint8_t(sc.rawSketch.b0)
@@ -1546,11 +1549,17 @@ func (p *Program) unmarshalC99RawOut(data []byte, sc *Scratch, startI int, opts 
 	}
 
 	if opts.EnableSketch12 {
-		if sc.rawSketchKeys != nil {
+		if sc.rawSketchKeys != nil && sc.rawSketch.cnt < int(st.sketch.cnt) {
 			// A callback may split a gram anywhere. Copy only newly
 			// committed keys. The prefix belongs to the same Go lane.
 			src := (*[C.RAGEL_RAW_SKETCH_KEYS]uint32)(unsafe.Pointer(&sc.cgo.raw.events[0]))
 			start, end := max(0, sc.rawSketch.cnt-2), max(0, int(st.sketch.cnt)-2)
+			if sc.packedRawKeys {
+				// The first word can overlap a prior partial group. Its
+				// complete prefix travels in the rolling key across calls.
+				start = sc.rawSketch.cnt / 4
+				end = (int(st.sketch.cnt) + 3) / 4
+			}
 			copy(sc.rawSketchKeys[start:end], src[start:end])
 		}
 		sc.rawSketch.cnt = int(st.sketch.cnt)
