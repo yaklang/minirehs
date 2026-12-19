@@ -1,5 +1,8 @@
 #include "stream_fast.h"
 #include <string.h>
+#if RAGEL_RAW_WIDTH == 16
+#include <arm_neon.h>
+#endif
 
 #if defined(__GNUC__) || defined(__clang__)
 #define RAGEL_SD_NOINLINE __attribute__((noinline))
@@ -1038,9 +1041,11 @@ typedef struct {
 
 static sd_byte_class sd_classes[256];
 static uint64_t sd_counts[256][2];
+static uint64_t sd_presence[128][2];
 
 void ragel_sd_init_classes(void) {
     for (unsigned b = 0; b < 256; b++) {
+        if (b < 128) sd_presence[b][b >> 6] = UINT64_C(1) << (b & 63u);
         sd_byte_class *c = &sd_classes[b];
         // Fold ASCII for classification only. The five set bits in the
         // vowel mask correspond to a, e, i, o and u. Mask the shift even
@@ -1415,14 +1420,32 @@ static inline void sd_finish_stable(
     if (!sd->content_enabled && n <= UINT16_MAX) {
         uint64_t a = 0, b = 0, lo = 0, hi = 0, first = 0, last = 0;
         int32_t begin = -1, end = -1;
+        // Once a non-space has been seen, only the last column of
+        // each committed group can affect the trailing counters.
+        if (!sd_is_trim_ws(buf[0]) && buf[0] < 128) {
+            while (n - i >= 4) {
+                unsigned w = buf[i], x = buf[i+1], y = buf[i+2], z = buf[i+3];
+                if (((w | x | y | z) & 128) || sd_is_trim_ws(z)) break;
+                lo |= sd_presence[w][0] | sd_presence[x][0] | sd_presence[y][0] | sd_presence[z][0];
+                hi |= sd_presence[w][1] | sd_presence[x][1] | sd_presence[y][1] | sd_presence[z][1];
+                a += sd_counts[w][0] + sd_counts[x][0] + sd_counts[y][0] + sd_counts[z][0];
+                b += sd_counts[w][1] + sd_counts[x][1] + sd_counts[y][1] + sd_counts[z][1];
+                i += 4;
+            }
+            if (i) {
+                begin = 0;
+                end = i - 1;
+                last = b;
+            }
+        }
         for (; i < n; ++i) {
             unsigned c = buf[i];
             if (c >= 128) break;
             uint64_t f = sd_counts[c][1];
             a += sd_counts[c][0];
             b += f;
-            if (c < 64) lo |= UINT64_C(1) << c;
-            else hi |= UINT64_C(1) << (c - 64);
+            lo |= sd_presence[c][0];
+            hi |= sd_presence[c][1];
             if (!(f & (1u << 16))) {
                 if (begin < 0) {
                     begin = i;
@@ -1466,7 +1489,35 @@ static inline void sd_forward_plain(ragel_c_sd_state *sd, ragel_sd_buffers q) {
  * substitution. A zero, slash or quote alone cannot start one. */
 static inline int32_t sd_stable_prefix(const uint8_t *data, int32_t n) {
     int32_t tag = n;
-    for (int32_t i = 0; i < n; ++i) {
+    int32_t i = 0;
+#if RAGEL_RAW_WIDTH == 16
+    // Below 64, encode an unconditional stop in the high bit or
+    // require the next byte after OR with 32. The latter can only
+    // add false positives (e.g. control bytes folding to symbols).
+    // Keep '<' for tag age even if no substitution follows. Above
+    // 63 only backslash and non-ASCII bytes need the scalar path.
+    static const uint8_t lead[64] = {
+        [0] = 128, ['%'] = 128, ['&'] = 128, ['<'] = 128,
+        ['\t'] = 128, ['\n'] = 128, ['\r'] = 128,
+        ['/'] = '*', ['*'] = '/', ['0'] = 'x', ['$'] = '{',
+        ['\''] = '\'', ['"'] = '"'
+    };
+    if (n >= 17) {
+        uint8x16x4_t leads = {{vld1q_u8(lead), vld1q_u8(lead + 16),
+                              vld1q_u8(lead + 32), vld1q_u8(lead + 48)}};
+        while (n - i >= 17) {
+            uint8x16_t x = vld1q_u8(data + i);
+            uint8x16_t y = vld1q_u8(data + i + 1);
+            uint8x16_t need = vqtbl4q_u8(leads, x);
+            uint8x16_t hit = vceqq_u8(need, vorrq_u8(y, vdupq_n_u8(32)));
+            hit = vorrq_u8(hit, vceqq_u8(x, vdupq_n_u8('\\')));
+            hit = vorrq_u8(hit, vorrq_u8(x, need));
+            if (vmaxvq_u8(hit) & 128) break;
+            i += 16;
+        }
+    }
+#endif
+    for (; i < n; ++i) {
         uint8_t b = data[i];
         if (!ragel_sd_lead[b]) continue;
         // A literal '<' affects subsequent backslashes. If a later

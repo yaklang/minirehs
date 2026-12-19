@@ -108,6 +108,18 @@ func TestDecoderAndProductParity(t *testing.T) {
 			check("queued-lookahead", []byte("%20"+strings.Repeat("a", n)+suffix+"resume"))
 		}
 	}
+	// The first queue folds the escaped lead. Exercise the last lane
+	// of a 16-byte lookahead block and the first lane of its successor.
+	for _, pos := range []int{1, 14, 15, 16, 31, 32} {
+		prefix := "%41" + strings.Repeat("a", pos-1)
+		for _, value := range []string{
+			"%2F%2Atext%2A%2F", "%22%22", "%27%27", "%24%7B1%7D",
+			"%30%582e0x2e", "%2525", "%26amp%3B", "%3Cx%3E", "%5Cu0041",
+			"%00", "%C0%AF", "%0A%09%20%20", "%0D%0Aword", "雪",
+		} {
+			check("queued-block", []byte(prefix+value+"aa%20b%20%09c%20%0A%20"))
+		}
+	}
 	// The first whitespace can see a colon 23 bytes ahead, but not
 	// 24. Introduce it on different passes, including a live drain.
 	for _, colon := range []string{"%3A", "%253A", "%25253A", "x"} {
