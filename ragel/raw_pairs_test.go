@@ -113,3 +113,55 @@ func TestRawPairClassAliases(t *testing.T) {
 		t.Fatal("plain column blocked by unrelated punctuation")
 	}
 }
+
+// An ASCII root can still lead to a match on a high byte. Exercise both
+// possible starts across native block boundaries and the final Go tail.
+func TestRawPrefixNonASCIIStarts(t *testing.T) {
+	for _, high := range []bool{false, true} {
+		b := NewBuilder()
+		hits := b.Slot("hits")
+		b.RuleCount(hits, 1, b.Lit("q文"))
+		if high {
+			b.RuleCount(hits, 2, b.Lit("文q"))
+		}
+		// Include enough distinct roots to exercise the pair filter.
+		for _, head := range []string{"a", "b", "c", "d", "e", "f", "g", "h", "i"} {
+			b.RuleCount(hits, 4, b.Lit(head+"zz"))
+		}
+		p, err := b.Compile()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer p.Close()
+		if !p.rawACMachine(StreamOptions{}) {
+			t.Fatal("expected direct raw scan")
+		}
+		sc, err := p.NewScratch()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sc.Close()
+		for align := 0; align < 32; align++ {
+			prefix := bytes.Repeat([]byte("明"), 120)
+			prefix = append(prefix, bytes.Repeat([]byte{0xff}, align)...)
+			for _, part := range []string{"q文", "文q"} {
+				for n := 0; n <= len(part); n++ {
+					for _, pad := range []int{0, 48} {
+						raw := append(prefix, part[:n]...)
+						raw = append(raw, bytes.Repeat([]byte{0x80}, pad)...)
+						if _, err := p.ScanStream(raw, 0, StreamOptions{}, sc); err != nil {
+							t.Fatal(err)
+						}
+						want := bytes.Count(raw, []byte("q文"))
+						if high {
+							want += 2 * bytes.Count(raw, []byte("文q"))
+						}
+						if int(sc.Slot(hits)) != want {
+							t.Fatalf("high=%v align=%d part=%q n=%d pad=%d hits=%d want=%d", high, align, part, n, pad, sc.Slot(hits), want)
+						}
+					}
+				}
+			}
+		}
+	}
+}

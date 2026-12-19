@@ -287,7 +287,7 @@ typedef struct {
     uint8_t  any_sol_trie;
     uint8_t  sol_track_mask;
     uint8_t  ac_alpha_map[256];
-    uint8_t  raw_starts[16], raw_qb[16], raw_dense, vector_stats;
+    uint8_t  raw_starts[16], raw_qb[16], raw_dense, vector_stats, raw_nonascii_starts;
     uint8_t  raw_first_lo[16], raw_first_hi[16], raw_next_lo[16], raw_next_hi[16];
     uint16_t *ac_trans16;
     uint32_t *ac_trans32;

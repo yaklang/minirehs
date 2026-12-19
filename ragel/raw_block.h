@@ -7,6 +7,9 @@ static inline void raw_compile_pairs(ragel_c_prog *p) {
     int count = 0;
     for (int x = 0; x < 128; ++x)
         count += tr[a[x]] != 0;
+    p->raw_nonascii_starts = 0;
+    for (int x = 128; x < 256; ++x)
+        p->raw_nonascii_starts |= tr[a[x]] != 0;
     p->raw_dense = count > 8;
     if (!p->raw_dense)
         return;
@@ -30,7 +33,7 @@ static inline void raw_compile_pairs(ragel_c_prog *p) {
 // Independent raw AC scans have no products, tries, independent
 // starters or decoders. Use a mask for possible root transitions, and
 // separate exact masks for whitespace, quotes and brackets. Keep all
-// non-ASCII transitions on the ordinary DFA path.
+// transitions before a non-ASCII byte on the ordinary DFA path.
 #if RAGEL_RAW_WIDTH == 16
 #include <arm_neon.h>
 #define RAGEL_RAW_NEON 1
@@ -140,7 +143,6 @@ static RAGEL_NOINLINE int32_t raw_prefix_blocks(const ragel_c_prog *p, const uin
                 vandq_u8(vqtbl1q_u8(vld1q_u8(p->raw_next_lo), lo), vqtbl1q_u8(vld1q_u8(p->raw_next_hi), idx));
             starts &= raw_bits(vtstq_u8(first, vextq_u8(next, next, 1))) | (non_ascii >> 1) | 0x8000;
         }
-        starts |= non_ascii;
         uint32_t spaces = raw_bits(vceqq_u8(b, vdupq_n_u8(' ')));
         uint32_t nl = raw_bits(vceqq_u8(b, vdupq_n_u8('\n')));
         uint32_t ws = spaces | raw_bits(vcleq_u8(vsubq_u8(b, vdupq_n_u8(9)), vdupq_n_u8(4)));
@@ -161,13 +163,16 @@ static RAGEL_NOINLINE int32_t raw_prefix_blocks(const ragel_c_prog *p, const uin
             starts &= ~(uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, _mm256_setzero_si256())) |
                       (non_ascii >> 1) | UINT32_C(0x80000000);
         }
-        starts |= non_ascii;
         uint32_t spaces = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(b, _mm256_set1_epi8(' ')));
         uint32_t nl = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(b, _mm256_set1_epi8('\n')));
         __m256i small = _mm256_sub_epi8(b, _mm256_set1_epi8(9));
         uint32_t ws = spaces | (uint32_t)_mm256_movemask_epi8(
                                    _mm256_cmpeq_epi8(_mm256_min_epu8(small, _mm256_set1_epi8(4)), small));
 #endif
+        // Non-ASCII never starts a match for some programs. It can
+        // still extend an active prefix, including across block edges.
+        if (p->raw_nonascii_starts)
+            starts |= non_ascii;
         uint32_t qb = raw_mask(lo, hi, p->raw_qb);
         for (uint32_t j = 0; j < width; j++) {
             if (!state && !(starts & (UINT32_C(1) << j))) {
