@@ -246,6 +246,10 @@ func FuzzSyntaxProjection(f *testing.F) {
 	for _, s := range []string{`xAS%20YAS...`, `a+b+c`, `test\uD840\uDF82`, `plain%`, `pASs...`, `YWJjZA%3D%3D`, `YQ`} {
 		f.Add([]byte(s), byte(1), byte(0))
 	}
+	// Both encodings select the local percent observer. The second
+	// cuts the input in the first triplet.
+	f.Add([]byte("na%6De%20AS%20xyz%G0"), byte(36), byte(0))
+	f.Add([]byte("note%20AS%20x"), byte(32|16), byte(6))
 	o := StreamOptions{EnableInlineDecode: true, EnableBase64Peek: true, CollectMorphology: true, EnableSketch12: true, SkipLegacyMaterialize: true}
 	type pair struct {
 		p   *Program
@@ -286,7 +290,11 @@ func FuzzSyntaxProjection(f *testing.F) {
 			if _, err := x.p.ScanStream(b, 0, o, x.ref); err != nil {
 				t.Fatal(err)
 			}
-			if err := x.reg.SetFieldTokenPlan(plan); err != nil {
+			setPlan := x.reg.SetFieldTokenPlan
+			if enc&32 != 0 {
+				setPlan = x.reg.SetLocalFieldTokenPlan
+			}
+			if err := setPlan(plan); err != nil {
 				t.Fatal(err)
 			}
 			if err := x.reg.Begin(0, o, RegionLimits{}, func(_ int, _ []byte, s *Scratch) {
@@ -321,6 +329,11 @@ func TestLocalFieldTokenPlan(t *testing.T) {
 		[]byte("unit%20AS%09amount"),
 		[]byte("title\\u0020AS\\u0020item"),
 		[]byte("AS 2e4"),
+		[]byte("uABEf%41xCaFE%20XbfZG%2A"),
+		[]byte("onabcdefghI%4A%6Bonabcdefghij"),
+		[]byte("username%20AND%20account%2"),
+		[]byte("qword%41alpha09%G0suffix"),
+		[]byte(`xCafE\u0041AbcDEFgHiJ\uD83D\uDE03uAbZZ`),
 	}
 	for _, n := range []int{maxLocalFieldBytes - 1, maxLocalFieldBytes, maxLocalFieldBytes + 1} {
 		inputs = append(inputs, bytes.Repeat([]byte("a%20AS%2B"), (n+8)/9)[:n])
@@ -334,7 +347,7 @@ func TestLocalFieldTokenPlan(t *testing.T) {
 			o.MaxBytes = 8 // cut in the second escape
 		case 5:
 			o.FieldProfile = true
-		case 6:
+		case 6, 12:
 			o.Field = FieldJSONString
 		case 7:
 			o.Field = FieldIdentity

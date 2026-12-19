@@ -627,36 +627,37 @@ func (l *fieldLexer) sextet(c byte) (byte, bool) {
 	return out, k != 0
 }
 
-// consumeFieldSpan feeds a single-view observer once per committed byte.
-// A complete percent triplet after the initial fork has one edit and one
-// output. Leave the first trigger, split triplets and malformed escapes
-// to push so a return to the scalar loop preserves the decoder state.
+// consumeFieldSpan feeds a single-view, profile-free reducer on
+// committed bytes. A complete triplet can start a field with an open
+// token. A split or invalid one stays on the ordinary decoder.
 func (tr *trackRuntime) consumeFieldSpan(data []byte, start uint32) {
 	s, l := tr.grammar, &tr.fieldLex
 	for j := 0; j < len(data); j++ {
 		b, at := data[j], start+uint32(j)
-		if l.mode == FieldPercent {
-			if l.state == fieldPrefix && b != '%' {
+		if l.mode == FieldPercent && (l.state == fieldPrefix || l.state == fieldText) {
+			if b == '%' {
+				if len(data)-j < 3 || !isHexByte(data[j+1]) || !isHexByte(data[j+2]) {
+					l.push(b, at, &tr.lexer, s)
+					continue
+				}
+				if l.state == fieldPrefix {
+					l.lex, l.pos, l.state = tr.lexer, at, fieldText
+				}
+				b = byte(unhexByte(data[j+1])<<4 | unhexByte(data[j+2]))
+				l.value = uint16(b)
+				s.field.view.edit(l.pos, 3, 1)
+				j += 2
+			} else if l.state == fieldPrefix {
 				tr.lexer.push(b, at, s)
 				continue
 			}
-			if l.state == fieldText {
-				if b != '%' {
-					l.from = at
-					l.emitByte(s, b)
-					continue
-				}
-				if len(data)-j >= 3 {
-					hi, lo := unhexByte(data[j+1]), unhexByte(data[j+2])
-					if hi >= 0 && lo >= 0 {
-						l.from, l.value = at, uint16(hi<<4|lo)
-						s.field.view.edit(l.pos, 3, 1)
-						l.emitByte(s, byte(l.value))
-						j += 2
-						continue
-					}
-				}
-			}
+			l.from = at
+			l.lex.push(b, l.pos, s)
+			l.pos++
+			continue
+		}
+		if l.state == fieldFailed && l.only != 0 {
+			return
 		}
 		if l.mode != FieldIdentity {
 			l.push(b, at, &tr.lexer, s)
