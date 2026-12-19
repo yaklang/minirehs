@@ -381,7 +381,7 @@ func TestBatchBase64Transitions(t *testing.T) {
 		return sc
 	}
 	want := alloc()
-	lanes := make([]*Scratch, 9)
+	lanes := make([]*Scratch, 11)
 	for i := range lanes {
 		lanes[i] = alloc()
 	}
@@ -395,9 +395,18 @@ func TestBatchBase64Transitions(t *testing.T) {
 		[]byte("!!!eyJe.eeyJrZXkiOjF9:::"),
 		[]byte("c2FtcGxlIGRhdGE=Y29udGVudA=="),
 		[]byte("??abc%20def;;;eyJ2IjoxMjN9.==="),
+		// Rotate across the eight-lane batch boundary. Carry nonzero
+		// windows, whitespace, partial quotes and bracket counts into
+		// the next reset, then force a Go callback near the first byte.
+		[]byte("  \t[[(AbCdE xyz%20 \nABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789\\\" "),
+		[]byte("ey  !"),
 	}
 	for n := 1; n <= 40; n++ {
-		opts := StreamOptions{MaxDecodeBytes: n, EnableBase64Peek: true, EnableInlineDecode: true, CollectMorphology: true, EnableSketch12: true}
+		opts := StreamOptions{
+			MaxDecodeBytes: n, EnableBase64Peek: true, EnableInlineDecode: true,
+			CollectMorphology: true, EnableSketch12: true,
+			EnableWindowEntropy: true, EnableSyntaxWindow: n%3 != 0,
+		}
 		if err := p.ScanStreamBatch(values, 0, opts, lanes); err != nil {
 			t.Fatal(err)
 		}
