@@ -99,3 +99,52 @@ func TestPrefixEnterDFA(t *testing.T) {
 		}
 	}
 }
+
+// A terminal state can remain visible after the DFA leaves the active
+// mask. Reuse the same raw and decoded lanes with and without a prefix.
+func TestRetiredDFAReset(t *testing.T) {
+	b := NewBuilder()
+	slot, reg := b.Slot("count"), b.Reg("position")
+	auto := b.DefineParallelDFA("automatic", true, func(d *ParallelDFABuilder) {
+		d.OnByte(d.Start(), '!', DeadDFAState)
+		d.OnDefault(d.Start(), d.Start())
+	})
+	parked := b.DefineParallelDFA("explicit", false, func(d *ParallelDFABuilder) {
+		d.OnByte(d.Start(), '!', DeadDFAState, EffectAddSlot(slot, 1), EffectSetReg(reg, 2))
+		d.OnDefault(d.Start(), d.Start())
+	})
+	b.PrefixEnterDFA(PrefixSOI, TrackMaskRaw|TrackMaskDecoded, false, parked, "x")
+	p, err := b.Compile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	for _, prog := range []*Program{p, p.PureGoView()} {
+		sc, err := prog.NewScratch()
+		if err != nil {
+			t.Fatal(err)
+		}
+		opts := StreamOptions{EnableInlineDecode: true}
+		for _, pair := range []struct {
+			s            string
+			raw, decoded bool
+		}{
+			{"x!%61", true, true}, {"a%62", false, false}, {"%78%21", false, true}, {"%61", false, false}, {"x!%61", true, true}, {"b%63", false, false},
+		} {
+			if err := prog.ScanStreamBatch([][]byte{[]byte(pair.s)}, 0, opts, []*Scratch{sc}); err != nil {
+				t.Fatal(err)
+			}
+			for tr, hit := range [...]bool{pair.raw, pair.decoded} {
+				k := TrackKind(tr)
+				want, count := DFAStart, int32(0)
+				if hit {
+					want, count = DeadDFAState, 1
+				}
+				if a, b := sc.TrackDFAState(k, auto), sc.TrackDFAState(k, parked); a != want || b != want || sc.TrackSlot(k, slot) != count || sc.TrackReg(k, reg) != 2*count {
+					t.Fatalf("%q track %d: automatic %d explicit %d slot %d reg %d, want state %d count %d", pair.s, tr, a, b, sc.TrackSlot(k, slot), sc.TrackReg(k, reg), want, count)
+				}
+			}
+		}
+		sc.Close()
+	}
+}
