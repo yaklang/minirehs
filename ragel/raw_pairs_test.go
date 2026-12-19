@@ -33,7 +33,7 @@ func TestRawPrefixBoundaries(t *testing.T) {
 	a := &p.machines[0].ac
 	for x, v := range p.rawPairs.root {
 		for y, alpha := range a.alphaMap {
-			if p.rawPairs.mask[x]>>(y&63)&1 != 0 {
+			if p.rawPairs.mask[x]&p.rawPairs.bit[y] != 0 {
 				continue
 			}
 			if trimWSLUT[y] || morphByteLUT[y] >= 3 || a.trans16[int(v)<<a.alphaShift|int(alpha)] != p.rawPairs.root[y] {
@@ -88,5 +88,28 @@ func TestRawPrefixBoundaries(t *testing.T) {
 		n := 128 + rng.Intn(len(buf)-127)
 		rng.Read(buf[:n])
 		compare(buf[:n:n])
+	}
+}
+
+func TestRawPairClassAliases(t *testing.T) {
+	// Full byte alphabet. Adjacent output on one column must survive
+	// folding with an otherwise plain, non-ASCII successor.
+	a := acDFA{alphaShift: 8, numStates: 2, trans16: make([]uint16, 2*256)}
+	for i := range a.alphaMap {
+		a.alphaMap[i] = uint8(i)
+	}
+	a.trans16['Z'] = 1
+	a.trans16[256+'Z'] = 1
+	a.trans16[256+'a'] = 0x8000
+	a.trans16['b'] = 0x8000
+	p := newRawPairs(&a)
+	for _, c := range []byte{'a', 'b', '\t', '\n', '(', ')', '"', 'a' + 63} {
+		if p.mask['Z']&p.bit[c] == 0 {
+			t.Fatalf("lost dispatch at %x", c)
+		}
+	}
+	// 'i' and ')' share low six bits, but only one affects bracket depth.
+	if p.mask['Z']&p.bit['i'] != 0 {
+		t.Fatal("plain column blocked by unrelated punctuation")
 	}
 }

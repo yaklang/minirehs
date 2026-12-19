@@ -3262,12 +3262,12 @@ func (p *Program) scanRawAC(data []byte, sc *Scratch, lv *scanLoopVars) {
 			// Past the first transition, the preceding byte alone identifies
 			// the state as long as each successive pair passes the filter.
 			next := trans[(state<<shift)|int(ac.alphaMap[b])]
-			if next < 0x8000 && pairs.hot[b] == 0 {
+			if next < 0x8000 && pairs.bit[b] != 1 {
 				state = int(next)
 				lv.rawTrimAcc.step(i, b)
 				if next == pairs.root[b] {
 					start := i
-					for i+1 < len(data) && pairs.mask[b]>>(data[i+1]&63)&1 == 0 {
+					for i+1 < len(data) && pairs.mask[b]&pairs.bit[data[i+1]] == 0 {
 						i++
 						b = data[i]
 					}
