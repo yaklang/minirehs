@@ -1001,6 +1001,10 @@ func TestFlagPrefixAndDecodeOrder(t *testing.T) {
 	}
 	mark := b.Flag("mark")
 	hits, seen := b.Slot("hits"), b.Slot("seen")
+	// A long prefix keeps the AC machine larger than the small pair
+	// table, including when the last parallel automaton retires.
+	deep := strings.Repeat("x", 104) + "y"
+	b.RuleFlag(mark, b.LitI(deep))
 	b.RuleFlag(mark, b.AnyLitI("%41", "word", "xword", "%2f", "%3c", "%3e"))
 	b.RuleFlag(exact, b.Lit("Mark"))
 	b.RuleFlag(guarded, b.GuardFlagClear(mark, b.LitI("next")))
@@ -1023,6 +1027,7 @@ func TestFlagPrefixAndDecodeOrder(t *testing.T) {
 					next = d.NewState("")
 				}
 				d.OnByte(cur, '!', next, EffectAddSlot(hits, int32(j)))
+				d.OnByte(cur, '|', DeadDFAState)
 				d.OnDefault(cur, next)
 				cur = next
 			}
@@ -1062,6 +1067,10 @@ func TestFlagPrefixAndDecodeOrder(t *testing.T) {
 			"%25%34%31%41%253cx%253E%20abc%2",
 			"%20%20\\41bbXYZ0x43%3czzz%2F%3e+check",
 			"checkxxxx",
+			"|abcWORD-next-check-xWoRD!next-~~~Markword-check~~~",
+			"|xyz%41check-w%6frd-next-check-%2577ord",
+			"abc%7c" + deep + " checkWORD-next-check",
+			"|" + deep[:103] + "Xy-NEXT-check%20more",
 		} {
 			raw := []byte("%20" + strings.Repeat("z", lead) + value + "1234567890123456789")
 			for _, limit := range []int{lead + 5, len(raw)} {
