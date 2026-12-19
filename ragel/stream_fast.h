@@ -360,6 +360,11 @@ typedef struct {
 
 void ragel_sketch_block(ragel_c_sketch *s, const uint8_t *src, unsigned len);
 
+enum { SD_TRAIL = 10 };
+typedef struct {
+    uint8_t saved, data[SD_TRAIL];
+} ragel_sd_history;
+
 // 3-Layer Pipelined Inline Multi-Layer Transducer State (lazily initialized on fork)
 typedef struct {
     // Hot 64-byte header (only fields zeroed on reset when no escape triggers!)
@@ -425,6 +430,7 @@ typedef struct {
     uint8_t  q2_changed;
     uint8_t  q3_changed;
     uint8_t  dec_utf8_state;
+    uint16_t q1_drain_at;
 
     // Norm stats & trim accumulator
     uint64_t norm_byte_mask[4];
@@ -460,6 +466,7 @@ typedef struct {
     int32_t stage_words;  // int32 offset from norm_raw_to to q1 endpoints
     uint32_t content_enabled;
     uint32_t norm_freq[256];
+    ragel_sd_history q1_history, q2_history;
 } ragel_c_sd_state;
 
 // Pointers last one native call only. The two output arrays have
@@ -477,7 +484,7 @@ static inline ragel_sd_buffers ragel_sd_views(const ragel_c_sd_state *sd,
     return (ragel_sd_buffers){b, b+n, p, p+n, p+2*n, p+3*n};
 }
 
-enum { RAGEL_SD_MAX_EMIT = 3, RAGEL_SD_LOOKAHEAD = 1080, RAGEL_SD_DRAIN_BATCH = 256, RAGEL_SD_DRAIN_HIGH = RAGEL_SD_LOOKAHEAD + RAGEL_SD_DRAIN_BATCH };
+enum { RAGEL_SD_MAX_EMIT = 3, RAGEL_SD_LOOKAHEAD = 1080, RAGEL_SD_DRAIN_BATCH = 256 };
 
 static inline int sd_unhex(uint8_t b) {
     if (b >= '0' && b <= '9') return (int)(b - '0');

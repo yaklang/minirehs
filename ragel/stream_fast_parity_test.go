@@ -108,6 +108,26 @@ func TestDecoderAndProductParity(t *testing.T) {
 			check("fork-step", []byte("%20"+strings.Repeat("a", n)+suffix+"resume%2Ftail"))
 		}
 	}
+	// A close queued in an earlier layer cannot see a later comment.
+	// Straddle the combined two-stage lookahead, also across a Go action.
+	for _, closeToken := range []string{"%2a%2f", "%252a%252f"} {
+		for _, gap := range []int{2159, 2160, 2161, 2267} {
+			check(fmt.Sprintf("comment-order-%d-%d", len(closeToken), gap),
+				[]byte("%41"+closeToken+strings.Repeat("z", gap)+"/*note*/resume"))
+		}
+	}
+	// The length of a version run depends on the exact queue frontier.
+	// Cover a drain at the end of a full queue, then a second such run.
+	// Moving consumed history into the queue shifts the next capacity
+	// boundary even if a single run produced the same normalized bytes.
+	const version = "%252f%252a%2521"
+	for _, start := range []int{962, 967, 968} {
+		first := "%41" + strings.Repeat("v", start-1) + version + strings.Repeat("0", 2048-start-3)
+		for _, seam := range []string{"", "resume", "0x2e0x2e0x2f"} {
+			check(fmt.Sprintf("queue-history-%d-%d", start, len(seam)),
+				[]byte(first+seam+strings.Repeat("r", 933)+version+strings.Repeat("1", 1190)+"x"))
+		}
+	}
 	// Exercise event-free raw spans, raw DFA actions on hex digits,
 	// identity on the second layer, and a late change after a stable prefix.
 	for x := 0; x < 256; x++ {

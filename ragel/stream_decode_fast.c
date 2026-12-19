@@ -963,37 +963,50 @@ static inline sd_step_res sd_decode_one_step(
                              strip_esc_el_braces, in_css_hex_run, tag_open_age, cnt);
 }
 
-/* The producer needs only its last ten output bytes at the next
- * escape. Use the queue suffix as immutable history, including when
- * the consumer drained the queue at a compaction boundary. */
-enum { SD_TRAIL = 10 };
-
+// Match decodeStageBuf: only compact a full queue. Moving the next
+// capacity drain changes the amount of lookahead visible at EOF. Keep
+// consumed history outside the logical queue even when it is empty.
 static inline void sd_compact_queue(
-    uint8_t *qdata, int32_t *qrf, int32_t *qrt, int32_t *head, int32_t *tail
+    uint8_t *qdata, int32_t *qrf, int32_t *qrt, int32_t *head, int32_t *tail,
+    ragel_sd_history *history
 ) {
-    if (*head > 0) {
-        int32_t base = *head;
-        if (base > *tail - SD_TRAIL) base = *tail - SD_TRAIL;
-        if (base > 0) {
-            int32_t rem = *tail - base;
-            if (rem > 0) {
-                memmove(qdata, qdata + base, (size_t)rem);
-                memmove(qrf, qrf + base, (size_t)rem * sizeof(int32_t));
-                memmove(qrt, qrt + base, (size_t)rem * sizeof(int32_t));
-            }
-            *head -= base;
-            *tail = rem;
-        }
+    if (!*head) return;
+    int32_t rem = *tail - *head;
+    if (rem < SD_TRAIL) {
+        history->saved = (uint8_t)(SD_TRAIL - rem);
+        memcpy(history->data, qdata + *tail - SD_TRAIL, history->saved);
     }
+    memmove(qdata, qdata + *head, (size_t)rem);
+    memmove(qrf, qrf + *head, (size_t)rem * sizeof(int32_t));
+    memmove(qrt, qrt + *head, (size_t)rem * sizeof(int32_t));
+    *head = 0;
+    *tail = rem;
+}
+
+static inline const uint8_t *sd_queue_trail(const uint8_t *data, int32_t tail,
+    const ragel_sd_history *history, uint8_t *scratch, int32_t *n) {
+    if (tail >= SD_TRAIL) {
+        *n = SD_TRAIL;
+        return data + tail - SD_TRAIL;
+    }
+    if (!history->saved) {
+        *n = tail;
+        return data;
+    }
+    int32_t need = SD_TRAIL - tail;
+    memcpy(scratch, history->data + history->saved - need, (size_t)need);
+    memcpy(scratch + need, data, (size_t)tail);
+    *n = SD_TRAIL;
+    return scratch;
 }
 
 static inline void sd_q_push(
     int32_t capacity,
     uint8_t *qdata, int32_t *qrf, int32_t *qrt, int32_t *head, int32_t *tail,
-    uint8_t b, int32_t rf, int32_t rt
+    ragel_sd_history *history, uint8_t b, int32_t rf, int32_t rt
 ) {
     if (*tail >= capacity) {
-        sd_compact_queue(qdata, qrf, qrt, head, tail);
+        sd_compact_queue(qdata, qrf, qrt, head, tail, history);
         if (*tail >= capacity) return;
     }
     int32_t t = *tail;
@@ -1333,9 +1346,6 @@ static void sd_drain_q2(
         }
     }
     sd_store_counters(sd, &cnt);
-    if (!at_eof && sd->q2_head > SD_TRAIL && sd->q2_tail >= sd->stage_cap - (RAGEL_SD_DRAIN_BATCH + 32)) {
-        sd_compact_queue(q.q2_data, q.q2_rf, q.q2_rt, &sd->q2_head, &sd->q2_tail);
-    }
 }
 
 /* Finish a stable queue directly, preserving the source range of every
@@ -1429,22 +1439,46 @@ static inline int32_t sd_stable_prefix(const uint8_t *data, int32_t n) {
     return n;
 }
 
+// A comment close reads a shared counter. The version following a
+// comment opener can also extend past the normal lookahead. Process
+// these two events in byte order, including across the two queues.
+// Each stage can overrun a drain boundary by at most one emission.
+enum { SD_FENCE = 2 * RAGEL_SD_MAX_EMIT, SD_PROBE = RAGEL_SD_DRAIN_BATCH + SD_FENCE };
+
+// Probe bytes that are already present. No decision relies on a
+// character that the preceding stage might still change.
+static inline int sd_ordered_span(const uint8_t *src) {
+    const uint8_t *at = src, *end = src + SD_PROBE;
+    while (at < end) {
+        const uint8_t *star = memchr(at, '*', (size_t)(end - at));
+        if (!star) break;
+        if ((star != src && star[-1] == '/') || (star + 1 < end && star[1] == '/')) {
+            int pos = (int)(star - src);
+            return pos > SD_FENCE ? pos - SD_FENCE : 1;
+        }
+        at = star + 1;
+    }
+    return RAGEL_SD_DRAIN_BATCH;
+}
+
+static inline uint16_t sd_next_drain(const ragel_c_sd_state *sd, ragel_sd_buffers q) {
+    int n1 = sd->q1_tail - sd->q1_head, n2 = sd->q2_tail - sd->q2_head;
+    if (2 * SD_PROBE > RAGEL_SD_LOOKAHEAD || n1 < SD_PROBE) return RAGEL_SD_LOOKAHEAD + 1;
+    int batch = sd_ordered_span(q.q1_data + sd->q1_head);
+    // A shorter second queue cannot reach the lookahead limit
+    // during this batch, even with the final emissions.
+    if (n2 >= SD_PROBE && batch > 1) {
+        int span = sd_ordered_span(q.q2_data + sd->q2_head);
+        if (batch > span) batch = span;
+    }
+    return RAGEL_SD_LOOKAHEAD + batch;
+}
+
 static void sd_drain_q1(
     ragel_c_sd_state *sd, int at_eof,
     uint8_t *norm_buf, int32_t *norm_raw_from, int32_t *norm_raw_to
 ) {
     ragel_sd_buffers q = ragel_sd_views(sd, norm_buf, norm_raw_to);
-    // During warmup a single ordinary byte often leaves q1 per call.
-    // Keep the same lookahead and compaction points as the full drain.
-    if (!at_eof && sd->s1_flags_checked &&
-        sd->q1_tail - sd->q1_head == RAGEL_SD_LOOKAHEAD + 1 &&
-        sd->q2_tail - sd->q2_head < RAGEL_SD_LOOKAHEAD &&
-        sd->q1_tail < sd->stage_cap - (RAGEL_SD_DRAIN_BATCH + 32) &&
-        sd->q2_tail + 1 < sd->stage_cap - (RAGEL_SD_DRAIN_BATCH + 32) &&
-        sd_queued_literal(q.q1_data, sd->q1_head, sd->q1_tail)) {
-        sd_forward_plain(sd, q);
-        return;
-    }
     int32_t prefix = 0;
     if (at_eof && !sd->s1_flags_checked && sd->norm_out == 0 &&
         sd->q1_head == 0 && sd->q2_tail == 0) {
@@ -1480,10 +1514,12 @@ static void sd_drain_q1(
             sd_forward_plain(sd, q);
             continue;
         }
-        int32_t trail_len = sd->q2_tail < SD_TRAIL ? sd->q2_tail : SD_TRAIL;
+        int32_t trail_len;
+        uint8_t scratch[SD_TRAIL];
+        const uint8_t *trail = sd_queue_trail(q.q2_data, sd->q2_tail, &sd->q2_history, scratch, &trail_len);
         sd_step_res res = sd_decode_one_step(
             q.q1_data + h, sd->q1_tail - h,
-            q.q2_data + sd->q2_tail - trail_len, trail_len,
+            trail, trail_len,
             1, 0,
             sd->s1_strip_json_split, sd->s1_strip_shell_dbl_bs,
             sd->s1_strip_shell_empty_q, sd->s1_strip_esc_el_braces,
@@ -1508,7 +1544,7 @@ static void sd_drain_q1(
                 sd_drain_q2(sd, 0, norm_buf, norm_raw_from, norm_raw_to);
                 cnt = sd_load_counters(sd);
             }
-            sd_q_push(sd->stage_cap, q.q2_data, q.q2_rf, q.q2_rt, &sd->q2_head, &sd->q2_tail, eb, rf, rt);
+            sd_q_push(sd->stage_cap, q.q2_data, q.q2_rf, q.q2_rt, &sd->q2_head, &sd->q2_tail, &sd->q2_history, eb, rf, rt);
         }
     }
     sd_store_counters(sd, &cnt);
@@ -1519,9 +1555,7 @@ static void sd_drain_q1(
         return;
     }
     sd_drain_q2(sd, at_eof, norm_buf, norm_raw_from, norm_raw_to);
-    if (!at_eof && sd->q1_head > SD_TRAIL && sd->q1_tail >= sd->stage_cap - (RAGEL_SD_DRAIN_BATCH + 32)) {
-        sd_compact_queue(q.q1_data, q.q1_rf, q.q1_rt, &sd->q1_head, &sd->q1_tail);
-    }
+    if (!at_eof) sd->q1_drain_at = sd_next_drain(sd, q);
 }
 
 void ragel_sd_drain_live(
@@ -1552,7 +1586,9 @@ static void sd_lazy_init_pipeline(ragel_c_sd_state *sd) {
     sd->s2_strip_shell_dbl_bs = 0;
     sd->s2_strip_shell_empty_q = 0;
     sd->s2_strip_esc_el_braces = 0;
+    sd->q1_history.saved = sd->q2_history.saved = 0;
     sd->q1_may_decode = 0;
+    sd->q1_drain_at = RAGEL_SD_LOOKAHEAD + 1;
     sd->q2_changed = 0;
     sd->q3_changed = 0;
     sd->dec_utf8_state = 0;
@@ -1677,7 +1713,7 @@ RAGEL_SD_NOINLINE void ragel_sd_step_raw_byte(
                 if (sd->q1_tail >= sd->stage_cap - 4) {
                     sd_drain_q1(sd, 0, norm_buf, norm_raw_from, norm_raw_to);
                 }
-                sd_q_push(sd->stage_cap, q.q1_data, q.q1_rf, q.q1_rt, &sd->q1_head, &sd->q1_tail, out_b, k, k + 1);
+                sd_q_push(sd->stage_cap, q.q1_data, q.q1_rf, q.q1_rt, &sd->q1_head, &sd->q1_tail, &sd->q1_history, out_b, k, k + 1);
                 sd->q1_may_decode |= ragel_sd_lead[out_b];
                     sd->s0_tag_age = sd_update_tag_age(sd->s0_tag_age, out_b);
             }
@@ -1692,17 +1728,19 @@ RAGEL_SD_NOINLINE void ragel_sd_step_raw_byte(
     if (i == sd->s0_next_idx) {
         if (!ragel_sd_lead[b] && sd->q1_tail < sd->stage_cap - 4) {
             ragel_sd_plain_byte(sd, norm_buf, norm_raw_to, sd_lower(b), i);
-            int32_t drain_thr = sd->s2_flags_checked ? RAGEL_SD_DRAIN_HIGH : (RAGEL_SD_LOOKAHEAD + 1);
+            int32_t drain_thr = sd->q1_drain_at;
             if (sd->q1_tail - sd->q1_head >= drain_thr || sd->q1_tail >= sd->stage_cap - 4) {
                 sd_drain_q1(sd, 0, norm_buf, norm_raw_from, norm_raw_to);
             }
             return;
         }
         sd_counters cnt = sd_load_counters(sd);
-        int32_t trail_len = sd->q1_tail < SD_TRAIL ? sd->q1_tail : SD_TRAIL;
+        int32_t trail_len;
+        uint8_t scratch[SD_TRAIL];
+        const uint8_t *trail = sd_queue_trail(q.q1_data, sd->q1_tail, &sd->q1_history, scratch, &trail_len);
         sd_step_res res = sd_decode_one_step(
             raw + i, sd->dec_limit - i,
-            q.q1_data + sd->q1_tail - trail_len, trail_len,
+            trail, trail_len,
             0,
             sd->s0_convert_query_plus, sd->s0_strip_json_split,
             sd->s0_strip_shell_dbl_bs, sd->s0_strip_shell_empty_q,
@@ -1727,11 +1765,11 @@ RAGEL_SD_NOINLINE void ragel_sd_step_raw_byte(
             if (sd->q1_tail >= sd->stage_cap - 4) {
                 sd_drain_q1(sd, 0, norm_buf, norm_raw_from, norm_raw_to);
             }
-            sd_q_push(sd->stage_cap, q.q1_data, q.q1_rf, q.q1_rt, &sd->q1_head, &sd->q1_tail, out_b, rf, rt);
+            sd_q_push(sd->stage_cap, q.q1_data, q.q1_rf, q.q1_rt, &sd->q1_head, &sd->q1_tail, &sd->q1_history, out_b, rf, rt);
             sd->q1_may_decode |= ragel_sd_lead[out_b];
         }
         sd->s0_next_idx = i + res.consumed;
-        int32_t drain_thr = sd->s2_flags_checked ? RAGEL_SD_DRAIN_HIGH : (RAGEL_SD_LOOKAHEAD + 1);
+        int32_t drain_thr = sd->q1_drain_at;
         if (sd->q1_tail - sd->q1_head >= drain_thr || sd->q1_tail >= sd->stage_cap - 4) {
             sd_drain_q1(sd, 0, norm_buf, norm_raw_from, norm_raw_to);
         }

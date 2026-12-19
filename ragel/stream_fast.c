@@ -3793,7 +3793,7 @@ static RAGEL_NOINLINE int32_t ragel_fork_prefix(
     ragel_c_sd_state *sd, uint8_t *norm_buf, int32_t *norm_from, int32_t *norm_to
 ) {
     int32_t queued = sd->q1_tail - sd->q1_head;
-    int32_t room = (sd->s2_flags_checked ? RAGEL_SD_DRAIN_HIGH - 1 : RAGEL_SD_LOOKAHEAD) - queued;
+    int32_t room = sd->q1_drain_at - 1 - queued;
     if (room > sd->stage_cap - 5 - sd->q1_tail) room = sd->stage_cap - 5 - sd->q1_tail;
     int32_t wake = 1024 + RAGEL_DEC_LOOKAHEAD_LAG - 1 - (sd->norm_out - st->dec_track_cursor);
     if (wake < 0) return pos;
@@ -4343,7 +4343,7 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
             } else if (i == sd->s0_next_idx) {
                 // Batch up to RAGEL_SD_DRAIN_BATCH plain bytes in q1 before draining,
                 // except when buffered bytes could cross the decoded-track wakeup window.
-                int32_t drain_thr = sd->s2_flags_checked ? RAGEL_SD_DRAIN_HIGH : (RAGEL_SD_LOOKAHEAD + 1);
+                int32_t drain_thr = sd->q1_drain_at;
                 if (!(info & (3u << BYTE_LEAD_SHIFT)) && sd->q1_tail < sd->stage_cap - 4 &&
                     sd->q1_tail - sd->q1_head < drain_thr - 1) {
                     ragel_sd_plain_byte(sd, norm_buf, norm_raw_to, ragel_lower_lut[b], i);
