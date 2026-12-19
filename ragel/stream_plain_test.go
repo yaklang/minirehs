@@ -3,6 +3,8 @@ package ragel
 import (
 	"bytes"
 	"testing"
+
+	"github.com/yaklang/minirehs"
 )
 
 type productPrefixTest struct {
@@ -65,6 +67,7 @@ func productPrefixMachine(t testing.TB, large bool) *productPrefixTest {
 	b.OnMatch(b.Lit("orchard"), func(c *ActionCtx) { c.AddSlot(events, 11) })
 	chain := b.Chain("sequence", 0, b.Lit("begin"), b.Lit("end"))
 	if large {
+		b.RuleCount(events, 3, b.Re("fk[0369]+nt", minirehs.FlagCaseless))
 		b.RuleCount(events, 1, b.GuardOffsetBelowReg(last, 31, b.LitI("memo")))
 		b.RuleCount(events, 7, b.Lit("NEWS"))
 		b.RuleFlag(run, b.LitI("ews"))
@@ -607,6 +610,7 @@ func TestProductPairLargeAlphabet(t *testing.T) {
 			head := append([]byte(pre), bytes.Repeat([]byte("a"), padding)...)
 			for _, v := range []string{
 				"marcher", "marcvz", "AS%41S", "a\r\ntitle", "pABend",
+				"fk%30nt", "FK%2539nt", "fK", "fK3ntAS", "fkfk6nt",
 				"\x00\xf0\x80\x80\x80", "\xe5\x98\x8a", " +0x2e", "'\"\"''", "%2541+S",
 				"/*begin*/xyzend", "mEmoNEWSAS", "m%65moNews begin end", "memoNEWS\r\ntitle", string(bytes.Repeat([]byte{0xd8}, 53)),
 			} {
@@ -641,7 +645,23 @@ func TestProductPairLargeAlphabet(t *testing.T) {
 			data[tc.padding+4] = 'N'
 		}
 	}
-
+	// An unconditional runner may die on the byte after its prefix.
+	// Cover both alignments, the inclusive bounds and the gaps between.
+	for _, n := range []int{20, 21} {
+		data := append(bytes.Repeat([]byte("z"), n), "Fk0nt"...)
+		data = append(data, bytes.Repeat([]byte("z"), 32)...)
+		for b := 0; b < 256; b++ {
+			data[n+2] = byte(b)
+			x.check(t, data, 0, x.modes[0])
+			var want int32
+			if b == '0' || b == '3' || b == '6' || b == '9' {
+				want = 3
+			}
+			if got := x.fast.TrackSlot(TrackRaw, x.events); got != want {
+				t.Fatalf("n=%d first byte %#x: count %d, want %d", n, b, got, want)
+			}
+		}
+	}
 }
 
 // The left neighbor is the preceding emitted byte, even across an

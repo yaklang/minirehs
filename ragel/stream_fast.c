@@ -265,11 +265,29 @@ int ragel_c_prog_set_ac32(ragel_c_prog *p, uint16_t stride, const uint8_t *alpha
 
 // Bit 15 marks a direct flag (5 bits of length and 10 of ID).
 // With bit 15 clear, bit 14 marks a counter guarded by its start
-// position. Ordinary plans encode purity and a bounded runner count.
+// position. With both clear, bit 13 marks the possible range of a
+// runner's first byte. Ordinary plans encode purity and a runner bound.
 enum {
     AC_DIRECT_FLAG = 1u << 15, AC_FLAG_BITS = 10, AC_FLAG_MASK = (1u << AC_FLAG_BITS) - 1u,
-    AC_DIRECT_COUNT = 1u << 14, AC_SLOT_BITS = 7, AC_SLOT_MASK = (1u << AC_SLOT_BITS) - 1u
+    AC_DIRECT_COUNT = 1u << 14, AC_SLOT_BITS = 7, AC_SLOT_MASK = (1u << AC_SLOT_BITS) - 1u,
+    AC_PREFIX_RANGE = 1u << 13, AC_RANGE_BITS = 6, AC_RANGE_MASK = (1u << AC_RANGE_BITS) - 1u
 };
+
+// A singleton, unconditional spawn can sometimes die on the very next
+// byte. Bound that set using the same chain and reach masks as a one-word
+// runner. A hole in the interval merely falls back to the normal step.
+static uint16_t ragel_first_range(const ragel_c_glushkov *g, uint64_t init) {
+    if (g->has_zw || g->nword != 1 || !g->reach_flat || (init & g->exc_mask[0])) return 0;
+    uint64_t target = (init << 1) & g->chain_tgt[0];
+    unsigned lo = 256, hi = 0;
+    for (unsigned b = 0; b < 256; ++b) {
+        if (!(g->reach_flat[b] & target)) continue;
+        if (lo == 256) lo = b;
+        hi = b;
+    }
+    if (lo >= 128 || hi - lo > AC_RANGE_MASK) return 0;
+    return AC_PREFIX_RANGE | (lo << AC_RANGE_BITS) | (hi - lo);
+}
 
 int ragel_c_prog_set_ac_outputs(
     ragel_c_prog *p,
@@ -322,6 +340,13 @@ int ragel_c_prog_set_ac_outputs(
             // A single local effect can commit inside a silent prefix.
             // Even one additional suffix must use ordered dispatch.
             const ragel_c_ac_out *ent = &out_flat[os];
+            if (oe == os + 1 && pure && spawns == 1 && ent->kind == RAGEL_AC_GLUSHKOV &&
+                !ent->has_pre_class && !ent->case_exact && !ent->lead_zw && !ent->has_cond_accept &&
+                !ent->instant_accept && ent->nword == 1 && ent->init_words_off < init_words_len) {
+                uint16_t range = ragel_first_range(&p->glushkovs[ent->g_idx], init_words[ent->init_words_off]);
+                if (range) p->ac_plan[s] = range;
+                continue;
+            }
             if (oe != os + 1 || ent->kind != RAGEL_AC_PURE_LEAF || ent->case_exact ||
                 ent->lit_len > 31 || ent->bind_end != ent->bind_start + 1 ||
                 ent->bind_start >= binds_len) continue;
@@ -3967,7 +3992,7 @@ static RAGEL_NOINLINE int32_t ragel_plain_runner_prefix(
 }
 
 static inline int ragel_prefix_effect(const ragel_c_prog *p, uint16_t next,
-    ragel_c_scan_state *st, ragel_c_track_fixed *tf, int32_t end) {
+    ragel_c_scan_state *st, ragel_c_track_fixed *tf, int32_t end, unsigned after) {
     unsigned state = next & 0x7fffu;
     unsigned plan = p->ac_plan[state];
     if (plan & AC_DIRECT_FLAG) {
@@ -3990,6 +4015,21 @@ static inline int ragel_prefix_effect(const ragel_c_prog *p, uint16_t next,
             unsigned slot = plan & AC_SLOT_MASK;
             ragel_add_counter(&tf->slots[slot], 1);
             st->dirty_slot_mask[slot >> 6] |= UINT64_C(1) << (slot & 63u);
+        }
+        return 1;
+    }
+    // Only the first output of an otherwise silent pair owns a committed
+    // next byte. Never inspect a byte past the span or across a yield.
+    if (after < 256 && (plan & AC_PREFIX_RANGE) &&
+        after - ((plan & ~AC_PREFIX_RANGE) >> AC_RANGE_BITS) > (plan & AC_RANGE_MASK)) {
+        // Entry requires an empty runner bank. Match the slot left by
+        // a spawn followed by immediate failure, keeping num_runners zero.
+        const ragel_c_ac_out *out = &p->ac_out_flat[p->ac_out_start[state]];
+        if ((unsigned)end >= out->lit_len) {
+            st->runners[0] = (ragel_c_runner){
+                .g_idx = out->g_idx, .nword = 1, .start = end - out->lit_len,
+                .state = {p->init_words_pool[out->init_words_off]}
+            };
         }
         return 1;
     }
@@ -4084,7 +4124,8 @@ static inline RAGEL_FORCEINLINE int32_t ragel_step_products(
                 // Two outputs must both go through ordered dispatch.
                 if (mid & next & 0x8000u) break;
                 int first = mid & 0x8000u;
-                if (!ragel_prefix_effect(p, first ? mid : next, st, tf, i + (first ? 1 : 2))) break;
+                if (!ragel_prefix_effect(p, first ? mid : next, st, tf, i + (first ? 1 : 2),
+                                         first ? data[i + 1] : 256u)) break;
                 next &= 0x7fffu;
             }
             state = next;
@@ -4106,7 +4147,7 @@ static inline RAGEL_FORCEINLINE int32_t ragel_step_products(
         uint32_t b = (active & 2u) ? pr1->trans[((uint32_t)s1 << sh1) | pr1->alpha_map[byte]] : 0;
         if (((a | b) & 0x80000000u) ||
             (active == 1u && a == pr0->dead_state) || ((active & 2u) && b == pr1->dead_state)) break;
-        if ((next & 0x8000u) && !ragel_prefix_effect(p, next, st, tf, i + 1)) break;
+        if ((next & 0x8000u) && !ragel_prefix_effect(p, next, st, tf, i + 1, 256u)) break;
         state = next & 0x7fffu;
         s0 = (uint16_t)a;
         s1 = (uint16_t)b;
@@ -4656,6 +4697,7 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
         if (RAGEL_UNLIKELY(ac_has_out)) {
             uint16_t plan = ac_plan[next_ac];
             if (plan & (AC_DIRECT_FLAG | AC_DIRECT_COUNT)) plan = 1; // pure, no spawned runners
+            else if (plan & AC_PREFIX_RANGE) plan = 3; // pure, one possible spawn
             unsigned pending = st->num_runners + (starter_hit ? starter_evt_cnt : 0);
             if (RAGEL_UNLIKELY(pending + (plan >> 1) > RAGEL_INLINE_RUNNERS)) break;
             if (RAGEL_UNLIKELY(!(plan & 1))) {
