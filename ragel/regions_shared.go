@@ -1,0 +1,114 @@
+package ragel
+
+import (
+	"bytes"
+	"encoding/binary"
+	"math/bits"
+)
+
+// ReuseEqualRegions permits equal inputs in this message to share a completed
+// scan. Call immediately after Begin. All submitted bytes must remain
+// immutable through Finish or Close, including after a visit or Flush.
+// Use only with deterministic rules without external side effects and
+// visitors that read the scratch and its substates without modifying them.
+// Every accepted region still consumes its own budget and gets a visit in
+// order with its original bytes. Sharing is incompatible with syntax plans.
+func (s *RegionScanner) ReuseEqualRegions() bool {
+	if s.visit == nil || s.stats.Seen != 0 || s.syntax.active() {
+		return false
+	}
+	s.shared.enabled = true
+	return true
+}
+
+// The original eight scratches are the only storage for scan results.
+// A bucket can become stale when a lane is replaced. It is only a hint.
+type regionSharing struct {
+	buckets [64]uint8
+	data    [8][]byte
+	modes   [8]regionMode
+	enabled bool
+	misses  uint8
+}
+
+func regionBucket(d []byte) uint8 {
+	n := len(d)
+	if n >= 8 {
+		h := binary.LittleEndian.Uint64(d) ^ bits.RotateLeft64(binary.LittleEndian.Uint64(d[n-8:]), 23)
+		return uint8((h ^ uint64(n)) * 0x9e3779b97f4a7c15 >> 58)
+	}
+	return (d[0]*29 ^ d[n/2]*17 ^ d[n-1]*13 ^ uint8(n)) & 63
+}
+
+func (s *RegionScanner) scanShared(out []*Scratch) error {
+	m := &s.shared
+	data := s.data[:s.pending]
+	for _, d := range data {
+		if len(d) == 0 || len(d) > regionDecodeMin {
+			// Long fields use the ordinary allocation-aware lane order.
+			// That scan may replace any of the saved lanes.
+			*m = regionSharing{enabled: true}
+			return s.program.scanStreamBatch(data, s.ctx, s.opts, out, s.decoding)
+		}
+	}
+
+	// Reserve all live matches before assigning misses. A later field
+	// might still need lane zero even if the first field is new.
+	// References 1..8 denote existing lanes, 9..16 denote an earlier
+	// input of this batch. Zero means the input needs a new scan.
+	var ref [8]uint8
+	free := uint8(0xff)
+	for i, d := range data {
+		mode := s.decoding.at(i)
+		key := regionBucket(d)
+		id := m.buckets[key]
+		if id > 8 {
+			j := int(id) - 9
+			if mode == s.decoding.at(j) && bytes.Equal(d, data[j]) {
+				ref[i] = id
+				continue
+			}
+		} else if id != 0 && mode == m.modes[id-1] && bytes.Equal(d, m.data[id-1]) {
+			ref[i] = id
+			free &^= 1 << (id - 1)
+			continue
+		}
+		m.buckets[key] = uint8(i + 9)
+	}
+
+	var inputs [8][]byte
+	var lanes [8]*Scratch
+	var modes regionModes
+	n := 0
+	for i, d := range data {
+		switch id := ref[i]; {
+		case id == 0:
+			k := bits.TrailingZeros8(free)
+			free &= free - 1
+			mode := s.decoding.at(i)
+			m.data[k], m.modes[k] = d, mode
+			m.buckets[regionBucket(d)] = uint8(k + 1)
+			out[i] = s.lanes[k]
+			inputs[n], lanes[n] = d, out[i]
+			modes |= regionModes(mode) << (n * 2)
+			n++
+		case id <= 8:
+			out[i] = s.lanes[id-1]
+		default:
+			out[i] = out[id-9]
+		}
+	}
+	// Stop paying for lookups on high-cardinality input.
+	if n == len(data) {
+		m.misses++
+		if m.misses == 3 {
+			*m = regionSharing{}
+		}
+	} else {
+		m.misses = 0
+	}
+	if n == 0 {
+		return nil
+	}
+	return s.program.scanStreamBatch(inputs[:n], s.ctx, s.opts, lanes[:n], modes)
+}

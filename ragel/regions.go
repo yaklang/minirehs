@@ -41,6 +41,7 @@ type RegionScanner struct {
 	ids      [8]int
 	lanes    [8]*Scratch
 	syntax   regionSyntax
+	shared   regionSharing
 }
 
 // Two bits per input in an eight-region submission. Resolve the mode
@@ -87,6 +88,7 @@ func (s *RegionScanner) Begin(ctx ContextFlag, opts StreamOptions, limits Region
 // Push submits a complete region with a caller-defined identifier. Keep data
 // immutable until its visit or the next Flush/Finish. A false result without
 // an error indicates a budget skip. Empty regions count toward MaxRegions.
+// ReuseEqualRegions extends the input lifetime through Finish or Close.
 func (s *RegionScanner) Push(index int, data []byte) (bool, error) {
 	return s.push(index, data, regionAuto)
 }
@@ -131,7 +133,8 @@ func (s *RegionScanner) push(index int, data []byte, mode regionMode) (bool, err
 }
 
 // Flush completes all pending regions. It may be used to release borrowed
-// buffers without ending the sequence. An error aborts the current message.
+// buffers without ending the sequence unless ReuseEqualRegions was
+// enabled. An error aborts the current message.
 func (s *RegionScanner) Flush() error {
 	if s.visit == nil {
 		return errRegionState
@@ -170,7 +173,17 @@ func (s *RegionScanner) Flush() error {
 			return err
 		}
 	}
-	if err := s.program.scanStreamBatch(s.data[:n], s.ctx, s.opts, lanes, s.decoding); err != nil {
+	var err error
+	if s.shared.enabled {
+		if ordered[0] == nil {
+			copy(ordered[:n], lanes)
+			lanes = ordered[:n]
+		}
+		err = s.scanShared(lanes)
+	} else {
+		err = s.program.scanStreamBatch(s.data[:n], s.ctx, s.opts, lanes, s.decoding)
+	}
+	if err != nil {
 		s.abort()
 		return err
 	}
@@ -219,6 +232,9 @@ func (s *RegionScanner) placeLongLanes(out *[8]*Scratch, first int) {
 }
 
 func (s *RegionScanner) abort() {
+	if s.shared.enabled {
+		s.shared = regionSharing{}
+	}
 	clear(s.data[:s.pending])
 	s.decoding = 0
 	s.pending = 0
