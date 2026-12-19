@@ -143,18 +143,8 @@ static int sd_has_utf8_evasion_at(const uint8_t *src, int32_t i, int32_t n) {
             return (i + 1 < n && (src[i + 1] == 0x8a || src[i + 1] == 0x8d));
         case 0xe0:
             return (i + 2 < n && src[i + 1] == 0x80 && src[i + 2] >= 0x80 && src[i + 2] <= 0xbf);
-        case 0xe2:
-            if (i + 2 < n && src[i + 1] == 0x80) {
-                uint8_t b3 = src[i + 2];
-                return (b3 >= 0x8b && b3 <= 0x8f) || (b3 >= 0xaa && b3 <= 0xae);
-            }
-            return 0;
-        case 0xe5:
-            return (i + 2 < n && src[i + 1] == 0x98 && (src[i + 2] == 0x8a || src[i + 2] == 0x8d));
-        case 0xef:
-            return (i + 2 < n && ((src[i + 1] == 0xbf && src[i + 2] == 0xbd) ||
-                                  (src[i + 1] == 0xbb && src[i + 2] == 0xbf) ||
-                                  (src[i + 1] == 0xbc && (src[i + 2] == 0x8e || src[i + 2] == 0x8f || src[i + 2] == 0x9c || src[i + 2] == 0x9e))));
+        case 0xe2: case 0xe5: case 0xef:
+            return sd_utf8_triple(src + i, n - i) >= 0;
         case 0xf0:
             return (i + 3 < n && src[i + 1] == 0x80 && src[i + 2] == 0x80 && src[i + 3] >= 0x80 && src[i + 3] <= 0xbf);
         default:
@@ -501,50 +491,17 @@ static RAGEL_SD_NOINLINE sd_step_res sd_decode_special(
         res.changed = 1;
         return res;
     }
-    if (b == 0xe5 && n > 2 && src[1] == 0x98 && (src[2] == 0x8a || src[2] == 0x8d)) {
-        cnt->hex_uni_esc++;
-        cnt->evasion_unicode_hits++;
-        res.consumed = 3;
-        res.emit_len = 1;
-        res.emit[0] = (src[2] == 0x8a) ? '\n' : '\r';
-        res.changed = 1;
-        return res;
-    }
-    if (b == 0xe2 && n > 2 && src[1] == 0x80 && ((src[2] >= 0x8b && src[2] <= 0x8f) || (src[2] >= 0xaa && src[2] <= 0xae))) {
-        int ascii_neighbor = (has_last && last_byte < 0x80 && last_byte > ' ') || (n > 3 && src[3] < 0x80 && src[3] > ' ');
-        if (ascii_neighbor) {
-            cnt->hex_uni_esc++;
-            cnt->evasion_unicode_hits++;
-            if (src[2] == 0x8e || src[2] == 0x8f) cnt->bidi_mark_hits++;
-        }
-        res.consumed = 3;
-        res.changed = 1;
-        return res;
-    }
-    if (b == 0xef && n > 2) {
-        int ascii_neighbor = (has_last && last_byte < 0x80 && last_byte > ' ') || (n > 3 && src[3] < 0x80 && src[3] > ' ');
-        if ((src[1] == 0xbf && src[2] == 0xbd) || (src[1] == 0xbb && src[2] == 0xbf)) {
-            if (ascii_neighbor) {
+    if (b == 0xe2 || b == 0xe5 || b == 0xef) {
+        int emit = sd_utf8_triple(src, n);
+        if (emit >= 0) {
+            if (sd_count_triple(last_byte, src, n)) {
                 cnt->hex_uni_esc++;
                 cnt->evasion_unicode_hits++;
+                cnt->bidi_mark_hits += sd_bidi_mark(src);
             }
+            res.emit[0] = (uint8_t)emit;
+            res.emit_len = emit != 0;
             res.consumed = 3;
-            res.changed = 1;
-            return res;
-        }
-        if (src[1] == 0xbc && (src[2] == 0x8e || src[2] == 0x8f || src[2] == 0x9c || src[2] == 0x9e)) {
-            if (ascii_neighbor) {
-                cnt->hex_uni_esc++;
-                cnt->evasion_unicode_hits++;
-            }
-            switch (src[2]) {
-                case 0x8e: res.emit[0] = '.'; break;
-                case 0x8f: res.emit[0] = '/'; break;
-                case 0x9c: res.emit[0] = '<'; break;
-                case 0x9e: res.emit[0] = '>'; break;
-            }
-            res.consumed = 3;
-            res.emit_len = 1;
             res.changed = 1;
             return res;
         }

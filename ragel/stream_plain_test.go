@@ -610,3 +610,47 @@ func TestProductPairLargeAlphabet(t *testing.T) {
 		}
 	}
 }
+
+// The left neighbor is the preceding emitted byte, even across an
+// erased code point. The right neighbor is from this layer's input.
+func TestProductPrefixTripleNeighbors(t *testing.T) {
+	x := newProductPrefixTest(t)
+	for _, test := range []struct {
+		in, out    string
+		hits, bidi int
+	}{
+		{"%41\u200e\u200f ", "a ", 2, 2},
+		{"%20\u200e\u200f ", "  ", 0, 0},
+		{"%20\ufeff\u200eZ", " z", 1, 1},
+		{"%20\ufffd%41", " a", 1, 0},
+		{"%41\uff0e\uff0f\uff1c\uff1e ", "a./<> ", 4, 0},
+		{"%20\xe5\x98\x8a\xe5\x98\x8d ", " \n\r ", 2, 0},
+		{"%41\xe5\x98\x89\xef\xbc\x9d", "a\xe5\x98\x89\xef\xbc\x9d", 0, 0},
+	} {
+		const tail = "AS begin end 0123456789"
+		x.check(t, []byte(test.in+tail), 0, x.modes[1])
+		a := x.fast
+		if string(a.NormBytes()) != test.out+"as begin end 0123456789" ||
+			a.Stats.EvasionUnicodeHits != test.hits || a.Stats.BidiMarkHits != test.bidi {
+			t.Fatalf("input %q: got %q, hits=%d bidi=%d", test.in, a.NormBytes(), a.Stats.EvasionUnicodeHits, a.Stats.BidiMarkHits)
+		}
+	}
+	for _, n := range []int{0, 15, 23, 1076, 1081, 1340, 2701} {
+		for _, mark := range []string{"\u200e", "\u202d", "\ufffd", "\ufeff", "\uff1e", "\xe5\x98\x8d", "\xe5%2598%258d"} {
+			prefix := append([]byte("%41<"), bytes.Repeat([]byte{'z'}, n)...)
+			raw := append(prefix, mark+"\\name AS begin end 1234567890"...)
+			for _, cap := range []int{len(prefix) + 1, len(prefix) + 2, len(raw)} {
+				opt := x.modes[1]
+				opt.MaxDecodeBytes = cap
+				x.check(t, raw, 0, opt)
+				for i := range x.fast.NormBytes() {
+					a, b := x.fast.NormRawRange(i, i+1)
+					c, d := x.slow.NormRawRange(i, i+1)
+					if a != c || b != d {
+						t.Fatalf("n=%d mark=%q limit=%d at %d: [%d,%d), want [%d,%d)", n, mark, cap, i, a, b, c, d)
+					}
+				}
+			}
+		}
+	}
+}

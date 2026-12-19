@@ -520,6 +520,46 @@ static inline uint8_t ragel_sd_percent_byte(const uint8_t *src, int32_t n) {
     return b;
 }
 
+// Fixed three-byte actions for E2, E5 and EF. Negative means
+// keep the lead byte, zero removes the mark, positive emits one byte.
+// Do not consume continuation bytes on a miss. Overlong UTF-8 follows
+// the separate variable-output path.
+static inline int sd_utf8_triple(const uint8_t *src, int32_t n) {
+    if (n < 3) return -1;
+    uint8_t b = src[1], c = src[2];
+    switch (src[0]) {
+        case 0xe2:
+            if (b == 0x80 && ((unsigned)(c - 0x8b) < 5 || (unsigned)(c - 0xaa) < 5)) return 0;
+            break;
+        case 0xe5:
+            if (b == 0x98 && (c == 0x8a || c == 0x8d)) return c == 0x8a ? '\n' : '\r';
+            break;
+        case 0xef:
+            if ((b == 0xbf && c == 0xbd) || (b == 0xbb && c == 0xbf)) return 0;
+            if (b == 0xbc) {
+                switch (c) {
+                    case 0x8e: return '.';
+                    case 0x8f: return '/';
+                    case 0x9c: return '<';
+                    case 0x9e: return '>';
+                }
+            }
+            break;
+    }
+    return -1;
+}
+
+// Look left in this stage's output, right in its remaining input.
+// The two line-break substitutions are counted unconditionally.
+static inline int sd_count_triple(uint8_t left, const uint8_t *src, int32_t n) {
+    return src[0] == 0xe5 || (left > ' ' && left < 0x80) ||
+           (n > 3 && src[3] > ' ' && src[3] < 0x80);
+}
+
+static inline int sd_bidi_mark(const uint8_t *src) {
+    return src[0] == 0xe2 && (src[2] == 0x8e || src[2] == 0x8f);
+}
+
 static inline int32_t sd_update_tag_age(int32_t cur_age, uint8_t out_b) {
     if (out_b == '<') return 0;
     if (out_b == '>' || out_b == ' ' || out_b == '\n') return -1;

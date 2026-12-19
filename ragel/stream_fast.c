@@ -64,7 +64,9 @@ void ragel_c_set_win24_lut(double log2_24, const double *clog2c25) {
 
 static uint8_t ragel_tables_ready = 0;
 static uint8_t ragel_lower_lut[256];
-// Low byte is the folded byte. High byte marks a decoder lead.
+// Bits 0..7 are the folded byte, 8..9 the SD lead category.
+// A triple is always a lead, so the ordinary run check stays unchanged.
+enum { EMIT_TRIPLE = 1u << 10 };
 static uint16_t ragel_emit_lut[256];
 static uint8_t ragel_trim_ws_lut[256];
 static uint8_t ragel_morph_lut[256];
@@ -104,6 +106,7 @@ int ragel_c_init_tables(const uint64_t *syntax_table) {
         ragel_lower_lut[i] = (b >= 'A' && b <= 'Z') ? (uint8_t)(b + ('a' - 'A')) : b;
         ragel_trim_ws_lut[i] = (b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\v' || b == '\f') ? 1 : 0;
         ragel_emit_lut[i] = (uint16_t)ragel_lower_lut[i] | ((uint16_t)ragel_sd_lead[i] << 8);
+        if (i == 0xe2 || i == 0xe5 || i == 0xef) ragel_emit_lut[i] |= EMIT_TRIPLE;
         ragel_morph_lut[i] = 0;
         if (b >= 'a' && b <= 'z') {
             ragel_morph_lut[i] = 1;
@@ -4269,7 +4272,34 @@ static RAGEL_NOINLINE int32_t ragel_fork_prefix(
                 sd->q1_may_decode = 1;
             } else {
                 uint8_t escaped = b == '%' ? ragel_sd_percent_byte(data + i, st->dec_limit - i) : 0;
-                if (escaped == 0) {
+                if (escaped) {
+                    size = 3;
+                    lower = ragel_lower_lut[escaped];
+                    sd->s0_changed = 1;
+                    sd->url_enc_bytes += 3;
+                    sd->q1_may_decode |= ragel_sd_lead[lower];
+                } else if ((cell & EMIT_TRIPLE) && k > 0) {
+                    // At k == 0 the last byte may be in compacted history.
+                    int emit = sd_utf8_triple(data + i, st->dec_limit - i);
+                    if (emit >= 0) {
+                        if (sd_count_triple(q.q1_data[k - 1], data + i, st->dec_limit - i)) {
+                            sd->hex_uni_esc++;
+                            sd->evasion_unicode_hits++;
+                            sd->bidi_mark_hits += sd_bidi_mark(data + i);
+                        }
+                        sd->s0_changed = 1;
+                        if (!emit) {
+                            // No emission, so neither the queue nor the tag advances.
+                            sd->s0_in_css_hex = 0;
+                            i += 3;
+                            continue;
+                        }
+                        lower = (uint8_t)emit;
+                        size = 3;
+                    }
+                    // Even a literal lead may become a substitution in the next queue.
+                    sd->q1_may_decode |= ragel_sd_lead[lower];
+                } else {
                     sd->q1_tail = k;
                     sd->s0_next_idx = i;
                     sd->s0_tag_age = tag;
@@ -4279,11 +4309,6 @@ static RAGEL_NOINLINE int32_t ragel_fork_prefix(
                     tag = sd->s0_tag_age;
                     continue;
                 }
-                size = 3;
-                lower = ragel_lower_lut[escaped];
-                sd->s0_changed = 1;
-                sd->url_enc_bytes += 3;
-                sd->q1_may_decode |= ragel_sd_lead[lower];
             }
         }
         sd->s0_in_css_hex = 0;
