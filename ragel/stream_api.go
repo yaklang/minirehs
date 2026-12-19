@@ -1,6 +1,7 @@
 package ragel
 
 import (
+	"math/bits"
 	"unicode/utf8"
 
 	"github.com/yaklang/minirehs"
@@ -1860,6 +1861,47 @@ func (sc *Scratch) Slot(s SlotID) int32 {
 		v = sc.b64Track.slots[s]
 	}
 	return v
+}
+
+// TrackEffects tests for any selected flag and any nonzero selected
+// slot in one track. Bit i of word w selects ID 64*w+i. A nil mask
+// selects nothing. The third result follows TrackActiveChainMask,
+// including its all-ones sentinel for programs with over 64 chains.
+// An unavailable track returns false, false, 0.
+func (sc *Scratch) TrackEffects(tr TrackKind, flags *[FlagWords]uint64, slots *[MaxSlots / 64]uint64) (hasFlag, hasSlot bool, chains uint64) {
+	if sc == nil {
+		return
+	}
+	t := sc.trackPtr(tr)
+	if t == nil {
+		return
+	}
+	chains = t.dirtyChainMask[0]
+	if len(t.chainHits) > 64 {
+		chains = ^uint64(0)
+	}
+	// The dirty sets only filter candidates. An action may have
+	// cleared the flag or restored a slot to zero later in the scan.
+	if slots != nil {
+		for w, used := range t.dirtySlotMask {
+			for hits := used & slots[w]; hits != 0; hits &= hits - 1 {
+				if t.slots[64*w+bits.TrailingZeros64(hits)] != 0 {
+					hasSlot = true
+					break
+				}
+			}
+		}
+	}
+	if flags != nil && t.dirtyFlagWords != 0 {
+		// Test the first four words together. Higher flag IDs can
+		// be sparse, so consult the remaining dirty words directly.
+		hasFlag = t.flags[0]&flags[0]|t.flags[1]&flags[1]|t.flags[2]&flags[2]|t.flags[3]&flags[3] != 0
+		for active := t.dirtyFlagWords &^ 15; active != 0 && !hasFlag; active &= active - 1 {
+			i := bits.TrailingZeros32(active)
+			hasFlag = t.flags[i]&flags[i] != 0
+		}
+	}
+	return
 }
 
 func (sc *Scratch) TrackSlot(tr TrackKind, s SlotID) int32 {
