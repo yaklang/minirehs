@@ -49,13 +49,32 @@ func (sc *Scratch) finishHistogram(n int) {
 	st, freq := &sc.Stats, &sc.rawFreq
 	if n <= 0xffff {
 		var a, b uint64
-		for w, m := range st.RawByteMask {
-			for ; m != 0; m &= m - 1 {
-				c := uint8(w<<6 | bits.TrailingZeros64(m))
-				cnt := uint64(freq[c])
-				st.Freq[c] = uint16(cnt)
-				a += histClass[c].first * cnt
-				b += histClass[c].second * cnt
+		if sc.regionLane && n > 0 && n < regionLogLimit {
+			// A byte cannot occur more often than the region length.
+			// Preserve ascending byte order for the floating point sum.
+			var sum float64
+			for w, m := range st.RawByteMask {
+				for ; m != 0; m &= m - 1 {
+					c := uint8(w<<6 | bits.TrailingZeros64(m))
+					cnt := uint64(freq[c])
+					st.Freq[c] = uint16(cnt)
+					sum += regionLogProducts[cnt&(regionLogLimit-1)]
+					a += histClass[c].first * cnt
+					b += histClass[c].second * cnt
+				}
+			}
+
+			sc.cachedRawEntropy = max(0, fieldLog2[n]-sum/float64(n))
+			sc.hasRawEntropy = true
+		} else {
+			for w, m := range st.RawByteMask {
+				for ; m != 0; m &= m - 1 {
+					c := uint8(w<<6 | bits.TrailingZeros64(m))
+					cnt := uint64(freq[c])
+					st.Freq[c] = uint16(cnt)
+					a += histClass[c].first * cnt
+					b += histClass[c].second * cnt
+				}
 			}
 		}
 		st.Digits = int(uint16(a))
@@ -91,4 +110,22 @@ func (sc *Scratch) finishHistogram(n int) {
 	st.QuotesSingle = int(freq['\''])
 	st.QuotesDouble = int(freq['"'])
 	st.QuotesTick = int(freq['`'])
+}
+
+// Keep each term rounded before summation in byte order. In particular,
+// a multiply-add here could change the last bit on FMA targets.
+const regionLogLimit = 512
+
+var regionLogProducts = func() (t [regionLogLimit]float64) {
+	for i := 1; i < len(t); i++ {
+		t[i] = float64(i) * fieldLog2[i]
+	}
+	return t
+}()
+
+// CachedRawEntropy returns the raw Shannon entropy in bits per byte
+// when it was reduced with the region histogram. A miss requires the
+// caller to use its normal calculation. Read only in a region callback.
+func (sc *Scratch) CachedRawEntropy() (float64, bool) {
+	return sc.cachedRawEntropy, sc.hasRawEntropy
 }

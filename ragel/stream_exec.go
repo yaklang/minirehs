@@ -3553,6 +3553,8 @@ func (p *Program) scanStreamBatch(inputs [][]byte, initCtx ContextFlag, opts Str
 func (sc *Scratch) resetStats(bytesTotal int, opts StreamOptions) {
 	st := &sc.Stats
 	st.BytesTotal = bytesTotal
+	sc.hasRawEntropy = false
+	sc.cachedRawEntropy = 0
 	sc.longestASCII = 0
 	st.QueryPlusDecoded = false
 	st.SyntaxWindow = SyntaxWindow{}

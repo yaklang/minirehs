@@ -65,6 +65,7 @@ type Scratch struct {
 	scratchFixed
 	cgo               cgoScratch
 	regionLane        bool
+	hasRawEntropy     bool
 	packedRawKeys     bool
 	preferNormSketch  bool
 	statsDirtyMorph   bool
@@ -76,6 +77,7 @@ type Scratch struct {
 	legacyChainsDirty bool
 	legacyCatsDirty   bool
 	longestASCII      int
+	cachedRawEntropy  float64
 }
 
 // NewScratch allocates a reusable per-goroutine Scratch bound to this Program.
