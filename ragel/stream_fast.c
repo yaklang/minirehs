@@ -2270,6 +2270,19 @@ static inline RAGEL_FORCEINLINE uint64_t ragel_dfas_step(
                                  in_fence, flags16, unf_flags16, slots128, regs128);
 }
 
+static inline double ragel_win24_reduce(const uint8_t *counts, uint32_t repeated) {
+    double sum = 0.0;
+    for (repeated &= ~1u; repeated; repeated &= repeated - 1) {
+        unsigned slot = __builtin_ctz(repeated);
+        sum += ragel_win24_clog2c[counts[slot]];
+    }
+    /* volatile rounding barrier: forbid FMA contraction (GCC defaults to -ffp-contract=fast on
+     * arm64), keeping C99 bit-exact with the Pure-Go float64() barrier on every GOARCH. */
+    volatile double scaled = sum * (1.0 / 24.0);
+    double h = ragel_win24_log2_24 - scaled;
+    return h < 0.0 ? 0.0 : h;
+}
+
 static RAGEL_NOINLINE double ragel_win24_entropy(const uint8_t *seg, uint8_t *f) {
     // Map each byte to its one-based first position. Only a repeat
     // sets a nonzero bit: a singleton contributes exactly +0. Visit
@@ -2289,17 +2302,9 @@ static RAGEL_NOINLINE double ragel_win24_entropy(const uint8_t *seg, uint8_t *f)
         repeated |= 1u << first;
     }
     memset(f, 0, 256);
-    double sum = 0.0;
-    for (repeated &= ~1u; repeated; repeated &= repeated - 1) {
-        unsigned slot = __builtin_ctz(repeated);
-        sum += ragel_win24_clog2c[counts[slot]];
-    }
-    /* volatile rounding barrier: forbid FMA contraction (GCC defaults to -ffp-contract=fast on
-     * arm64), keeping C99 bit-exact with the Pure-Go float64() barrier on every GOARCH. */
-    volatile double scaled = sum * (1.0 / 24.0);
-    double h = ragel_win24_log2_24 - scaled;
-    return h < 0.0 ? 0.0 : h;
+    return ragel_win24_reduce(counts, repeated);
 }
+
 
 /* Outside a run, non-body bytes have no effect. Inside a run, a body
  * byte extends it implicitly through its position. Padding and partial
@@ -2442,6 +2447,42 @@ static RAGEL_NOINLINE void ragel_morph_bracket_quote(ragel_c_scan_state *st, uin
 }
 
 #include "morph_block.h"
+
+#ifdef RAGEL_BLOCK_STATS
+// Advance two independent histograms in the same loop. Both windows
+// must already be committed, even when they overlap. The slot numbers
+// and floating-point additions stay local to each window.
+static RAGEL_NOINLINE void ragel_win24_pair(const uint8_t *a, const uint8_t *b, uint8_t *f,
+                                           ragel_c_scan_state *st) {
+    uint8_t g[256] = {0}, left[32] = {0}, right[32] = {0};
+    uint32_t ma = 0, mb = 0;
+#if defined(__clang__)
+#pragma clang loop unroll_count(4)
+#elif defined(__GNUC__) && __GNUC__ >= 8
+#pragma GCC unroll 4
+#endif
+    for (unsigned i = 1; i <= 24; ++i) {
+        uint8_t x = a[i - 1], y = b[i - 1];
+        unsigned p = f[x], q = g[y];
+        unsigned l = p ? p : i, r = q ? q : i;
+        f[x] = (uint8_t)l;
+        g[y] = (uint8_t)r;
+        left[l]++;
+        right[r]++;
+        ma |= 1u << p;
+        mb |= 1u << q;
+    }
+    memset(f, 0, 256);
+    double ha = ragel_win24_reduce(left, ma);
+    double hb = ragel_win24_reduce(right, mb);
+    if (ha < st->min_win_entropy) st->min_win_entropy = ha;
+    if (ha > st->max_win_entropy) st->max_win_entropy = ha;
+    if (hb < st->min_win_entropy) st->min_win_entropy = hb;
+    if (hb > st->max_win_entropy) st->max_win_entropy = hb;
+    st->has_win_entropy = 1;
+}
+#endif
+
 
 static inline uint64_t sketch_hash3(uint64_t g3) {
     uint64_t h = (g3 ^ 0x517cc1b727220a95ULL) * 0xbf58476d1ce4e5b9ULL;
@@ -4437,6 +4478,12 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
         }
         while (st->next_win_end >= commit_start && st->next_win_end < i) {
             int32_t wi = st->next_win_end;
+            if (!content && st->win_step < i - wi) {
+                int32_t next = wi + st->win_step;
+                ragel_win24_pair(data + (wi - 23), data + (next - 23), win24_freq256, st);
+                st->next_win_end = st->win_step <= INT32_MAX - next ? next + st->win_step : -1;
+                continue;
+            }
             double h = ragel_win24_entropy(data + (wi - 23), win24_freq256);
             if (content) {
                 ragel_c_content *a = &sf->content;

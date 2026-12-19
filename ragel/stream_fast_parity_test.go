@@ -86,6 +86,16 @@ func TestDecoderAndProductParity(t *testing.T) {
 		check("win24", []byte(window+window+window))
 		check("win24-resume", []byte(window+"resume"+window+window))
 	}
+	// The entropy stride changes above 512 bytes. Two completed
+	// windows can overlap, touch or have a gap. Try mixed first-seen
+	// orders, an unpaired tail and a callback splitting the next pair.
+	const motif = "abaabaabaccddddeefghijkllllliimnop"
+	for _, n := range []int{48, 59, 60, 511, 512, 513, 767, 768, 799, 800, 1024} {
+		raw := bytes.Repeat([]byte(motif), n/len(motif)+1)[:n]
+		check("win24-pair", raw)
+		copy(raw[n/2:], "resume")
+		check("win24-pair-resume", raw)
+	}
 	// A literal tag may be followed by an unrelated escape that reads
 	// the tag age. A later entity must also survive a non-entity prefix.
 	for _, suffix := range []string{
