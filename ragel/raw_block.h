@@ -16,7 +16,7 @@ static inline void raw_compile_pairs(ragel_c_prog *p) {
             continue;
         uint8_t tag = (uint8_t)(1u << (x & 7));
         for (int y = 0; y < 128; ++y) {
-            uint16_t t = tr[((uint32_t)(s & 0x7fff) << p->ac_alpha_shift) | a[y]];
+            uint16_t t = tr[((uint32_t)(s & 0x7fff) * p->ac_stride) + a[y]];
             if (s < 0x8000 && t < 0x8000 && t == tr[a[y]])
                 continue;
             p->raw_first_lo[x & 15] |= tag;
@@ -173,7 +173,7 @@ static RAGEL_NOINLINE int32_t raw_prefix_blocks(const ragel_c_prog *p, const uin
                     break;
                 j = (uint32_t)__builtin_ctz(live);
             }
-            uint16_t tr = trans[(state << p->ac_alpha_shift) | map[data[i + j]]];
+            uint16_t tr = trans[(state * p->ac_stride) + map[data[i + j]]];
             if (tr >= 0x8000) {
                 raw_observe(st, data + i, i, ws, spaces, nl, qb, (UINT32_C(1) << j) - 1);
                 st->ac_state = (int32_t)state;

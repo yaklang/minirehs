@@ -36,7 +36,7 @@ func TestRawPrefixBoundaries(t *testing.T) {
 			if p.rawPairs.mask[x]&p.rawPairs.bit[y] != 0 {
 				continue
 			}
-			if trimWSLUT[y] || morphByteLUT[y] >= 3 || a.trans16[int(v)<<a.alphaShift|int(alpha)] != p.rawPairs.root[y] {
+			if trimWSLUT[y] || morphByteLUT[y] >= 3 || a.trans16[int(v)*a.stride+int(alpha)] != p.rawPairs.root[y] {
 				t.Fatalf("lost event for %02x,%02x", x, y)
 			}
 		}
@@ -94,7 +94,7 @@ func TestRawPrefixBoundaries(t *testing.T) {
 func TestRawPairClassAliases(t *testing.T) {
 	// Full byte alphabet. Adjacent output on one column must survive
 	// folding with an otherwise plain, non-ASCII successor.
-	a := acDFA{alphaShift: 8, numStates: 2, trans16: make([]uint16, 2*256)}
+	a := acDFA{stride: 256, numStates: 2, trans16: make([]uint16, 2*256)}
 	for i := range a.alphaMap {
 		a.alphaMap[i] = uint8(i)
 	}

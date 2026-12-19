@@ -415,7 +415,7 @@ func (p *Program) initC99Fast() {
 	if !cm.ac.use32 {
 		if C.ragel_c_prog_set_ac16(
 			cp,
-			C.uint8_t(cm.ac.alphaShift),
+			C.uint16_t(cm.ac.stride),
 			(*C.uint8_t)(unsafe.Pointer(&cm.ac.alphaMap[0])),
 			(*C.uint16_t)(unsafe.Pointer(&cm.ac.trans16[0])),
 			C.uint32_t(len(cm.ac.trans16)),
@@ -425,7 +425,7 @@ func (p *Program) initC99Fast() {
 	} else {
 		if C.ragel_c_prog_set_ac32(
 			cp,
-			C.uint8_t(cm.ac.alphaShift),
+			C.uint16_t(cm.ac.stride),
 			(*C.uint8_t)(unsafe.Pointer(&cm.ac.alphaMap[0])),
 			(*C.uint32_t)(unsafe.Pointer(&cm.ac.trans32[0])),
 			C.uint32_t(len(cm.ac.trans32)),

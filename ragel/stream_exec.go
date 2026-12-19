@@ -1554,11 +1554,11 @@ func (p *Program) stepTrackByte(
 		if !cm.mayStart(b, trackBuf, i) {
 			var hasOut bool
 			if !cm.ac.use32 {
-				nxt := cm.ac.trans16[(tr.acState<<int(cm.ac.alphaShift))|int(cm.ac.alphaMap[b])]
+				nxt := cm.ac.trans16[tr.acState*cm.ac.stride+int(cm.ac.alphaMap[b])]
 				tr.acState = int(nxt & 0x7fff)
 				hasOut = nxt >= 0x8000
 			} else {
-				nxt := cm.ac.trans32[(tr.acState<<int(cm.ac.alphaShift))|int(cm.ac.alphaMap[b])]
+				nxt := cm.ac.trans32[tr.acState*cm.ac.stride+int(cm.ac.alphaMap[b])]
 				tr.acState = int(nxt & 0x7fffffff)
 				hasOut = nxt >= 0x80000000
 			}
@@ -1901,11 +1901,11 @@ func (p *Program) stepTrackByteSlow(
 
 		// 4. Advance case-folded alphabet-compressed AC DFA on byte b
 		if !cm.ac.use32 {
-			nxt := cm.ac.trans16[(tr.acState<<int(cm.ac.alphaShift))|int(cm.ac.alphaMap[b])]
+			nxt := cm.ac.trans16[tr.acState*cm.ac.stride+int(cm.ac.alphaMap[b])]
 			tr.acState = int(nxt & 0x7fff)
 			hasOut = nxt >= 0x8000
 		} else {
-			nxt := cm.ac.trans32[(tr.acState<<int(cm.ac.alphaShift))|int(cm.ac.alphaMap[b])]
+			nxt := cm.ac.trans32[tr.acState*cm.ac.stride+int(cm.ac.alphaMap[b])]
 			tr.acState = int(nxt & 0x7fffffff)
 			hasOut = nxt >= 0x80000000
 		}
@@ -2341,11 +2341,11 @@ func (p *Program) collectAllMatchesStream(data []byte, sc *Scratch) {
 
 		var hasOut bool
 		if !cm.ac.use32 {
-			nxt := cm.ac.trans16[(tr.acState<<int(cm.ac.alphaShift))|int(cm.ac.alphaMap[b])]
+			nxt := cm.ac.trans16[tr.acState*cm.ac.stride+int(cm.ac.alphaMap[b])]
 			tr.acState = int(nxt & 0x7fff)
 			hasOut = nxt >= 0x8000
 		} else {
-			nxt := cm.ac.trans32[(tr.acState<<int(cm.ac.alphaShift))|int(cm.ac.alphaMap[b])]
+			nxt := cm.ac.trans32[tr.acState*cm.ac.stride+int(cm.ac.alphaMap[b])]
 			tr.acState = int(nxt & 0x7fffffff)
 			hasOut = nxt >= 0x80000000
 		}
@@ -3020,11 +3020,11 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 					if !cm.mayStart(b, data, i) {
 						var hasOut bool
 						if !cm.ac.use32 {
-							nxt := cm.ac.trans16[(sc.rawTrack.acState<<int(cm.ac.alphaShift))|int(cm.ac.alphaMap[b])]
+							nxt := cm.ac.trans16[sc.rawTrack.acState*cm.ac.stride+int(cm.ac.alphaMap[b])]
 							sc.rawTrack.acState = int(nxt & 0x7fff)
 							hasOut = nxt >= 0x8000
 						} else {
-							nxt := cm.ac.trans32[(sc.rawTrack.acState<<int(cm.ac.alphaShift))|int(cm.ac.alphaMap[b])]
+							nxt := cm.ac.trans32[sc.rawTrack.acState*cm.ac.stride+int(cm.ac.alphaMap[b])]
 							sc.rawTrack.acState = int(nxt & 0x7fffffff)
 							hasOut = nxt >= 0x80000000
 						}
@@ -3265,7 +3265,7 @@ func (p *Program) rawACMachine(opts StreamOptions) bool {
 func (p *Program) scanRawAC(data []byte, sc *Scratch, lv *scanLoopVars) {
 	m, tr := &p.machines[0], &sc.rawTrack
 	ac := &m.ac
-	trans, shift := ac.trans16, ac.alphaShift
+	trans, stride := ac.trans16, ac.stride
 	startI := 0
 	if lv.useC99 && len(data) >= 256 {
 		startI = p.rawPrefix(data, sc, lv)
@@ -3277,7 +3277,7 @@ func (p *Program) scanRawAC(data []byte, sc *Scratch, lv *scanLoopVars) {
 		if len(tr.runners) == 0 {
 			// Past the first transition, the preceding byte alone identifies
 			// the state as long as each successive pair passes the filter.
-			next := trans[(state<<shift)|int(ac.alphaMap[b])]
+			next := trans[state*stride+int(ac.alphaMap[b])]
 			if next < 0x8000 && pairs.bit[b] != 1 {
 				state = int(next)
 				lv.rawTrimAcc.step(i, b)
@@ -3306,7 +3306,7 @@ func (p *Program) scanRawAC(data []byte, sc *Scratch, lv *scanLoopVars) {
 			state = tr.acState
 			continue
 		}
-		next := trans[(state<<shift)|int(ac.alphaMap[b])]
+		next := trans[state*stride+int(ac.alphaMap[b])]
 		state = int(next & 0x7fff)
 		if next >= 0x8000 {
 			tr.acState = state

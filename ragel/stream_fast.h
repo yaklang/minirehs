@@ -279,7 +279,7 @@ typedef struct {
 
 typedef struct {
     uint8_t  ac_use32;
-    uint8_t  ac_alpha_shift;
+    uint16_t ac_stride;
     uint8_t  has_on_any_byte;
     uint8_t  num_prods;
     uint8_t  any_trie_enabled;
@@ -763,8 +763,8 @@ int32_t ragel_raw_prefix(const ragel_c_prog*, const uint8_t*, int32_t, ragel_c_s
 ragel_c_prog *ragel_c_prog_alloc(void);
 void ragel_c_prog_free(ragel_c_prog *p);
 
-int ragel_c_prog_set_ac16(ragel_c_prog *p, uint8_t shift, const uint8_t *alpha_map, const uint16_t *trans, uint32_t trans_len);
-int ragel_c_prog_set_ac32(ragel_c_prog *p, uint8_t shift, const uint8_t *alpha_map, const uint32_t *trans, uint32_t trans_len);
+int ragel_c_prog_set_ac16(ragel_c_prog *p, uint16_t stride, const uint8_t *alpha_map, const uint16_t *trans, uint32_t trans_len);
+int ragel_c_prog_set_ac32(ragel_c_prog *p, uint16_t stride, const uint8_t *alpha_map, const uint32_t *trans, uint32_t trans_len);
 int ragel_c_prog_set_ac_outputs(
     ragel_c_prog *p,
     const uint32_t *out_start, const uint32_t *out_end, uint32_t num_states,

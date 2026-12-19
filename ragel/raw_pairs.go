@@ -29,7 +29,7 @@ func newRawPairs(a *acDFA) *rawPairs {
 			continue
 		}
 		for y, c := range a.alphaMap {
-			if a.trans16[int(s)<<a.alphaShift|int(c)] != p.root[y] {
+			if a.trans16[int(s)*a.stride+int(c)] != p.root[y] {
 				p.mask[x] |= p.bit[y]
 			}
 		}

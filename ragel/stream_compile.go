@@ -120,15 +120,15 @@ type acOutEntry struct {
 // Upper bit of each transition entry (0x8000 for 16-bit, 0x80000000 for 32-bit)
 // signals that outStart[nextState] < outEnd[nextState] has at least one match/trigger.
 type acDFA struct {
-	alphaMap   [256]uint8
-	alphaShift uint8
-	numStates  int
-	use32      bool
-	trans16    []uint16
-	trans32    []uint32
-	outStart   []uint32
-	outEnd     []uint32
-	outFlat    []acOutEntry
+	alphaMap  [256]uint8
+	stride    int
+	numStates int
+	use32     bool
+	trans16   []uint16
+	trans32   []uint32
+	outStart  []uint32
+	outEnd    []uint32
+	outFlat   []acOutEntry
 }
 
 type trieOutEntry struct {
@@ -1913,7 +1913,7 @@ func (a *acDFA) compileACBoundary(items []acItem) {
 	}
 	var prefixes []prefix
 	var originals []int
-	width := 1 << a.alphaShift
+	width := a.stride
 	n := a.numStates
 	for i := range items {
 		it := &items[i]
@@ -2063,7 +2063,7 @@ func acBuildTrie(items []acItem, classes *[256]byte, estimate int) []acBuildNode
 // Fill each final row once. A child's failure state is the transition it
 // overrides in the parent's inherited row. All states at smaller depths
 // already have their complete output lists, including suffix matches.
-func acFillRows[T uint16 | uint32](nodes []acBuildNode, table []T, width, classes int, emit T) []int {
+func acFillRows[T uint16 | uint32](nodes []acBuildNode, table []T, width int, emit T) []int {
 	order := make([]int, len(nodes))
 	failure := make([]int, len(nodes))
 	next := 1
@@ -2073,7 +2073,7 @@ func acFillRows[T uint16 | uint32](nodes []acBuildNode, table []T, width, classe
 			base := failure[id] * width
 			copy(row, table[base:base+width])
 		} else if len(nodes[0].outs) != 0 {
-			for c := 0; c < classes; c++ {
+			for c := range row {
 				row[c] = emit
 			}
 		}
@@ -2096,9 +2096,9 @@ func buildACDFA(items []acItem, contiguous bool) acDFA {
 	var dfa acDFA
 	if len(items) == 0 {
 		// Trivial 1-state empty DFA (class 0 for all bytes -> state 0)
-		dfa.alphaShift = 1
+		dfa.stride = 1
 		dfa.numStates = 1
-		dfa.trans16 = []uint16{0, 0}
+		dfa.trans16 = []uint16{0}
 		dfa.outStart = []uint32{0}
 		dfa.outEnd = []uint32{0}
 		return dfa
@@ -2127,12 +2127,9 @@ func buildACDFA(items []acItem, contiguous bool) acDFA {
 	for b := 'A'; b <= 'Z'; b++ {
 		dfa.alphaMap[b] = dfa.alphaMap[asciiLowerLUT[b]]
 	}
-	shift := uint8(1)
-	for (1 << shift) < numClasses {
-		shift++
-	}
-	dfa.alphaShift = shift
-	stride := 1 << shift
+	// AC rows use the exact alphabet width, including the fallback
+	// column. Both dispatchers use the same packed row layout.
+	dfa.stride = numClasses
 
 	nodes := acBuildTrie(items, &dfa.alphaMap, max(64, totalKeyBytes/2+16))
 	numStates := len(nodes)
@@ -2155,12 +2152,12 @@ func buildACDFA(items []acItem, contiguous bool) acDFA {
 	}
 	var newToOld []int
 	if numStates <= 32767 {
-		dfa.trans16 = make([]uint16, numStates*stride, rows*stride)
-		newToOld = acFillRows(nodes, dfa.trans16, stride, numClasses, 0x8000)
+		dfa.trans16 = make([]uint16, numStates*numClasses, rows*numClasses)
+		newToOld = acFillRows(nodes, dfa.trans16, numClasses, 0x8000)
 	} else {
 		dfa.use32 = true
-		dfa.trans32 = make([]uint32, numStates*stride)
-		newToOld = acFillRows(nodes, dfa.trans32, stride, numClasses, 0x80000000)
+		dfa.trans32 = make([]uint32, numStates*numClasses)
+		newToOld = acFillRows(nodes, dfa.trans32, numClasses, 0x80000000)
 	}
 
 	// Sort after propagating suffix outputs, preserving the original tie order.

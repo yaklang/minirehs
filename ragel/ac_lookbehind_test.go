@@ -34,7 +34,7 @@ func TestACLookbehind(t *testing.T) {
 		t.Fatalf("expected bounded copies, states %d -> %d", ref.numStates, fast.numStates)
 	}
 	step := func(a *acDFA, state uint16, b byte) uint16 {
-		return a.trans16[(int(state&0x7fff)<<a.alphaShift)|int(a.alphaMap[b])]
+		return a.trans16[(int(state&0x7fff)*a.stride)+int(a.alphaMap[b])]
 	}
 	for input, want := range map[string]bool{
 		"bgo": false, "xgo": false, "xgop": true, "bgoo": false, "bgood": false,
@@ -108,6 +108,9 @@ func TestACFailureRows(t *testing.T) {
 		items = append(items, acItem{[]byte(key), acOutEntry{litLen: uint16(len(key)), targetIdx: uint16(i)}})
 	}
 	a := buildACDFA(items, false)
+	if a.stride != 5 || len(a.trans16) != a.numStates*a.stride {
+		t.Fatalf("got %d columns and %d cells for %d states", a.stride, len(a.trans16), a.numStates)
+	}
 	// BFS order is root, e, h, s, he, sh, her, she, hers.
 	state := uint16(0)
 	for _, step := range []struct {
@@ -120,7 +123,7 @@ func TestACFailureRows(t *testing.T) {
 		{'H', 5, nil}, {'E', 7, []uint16{0, 1, 5, 2}},
 		{'e', 1, []uint16{2}}, {0, 0, nil}, {'h', 2, nil}, {'e', 4, []uint16{1, 5, 2}},
 	} {
-		v := a.trans16[(int(state)<<a.alphaShift)|int(a.alphaMap[step.b])]
+		v := a.trans16[(int(state)*a.stride)+int(a.alphaMap[step.b])]
 		if v&0x7fff != step.want || (v&0x8000 != 0) != (len(step.outs) > 0) {
 			t.Fatalf("state %d, byte %q: transition %#x, want %d with outputs %v", state, step.b, v, step.want, step.outs)
 		}
@@ -139,15 +142,22 @@ func TestACFailureRows(t *testing.T) {
 
 func TestACRowWidthBoundary(t *testing.T) {
 	for _, n := range []int{32767, 32768} {
-		key := make([]byte, n-1)
-		a := buildACDFA([]acItem{{key, acOutEntry{litLen: uint16(len(key))}}}, true)
+		// One extra root edge forces an odd row width in both formats.
+		key := make([]byte, n-2)
+		a := buildACDFA([]acItem{
+			{key, acOutEntry{litLen: uint16(len(key))}},
+			{[]byte{1}, acOutEntry{litLen: 1}},
+		}, true)
+		if a.stride != 3 || len(a.trans16)+len(a.trans32) != 3*n {
+			t.Fatalf("expected %d states with three columns, got stride=%d cells=%d", n, a.stride, len(a.trans16)+len(a.trans32))
+		}
 		if a.numStates != n || a.use32 != (n == 32768) {
 			t.Fatalf("%d states: got %d, wide=%v", n, a.numStates, a.use32)
 		}
 		// The final state loops through its longest proper suffix and
 		// must report the same output again on the next byte.
 		for _, from := range []int{n - 2, n - 1} {
-			i := (from << a.alphaShift) | int(a.alphaMap[0])
+			i := (from * a.stride) + int(a.alphaMap[0])
 			if a.use32 {
 				if a.trans32[i] != uint32(n-1)|0x80000000 {
 					t.Fatalf("wide transition from %d: %#x", from, a.trans32[i])

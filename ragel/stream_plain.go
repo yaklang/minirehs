@@ -82,7 +82,7 @@ func (p *Program) plainPrefix(data []byte, start int, dst []byte, sc *Scratch, l
 		if info&(plainStop|uint32(cm.starterPairs.second[data[i+1]])) != 0 {
 			break
 		}
-		a := cm.ac.trans16[ac<<cm.ac.alphaShift|int(byte(info>>plainAC))]
+		a := cm.ac.trans16[ac*cm.ac.stride+int(byte(info>>plainAC))]
 		v := prod.trans[int(ps)<<prod.alphaShift|int(byte(info>>plainProduct))]
 		if a >= 0x8000 || v >= 0x80000000 || uint16(v) == prod.deadState {
 			break
