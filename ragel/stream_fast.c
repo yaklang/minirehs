@@ -4352,7 +4352,8 @@ static RAGEL_NOINLINE int32_t ragel_fork_prefix(
         if (cell >= 256) {
             if (b == '0' && (data[i + 1] | 32) != 'x') {
                 // A later substitution can still supply an 'x'.
-                sd->q1_may_decode = 1;
+                // Keep earlier producer hints in this queue.
+                sd->q1_may_decode |= ragel_sd_lead['0'];
             } else {
                 uint8_t escaped = b == '%' ? ragel_sd_percent_byte(data + i, st->dec_limit - i) : 0;
                 if (escaped) {

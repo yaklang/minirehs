@@ -104,3 +104,22 @@ func TestStarterUnionFallback(t *testing.T) {
 		}
 	}
 }
+
+// A literal zero can acquire an x in a subsequent decoding stage.
+// It contributes the same lead as %30, retaining earlier lead classes.
+func TestQueuedLeadAcrossLiteralZero(t *testing.T) {
+	x := newProductPrefixTest(t)
+	if !x.stream.hasC99Fast() {
+		t.Skip("native scanner unavailable")
+	}
+	for _, pre := range []string{"%2Bwords", "%2Akey", "%09label"} {
+		lead := func(zero string) uint8 {
+			x.check(t, []byte(pre+zero+strings.Repeat("z", 48)), 0, x.modes[1])
+			return uint8(x.fast.cgo.raw.sd.q1_may_decode)
+		}
+		literal, escaped := lead("0"), lead("%30")
+		if literal != escaped || escaped == 0 {
+			t.Fatalf("%s: lead classes after literal zero %d, escaped zero %d", pre, literal, escaped)
+		}
+	}
+}
