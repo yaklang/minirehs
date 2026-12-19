@@ -49,6 +49,10 @@ func newProductPrefixTest(t testing.TB) *productPrefixTest {
 	line, run := b.Flag("line"), b.Flag("run")
 	b.LinePrefixFlag(true, false, line, "title")
 	b.RuleFlag(run, b.Re("[pqr][A-Z]{2,7}end", 0))
+	// The long prefix "marc" and its failure suffix "rc" coincide
+	// on v, including a flag. The next byte may also fire an action.
+	b.RuleFlag(run, b.Lit("rcv"))
+	b.OnMatch(b.Lit("cvz"), func(c *ActionCtx) { c.AddSlot(events, 13) })
 	b.OnMatch(b.Lit("AS"), func(c *ActionCtx) { c.AddSlot(events, 1) })
 	b.OnMatch(b.Lit(string(bytes.Repeat([]byte("k"), 130))), func(c *ActionCtx) { c.AddSlot(events, 3) })
 	b.OnMatch(b.Lit("march"), func(c *ActionCtx) { c.AddSlot(events, 5) })
@@ -111,7 +115,9 @@ func (x *productPrefixTest) check(t *testing.T, data []byte, ctx ContextFlag, op
 	for tr := TrackRaw; tr <= TrackBase64; tr++ {
 		if a.TrackSlot(tr, x.count) != c.TrackSlot(tr, x.count) || a.TrackSlot(tr, x.events) != c.TrackSlot(tr, x.events) ||
 			a.TrackReg(tr, x.last) != c.TrackReg(tr, x.last) || a.TrackHasFlag(tr, x.line) != c.TrackHasFlag(tr, x.line) ||
-			a.TrackHasFlag(tr, x.run) != c.TrackHasFlag(tr, x.run) || a.TrackChainHits(tr, x.chain) != c.TrackChainHits(tr, x.chain) ||
+			a.TrackHasFlag(tr, x.run) != c.TrackHasFlag(tr, x.run) ||
+			a.TrackHasUnfencedFlag(tr, x.run) != c.TrackHasUnfencedFlag(tr, x.run) ||
+			a.TrackChainHits(tr, x.chain) != c.TrackChainHits(tr, x.chain) ||
 			a.TrackUnfencedHits(tr, x.chain) != c.TrackUnfencedHits(tr, x.chain) {
 			t.Fatalf("n=%d cap=%d track=%d", len(data), opt.MaxDecodeBytes, tr)
 		}
@@ -186,6 +192,22 @@ func TestProductPairLongPrefix(t *testing.T) {
 				data = append(data, "+%41S%20beginend++++++++++++"...)
 				for _, opt := range x.modes[:2] {
 					x.check(t, data, 0, opt)
+				}
+			}
+		}
+	}
+}
+
+func TestProductPairConvergingPrefix(t *testing.T) {
+	x := newProductPrefixTest(t)
+	for _, lead := range []string{"", "x", "y", "xy", "%41"} {
+		for _, pad := range []int{30, 31} {
+			for _, word := range []string{"marcv", "marcvz", "marc%76z", "march", "marc!", "marcw"} {
+				data := append([]byte(lead), bytes.Repeat([]byte{'m'}, pad)...)
+				data = append(data, word...)
+				data = append(data, "-ordinary-tail-0123456789"...)
+				for _, ctx := range []ContextFlag{0, CtxCodeFenceMask} {
+					x.check(t, data, ctx, x.modes[1])
 				}
 			}
 		}

@@ -3870,10 +3870,10 @@ static inline RAGEL_FORCEINLINE int32_t ragel_plain_products(
 
     int32_t i = pos;
     while (i < end) {
-        // Overlap consecutive pairs by predicting the state from just the
-        // previous two bytes. Long matches can retain more history. In
-        // that case replay the two table lookups from the exact state
-        // before committing any effects or advancing the input.
+        // Speculate from the previous two bytes, then compare the
+        // exact first transition (including its output bit). Different
+        // prefixes often converge on that edge. Only replay the second
+        // lookup if the states still differ. No action has fired yet.
         uint32_t predicted = state;
         while (end - i >= 2) {
             uint64_t x = keys[data[i]], y = keys[data[i + 1]], z = keys[data[i + 2]];
@@ -3892,10 +3892,11 @@ static inline RAGEL_FORCEINLINE int32_t ragel_plain_products(
                 b = ragel_product_pair(pr1, s1, col);
             }
             if (RAGEL_UNLIKELY(event | ((a | b) & 0x8000u))) break;
-            if (RAGEL_UNLIKELY(predicted != state)) {
-                mid = ac16[(state * stride) + (uint8_t)(x >> PAIR_AC)];
+            uint16_t actual = ac16[(state * stride) + (uint8_t)(x >> PAIR_AC)];
+            if (RAGEL_UNLIKELY(actual != mid)) {
+                mid = actual;
                 if (mid & 0x8000u) break;
-                next = ac16[((uint32_t)mid * stride) + (uint8_t)(y >> PAIR_AC)];
+                next = ac16[(uint32_t)mid * stride + (uint8_t)(y >> PAIR_AC)];
             }
             if (RAGEL_UNLIKELY((mid | next) & 0x8000u)) {
                 // Two outputs must both go through ordered dispatch.
