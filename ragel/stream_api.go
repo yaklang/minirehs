@@ -14,7 +14,9 @@ const (
 	MaxCallStack = 16
 
 	// MaxFlags is the number of compile-time Ragel FlagID bits tracked per scan.
-	MaxFlags  = 1024
+	MaxFlags = 1024
+	// Bounds checks use the word index so the compiler can prove
+	// that flag reads and writes stay within the array.
 	FlagWords = MaxFlags / 64
 
 	// MaxPendingFlags caps per-machine ExactTrimFlag and TrimSuffixFlag registrations.
@@ -1495,8 +1497,7 @@ func (c *ActionCtx) Machine() MachineID         { return c.tr.curMachine }
 func (c *ActionCtx) CallDepth() int             { return c.tr.callTop }
 
 func (c *ActionCtx) SetFlag(f FlagID) {
-	if int(f) < MaxFlags {
-		w := f >> 6
+	if w := f >> 6; w < FlagWords {
 		bit := uint64(1) << (f & 63)
 		c.tr.flags[w] |= bit
 		if (c.tr.ctx & CtxCodeFenceMask) == 0 {
@@ -1506,15 +1507,14 @@ func (c *ActionCtx) SetFlag(f FlagID) {
 	}
 }
 func (c *ActionCtx) ClearFlag(f FlagID) {
-	if int(f) < MaxFlags {
-		w := f >> 6
+	if w := f >> 6; w < FlagWords {
 		bit := uint64(1) << (f & 63)
 		c.tr.flags[w] &^= bit
 		c.tr.unfFlags[w] &^= bit
 	}
 }
 func (c *ActionCtx) HasFlag(f FlagID) bool {
-	if int(f) >= MaxFlags {
+	if f>>6 >= FlagWords {
 		return false
 	}
 	return (c.tr.flags[f>>6] & (uint64(1) << (f & 63))) != 0
@@ -1804,10 +1804,10 @@ func (sc *Scratch) trackPtr(tr TrackKind) *trackRuntime {
 }
 
 func (sc *Scratch) HasFlag(f FlagID) bool {
-	if int(f) >= MaxFlags {
+	w := f >> 6
+	if w >= FlagWords {
 		return false
 	}
-	w := f >> 6
 	matches := sc.rawTrack.flags[w]
 	if sc.Stats.HasDecoded && sc.decTrack.trackRuntime != nil {
 		matches |= sc.decTrack.flags[w]
@@ -1819,10 +1819,10 @@ func (sc *Scratch) HasFlag(f FlagID) bool {
 }
 
 func (sc *Scratch) HasUnfencedFlag(f FlagID) bool {
-	if int(f) >= MaxFlags {
+	w := f >> 6
+	if w >= FlagWords {
 		return false
 	}
-	w := f >> 6
 	matches := sc.rawTrack.unfFlags[w]
 	if sc.Stats.HasDecoded && sc.decTrack.trackRuntime != nil {
 		matches |= sc.decTrack.unfFlags[w]
@@ -1837,7 +1837,7 @@ func (sc *Scratch) HasUnfencedFlag(f FlagID) bool {
 // TrackHasAnyFlag. Repeated and out-of-range IDs have no additional effect.
 func BuildFlagMask(flags ...FlagID) (mask [FlagWords]uint64) {
 	for _, f := range flags {
-		if f < MaxFlags {
+		if f>>6 < FlagWords {
 			mask[f>>6] |= uint64(1) << (f & 63)
 		}
 	}
@@ -1864,7 +1864,7 @@ func (sc *Scratch) TrackHasAnyFlag(tr TrackKind, mask *[FlagWords]uint64) bool {
 }
 
 func (sc *Scratch) TrackHasFlag(tr TrackKind, f FlagID) bool {
-	if int(f) >= MaxFlags {
+	if f>>6 >= FlagWords {
 		return false
 	}
 	t := sc.trackPtr(tr)
@@ -1875,7 +1875,7 @@ func (sc *Scratch) TrackHasFlag(tr TrackKind, f FlagID) bool {
 }
 
 func (sc *Scratch) TrackHasUnfencedFlag(tr TrackKind, f FlagID) bool {
-	if int(f) >= MaxFlags {
+	if f>>6 >= FlagWords {
 		return false
 	}
 	t := sc.trackPtr(tr)

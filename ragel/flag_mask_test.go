@@ -2,6 +2,31 @@ package ragel
 
 import "testing"
 
+func TestFlagWordBounds(t *testing.T) {
+	var sc Scratch
+	c := ActionCtx{tr: &sc.rawTrack}
+	for i := 0; i <= int(^FlagID(0)); i++ {
+		f := FlagID(i)
+		c.SetFlag(f)
+		valid := i < MaxFlags
+		if c.HasFlag(f) != valid || sc.HasFlag(f) != valid || sc.HasUnfencedFlag(f) != valid ||
+			sc.TrackHasFlag(TrackRaw, f) != valid || sc.TrackHasUnfencedFlag(TrackRaw, f) != valid {
+			t.Fatalf("set flag %d", i)
+		}
+		c.ClearFlag(f)
+		if c.HasFlag(f) || sc.HasFlag(f) || sc.HasUnfencedFlag(f) {
+			t.Fatalf("clear flag %d", i)
+		}
+	}
+	c.SetFlag(0)
+	c.SetFlag(MaxFlags - 1)
+	c.ClearFlag(MaxFlags)
+	c.ClearFlag(^FlagID(0))
+	if !c.HasFlag(0) || !c.HasFlag(MaxFlags-1) {
+		t.Fatal("out-of-range ID wrapped onto a live flag")
+	}
+}
+
 func TestTrackHasAnyFlag(t *testing.T) {
 	var sc Scratch
 	sc.decTrack.trackRuntime = new(trackRuntime)

@@ -650,7 +650,7 @@ func evalGuards(guards []guardSpec, tr *trackRuntime, trackKind TrackKind, buf [
 			}
 		case guardFlagClear:
 			f := FlagID(g.argReg)
-			if int(f) < MaxFlags && (tr.flags[f>>6]&(uint64(1)<<(f&63))) != 0 {
+			if f>>6 < FlagWords && (tr.flags[f>>6]&(uint64(1)<<(f&63))) != 0 {
 				return false
 			}
 		case guardChainUnfencedHit:
@@ -789,8 +789,7 @@ func (p *Program) applyBindingEffects(tr *trackRuntime, b *patBinding, mFrom, mT
 
 	// 2. Compiled FlagIDs & SlotIDs
 	for _, f := range b.flags {
-		if int(f) < MaxFlags {
-			w := f >> 6
+		if w := f >> 6; w < FlagWords {
 			bit := uint64(1) << (f & 63)
 			tr.flags[w] |= bit
 			if !isFenced {
@@ -1097,8 +1096,7 @@ func (p *Program) fireTrieOutputs(
 		}
 		if ent.hasFlag {
 			f := ent.flag
-			if int(f) < MaxFlags {
-				w := f >> 6
+			if w := f >> 6; w < FlagWords {
 				bit := uint64(1) << (f & 63)
 				tr.flags[w] |= bit
 				if !isFenced {
@@ -1991,8 +1989,7 @@ func (p *Program) finalizeTrackEOF(sc *Scratch, tr *trackRuntime, trackKind Trac
 					idx := w*64 + bit
 					if idx < len(cm.exactFlagMap) {
 						f := cm.exactFlagMap[idx]
-						if int(f) < MaxFlags {
-							fw := f >> 6
+						if fw := f >> 6; fw < FlagWords {
 							tr.flags[fw] |= uint64(1) << (f & 63)
 							tr.dirtyFlagWords |= uint32(1) << fw
 						}
@@ -2006,8 +2003,7 @@ func (p *Program) finalizeTrackEOF(sc *Scratch, tr *trackRuntime, trackKind Trac
 					idx := w*64 + bit
 					if idx < len(cm.exactFlagMap) {
 						f := cm.exactFlagMap[idx]
-						if int(f) < MaxFlags {
-							fw := f >> 6
+						if fw := f >> 6; fw < FlagWords {
 							tr.unfFlags[fw] |= uint64(1) << (f & 63)
 							tr.dirtyFlagWords |= uint32(1) << fw
 						}
@@ -2021,8 +2017,7 @@ func (p *Program) finalizeTrackEOF(sc *Scratch, tr *trackRuntime, trackKind Trac
 					idx := w*64 + bit
 					if idx < len(cm.suffixFlagMap) {
 						f := cm.suffixFlagMap[idx]
-						if int(f) < MaxFlags {
-							fw := f >> 6
+						if fw := f >> 6; fw < FlagWords {
 							tr.flags[fw] |= uint64(1) << (f & 63)
 							tr.dirtyFlagWords |= uint32(1) << fw
 						}
@@ -2036,8 +2031,7 @@ func (p *Program) finalizeTrackEOF(sc *Scratch, tr *trackRuntime, trackKind Trac
 					idx := w*64 + bit
 					if idx < len(cm.suffixFlagMap) {
 						f := cm.suffixFlagMap[idx]
-						if int(f) < MaxFlags {
-							fw := f >> 6
+						if fw := f >> 6; fw < FlagWords {
 							tr.unfFlags[fw] |= uint64(1) << (f & 63)
 							tr.dirtyFlagWords |= uint32(1) << fw
 						}
