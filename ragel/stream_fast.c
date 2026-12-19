@@ -1068,6 +1068,23 @@ static inline void ragel_copy_runner_compact(ragel_c_runner *dst, const ragel_c_
     }
 }
 
+// Starts are evidence, not inputs to a consuming transition. Compare only
+// the live words of the same program. Never merge or reorder the starts.
+static inline int ragel_runners_equal(
+    const ragel_c_runner *runners, int count, uint16_t g_idx, int nw, const uint64_t *state
+) {
+    for (int i = 0; i < count; ++i) {
+        const ragel_c_runner *r = &runners[i];
+        if (r->g_idx != g_idx || r->nword != nw) return 0;
+        if (nw == 2) {
+            if (r->state[0] != state[0] || r->state[1] != state[1]) return 0;
+        } else if (memcmp(r->state, state, (size_t)nw * sizeof(uint64_t))) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 // Run after all other speculative checks. Keep the original states on
 // a yield and replace them only when this entire byte can be committed.
 // The temporary bank never survives a call or occupies a dormant lane.
@@ -1216,6 +1233,14 @@ static RAGEL_NOINLINE int ragel_advance_runners(
         }
 
         if (alive && !accepted) {
+            // If even the first runner already equals its successor, all
+            // identical runners survive this byte in place, without events.
+            if (ri == 0 && num_runners > 1 && !gp->has_zw &&
+                ragel_runners_equal(runners, num_runners, g_idx, nw, next)) {
+                out->next_count = num_runners;
+                out->acc_count = 0;
+                return 0;
+            }
             ragel_c_runner *dst = &next_runners[write_idx++];
             dst->g_idx = g_idx;
             dst->nword = (uint8_t)nw;
@@ -3803,8 +3828,9 @@ static inline int ragel_b64_whole(ragel_c_scan_state *st, uint8_t in_fence) {
 }
 #endif
 
-// Fast register-resident stepper when 1 pure <=4-word Glushkov runner is live (e.g. HTTP query params):
-static RAGEL_NOINLINE int32_t ragel_plain_runner1_prefix(
+// Advance one distinct state in registers. Stop before any acceptance or
+// new start so the normal stepper can report every origin individually.
+static RAGEL_NOINLINE int32_t ragel_plain_runner_prefix(
     const ragel_c_prog *restrict p, const uint8_t *restrict data, int32_t pos, int32_t end,
     int32_t *restrict ac, uint64_t active_prod, uint8_t any_sol,
     ragel_c_scan_state *restrict st, ragel_c_sd_state *restrict sd, int decode
@@ -3814,6 +3840,8 @@ static RAGEL_NOINLINE int32_t ragel_plain_runner1_prefix(
     const ragel_c_glushkov *restrict gp = &p->glushkovs[rp->g_idx];
     const int nw = (int)gp->nword;
     if (nw < 1 || nw > 4 || gp->has_zw || !p->ac_trans16 || active_prod > 3) return pos;
+    if (st->num_runners > 1 &&
+        !ragel_runners_equal(rp + 1, st->num_runners - 1, rp->g_idx, nw, rp->state)) return pos;
 
     uint64_t r0 = rp->state[0];
     uint64_t r1 = nw > 1 ? rp->state[1] : 0;
@@ -3915,6 +3943,8 @@ static RAGEL_NOINLINE int32_t ragel_plain_runner1_prefix(
             if (nw > 1) rp->state[1] = r1;
             if (nw > 2) rp->state[2] = r2;
             if (nw > 3) rp->state[3] = r3;
+            for (int r = 1; r < st->num_runners; ++r)
+                memcpy(rp[r].state, rp->state, (size_t)nw * sizeof(uint64_t));
         }
         if (decode) {
             if (seen & BYTE_SPACE) sd->seen_space = 1;
@@ -4493,7 +4523,7 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
         // second byte of a pair. Only committed spans feed block stats.
         if ((block_stats || (mode == STREAM_TRACK && (active_prod || active_dfa || st->num_runners))) &&
             !soi_starter && active_prod <= 7 && (active_dfa & (active_dfa - 1ULL)) == 0 &&
-            !trie_live && st->num_runners <= 1 && !st->has_pending_trim &&
+            !trie_live && !st->has_pending_trim &&
             scan_limit - i >= 8) {
             int decode = enable_dec && i < dec_limit;
             int32_t end = scan_limit < n - 1 ? scan_limit : n - 1;
@@ -4507,8 +4537,9 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
                 }
             } else if (end - i >= 8) {
                 int32_t old_i = i;
-                if (RAGEL_UNLIKELY(st->num_runners == 1) && active_dfa == 0) {
-                    int32_t radv = ragel_plain_runner1_prefix(
+                if (RAGEL_UNLIKELY(st->num_runners != 0) && !active_dfa &&
+                    (st->num_runners == 1 || runners[0].g_idx == runners[1].g_idx)) {
+                    int32_t radv = ragel_plain_runner_prefix(
                         prog, data, i, end, &ac_state, active_prod, any_sol,
                         st, sd, decode
                     );

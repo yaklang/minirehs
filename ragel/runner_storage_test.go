@@ -2,6 +2,7 @@ package ragel
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -26,6 +27,64 @@ func TestRunnerStorageLimits(t *testing.T) {
 	spawnGlushkovRunner(&tr, 131, 1, 140, [8]uint64{2})
 	if tr.runners[0].gIdx != 131 || len(tr.runners) != 128 {
 		t.Fatal("full bank replacement changed")
+	}
+}
+
+// An unbounded loop can converge from several starts. A bounded repeat
+// may occupy different positions even when all starts use the same rule.
+func TestOverlappingRunnerEvidence(t *testing.T) {
+	type hit struct{ start, end, rawStart, rawEnd int }
+	for _, repeat := range []string{"*", "{76,80}"} {
+		b := NewBuilder()
+		var got [3][]hit
+		b.OnMatch(b.Re("mark[a-z: ]"+repeat+"!q{66}#", 0), func(c *ActionCtx) {
+			k := c.Track()
+			got[k] = append(got[k], hit{c.MatchStart(), c.MatchEnd(), c.RawStart(), c.RawEnd()})
+		})
+		p, err := b.Compile()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer p.Close()
+		if len(p.machines) != 1 || len(p.machines[0].glushkovs) != 1 || p.machines[0].glushkovs[0].nword < 2 {
+			t.Fatal("expected a multi-word runner")
+		}
+		var roles [256]uint8
+		opts := StreamOptions{RoleLUT: &roles, CollectMorphology: true, EnableSketch12: true, EnableInlineDecode: true}
+		for _, prog := range []*Program{p, p.PureGoView()} {
+			sc, err := prog.NewScratch()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer sc.Close()
+			for _, n := range []int{64, 70, 76, 96, 65} {
+				prefix := strings.Repeat("mark: ", 3) + strings.Repeat("a", n)
+				for _, bang := range []string{"!", "%21"} {
+					for _, count := range []int{66, 65} {
+						got = [3][]hit{}
+						text := prefix + bang + strings.Repeat("q", count) + "#"
+						if _, err := prog.ScanStream([]byte(text), 0, opts, sc); err != nil {
+							t.Fatal(err)
+						}
+						var want [3][]hit
+						k := TrackRaw
+						if bang == "%21" {
+							k = TrackDecoded
+						}
+						for _, start := range []int{0, 6, 12} {
+							if count == 66 && (repeat == "*" || len(prefix)-start-4 >= 76 && len(prefix)-start-4 <= 80) {
+								want[k] = append(want[k], hit{start, len(text) - len(bang) + 1, start, len(text)})
+							}
+						}
+						for track := range want {
+							if !slices.Equal(got[track], want[track]) {
+								t.Fatalf("repeat %s n=%d %s q=%d track %d: got %v, want %v", repeat, n, bang, count, track, got[track], want[track])
+							}
+						}
+					}
+				}
+			}
+		}
 	}
 }
 

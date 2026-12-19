@@ -51,6 +51,20 @@ type glushkovRunner struct {
 	state [8]uint64
 }
 
+// Starts can differ even when each runner is at the same fixed point.
+// Compare the first two words inline for common short programs.
+func sameRunnerState(runners []glushkovRunner, next *glushkovRunner) bool {
+	for i := range runners {
+		old := &runners[i]
+		if old.gIdx != next.gIdx || old.nword != next.nword ||
+			old.state[0] != next.state[0] || old.state[1] != next.state[1] ||
+			next.nword > 2 && old.state != next.state {
+			return false
+		}
+	}
+	return true
+}
+
 type trackFixed struct {
 	flags              [FlagWords]uint64
 	unfFlags           [FlagWords]uint64
@@ -1813,6 +1827,12 @@ func (p *Program) stepTrackByteSlow(
 				}
 
 				if alive && !accepted {
+					// Include the first runner in the comparison. None may
+					// move or fire, and all original spans remain live.
+					if ri == 0 && nRun > 1 && !gp.hasZW && sameRunnerState(tr.runners, &r) {
+						writeIdx = nRun
+						break
+					}
 					tr.runners[writeIdx] = r
 					writeIdx++
 				}
