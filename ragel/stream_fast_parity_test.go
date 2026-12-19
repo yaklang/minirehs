@@ -118,6 +118,16 @@ func TestDecoderAndProductParity(t *testing.T) {
 			check("fork-step", []byte("%20"+strings.Repeat("a", n)+suffix+"resume%2Ftail"))
 		}
 	}
+	// Move a queued escape or tag through every position of a literal
+	// group. Start after the first live drain and continue across the
+	// next compaction with unequal source widths and a late callback.
+	for pad := 0; pad < 4; pad++ {
+		for _, mid := range []string{"%2526amp%253B", "%3Cxy%5Cz%3E", "%2541", "%30x2e0x2e"} {
+			text := "%20" + strings.Repeat("a", 1335+pad) + mid +
+				strings.Repeat("b%43雪", 400) + "resume%2521"
+			check(fmt.Sprintf("literal-group-%d-%s", pad, mid), []byte(text))
+		}
+	}
 	// A close queued in an earlier layer cannot see a later comment.
 	// Straddle the combined two-stage lookahead, also across a Go action.
 	for _, closeToken := range []string{"%2a%2f", "%252a%252f"} {

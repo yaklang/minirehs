@@ -1542,6 +1542,23 @@ static void sd_drain_q1(
     sd_counters cnt = sd_load_counters(sd);
     while (sd->q1_tail - sd->q1_head > min_keep) {
         int32_t h = sd->q1_head;
+        // Ordinary queued bytes cannot begin a substitution or start
+        // a tag. Keep the source interval of every byte, including
+        // repeated endpoints after a multi-byte emission.
+        if (sd->s1_tag_age < 0 && sd->q1_tail - min_keep - h >= 4 &&
+            sd->stage_cap - 4 - sd->q2_tail >= 4) {
+            const uint8_t *src = q.q1_data + h;
+            if (!(ragel_sd_lead[src[0]] | ragel_sd_lead[src[1]] | ragel_sd_lead[src[2]] | ragel_sd_lead[src[3]])) {
+                int32_t dst = sd->q2_tail;
+                for (int j = 0; j < 4; j++) q.q2_data[dst + j] = sd_lower(src[j]);
+                memcpy(q.q2_rf + dst, q.q1_rf + h, 4 * sizeof(int32_t));
+                memcpy(q.q2_rt + dst, q.q1_rt + h, 4 * sizeof(int32_t));
+                sd->q1_head = h + 4;
+                sd->q2_tail = dst + 4;
+                sd->s1_css_hex_run = 0;
+                continue;
+            }
+        }
         if (sd_queued_literal(q.q1_data, h, sd->q1_tail) && sd->q2_tail < sd->stage_cap - 4) {
             sd_forward_plain(sd, q);
             continue;
