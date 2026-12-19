@@ -178,6 +178,11 @@ func TestRawPrefixNonASCIIStarts(t *testing.T) {
 // A flag-only scan must still wake longer matches, check exact case and
 // honor both lookaround and neighboring lanes' boundaries.
 func TestRawFlagsBatch(t *testing.T) {
+	t.Run("single", func(t *testing.T) { compareRawFlagsBatch(t, false) })
+	t.Run("pairs", func(t *testing.T) { compareRawFlagsBatch(t, true) })
+}
+
+func compareRawFlagsBatch(t *testing.T, pairs bool) {
 	b := NewBuilder()
 	exact, suffix, guarded, runner := b.Flag("exact"), b.Flag("suffix"), b.Flag("guarded"), b.Flag("runner")
 	b.RuleFlag(exact, b.Lit("Case"))
@@ -186,6 +191,13 @@ func TestRawFlagsBatch(t *testing.T) {
 	})
 	b.RuleFlag(guarded, b.GuardNextInSet(BuildByteSetMask(":"), b.LitI("note")))
 	b.RuleFlag(runner, b.Re("item[0-9]+end", 0))
+	if pairs {
+		// Extend the alphabet and prefix depth to reach the compiled
+		// pair path. Retain the same live runner and guarded matches.
+		for i := 'a'; i <= 'z'; i++ {
+			b.RuleFlag(exact, b.Lit(string(i)+"-section-0123456789"))
+		}
+	}
 	p, err := b.Compile()
 	if err != nil {
 		t.Fatal(err)
@@ -193,6 +205,9 @@ func TestRawFlagsBatch(t *testing.T) {
 	defer p.Close()
 	if len(p.machines[0].glushkovs) == 0 || p.rawPairs == nil || p.rawPairs.flagStop == nil {
 		t.Fatal("expected a runner and the raw flag plan")
+	}
+	if (p.rawPairs.flags != nil) != pairs {
+		t.Fatalf("unexpected pair plan for %d states, stride %d", p.machines[0].ac.numStates, p.machines[0].ac.stride)
 	}
 	sc, err := p.NewScratch()
 	if err != nil {
@@ -240,6 +255,7 @@ func TestRawFlagsBatch(t *testing.T) {
 		t.Fatal("missing or crossed match")
 	}
 	compare([][]byte{nil, {}, nil, []byte("plain"), nil})
+	compare([][]byte{[]byte("a-section-0123456789"), []byte("z-section-0123456789item3end"), []byte("note:item4end")})
 	compare([][]byte{nil, nil})
 	rng := rand.New(rand.NewSource(467))
 	for i := 0; i < 240; i++ {
@@ -302,5 +318,53 @@ func TestRawFlagsRequireIndependentActions(t *testing.T) {
 				t.Fatal("unsafe flag specialization")
 			}
 		})
+	}
+}
+
+// The default destination depends on both bytes. Even a pair that has
+// no outputs from the root may finish a longer match from another row.
+func TestRawFlagPairTransitions(t *testing.T) {
+	const n, stride = 137, 64
+	a := acDFA{numStates: n, stride: stride, trans16: make([]uint16, n*stride)}
+	for i := 0; i < n; i++ {
+		for j := 0; j < stride; j++ {
+			a.trans16[i*stride+j] = uint16(j)
+		}
+	}
+	// Test outputs on either step, silent divergence, convergence after
+	// the first transition, and aliases among the rejection bits.
+	for i := 1; i < n; i++ {
+		at := i*stride + i%stride
+		a.trans16[at] = uint16((i + 1) % n)
+		if i%4 == 1 {
+			a.trans16[at] |= 0x8000
+		}
+	}
+	q := newRawFlagPairs(&a)
+	if q == nil {
+		t.Fatal("no pair plan")
+	}
+	silent, converged := 0, 0
+	for from := 0; from < n; from++ {
+		for x := 0; x < stride; x++ {
+			mid := a.trans16[from*stride+x]
+			for y := 0; y < stride; y++ {
+				e := q.entry[x<<6|y]
+				if q.stop[from]&(1<<((e>>16)&63)) != 0 {
+					continue
+				}
+				end := a.trans16[int(mid&0x7fff)*stride+y]
+				if mid >= 0x8000 || end >= 0x8000 || end != uint16(e) {
+					t.Fatalf("row %d pair %d,%d actual %04x %04x compiled %04x", from, x, y, mid, end, uint16(e))
+				}
+				silent++
+				if mid != a.trans16[x] {
+					converged++
+				}
+			}
+		}
+	}
+	if silent == 0 || converged == 0 {
+		t.Fatalf("no usable shortcuts (%d, %d)", silent, converged)
 	}
 }

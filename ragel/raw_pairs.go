@@ -6,6 +6,7 @@ package ragel
 // classes instead of raw bytes. Collisions can only add dispatches.
 type rawPairs struct {
 	flagStop *[256]uint64
+	flags    *rawFlagPairs
 	root     [256]uint16
 	mask     [256]uint64
 	bit      [256]uint64
@@ -72,6 +73,50 @@ func (p *Program) compileRawFlags() *[256]uint64 {
 	return &stop
 }
 
+// Each entry carries a default successor (low 16 bits) and a bit in
+// stop (high 16 bits). A clear bit proves that *both* transitions from
+// the incoming row are silent and finish at the default successor.
+type rawFlagPairs struct {
+	entry [64 * 64]uint32
+	stop  []uint64
+}
+
+func newRawFlagPairs(a *acDFA) *rawFlagPairs {
+	n, stride := a.numStates, a.stride
+	// Keep the small-program path cheap. Limit extra storage to a
+	// 16 KiB table plus 32 KiB of masks and bound compilation work.
+	if stride < 1 || stride > 64 || n > 4096 || n*stride < 8192 || n*stride*stride > 1<<22 {
+		return nil
+	}
+	p := &rawFlagPairs{stop: make([]uint64, n)}
+	t := a.trans16
+	for x := 0; x < stride; x++ {
+		root := int(t[x]&0x7fff) * stride
+		for y := 0; y < stride; y++ {
+			next := t[root+y] & 0x7fff
+			// Bit zero means no exceptions. Group common prefix rows
+			// by the first exception and fold later ones by byte pair.
+			// Aliases only cause extra single-byte dispatches.
+			var bit uint32
+			for from := 0; from < n; from++ {
+				mid := t[from*stride+x]
+				if mid < 0x8000 && t[int(mid)*stride+y] == next {
+					continue
+				}
+				if bit == 0 {
+					bit = uint32(from + 1)
+					if bit > 31 {
+						bit = 32 + uint32((x*11+y)&31)
+					}
+				}
+				p.stop[from] |= uint64(1) << bit
+			}
+			p.entry[x<<6|y] = bit<<16 | uint32(next)
+		}
+	}
+	return p
+}
+
 // ScanRawFlags scans one batch of up to eight independent raw inputs
 // with zero initial context. A nil input is an absent lane. Other lanes
 // (including empty slices) count as submitted regions. On success, dst
@@ -129,6 +174,7 @@ func (p *Program) scanRawFlags(data []byte, sc *Scratch) {
 	trans, stride, stop := a.trans16, a.stride, pairs.flagStop
 	tr.trackKind = TrackRaw
 	tr.reset(0, 0, 0, p, 0)
+	fp := pairs.flags
 	state := 0
 	for i := 0; i < len(data); i++ {
 		if len(tr.runners) != 0 {
@@ -136,6 +182,22 @@ func (p *Program) scanRawFlags(data []byte, sc *Scratch) {
 			p.stepTrackByteSlow(sc, tr, TrackRaw, data, data, i, 0)
 			state = tr.acState
 			continue
+		}
+		if fp != nil {
+			for end := len(data) - 2; i <= end; {
+				k := int(a.alphaMap[data[i]])<<6 | int(a.alphaMap[data[i+1]])
+				e := fp.entry[k&4095]
+				if fp.stop[state]>>((e>>16)&63)&1 != 0 {
+					break
+				}
+				state = int(uint16(e))
+				i += 2
+			}
+			// On an exception, dispatch the first byte normally. It
+			// can change state or wake a runner before the second byte.
+			if i == len(data) {
+				break
+			}
 		}
 		b := data[i]
 		next := trans[state*stride+int(a.alphaMap[b])]
@@ -151,7 +213,7 @@ func (p *Program) scanRawFlags(data []byte, sc *Scratch) {
 		}
 		// Only a root-equivalent state can use the pair proof. An output
 		// may have woken a runner, which needs every successive byte.
-		if uint16(state) == pairs.root[b] {
+		if fp == nil && uint16(state) == pairs.root[b] {
 			for i+1 < len(data) && stop[b]&(uint64(1)<<(a.alphaMap[data[i+1]]&63)) == 0 {
 				i++
 				b = data[i]
