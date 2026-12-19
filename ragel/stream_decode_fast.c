@@ -1167,6 +1167,41 @@ static inline void sd_put_endpoint(int32_t *table, int32_t limit, int32_t stride
     else *word = (int32_t)((uint32_t)*word | (delta << (8 * (j & 3))));
 }
 
+// Endpoints are nondecreasing. When a complete group fits the byte
+// delta format, the final delta proves all 16 fit without spilling.
+static inline void sd_endpoint_group(int32_t *dst, const int32_t *src) {
+    dst[0] = src[0];
+    uint8_t delta[16];
+    for (int j = 0; j < 16; ++j)
+        delta[j] = (uint8_t)(src[j] - src[0]);
+    for (int j = 0; j < 4; ++j) {
+        const uint8_t *v = delta + 4 * j;
+        dst[1 + j] = (int32_t)(v[0] | (v[1] << 8) | (v[2] << 16) | ((uint32_t)v[3] << 24));
+    }
+}
+
+// Called only for compact storage. Keep the scalar path for bitmap
+// pages, partial groups and both halves of a potential spill.
+static inline void sd_put_ranges(int32_t *from, int32_t *to, int32_t limit, int32_t stride,
+                                 int32_t start, int32_t n, const int32_t *rf, const int32_t *rt) {
+    int32_t i = 0;
+    while (i < n) {
+        int32_t pos = start + i;
+        if (!(pos & 15) && n - i >= 16 && stride >= limit / 4 &&
+            (uint32_t)rf[i + 15] - (uint32_t)rf[i] < 256 &&
+            (uint32_t)rt[i + 15] - (uint32_t)rt[i] < 256) {
+            int32_t block = 5 * (pos >> 4);
+            sd_endpoint_group(from + block, rf + i);
+            sd_endpoint_group(to + block, rt + i);
+            i += 16;
+        } else {
+            sd_put_endpoint(from, limit, stride, pos, rf[i]);
+            sd_put_endpoint(to, limit, stride, pos, rt[i]);
+            i++;
+        }
+    }
+}
+
 static inline void sd_push_norm_byte(
     ragel_c_sd_state *sd, uint8_t b, int32_t rf, int32_t rt,
     uint8_t *norm_buf, int32_t *norm_raw_from, int32_t *norm_raw_to
@@ -1275,10 +1310,7 @@ static inline void sd_emit_literals(ragel_c_sd_state *sd, ragel_sd_buffers q, in
         memcpy(from + start, q.q2_rf + h, (size_t)(j - h) * sizeof(*from));
         memcpy(to + start, q.q2_rt + h, (size_t)(j - h) * sizeof(*to));
     } else {
-        for (int32_t i = h; i < j; i++) {
-            sd_put_endpoint(from, sd->norm_cap, sd->norm_stride, start + (i - h), q.q2_rf[i]);
-            sd_put_endpoint(to, sd->norm_cap, sd->norm_stride, start + (i - h), q.q2_rt[i]);
-        }
+        sd_put_ranges(from, to, sd->norm_cap, sd->norm_stride, start, j - h, q.q2_rf + h, q.q2_rt + h);
     }
     sd->q2_head = j;
     sd->s2_tag_age = age;
