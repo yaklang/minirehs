@@ -211,19 +211,26 @@ func computeWin24Entropy(seg []byte) float64 {
 
 func computeWin24EntropyBuf(seg []byte, f *[256]uint8) float64 {
 	_ = seg[23]
-	var touched [24]byte
+	// Count both bytes before compacting first occurrences in input order.
+	// Read f[y] after updating f[x] in case x == y. Previous counts are
+	// 0..23, so only zero underflows. nt never exceeds 24, making the
+	// 5-bit indices bounds-check free without changing their values.
+	var touched [32]byte
 	nt := 0
-	for j := 0; j < 24; j++ {
-		b := seg[j]
-		// nt <= j. Counts before the increment are in [0,23], so
-		// only a first occurrence underflows and sets the high bit.
-		touched[nt] = b
-		nt += int((f[b] - 1) >> 7)
-		f[b]++
+	for j := 0; j < 24; j += 2 {
+		x, y := seg[j], seg[j+1]
+		ax := f[x]
+		f[x] = ax + 1
+		ay := f[y]
+		f[y] = ay + 1
+		touched[nt&31] = x
+		nt += int((ax - 1) >> 7)
+		touched[nt&31] = y
+		nt += int((ay - 1) >> 7)
 	}
 	var sum float64
 	for k := 0; k < nt; k++ {
-		b := touched[k]
+		b := touched[k&31]
 		c := f[b]
 		f[b] = 0
 		sum += winEntropyCLog2CLUT[c] // 1 * log2(1) == 0
