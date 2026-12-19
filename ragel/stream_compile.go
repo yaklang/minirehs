@@ -2028,6 +2028,70 @@ func (a *acDFA) compileACBoundary(items []acItem) {
 	}
 }
 
+// The trie is sparse until the final failure rows are known. Keep siblings
+// ordered by class so breadth-first row IDs do not depend on insertion order.
+type acBuildNode struct {
+	first, sibling int
+	class          byte
+	outs           []acOutEntry
+}
+
+func acBuildTrie(items []acItem, classes *[256]byte, estimate int) []acBuildNode {
+	nodes := make([]acBuildNode, 1, estimate)
+	for _, it := range items {
+		u := 0
+		for _, b := range it.keyBytes {
+			c := classes[b]
+			link := &nodes[u].first
+			for *link != 0 && nodes[*link].class < c {
+				link = &nodes[*link].sibling
+			}
+			if *link != 0 && nodes[*link].class == c {
+				u = *link
+				continue
+			}
+			u = len(nodes)
+			next := *link
+			*link = u // Assign before append can move the slice.
+			nodes = append(nodes, acBuildNode{class: c, sibling: next})
+		}
+		nodes[u].outs = append(nodes[u].outs, it.entry)
+	}
+	return nodes
+}
+
+// Fill each final row once. A child's failure state is the transition it
+// overrides in the parent's inherited row. All states at smaller depths
+// already have their complete output lists, including suffix matches.
+func acFillRows[T uint16 | uint32](nodes []acBuildNode, table []T, width, classes int, emit T) []int {
+	order := make([]int, len(nodes))
+	failure := make([]int, len(nodes))
+	next := 1
+	for id, u := range order {
+		row := table[id*width : (id+1)*width]
+		if id != 0 {
+			base := failure[id] * width
+			copy(row, table[base:base+width])
+		} else if len(nodes[0].outs) != 0 {
+			for c := 0; c < classes; c++ {
+				row[c] = emit
+			}
+		}
+		for v := nodes[u].first; v != 0; v = nodes[v].sibling {
+			c := nodes[v].class
+			f := int(row[c] &^ emit)
+			order[next], failure[next] = v, f
+			nodes[v].outs = append(nodes[v].outs, nodes[order[f]].outs...)
+			row[c] = T(next)
+			if len(nodes[v].outs) > 0 {
+				row[c] |= emit
+			}
+			next++
+		}
+	}
+	return order
+}
+
 func buildACDFA(items []acItem, contiguous bool) acDFA {
 	var dfa acDFA
 	if len(items) == 0 {
@@ -2070,82 +2134,8 @@ func buildACDFA(items []acItem, contiguous bool) acDFA {
 	dfa.alphaShift = shift
 	stride := 1 << shift
 
-	// Build trie directly inside flat state-major transition arena (zero per-node map allocs!)
-	estNodes := totalKeyBytes/2 + 16
-	if estNodes < 64 {
-		estNodes = 64
-	}
-	flatTrans := make([]int, stride, estNodes*stride)
-	nodeOuts := make([][]acOutEntry, 1, estNodes)
-	zeroRow := make([]int, stride)
-	numStates := 1
-	for _, it := range items {
-		cur := 0
-		for _, b := range it.keyBytes {
-			idx := (cur << shift) | int(dfa.alphaMap[b])
-			nxt := flatTrans[idx]
-			if nxt == 0 {
-				nxt = numStates
-				numStates++
-				flatTrans = append(flatTrans, zeroRow...)
-				nodeOuts = append(nodeOuts, nil)
-				flatTrans[idx] = nxt
-			}
-			cur = nxt
-		}
-		nodeOuts[cur] = append(nodeOuts[cur], it.entry)
-	}
-
-	// Build failure links & full DFA transitions in a single flat-slice BFS pass
-	fail := make([]int, numStates)
-	q := make([]int, 0, numStates)
-	for c := 1; c < numClasses; c++ {
-		if ch := flatTrans[c]; ch != 0 {
-			fail[ch] = 0
-			q = append(q, ch)
-		}
-	}
-	for head := 0; head < len(q); head++ {
-		u := q[head]
-		f := fail[u]
-		if len(nodeOuts[f]) > 0 {
-			nodeOuts[u] = append(nodeOuts[u], nodeOuts[f]...)
-		}
-		uBase := u << shift
-		fBase := f << shift
-		for c := 1; c < numClasses; c++ {
-			if ch := flatTrans[uBase+c]; ch != 0 {
-				fail[ch] = flatTrans[fBase+c]
-				q = append(q, ch)
-			} else {
-				flatTrans[uBase+c] = flatTrans[fBase+c]
-			}
-		}
-	}
-
-	// Put shallow states first so the bounded two-byte table covers
-	// the most common prefixes regardless of rule insertion order.
-	oldToNew := make([]int, numStates)
-	newToOld := make([]int, numStates)
-	if len(q)+1 == numStates {
-		for idx, oldSt := range q {
-			newSt := idx + 1
-			oldToNew[oldSt] = newSt
-			newToOld[newSt] = oldSt
-		}
-	} else {
-		for st := 0; st < numStates; st++ {
-			oldToNew[st] = st
-			newToOld[st] = st
-		}
-	}
-
-	// Each used class labels a trie edge to a distinct non-root state.
-	// Failure transitions preserve the last class of every non-root
-	// destination, so no two of these columns can be identical. Unused
-	// bytes and case variants already share classes in alphaMap above.
-
-	// Sort each BFS-ordered state's output list canonically:
+	nodes := acBuildTrie(items, &dfa.alphaMap, max(64, totalKeyBytes/2+16))
+	numStates := len(nodes)
 	dfa.numStates = numStates
 	rows := numStates
 	if contiguous && numStates < 32767 {
@@ -2163,10 +2153,21 @@ func buildACDFA(items []acItem, contiguous bool) acDFA {
 			rows = min(rows+len(it.keyBytes)-1, numStates+acExtraRows, 32767)
 		}
 	}
+	var newToOld []int
+	if numStates <= 32767 {
+		dfa.trans16 = make([]uint16, numStates*stride, rows*stride)
+		newToOld = acFillRows(nodes, dfa.trans16, stride, numClasses, 0x8000)
+	} else {
+		dfa.use32 = true
+		dfa.trans32 = make([]uint32, numStates*stride)
+		newToOld = acFillRows(nodes, dfa.trans32, stride, numClasses, 0x80000000)
+	}
+
+	// Sort after propagating suffix outputs, preserving the original tie order.
 	dfa.outStart = make([]uint32, numStates, rows)
 	dfa.outEnd = make([]uint32, numStates, rows)
 	for newSt := 0; newSt < numStates; newSt++ {
-		outs := nodeOuts[newToOld[newSt]]
+		outs := nodes[newToOld[newSt]].outs
 		if len(outs) > 1 {
 			sort.Slice(outs, func(i, j int) bool {
 				if outs[i].isGlushkov != outs[j].isGlushkov {
@@ -2186,39 +2187,8 @@ func buildACDFA(items []acItem, contiguous bool) acDFA {
 		dfa.outEnd[newSt] = uint32(len(dfa.outFlat))
 	}
 
-	if numStates <= 32767 {
-		dfa.use32 = false
-		dfa.trans16 = make([]uint16, numStates*stride, rows*stride)
-		for newSt := 0; newSt < numStates; newSt++ {
-			oldBase := newToOld[newSt] << shift
-			newBase := newSt << shift
-			for c := 0; c < numClasses; c++ {
-				dst := oldToNew[flatTrans[oldBase|c]]
-				v := uint16(dst)
-				if dfa.outEnd[dst] > dfa.outStart[dst] {
-					v |= 0x8000
-				}
-				dfa.trans16[newBase|c] = v
-			}
-		}
-		if rows > numStates {
-			dfa.compileACBoundary(items)
-		}
-	} else {
-		dfa.use32 = true
-		dfa.trans32 = make([]uint32, numStates*stride)
-		for newSt := 0; newSt < numStates; newSt++ {
-			oldBase := newToOld[newSt] << shift
-			newBase := newSt << shift
-			for c := 0; c < numClasses; c++ {
-				dst := oldToNew[flatTrans[oldBase|c]]
-				v := uint32(dst)
-				if dfa.outEnd[dst] > dfa.outStart[dst] {
-					v |= 0x80000000
-				}
-				dfa.trans32[newBase|c] = v
-			}
-		}
+	if rows > numStates {
+		dfa.compileACBoundary(items)
 	}
 	return dfa
 }

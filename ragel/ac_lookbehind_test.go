@@ -99,3 +99,62 @@ func TestACLookbehind(t *testing.T) {
 		}
 	}
 }
+
+// Use fixed expected rows and outputs, independently of the lookbehind
+// compiler. Both "she" and "he" inherit shorter terminal suffixes.
+func TestACFailureRows(t *testing.T) {
+	var items []acItem
+	for i, key := range []string{"she", "he", "e", "hers", "HER", "HE"} {
+		items = append(items, acItem{[]byte(key), acOutEntry{litLen: uint16(len(key)), targetIdx: uint16(i)}})
+	}
+	a := buildACDFA(items, false)
+	// BFS order is root, e, h, s, he, sh, her, she, hers.
+	state := uint16(0)
+	for _, step := range []struct {
+		b    byte
+		want uint16
+		outs []uint16
+	}{
+		{'S', 3, nil}, {'h', 5, nil}, {'e', 7, []uint16{0, 1, 5, 2}},
+		{'r', 6, []uint16{4}}, {'s', 8, []uint16{3}},
+		{'H', 5, nil}, {'E', 7, []uint16{0, 1, 5, 2}},
+		{'e', 1, []uint16{2}}, {0, 0, nil}, {'h', 2, nil}, {'e', 4, []uint16{1, 5, 2}},
+	} {
+		v := a.trans16[(int(state)<<a.alphaShift)|int(a.alphaMap[step.b])]
+		if v&0x7fff != step.want || (v&0x8000 != 0) != (len(step.outs) > 0) {
+			t.Fatalf("state %d, byte %q: transition %#x, want %d with outputs %v", state, step.b, v, step.want, step.outs)
+		}
+		state = step.want
+		out := a.outFlat[a.outStart[state]:a.outEnd[state]]
+		if len(out) != len(step.outs) {
+			t.Fatalf("state %d: %d outputs, want %v", state, len(out), step.outs)
+		}
+		for i, id := range step.outs {
+			if out[i].targetIdx != id {
+				t.Fatalf("state %d, output %d: got %d want %d", state, i, out[i].targetIdx, id)
+			}
+		}
+	}
+}
+
+func TestACRowWidthBoundary(t *testing.T) {
+	for _, n := range []int{32767, 32768} {
+		key := make([]byte, n-1)
+		a := buildACDFA([]acItem{{key, acOutEntry{litLen: uint16(len(key))}}}, true)
+		if a.numStates != n || a.use32 != (n == 32768) {
+			t.Fatalf("%d states: got %d, wide=%v", n, a.numStates, a.use32)
+		}
+		// The final state loops through its longest proper suffix and
+		// must report the same output again on the next byte.
+		for _, from := range []int{n - 2, n - 1} {
+			i := (from << a.alphaShift) | int(a.alphaMap[0])
+			if a.use32 {
+				if a.trans32[i] != uint32(n-1)|0x80000000 {
+					t.Fatalf("wide transition from %d: %#x", from, a.trans32[i])
+				}
+			} else if a.trans16[i] != uint16(n-1)|0x8000 {
+				t.Fatalf("narrow transition from %d: %#x", from, a.trans16[i])
+			}
+		}
+	}
+}
