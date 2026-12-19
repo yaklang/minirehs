@@ -3617,6 +3617,7 @@ func (b *Builder) compileStreaming(opts ...minirehs.Option) (*Program, error) {
 				}
 				out := trieOutEntry{
 					afterBreak: ls.afterBreak,
+					enterDFA:   ls.enterDFA,
 					hasFlag:    ls.hasFlag,
 					trackMask:  uint8(tm),
 					flag:       ls.flag,

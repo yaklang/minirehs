@@ -36,6 +36,13 @@ func TestPrefixEnterDFA(t *testing.T) {
 		enter(PrefixTrimSOI, TrackMaskRaw|TrackMaskDecoded, suffix, "q", "qa", "qx", "qxx", "go:")
 		enter(PrefixSOI, TrackMaskRaw, instant, "q", "qx")
 		enter(PrefixSOI, TrackMaskRaw, impure, "i")
+		if declarative {
+			b.LinePrefixAfterBreakEnterDFA(TrackMaskDecoded, true, suffix, "r", "ra")
+			b.LinePrefixAfterBreakEnterDFA(TrackMaskRaw, false, impure, "!")
+		} else {
+			b.OnLinePrefixAfterBreakTrack(TrackMaskDecoded, true, func(c *ActionCtx) { c.EnterDFA(suffix) }, "r", "ra")
+			b.OnLinePrefixAfterBreakTrack(TrackMaskRaw, false, func(c *ActionCtx) { c.EnterDFA(impure) }, "!")
+		}
 		b.OnPrefixTrack(PrefixSOI, TrackMaskRaw, false, func(c *ActionCtx) { c.AddSlot(count, 1) }, "go:")
 		b.OnMatch(b.Lit("aaaaaa"), func(c *ActionCtx) { c.AddSlot(count, 1) })
 		p, err := b.Compile()
@@ -63,6 +70,7 @@ func TestPrefixEnterDFA(t *testing.T) {
 	for _, texts := range [][]string{
 		{"q", "qb", "qab", "Qab", "   qab", "qa", "qxaab", "qxxb"},
 		{"q%61b", "go:ab", "%71ab", " qaaaaaab", "iz", "qaabx", "q" + strings.Repeat("a", 94) + "b", "qxb"},
+		{"%0aRab", "%52ab", "r%61b", "\r\n!z", "%0d%0ara", "a%0Ar%61b%0Arb", "a%0a Rab", "a%0Ar" + strings.Repeat("a", 64) + "b"},
 		{"", "  iz", "qz", "ix", "qaaaaaaaaaaa", "qxx", "    GO:aa", "q" + strings.Repeat("a", 32) + "c"},
 	} {
 		inputs := make([][]byte, len(texts))

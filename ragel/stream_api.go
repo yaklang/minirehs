@@ -262,6 +262,7 @@ type prefixRuleSpec struct {
 }
 
 type linePrefixRuleSpec struct {
+	enterDFA       uint8 // DFA id + 1 for a declarative activation
 	afterBreak     bool
 	allowLeadingWS bool
 	tracks         TrackMask
@@ -908,6 +909,22 @@ func (b *Builder) PrefixEnterDFA(mode PrefixMode, tracks TrackMask, caseless boo
 	m := &b.machines[MachineMain]
 	m.prefixes = append(m.prefixes, prefixRuleSpec{
 		mode: mode, tracks: tracks & TrackMaskAll, caseless: caseless, enterDFA: uint8(id) + 1,
+		fn:   func(c *ActionCtx) { c.EnterDFA(id) },
+		lits: append([]string(nil), lits...),
+	})
+}
+
+// LinePrefixAfterBreakEnterDFA is equivalent to OnLinePrefixAfterBreakTrack with
+// a single EnterDFA action. The first byte after CR or LF starts a
+// strict prefix. A dormant DFA consumes only bytes after that prefix.
+func (b *Builder) LinePrefixAfterBreakEnterDFA(tracks TrackMask, caseless bool, id DFAID, lits ...string) {
+	if len(lits) == 0 || tracks&TrackMaskAll == 0 || id >= MaxParallelDFAs {
+		return
+	}
+	b.ensureMachine(MachineMain)
+	m := &b.machines[MachineMain]
+	m.lineStarts = append(m.lineStarts, linePrefixRuleSpec{
+		afterBreak: true, tracks: tracks & TrackMaskAll, caseless: caseless, enterDFA: uint8(id) + 1,
 		fn:   func(c *ActionCtx) { c.EnterDFA(id) },
 		lits: append([]string(nil), lits...),
 	})
