@@ -4184,7 +4184,11 @@ static RAGEL_NOINLINE int32_t ragel_fork_prefix(
         q.q1_rf[k] = i;
         i += size;
         q.q1_rt[k++] = i;
-        tag = sd_update_tag_age(tag, lower);
+        // Match ragel_sd_step_raw_byte. A substitution extends an open
+        // tag by one output byte. Its value is literal only at the next
+        // decoder stage and cannot open or close this stage's tag.
+        if (size == 1) tag = sd_update_tag_age(tag, lower);
+        else if (tag >= 0) ++tag;
     }
     sd->s0_next_idx = i;
     sd->q1_tail = k;

@@ -348,3 +348,42 @@ func TestProductPrefixEmissionLimit(t *testing.T) {
 		}
 	}
 }
+
+// A replacement extends an existing tag by its emitted length. Only a
+// literal byte opens or closes a tag in the current decoder stage.
+func TestProductPrefixEscapedTagAge(t *testing.T) {
+	x := newProductPrefixTest(t)
+	for _, tc := range []struct {
+		prefix, want string
+		layers       int
+	}{
+		{"%41zzzz%3C", "azzzz<name", 2},
+		{"%41q<label%3E", "aq<label>name", 1},
+		{"%41q<label%20", "aq<label name", 1},
+		{"%41q<label>", "aq<label>\\name", 1},
+		{"%41q<label ", "aq<label \\name", 1},
+	} {
+		const suffix = " summary 0123456789"
+		raw := []byte(tc.prefix + "\\name" + suffix)
+		x.check(t, raw, 0, x.modes[1])
+		if got := x.fast.NormBytes(); string(got) != tc.want+suffix || int(x.fast.Stats.NestedLayers) != tc.layers {
+			t.Fatalf("%q: normalized=%q layers=%d", tc.prefix, got, x.fast.Stats.NestedLayers)
+		}
+	}
+	for _, start := range []string{"%41q<", "x%41q<", "xy%41q<"} {
+		for _, age := range []int{22, 23, 24, 25} {
+			for _, encoded := range []string{"%41", "%3c", "%3e", "%20"} {
+				raw := append([]byte(start), bytes.Repeat([]byte{'z'}, age)...)
+				raw = append(raw, encoded+"\\name summary 0123456789"...)
+				x.check(t, raw, 0, x.modes[0])
+				for k := range x.fast.NormBytes() {
+					a, b := x.fast.NormRawRange(k, k+1)
+					c, d := x.slow.NormRawRange(k, k+1)
+					if a != c || b != d {
+						t.Fatalf("age=%d encoded=%s: mapping %d at [%d,%d), want [%d,%d)", age, encoded, k, a, b, c, d)
+					}
+				}
+			}
+		}
+	}
+}
