@@ -323,6 +323,8 @@ typedef struct {
     uint64_t starter_accept1_mask[4];
     uint32_t byte_props[256];
     uint8_t starter_second[256];
+    uint8_t starter_union[256];
+    uint8_t starter_base, starter_depth;
     uint8_t soi_starters[256];
     uint32_t starter_start[256];
     uint32_t starter_end[256];

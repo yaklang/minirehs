@@ -3756,6 +3756,17 @@ static inline int ragel_fast_flag(const ragel_c_prog *p, uint16_t next,
     return 1;
 }
 
+// Negative proof only. A live subset at the end of a visible
+// decoder span, or at the shortest individual probe limit, must
+// leave the byte unconsumed for ordered starter dispatch.
+static inline int ragel_starter_possible(const ragel_c_prog *p, const uint8_t *d, int32_t n) {
+    unsigned s = p->starter_union[d[0]];
+    int32_t limit = n - 1 < p->starter_depth ? n - 1 : p->starter_depth;
+    for (int32_t j = 1; s >= 2 && j <= limit; ++j)
+        s = p->starter_probe[((p->starter_base + s - 2) << 8) | d[j]];
+    return s != 0;
+}
+
 static inline uint16_t ragel_product_pair(const ragel_c_prod *pr, uint16_t state, unsigned col) {
     if (pr->pair_index)
         return pr->trans2[((uint32_t)state << 8) | pr->pair_index[col]];
@@ -3828,7 +3839,9 @@ static inline RAGEL_FORCEINLINE int32_t ragel_plain_products(
         if (i == end) break;
         uint8_t byte = data[i];
         uint32_t info = p->byte_props[byte];
-        if (info & ((any_sol ? BYTE_LINE : 0) | p->starter_second[data[i + 1]])) break;
+        if (any_sol && (info & BYTE_LINE)) break;
+        if ((info & p->starter_second[data[i + 1]]) &&
+            ragel_starter_possible(p, data + i, st->n - i)) break;
         if (decode && (info & BYTE_SD_FORK) && !ragel_plain_can_ignore_fork(data, i, st->dec_limit, byte)) break;
         uint16_t next = ac16[(state << ash) | (uint8_t)(info >> BYTE_AC_SHIFT)];
         uint32_t a = (active & 1u) ? pr0->trans[((uint32_t)s0 << sh0) | pr0->alpha_map[byte]] : 0;

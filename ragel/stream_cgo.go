@@ -286,6 +286,101 @@ func starterProbes(cm *compiledMachine) (rows [][256]byte, roots, limits []byte)
 	return rows, roots, limits
 }
 
+// unionStarterProbes determinizes the union of the ordinary lookaheads.
+// Each subset contains the live per-rule probe IDs. Any accepting or
+// uncompiled edge forces normal dispatch. Only an empty set can rule out
+// a start. The union gets its own byte-sized IDs, after the single-rule
+// rows in the same allocation.
+func unionStarterProbes(cm *compiledMachine, probes [][256]byte, roots []byte) ([][256]byte, [256]byte) {
+	type subset [4]uint64
+	var front [256]byte
+	var rows [][256]byte
+	var queue []subset
+	// Reserve zero subsets for the front rows. Later rows are shared
+	// by subset across all starters, and need no rule identities.
+	add := func(part subset) byte {
+		if len(rows) >= probeMaxRows {
+			return probeFallback
+		}
+		id := byte(len(rows) + probeFirst)
+		rows = append(rows, [256]byte{})
+		queue = append(queue, part)
+		return id
+	}
+	index := make(map[subset]byte)
+	edge := func(next subset) byte {
+		next[0] &^= 1 // state zero is dead
+		if next == (subset{}) {
+			return 0
+		}
+		if next[0]&(1<<probeFallback) != 0 {
+			return probeFallback
+		}
+		if id := index[next]; id != 0 {
+			return id
+		}
+		id := add(next)
+		if id >= probeFirst {
+			index[next] = id
+		}
+		return id
+	}
+	// Keep the second-byte masks even for rules without a probe.
+	// A one-byte accept may fire before any lookahead.
+leads:
+	for b, starters := range cm.starters {
+		front[b] = probeFallback
+		if len(starters) == 0 || cm.starterPairs.first[b] == 0 || len(probes) == 0 || len(queue) >= probeMaxRows {
+			continue
+		}
+		var byByte [256]subset
+		for i := range starters {
+			t := &starters[i]
+			if t.canAccept1 {
+				continue leads
+			}
+			id := byte(probeFallback)
+			if root := roots[t.gIdx]; root >= probeFirst {
+				id = probes[root-probeFirst][b]
+			}
+			for c := range byByte {
+				if t.nextValid[c>>6]&(uint64(1)<<(c&63)) == 0 {
+					continue
+				}
+				s := id
+				if s >= probeFirst {
+					s = probes[s-probeFirst][c]
+				}
+				byByte[c][s>>6] |= uint64(1) << (s & 63)
+			}
+		}
+		front[b] = add(subset{})
+		var row [256]byte
+		for c, next := range byByte {
+			row[c] = edge(next)
+		}
+		rows[front[b]-probeFirst] = row
+	}
+	for r := 0; r < len(queue); r++ {
+		if queue[r] == (subset{}) {
+			continue
+		}
+		var row [256]byte
+		for b := range row {
+			var next subset
+			for i, word := range queue[r] {
+				for ; word != 0; word &= word - 1 {
+					s := probes[i*64+bits.TrailingZeros64(word)-probeFirst][b]
+					next[s>>6] |= uint64(1) << (s & 63)
+				}
+			}
+			row[b] = edge(next)
+		}
+		rows[r] = row
+	}
+	return rows, front
+}
+
 func (p *Program) initC99Fast() {
 	if p == nil || len(p.machines) == 0 || len(p.prodDFAs) > C.RAGEL_MAX_PRODS {
 		return
@@ -472,11 +567,16 @@ func (p *Program) initC99Fast() {
 		var stStart, stEnd [256]C.uint32_t
 		var stFlat []C.ragel_c_starter
 		probes, roots, limits := starterProbes(cm)
+		shared, front := unionStarterProbes(cm, probes, roots)
+		cp.starter_base = C.uint8_t(len(probes))
+		cp.starter_depth = probeRowsPerPattern
+		probes = append(probes, shared...)
 		var probePtr *C.uint8_t
 		if len(probes) > 0 {
 			probePtr = (*C.uint8_t)(unsafe.Pointer(&probes[0][0]))
 		}
 		for b := 0; b < 256; b++ {
+			cp.starter_union[b] = C.uint8_t(front[b])
 			cp.soi_starters[b] = boolToU8(cm.soiStarters[b])
 			stStart[b] = C.uint32_t(len(stFlat))
 			for si := range cm.starters[b] {

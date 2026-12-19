@@ -68,3 +68,39 @@ func TestStarterProbeFoldedAndPartial(t *testing.T) {
 		}
 	}
 }
+
+func TestStarterUnionFallback(t *testing.T) {
+	// Two probes with a common first pair, and an uncompiled rule whose
+	// second byte differs. Exercise the highest byte-sized probe ID.
+	var cm compiledMachine
+	probes := make([][256]byte, probeMaxRows)
+	for b := range 256 {
+		probes[0][b], probes[1][b] = 64, 128
+	}
+	probes[64-probeFirst]['k'], probes[128-probeFirst]['k'] = 191, 255
+	probes[191-probeFirst][':'], probes[255-probeFirst]['='] = probeFallback, probeFallback
+	for b := range 256 {
+		for i, c := range []byte{'k', 'k', 0xff} {
+			tr := starterTrigger{gIdx: uint16(i), canAccept1: b == 0}
+			tr.nextValid[c>>6] = uint64(1) << (c & 63)
+			cm.starters[b] = append(cm.starters[b], tr)
+		}
+	}
+	cm.compileStarterPairs()
+	rows, front := unionStarterProbes(&cm, probes, []byte{2, 3, 0})
+	if len(rows) != probeMaxRows || front[0] != probeFallback || front[255] != probeFallback || front[1] < probeFirst {
+		t.Fatalf("bad union budgets or accepting starts: %d, %d/%d/%d", len(rows), front[0], front[255], front[1])
+	}
+	for b, state := range front {
+		for _, tail := range []string{"k", "k:", "k=", "k!", "\xff", "z"} {
+			s := state
+			for j := 0; j < len(tail) && s >= probeFirst; j++ {
+				s = rows[s-probeFirst][tail[j]]
+			}
+			possible := state == probeFallback || (tail != "k!" && tail != "z")
+			if (s != 0) != possible {
+				t.Fatalf("lead %d tail %q unexpected state %d", b, tail, s)
+			}
+		}
+	}
+}
