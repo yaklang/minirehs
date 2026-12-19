@@ -123,17 +123,58 @@ static inline void ragel_morph_events(
     const uint8x16_t b = vld1q_u8(d);
     uint8x16_t low = vandq_u8(b, vdupq_n_u8(15));
     uint8x16_t high = vqtbl1q_u8(vld1q_u8(raw_high), vshrq_n_u8(b, 4));
-    uint32_t qb = raw_mask(low, high, p->raw_qb);
-    uint32_t spaces = raw_bits(vceqq_u8(b, vdupq_n_u8(' ')));
-    uint32_t nl = raw_bits(vceqq_u8(b, vdupq_n_u8(10)));
-    uint32_t ws = spaces | raw_bits(vcleq_u8(vsubq_u8(b, vdupq_n_u8(9)), vdupq_n_u8(4)));
-    uint32_t lower = raw_bits(vcltq_u8(vsubq_u8(b, vdupq_n_u8('a')), vdupq_n_u8(26)));
-    uint32_t upper = raw_bits(vcltq_u8(vsubq_u8(b, vdupq_n_u8('A')), vdupq_n_u8(26)));
-    uint32_t r1 = raw_bits(vceqq_u8(b, vld1q_u8(d - 1)));
-    uint32_t r2 = raw_bits(vandq_u8(vceqq_u8(b, vld1q_u8(d - 2)),
-        vceqq_u8(vorrq_u8(b, vdupq_n_u8(1)), vdupq_n_u8('/'))));
-    uint32_t r3 = raw_bits(vceqq_u8(b, vld1q_u8(d - 3)));
-    uint32_t high_bytes = raw_bits(vcltq_s8(vreinterpretq_s8_u8(b), vdupq_n_s8(0)));
+    uint32_t special = raw_bits_pair(vtstq_u8(vqtbl1q_u8(vld1q_u8(p->raw_qb), low), high),
+                                      vcltq_s8(vreinterpretq_s8_u8(b), vdupq_n_s8(0)));
+    uint32_t qb = (uint16_t)special;
+    uint32_t high_bytes = special >> 16;
+
+    // The three prefix bytes are valid look-behind except at the
+    // start of a field. Keep adjacency masks in vector registers.
+    uint8x16_t last = vld1q_u8(d - 1);
+    uint8x16_t repeat = vceqq_u8(b, last);
+    uint8x16_t dot_slash = vceqq_u8(vorrq_u8(b, vdupq_n_u8(1)), vdupq_n_u8('/'));
+    uint8x16_t r2 = vandq_u8(vceqq_u8(b, vld1q_u8(d - 2)), dot_slash);
+    uint8x16_t r3 = vceqq_u8(b, vld1q_u8(d - 3));
+    uint8x16_t folded = vorrq_u8(b, vdupq_n_u8(32));
+    uint8x16_t prev = vorrq_u8(last, vdupq_n_u8(32));
+    uint8x16_t alpha = vcltq_u8(vsubq_u8(folded, vdupq_n_u8('a')), vdupq_n_u8(26));
+    uint8x16_t pair = vandq_u8(alpha, vcltq_u8(vsubq_u8(prev, vdupq_n_u8('a')), vdupq_n_u8(26)));
+    if (pos < 3) {
+        static const uint8_t lanes[16] = {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15};
+        uint8x16_t at = vaddq_u8(vld1q_u8(lanes), vdupq_n_u8((uint8_t)pos));
+        repeat = vandq_u8(repeat, vcgtq_u8(at, vdupq_n_u8(0)));
+        pair = vandq_u8(pair, vcgtq_u8(at, vdupq_n_u8(0)));
+        r2 = vandq_u8(r2, vcgtq_u8(at, vdupq_n_u8(1)));
+        r3 = vandq_u8(r3, vcgtq_u8(at, vdupq_n_u8(2)));
+    }
+    uint8x16_t flip = vandq_u8(pair, vtstq_u8(veorq_u8(last, b), vdupq_n_u8(32)));
+    st->alpha_adj += vaddvq_u8(vshrq_n_u8(pair, 7));
+    st->case_flips += vaddvq_u8(vshrq_n_u8(flip, 7));
+    st->repeat_adj += vaddvq_u8(vshrq_n_u8(repeat, 7));
+    st->periodic_adj += vaddvq_u8(vshrq_n_u8(vorrq_u8(r2, r3), 7));
+
+    // A full non-whitespace block anchors both trim boundaries. Only
+    // pending separators from the previous block can enter its counts.
+    if (vminvq_u8(b) > ' ') {
+        if (st->first_non_ws < 0) {
+            st->first_non_ws = pos;
+            st->first_byte = d[0];
+        }
+        st->last_non_ws = pos + width - 1;
+        st->last_byte = d[width - 1];
+        if (st->blanks_seen != 0 || st->nl_seen != 0) {
+            st->blanks_committed += st->blanks_seen;
+            st->nl_committed += st->nl_seen;
+            st->blanks_seen = st->nl_seen = 0;
+        }
+    } else {
+        uint8x16_t blank = vceqq_u8(b, vdupq_n_u8(' '));
+        uint8x16_t line = vceqq_u8(b, vdupq_n_u8(10));
+        uint32_t ws = raw_bits(vorrq_u8(blank, vcleq_u8(vsubq_u8(b, vdupq_n_u8(9)), vdupq_n_u8(4))));
+        uint32_t counts = raw_bits_pair(blank, line);
+        uint32_t spaces = (uint16_t)counts, nl = counts >> 16;
+        raw_observe(st, d, pos, ws, spaces, nl, 0, UINT32_MAX >> (32 - width));
+    }
 #else
     __m256i b = _mm256_loadu_si256((const __m256i *)d);
     __m256i low = _mm256_and_si256(b, _mm256_set1_epi8(15));
@@ -150,8 +191,6 @@ static inline void ragel_morph_events(
     r2 &= (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_or_si256(b, _mm256_set1_epi8(1)), _mm256_set1_epi8('/')));
     uint32_t r3 = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(b, _mm256_loadu_si256((const __m256i *)(d-3))));
     uint32_t high_bytes = (uint32_t)_mm256_movemask_epi8(b);
-#endif
-
     uint32_t alpha = lower | upper;
     uint32_t pair = alpha & ((alpha << 1) | (st->prev_case != 0));
     uint32_t flip = lower ^ ((lower << 1) | (st->prev_case == 1));
@@ -164,13 +203,18 @@ static inline void ragel_morph_events(
     }
     st->repeat_adj += __builtin_popcount(r1);
     st->periodic_adj += __builtin_popcount(r2 | r3);
-
     raw_observe(st, d, pos, ws, spaces, nl, 0, UINT32_MAX >> (32 - width));
+#endif
     for (; qb; qb &= qb - 1) {
         uint8_t c = d[__builtin_ctz(qb)];
         ragel_morph_bracket_quote(st, ragel_morph_lut[c], c);
     }
+#ifdef RAGEL_RAW_NEON
+    uint8_t mb = ragel_morph_lut[d[width - 1]];
+    st->prev_case = mb <= 2 ? mb : 0;
+#else
     st->prev_case = (lower >> (width - 1)) | ((upper >> (width - 1)) << 1);
+#endif
     // Count ASCII runs even after a malformed byte made the UTF-8
     // error permanent. Avoid a branch for every byte of a binary block.
     if (RAGEL_UNLIKELY(high_bytes != 0)) {

@@ -652,6 +652,33 @@ func TestDerivedTrackSilentSpan(t *testing.T) {
 	}
 }
 
+// A pause may split a block between a character and its predecessor.
+// The next block also settles any spaces still pending at that point.
+func TestMorphBlockLookbehind(t *testing.T) {
+	p := contentProgram(t)
+	q := p.PureGoView()
+	got, want := newContentScratch(t, p), newContentScratch(t, q)
+	opts := contentOptions()
+	opts.ContentMinBytes = 0
+	for _, offset := range []int{0, 1, 2, 13, 14, 15, 16, 17, 29, 30, 31, 32, 239, 254, 255, 256} {
+		for _, transit := range []string{"AaAbB", "abcabc/././.", "\x00\x00\x00", "\t\v\r \n", "\n                      ", "a[({\"b\"})]c", "甲.T", "pauseAa", "pause\t\n  "} {
+			for _, lead := range []string{" ", "x", "aA"} {
+				prefix := strings.Repeat(lead, offset)
+				raw := []byte(prefix + transit + strings.Repeat("Bc!..abc", 12) + " \t\r\n")
+				if _, err := p.ScanStream(raw, 0, opts, got); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := q.ScanStream(raw, 0, opts, want); err != nil {
+					t.Fatal(err)
+				}
+				if got.Stats != want.Stats {
+					t.Fatalf("prefix %d pattern %q boundary %q: stream stats differ", len(prefix), lead, transit)
+				}
+			}
+		}
+	}
+}
+
 // A leading byte can end a vector block. A malformed continuation must
 // invalidate UTF-8 without stopping the independent ASCII run counter.
 func TestMorphUTF8BlockBoundaries(t *testing.T) {
