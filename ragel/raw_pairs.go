@@ -5,9 +5,10 @@ package ragel
 // no output and no whitespace or quote/bracket update. Fold the AC input
 // classes instead of raw bytes. Collisions can only add dispatches.
 type rawPairs struct {
-	root [256]uint16
-	mask [256]uint64
-	bit  [256]uint64
+	flagStop *[256]uint64
+	root     [256]uint16
+	mask     [256]uint64
+	bit      [256]uint64
 }
 
 func newRawPairs(a *acDFA) *rawPairs {
@@ -35,4 +36,128 @@ func newRawPairs(a *acDFA) *rawPairs {
 		}
 	}
 	return p
+}
+
+// A flags-only consumer can omit trim, brace and quote observations if
+// the compiler proves no binding can read them. Keep the original AC
+// and Glushkov actions, including case checks and ordered guards.
+func (p *Program) compileRawFlags() *[256]uint64 {
+	m := &p.machines[0]
+	if m.onEOF != nil || p.numChains != 0 || p.numSlots != 0 || p.numRegs != 0 {
+		return nil
+	}
+	for _, group := range m.localPatBinds {
+		for i := range group {
+			b := &group[i]
+			if (len(b.actions) != 0 && !b.flagTest) || len(b.slots) != 0 ||
+				b.gOp != gateNone || b.captureEnd != 0 || b.primaryCat != 0 ||
+				b.entryStart != b.entryEnd || b.advanceStart != b.advanceEnd {
+				return nil
+			}
+		}
+	}
+	// After root[x], a clear bit proves the next transition has the
+	// same destination as root[y] with no output. If more than 64 input
+	// classes share the table, collisions only add ordinary transitions.
+	a, pairs := &m.ac, p.rawPairs
+	var stop [256]uint64
+	for x, state := range pairs.root {
+		row := a.trans16[int(state)*a.stride:]
+		for y, class := range a.alphaMap {
+			if row[class] != pairs.root[y] {
+				stop[x] |= 1 << (class & 63)
+			}
+		}
+	}
+	return &stop
+}
+
+// ScanRawFlags scans one batch of up to eight independent raw inputs
+// with zero initial context. A nil input is an absent lane. Other lanes
+// (including empty slices) count as submitted regions. On success, dst
+// is replaced with the complete flag set for each input, zero for absent
+// lanes. No input is retained.
+//
+// Call this on an idle scanner without syntax observers. It returns
+// false without scanning or changing dst if the program needs general
+// actions or the batch is invalid. Use Begin/Push/Finish in that case.
+func (s *RegionScanner) ScanRawFlags(inputs [][]byte, dst [][FlagWords]uint64) (RegionStats, bool) {
+	if s == nil {
+		return RegionStats{}, false
+	}
+	p := s.program
+	if p == nil || p.rawPairs == nil || p.rawPairs.flagStop == nil ||
+		s.visit != nil || s.syntax.active() || len(inputs) > len(s.data) || len(inputs) != len(dst) {
+		return RegionStats{}, false
+	}
+	sc := s.lanes[0]
+	// A selector disabled between messages may still have a live observer
+	// in the lane. Never initialize it outside a regular region visit.
+	if sc != nil && sc.rawTrack.grammar != nil && sc.rawTrack.grammar.opts.Languages != 0 {
+		return RegionStats{}, false
+	}
+	if sc == nil {
+		var err error
+		sc, err = p.newScratch(true)
+		if err != nil {
+			return RegionStats{}, false
+		}
+		s.lanes[0] = sc
+	}
+	var stats RegionStats
+	for i, data := range inputs {
+		if data == nil {
+			dst[i] = [FlagWords]uint64{}
+			continue
+		}
+		stats.Seen++
+		stats.Bytes += len(data)
+		p.scanRawFlags(data, sc)
+		dst[i] = sc.rawTrack.flags
+	}
+	sc.actx.raw, sc.actx.trackBuf = nil, nil
+	stats.Scanned = stats.Seen
+	if stats.Seen != 0 {
+		stats.Batches = 1
+	}
+	return stats, true
+}
+
+func (p *Program) scanRawFlags(data []byte, sc *Scratch) {
+	m, tr := &p.machines[0], &sc.rawTrack
+	a, pairs := &m.ac, p.rawPairs
+	trans, stride, stop := a.trans16, a.stride, pairs.flagStop
+	tr.trackKind = TrackRaw
+	tr.reset(0, 0, 0, p, 0)
+	state := 0
+	for i := 0; i < len(data); i++ {
+		if len(tr.runners) != 0 {
+			tr.acState = state
+			p.stepTrackByteSlow(sc, tr, TrackRaw, data, data, i, 0)
+			state = tr.acState
+			continue
+		}
+		b := data[i]
+		next := trans[state*stride+int(a.alphaMap[b])]
+		state = int(next & 0x7fff)
+		if next >= 0x8000 {
+			tr.acState = state
+			var zw uint8
+			var have bool
+			p.fireACOutputs(sc, tr, TrackRaw, data, data, m, i, &zw, &have)
+			if len(tr.runners) != 0 {
+				continue
+			}
+		}
+		// Only a root-equivalent state can use the pair proof. An output
+		// may have woken a runner, which needs every successive byte.
+		if uint16(state) == pairs.root[b] {
+			for i+1 < len(data) && stop[b]&(uint64(1)<<(a.alphaMap[data[i+1]]&63)) == 0 {
+				i++
+				b = data[i]
+			}
+			state = int(pairs.root[b])
+		}
+	}
+	tr.acState = state
 }

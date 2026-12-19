@@ -497,6 +497,7 @@ func (d *ParallelDFABuilder) EOFAction(st DFAState, fn ActionFunc) {
 }
 
 type machineRuleSpec struct {
+	flagTest   bool
 	captureEnd uint8
 	expr       Expr
 }
@@ -862,6 +863,24 @@ func (b *Builder) RuleFlag(flag FlagID, e Expr) {
 	}
 	ms := b.ensureMachine(MachineMain)
 	ms.rules = append(ms.rules, machineRuleSpec{expr: b.Mark(flag, e)})
+}
+
+// RuleFlagIf sets flag when e matches and test accepts the byte range
+// [start, end) on the matching track. The slice is borrowed and read-only.
+// The predicate receives only the matching bytes and offsets. It must
+// not retain the input or reenter the scanner. As with other rules, it
+// may run concurrently on independent scratches.
+func (b *Builder) RuleFlagIf(flag FlagID, e Expr, test func(data []byte, start, end int) bool) {
+	if e == nil || test == nil {
+		return
+	}
+	fn := func(c *ActionCtx) {
+		if test(c.TrackBytes(), c.MatchStart(), c.MatchEnd()) {
+			c.SetFlag(flag)
+		}
+	}
+	ms := b.ensureMachine(MachineMain)
+	ms.rules = append(ms.rules, machineRuleSpec{expr: b.Action(fn, e), flagTest: true})
 }
 
 // RuleCount registers a standalone rule inside MachineMain that adds delta to slot whenever e matches.

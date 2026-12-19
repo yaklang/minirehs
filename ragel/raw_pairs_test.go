@@ -103,6 +103,15 @@ func TestRawPairClassAliases(t *testing.T) {
 	a.trans16[256+'a'] = 0x8000
 	a.trans16['b'] = 0x8000
 	p := newRawPairs(&a)
+	prog := &Program{machines: []compiledMachine{{ac: a}}, rawPairs: p}
+	stop := prog.compileRawFlags()
+	for x, q := range p.root {
+		for y, c := range a.alphaMap {
+			if stop[x]&(uint64(1)<<(c&63)) == 0 && a.trans16[int(q)*a.stride+int(c)] != p.root[y] {
+				t.Fatalf("flag dispatch lost at %02x,%02x", x, y)
+			}
+		}
+	}
 	for _, c := range []byte{'a', 'b', '\t', '\n', '(', ')', '"', 'a' + 63} {
 		if p.mask['Z']&p.bit[c] == 0 {
 			t.Fatalf("lost dispatch at %x", c)
@@ -163,5 +172,135 @@ func TestRawPrefixNonASCIIStarts(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// A flag-only scan must still wake longer matches, check exact case and
+// honor both lookaround and neighboring lanes' boundaries.
+func TestRawFlagsBatch(t *testing.T) {
+	b := NewBuilder()
+	exact, suffix, guarded, runner := b.Flag("exact"), b.Flag("suffix"), b.Flag("guarded"), b.Flag("runner")
+	b.RuleFlag(exact, b.Lit("Case"))
+	b.RuleFlagIf(suffix, b.LitI("case"), func(data []byte, from, end int) bool {
+		return end == len(data) && (from == 0 || data[from-1] == '/')
+	})
+	b.RuleFlag(guarded, b.GuardNextInSet(BuildByteSetMask(":"), b.LitI("note")))
+	b.RuleFlag(runner, b.Re("item[0-9]+end", 0))
+	p, err := b.Compile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	if len(p.machines[0].glushkovs) == 0 || p.rawPairs == nil || p.rawPairs.flagStop == nil {
+		t.Fatal("expected a runner and the raw flag plan")
+	}
+	sc, err := p.NewScratch()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sc.Close()
+	s, err := p.NewRegionScanner()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	var out [8][FlagWords]uint64
+	compare := func(inputs [][]byte) {
+		t.Helper()
+		stats, ok := s.ScanRawFlags(inputs, out[:len(inputs)])
+		if !ok {
+			t.Fatal("flag scan declined")
+		}
+		var want RegionStats
+		for i, raw := range inputs {
+			var flags [FlagWords]uint64
+			if raw != nil {
+				want.Batches = 1
+				want.Seen++
+				want.Scanned++
+				want.Bytes += len(raw)
+				if _, err := p.ScanStream(raw, 0, StreamOptions{}, sc); err != nil {
+					t.Fatal(err)
+				}
+				flags = sc.rawTrack.flags
+			}
+			if out[i] != flags {
+				t.Fatalf("lane %d size %d flags %x want %x", i, len(raw), out[i], flags)
+			}
+		}
+		if stats != want {
+			t.Fatalf("stats %+v want %+v", stats, want)
+		}
+		if a := &s.lanes[0].actx; a.raw != nil || a.trackBuf != nil {
+			t.Fatal("retained input")
+		}
+	}
+	compare([][]byte{[]byte("note:Case"), []byte("/CASE"), []byte("note"), []byte(":Case!"), []byte("item001end"), []byte("item9"), []byte("end"), []byte("xCase")})
+	if out[0][0] != 1<<exact|1<<guarded || out[1][0] != 1<<suffix || out[2][0] != 0 || out[4][0] != 1<<runner || out[5][0]|out[6][0] != 0 {
+		t.Fatal("missing or crossed match")
+	}
+	compare([][]byte{nil, {}, nil, []byte("plain"), nil})
+	compare([][]byte{nil, nil})
+	rng := rand.New(rand.NewSource(467))
+	for i := 0; i < 240; i++ {
+		raw := make([]byte, i*3)
+		rng.Read(raw)
+		compare([][]byte{append(raw, "note:item9end/CASE"...), []byte("Case"), []byte("ITEM99end"), []byte("item123"), nil})
+	}
+	// No effects before rejecting a batch. The caller can safely fall back.
+	sentinel := out
+	if _, ok := s.ScanRawFlags([][]byte{[]byte("plain")}, out[:]); ok || out != sentinel {
+		t.Fatal("accepted mismatched lengths")
+	}
+	if err := s.Begin(0, StreamOptions{}, RegionLimits{}, func(int, []byte, *Scratch) {}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := s.ScanRawFlags([][]byte{[]byte("plain")}, out[:1]); ok || out != sentinel {
+		t.Fatal("interleaved with a live scan")
+	}
+	if _, err := s.Finish(); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetSyntax(SyntaxOptions{Languages: SyntaxSQL}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := s.ScanRawFlags([][]byte{[]byte("plain")}, out[:1]); ok || out != sentinel {
+		t.Fatal("bypassed observer")
+	}
+}
+func TestRawFlagsRequireIndependentActions(t *testing.T) {
+	for _, kind := range []string{"callback", "decorated", "eof", "slot"} {
+		t.Run(kind, func(t *testing.T) {
+			b := NewBuilder()
+			f := b.Flag("test")
+			lit := b.Lit("raw")
+			ran := false
+			action := func(c *ActionCtx) { ran = true; c.SetFlag(f) }
+			switch kind {
+			case "callback":
+				b.OnMatch(lit, action)
+			case "decorated":
+				lit = b.Action(action, lit)
+			case "eof":
+				b.InMachine(MachineMain, func(m *MachineBuilder) { m.OnEOF(action) })
+			case "slot":
+				b.RuleCount(b.Slot("count"), 1, lit)
+			}
+			b.RuleFlagIf(f, lit, func([]byte, int, int) bool { ran = true; return true })
+			p, err := b.Compile()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer p.Close()
+			s, err := p.NewRegionScanner()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			out := [1][FlagWords]uint64{{42}}
+			if _, ok := s.ScanRawFlags([][]byte{[]byte("raw")}, out[:]); ok || ran || out[0][0] != 42 {
+				t.Fatal("unsafe flag specialization")
+			}
+		})
 	}
 }
