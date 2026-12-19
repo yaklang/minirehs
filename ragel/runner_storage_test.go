@@ -200,3 +200,67 @@ func TestConcurrentRunnerStarts(t *testing.T) {
 		p.Close()
 	}
 }
+
+// Force the decoder to fork before any runner starts. The two starts
+// converge in a loop, cross a word boundary, then loop once more.
+func TestForkedRunnerEvidence(t *testing.T) {
+	type hit struct{ start, end, rawStart, rawEnd int }
+	for _, width := range []int{66, 130, 194} {
+		b := NewBuilder()
+		var hits [3][]hit
+		re := fmt.Sprintf("mark[a-z: ]*!q{%d}[0-9]*#", width)
+		b.OnMatch(b.Re(re, 0), func(c *ActionCtx) {
+			k := c.Track()
+			hits[k] = append(hits[k], hit{c.MatchStart(), c.MatchEnd(), c.RawStart(), c.RawEnd()})
+		})
+		p, err := b.Compile()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer p.Close()
+		if len(p.machines) != 1 || len(p.machines[0].glushkovs) != 1 || p.machines[0].glushkovs[0].nword != width/64+1 {
+			t.Fatalf("width %d did not compile to the expected runner", width)
+		}
+		var roles [256]uint8
+		// Keep the native block scanner enabled, including the forked track.
+		opts := StreamOptions{
+			RoleLUT: &roles, CollectMorphology: true, EnableSketch12: true,
+			EnableInlineDecode: true, EnableBase64Peek: true, EnableWindowEntropy: true,
+		}
+		for _, prog := range []*Program{p, p.PureGoView()} {
+			sc, err := prog.NewScratch()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer sc.Close()
+			for _, length := range []int{9, 1079, 2157} {
+				for _, sep := range []string{"!", "%21", "?"} {
+					hits = [3][]hit{}
+					head := "%41/mark: mark: " + strings.Repeat("b", length)
+					text := head + sep + strings.Repeat("q", width) + "1234567890123456789#"
+					if _, err := prog.ScanStream([]byte(text+"-ordinary-tail"), 0, opts, sc); err != nil {
+						t.Fatal(err)
+					}
+					var want [3][]hit
+					for _, start := range []int{4, 10} {
+						if sep == "!" {
+							want[TrackRaw] = append(want[TrackRaw], hit{start, len(text), start, len(text)})
+						}
+						if sep != "?" {
+							want[TrackDecoded] = append(want[TrackDecoded], hit{start - 2, len(text) - len(sep) - 1, start, len(text)})
+						}
+					}
+					for track := range want {
+						if !slices.Equal(hits[track], want[track]) {
+							t.Fatalf("width=%d length=%d sep=%s track=%d got %v want %v", width, length, sep, track, hits[track], want[track])
+						}
+					}
+					lo, hi := sc.NormRawRange(len(head)-2, len(head)-1)
+					if lo != len(head) || hi != len(head)+len(sep) {
+						t.Fatalf("sep %s range [%d,%d), want [%d,%d)", sep, lo, hi, len(head), len(head)+len(sep))
+					}
+				}
+			}
+		}
+	}
+}

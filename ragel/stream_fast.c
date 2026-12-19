@@ -1121,6 +1121,31 @@ static inline int ragel_runners_equal(
     return 1;
 }
 
+// Following the ordinary edges depends on the active positions only.
+// The byte-specific reach test, and any acceptance, stay with the caller.
+static inline RAGEL_FORCEINLINE void ragel_runner_follow(
+    const ragel_c_glushkov *gp, int nw,
+    const uint64_t *restrict cur, uint64_t *restrict next
+) {
+    uint64_t carry = 0;
+    for (int w = 0; w < nw; w++) {
+        next[w] = ((cur[w] << 1) | carry) & gp->chain_tgt[w];
+        carry = cur[w] >> 63;
+    }
+    for (int w = 0; w < nw; w++) {
+        uint64_t exc = cur[w] & gp->exc_mask[w];
+        while (exc != 0) {
+            int bit = __builtin_ctzll(exc);
+            exc &= exc - 1;
+            uint32_t pos = (uint32_t)(w * 64 + bit);
+            if (pos < gp->exc_flw_rows) {
+                const uint64_t *flw = gp->exc_flw + (size_t)pos * (size_t)nw;
+                for (int ww = 0; ww < nw; ww++) next[ww] |= flw[ww];
+            }
+        }
+    }
+}
+
 // Run after all other speculative checks. Keep the original states on
 // a yield and replace them only when this entire byte can be committed.
 // The temporary bank never survives a call or occupies a dormant lane.
@@ -1142,16 +1167,8 @@ static RAGEL_NOINLINE int ragel_advance_runners(
         const ragel_c_glushkov *gp = &prog->glushkovs[g_idx];
 
         if (RAGEL_LIKELY(gp->nword == 1 && !gp->has_zw)) {
-            uint64_t prev = rp->state[0];
-            uint64_t next = (prev << 1) & gp->chain_tgt[0];
-            uint64_t exc = prev & gp->exc_mask[0];
-            while (exc != 0) {
-                int bit = __builtin_ctzll(exc);
-                exc &= exc - 1;
-                if ((uint32_t)bit < gp->exc_flw_rows) {
-                    next |= gp->exc_flw[bit];
-                }
-            }
+            uint64_t next;
+            ragel_runner_follow(gp, 1, rp->state, &next);
             next &= gp->reach_flat[b];
             if (next != 0) {
                 int accepted = (next & gp->last_any[0]) != 0;
@@ -1180,23 +1197,8 @@ static RAGEL_NOINLINE int ragel_advance_runners(
         uint64_t next[8];
 
         if (!gp->has_zw) {
-            uint64_t carry = 0;
-            for (int w = 0; w < nw; w++) {
-                next[w] = ((rp->state[w] << 1) | carry) & gp->chain_tgt[w];
-                carry = rp->state[w] >> 63;
-            }
-            for (int w = 0; w < nw; w++) {
-                uint64_t exc = rp->state[w] & gp->exc_mask[w];
-                while (exc != 0) {
-                    int bit = __builtin_ctzll(exc);
-                    exc &= exc - 1;
-                    uint32_t pos = (uint32_t)(w * 64 + bit);
-                    if (pos < gp->exc_flw_rows) {
-                        const uint64_t *flw = gp->exc_flw + (size_t)pos * (size_t)nw;
-                        for (int ww = 0; ww < nw; ww++) next[ww] |= flw[ww];
-                    }
-                }
-            }
+            if (nw == 2) ragel_runner_follow(gp, 2, rp->state, next);
+            else ragel_runner_follow(gp, nw, rp->state, next);
             const uint64_t *rk = gp->reach_flat + (size_t)b * (size_t)nw;
             uint64_t any_nz = 0;
             for (int w = 0; w < nw; w++) {
@@ -3869,7 +3871,7 @@ static inline int ragel_b64_whole(ragel_c_scan_state *st, uint8_t in_fence) {
 static RAGEL_NOINLINE int32_t ragel_plain_runner_prefix(
     const ragel_c_prog *restrict p, const uint8_t *restrict data, int32_t pos, int32_t end,
     int32_t *restrict ac, uint64_t active_prod, uint8_t any_sol,
-    ragel_c_scan_state *restrict st, ragel_c_sd_state *restrict sd, int decode
+    ragel_c_scan_state *restrict st, ragel_c_sd_state *restrict sd, int decode, int forked
 ) {
     ragel_c_runner *rp = &st->runners[0];
     if (rp->g_idx >= p->glushkovs_len) return pos;
@@ -3883,9 +3885,8 @@ static RAGEL_NOINLINE int32_t ragel_plain_runner_prefix(
     uint64_t r1 = nw > 1 ? rp->state[1] : 0;
     uint64_t r2 = nw > 2 ? rp->state[2] : 0;
     uint64_t r3 = nw > 3 ? rp->state[3] : 0;
-
-    const uint64_t *restrict exc_flw = gp->exc_flw;
-    const uint32_t exc_rows = gp->exc_flw_rows;
+    uint64_t follow[4] = {0};
+    uint64_t changed = 1;
     const uint64_t *restrict reach_flat = gp->reach_flat;
 
     uint32_t ac_state = (uint32_t)*ac;
@@ -3925,50 +3926,30 @@ static RAGEL_NOINLINE int32_t ragel_plain_runner_prefix(
             next_s1 = (uint16_t)v1;
         }
 
-        if (nw == 1) {
-            uint64_t nr0 = (r0 << 1) & gp->chain_tgt[0];
-            uint64_t exc = r0 & gp->exc_mask[0];
-            while (RAGEL_UNLIKELY(exc != 0)) {
-                int bit = __builtin_ctzll(exc);
-                exc &= exc - 1ULL;
-                if ((uint32_t)bit < exc_rows) nr0 |= exc_flw[bit];
-            }
-            nr0 &= reach_flat[b];
-            if (RAGEL_UNLIKELY((nr0 & gp->last_any[0]) != 0)) break;
-            s0 = next_s0; s1 = next_s1; ac_state = a; seen |= info; r0 = nr0;
-            if (r0 == 0) { st->num_runners = 0; ++i; break; }
-        } else {
-            uint64_t nr[4] = {0, 0, 0, 0};
+        // A loop can stay at the same set of positions for many bytes.
+        // Retain only its outgoing edges. Each byte still filters that
+        // set by its own alphabet and advances the other machines above.
+        if (changed) {
             uint64_t cur[4] = {r0, r1, r2, r3};
-            uint64_t carry = 0;
-            for (int w = 0; w < nw; ++w) {
-                nr[w] = ((cur[w] << 1) | carry) & gp->chain_tgt[w];
-                carry = cur[w] >> 63;
-            }
-            for (int w = 0; w < nw; ++w) {
-                uint64_t exc = cur[w] & gp->exc_mask[w];
-                while (RAGEL_UNLIKELY(exc != 0)) {
-                    int bit = __builtin_ctzll(exc);
-                    exc &= exc - 1ULL;
-                    uint32_t epos = (uint32_t)(w * 64 + bit);
-                    if (epos < exc_rows) {
-                        const uint64_t *flw = exc_flw + (size_t)epos * (size_t)nw;
-                        for (int ww = 0; ww < nw; ++ww) nr[ww] |= flw[ww];
-                    }
-                }
-            }
-            const uint64_t *rk = reach_flat + (size_t)b * (size_t)nw;
-            uint64_t any_nz = 0, any_acc = 0;
-            for (int w = 0; w < nw; ++w) {
-                nr[w] &= rk[w];
-                any_nz |= nr[w];
-                any_acc |= nr[w] & gp->last_any[w];
-            }
-            if (RAGEL_UNLIKELY(any_acc != 0)) break;
-            s0 = next_s0; s1 = next_s1; ac_state = a; seen |= info;
-            r0 = nr[0]; r1 = nr[1]; r2 = nr[2]; r3 = nr[3];
-            if (any_nz == 0) { st->num_runners = 0; ++i; break; }
+            if (nw == 1) ragel_runner_follow(gp, 1, cur, follow);
+            else if (nw == 2) ragel_runner_follow(gp, 2, cur, follow);
+            else ragel_runner_follow(gp, nw, cur, follow);
         }
+        const uint64_t *rk = reach_flat + (size_t)b * (size_t)nw;
+        uint64_t nr0 = follow[0] & rk[0];
+        uint64_t nr1 = nw > 1 ? follow[1] & rk[1] : 0;
+        uint64_t nr2 = nw > 2 ? follow[2] & rk[2] : 0;
+        uint64_t nr3 = nw > 3 ? follow[3] & rk[3] : 0;
+        uint64_t accept = (nr0 & gp->last_any[0]) | (nr1 & gp->last_any[1]) |
+                          (nr2 & gp->last_any[2]) | (nr3 & gp->last_any[3]);
+        uint64_t alive = nr0 | nr1 | nr2 | nr3;
+        // Leave the final byte of a forked runner to the ordered stepper,
+        // including its last live state at a decoder handoff.
+        if (RAGEL_UNLIKELY(accept || (forked && !alive))) break;
+        changed = (r0 ^ nr0) | (r1 ^ nr1) | (r2 ^ nr2) | (r3 ^ nr3);
+        r0 = nr0; r1 = nr1; r2 = nr2; r3 = nr3;
+        s0 = next_s0; s1 = next_s1; ac_state = a; seen |= info;
+        if (!alive) { st->num_runners = 0; ++i; break; }
     }
 
     if (i > pos) {
@@ -4355,7 +4336,11 @@ static RAGEL_NOINLINE int32_t ragel_fork_prefix(
     if (room > RAGEL_SD_DRAIN_BATCH) room = RAGEL_SD_DRAIN_BATCH;
     int32_t last = end - pos > room ? pos + room : end;
     int32_t committed;
-    if (*live) {
+    if (st->num_runners) {
+        // This track is already forked. Queue its committed bytes below,
+        // even when several origins share the same sequence of states.
+        committed = ragel_plain_runner_prefix(p, data, pos, last, ac, *live, any_sol, st, sd, 0, 1);
+    } else if (*live) {
         committed = ragel_plain_prefix(p, data, pos, last, ac, live, 0, any_sol, st, sd, 0, tf);
     } else {
         committed = ragel_plain_ac_prefix(p, data, pos, last, ac, any_sol, st, sd, 0, tf);
@@ -4593,7 +4578,8 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
             int32_t end = scan_limit < n - 1 ? scan_limit : n - 1;
             if (decode && dec_limit < end) end = dec_limit;
             if (decode && sd->forked) {
-                if (!st->num_runners && !active_dfa && active_prod <= 3 && end - i >= 2 &&
+                if ((st->num_runners <= 1 || runners[0].g_idx == runners[1].g_idx) &&
+                    !active_dfa && active_prod <= 3 && end - i >= 2 &&
                     i <= sd->s0_next_idx) {
                     i = ragel_fork_prefix(prog, data, i, end, &ac_state, &active_prod, any_sol,
                                           st, sd, norm_buf, norm_raw_from, norm_raw_to, tf);
@@ -4605,7 +4591,7 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
                     (st->num_runners == 1 || runners[0].g_idx == runners[1].g_idx)) {
                     int32_t radv = ragel_plain_runner_prefix(
                         prog, data, i, end, &ac_state, active_prod, any_sol,
-                        st, sd, decode
+                        st, sd, decode, 0
                     );
                     i = radv;
                     if (i == scan_limit) break;
