@@ -41,6 +41,21 @@ func init() {
 	}
 }
 
+// Count one mask word at a time. A constant base lets the hot ASCII
+// words avoid a variable word index. A byte count cannot exceed the
+// region length, and the caller guarantees that length < regionLogLimit.
+func (sc *Scratch) foldRegionBins(base uint8, mask uint64, a, b uint64, sum float64) (uint64, uint64, float64) {
+	for ; mask != 0; mask &= mask - 1 {
+		c := base | uint8(bits.TrailingZeros64(mask))
+		n := uint64(sc.rawFreq[c])
+		sc.Stats.Freq[c] = uint16(n)
+		sum += regionLogProducts[n&(regionLogLimit-1)]
+		a += histClass[c].first * n
+		b += histClass[c].second * n
+	}
+	return a, b, sum
+}
+
 // finishHistogram reduces only occupied buckets on ordinary fields. No
 // counter can exceed n, so the 16-bit sums cannot carry into
 // adjacent lanes on short fields. Keep the public histogram saturated,
@@ -50,18 +65,14 @@ func (sc *Scratch) finishHistogram(n int) {
 	if n <= 0xffff {
 		var a, b uint64
 		if sc.regionLane && n > 0 && n < regionLogLimit {
-			// A byte cannot occur more often than the region length.
-			// Preserve ascending byte order for the floating point sum.
+
+			// Carry the floating-point sum through all occupied bytes in ascending order.
 			var sum float64
-			for w, m := range st.RawByteMask {
-				for ; m != 0; m &= m - 1 {
-					c := uint8(w<<6 | bits.TrailingZeros64(m))
-					cnt := uint64(freq[c])
-					st.Freq[c] = uint16(cnt)
-					sum += regionLogProducts[cnt&(regionLogLimit-1)]
-					a += histClass[c].first * cnt
-					b += histClass[c].second * cnt
-				}
+			a, b, sum = sc.foldRegionBins(0, st.RawByteMask[0], a, b, sum)
+			a, b, sum = sc.foldRegionBins(64, st.RawByteMask[1], a, b, sum)
+			if st.RawByteMask[2]|st.RawByteMask[3] != 0 {
+				a, b, sum = sc.foldRegionBins(128, st.RawByteMask[2], a, b, sum)
+				a, b, sum = sc.foldRegionBins(192, st.RawByteMask[3], a, b, sum)
 			}
 
 			sc.cachedRawEntropy = max(0, fieldLog2[n]-sum/float64(n))

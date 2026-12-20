@@ -152,3 +152,41 @@ func TestCachedRawEntropyRegionReuse(t *testing.T) {
 		}
 	}
 }
+
+// Vary occupancy across all four words, including adjacent boundary bins.
+// A word-local floating-point subtotal could change entropy by one ULP.
+func TestRegionHistogramWords(t *testing.T) {
+	for mask := 1; mask < 16; mask++ {
+		var ref, sc Scratch
+		n := 0
+		for w := 0; w < 4; w++ {
+			if mask&(1<<w) == 0 {
+				continue
+			}
+			for i, offset := range []int{0, 1, 7, 10, 32, 48, 63} {
+				count := []int{19, 3, 11, 7, 5, 1, 29}[i] + 3*w
+				sc.rawFreq[w*64+offset] = uint32(count)
+				sc.Stats.RawByteMask[w] |= uint64(1) << offset
+				n += count
+			}
+		}
+		ref.rawFreq, ref.Stats.RawByteMask = sc.rawFreq, sc.Stats.RawByteMask
+		ref.finishHistogram(n)
+		sc.regionLane = true
+		sc.finishHistogram(n)
+		if sc.Stats != ref.Stats {
+			t.Fatalf("words %04b differ from the generic reduction", mask)
+		}
+		var sum float64
+		for _, c := range ref.Stats.Freq {
+			if c > 1 {
+				sum += float64(float64(c) * math.Log2(float64(c)))
+			}
+		}
+		want := math.Log2(float64(n)) - sum/float64(n)
+		got, ok := sc.CachedRawEntropy()
+		if !ok || math.Float64bits(got) != math.Float64bits(want) {
+			t.Fatalf("words %04b entropy %.17g, want %.17g", mask, got, want)
+		}
+	}
+}
