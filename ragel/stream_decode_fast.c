@@ -1318,6 +1318,19 @@ static inline void sd_add_counts(ragel_c_sd_state *sd, uint64_t a, uint64_t b) {
     sd->norm_slashes += (uint16_t)(b >> 48);
 }
 
+// A complete pair can extend a valid stream or an absorbing reject state.
+// In the latter case only the byte masks and trim bounds advance here.
+static inline void sd_commit_utf8_pair(ragel_c_sd_state *sd, int32_t idx, uint8_t v, uint8_t x) {
+    if (!sd->dec_utf8_state) {
+        uint32_t r = ((v & 31u) << 6) | (x & 63u);
+        sd->dec_rune = r;
+        sd->norm_letter_bytes += 2 * ((sd_letters[r >> 6] >> (r & 63)) & 1);
+    }
+    sd->norm_byte_mask[3] |= UINT64_C(1) << (v & 63);
+    sd->norm_byte_mask[2] |= UINT64_C(1) << (x & 63);
+    sd_commit_non_ws(sd, idx, 2, v, x);
+}
+
 static inline void sd_commit_utf8_triple(ragel_c_sd_state *sd, int32_t idx, uint8_t v, uint8_t x, uint8_t y) {
     uint32_t r = ((v & 15u) << 12) | ((x & 63u) << 6) | (y & 63u);
     sd->dec_rune = r;
@@ -1409,14 +1422,7 @@ static inline void sd_emit_literals(ragel_c_sd_state *sd, ragel_sd_buffers q, in
             (sd->dec_utf8_state == 0 || sd->dec_utf8_state == 12)) {
             uint8_t x = q.q2_data[j + 1];
             if ((x & 192) == 128) {
-                if (!sd->dec_utf8_state) {
-                    uint32_t r = ((v & 31u) << 6) | (x & 63u);
-                    sd->dec_rune = r;
-                    sd->norm_letter_bytes += 2 * ((sd_letters[r >> 6] >> (r & 63)) & 1);
-                }
-                sd->norm_byte_mask[3] |= UINT64_C(1) << (v & 63);
-                sd->norm_byte_mask[2] |= UINT64_C(1) << (x & 63);
-                sd_commit_non_ws(sd, start + (j - h), 2, v, x);
+                sd_commit_utf8_pair(sd, start + (j - h), v, x);
                 if (age >= 0) age += 2;
                 memcpy(buf + start + (j - h), q.q2_data + j, 2);
                 high += 2;
@@ -1613,7 +1619,28 @@ static inline void sd_finish_stable(
             sd->nt_nl_seen = (uint16_t)((b - last) >> 32);
         }
     }
-    for (; i < n; ++i) sd_accum_norm_byte_stats(sd, buf[i], i);
+    // This queue is final. Commit only complete, unambiguous runes.
+    // Preserve the byte path for content histograms and partial or invalid UTF-8.
+    while (i < n) {
+        uint8_t v = buf[i];
+        if (v >= 0xc2 && v < 0xf0 && !sd->content_enabled && !sd->dec_utf8_state) {
+            if (v < 0xe0 && n - i >= 2 && (buf[i + 1] & 192) == 128) {
+                sd_commit_utf8_pair(sd, i, v, buf[i + 1]);
+                sd->norm_high_bytes += 2;
+                i += 2;
+                continue;
+            }
+            if (v >= 0xe1 && v != 0xed && n - i >= 3 &&
+                (buf[i + 1] & 192) == 128 && (buf[i + 2] & 192) == 128) {
+                sd_commit_utf8_triple(sd, i, v, buf[i + 1], buf[i + 2]);
+                sd->norm_high_bytes += 3;
+                i += 3;
+                continue;
+            }
+        }
+        sd_accum_norm_byte_stats(sd, v, i);
+        ++i;
+    }
     sd->norm_out = n;
     *head += n;
 }

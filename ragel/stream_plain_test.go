@@ -593,6 +593,33 @@ func TestQueuedLiteralTagAge(t *testing.T) {
 	}
 }
 
+// A stable queue has already finished substitutions. Folding its UTF-8
+// suffix must still preserve a partial rune, whitespace, and the histogram.
+func TestStableQueueUTF8Suffix(t *testing.T) {
+	x := newProductPrefixTest(t)
+	for _, text := range []string{
+		"éΩЖ中 \t ß  ", "   世a\n\t一 𝄞 Z",
+		"\xc2\x80\xdf\xbf\xe1\x80\x80\xef\xbf\xbf", "\xffäÖ文",
+		"\x80中", "\xe2中", "\xc2字", "\xff\xe4\xb8\x80",
+		"\xc3\xc3\xa9", "\xe4\xc2\x80", "\xed\xa0\x80Ω", "\xe0\x80\x80",
+	} {
+		for _, prefix := range []string{"%41follow-through", "%2541abc"} {
+			raw := []byte(prefix + text)
+			for _, n := range []int{len(raw), len(raw) - 1, len(raw) - 2} {
+				for _, min := range []int{0, 1} {
+					opt := x.modes[0]
+					opt.ContentMinBytes = min
+					x.check(t, raw[:n], 0, opt)
+					a, b := x.fast.ContentHistogram(TrackDecoded), x.slow.ContentHistogram(TrackDecoded)
+					if (a == nil) != (b == nil) || (a != nil && *a != *b) {
+						t.Fatalf("decoded byte counts differ for %q", raw[:n])
+					}
+				}
+			}
+		}
+	}
+}
+
 // The second decoded queue may only combine complete literal pairs.
 // Exercise both edges of the lookahead, including a lead that becomes
 // special only after the previous layer has emitted its continuation.
