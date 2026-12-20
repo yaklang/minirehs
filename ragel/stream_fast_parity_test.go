@@ -1434,3 +1434,58 @@ func TestChainGuardUsesCurrentTrack(t *testing.T) {
 		}
 	}
 }
+
+// A failed lookahead must not change the prefix seen at a callback.
+// Trim-only advances also have to yield to line starts and prefix hits.
+func TestTrimPrefixCommitOrder(t *testing.T) {
+	b := NewBuilder()
+	first, last, line := b.Flag("first"), b.Flag("last"), b.Flag("line")
+	b.PrefixFlag(PrefixSOI, true, first, "other")
+	b.PrefixFlag(PrefixTrimSOI, true, first, "catalog")
+	b.PrefixFlag(PrefixTrimSOI, true, last, "catalog/item")
+	b.LinePrefixFlag(false, true, line, "item")
+	type visit struct {
+		track      TrackKind
+		end, start int
+		state      uint16
+	}
+	var visits []visit
+	b.OnMatch(b.LitI("tal"), func(c *ActionCtx) {
+		visits = append(visits, visit{c.Track(), c.MatchEnd(), c.tr.trimStartIdx, c.tr.trimSOIState})
+	})
+	p, err := b.Compile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	ref := p.PureGoView()
+	fast, slow := newContentScratch(t, p), newContentScratch(t, ref)
+	var roles [256]uint8
+	opt := StreamOptions{CollectMorphology: true, RoleLUT: &roles, EnableInlineDecode: true, EnableBase64Peek: true, EnableSyntaxWindow: true}
+	for _, raw := range []string{
+		"catalog/item", "cataloz/item", " CATalog/item", "\t CataL\nItem",
+		"cata\ritem", " \tcatalog\r\nitem", "%20catalog/item", "ca%74alog/item",
+		"%09catal%0aitem", "catalog/z", "catal", "other",
+	} {
+		input := []byte(raw + " after the prefix")
+		visits = visits[:0]
+		if _, err := ref.ScanStream(input, 0, opt, slow); err != nil {
+			t.Fatal(err)
+		}
+		want := slices.Clone(visits)
+		visits = visits[:0]
+		if _, err := p.ScanStream(input, 0, opt, fast); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(visits, want) {
+			t.Fatalf("visits for %q: %v want %v", raw, visits, want)
+		}
+		for _, flag := range []FlagID{first, last, line} {
+			for _, track := range []TrackKind{TrackRaw, TrackDecoded} {
+				if fast.TrackHasFlag(track, flag) != slow.TrackHasFlag(track, flag) {
+					t.Fatalf("flag %d track %d for %q", flag, track, raw)
+				}
+			}
+		}
+	}
+}

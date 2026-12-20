@@ -2163,7 +2163,7 @@ static RAGEL_NOINLINE void ragel_ac_commit(
 
 typedef struct {
     uint16_t raw_soi, trim_soi, sol_strict, sol_indent;
-    uint8_t  in_lead_trim, in_line_indent;
+    uint8_t  in_lead_trim, in_line_indent, trim_only;
     int32_t  trim_start, sol_strict_start, sol_indent_start;
     uint16_t raw_soi_hit, trim_soi_hit, sol_strict_hit, sol_indent_hit;
 } ragel_trie_step_res;
@@ -2198,6 +2198,22 @@ static RAGEL_NOINLINE int ragel_tries_precheck(
     uint16_t sol_strict = st->sol_strict_state;
     uint16_t sol_indent = st->sol_indent_state;
     uint8_t in_line_indent = st->in_line_indent;
+
+    // After the start of a trimmed token, only its prefix trie may be
+    // left. A line break can restart the line tries. Stage a silent
+    // transition until the other machines accept this byte.
+    out->trim_only = 0;
+    if (trim_soi != RAGEL_DEAD_DFA_STATE && !in_lead_trim && !in_line_indent &&
+        (uint16_t)(raw_soi & sol_strict & sol_indent) == RAGEL_DEAD_DFA_STATE &&
+        b != '\r' && b != '\n' && (prog->trim_soi.track_mask & (1u << st->track_kind))) {
+        const ragel_c_trie *tr = &prog->trim_soi;
+        uint32_t v = tr->trans[((uint32_t)trim_soi << tr->alpha_shift) | tr->alpha_map[b]];
+        if (!(v & 0x80000000u)) {
+            out->trim_only = 1;
+            out->trim_soi = (uint16_t)v;
+            return 0;
+        }
+    }
 
     out->raw_soi = raw_soi;
     out->trim_soi = trim_soi;
@@ -4715,10 +4731,15 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
 
         uint64_t enter_dfa = 0;
         if (RAGEL_UNLIKELY(tries_active)) {
-            uint8_t pre_fence = (st->ctx & RAGEL_CTX_CODE_FENCE_MASK) != 0;
-            enter_dfa = ragel_tries_commit(prog, &tres, pre_fence, st, active_dfa,
-                                           tf->flags, tf->unf_flags, tf->pend_exact_flags, tf->pend_exact_unf);
-            trie_live = ragel_trie_live(st);
+            if (tres.trim_only) {
+                st->trim_soi_state = tres.trim_soi;
+                trie_live = tres.trim_soi != RAGEL_DEAD_DFA_STATE;
+            } else {
+                uint8_t pre_fence = (st->ctx & RAGEL_CTX_CODE_FENCE_MASK) != 0;
+                enter_dfa = ragel_tries_commit(prog, &tres, pre_fence, st, active_dfa,
+                                               tf->flags, tf->unf_flags, tf->pend_exact_flags, tf->pend_exact_unf);
+                trie_live = ragel_trie_live(st);
+            }
         }
 
         if (RAGEL_UNLIKELY(had_runners != 0)) {
