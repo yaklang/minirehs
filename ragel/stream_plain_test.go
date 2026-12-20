@@ -593,6 +593,38 @@ func TestQueuedLiteralTagAge(t *testing.T) {
 	}
 }
 
+// The second decoded queue may only combine complete literal pairs.
+// Exercise both edges of the lookahead, including a lead that becomes
+// special only after the previous layer has emitted its continuation.
+func TestQueuedUTF8Pairs(t *testing.T) {
+	x := newProductPrefixTest(t)
+	for _, text := range []string{
+		"\xc2\x80éΩЖאش\xdf\xbf", "\xc0\x80\xc1\x9f", "\xffàΩ中",
+		"\xc3%a9", "\xc4%258a\xc4%258d", "\xc4\x8b", "\xe4\xc3\xa9",
+		"\xc3 \xc2", "\xc3\xc3\xa9\x80", " > \tä\n  ",
+	} {
+		for _, pad := range []int{0, 15, 1078, 1080, 2160, 2175} {
+			raw := append([]byte("%25%32%30<"), bytes.Repeat([]byte{'z'}, pad)...)
+			at := len(raw)
+			raw = append(raw, text...)
+			raw = append(raw, "%255Cname space after queue and extra text  "...)
+			for _, limit := range []int{at + 1, at + 2, len(raw)} {
+				opt := x.modes[pad&1]
+				opt.MaxDecodeBytes = limit
+				opt.CompactLargeOffsets = pad&1 == 0
+				x.check(t, raw, 0, opt)
+				for j := range x.fast.NormBytes() {
+					a, b := x.fast.NormRawRange(j, j+1)
+					c, d := x.slow.NormRawRange(j, j+1)
+					if a != c || b != d {
+						t.Fatalf("pad=%d limit=%d: source interval at %d", pad, limit, j)
+					}
+				}
+			}
+		}
+	}
+}
+
 func TestQueuedUTF8Carry(t *testing.T) {
 	x := newProductPrefixTest(t)
 	for _, text := range []string{

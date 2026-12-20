@@ -1402,6 +1402,28 @@ static inline void sd_emit_literals(ragel_c_sd_state *sd, ragel_sd_buffers q, in
     // this layer after every committed group or scalar.
     do {
         uint8_t v = q.q2_data[j];
+        // The queue already proved this lead is literal. A complete
+        // pair is one non-space scalar. The absorbing reject state keeps
+        // its old rune and never contributes another letter.
+        if (v >= 0xc2 && v < 0xe0 && end - j >= 2 && !sd->content_enabled &&
+            (sd->dec_utf8_state == 0 || sd->dec_utf8_state == 12)) {
+            uint8_t x = q.q2_data[j + 1];
+            if ((x & 192) == 128) {
+                if (!sd->dec_utf8_state) {
+                    uint32_t r = ((v & 31u) << 6) | (x & 63u);
+                    sd->dec_rune = r;
+                    sd->norm_letter_bytes += 2 * ((sd_letters[r >> 6] >> (r & 63)) & 1);
+                }
+                sd->norm_byte_mask[3] |= UINT64_C(1) << (v & 63);
+                sd->norm_byte_mask[2] |= UINT64_C(1) << (x & 63);
+                sd_commit_non_ws(sd, start + (j - h), 2, v, x);
+                if (age >= 0) age += 2;
+                memcpy(buf + start + (j - h), q.q2_data + j, 2);
+                high += 2;
+                j += 2;
+                continue;
+            }
+        }
         // From a UTF-8 boundary, E1..EF (except ED) and two
         // continuations are one scalar. Leave overlong and surrogate
         // checks to the DFA. Continuations cannot trigger decoding.
