@@ -117,11 +117,11 @@ func (p *Program) newScratch(regionLane bool) (*Scratch, error) {
 		sc.hitBuf = make([]minirehs.Match, 0, 128)
 		sc.initMatchHistory(nc, ns)
 	}
-	sc.rawTrack.init(nc, ns, p, p.newSubStates())
+	sc.rawTrack.init(nc, ns, p, p.newSubStates(regionLane))
 	// Keep user factories in the same lane and call order, even if the
 	// corresponding transform is never taken.
-	sc.decTrack.dormant = p.newSubStates()
-	sc.b64Track.dormant = p.newSubStates()
+	sc.decTrack.dormant = p.newSubStates(regionLane)
+	sc.b64Track.dormant = p.newSubStates(regionLane)
 	if !regionLane {
 		sc.decTrack.ensure(p)
 		sc.b64Track.ensure(p)

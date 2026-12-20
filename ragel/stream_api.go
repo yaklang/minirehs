@@ -113,6 +113,16 @@ type TrackState interface {
 // records subEnteredMask so Reset() and OnEOF() execute normally while keeping
 // activeSubMask == 0 from byte 0 so the C99 fast kernel runs from index 0.
 //
+// An auto-started observer used with SetRegionEOFFilter can implement
+//
+//	ReuseUnchangedRegionReset() bool
+//
+// Returning true allows a redundant Reset to be skipped if this instance
+// was untouched since its last reset. Reset must be idempotent and local.
+// Do not share the state, retain references between regions or depend on
+// the number of resets. Only modify it through callbacks or explicit
+// state lookups. Deferred sketch receivers always retain ordinary resets.
+//
 // With RegionScanner and EnableSketch12, a single active auto-start
 // EOF-only state can opt into deferred raw hashing by implementing
 //
@@ -181,6 +191,11 @@ type TrackState interface {
 type EOFOnlyTrackState interface {
 	TrackState
 	EOFOnly() bool
+}
+
+type regionResetObserver interface {
+	EOFOnlyTrackState
+	ReuseUnchangedRegionReset() bool
 }
 
 // regionSketchReceiver is the optional raw transfer described on
@@ -1651,6 +1666,7 @@ func (c *ActionCtx) EnterSubMachine(id SubMachineID) {
 		if c.tr.subs[id] != nil {
 			c.tr.subs[id].Reset()
 		}
+		c.tr.freshSubs &^= bit
 		c.tr.activeSubMask |= bit
 		c.tr.subEnteredMask |= bit
 	}
@@ -2008,6 +2024,10 @@ func (sc *Scratch) TrackSubState(tr TrackKind, id SubMachineID) TrackState {
 	t := sc.trackPtr(tr)
 	if t == nil || int(id) >= len(t.subs) {
 		return nil
+	}
+	// A visitor can mutate a borrowed observer, even after EOF.
+	if bit := uint64(1) << id; t.freshSubs&bit != 0 {
+		t.freshSubs &^= bit
 	}
 	return t.subs[id]
 }

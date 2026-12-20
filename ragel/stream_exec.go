@@ -154,6 +154,9 @@ type trackRuntime struct {
 	dirtyChainMask [DirtyChainWords]uint64
 	dirtyCatMask   uint16
 	dirtyBigramRow uint16
+
+	reuseResetMask uint64 // opted-in EOF observers on this lane
+	freshSubs      uint64 // still reset, subject to subAccessMask
 }
 
 func (tr *trackRuntime) dfaStateOf(id DFAID) DFAState {
@@ -188,17 +191,35 @@ func (tr *trackRuntime) clearPendingTrim() {
 // Factories belong to the lane for its lifetime and are never pooled.
 type derivedTrack struct {
 	*trackRuntime
-	dormant []TrackState
+	dormant laneSubs
 }
 
-func (p *Program) newSubStates() []TrackState {
+type laneSubs struct {
+	states         []TrackState
+	reuseResetMask uint64
+}
+
+func (p *Program) newSubStates(regionLane bool) laneSubs {
+	var subs laneSubs
 	if len(p.subFactories) == 0 {
-		return nil
+		return subs
 	}
-	subs := make([]TrackState, len(p.subFactories))
+	subs.states = make([]TrackState, len(p.subFactories))
+	var eligible uint64
+	if regionLane && p.regionEOF != nil {
+		eligible = p.subAutoStartMask & p.subEOFOnlyMask &^ p.deferredSketchMask
+	}
 	for i, fn := range p.subFactories {
-		if fn != nil {
-			subs[i] = fn()
+		if fn == nil {
+			continue
+		}
+		subs.states[i] = fn()
+		bit := uint64(1) << i
+		if eligible&bit == 0 {
+			continue
+		}
+		if state, ok := subs.states[i].(regionResetObserver); ok && state.ReuseUnchangedRegionReset() {
+			subs.reuseResetMask |= bit
 		}
 	}
 	return subs
@@ -208,7 +229,7 @@ func (tr *derivedTrack) ensure(p *Program) {
 	if tr.trackRuntime == nil {
 		tr.trackRuntime = new(trackRuntime)
 		tr.init(p.numChains, p.totalStepSlots, p, tr.dormant)
-		tr.dormant = nil
+		tr.dormant = laneSubs{}
 	}
 }
 
@@ -222,8 +243,9 @@ func (tr *derivedTrack) start(p *Program, kind TrackKind, ctx ContextFlag, opts 
 	tr.reset(p.numChains, p.totalStepSlots, ctx, p, opts.SkipSubMachines)
 }
 
-func (tr *trackRuntime) init(nc, ns int, p *Program, subs []TrackState) {
-	tr.subs = subs
+func (tr *trackRuntime) init(nc, ns int, p *Program, subs laneSubs) {
+	tr.subs = subs.states
+	tr.reuseResetMask = subs.reuseResetMask
 	tr.prog = p
 	nHist := ns * stepHistSlots
 	i32Words := 3*nHist + 4*nc
@@ -428,9 +450,12 @@ func (tr *trackRuntime) reset(nc, ns int, initCtx ContextFlag, p *Program, skipS
 		tr.dfaEnteredMask = 0
 	}
 	if p != nil && len(tr.subs) > 0 {
-		tr.subAccessMask = 0
 		autoSubs := p.subAutoStartMask &^ skipSubMask
-		m := autoSubs
+		// A previous reset is still valid only if the observer was never
+		// borrowed, entered or called. A skipped observer starts cold next time.
+		m := autoSubs &^ (tr.freshSubs &^ tr.subAccessMask)
+		tr.freshSubs = autoSubs & tr.reuseResetMask
+		tr.subAccessMask = 0
 		for m != 0 {
 			bit := bits.TrailingZeros64(m)
 			m &= m - 1
@@ -443,6 +468,7 @@ func (tr *trackRuntime) reset(nc, ns int, initCtx ContextFlag, p *Program, skipS
 	} else {
 		tr.activeSubMask = 0
 		tr.subEnteredMask = 0
+		tr.freshSubs = 0
 	}
 	if p != nil && len(p.machines) > 0 {
 		cm0 := &p.machines[0]
@@ -1324,6 +1350,7 @@ func (p *Program) applyDFAEffects(
 					if tr.subs[eff.id] != nil {
 						tr.subs[eff.id].Reset()
 					}
+					tr.freshSubs &^= bit
 					tr.activeSubMask |= bit
 					tr.subEnteredMask |= bit
 				}
@@ -2115,6 +2142,7 @@ func (p *Program) finalizeTrackEOF(sc *Scratch, tr *trackRuntime, trackKind Trac
 		sm := tr.subEnteredMask
 		if sc.regionLane && p.regionEOF != nil {
 			sm &= p.regionEOF(&sc.actx, sm, tr.subAccessMask) | ^p.subEOFOnlyMask
+			tr.freshSubs &^= sm
 		}
 		for sm != 0 {
 			id := bits.TrailingZeros64(sm)
