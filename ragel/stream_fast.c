@@ -2730,6 +2730,72 @@ static RAGEL_NOINLINE void ragel_morph_bracket_quote(ragel_c_scan_state *st, uin
 #include "morph_block.h"
 
 #ifdef RAGEL_BLOCK_STATS
+// In each band of twelve, a byte belongs to one or two adjacent windows.
+// Accumulate the suffix counts from right to left. Each byte of counts
+// is a separate counter, with at most 24 increments and no carry.
+static inline RAGEL_FORCEINLINE void ragel_win24_band(
+    const uint8_t *data, unsigned base, uint32_t lanes,
+    uint8_t *next, uint32_t *counts, uint64_t *left, uint64_t *right
+) {
+#if defined(__clang__)
+#pragma clang loop unroll_count(12)
+#elif defined(__GNUC__) && __GNUC__ >= 8
+#pragma GCC unroll 12
+#endif
+    for (unsigned i = base + 12; i > base;) {
+        --i;
+        unsigned b = data[i], p = next[b];
+        next[b] = (uint8_t)i;
+        counts[i] = counts[p] + lanes;
+        // Discard the successor when it is in this window. Otherwise
+        // discard i itself, since it has no later equal byte here.
+        if (left) *left |= UINT64_C(1) << (p < base + 12 ? p : i);
+        if (right) *right |= UINT64_C(1) << (p < base + 24 ? p : i);
+    }
+}
+
+// Up to four windows at stride twelve cover sixty bytes. Slot 63
+// is the empty suffix, also used when a reduction finishes early.
+static RAGEL_NOINLINE void ragel_win24_overlap(const uint8_t *data, ragel_c_scan_state *st, int four) {
+    uint8_t next[256];
+    uint32_t counts[64];
+    uint64_t a = 0, b = 0, c = 0, d = 0;
+    memset(next, 63, sizeof(next));
+    counts[63] = 0;
+    // The fourth lane is ignored if only three windows are complete.
+    if (four) ragel_win24_band(data, 48, 0x01000000u, next, counts, &d, NULL);
+    ragel_win24_band(data, 36, 0x01010000u, next, counts, &c, &d);
+    ragel_win24_band(data, 24, 0x00010100u, next, counts, &b, &c);
+    ragel_win24_band(data, 12, 0x00000101u, next, counts, &a, &b);
+    ragel_win24_band(data,  0, 0x00000001u, next, counts, NULL, &a);
+
+    // Only the first occurrence of a repeated byte survives. Retire it
+    // in original byte order, separately for each floating-point sum.
+    const uint64_t mask = 0xffffffu, sentinel = UINT64_C(1) << 63;
+    a = ~a & mask;
+    b = ~b & (mask << 12);
+    c = ~c & (mask << 24);
+    d = four ? ~d & (mask << 36) : 0;
+    double sa = 0, sb = 0, sc = 0, sd = 0;
+    while (a | b | c | d) {
+        sa += ragel_win24_clog2c[counts[__builtin_ctzll(a | sentinel)] & 255u];
+        sb += ragel_win24_clog2c[(counts[__builtin_ctzll(b | sentinel)] >> 8) & 255u];
+        sc += ragel_win24_clog2c[(counts[__builtin_ctzll(c | sentinel)] >> 16) & 255u];
+        sd += ragel_win24_clog2c[counts[__builtin_ctzll(d | sentinel)] >> 24];
+        a &= a - 1;
+        b &= b - 1;
+        c &= c - 1;
+        d &= d - 1;
+    }
+    const double h[4] = {ragel_win24_finish(sa), ragel_win24_finish(sb),
+                         ragel_win24_finish(sc), ragel_win24_finish(sd)};
+    for (unsigned j = 0; j < 3u + four; ++j) {
+        if (h[j] < st->min_win_entropy) st->min_win_entropy = h[j];
+        if (h[j] > st->max_win_entropy) st->max_win_entropy = h[j];
+    }
+    st->has_win_entropy = 1;
+}
+
 // Advance two independent histograms in the same loop. Both windows
 // must already be committed, even when they overlap. The slot numbers
 // and floating-point additions stay local to each window.
@@ -4919,6 +4985,13 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
         while (st->next_win_end >= commit_start && st->next_win_end < i) {
             int32_t wi = st->next_win_end;
             if (!content && st->win_step < i - wi) {
+                if (st->win_step == 12 && i - wi > 24) {
+                    int four = i - wi > 36;
+                    int32_t advance = four ? 48 : 36;
+                    ragel_win24_overlap(data + (wi - 23), st, four);
+                    st->next_win_end = wi <= INT32_MAX - advance ? wi + advance : -1;
+                    continue;
+                }
                 int32_t next = wi + st->win_step;
                 ragel_win24_pair(data + (wi - 23), data + (next - 23), win24_freq256, st);
                 st->next_win_end = st->win_step <= INT32_MAX - next ? next + st->win_step : -1;

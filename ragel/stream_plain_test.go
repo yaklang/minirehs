@@ -861,3 +861,53 @@ func TestProductPrefixRetirement(t *testing.T) {
 		}
 	}
 }
+
+// A three-window group needs 48 committed bytes, a fourth window needs
+// 60. Compare all stats against the byte loop without a prefix plan.
+func TestWindowEntropyOverlap(t *testing.T) {
+	x := newProductPrefixTest(t)
+	check := func(raw []byte) {
+		t.Helper()
+		x.check(t, raw, 0, x.modes[1])
+	}
+	// An AS callback can split a group even in a much longer field.
+	for _, n := range []int{47, 48, 49, 59, 60, 61, 72, 95, 96, 107, 108, 109, 512, 513} {
+		for _, split := range []int{-1, 0, 22, 23, 34, 35, 46, 47, 48, 58, 59, 60, 94, 95, 106, 107} {
+			if split+2 > n {
+				continue
+			}
+			raw := make([]byte, n)
+			for i := range raw {
+				raw[i] = 'a' + byte((i*i+3*i+i/12)%(2+i/12%17))
+			}
+			if split >= 0 {
+				copy(raw[split:], "AS")
+			}
+			check(raw)
+		}
+	}
+	// Only one window contains both endpoints. Losing the very last
+	// successor of its first byte would make all four entropies equal.
+	for start := 0; start <= 36; start += 12 {
+		raw := make([]byte, 60)
+		for i := range raw {
+			raw[i] = byte(i + 64)
+		}
+		raw[start+23] = raw[start]
+		check(raw)
+	}
+	// Give each window a unique extremum, including the tail group
+	// after four complete windows. Reuse the scratch across both cases.
+	for start := 0; start <= 72; start += 12 {
+		flat, distinct := make([]byte, 96), make([]byte, 96)
+		for i := range flat {
+			if i < start || i >= start+24 {
+				flat[i] = byte(i + 64)
+			} else {
+				distinct[i] = byte(i + 64)
+			}
+		}
+		check(flat)
+		check(distinct)
+	}
+}
