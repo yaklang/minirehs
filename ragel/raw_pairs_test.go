@@ -58,8 +58,8 @@ func TestRawPrefixBoundaries(t *testing.T) {
 		t.Helper()
 		o := StreamOptions{SkipLegacyMaterialize: len(raw)%2 == 0}
 		var lv scanLoopVars
-		ref.prepareScanStream(raw, 0, o, slow, &lv, false, regionAuto)
-		ref.finishAndTailScanStream(raw, 0, 0, o, slow, &lv)
+		ref.prepareScanStream(raw, 0, &o, slow, &lv, false, regionAuto)
+		ref.finishAndTailScanStream(raw, 0, 0, &o, slow, &lv)
 		for idx, s := range []*Scratch{native, goOnly} {
 			engine := p
 			if idx == 1 {

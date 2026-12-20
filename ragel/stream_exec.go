@@ -233,7 +233,7 @@ func (tr *derivedTrack) ensure(p *Program) {
 	}
 }
 
-func (tr *derivedTrack) start(p *Program, kind TrackKind, ctx ContextFlag, opts StreamOptions, lv *scanLoopVars) {
+func (tr *derivedTrack) start(p *Program, kind TrackKind, ctx ContextFlag, opts *StreamOptions, lv *scanLoopVars) {
 	tr.ensure(p)
 	tr.trackKind = kind
 	tr.positions.reset(opts.CollectChainPositions)
@@ -2742,7 +2742,7 @@ func (sc *Scratch) pushRawSketchBatch(data []byte) {
 	}
 }
 
-func (p *Program) prepareScanStream(data []byte, initCtx ContextFlag, opts StreamOptions, sc *Scratch, lv *scanLoopVars, forceC99 bool, mode regionMode) {
+func (p *Program) prepareScanStream(data []byte, initCtx ContextFlag, opts *StreamOptions, sc *Scratch, lv *scanLoopVars, forceC99 bool, mode regionMode) {
 	n := len(data)
 	sc.resetStats(n, opts)
 	sc.clearLayouts()
@@ -2871,7 +2871,7 @@ func (st *StreamStats) observeWindowEntropy(h float64) {
 	st.HasWinEntropy = true
 }
 
-func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx ContextFlag, opts StreamOptions, sc *Scratch, lv *scanLoopVars) {
+func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx ContextFlag, opts *StreamOptions, sc *Scratch, lv *scanLoopVars) {
 	n := lv.n
 	freq := &sc.rawFreq
 	roleLUT := opts.RoleLUT
@@ -3311,7 +3311,7 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 	}
 }
 
-func (p *Program) finishDecodedAndB64Stage(data []byte, initCtx ContextFlag, opts StreamOptions, sc *Scratch, lv *scanLoopVars) {
+func (p *Program) finishDecodedAndB64Stage(data []byte, initCtx ContextFlag, opts *StreamOptions, sc *Scratch, lv *scanLoopVars) {
 	if opts.EnableInlineDecode && sc.Stats.HasDecoded {
 		normView := sc.normBuf[:sc.Stats.NormLen]
 		lv.decTrackCur = p.stepTrackSlice(sc, sc.decTrack.trackRuntime, TrackDecoded, data, normView, lv.decTrackCur, sc.Stats.NormLen)
@@ -3354,7 +3354,7 @@ func (p *Program) finishDecodedAndB64Stage(data []byte, initCtx ContextFlag, opt
 	}
 }
 
-func (p *Program) finishAndTailScanStream(data []byte, startI int, initCtx ContextFlag, opts StreamOptions, sc *Scratch, lv *scanLoopVars) {
+func (p *Program) finishAndTailScanStream(data []byte, startI int, initCtx ContextFlag, opts *StreamOptions, sc *Scratch, lv *scanLoopVars) {
 	p.finishRawAndDecodeStage(data, startI, initCtx, opts, sc, lv)
 	p.finishDecodedAndB64Stage(data, initCtx, opts, sc, lv)
 }
@@ -3512,7 +3512,7 @@ func (p *Program) scanStream(data []byte, initCtx ContextFlag, opts StreamOption
 	}
 
 	var lv scanLoopVars
-	p.prepareScanStream(data, initCtx, opts, sc, &lv, false, mode)
+	p.prepareScanStream(data, initCtx, &opts, sc, &lv, false, mode)
 	if lv.n == 0 {
 		p.finalizeTrackEOF(sc, &sc.rawTrack, TrackRaw, data, data)
 		if !opts.SkipLegacyMaterialize {
@@ -3526,7 +3526,7 @@ func (p *Program) scanStream(data []byte, initCtx ContextFlag, opts StreamOption
 		p.scanRawAC(data, sc, &lv)
 		start = len(data)
 	}
-	p.finishAndTailScanStream(data, start, initCtx, opts, sc, &lv)
+	p.finishAndTailScanStream(data, start, initCtx, &opts, sc, &lv)
 	return sc.rawTrack.ctx, nil
 }
 
@@ -3573,14 +3573,14 @@ func (p *Program) scanStreamBatch(inputs [][]byte, initCtx ContextFlag, opts Str
 		if bCount == 0 {
 			return
 		}
-		p.runC99Batch8Fast(bData[:bCount], bSc[:bCount], bLV[:bCount], bProdM[:bCount], opts)
+		p.runC99Batch8Fast(bData[:bCount], bSc[:bCount], bLV[:bCount], bProdM[:bCount], &opts)
 		dCount := 0
 		for k := 0; k < bCount; k++ {
 			sc := bSc[k]
 			lv := &bLV[k]
-			newI := p.unmarshalC99RawOut(bData[k], sc, 0, opts, lv, bProdM[k])
+			newI := p.unmarshalC99RawOut(bData[k], sc, 0, &opts, lv, bProdM[k])
 			lv.batchStarted = true
-			p.finishRawAndDecodeStage(bData[k], newI, initCtx, opts, sc, lv)
+			p.finishRawAndDecodeStage(bData[k], newI, initCtx, &opts, sc, lv)
 			if opts.EnableInlineDecode && sc.Stats.HasDecoded && lv.decTrackCur < sc.Stats.NormLen &&
 				sc.decTrack.curMachine == MachineMain && len(sc.decTrack.runners) <= c99RunnerCapacity &&
 				(sc.decTrack.activeDFAMask&^p.cPureDFAMask) == 0 && sc.decTrack.activeSubMask == 0 {
@@ -3592,7 +3592,7 @@ func (p *Program) scanStreamBatch(inputs [][]byte, initCtx ContextFlag, opts Str
 			p.runC99TrackBatch8Fast(bSc[:bCount], bLV[:bCount], decIdx[:dCount])
 		}
 		for k := 0; k < bCount; k++ {
-			p.finishDecodedAndB64Stage(bData[k], initCtx, opts, bSc[k], &bLV[k])
+			p.finishDecodedAndB64Stage(bData[k], initCtx, &opts, bSc[k], &bLV[k])
 		}
 		bCount = 0
 	}
@@ -3605,14 +3605,14 @@ func (p *Program) scanStreamBatch(inputs [][]byte, initCtx ContextFlag, opts Str
 			}
 			continue
 		}
-		p.prepareScanStream(data, initCtx, opts, sc, &bLV[bCount], true, modes.at(idx))
+		p.prepareScanStream(data, initCtx, &opts, sc, &bLV[bCount], true, modes.at(idx))
 		if sc.rawTrack.curMachine != MachineMain || (sc.rawTrack.activeDFAMask&^p.cPureDFAMask) != 0 || sc.rawTrack.activeSubMask != 0 {
-			p.finishAndTailScanStream(data, 0, initCtx, opts, sc, &bLV[bCount])
+			p.finishAndTailScanStream(data, 0, initCtx, &opts, sc, &bLV[bCount])
 			continue
 		}
 		bData[bCount] = data
 		bSc[bCount] = sc
-		bProdM[bCount] = p.marshalC99RawIn(sc, 0, opts, &bLV[bCount])
+		bProdM[bCount] = p.marshalC99RawIn(sc, 0, &opts, &bLV[bCount], true)
 		bCount++
 		if bCount == batchChunk {
 			flushBatch()
@@ -3622,7 +3622,7 @@ func (p *Program) scanStreamBatch(inputs [][]byte, initCtx ContextFlag, opts Str
 	return nil
 }
 
-func (sc *Scratch) resetStats(bytesTotal int, opts StreamOptions) {
+func (sc *Scratch) resetStats(bytesTotal int, opts *StreamOptions) {
 	st := &sc.Stats
 	st.BytesTotal = bytesTotal
 	sc.hasRawEntropy = false

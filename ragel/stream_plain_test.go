@@ -872,7 +872,7 @@ func TestPlainPrefixWindowCommit(t *testing.T) {
 		copy(raw[24:], bytes.Repeat([]byte("m"), 24))
 		raw[stop] = '!' // Both products have an effect on this byte.
 		var lv scanLoopVars
-		p.prepareScanStream(raw, 0, opts, sc, &lv, false, regionAuto)
+		p.prepareScanStream(raw, 0, &opts, sc, &lv, false, regionAuto)
 		var dst [128]byte
 		end := p.plainPrefix(raw, 3, dst[:], sc, &lv, opts.RoleLUT, false, false)
 		if end != stop {
