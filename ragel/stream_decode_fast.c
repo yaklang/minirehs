@@ -1346,12 +1346,13 @@ static inline RAGEL_FORCEINLINE void sd_copy_ascii(sd_ascii_run *r, const uint8_
 }
 
 // A closed ASCII group cannot change an accepting or rejected UTF-8
-// state. Both tests exclude '<', so the tag state stays closed as well.
+// state. Both tests exclude '<', so the byte mask and length suffice
+// to advance an open tag, including a closer in the middle of a group.
 // End each run on a non-space. This makes the interior blank counts
 // final even when the next byte starts a substitution.
 static inline int32_t sd_emit_ascii(ragel_c_sd_state *sd, ragel_sd_buffers q,
                                     int32_t pos, int32_t end, uint8_t *dst, int32_t start,
-                                    uint64_t *a, uint64_t *b) {
+                                    uint64_t *a, uint64_t *b, int32_t *age) {
     int32_t j = pos;
     sd_ascii_run r = {0};
 #if RAGEL_RAW_WIDTH == 16
@@ -1371,6 +1372,10 @@ static inline int32_t sd_emit_ascii(ragel_c_sd_state *sd, ragel_sd_buffers q,
         j += 4;
     }
     if (j > pos) {
+        if (*age >= 0) {
+            const uint64_t close = (UINT64_C(1) << ' ') | (UINT64_C(1) << '>') | (UINT64_C(1) << '\n');
+            *age = (r.lo & close) ? -1 : *age + (j - pos);
+        }
         sd->norm_byte_mask[0] |= r.lo;
         sd->norm_byte_mask[1] |= r.hi;
         sd_commit_non_ws(sd, start, j - pos, q.q2_data[pos], q.q2_data[j - 1]);
@@ -1416,11 +1421,11 @@ static inline void sd_emit_literals(ragel_c_sd_state *sd, ragel_sd_buffers q, in
                      v < 0xf0 && v != 0xed && sd_queued_literal(q.q2_data, j, sd->q2_tail));
             if (j != first) continue;
         }
-        if (v < 128 && end - j >= 4 && age < 0 && !sd->content_enabled &&
+        if (v < 128 && end - j >= 4 && !sd->content_enabled &&
             (sd->dec_utf8_state == 0 || sd->dec_utf8_state == 12) &&
             (sd->nt_first_non_ws >= 0 || !sd_is_trim_ws(v))) {
             int32_t idx = start + (j - h);
-            int32_t next = sd_emit_ascii(sd, q, j, end, buf + idx, idx, &a, &b);
+            int32_t next = sd_emit_ascii(sd, q, j, end, buf + idx, idx, &a, &b, &age);
             if (next > j) {
                 j = next;
                 continue;
@@ -1658,6 +1663,15 @@ static inline uint16_t sd_next_drain(const ragel_c_sd_state *sd, ragel_sd_buffer
     return RAGEL_SD_LOOKAHEAD + batch;
 }
 
+// Only for literal blocks proven free of '<'. No byte can reopen a
+// closed tag, so the closure tests are independent across the block.
+static inline int32_t sd_literal_age(int32_t age, const uint8_t *src, int n) {
+    if (age < 0) return age;
+    int closed = 0;
+    for (int i = 0; i < n; i++) closed |= sd_update_tag_age(0, src[i]) < 0;
+    return closed ? -1 : age + n;
+}
+
 static void sd_drain_q1(
     ragel_c_sd_state *sd, int at_eof,
     uint8_t *norm_buf, int32_t *norm_raw_from, int32_t *norm_raw_to
@@ -1697,7 +1711,7 @@ static void sd_drain_q1(
         // Ordinary queued bytes cannot begin a substitution or start
         // a tag. Keep the source interval of every byte, including
         // repeated endpoints after a multi-byte emission.
-        if (sd->s1_tag_age < 0 && sd->q1_tail - min_keep - h >= 4 &&
+        if (sd->q1_tail - min_keep - h >= 4 &&
             sd->stage_cap - 4 - sd->q2_tail >= 4) {
             const uint8_t *src = q.q1_data + h;
 #if RAGEL_RAW_WIDTH == 16
@@ -1707,6 +1721,7 @@ static void sd_drain_q1(
                 vst1q_u8(q.q2_data + dst, vld1q_u8(src));
                 memcpy(q.q2_rf + dst, q.q1_rf + h, 16 * sizeof(int32_t));
                 memcpy(q.q2_rt + dst, q.q1_rt + h, 16 * sizeof(int32_t));
+                sd->s1_tag_age = sd_literal_age(sd->s1_tag_age, src, 16);
                 sd->q1_head = h + 16;
                 sd->q2_tail = dst + 16;
                 sd->s1_css_hex_run = 0;
@@ -1718,6 +1733,7 @@ static void sd_drain_q1(
                 memcpy(q.q2_data + dst, src, 4);
                 memcpy(q.q2_rf + dst, q.q1_rf + h, 4 * sizeof(int32_t));
                 memcpy(q.q2_rt + dst, q.q1_rt + h, 4 * sizeof(int32_t));
+                sd->s1_tag_age = sd_literal_age(sd->s1_tag_age, src, 4);
                 sd->q1_head = h + 4;
                 sd->q2_tail = dst + 4;
                 sd->s1_css_hex_run = 0;

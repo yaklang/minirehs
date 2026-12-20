@@ -560,6 +560,39 @@ func TestQueuedLiteralResume(t *testing.T) {
 	}
 }
 
+// A literal run cannot open a tag, but a closing byte inside the run
+// must stop the age counter. The next escape is sensitive to both that
+// counter and the layer on which it first becomes a backslash.
+func TestQueuedLiteralTagAge(t *testing.T) {
+	x := newProductPrefixTest(t)
+	for _, slash := range []string{"%5C", "%255C"} {
+		for _, width := range []int{4, 15, 16, 17, 24, 25, 33} {
+			for _, mark := range []byte{'r', '>', ' ', '\n', '\t'} {
+				word := bytes.Repeat([]byte{'r'}, width)
+				word[min(7, width-1)] = mark
+				const tail = "name example with trailing text"
+				b := []byte("%3C" + string(word) + slash + tail)
+				x.check(t, b, 0, x.modes[1])
+				norm := x.fast.NormBytes()
+				want := tail
+				if width > 24 || mark == '>' || mark == ' ' || mark == '\n' {
+					want = "\\" + tail
+				}
+				if len(norm) != 1+width+len(want) || !bytes.HasSuffix(norm, []byte(want)) {
+					t.Fatalf("width=%d byte=%q slash=%s got %q", width, mark, slash, norm)
+				}
+				for j := range norm {
+					a, b := x.fast.NormRawRange(j, j+1)
+					c, d := x.slow.NormRawRange(j, j+1)
+					if a != c || b != d {
+						t.Fatalf("width=%d byte=%q slash=%s source interval at %d", width, mark, slash, j)
+					}
+				}
+			}
+		}
+	}
+}
+
 func TestQueuedUTF8Carry(t *testing.T) {
 	x := newProductPrefixTest(t)
 	for _, text := range []string{
