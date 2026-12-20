@@ -14,7 +14,15 @@ import (
 // Every accepted region still consumes its own budget and gets a visit in
 // order with its original bytes. Sharing is incompatible with syntax plans.
 func (s *RegionScanner) ReuseEqualRegions() bool {
-	if s.visit == nil || s.stats.Seen != 0 || s.syntax.active() {
+	return !s.syntax.active() && s.ReuseUnobservedRegions()
+}
+
+// ReuseUnobservedRegions has the same input lifetime and read-only
+// requirements as ReuseEqualRegions, but permits a syntax plan. The plan
+// still runs for every index in order. A batch with any selected grammar
+// uses independent lanes and invalidates earlier shared results.
+func (s *RegionScanner) ReuseUnobservedRegions() bool {
+	if s.visit == nil || s.stats.Seen != 0 {
 		return false
 	}
 	s.shared.enabled = true
@@ -43,10 +51,12 @@ func regionBucket(d []byte) uint8 {
 func (s *RegionScanner) scanShared(out []*Scratch) error {
 	m := &s.shared
 	data := s.data[:s.pending]
-	for _, d := range data {
-		if len(d) == 0 || len(d) > regionDecodeMin {
-			// Long fields use the ordinary allocation-aware lane order.
-			// That scan may replace any of the saved lanes.
+	syntax := s.syntax.active()
+	for i, d := range data {
+		if len(d) == 0 || len(d) > regionDecodeMin ||
+			syntax && out[i].rawTrack.grammar != nil && out[i].rawTrack.grammar.opts.Languages != 0 {
+			// Preserve the order chosen for long fields and the lane
+			// configured by selectSyntax. Any saved lane may be replaced.
 			*m = regionSharing{enabled: true}
 			return s.program.scanStreamBatch(data, s.ctx, s.opts, out, s.decoding)
 		}

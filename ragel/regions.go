@@ -88,7 +88,8 @@ func (s *RegionScanner) Begin(ctx ContextFlag, opts StreamOptions, limits Region
 // Push submits a complete region with a caller-defined identifier. Keep data
 // immutable until its visit or the next Flush/Finish. A false result without
 // an error indicates a budget skip. Empty regions count toward MaxRegions.
-// ReuseEqualRegions extends the input lifetime through Finish or Close.
+// ReuseEqualRegions and ReuseUnobservedRegions extend the input lifetime
+// through Finish or Close.
 func (s *RegionScanner) Push(index int, data []byte) (bool, error) {
 	return s.push(index, data, regionAuto)
 }
@@ -133,8 +134,8 @@ func (s *RegionScanner) push(index int, data []byte, mode regionMode) (bool, err
 }
 
 // Flush completes all pending regions. It may be used to release borrowed
-// buffers without ending the sequence unless ReuseEqualRegions was
-// enabled. An error aborts the current message.
+// buffers without ending the sequence unless region sharing was enabled.
+// An error aborts the current message.
 func (s *RegionScanner) Flush() error {
 	if s.visit == nil {
 		return errRegionState

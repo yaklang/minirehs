@@ -89,6 +89,68 @@ func TestSharedRegions(t *testing.T) {
 	}
 }
 
+func TestSharedRegionsSyntaxBoundary(t *testing.T) {
+	b := NewBuilder()
+	blue := b.Flag("blue")
+	b.RuleFlag(blue, b.Lit("blue"))
+	p, err := b.Compile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	for _, prog := range []*Program{p, p.PureGoView()} {
+		s, err := prog.NewRegionScanner()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+		plans, visits := 0, 0
+		plan := func(i int) (SyntaxOptions, TokenReducer) {
+			if i != plans {
+				t.Fatalf("plan %d at position %d", i, plans)
+			}
+			plans++
+			if i == 15 {
+				return SyntaxOptions{Languages: SyntaxTokens, Field: FieldPercent}, testReduce
+			}
+			return SyntaxOptions{}, nil
+		}
+		if err := s.SetLocalFieldTokenPlan(plan); err != nil {
+			t.Fatal(err)
+		}
+		visit := func(i int, d []byte, sc *Scratch) {
+			if i != visits || sc.TrackHasFlag(TrackRaw, blue) != (i != 8) {
+				t.Fatalf("stale scan at %d, visit %d", i, visits)
+			}
+			visits++
+			if r := sc.FieldReduction(); (r != nil) != (i == 15) || r != nil && r[0] == 0 {
+				t.Fatalf("wrong field reduction at %d", i)
+			}
+			if (i < 8 || i >= 16) && sc != s.lanes[0] {
+				t.Fatalf("unobserved batch lost sharing at %d", i)
+			}
+		}
+		if err := s.Begin(0, StreamOptions{EnableInlineDecode: true}, RegionLimits{}, visit); err != nil ||
+			s.ReuseEqualRegions() || !s.ReuseUnobservedRegions() {
+			t.Fatal("invalid reuse setup", err)
+		}
+		for i := 0; i < 24; i++ {
+			d := []byte("blue%20sky")
+			if i == 8 {
+				// The last lane in this batch needs its own grammar. Its
+				// first lane overwrites a previously shared result.
+				d = []byte("red%20sky")
+			}
+			if ok, err := s.Push(i, d); err != nil || !ok {
+				t.Fatal(i, err)
+			}
+		}
+		if st, err := s.Finish(); err != nil || st.Scanned != 24 || st.Batches != 3 || plans != 24 || visits != 24 {
+			t.Fatal(st, plans, visits, err)
+		}
+	}
+}
+
 func TestSharedRegionsLifetime(t *testing.T) {
 	b := NewBuilder()
 	b.RuleFlag(b.Flag("blue"), b.Lit("blue"))
