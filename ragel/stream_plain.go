@@ -61,8 +61,8 @@ func (p *Program) compilePlain() {
 }
 
 // A byte that can produce a match, change the fence or decode mode,
-// or retire a product must go through the usual ordered step. Never
-// cross a window or process the final byte without its EOF filter.
+// or retire a product must go through the usual ordered step. Leave the
+// last byte to the EOF filter.
 func (p *Program) plainPrefix(data []byte, start int, dst []byte, sc *Scratch, lv *scanLoopVars, roles *[256]byte, syntax, decode bool) int {
 	end := start + min(len(data)-1-start, len(dst))
 	if decode {
@@ -85,9 +85,6 @@ func (p *Program) plainPrefix(data []byte, start int, dst []byte, sc *Scratch, l
 			return start
 		}
 		end = min(end, sc.sd.s0NextIdx+room)
-	}
-	if lv.nextWinEnd >= start {
-		end = min(end, lv.nextWinEnd)
 	}
 	if end-start < 6 {
 		return start
@@ -141,6 +138,13 @@ func (p *Program) plainPrefix(data []byte, start int, dst []byte, sc *Scratch, l
 		// committed ASCII bytes and cannot have triggered a callback.
 		prev := uint64(data[start-3]) | uint64(data[start-2])<<8 | uint64(data[start-1])<<16
 		lv.plainAdjacent(prev, dst[:i-start])
+	}
+	// This prefix has no callbacks or content observer. Retire exactly
+	// the windows ending in the committed interval, before the next event.
+	for lv.nextWinEnd >= start && lv.nextWinEnd < i {
+		end := lv.nextWinEnd
+		sc.Stats.observeWindowEntropy(computeWin24EntropyBuf(data[end-23:end+1], &sc.win24Freq))
+		lv.nextWinEnd += lv.winStep
 	}
 	return i
 }

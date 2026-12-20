@@ -2861,6 +2861,16 @@ func (p *Program) prepareScanStream(data []byte, initCtx ContextFlag, opts Strea
 	lv.rawTrimAcc.reset()
 }
 
+func (st *StreamStats) observeWindowEntropy(h float64) {
+	if h < st.MinWinEntropy {
+		st.MinWinEntropy = h
+	}
+	if h > st.MaxWinEntropy {
+		st.MaxWinEntropy = h
+	}
+	st.HasWinEntropy = true
+}
+
 func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx ContextFlag, opts StreamOptions, sc *Scratch, lv *scanLoopVars) {
 	n := lv.n
 	freq := &sc.rawFreq
@@ -3086,13 +3096,7 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 				if sc.content.enabled != 0 {
 					sc.content.window(h)
 				}
-				if h < sc.Stats.MinWinEntropy {
-					sc.Stats.MinWinEntropy = h
-				}
-				if h > sc.Stats.MaxWinEntropy {
-					sc.Stats.MaxWinEntropy = h
-				}
-				sc.Stats.HasWinEntropy = true
+				sc.Stats.observeWindowEntropy(h)
 				lv.nextWinEnd += winStep
 			}
 

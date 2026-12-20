@@ -862,6 +862,35 @@ func TestProductPrefixRetirement(t *testing.T) {
 	}
 }
 
+// An effect ends an otherwise silent prefix. Windows strictly before it
+// must be visible to the dispatcher, including more than one per prefix.
+func TestPlainPrefixWindowCommit(t *testing.T) {
+	x := newProductPrefixTest(t)
+	p, sc, opts := x.stream.PureGoView(), x.fast, x.modes[2]
+	for _, stop := range []int{23, 24, 35, 36, 47, 48, 59, 60, 119, 120, 130} {
+		raw := bytes.Repeat([]byte("Nuz"), 50)
+		copy(raw[24:], bytes.Repeat([]byte("m"), 24))
+		raw[stop] = '!' // Both products have an effect on this byte.
+		var lv scanLoopVars
+		p.prepareScanStream(raw, 0, opts, sc, &lv, false, regionAuto)
+		var dst [128]byte
+		end := p.plainPrefix(raw, 3, dst[:], sc, &lv, opts.RoleLUT, false, false)
+		if end != stop {
+			t.Fatalf("prefix ended at %d, want %d", end, stop)
+		}
+		next, lo, hi := 23, 8.0, 0.0
+		for next < stop {
+			h := computeWin24Entropy(raw[next-23 : next+1])
+			lo, hi = min(lo, h), max(hi, h)
+			next += 12
+		}
+		if lv.nextWinEnd != next || sc.Stats.HasWinEntropy != (next > 23) ||
+			sc.Stats.MinWinEntropy != lo || sc.Stats.MaxWinEntropy != hi {
+			t.Fatalf("incorrect committed windows before effect at %d, next %d, want %d", stop, lv.nextWinEnd, next)
+		}
+	}
+}
+
 // A three-window group needs 48 committed bytes, a fourth window needs
 // 60. Compare all stats against the byte loop without a prefix plan.
 func TestWindowEntropyOverlap(t *testing.T) {
