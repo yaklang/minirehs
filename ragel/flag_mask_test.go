@@ -2,6 +2,31 @@ package ragel
 
 import "testing"
 
+func TestFlagWordBounds(t *testing.T) {
+	var sc Scratch
+	c := ActionCtx{tr: &sc.rawTrack}
+	for i := 0; i <= int(^FlagID(0)); i++ {
+		f := FlagID(i)
+		c.SetFlag(f)
+		valid := i < MaxFlags
+		if c.HasFlag(f) != valid || sc.HasFlag(f) != valid || sc.HasUnfencedFlag(f) != valid ||
+			sc.TrackHasFlag(TrackRaw, f) != valid || sc.TrackHasUnfencedFlag(TrackRaw, f) != valid {
+			t.Fatalf("set flag %d", i)
+		}
+		c.ClearFlag(f)
+		if c.HasFlag(f) || sc.HasFlag(f) || sc.HasUnfencedFlag(f) {
+			t.Fatalf("clear flag %d", i)
+		}
+	}
+	c.SetFlag(0)
+	c.SetFlag(MaxFlags - 1)
+	c.ClearFlag(MaxFlags)
+	c.ClearFlag(^FlagID(0))
+	if !c.HasFlag(0) || !c.HasFlag(MaxFlags-1) {
+		t.Fatal("out-of-range ID wrapped onto a live flag")
+	}
+}
+
 func TestTrackHasAnyFlag(t *testing.T) {
 	var sc Scratch
 	sc.decTrack.trackRuntime = new(trackRuntime)
@@ -64,6 +89,54 @@ func TestFlagUnionOnlyIncludesActiveTracks(t *testing.T) {
 			}
 			if sc.HasFlag(f) != any || sc.HasUnfencedFlag(f) != unfenced {
 				t.Fatalf("enabled=%d flag=%d", enabled, f)
+			}
+		}
+	}
+}
+
+func TestTrackEffects(t *testing.T) {
+	var sc Scratch
+	sc.decTrack.trackRuntime = new(trackRuntime)
+	sc.b64Track.trackRuntime = new(trackRuntime)
+	var empty *Scratch
+	if flags, slots, chains := empty.TrackEffects(TrackRaw, nil, nil); flags || slots || chains != 0 {
+		t.Fatal("nil probe")
+	}
+	for kind := TrackRaw; kind <= TrackBase64; kind++ {
+		sc.Stats.HasDecoded, sc.Stats.B64Len = true, 1
+		tr := sc.trackPtr(kind)
+		c := ActionCtx{tr: tr, sc: &sc, trackKind: kind}
+		tr.dirtyChainMask[0] = uint64(1) << uint(61+kind)
+		for i := 0; i < MaxFlags; i++ {
+			f, s := FlagID(i), SlotID(i%MaxSlots)
+			fm := BuildFlagMask(f)
+			var sm [MaxSlots / 64]uint64
+			sm[s>>6] = 1 << (s & 63)
+			c.SetFlag(f)
+			c.SetSlot(s, -1)
+			for k := TrackRaw; k <= TrackBase64; k++ {
+				a, b, m := sc.TrackEffects(k, &fm, &sm)
+				if a != sc.TrackHasAnyFlag(k, &fm) || b != (sc.TrackSlot(k, s) != 0) || m != sc.TrackActiveChainMask(k) {
+					t.Fatalf("track %d/%d, flag %d slot %d", kind, k, f, s)
+				}
+			}
+			c.ClearFlag(f)
+			if a, b, m := sc.TrackEffects(kind, &fm, &sm); a || !b || m != tr.dirtyChainMask[0] {
+				t.Fatal("flag cleared before EOF")
+			}
+			c.AddSlot(s, 1)
+			if a, b, _ := sc.TrackEffects(kind, &fm, &sm); a || b {
+				t.Fatal("dirty slot with zero value")
+			}
+		}
+		tr.chainHits = make([]uint16, 65)
+		if a, b, m := sc.TrackEffects(kind, nil, nil); a || b || m != ^uint64(0) {
+			t.Fatal("large chain set")
+		}
+		sc.Stats.HasDecoded, sc.Stats.B64Len = false, 0
+		if kind != TrackRaw {
+			if a, b, m := sc.TrackEffects(kind, nil, nil); a || b || m != 0 {
+				t.Fatal("unavailable track")
 			}
 		}
 	}

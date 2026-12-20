@@ -135,8 +135,10 @@ type Builder struct {
 	regNames        []string
 	parallelDFAs    []parallelDFASpec
 	trackStateSpecs []trackStateSpec
+	regionEOF       func(*ActionCtx, uint64, uint64) uint64
 	modules         []string
 	runePrefixes    bool
+	acLookbehind    bool
 }
 
 // NewBuilder creates an empty Ragel-style operator chain compiler builder.
@@ -152,6 +154,12 @@ func NewBuilder() *Builder {
 // when runners are admitted. Leave disabled for programs that depend on
 // the original order of simultaneous callbacks or runner eviction.
 func (b *Builder) EnableRunePrefixes() { b.runePrefixes = true }
+
+// EnableACLookbehind lets the streaming compiler eliminate literal triggers
+// whose mandatory left character class cannot match. Only use it when all
+// callbacks consume the input contiguously, without FGoto, FCall, FRet or
+// FHold. Multiple machines and per-byte hooks retain the ordinary DFA.
+func (b *Builder) EnableACLookbehind() { b.acLookbehind = true }
 
 // Lit constructs a case-sensitive literal operator.
 func (b *Builder) Lit(s string) Expr {

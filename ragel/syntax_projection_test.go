@@ -246,6 +246,10 @@ func FuzzSyntaxProjection(f *testing.F) {
 	for _, s := range []string{`xAS%20YAS...`, `a+b+c`, `test\uD840\uDF82`, `plain%`, `pASs...`, `YWJjZA%3D%3D`, `YQ`} {
 		f.Add([]byte(s), byte(1), byte(0))
 	}
+	// Both encodings select the local percent observer. The second
+	// cuts the input in the first triplet.
+	f.Add([]byte("na%6De%20AS%20xyz%G0"), byte(36), byte(0))
+	f.Add([]byte("note%20AS%20x"), byte(32|16), byte(6))
 	o := StreamOptions{EnableInlineDecode: true, EnableBase64Peek: true, CollectMorphology: true, EnableSketch12: true, SkipLegacyMaterialize: true}
 	type pair struct {
 		p   *Program
@@ -286,7 +290,11 @@ func FuzzSyntaxProjection(f *testing.F) {
 			if _, err := x.p.ScanStream(b, 0, o, x.ref); err != nil {
 				t.Fatal(err)
 			}
-			if err := x.reg.SetFieldTokenPlan(plan); err != nil {
+			setPlan := x.reg.SetFieldTokenPlan
+			if enc&32 != 0 {
+				setPlan = x.reg.SetLocalFieldTokenPlan
+			}
+			if err := setPlan(plan); err != nil {
 				t.Fatal(err)
 			}
 			if err := x.reg.Begin(0, o, RegionLimits{}, func(_ int, _ []byte, s *Scratch) {
@@ -302,4 +310,150 @@ func FuzzSyntaxProjection(f *testing.F) {
 			}
 		}
 	})
+}
+
+// A local plan may use the Go lexer on a committed span. Compare it to
+// the synchronous lexer with the same reducer across cutoffs, callbacks
+// inside ordinary words and percent sequences, and reused lanes.
+func TestLocalFieldTokenPlan(t *testing.T) {
+	p := syntaxProgram(t)
+	defer p.Close()
+	opts := contentOptions()
+	opts.ContentMinBytes = 0
+	inputs := [][]byte{
+		[]byte("item%20AS%20title%3D%34%32"),
+		[]byte("%20%2AS%0Aas%2"),
+		[]byte("book%20AS%G1part"),
+		[]byte("AS+%2B%25%30%00%FF"),
+		[]byte("AS%20x%41%42%43"),
+		[]byte("unit%20AS%09amount"),
+		[]byte("title\\u0020AS\\u0020item"),
+		[]byte("AS 2e4"),
+		[]byte("uABEf%41xCaFE%20XbfZG%2A"),
+		[]byte("onabcdefghI%4A%6Bonabcdefghij"),
+		[]byte("username%20AND%20account%2"),
+		[]byte("qword%41alpha09%G0suffix"),
+		[]byte(`xCafE\u0041AbcDEFgHiJ\uD83D\uDE03uAbZZ`),
+	}
+	for _, n := range []int{maxLocalFieldBytes - 1, maxLocalFieldBytes, maxLocalFieldBytes + 1} {
+		inputs = append(inputs, bytes.Repeat([]byte("a%20AS%2B"), (n+8)/9)[:n])
+	}
+	plan := func(i int) (SyntaxOptions, TokenReducer) {
+		o := SyntaxOptions{Languages: SyntaxAll, Field: FieldPercent}
+		switch i {
+		case 3:
+			o.MaxTokens = 3
+		case 4:
+			o.MaxBytes = 8 // cut in the second escape
+		case 5:
+			o.FieldProfile = true
+		case 6, 12:
+			o.Field = FieldJSONString
+		case 7:
+			o.Field = FieldIdentity
+		}
+		return o, testReduce
+	}
+	for _, engine := range []*Program{p, p.PureGoView()} {
+		reg, err := engine.NewRegionScanner()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer reg.Close()
+		ref, err := engine.NewScratch()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ref.Close()
+		for _, local := range []bool{true, false, true} {
+			set := reg.SetFieldTokenPlan
+			if local {
+				set = reg.SetLocalFieldTokenPlan
+			}
+			if err := set(plan); err != nil {
+				t.Fatal(err)
+			}
+			seen := 0
+			visit := func(i int, b []byte, sc *Scratch) {
+				o, reduce := plan(i)
+				if i != seen || sc.rawTrack.localTokens != (local && len(b) <= maxLocalFieldBytes && !o.FieldProfile) {
+					t.Fatalf("field %d, local plan %t", i, local)
+				}
+				seen++
+				if err := ref.SetSyntaxReducer(o, reduce); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := engine.ScanStream(b, 0, opts, ref); err != nil {
+					t.Fatal(err)
+				}
+				checkProjectedLane(t, ref, sc, o, true)
+				for j := 0; j < sc.Stats.NormLen; j++ {
+					a, z := ref.NormRawRange(j, j+1)
+					lo, hi := sc.NormRawRange(j, j+1)
+					if a != lo || z != hi {
+						t.Fatalf("field %d normalized position %d", i, j)
+					}
+				}
+			}
+			if err = reg.Begin(0, opts, RegionLimits{}, visit); err != nil {
+				t.Fatal(err)
+			}
+			if reg.SetLocalFieldTokenPlan(nil) == nil {
+				t.Fatal("changed a running plan")
+			}
+			for i, b := range inputs {
+				if ok, err := reg.Push(i, b); err != nil || !ok {
+					t.Fatal(i, err)
+				}
+			}
+			if _, err = reg.Finish(); err != nil || seen != len(inputs) {
+				t.Fatal(seen, err)
+			}
+		}
+		if err = reg.SetLocalFieldTokenPlan(nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// Compare the state on each side of the split, before EOF can turn
+// unfinished words, failed escapes or different offsets into the same token.
+func TestLocalPercentSpanBoundaries(t *testing.T) {
+	makeTrack := func() *trackRuntime {
+		s, err := NewSyntaxState(SyntaxOptions{Languages: SyntaxAll, Field: FieldPercent}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.fieldOnly = true
+		return &trackRuntime{grammar: s}
+	}
+	fast, ref := makeTrack(), makeTrack()
+	for _, str := range []string{
+		"title%20uCAfe%41xFaZe%20XabcD",
+		"ab%43defghijKLM%4Eop%20onabcdefghIJK",
+		"0mes%31%20a23letter%20mixed_ABC%2",
+		"prefix%G1%41suffix", "a中bc%20%F0%80tag%20UAAaa",
+	} {
+		raw := []byte(str)
+		for cut := 0; cut <= len(raw); cut++ {
+			fast.beginSyntax()
+			ref.beginSyntax()
+			start := 0
+			for _, end := range []int{cut, len(raw)} {
+				fast.consumeFieldSpan(raw[start:end], uint32(start))
+				for i := start; i < end; i++ {
+					ref.fieldLex.push(raw[i], uint32(i), &ref.lexer, ref.grammar)
+					if ref.fieldLex.state == fieldPrefix {
+						ref.lexer.push(raw[i], uint32(i), ref.grammar)
+					}
+				}
+				a, b := &fast.grammar.field.view, &ref.grammar.field.view
+				if fast.lexer != ref.lexer || fast.fieldLex != ref.fieldLex || fast.grammar.out != ref.grammar.out ||
+					a.Changes != b.Changes || a.count != b.count || !slices.Equal(a.edits[:a.count], b.edits[:b.count]) {
+					t.Fatalf("input %q split %d, lexer or edit state differs at %d", str, cut, end)
+				}
+				start = end
+			}
+		}
+	}
 }

@@ -1,6 +1,7 @@
 package ragel
 
 import (
+	"bytes"
 	"reflect"
 	"strings"
 	"testing"
@@ -21,7 +22,7 @@ func TestStableQueueMatchesStagedDecode(t *testing.T) {
 			sd.stepRawByte(raw, i, x.norm, x.from, x.to, &x.stats)
 		}
 		if staged {
-			sd.q1MayDecode = 1
+			sd.drainStaged(true, x.norm, x.from, x.to, &x.stats)
 		}
 		sd.finish(x.norm, x.from, x.to, &x.stats)
 		return x, x.stats.HasDecoded && !sd.s1FlagsChecked
@@ -38,6 +39,17 @@ func TestStableQueueMatchesStagedDecode(t *testing.T) {
 		{strings.Repeat("A", 2048) + "%41", false},
 		{"%2b%2F%2a", false},
 		{"%41%42%43", true},
+		{"%41/one/02/name+field&count=0%2B", true},
+		{"%26amp%3B", false},
+		{"%2Fnote%2A%2F", false},
+		{"%3Cx%3E", false},
+		{"%3Cname%3E", true},
+		{"%41%20%20%20%20%20%20%20", true},
+		{"%20%20%20%20%20%20%20%20", true},
+		{"%41%3A%20%20%20%20%20%20雪", true},
+		{"%30x2e%30x2e", false},
+		{"%27abc%27", true},
+		{"%27%27", false},
 	} {
 		raw := []byte(tc.text)
 		for _, capacity := range []int{len(raw), denseNormLimit + 1} {
@@ -212,6 +224,213 @@ func TestOrdinaryDecodeStep(t *testing.T) {
 			if got != want || !reflect.DeepEqual(st, before) {
 				t.Fatalf("ordinary byte %#x changed pass %d: %+v", i, pass, got)
 			}
+		}
+	}
+}
+
+// Compare the final candidate, including JWT placement, against the full
+// classifier without trusting a histogram outside the candidate's bounds.
+func TestBase64CandidateHistogram(t *testing.T) {
+	for _, s := range []string{
+		"abcdefghijklmnopqrstuvwx", "ABCDEFGHIJKLMNOPQRSTUVWX",
+		"Ab0123456789_-+/abcd==", "///::::a-ZZZZZZZzzzzzzzzz=",
+		"  ZXN0YWJsaXNoZWQgdGV4dA== ", "eyJrZXkiOjF9",
+		"eyJrZXkiOjF9.ZXN0YWJsaXNoZWQgdGV4dA==",
+		strings.Repeat("ZGVtbyB0ZXh0", 57) + "_",
+		strings.Repeat("a", 680) + "A", "A." + strings.Repeat("x", 65536),
+	} {
+		var sc Scratch
+		raw := []byte(s)
+		for _, b := range raw {
+			sc.rawFreq[b]++
+			sc.Stats.RawByteMask[b>>6] |= 1 << (b & 63)
+		}
+		sc.finishHistogram(len(raw))
+		for _, limit := range []int{12, 16, 24, 64, 679, 680, 681, len(raw)} {
+			var t0 b64Tracker
+			t0.reset()
+			for i, b := range raw[:min(len(raw), limit)] {
+				t0.step(b, i, i%2 == 0)
+			}
+			t1 := t0
+			var a, b [512]byte
+			s0, s1 := sc.Stats, sc.Stats
+			f0 := t0.finish(raw, limit, &a, &s0, false)
+			f1 := t1.finish(raw, limit, &b, &s1, true)
+			if f0 != f1 || t0 != t1 || s0.B64Len != s1.B64Len || a != b {
+				t.Fatalf("Base64 projection changed for length %d limit %d", len(raw), limit)
+			}
+		}
+	}
+}
+
+func TestBase64ResumeAfterPaddingAndJWT(t *testing.T) {
+	b := NewBuilder()
+	b.GateToggle(CtxMarkdownFence, b.Lit("\x60\x60\x60"))
+	b.RuleFlag(b.Flag("text"), b.Lit("text"))
+	p, err := b.Compile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	ref := p.PureGoView()
+	got, want := newContentScratch(t, p), newContentScratch(t, ref)
+	opts := contentOptions()
+	opts.ContentMinBytes = 0
+	const suffix = ".eyJrZXkiOjF9. ZGVtbyB0ZXh0IHNhbXBsZQ== "
+	for pad := 0; pad < 32; pad++ {
+		head := strings.Repeat("!", pad)
+		for _, token := range []string{"Y29udGVudA==", "QWxwaGEtYmV0YQ=", "abcdey=", "eyJ" + strings.Repeat("a", 8),
+			"eyJ" + strings.Repeat("A", 9), "eyJ" + strings.Repeat("z", 317), "eyJ" + strings.Repeat("a", 318),
+			"eyJ" + strings.Repeat("z", 512) + "eyJrZXkiOjF9"} {
+			raw := []byte(head + token + suffix + "\x60\x60\x60" + token + "==" + suffix)
+			for _, limit := range []int{pad + len(token), pad + len(token) + 2, len(raw)} {
+				opts.MaxDecodeBytes = limit
+				if _, err := p.ScanStream(raw, 0, opts, got); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := ref.ScanStream(raw, 0, opts, want); err != nil {
+					t.Fatal(err)
+				}
+				if got.Stats != want.Stats || !bytes.Equal(got.B64Bytes(), want.B64Bytes()) ||
+					got.b64State.jwtMatched != want.b64State.jwtMatched ||
+					got.b64State.jwtMatched && (got.b64State.jwtStart != want.b64State.jwtStart || got.b64State.jwtEnd != want.b64State.jwtEnd || got.b64State.jwtInFence != want.b64State.jwtInFence) {
+					t.Fatalf("padding=%d token=%d limit=%d changed Base64 or JWT evidence", pad, len(token), limit)
+				}
+			}
+		}
+	}
+}
+
+func TestWholeTokenBase64Parity(t *testing.T) {
+	b := NewBuilder()
+	hits := b.Slot("hits")
+	b.OnMatch(b.Lit("yield"), func(c *ActionCtx) { c.AddSlot(hits, 1) })
+	b.GateToggle(CtxMarkdownFence, b.Lit("\x60\x60\x60"))
+	p, err := b.Compile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	ref := p.PureGoView()
+	got, want := newContentScratch(t, p), newContentScratch(t, ref)
+	opts := contentOptions()
+	opts.ContentMinBytes = 0
+	const token = "ZGVtbyB0ZXh0IHNhbXBsZQ"
+	parts := []string{
+		strings.Repeat("abc123", 50), strings.Repeat("a", 96) + "Z",
+		"ey" + strings.Repeat("a", 32), "eyJrZXkiOjF9",
+		token, token + "==", token + "-_", strings.Repeat(token, 34), "abc\x80" + token,
+	}
+	for _, prefix := range []string{"", "yield", "eyJrZXkiOjF9. ", ".\x60\x60\x60."} {
+		for _, part := range parts {
+			raw := []byte(prefix + part)
+			for _, n := range []int{11, 12, 16, len(raw) - 1, len(raw)} {
+				opts.MaxDecodeBytes = n
+				if _, err := p.ScanStream(raw, 0, opts, got); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := ref.ScanStream(raw, 0, opts, want); err != nil {
+					t.Fatal(err)
+				}
+				splitA, repA := got.Base64Boundary()
+				splitB, repB := want.Base64Boundary()
+				if got.Stats != want.Stats || got.Slot(hits) != want.Slot(hits) || splitA != splitB || repA != repB ||
+					!bytes.Equal(got.B64Bytes(), want.B64Bytes()) || got.b64State.jwtMatched != want.b64State.jwtMatched ||
+					got.Stats.B64Len > 0 && got.b64State.bestFrom != want.b64State.bestFrom {
+					t.Fatalf("prefix=%d bytes=%d limit=%d changed token evidence", len(prefix), len(raw), n)
+				}
+				for k := 0; k < got.Stats.B64Len; k++ {
+					lo, hi, ok := got.TrackRawRange(TrackBase64, k, k+1)
+					x, y, valid := want.TrackRawRange(TrackBase64, k, k+1)
+					if lo != x || hi != y || ok != valid {
+						t.Fatalf("prefix=%d bytes=%d limit=%d mapping at %d", len(prefix), len(raw), n, k)
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestBase64BlockRunOrdering(t *testing.T) {
+	b := NewBuilder()
+	b.RuleFlag(b.Flag("punctuation"), b.Lit("!!"))
+	p, err := b.Compile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	ref := p.PureGoView()
+	got, want := newContentScratch(t, p), newContentScratch(t, ref)
+	opts := contentOptions()
+	opts.ContentMinBytes = 0
+
+	// The middle block can finish an earlier token, hold tied interior
+	// runs, or start a token continuing into the last block. Keep the
+	// earliest maximum and its byte interval even below the decode cutoff.
+	for _, before := range []int{0, 1, 7, 12, 15} {
+		for _, after := range []int{0, 1, 8, 12, 15} {
+			raw := []byte(strings.Repeat("!", 16-before) + strings.Repeat("A", before) +
+				strings.Repeat(".", 16) + strings.Repeat("B", after) + strings.Repeat("!", 16-after))
+			for _, bits := range []uint16{0, 1, 2, 0x8000, 0x7ffe, 0xfffe, 0x7fff, 0xffff,
+				0x5555, 0xaaaa, 0xf00f, 0x06cd, 0x3e7c, 0x7f7f, 0xe7ce, 0xc3fc} {
+				for j := 0; j < 16; j++ {
+					raw[16+j] = ".C"[bits>>j&1]
+				}
+				if _, err := p.ScanStream(raw, 0, opts, got); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := ref.ScanStream(raw, 0, opts, want); err != nil {
+					t.Fatal(err)
+				}
+				a, z := &got.b64State, &want.b64State
+				if a.bestFrom != z.bestFrom || a.bestTo != z.bestTo || a.bestInFence != z.bestInFence ||
+					got.Stats != want.Stats || !bytes.Equal(got.B64Bytes(), want.B64Bytes()) {
+					t.Fatalf("mask=%04x before=%d after=%d: got [%d,%d), want [%d,%d)", bits,
+						before, after, a.bestFrom, a.bestTo, z.bestFrom, z.bestTo)
+				}
+			}
+		}
+	}
+}
+
+func TestQueueCountersResume(t *testing.T) {
+	var input [decodeStageBufCap]byte
+	for _, b := range []byte{' ', '\n', 'a', 0, 255} {
+		for i := range input {
+			if i%5 < 2 {
+				input[i] = b
+			} else {
+				input[i] = byte(i % 128)
+			}
+		}
+		for _, n := range []int{0, 1, 3, 4, 7, 8, 9, 127, 128, 131, 512, 1079, 1080, len(input)} {
+			var fast, slow streamDecoder
+			fast.normTrimAcc.reset()
+			slow.normTrimAcc.reset()
+			var got, want StreamStats
+			at := fast.foldNormASCII(input[:n], &got)
+			for i, c := range input[:n] {
+				if i >= at {
+					accumNormByteStats(c, i, &fast, &got)
+				}
+				accumNormByteStats(c, i, &slow, &want)
+			}
+			if got != want || fast.normTrimAcc != slow.normTrimAcc || fast.decUTF8State != slow.decUTF8State || fast.decRune != slow.decRune {
+				t.Fatalf("byte=%x len=%d committed=%d got %+v want %+v", b, n, at, fast.normTrimAcc, slow.normTrimAcc)
+			}
+		}
+	}
+}
+
+func TestPercentHexAlphabet(t *testing.T) {
+	for b := 0; b <= 255; b++ {
+		want := strings.IndexByte("0123456789abcdef", byte(b))
+		if b >= 'A' && b <= 'F' {
+			want = b - 'A' + 10
+		}
+		if got := unhexByte(byte(b)); got != want || isHexByte(byte(b)) != (want >= 0) {
+			t.Fatalf("hex byte %02x: digit %d valid %t, want %d", b, got, isHexByte(byte(b)), want)
 		}
 	}
 }

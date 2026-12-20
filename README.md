@@ -9,10 +9,10 @@
 两种构建都用 VillanCh/go-pcre2-lite 确认 PCRE2 规则。
 `CGO_ENABLED=0` 使用纯 Go 实现，`CGO_ENABLED=1` 使用 C 工具链编译自带的原生实现。
 
-## Go 安装与 v0.2.5
+## Go 安装与 v0.2.7
 
 ```sh
-go get github.com/yaklang/minirehs@v0.2.5
+go get github.com/yaklang/minirehs@v0.2.7
 ```
 
 Go 1.22 及以上版本可用。CGO 和纯 Go 都使用 `github.com/VillanCh/go-pcre2-lite v0.3.1`。
@@ -22,6 +22,7 @@ Go 1.22 及以上版本可用。CGO 和纯 Go 都使用 `github.com/VillanCh/go-
 - 原生存在性扫描可以在一次 CGO 调用中完成字面量预过滤、候选筛选和 NFA 验证。支持的 x86-64 平台可使用 AVX2。实际路径取决于 CPU、规则集、定位需求和工作区限制。
 - `ragel` 支持在同一次字段扫描中观察多种解码解释、词元关系和原文位置。`SyntaxOptions.MaxFieldEdits` 默认每个解码器可记录 64 个映射段，上限为 1,024。扩展页按需分配。
 - `SyntaxOptions.SuffixStart` 默认为零，表示关闭。观察字段值时需同时设置 `Languages`、`FieldAlternatives` 及小于 `MaxBytes` 的正起始偏移。`SuffixView` 返回相对后缀的坐标和起点偏移。复用工作区前请复制需要保留的结果。
+- 在处理重复字段时，可在 `RegionScanner.Begin` 后、首次提交字段前调用 `ReuseUnobservedRegions`。仅用于结果确定、无外部副作用的规则。所有输入字节必须保持不变，直至调用 `Finish` 或 `Close`。回调只读，不得修改或保留借用的工作区。每个字段仍单独计入预算并按原顺序访问。只要一批内有字段需要独立语法分析，该批就使用独立扫描状态。
 
 ## 在 yak 语言里使用 (rehs 库)
 
@@ -258,7 +259,7 @@ CGO_ENABLED=1 go test -tags minirehs_mvs . \
 
 ## 历史基准结果 (darwin/arm64, Apple Silicon)
 
-下方数据来自早期版本。当前版本的变更和验证范围见 [v0.2.5 发布说明](https://github.com/yaklang/minirehs/releases/tag/v0.2.5)。
+下方数据来自早期版本。当前版本的变更和验证范围见 [v0.2.7 发布说明](https://github.com/yaklang/minirehs/releases/tag/v0.2.7)。
 
 ### 合成规模: 固定约 1MB 语料 (256 x 4KB 报文), N 条字面量正则
 

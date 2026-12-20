@@ -41,6 +41,21 @@ func init() {
 	}
 }
 
+// Count one mask word at a time. A constant base lets the hot ASCII
+// words avoid a variable word index. A byte count cannot exceed the
+// region length, and the caller guarantees that length < regionLogLimit.
+func (sc *Scratch) foldRegionBins(base uint8, mask uint64, a, b uint64, sum float64) (uint64, uint64, float64) {
+	for ; mask != 0; mask &= mask - 1 {
+		c := base | uint8(bits.TrailingZeros64(mask))
+		n := uint64(sc.rawFreq[c])
+		sc.Stats.Freq[c] = uint16(n)
+		sum += regionLogProducts[n&(regionLogLimit-1)]
+		a += histClass[c].first * n
+		b += histClass[c].second * n
+	}
+	return a, b, sum
+}
+
 // finishHistogram reduces only occupied buckets on ordinary fields. No
 // counter can exceed n, so the 16-bit sums cannot carry into
 // adjacent lanes on short fields. Keep the public histogram saturated,
@@ -49,13 +64,28 @@ func (sc *Scratch) finishHistogram(n int) {
 	st, freq := &sc.Stats, &sc.rawFreq
 	if n <= 0xffff {
 		var a, b uint64
-		for w, m := range st.RawByteMask {
-			for ; m != 0; m &= m - 1 {
-				c := uint8(w<<6 | bits.TrailingZeros64(m))
-				cnt := uint64(freq[c])
-				st.Freq[c] = uint16(cnt)
-				a += histClass[c].first * cnt
-				b += histClass[c].second * cnt
+		if sc.regionLane && n > 0 && n < regionLogLimit {
+
+			// Carry the floating-point sum through all occupied bytes in ascending order.
+			var sum float64
+			a, b, sum = sc.foldRegionBins(0, st.RawByteMask[0], a, b, sum)
+			a, b, sum = sc.foldRegionBins(64, st.RawByteMask[1], a, b, sum)
+			if st.RawByteMask[2]|st.RawByteMask[3] != 0 {
+				a, b, sum = sc.foldRegionBins(128, st.RawByteMask[2], a, b, sum)
+				a, b, sum = sc.foldRegionBins(192, st.RawByteMask[3], a, b, sum)
+			}
+
+			sc.cachedRawEntropy = max(0, fieldLog2[n]-sum/float64(n))
+			sc.hasRawEntropy = true
+		} else {
+			for w, m := range st.RawByteMask {
+				for ; m != 0; m &= m - 1 {
+					c := uint8(w<<6 | bits.TrailingZeros64(m))
+					cnt := uint64(freq[c])
+					st.Freq[c] = uint16(cnt)
+					a += histClass[c].first * cnt
+					b += histClass[c].second * cnt
+				}
 			}
 		}
 		st.Digits = int(uint16(a))
@@ -91,4 +121,22 @@ func (sc *Scratch) finishHistogram(n int) {
 	st.QuotesSingle = int(freq['\''])
 	st.QuotesDouble = int(freq['"'])
 	st.QuotesTick = int(freq['`'])
+}
+
+// Keep each term rounded before summation in byte order. In particular,
+// a multiply-add here could change the last bit on FMA targets.
+const regionLogLimit = 512
+
+var regionLogProducts = func() (t [regionLogLimit]float64) {
+	for i := 1; i < len(t); i++ {
+		t[i] = float64(i) * fieldLog2[i]
+	}
+	return t
+}()
+
+// CachedRawEntropy returns the raw Shannon entropy in bits per byte
+// when it was reduced with the region histogram. A miss requires the
+// caller to use its normal calculation. Read only in a region callback.
+func (sc *Scratch) CachedRawEntropy() (float64, bool) {
+	return sc.cachedRawEntropy, sc.hasRawEntropy
 }

@@ -76,6 +76,131 @@ func TestDecoderAndProductParity(t *testing.T) {
 	}
 	opts.EnableBase64Peek = true
 	opts.RoleLUT = &roles
+	// Compare first-occurrence accumulation against the independent Go
+	// implementation, with both native-only and split windows. Reuse the
+	// same frequency buffer across all-distinct and repeated inputs.
+	for _, window := range []string{
+		"abcdefghijklmnopqrstuvwx", strings.Repeat("\x00", 24),
+		"aaabbbbbbbcccccddxxxyyzz", "yrzrt0123456789\xffaaaaaaxy",
+	} {
+		check("win24", []byte(window+window+window))
+		check("win24-resume", []byte(window+"resume"+window+window))
+	}
+	// The entropy stride changes above 512 bytes. Two completed
+	// windows can overlap, touch or have a gap. Try mixed first-seen
+	// orders, an unpaired tail and a callback splitting the next pair.
+	const motif = "abaabaabaccddddeefghijkllllliimnop"
+	for _, n := range []int{48, 59, 60, 511, 512, 513, 767, 768, 799, 800, 1024} {
+		raw := bytes.Repeat([]byte(motif), n/len(motif)+1)[:n]
+		check("win24-pair", raw)
+		copy(raw[n/2:], "resume")
+		check("win24-pair-resume", raw)
+	}
+	// A literal tag may be followed by an unrelated escape that reads
+	// the tag age. A later entity must also survive a non-entity prefix.
+	for _, suffix := range []string{
+		"%3Citem%5Cz", "%3Citem%20%5Cz", "a%3Cz%3Eb", "%3Cxyz%3E",
+		"%26page=1%26amp%3Btail", "%26q=%26%2335%3B", "%26amp",
+		"%3Cn%26k%2520v", "%3Ca" + strings.Repeat("a", 24) + "%5Cz",
+		"%22%22%26", "%24%7Bv%7D", "%2F%2A%2A%2F", "%30x2e0x2e",
+	} {
+		for _, n := range []int{0, 1079, 2200} {
+			check("queued-lookahead", []byte("%20"+strings.Repeat("a", n)+suffix+"resume"))
+		}
+	}
+	// The first queue folds the escaped lead. Exercise the last lane
+	// of a 16-byte lookahead block and the first lane of its successor.
+	for _, pos := range []int{1, 14, 15, 16, 31, 32} {
+		prefix := "%41" + strings.Repeat("a", pos-1)
+		for _, value := range []string{
+			"%2F%2Atext%2A%2F", "%22%22", "%27%27", "%24%7B1%7D",
+			"%30%582e0x2e", "%2525", "%26amp%3B", "%3Cx%3E", "%5Cu0041",
+			"%00", "%C0%AF", "%0A%09%20%20", "%0D%0Aword", "雪",
+		} {
+			check("queued-block", []byte(prefix+value+"aa%20b%20%09c%20%0A%20"))
+		}
+	}
+	// Cross the live drain watermark. A block ends at the last
+	// unambiguous byte even if a later stage creates another escape.
+	for _, prefix := range []string{"%20%20", "%41%20%20", "%41%0A", "%E4", "%3Ctag"} {
+		for _, edge := range []string{"%252541", "%20", "%0A", "雪", "%3E%2526amp%253B"} {
+			group := strings.Repeat("Ab/0'd+*", 4)
+			text := prefix + group + edge + strings.Repeat(group, 72) + "resume%250A"
+			check("live-literal-block", []byte(text))
+		}
+	}
+	// The first whitespace can see a colon 23 bytes ahead, but not
+	// 24. Introduce it on different passes, including a live drain.
+	for _, colon := range []string{"%3A", "%253A", "%25253A", "x"} {
+		for _, width := range []int{1, 22, 23} {
+			for _, sep := range []string{"\r", "\n", "\t"} {
+				piece := " htt" + strings.Repeat(sep, width) + "p" + colon + "//example.test/"
+				check("queued-scheme", []byte("%20"+piece+"resume"+strings.Repeat("a", 2313)+piece))
+			}
+		}
+	}
+	// In a forked span, zero, one or three emitted bytes can precede
+	// a raw callback. Check offsets and decoded state around each drain.
+	for _, n := range []int{8, 1076, 1077, 1078, 1079, 1080, 1333, 1335, 2159, 3519} {
+		for _, suffix := range []string{
+			"\ufffd\ufeffz", "\ufffdA\ufffd", "0x2e0x2e0x2f", "0X2E0x2E0X5c",
+			"%00%2526amp;", "\\41\\42", "a&amp;b", "%EF%BF%BD", "\xe2\x80\x8f",
+		} {
+			check("fork-step", []byte("%20"+strings.Repeat("a", n)+suffix+"resume%2Ftail"))
+		}
+	}
+	// Move a queued escape or tag through every position of a literal
+	// group. Start after the first live drain and continue across the
+	// next compaction with unequal source widths and a late callback.
+	for pad := 0; pad < 4; pad++ {
+		for _, mid := range []string{"%2526amp%253B", "%3Cxy%5Cz%3E", "%2541", "%30x2e0x2e"} {
+			text := "%20" + strings.Repeat("a", 1335+pad) + mid +
+				strings.Repeat("b%43雪", 400) + "resume%2521"
+			check(fmt.Sprintf("literal-group-%d-%s", pad, mid), []byte(text))
+		}
+	}
+	// A close queued in an earlier layer cannot see a later comment.
+	// Straddle the combined two-stage lookahead, also across a Go action.
+	for _, closeToken := range []string{"%2a%2f", "%252a%252f"} {
+		for _, gap := range []int{2159, 2160, 2161, 2267} {
+			check(fmt.Sprintf("comment-order-%d-%d", len(closeToken), gap),
+				[]byte("%41"+closeToken+strings.Repeat("z", gap)+"/*note*/resume"))
+		}
+	}
+	// The length of a version run depends on the exact queue frontier.
+	// Cover a drain at the end of a full queue, then a second such run.
+	// Moving consumed history into the queue shifts the next capacity
+	// boundary even if a single run produced the same normalized bytes.
+	const version = "%252f%252a%2521"
+	for _, start := range []int{962, 967, 968} {
+		first := "%41" + strings.Repeat("v", start-1) + version + strings.Repeat("0", 2048-start-3)
+		for _, seam := range []string{"", "resume", "0x2e0x2e0x2f"} {
+			check(fmt.Sprintf("queue-history-%d-%d", start, len(seam)),
+				[]byte(first+seam+strings.Repeat("r", 933)+version+strings.Repeat("1", 1190)+"x"))
+		}
+	}
+	// Exercise event-free raw spans, raw DFA actions on hex digits,
+	// identity on the second layer, and a late change after a stable prefix.
+	for x := 0; x < 256; x++ {
+		check(fmt.Sprintf("cookie-byte-%02x", x),
+			[]byte(fmt.Sprintf("v0%%20item%%2Fkey%02d%%%02x%%20X%%2Cnext%%20resume-tail", x, x)))
+	}
+	for _, text := range []string{
+		"%20%200%20%2F%22tag%22+0%2A%20x%20%20",
+		"%20%20%20%20", "%20%20abc+0%20雪%20x%20%20",
+		"%20%22%22%3B%20alpha%2F%2A%2A%2Fomega",
+		"%20a%2Fb0%22xyz%22%252541%20tail",
+		"%20a0%78%32%650%78%32%65", "%20a%2A%2F%252B",
+		"%20a%20b%20c%0a%0D%20", "%20%00bad%80%22%20text",
+	} {
+		check("stable-or-fallback", []byte(text))
+		check("resume-after-span", []byte(text+"resume"+text))
+	}
+	for _, n := range []int{7, 8, 9, 15, 31, 32, 63, 64, 65, 511, 512, 1079, 1080, 1081, 1336} {
+		pad := strings.Repeat("0", n)
+		check("nested-boundary", []byte("%20"+pad+"%2520abc%20resume"))
+		check("packed-prefix", []byte("%20"+pad+"%20%20雪\tword +%20"))
+	}
 	for _, suffix := range []string{"0", "0x", "0x2e0x2e", "/", "/*", "/**/", "'", "''", "\"", "\"\""} {
 		check("trigger-at-end", []byte("plain"+suffix))
 		check("trigger-before-fork", []byte("plain"+suffix+"resume%20<item\ntext>"))
@@ -105,6 +230,20 @@ func TestDecoderAndProductParity(t *testing.T) {
 		"a%20bc/*" + strings.Repeat("1", 1022) + "*/d", "%20name%09attr%0D%0Atail",
 	} {
 		check(fmt.Sprintf("strip-%d", i), []byte(s))
+	}
+	// Adjacent blocks can combine packed offsets, a >255-byte source
+	// gap, UTF-8 and a late substitution. Exercise all three endpoint
+	// layouts, reusing the scratch with a partial final block.
+	unit := "v%252520" + strings.Repeat("ab音", 13) + "/*" + strings.Repeat("z", 291) +
+		"*/<x data=中文>Field_%25%32%30a/  end " + strings.Repeat("Pq", 31) + "resume"
+	runs := []byte(strings.Repeat(unit, 255))
+	for _, tc := range []struct {
+		n      int
+		bitmap bool
+	}{{2267, false}, {46243, false}, {len(runs) - 3, true}, {61441, false}, {1631, false}} {
+		opts.CompactLargeOffsets = tc.bitmap
+		opts.MaxDecodeBytes = tc.n
+		check(fmt.Sprintf("literal-span-%d", tc.n), runs[:tc.n])
 	}
 	// Stop partway through a plain run, including the byte that would
 	// wake a decoded track. A later callback must still fire on raw.
@@ -513,6 +652,33 @@ func TestDerivedTrackSilentSpan(t *testing.T) {
 	}
 }
 
+// A pause may split a block between a character and its predecessor.
+// The next block also settles any spaces still pending at that point.
+func TestMorphBlockLookbehind(t *testing.T) {
+	p := contentProgram(t)
+	q := p.PureGoView()
+	got, want := newContentScratch(t, p), newContentScratch(t, q)
+	opts := contentOptions()
+	opts.ContentMinBytes = 0
+	for _, offset := range []int{0, 1, 2, 13, 14, 15, 16, 17, 29, 30, 31, 32, 239, 254, 255, 256} {
+		for _, transit := range []string{"AaAbB", "abcabc/././.", "\x00\x00\x00", "\t\v\r \n", "\n                      ", "a[({\"b\"})]c", "甲.T", "pauseAa", "pause\t\n  "} {
+			for _, lead := range []string{" ", "x", "aA"} {
+				prefix := strings.Repeat(lead, offset)
+				raw := []byte(prefix + transit + strings.Repeat("Bc!..abc", 12) + " \t\r\n")
+				if _, err := p.ScanStream(raw, 0, opts, got); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := q.ScanStream(raw, 0, opts, want); err != nil {
+					t.Fatal(err)
+				}
+				if got.Stats != want.Stats {
+					t.Fatalf("prefix %d pattern %q boundary %q: stream stats differ", len(prefix), lead, transit)
+				}
+			}
+		}
+	}
+}
+
 // A leading byte can end a vector block. A malformed continuation must
 // invalidate UTF-8 without stopping the independent ASCII run counter.
 func TestMorphUTF8BlockBoundaries(t *testing.T) {
@@ -688,6 +854,638 @@ func TestLegacyMergeAcrossQuietTracks(t *testing.T) {
 			(tc.hits == 0 && (sc.Bigram[3][3] != 0 || sc.UnfencedSpanFrom[id] != -1)) ||
 			(tc.raw == "%70lain" && !sc.TrackHasFlag(TrackDecoded, seen)) {
 			t.Fatalf("%q: hits=%d cat=%d span=%d", tc.raw, sc.ChainHits[id], sc.CatHits[3], sc.UnfencedSpanFrom[id])
+		}
+	}
+}
+
+func TestMorphRoleTableBounds(t *testing.T) {
+	// Include every position and every possible high bit. An invalid
+	// byte near the end must not be hidden by a carry from its neighbor.
+	var lut [256]byte
+	opts := StreamOptions{CollectMorphology: true, RoleLUT: &lut}
+	for i := range lut {
+		for v := 0; v < 256; v++ {
+			lut[i] = byte(v)
+			if opts.validRoles() != (v < 6) {
+				t.Fatalf("role[%d]=%d", i, v)
+			}
+		}
+		lut[i] = 5
+	}
+	p := contentProgram(t)
+	raw := []byte(strings.Repeat("a", 256))
+	sc := newContentScratch(t, p)
+	if _, err := p.ScanStream(raw, 0, opts, sc); err != nil {
+		t.Fatal(err)
+	}
+	before := sc.Stats
+	lut['a'] = 6
+	if _, err := p.ScanStream(raw, 0, opts, sc); err != errInvalidRoleLUT {
+		t.Fatalf("single: %v", err)
+	}
+	opts.CollectMorphology, opts.ContentMinBytes = false, 1
+	if err := p.ScanStreamBatch([][]byte{raw}, 0, opts, []*Scratch{sc}); err != errInvalidRoleLUT {
+		t.Fatalf("batch: %v", err)
+	}
+	if sc.Stats != before {
+		t.Fatal("invalid table accepted into a scanner lane")
+	}
+}
+
+func TestMorphRoleCountBoundaries(t *testing.T) {
+	p := contentProgram(t)
+	q := p.PureGoView()
+	got, ref := newContentScratch(t, p), newContentScratch(t, q)
+	opts := contentOptions()
+	opts.ContentMinBytes = 0
+	for _, n := range []int{95, 96, 97, 127, 128, 191, 192, 1007, 1008, 1023, 1024, 1025, 2016, 2049, 65537} {
+		raw := make([]byte, n)
+		for _, constant := range []bool{true, false} {
+			for i := range raw {
+				raw[i] = 'A' // role 5, the highest packed column
+				if !constant {
+					raw[i] = byte(i * 197)
+				}
+			}
+			for _, windows := range []bool{true, false} {
+				opts.EnableSyntaxWindow = windows
+				for _, data := range [][]byte{raw, append([]byte("a.pausetrim"), raw...)} {
+					if _, err := p.ScanStream(data, 0, opts, got); err != nil {
+						t.Fatal(err)
+					}
+					if _, err := q.ScanStream(data, 0, opts, ref); err != nil {
+						t.Fatal(err)
+					}
+					if got.Stats != ref.Stats {
+						t.Fatalf("n=%d prefix=%d constant=%v syntax=%v", n, len(data)-n, constant, windows)
+					}
+				}
+			}
+		}
+	}
+}
+
+// EOF runs for a parked machine. Its callback can enter a later machine
+// on this same track, without visiting an earlier registration twice.
+func TestStandaloneEOFEntryOrder(t *testing.T) {
+	b := NewBuilder()
+	n := b.Slot("terminal visits")
+	var last DFAID
+	first := b.DefineParallelDFA("parked", false, func(d *ParallelDFABuilder) {
+		parked := d.NewState("parked")
+		d.OnByte(d.Start(), 'p', parked, EffectPark())
+		d.EOFAction(parked, func(c *ActionCtx) { c.AddSlot(n, 1); c.EnterDFA(last) })
+		d.EOFAddSlot(d.Start(), n, 100)
+	})
+	for i := 1; i < MaxParallelDFAs-1; i++ {
+		b.DefineParallelDFA(fmt.Sprintf("empty-%d", i), false, nil)
+	}
+	last = b.DefineParallelDFA("last", false, func(d *ParallelDFABuilder) {
+		d.OnEOFState(d.Start(), EffectAddSlot(n, 10), EffectRestartDFA(first))
+	})
+	b.OnMatch(b.Lit("!"), func(c *ActionCtx) { c.EnterDFA(first) })
+	p, err := b.Compile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	for _, pr := range []*Program{p, p.PureGoView()} {
+		sc := newContentScratch(t, pr)
+		for _, tc := range []struct {
+			raw  string
+			want int32
+		}{
+			{"!p" + strings.Repeat("z", 256), 11}, {"", 0}, {"!p", 11}, {"!", 100}, {"!x", 0}, {"x", 0},
+		} {
+			if _, err := pr.ScanStream([]byte(tc.raw), 0, StreamOptions{}, sc); err != nil {
+				t.Fatal(err)
+			}
+			if v := sc.Slot(n); v != tc.want {
+				t.Fatalf("%q: slot %d, want %d", tc.raw, v, tc.want)
+			}
+		}
+	}
+}
+
+// Keep accepting short prefixes even when the remaining bytes cannot
+// continue the trie. The other two tries must still see line breaks.
+func TestAnchoredPrefixLookahead(t *testing.T) {
+	type event struct {
+		track                    TrackKind
+		id, start, end, from, to int
+	}
+	var calls []event
+	on := func(id int) ActionFunc {
+		return func(c *ActionCtx) {
+			calls = append(calls, event{c.Track(), id, c.MatchStart(), c.MatchEnd(), c.RawStart(), c.RawEnd()})
+		}
+	}
+	b := NewBuilder()
+	exact := b.Flag("exact")
+	b.ExactTrimFlag(true, exact, "go", "hint")
+	b.OnPrefix(PrefixSOI, false, on(1), "A", "Abcd")
+	b.OnPrefix(PrefixSOI, true, on(2), "xy", "xyzp", "cat")
+	b.OnPrefix(PrefixTrimSOI, false, on(3), "fox", "foo", "m", "pb")
+	b.OnPrefixTrack(PrefixSOI, TrackMaskDecoded, true, on(4), "dog")
+	b.OnPrefixTrack(PrefixSOI, TrackMaskBase64, false, on(5), "blue")
+	b.OnLinePrefixAfterBreak(false, on(6), "line")
+	b.OnLinePrefix(true, false, on(7), "other")
+	b.OnMatch(b.Lit("tail"), on(8))
+	p, err := b.Compile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	q := p.PureGoView()
+	a, z := newContentScratch(t, p), newContentScratch(t, q)
+	opts := StreamOptions{EnableInlineDecode: true, EnableBase64Peek: true, CollectMorphology: true}
+	var seen [9]bool
+	check := func(s string) {
+		t.Helper()
+		data := []byte(s)
+		calls = nil
+		state, err := p.ScanStream(data, 0, opts, a)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := calls
+		calls = nil
+		want, err := q.ScanStream(data, 0, opts, z)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if state != want || a.Stats != z.Stats || !slices.Equal(got, calls) ||
+			a.TrackHasFlag(TrackRaw, exact) != z.TrackHasFlag(TrackRaw, exact) {
+			t.Fatalf("%q got %v want %v", s, got, calls)
+		}
+		for _, e := range calls {
+			seen[e.id] = true
+		}
+	}
+	for _, s := range []string{"GO ", "ghi", "Go!", "hint", "  hint\t", "A", "xy", "fo", "xyZp", "m??", "pb?", " cAt", "  \tfoo!", "other", "%44og tail", "abc\nline", "nope\r\n  other", base64.StdEncoding.EncodeToString([]byte("blue stream with line breaks\nline and a tail"))} {
+		check(s)
+	}
+	for i := 0; i < 256; i++ {
+		c := string([]byte{byte(i)})
+		check("A" + c + "x tail")
+		check("XY" + c + "p")
+		check("c" + c + "t tail")
+		check("fo" + c + "\nline")
+	}
+	for id := 1; id < len(seen); id++ {
+		if !seen[id] {
+			t.Fatalf("missing callback %d", id)
+		}
+	}
+}
+
+// A silent product span can still contain AC flag writes. Compare flags at
+// callbacks as well as EOF: a later write must not hide an early publication.
+func TestFlagPrefixAndDecodeOrder(t *testing.T) {
+	b := NewBuilder()
+	exact, guarded, suffix := b.Flag("exact"), b.Flag("guarded"), b.Flag("suffix")
+	for i := 3; i < MaxFlags-1; i++ {
+		b.Flag(fmt.Sprint(i))
+	}
+	mark := b.Flag("mark")
+	hits, seen := b.Slot("hits"), b.Slot("seen")
+	// A long prefix keeps the AC machine larger than the small pair
+	// table, including when the last parallel automaton retires.
+	deep := strings.Repeat("x", 104) + "y"
+	b.RuleFlag(mark, b.LitI(deep))
+	b.RuleFlag(mark, b.AnyLitI("%41", "word", "xword", "%2f", "%3c", "%3e"))
+	b.RuleFlag(exact, b.Lit("Mark"))
+	b.RuleFlag(guarded, b.GuardFlagClear(mark, b.LitI("next")))
+	b.RuleFlag(suffix, b.LitI("word!"))
+	b.GateToggle(CtxMarkdownFence, b.Lit("~~~"))
+	b.OnMatch(b.Lit("check"), func(c *ActionCtx) {
+		if c.HasFlag(mark) {
+			c.AddSlot(seen, 1)
+		}
+		c.ClearFlag(mark)
+	})
+	// Co-prime lengths exceed a single product's capacity. Both paths
+	// keep advancing through the literal matches and fire together at '!'.
+	for _, period := range []int{23, 29} {
+		b.DefineParallelDFA(fmt.Sprint("ring", period), true, func(d *ParallelDFABuilder) {
+			cur := d.Start()
+			for j := 1; j <= period; j++ {
+				next := d.Start()
+				if j < period {
+					next = d.NewState("")
+				}
+				d.OnByte(cur, '!', next, EffectAddSlot(hits, int32(j)))
+				d.OnByte(cur, '|', DeadDFAState)
+				d.OnDefault(cur, next)
+				cur = next
+			}
+		})
+	}
+	p, err := b.Compile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	if len(p.prodDFAs) != 2 {
+		t.Fatalf("products=%d", len(p.prodDFAs))
+	}
+	other := p.PureGoView()
+	got, err := p.NewScratch()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer got.Close()
+	want, err := other.NewScratch()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer want.Close()
+	var roles [256]uint8
+	for i := range roles {
+		roles[i] = uint8(i % 6)
+	}
+	opt := StreamOptions{CollectMorphology: true, RoleLUT: &roles, EnableInlineDecode: true, EnableSyntaxWindow: true,
+		EnableSketch12: true, EnableBase64Peek: true, EnableWindowEntropy: true}
+	for _, lead := range []int{0, 1, 7, 16, 31, 127, 253, 254, 255, 256, 257, 1021, 1336} {
+		for _, value := range []string{
+			"next-check-%41next-check-MARK-Word!",
+			"%41%41%2F%3cAB%3e+Before-check%41check-Mark",
+			"%20~~~WORD-next-check~~~%41next-!xWORD!",
+			"check~~~WORD!~~~next-mark-check",
+			"%25%34%31%41%253cx%253E%20abc%2",
+			"%20%20\\41bbXYZ0x43%3czzz%2F%3e+check",
+			"checkxxxx",
+			"|abcWORD-next-check-xWoRD!next-~~~Markword-check~~~",
+			"|xyz%41check-w%6frd-next-check-%2577ord",
+			"abc%7c" + deep + " checkWORD-next-check",
+			"|" + deep[:103] + "Xy-NEXT-check%20more",
+		} {
+			raw := []byte("%20" + strings.Repeat("z", lead) + value + "1234567890123456789")
+			for _, limit := range []int{lead + 5, len(raw)} {
+				opt.MaxDecodeBytes = limit
+				a, e := p.ScanStream(raw, 0, opt, got)
+				if e != nil {
+					t.Fatal(e)
+				}
+				refCtx, e := other.ScanStream(raw, 0, opt, want)
+				if e != nil {
+					t.Fatal(e)
+				}
+				if a != refCtx || got.Stats != want.Stats || !bytes.Equal(got.NormBytes(), want.NormBytes()) {
+					t.Fatalf("scan at %d limit %d: %q", lead, limit, value)
+				}
+				for _, tr := range []TrackKind{TrackRaw, TrackDecoded} {
+					if tr == TrackDecoded && !want.Stats.HasDecoded {
+						continue
+					}
+					if got.TrackSlot(tr, hits) != want.TrackSlot(tr, hits) || got.TrackSlot(tr, seen) != want.TrackSlot(tr, seen) {
+						t.Fatalf("track %d callback or product at %d limit %d: %q", tr, lead, limit, value)
+					}
+					for _, f := range []FlagID{mark, exact, guarded, suffix} {
+						if got.TrackHasFlag(tr, f) != want.TrackHasFlag(tr, f) || got.TrackHasUnfencedFlag(tr, f) != want.TrackHasUnfencedFlag(tr, f) {
+							t.Fatalf("track %d flag %d at %d limit %d: %q", tr, f, lead, limit, value)
+						}
+					}
+				}
+				for j := range got.NormBytes() {
+					r, t1 := got.NormRawRange(j, j+1)
+					u, v := want.NormRawRange(j, j+1)
+					if r != u || t1 != v {
+						t.Fatalf("map at %d limit %d index %d", lead, limit, j)
+					}
+				}
+			}
+		}
+	}
+}
+
+// A lead with a matching second byte can still be disproved by its
+// third byte. No action from the preceding lead may survive that veto.
+func TestStarterEventIsolation(t *testing.T) {
+	b := NewBuilder()
+	one := b.Slot("one")
+	var groups []SlotID
+	b.RuleCount(one, 1, b.Re(`[?!]x?`, 0))
+	for _, pattern := range []string{`[;|][aA][bc]`, `[;|][dD][ef]`, `[;|][gG][hi]`} {
+		group := b.Slot(pattern)
+		groups = append(groups, group)
+		b.RuleCount(group, 1, b.Re(pattern, 0))
+	}
+	p, err := b.Compile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	cm := &p.machines[0]
+	if len(cm.starters[';']) < 3 || !cm.mayStart(';', []byte(";az"), 0) {
+		t.Fatal("fixture must have overlapping starters that accept the pair ;a")
+	}
+	for _, pr := range []*Program{p.PureGoView(), p} {
+		sc := newContentScratch(t, pr)
+		for _, tc := range []struct {
+			text string
+			want int32
+		}{
+			{"?k;az", 0},
+			{"!k;de;az", 1},
+			{"?k|gi;dz;ab", 2},
+			{"?k;a", 0},
+		} {
+			raw := []byte("ordinary prefix " + tc.text)
+			if _, err := pr.ScanStream(raw, 0, StreamOptions{CollectMorphology: true}, sc); err != nil {
+				t.Fatal(err)
+			}
+			if a, g := sc.Slot(one), sc.Slot(groups[0])+sc.Slot(groups[1])+sc.Slot(groups[2]); a != 1 || g != tc.want {
+				t.Fatalf("%q consumed %d singles and %d group events, want 1 and %d", tc.text, a, g, tc.want)
+			}
+		}
+	}
+}
+
+// A 19-symbol alphabet gives 361 two-step offsets. They collapse
+// modulo 23 but not modulo 383. Exercise both a compact product and
+// the dense fallback, including effects and a final dead state.
+func TestProductColumnParity(t *testing.T) {
+	for _, period := range []int{23, 383} {
+		b := NewBuilder()
+		acc := b.Slot("sum")
+		b.RuleFlag(b.Flag("found"), b.LitI("left"))
+		id := b.DefineParallelDFA("columns", true, func(d *ParallelDFABuilder) {
+			states := make([]DFAState, period)
+			states[0] = d.Start()
+			for i := 1; i < period; i++ {
+				states[i] = d.NewState("")
+			}
+			for i, from := range states {
+				for j := 0; j < 19; j++ {
+					d.OnByte(from, 'a'+byte(j), states[(i*19+j+1)%period])
+				}
+				d.OnByte(from, '!', from, EffectAddSlot(acc, int32(i+1)))
+				d.OnByte(from, '|', DeadDFAState)
+				d.OnDefault(from, from)
+			}
+		})
+		p, err := b.Compile()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { p.Close() })
+		if len(p.prodDFAs) != 1 || p.prodDFAs[0].alphaShift != 5 {
+			t.Fatalf("period %d did not yield a five-bit product", period)
+		}
+		sc := newContentScratch(t, p)
+		raw := []byte("left!zzzz")
+		for i := range 19 {
+			for j := range 19 {
+				raw = append(raw, 'a'+byte(i), 'a'+byte(j), '!', 'z')
+			}
+		}
+		state, sum := 0, 0
+		for _, c := range raw {
+			if c >= 'a' && c <= 's' {
+				state = (state*19 + int(c-'a') + 1) % period
+			} else if c == '!' {
+				sum += state + 1
+			}
+		}
+		for _, want := range []DFAState{DFAState(state), DeadDFAState} {
+			if want == DeadDFAState {
+				raw = append(raw, '|')
+			}
+			if _, err := p.ScanStream(raw, 0, contentOptions(), sc); err != nil {
+				t.Fatal(err)
+			}
+			if got := sc.TrackDFAState(TrackRaw, id); got != want {
+				t.Fatalf("period %d: state %d want %d", period, got, want)
+			}
+			if got := sc.TrackSlot(TrackRaw, acc); got != int32(sum) {
+				t.Fatalf("period %d: sum %d want %d", period, got, sum)
+			}
+		}
+	}
+}
+
+// Let one product die inside an ordinary prefix, then observe both
+// states on a callback. Exercise either ordering and a later dual exit.
+func TestProductRetirementAcrossCallbacks(t *testing.T) {
+	b := NewBuilder()
+	flag := b.Flag("marked")
+	b.RuleFlag(flag, b.LitI("mark"))
+	slot := b.Slot("edge")
+	var ids [2]DFAID
+	for q, period := range []int{23, 29} {
+		ids[q] = b.DefineParallelDFA(fmt.Sprintf("cycle%d", q), true, func(d *ParallelDFABuilder) {
+			states := []DFAState{d.Start()}
+			for len(states) < period {
+				states = append(states, d.NewState(""))
+			}
+			for j, from := range states {
+				d.OnByte(from, 'a', states[(j+1)%period])
+				d.OnByte(from, byte('x'+q), DeadDFAState)
+				d.OnByte(from, '!', DeadDFAState, EffectAddSlot(slot, int32(q+1)))
+				d.OnDefault(from, from)
+			}
+		})
+	}
+	var mask uint64
+	seen := false
+	b.OnMatch(b.Lit("check"), func(ctx *ActionCtx) {
+		if ctx.Track() != TrackRaw {
+			return
+		}
+		seen = true
+		for j, id := range ids {
+			if dead := ctx.DFAState(id) == DeadDFAState; dead != (mask&(1<<j) == 0) {
+				t.Fatalf("product %d dead=%v, want live mask %d", j, dead, mask)
+			}
+		}
+	})
+	p, err := b.Compile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { p.Close() })
+	if len(p.prodDFAs) != 2 {
+		t.Fatalf("want two products, got %d", len(p.prodDFAs))
+	}
+	sc := newContentScratch(t, p)
+	for _, kill := range []string{"x", "y", "xy", ""} {
+		mask = 3
+		for i := range kill {
+			mask &^= 1 << (kill[i] - 'x')
+		}
+		for _, suffix := range []string{"", "!"} {
+			for _, prefix := range []string{"", "%20"} {
+				for n := 0; n < 18; n++ {
+					seen = false
+					raw := []byte(prefix + strings.Repeat("a", n) + kill + strings.Repeat("a", 32) + "mARkcheck" + strings.Repeat("a", 11) + suffix)
+					if _, err := p.ScanStream(raw, 0, contentOptions(), sc); err != nil {
+						t.Fatal(err)
+					}
+					wantLive, wantSlot := mask, int32(0)
+					if suffix != "" {
+						wantLive, wantSlot = 0, int32(mask)
+					}
+					if !seen || !sc.TrackHasFlag(TrackRaw, flag) || sc.rawTrack.activeProdMask != wantLive || sc.TrackSlot(TrackRaw, slot) != wantSlot {
+						t.Fatalf("%q: seen=%v live=%d slot=%d want live=%d slot=%d", raw, seen, sc.rawTrack.activeProdMask, sc.TrackSlot(TrackRaw, slot), wantLive, wantSlot)
+					}
+				}
+			}
+		}
+	}
+}
+
+// A lookahead that already saw the mismatch in "cataloz" must not retire
+// either anchored trie when control returns to Go at the earlier "tal".
+func TestAnchoredPrefixAtCallback(t *testing.T) {
+	b := NewBuilder()
+	mark := b.Flag("prefix")
+	b.PrefixFlag(PrefixSOI, true, mark, "catalog/item")
+	b.PrefixFlag(PrefixTrimSOI, true, mark, "catalog/")
+	var visits [][2]bool
+	b.OnMatch(b.LitI("tal"), func(c *ActionCtx) {
+		visits = append(visits, [2]bool{
+			c.tr.rawSOIState != uint16(DeadDFAState),
+			c.tr.trimSOIState != uint16(DeadDFAState),
+		})
+	})
+	p, err := b.Compile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	var roles [256]uint8
+	opts := StreamOptions{CollectMorphology: true, RoleLUT: &roles,
+		EnableInlineDecode: true, EnableBase64Peek: true, EnableSyntaxWindow: true}
+	for _, prog := range []*Program{p, p.PureGoView()} {
+		sc := newContentScratch(t, prog)
+		for _, input := range []string{"cataloz!0123", "catalog/item"} {
+			visits = visits[:0]
+			if _, err := prog.ScanStream([]byte(input), 0, opts, sc); err != nil {
+				t.Fatal(err)
+			}
+			if len(visits) != 1 || visits[0] != [2]bool{true, true} ||
+				sc.TrackHasFlag(TrackRaw, mark) != (input == "catalog/item") {
+				t.Fatalf("input %q: active tries at callback %v, final flag %v", input, visits, sc.TrackHasFlag(TrackRaw, mark))
+			}
+		}
+	}
+}
+
+// A three-chain arena puts the guard's counters between two other sets
+// of uint16 counters and leaves one uint16 of padding before the depth bytes.
+// Reuse it across a callback, fences, decoded matches and unmatched tracks.
+func TestChainGuardUsesCurrentTrack(t *testing.T) {
+	b := NewBuilder()
+	b.GateToggle(CtxMarkdownFence, b.Lit("~~~"))
+	b.Chain("one", 0, Step(b.Lit("left")))
+	b.Chain("two", 0, Step(b.Lit("right")))
+	id := b.Chain("pair", 0, Step(b.Cat(1, b.Lit("left"))), Gap(4), Step(b.Cat(2, b.Re("ri[gh]+t", 0))))
+	seen, calls := b.Slot("seen"), b.Slot("calls")
+	b.RuleCount(seen, 1, b.GuardChainUnfencedHit(id, b.Lit("also")))
+	b.OnMatch(b.GuardChainUnfencedHit(id, b.Lit("done")), func(c *ActionCtx) { c.AddSlot(calls, 1) })
+	p, err := b.Compile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	opts := StreamOptions{CollectChainPositions: true, EnableInlineDecode: true, SkipLegacyMaterialize: true}
+	for _, prog := range []*Program{p, p.PureGoView()} {
+		sc := newContentScratch(t, prog)
+		for _, tc := range []struct {
+			raw                string
+			rawHit, decodedHit bool
+		}{
+			{"left right also done", true, false},
+			{"~~~left right~~~ also done", false, false},
+			{"left %72ight also done", false, true},
+			{"left ..... right also done", false, false},
+			{"done left right also done", true, false},
+			{"left also done", false, false},
+		} {
+			if _, err := prog.ScanStream([]byte(tc.raw), 0, opts, sc); err != nil {
+				t.Fatal(err)
+			}
+			if tc.decodedHit && !sc.Stats.HasDecoded {
+				t.Fatal("test requires a decoded match")
+			}
+			for _, track := range []TrackKind{TrackRaw, TrackDecoded} {
+				hit := tc.rawHit
+				if track == TrackDecoded {
+					if !sc.Stats.HasDecoded {
+						continue
+					}
+					hit = tc.decodedHit
+				}
+				want := int32(0)
+				if hit {
+					want = 1
+				}
+				if sc.TrackSlot(track, seen) != want || sc.TrackSlot(track, calls) != want || sc.TrackUnfencedHits(track, id) != uint16(want) {
+					t.Fatalf("input %q track %d: count %d callbacks %d hits %d, want %d", tc.raw, track, sc.TrackSlot(track, seen), sc.TrackSlot(track, calls), sc.TrackUnfencedHits(track, id), want)
+				}
+				if hit {
+					start, end := sc.TrackUnfencedSpan(track, id)
+					if start < 0 || end-start != 10 || sc.TrackUnfencedDepth(track, id) != 1 {
+						t.Fatalf("input %q track %d: span [%d,%d) depth %v", tc.raw, track, start, end, sc.TrackUnfencedDepth(track, id))
+					}
+				}
+			}
+		}
+	}
+}
+
+// A failed lookahead must not change the prefix seen at a callback.
+// Trim-only advances also have to yield to line starts and prefix hits.
+func TestTrimPrefixCommitOrder(t *testing.T) {
+	b := NewBuilder()
+	first, last, line := b.Flag("first"), b.Flag("last"), b.Flag("line")
+	b.PrefixFlag(PrefixSOI, true, first, "other")
+	b.PrefixFlag(PrefixTrimSOI, true, first, "catalog")
+	b.PrefixFlag(PrefixTrimSOI, true, last, "catalog/item")
+	b.LinePrefixFlag(false, true, line, "item")
+	type visit struct {
+		track      TrackKind
+		end, start int
+		state      uint16
+	}
+	var visits []visit
+	b.OnMatch(b.LitI("tal"), func(c *ActionCtx) {
+		visits = append(visits, visit{c.Track(), c.MatchEnd(), c.tr.trimStartIdx, c.tr.trimSOIState})
+	})
+	p, err := b.Compile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	ref := p.PureGoView()
+	fast, slow := newContentScratch(t, p), newContentScratch(t, ref)
+	var roles [256]uint8
+	opt := StreamOptions{CollectMorphology: true, RoleLUT: &roles, EnableInlineDecode: true, EnableBase64Peek: true, EnableSyntaxWindow: true}
+	for _, raw := range []string{
+		"catalog/item", "cataloz/item", " CATalog/item", "\t CataL\nItem",
+		"cata\ritem", " \tcatalog\r\nitem", "%20catalog/item", "ca%74alog/item",
+		"%09catal%0aitem", "catalog/z", "catal", "other",
+	} {
+		input := []byte(raw + " after the prefix")
+		visits = visits[:0]
+		if _, err := ref.ScanStream(input, 0, opt, slow); err != nil {
+			t.Fatal(err)
+		}
+		want := slices.Clone(visits)
+		visits = visits[:0]
+		if _, err := p.ScanStream(input, 0, opt, fast); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(visits, want) {
+			t.Fatalf("visits for %q: %v want %v", raw, visits, want)
+		}
+		for _, flag := range []FlagID{first, last, line} {
+			for _, track := range []TrackKind{TrackRaw, TrackDecoded} {
+				if fast.TrackHasFlag(track, flag) != slow.TrackHasFlag(track, flag) {
+					t.Fatalf("flag %d track %d for %q", flag, track, raw)
+				}
+			}
 		}
 	}
 }

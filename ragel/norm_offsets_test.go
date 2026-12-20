@@ -334,3 +334,56 @@ func FuzzBitmapEndpoints(f *testing.F) {
 		}
 	})
 }
+
+// A folded comment consumes an arbitrary source span and emits one blank.
+// Place it at both ends and inside a block so the two endpoint tables
+// independently cross the one-byte delta limit. Reuse the same scratch
+// through a spill followed by a packed block and vice versa.
+func TestLiteralEndpointGroups(t *testing.T) {
+	b := NewBuilder()
+	b.RuleFlag(b.Flag("data"), b.Lit("sample"))
+	p, err := b.Compile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	sc, err := p.NewScratch()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sc.Close()
+	for _, excess := range []int{241, 240, 242, 239} {
+		for _, at := range []int{0, 7, 15} {
+			unit := bytes.Repeat([]byte{'a'}, 64+excess)
+			unit[at], unit[at+1] = '/', '*'
+			unit[at+excess-1], unit[at+excess] = '*', '/'
+			raw := bytes.Repeat(unit, 1+denseNormLimit/len(unit))
+			opts := StreamOptions{EnableInlineDecode: true, MaxDecodeBytes: len(raw)}
+			if _, err := p.ScanStream(raw, 0, opts, sc); err != nil {
+				t.Fatal(err)
+			}
+			out := sc.NormBytes()
+			if len(out) != len(raw)/len(unit)*64 {
+				t.Fatalf("excess %d at %d: normalized length %d", excess, at, len(out))
+			}
+			for i, b := range out {
+				j := i % 64
+				want := byte('a')
+				start := i/64*len(unit) + j
+				end := start + 1
+				if j > at {
+					start += excess
+				}
+				if j >= at {
+					end += excess
+				}
+				if j == at {
+					want = ' '
+				}
+				if a, z := sc.NormRawRange(i, i+1); b != want || a != start || z != end {
+					t.Fatalf("excess %d at %d: byte %d got %x [%d,%d), want %x [%d,%d)", excess, at, i, b, a, z, want, start, end)
+				}
+			}
+		}
+	}
+}

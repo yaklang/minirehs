@@ -68,6 +68,7 @@ type Program struct {
 	numParallelDFAs    int
 	dfaAutoStartMask   uint64
 	standaloneAutoMask uint64
+	standaloneEOFMask  uint64
 	cPureDFAMask       uint64
 	prodDFAs           []compiledProductDFA
 	standaloneDFAs     []compiledParallelDFA
@@ -77,6 +78,7 @@ type Program struct {
 
 	numSubMachines     int
 	subAutoStartMask   uint64
+	regionEOF          func(*ActionCtx, uint64, uint64) uint64
 	subEOFOnlyMask     uint64
 	deferredSketchMask uint64
 	subFactories       []func() TrackState

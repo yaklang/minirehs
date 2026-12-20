@@ -1,6 +1,7 @@
 package ragel
 
 import (
+	"math/bits"
 	"unicode/utf8"
 
 	"github.com/yaklang/minirehs"
@@ -13,7 +14,9 @@ const (
 	MaxCallStack = 16
 
 	// MaxFlags is the number of compile-time Ragel FlagID bits tracked per scan.
-	MaxFlags  = 1024
+	MaxFlags = 1024
+	// Bounds checks use the word index so the compiler can prove
+	// that flag reads and writes stay within the array.
 	FlagWords = MaxFlags / 64
 
 	// MaxPendingFlags caps per-machine ExactTrimFlag and TrimSuffixFlag registrations.
@@ -110,6 +113,16 @@ type TrackState interface {
 // records subEnteredMask so Reset() and OnEOF() execute normally while keeping
 // activeSubMask == 0 from byte 0 so the C99 fast kernel runs from index 0.
 //
+// An auto-started observer used with SetRegionEOFFilter can implement
+//
+//	ReuseUnchangedRegionReset() bool
+//
+// Returning true allows a redundant Reset to be skipped if this instance
+// was untouched since its last reset. Reset must be idempotent and local.
+// Do not share the state, retain references between regions or depend on
+// the number of resets. Only modify it through callbacks or explicit
+// state lookups. Deferred sketch receivers always retain ordinary resets.
+//
 // With RegionScanner and EnableSketch12, a single active auto-start
 // EOF-only state can opt into deferred raw hashing by implementing
 //
@@ -122,11 +135,67 @@ type TrackState interface {
 // raw EOF or in the visitor. RawSketch12 stays zero for that lane.
 // Other lengths, multiple receivers, syntax collection or a skipped
 // state leave the ordinary sketch enabled. The method need not be called
-// for every length. Reset should forget any previous transfer. Normalized
-// and base64 sketches are unaffected.
+// for every length. Reset should forget any previous transfer.
+//
+// For regions longer than 256 bytes the same receiver can also implement
+//
+//	DeferRegionPackedSketch12(n int) []uint32
+//
+// Returning (n+3)/4 words requests the same keys with overlapping
+// bytes elided. Each word is the rolling key at the end of four
+// bytes or at EOF, whichever comes first. The final partial group
+// contributes only its low n%4 bytes. A receiver can decline by
+// returning nil. The scanner may offer ordinary keys on a decline.
+// Neither form requires retaining the input slice.
+//
+// The same receiver can optionally defer the normalized sketch with
+//
+//	DeferRegionNormSketch12(n int) []uint32
+//
+// After raw EOF, a normalized view with at least three bytes and no
+// previously hashed prefix may be offered. The receiver may reuse its
+// raw storage if it no longer needs the raw keys. Accept by returning
+// n-2 words as above. Then NormSketch12 stays zero and the visitor reads
+// the normalized keys. Otherwise the ordinary normalized sketch is
+// returned. Base64 sketches are unaffected.
+//
+// To accept packed keys for short raw regions and normalized views
+// as well, the raw receiver can additionally implement
+//
+//	DeferRegionCompactSketch12(track TrackKind, n int) []uint32
+//
+// This offer comes first for eligible views of at least five bytes.
+// Return (n+3)/4 words in the packed format above, or decline without
+// changing the previous view. TrackRaw follows the raw transfer rules.
+// TrackDecoded is offered only to a normalized receiver after raw EOF
+// and a successful raw transfer. Its n counts normalized bytes. A
+// decline leaves the existing transfer methods and eager fallback in
+// effect. The scanner does not keep any input bytes for later replay.
+//
+// For longer regions that do not fit the transfer buffer, a raw
+// receiver can also implement
+//
+//	PreferRegionNormalizedSketch12(n int) bool
+//
+// With inline decoding enabled, returning true asks for a single view.
+// RawSketch12 stays zero through raw EOF. At the region visitor, use
+// NormSketch12 if HasDecoded && NormLen > 0, otherwise RawSketch12.
+// In particular, an edit with empty output still requires the raw
+// sketch. Only opt in if no raw action needs that sketch at EOF.
+// Syntax collection, multiple receivers and non-region scans keep
+// their existing eager behavior.
+//
+// By default the ordinary transfer is offered up to 128 bytes. To
+// accept longer fields in the same transfer buffer it can also implement
+// RegionRawSketchLimit() int. The scanner may apply a smaller bound.
 type EOFOnlyTrackState interface {
 	TrackState
 	EOFOnly() bool
+}
+
+type regionResetObserver interface {
+	EOFOnlyTrackState
+	ReuseUnchangedRegionReset() bool
 }
 
 // regionSketchReceiver is the optional raw transfer described on
@@ -134,6 +203,14 @@ type EOFOnlyTrackState interface {
 type regionSketchReceiver interface {
 	EOFOnlyTrackState
 	DeferRegionRawSketch12(n int) []uint32
+}
+
+type regionNormSketchReceiver interface {
+	DeferRegionNormSketch12(n int) []uint32
+}
+
+type regionCompactReceiver interface {
+	DeferRegionCompactSketch12(TrackKind, int) []uint32
 }
 
 type trackStateSpec struct {
@@ -184,6 +261,7 @@ const (
 	guardFlagClear
 	guardChainUnfencedHit
 	guardPrevTrimInSet
+	guardTagAttribute
 )
 
 type flagWrapExpr struct {
@@ -220,6 +298,7 @@ type guardWrapExpr struct {
 func (*guardWrapExpr) isRagelExpr() {}
 
 type prefixRuleSpec struct {
+	enterDFA  uint8 // DFA id + 1 for a declarative EnterDFA action
 	mode      PrefixMode
 	tracks    TrackMask
 	caseless  bool
@@ -231,6 +310,7 @@ type prefixRuleSpec struct {
 }
 
 type linePrefixRuleSpec struct {
+	enterDFA       uint8 // DFA id + 1 for a declarative activation
 	afterBreak     bool
 	allowLeadingWS bool
 	tracks         TrackMask
@@ -434,7 +514,9 @@ func (d *ParallelDFABuilder) EOFAction(st DFAState, fn ActionFunc) {
 }
 
 type machineRuleSpec struct {
-	expr Expr
+	flagTest   bool
+	captureEnd uint8
+	expr       Expr
 }
 
 type machineSpec struct {
@@ -540,6 +622,22 @@ func (b *Builder) RegisterTrackState(name string, autoStart bool, factory func()
 		factory:   factory,
 	})
 	return id
+}
+
+// SetRegionEOFFilter selects EOF-only callbacks on RegionScanner lanes.
+// fn runs after all DFA end effects, before any TrackState.OnEOF. It sees
+// the entered states and the states looked up via ActionCtx.TrackState on
+// this track. Each bit corresponds to a SubMachineID. Clearing a bit must
+// be safe even after earlier OnEOF callbacks have executed. Keep a bit
+// when the decision depends on such a callback. fn must be read-only.
+//
+// The filter cannot wake an excluded state, filter a stepping observer,
+// change Reset or reorder callbacks. Ordinary scans are unaffected.
+func (b *Builder) SetRegionEOFFilter(fn func(ctx *ActionCtx, entered, accessed uint64) uint64) {
+	if fn == nil || b.regionEOF != nil {
+		panic("ragel: expected a single non-nil region EOF filter")
+	}
+	b.regionEOF = fn
 }
 
 // DefineParallelDFA declaratively defines a finite-state machine stepped in parallel per track.
@@ -732,6 +830,22 @@ func (b *Builder) GuardChainUnfencedHit(chain ChainID, e Expr) Expr {
 	return &guardWrapExpr{kind: guardChainUnfencedHit, argReg: RegID(chain), inner: e}
 }
 
+// GuardTagAttribute requires a preceding '<' and ASCII tag name within
+// lookbehind bytes of the match, with no intervening '>'. The name must
+// start with a letter and may continue with letters, digits, '-' or ':'.
+// A control, space, slash or quote must follow the name, possibly as the
+// first byte of the match. The match must end within reach bytes of the
+// name's end. It matches only non-empty spans and never crosses '>'.
+func (b *Builder) GuardTagAttribute(lookbehind uint16, maxName uint8, reach uint16, e Expr) Expr {
+	if e == nil {
+		return nil
+	}
+	return &guardWrapExpr{
+		kind: guardTagAttribute, inner: e, argByte: maxName,
+		argLimit: int32(lookbehind), argReg: RegID(reach),
+	}
+}
+
 // GuardPrevTrimInSet constrains e to match only when MatchStart() < orBelowOffset, or when skipping
 // backward past ASCII spaces/tabs (up to 40 bytes) reaches offset 0 (if allowSOI) or a byte in mask.
 func (b *Builder) GuardPrevTrimInSet(mask [4]uint64, allowSOI bool, orBelowOffset int32, e Expr) Expr {
@@ -784,6 +898,24 @@ func (b *Builder) RuleFlag(flag FlagID, e Expr) {
 	ms.rules = append(ms.rules, machineRuleSpec{expr: b.Mark(flag, e)})
 }
 
+// RuleFlagIf sets flag when e matches and test accepts the byte range
+// [start, end) on the matching track. The slice is borrowed and read-only.
+// The predicate receives only the matching bytes and offsets. It must
+// not retain the input or reenter the scanner. As with other rules, it
+// may run concurrently on independent scratches.
+func (b *Builder) RuleFlagIf(flag FlagID, e Expr, test func(data []byte, start, end int) bool) {
+	if e == nil || test == nil {
+		return
+	}
+	fn := func(c *ActionCtx) {
+		if test(c.TrackBytes(), c.MatchStart(), c.MatchEnd()) {
+			c.SetFlag(flag)
+		}
+	}
+	ms := b.ensureMachine(MachineMain)
+	ms.rules = append(ms.rules, machineRuleSpec{expr: b.Action(fn, e), flagTest: true})
+}
+
 // RuleCount registers a standalone rule inside MachineMain that adds delta to slot whenever e matches.
 func (b *Builder) RuleCount(slot SlotID, delta int32, e Expr) {
 	if e == nil {
@@ -791,6 +923,28 @@ func (b *Builder) RuleCount(slot SlotID, delta int32, e Expr) {
 	}
 	ms := b.ensureMachine(MachineMain)
 	ms.rules = append(ms.rules, machineRuleSpec{expr: b.Count(slot, delta, e)})
+}
+
+// CaptureEndOrCall stores the exclusive track end of a match in a zero
+// register. When the register is occupied, or the end is not representable
+// as a positive int32, it calls fn instead. The callback can read or clear
+// the register just like a regular OnMatch action.
+func (b *Builder) CaptureEndOrCall(r RegID, e Expr, fn ActionFunc) {
+	if e == nil || fn == nil {
+		return
+	}
+	if r >= MaxRegs {
+		panic("ragel: invalid capture register")
+	}
+	act := func(c *ActionCtx) {
+		if end := c.MatchEnd(); c.Reg(r) == 0 && end > 0 && end <= 0x7fffffff {
+			c.SetReg(r, int32(end))
+			return
+		}
+		fn(c)
+	}
+	ms := b.ensureMachine(MachineMain)
+	ms.rules = append(ms.rules, machineRuleSpec{expr: b.Action(act, e), captureEnd: uint8(r + 1)})
 }
 
 // OnMatch registers a standalone rule inside MachineMain that invokes fn whenever e matches.
@@ -824,6 +978,39 @@ func (b *Builder) OnPrefix(mode PrefixMode, caseless bool, fn ActionFunc, lits .
 func (b *Builder) OnPrefixTrack(mode PrefixMode, tracks TrackMask, caseless bool, fn ActionFunc, lits ...string) {
 	b.ensureMachine(MachineMain)
 	(&MachineBuilder{b: b, m: &b.machines[MachineMain]}).OnPrefixTrack(mode, tracks, caseless, fn, lits...)
+}
+
+// PrefixEnterDFA is equivalent to OnPrefixTrack with a single EnterDFA
+// action. A dormant DFA starts with the byte following the prefix. An
+// already active DFA keeps its state and consumes the current byte.
+// The native scanner can execute this action without yielding to Go.
+func (b *Builder) PrefixEnterDFA(mode PrefixMode, tracks TrackMask, caseless bool, id DFAID, lits ...string) {
+	if len(lits) == 0 || tracks&TrackMaskAll == 0 || id >= MaxParallelDFAs {
+		return
+	}
+	b.ensureMachine(MachineMain)
+	m := &b.machines[MachineMain]
+	m.prefixes = append(m.prefixes, prefixRuleSpec{
+		mode: mode, tracks: tracks & TrackMaskAll, caseless: caseless, enterDFA: uint8(id) + 1,
+		fn:   func(c *ActionCtx) { c.EnterDFA(id) },
+		lits: append([]string(nil), lits...),
+	})
+}
+
+// LinePrefixAfterBreakEnterDFA is equivalent to OnLinePrefixAfterBreakTrack with
+// a single EnterDFA action. The first byte after CR or LF starts a
+// strict prefix. A dormant DFA consumes only bytes after that prefix.
+func (b *Builder) LinePrefixAfterBreakEnterDFA(tracks TrackMask, caseless bool, id DFAID, lits ...string) {
+	if len(lits) == 0 || tracks&TrackMaskAll == 0 || id >= MaxParallelDFAs {
+		return
+	}
+	b.ensureMachine(MachineMain)
+	m := &b.machines[MachineMain]
+	m.lineStarts = append(m.lineStarts, linePrefixRuleSpec{
+		afterBreak: true, tracks: tracks & TrackMaskAll, caseless: caseless, enterDFA: uint8(id) + 1,
+		fn:   func(c *ActionCtx) { c.EnterDFA(id) },
+		lits: append([]string(nil), lits...),
+	})
 }
 
 // LinePrefixFlag registers declarative line-start prefix-tree literals in MachineMain.
@@ -1023,8 +1210,8 @@ type StreamOptions struct {
 	MaxDecodeBytes        int
 	EnableBase64Peek      bool
 	CollectMorphology     bool
-	RoleLUT               *[256]uint8
-	EnableSyntaxWindow    bool // track the densest raw punctuation window
+	RoleLUT               *[256]uint8 // byte to role 0..5, checked before collecting morphology
+	EnableSyntaxWindow    bool        // track the densest raw punctuation window
 	EnableWindowEntropy   bool
 	EnableSketch12        bool
 	SkipSubMachines       uint64
@@ -1341,8 +1528,7 @@ func (c *ActionCtx) Machine() MachineID         { return c.tr.curMachine }
 func (c *ActionCtx) CallDepth() int             { return c.tr.callTop }
 
 func (c *ActionCtx) SetFlag(f FlagID) {
-	if int(f) < MaxFlags {
-		w := f >> 6
+	if w := f >> 6; w < FlagWords {
 		bit := uint64(1) << (f & 63)
 		c.tr.flags[w] |= bit
 		if (c.tr.ctx & CtxCodeFenceMask) == 0 {
@@ -1352,15 +1538,14 @@ func (c *ActionCtx) SetFlag(f FlagID) {
 	}
 }
 func (c *ActionCtx) ClearFlag(f FlagID) {
-	if int(f) < MaxFlags {
-		w := f >> 6
+	if w := f >> 6; w < FlagWords {
 		bit := uint64(1) << (f & 63)
 		c.tr.flags[w] &^= bit
 		c.tr.unfFlags[w] &^= bit
 	}
 }
 func (c *ActionCtx) HasFlag(f FlagID) bool {
-	if int(f) >= MaxFlags {
+	if f>>6 >= FlagWords {
 		return false
 	}
 	return (c.tr.flags[f>>6] & (uint64(1) << (f & 63))) != 0
@@ -1467,6 +1652,7 @@ func (c *ActionCtx) TrackState(id SubMachineID) TrackState {
 	if int(id) >= len(c.tr.subs) {
 		return nil
 	}
+	c.tr.subAccessMask |= uint64(1) << id
 	return c.tr.subs[id]
 }
 
@@ -1480,6 +1666,7 @@ func (c *ActionCtx) EnterSubMachine(id SubMachineID) {
 		if c.tr.subs[id] != nil {
 			c.tr.subs[id].Reset()
 		}
+		c.tr.freshSubs &^= bit
 		c.tr.activeSubMask |= bit
 		c.tr.subEnteredMask |= bit
 	}
@@ -1650,10 +1837,10 @@ func (sc *Scratch) trackPtr(tr TrackKind) *trackRuntime {
 }
 
 func (sc *Scratch) HasFlag(f FlagID) bool {
-	if int(f) >= MaxFlags {
+	w := f >> 6
+	if w >= FlagWords {
 		return false
 	}
-	w := f >> 6
 	matches := sc.rawTrack.flags[w]
 	if sc.Stats.HasDecoded && sc.decTrack.trackRuntime != nil {
 		matches |= sc.decTrack.flags[w]
@@ -1665,10 +1852,10 @@ func (sc *Scratch) HasFlag(f FlagID) bool {
 }
 
 func (sc *Scratch) HasUnfencedFlag(f FlagID) bool {
-	if int(f) >= MaxFlags {
+	w := f >> 6
+	if w >= FlagWords {
 		return false
 	}
-	w := f >> 6
 	matches := sc.rawTrack.unfFlags[w]
 	if sc.Stats.HasDecoded && sc.decTrack.trackRuntime != nil {
 		matches |= sc.decTrack.unfFlags[w]
@@ -1683,7 +1870,7 @@ func (sc *Scratch) HasUnfencedFlag(f FlagID) bool {
 // TrackHasAnyFlag. Repeated and out-of-range IDs have no additional effect.
 func BuildFlagMask(flags ...FlagID) (mask [FlagWords]uint64) {
 	for _, f := range flags {
-		if f < MaxFlags {
+		if f>>6 < FlagWords {
 			mask[f>>6] |= uint64(1) << (f & 63)
 		}
 	}
@@ -1710,7 +1897,7 @@ func (sc *Scratch) TrackHasAnyFlag(tr TrackKind, mask *[FlagWords]uint64) bool {
 }
 
 func (sc *Scratch) TrackHasFlag(tr TrackKind, f FlagID) bool {
-	if int(f) >= MaxFlags {
+	if f>>6 >= FlagWords {
 		return false
 	}
 	t := sc.trackPtr(tr)
@@ -1721,7 +1908,7 @@ func (sc *Scratch) TrackHasFlag(tr TrackKind, f FlagID) bool {
 }
 
 func (sc *Scratch) TrackHasUnfencedFlag(tr TrackKind, f FlagID) bool {
-	if int(f) >= MaxFlags {
+	if f>>6 >= FlagWords {
 		return false
 	}
 	t := sc.trackPtr(tr)
@@ -1743,6 +1930,47 @@ func (sc *Scratch) Slot(s SlotID) int32 {
 		v = sc.b64Track.slots[s]
 	}
 	return v
+}
+
+// TrackEffects tests for any selected flag and any nonzero selected
+// slot in one track. Bit i of word w selects ID 64*w+i. A nil mask
+// selects nothing. The third result follows TrackActiveChainMask,
+// including its all-ones sentinel for programs with over 64 chains.
+// An unavailable track returns false, false, 0.
+func (sc *Scratch) TrackEffects(tr TrackKind, flags *[FlagWords]uint64, slots *[MaxSlots / 64]uint64) (hasFlag, hasSlot bool, chains uint64) {
+	if sc == nil {
+		return
+	}
+	t := sc.trackPtr(tr)
+	if t == nil {
+		return
+	}
+	chains = t.dirtyChainMask[0]
+	if len(t.chainHits) > 64 {
+		chains = ^uint64(0)
+	}
+	// The dirty sets only filter candidates. An action may have
+	// cleared the flag or restored a slot to zero later in the scan.
+	if slots != nil {
+		for w, used := range t.dirtySlotMask {
+			for hits := used & slots[w]; hits != 0; hits &= hits - 1 {
+				if t.slots[64*w+bits.TrailingZeros64(hits)] != 0 {
+					hasSlot = true
+					break
+				}
+			}
+		}
+	}
+	if flags != nil && t.dirtyFlagWords != 0 {
+		// Test the first four words together. Higher flag IDs can
+		// be sparse, so consult the remaining dirty words directly.
+		hasFlag = t.flags[0]&flags[0]|t.flags[1]&flags[1]|t.flags[2]&flags[2]|t.flags[3]&flags[3] != 0
+		for active := t.dirtyFlagWords &^ 15; active != 0 && !hasFlag; active &= active - 1 {
+			i := bits.TrailingZeros32(active)
+			hasFlag = t.flags[i]&flags[i] != 0
+		}
+	}
+	return
 }
 
 func (sc *Scratch) TrackSlot(tr TrackKind, s SlotID) int32 {
@@ -1796,6 +2024,10 @@ func (sc *Scratch) TrackSubState(tr TrackKind, id SubMachineID) TrackState {
 	t := sc.trackPtr(tr)
 	if t == nil || int(id) >= len(t.subs) {
 		return nil
+	}
+	// A visitor can mutate a borrowed observer, even after EOF.
+	if bit := uint64(1) << id; t.freshSubs&bit != 0 {
+		t.freshSubs &^= bit
 	}
 	return t.subs[id]
 }

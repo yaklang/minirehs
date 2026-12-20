@@ -24,6 +24,10 @@
 #define RAGEL_RAW_WIDTH 0
 #endif
 
+#if RAGEL_RAW_WIDTH && !defined(RAGEL_SCALAR_STATS)
+#define RAGEL_BLOCK_STATS 1
+#endif
+
 #define RAGEL_DEAD_DFA_STATE 0xFFFFU
 #define RAGEL_MAX_PRODS 64
 #define RAGEL_MAX_FLAGS 1024
@@ -49,6 +53,7 @@
 /* A lead can start a fork, continue a previously forked decode or
  * represent a form space only at the first stage. */
 enum { RAGEL_SD_FORK = 1, RAGEL_SD_CONTINUE, RAGEL_SD_PLUS };
+enum { RAGEL_SD_QUOTE_LIMIT = 512 };
 extern const uint8_t ragel_sd_lead[256];
 
 enum {
@@ -92,7 +97,8 @@ enum {
     RAGEL_GUARD_NOT_IN_FENCE = 14,
     RAGEL_GUARD_FLAG_CLEAR = 15,
     RAGEL_GUARD_CHAIN_UNFENCED_HIT = 16,
-    RAGEL_GUARD_PREV_TRIM_IN_SET = 17
+    RAGEL_GUARD_PREV_TRIM_IN_SET = 17,
+    RAGEL_GUARD_TAG_ATTRIBUTE = 18
 };
 
 enum {
@@ -148,6 +154,7 @@ typedef struct {
     uint8_t  has_action;
     uint8_t  mutates_fence;
     uint8_t  can_complete_chain;
+    uint8_t  capture_end;  // one-based destination, zero if not a capture
 } ragel_c_pure_bind;
 
 typedef struct {
@@ -173,6 +180,7 @@ typedef struct {
 
 typedef struct {
     uint8_t  pure_ok;
+    uint8_t  enter_dfa; // one-based, zero for a non-DFA action
     uint8_t  exact_trim;
     uint8_t  exact_bit;
     uint8_t  has_flag;
@@ -213,14 +221,15 @@ typedef struct {
     uint8_t  alpha_shift;
     uint16_t dead_state;
     uint8_t  alpha_map[256];
-    uint32_t *trans;
-    uint32_t trans_len;
-    uint16_t *trans2;
     uint32_t num_states;
-    ragel_c_dfa_trans_eff *eff_table;
+    uint32_t trans_len;
     uint32_t eff_table_len;
-    ragel_c_dfa_eff *effects;
     uint32_t effects_len;
+    uint32_t *trans;
+    uint16_t *trans2;
+    uint8_t  *pair_index; // Optional remap at the end of trans2.
+    ragel_c_dfa_trans_eff *eff_table;
+    ragel_c_dfa_eff *effects;
 } ragel_c_prod;
 
 typedef struct {
@@ -267,6 +276,7 @@ typedef struct {
     uint16_t g_idx;         // index into prog->glushkovs
     uint8_t  can_accept1;
     uint8_t  probe;
+    uint8_t  probe_limit;
     uint8_t  has_zw;
     uint64_t init_bits[8];
     uint64_t next_valid[4];
@@ -274,21 +284,22 @@ typedef struct {
 
 typedef struct {
     uint8_t  ac_use32;
-    uint8_t  ac_alpha_shift;
+    uint16_t ac_stride;
     uint8_t  has_on_any_byte;
     uint8_t  num_prods;
     uint8_t  any_trie_enabled;
     uint8_t  any_sol_trie;
     uint8_t  sol_track_mask;
     uint8_t  ac_alpha_map[256];
-    uint8_t  raw_starts[16], raw_qb[16], raw_dense, vector_stats;
+    uint8_t  raw_starts[16], raw_qb[16], raw_dense, vector_stats, raw_nonascii_starts;
     uint8_t  raw_first_lo[16], raw_first_hi[16], raw_next_lo[16], raw_next_hi[16];
     uint16_t *ac_trans16;
     uint32_t *ac_trans32;
     uint32_t *ac_out_start;
     uint32_t *ac_out_end;
-    uint8_t  *ac_plan; // low bit: pure, remaining bits: saturated runner bound
+    uint16_t *ac_plan; // Direct flag, bounded count, first-byte range, or purity and runner bound.
     uint32_t ac_num_states;
+    uint32_t ac16_cells;
     ragel_c_ac_out *ac_out_flat;
     uint32_t ac_out_flat_len;
 
@@ -318,6 +329,8 @@ typedef struct {
     uint64_t starter_accept1_mask[4];
     uint32_t byte_props[256];
     uint8_t starter_second[256];
+    uint8_t starter_union[256];
+    uint8_t starter_base, starter_depth;
     uint8_t soi_starters[256];
     uint32_t starter_start[256];
     uint32_t starter_end[256];
@@ -335,14 +348,15 @@ typedef struct {
     uint64_t     pure_dfa_mask;
     ragel_c_prod s_dfas[RAGEL_MAX_PRODS];
 
-    // Compile-time synthesized all-256-byte 2-byte/load super-automaton tables (<15ms compile cost):
-    uint8_t  fast_skip_ready;
+    // Byte-pair event masks, compressed alphabets and decoder observations.
+    uint64_t plain_props[256];
+    uint64_t *plain_pairs;
     uint8_t  ac_num_classes;
-    uint16_t ac_hot_limit;
     uint16_t ac_pair_cols;
     uint16_t *ac_class_pair_col;      // [ac_num_classes * ac_num_classes] (~16KB L1d) -> 2-step column ID
-    uint16_t *ac_hot2;                // [ac_hot_limit * ac_pair_cols] L1/L2 2-byte super-transition table
+    uint16_t *ac_hot2;                // [ac_num_states * ac_pair_cols] for small machines
     uint8_t  raw_b64_nibble[16];
+    uint64_t soi_possible[256]; // SOI follow sets for offsets 1 and 2
 } ragel_c_prog;
 
 void ragel_c_prog_finalize(ragel_c_prog *p);
@@ -356,6 +370,11 @@ typedef struct {
 } ragel_c_sketch;
 
 void ragel_sketch_block(ragel_c_sketch *s, const uint8_t *src, unsigned len);
+
+enum { SD_TRAIL = 10 };
+typedef struct {
+    uint8_t saved, data[SD_TRAIL];
+} ragel_sd_history;
 
 // 3-Layer Pipelined Inline Multi-Layer Transducer State (lazily initialized on fork)
 typedef struct {
@@ -422,6 +441,7 @@ typedef struct {
     uint8_t  q2_changed;
     uint8_t  q3_changed;
     uint8_t  dec_utf8_state;
+    uint16_t q1_drain_at;
 
     // Norm stats & trim accumulator
     uint64_t norm_byte_mask[4];
@@ -457,6 +477,7 @@ typedef struct {
     int32_t stage_words;  // int32 offset from norm_raw_to to q1 endpoints
     uint32_t content_enabled;
     uint32_t norm_freq[256];
+    ragel_sd_history q1_history, q2_history;
 } ragel_c_sd_state;
 
 // Pointers last one native call only. The two output arrays have
@@ -474,7 +495,70 @@ static inline ragel_sd_buffers ragel_sd_views(const ragel_c_sd_state *sd,
     return (ragel_sd_buffers){b, b+n, p, p+n, p+2*n, p+3*n};
 }
 
-enum { RAGEL_SD_LOOKAHEAD = 1080, RAGEL_SD_DRAIN_BATCH = 256, RAGEL_SD_DRAIN_HIGH = RAGEL_SD_LOOKAHEAD + RAGEL_SD_DRAIN_BATCH };
+enum { RAGEL_SD_MAX_EMIT = 3, RAGEL_SD_LOOKAHEAD = 1080, RAGEL_SD_DRAIN_BATCH = 256 };
+
+static inline int sd_unhex(uint8_t b) {
+    // Store one plus the nibble. Invalid bytes map to zero.
+    static const uint8_t digit[256] = {
+        ['0']=1, ['1']=2, ['2']=3, ['3']=4, ['4']=5,
+        ['5']=6, ['6']=7, ['7']=8, ['8']=9, ['9']=10,
+        ['a']=11, ['b']=12, ['c']=13, ['d']=14, ['e']=15, ['f']=16,
+        ['A']=11, ['B']=12, ['C']=13, ['D']=14, ['E']=15, ['F']=16
+    };
+    return (int)digit[b] - 1;
+}
+
+// One ordinary encoded byte. The contextual decoder handles controls,
+// malformed triplets and leads that can consume a following triplet.
+// The resulting byte is still submitted to every later decoder stage.
+static inline uint8_t ragel_sd_percent_byte(const uint8_t *src, int32_t n) {
+    if (n < 3) return 0;
+    int hi = sd_unhex(src[1]), lo = sd_unhex(src[2]);
+    if (hi < 2 || lo < 0) return 0;
+    uint8_t b = (uint8_t)((hi << 4) | lo);
+    if ((b & 0xfeu) == 0xc0 || b == 0xe0 || b == 0xf0) return 0;
+    return b;
+}
+
+// Fixed three-byte actions for E2, E5 and EF. Negative means
+// keep the lead byte, zero removes the mark, positive emits one byte.
+// Do not consume continuation bytes on a miss. Overlong UTF-8 follows
+// the separate variable-output path.
+static inline int sd_utf8_triple(const uint8_t *src, int32_t n) {
+    if (n < 3) return -1;
+    uint8_t b = src[1], c = src[2];
+    switch (src[0]) {
+        case 0xe2:
+            if (b == 0x80 && ((unsigned)(c - 0x8b) < 5 || (unsigned)(c - 0xaa) < 5)) return 0;
+            break;
+        case 0xe5:
+            if (b == 0x98 && (c == 0x8a || c == 0x8d)) return c == 0x8a ? '\n' : '\r';
+            break;
+        case 0xef:
+            if ((b == 0xbf && c == 0xbd) || (b == 0xbb && c == 0xbf)) return 0;
+            if (b == 0xbc) {
+                switch (c) {
+                    case 0x8e: return '.';
+                    case 0x8f: return '/';
+                    case 0x9c: return '<';
+                    case 0x9e: return '>';
+                }
+            }
+            break;
+    }
+    return -1;
+}
+
+// Look left in this stage's output, right in its remaining input.
+// The two line-break substitutions are counted unconditionally.
+static inline int sd_count_triple(uint8_t left, const uint8_t *src, int32_t n) {
+    return src[0] == 0xe5 || (left > ' ' && left < 0x80) ||
+           (n > 3 && src[3] > ' ' && src[3] < 0x80);
+}
+
+static inline int sd_bidi_mark(const uint8_t *src) {
+    return src[0] == 0xe2 && (src[2] == 0x8e || src[2] == 0x8f);
+}
 
 static inline int32_t sd_update_tag_age(int32_t cur_age, uint8_t out_b) {
     if (out_b == '<') return 0;
@@ -509,12 +593,13 @@ typedef struct {
 
     uint8_t  track_only;
     uint8_t  track_kind;
-    uint8_t  sync_lexer;
+    uint8_t  lexer_mode;
     uint8_t  collect_morph;
     uint8_t  has_role_lut;
     uint8_t  need_quote_bracket;
     uint8_t  enable_sketch12;
-    uint8_t  defer_raw_sketch;
+    uint8_t  defer_raw_sketch; /* 0 eager, 1 rolling keys, 2 packed keys */
+    uint8_t  defer_norm_sketch;
     uint8_t  enable_b64;
     uint8_t  enable_inline_decode;
     uint8_t  num_runners;
@@ -524,6 +609,7 @@ typedef struct {
     // 1st-order Category & 2nd-order Bigram state
     uint8_t  has_prev_cat;
     uint8_t  prev_cat;
+    uint8_t  prefer_norm_sketch;
     int32_t  prev_cat_from;
     uint16_t dirty_cat_mask;
     uint16_t dirty_bigram_row;
@@ -603,6 +689,7 @@ typedef struct {
     uint64_t active_prod_mask;
     uint16_t prod_states[RAGEL_MAX_PRODS];
     uint64_t active_dfa_mask;
+    uint64_t new_dfa_mask;
     uint16_t dfa_states[RAGEL_MAX_PRODS];
     // Only one track per lane executes in native code at a time.
     ragel_c_runner runners[RAGEL_INLINE_RUNNERS];
@@ -622,6 +709,7 @@ typedef struct {
 } ragel_c_syntax_lexer;
 
 #define RAGEL_FIELD_ALTERNATIVES 2
+#define RAGEL_LEXER_LOCAL 2
 typedef struct {
     ragel_c_syntax_lexer lexer;
     uint32_t pos, from;
@@ -704,7 +792,7 @@ typedef struct {
 // A deferred raw sketch is available only with the syntax lexer off.
 // Each batch copies the committed keys back to the accepting Go lane
 // before this storage can be used for a different track.
-#define RAGEL_RAW_SKETCH_KEYS 126
+#define RAGEL_RAW_SKETCH_KEYS 766
 typedef union {
     ragel_c_syntax_token tokens[RAGEL_SYNTAX_BATCH];
     uint32_t raw_keys[RAGEL_RAW_SKETCH_KEYS];
@@ -730,8 +818,8 @@ int32_t ragel_raw_prefix(const ragel_c_prog*, const uint8_t*, int32_t, ragel_c_s
 ragel_c_prog *ragel_c_prog_alloc(void);
 void ragel_c_prog_free(ragel_c_prog *p);
 
-int ragel_c_prog_set_ac16(ragel_c_prog *p, uint8_t shift, const uint8_t *alpha_map, const uint16_t *trans, uint32_t trans_len);
-int ragel_c_prog_set_ac32(ragel_c_prog *p, uint8_t shift, const uint8_t *alpha_map, const uint32_t *trans, uint32_t trans_len);
+int ragel_c_prog_set_ac16(ragel_c_prog *p, uint16_t stride, const uint8_t *alpha_map, const uint16_t *trans, uint32_t trans_len);
+int ragel_c_prog_set_ac32(ragel_c_prog *p, uint16_t stride, const uint8_t *alpha_map, const uint32_t *trans, uint32_t trans_len);
 int ragel_c_prog_set_ac_outputs(
     ragel_c_prog *p,
     const uint32_t *out_start, const uint32_t *out_end, uint32_t num_states,
