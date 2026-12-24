@@ -3314,6 +3314,7 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 				}
 				sc.decSketch.pushSlice(sc.normBuf[lv.decSketchCur:sc.Stats.NormLen])
 				sc.decSketch.finish(&sc.Stats.NormSketch12)
+				sc.statsDirtyNormSketch = true
 			}
 			if !lv.decTrackReady {
 				sc.decTrackClean = false
@@ -3323,7 +3324,7 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 		}
 	}
 	if opts.EnableMorpheme && !sc.morphemeDirty {
-		scanMorphemeDualGo(&sc.Morpheme, data, sc.NormBytes(), &sc.Stats)
+		scanMorphemeDualProgGo(p.morphProg, &sc.Morpheme, data, sc.NormBytes(), &sc.Stats)
 		sc.morphemeDirty = true
 	}
 }
@@ -3357,6 +3358,7 @@ func (p *Program) finishDecodedAndB64Stage(data []byte, initCtx ContextFlag, opt
 					sc.b64Sketch.reset()
 					sc.b64Sketch.pushSlice(b64Slice)
 					sc.b64Sketch.finish(&sc.Stats.B64Sketch12)
+					sc.statsDirtyB64Sketch = true
 				}
 				p.stepTrackSlice(sc, sc.b64Track.trackRuntime, TrackBase64, data, b64Slice, 0, len(b64Slice))
 				if sc.b64Track.lexer.limit != 0 {
@@ -3534,7 +3536,7 @@ func (p *Program) scanStream(data []byte, initCtx ContextFlag, opts StreamOption
 	p.prepareScanStream(data, initCtx, &opts, sc, &lv, false, mode)
 	if lv.n == 0 {
 		if opts.EnableMorpheme && !sc.morphemeDirty {
-			scanMorphemeDualGo(&sc.Morpheme, nil, nil, &sc.Stats)
+			scanMorphemeDualProgGo(p.morphProg, &sc.Morpheme, nil, nil, &sc.Stats)
 			sc.morphemeDirty = true
 		}
 		p.finalizeTrackEOF(sc, &sc.rawTrack, TrackRaw, data, data)
@@ -3744,11 +3746,17 @@ func (sc *Scratch) resetStats(bytesTotal int, opts *StreamOptions) {
 	}
 	if sc.statsDirtySketch {
 		st.RawSketch12 = [12]float32{}
-		st.NormSketch12 = [12]float32{}
-		st.B64Sketch12 = [12]float32{}
 		if !opts.EnableSketch12 {
 			sc.statsDirtySketch = false
 		}
+	}
+	if sc.statsDirtyNormSketch {
+		st.NormSketch12 = [12]float32{}
+		sc.statsDirtyNormSketch = false
+	}
+	if sc.statsDirtyB64Sketch {
+		st.B64Sketch12 = [12]float32{}
+		sc.statsDirtyB64Sketch = false
 	}
 	st.HasFences = false
 	st.ValidUTF8 = true

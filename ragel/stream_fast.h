@@ -358,9 +358,23 @@ typedef struct {
     uint16_t *ac_class_pair_col;      // [ac_num_classes * ac_num_classes] (~16KB L1d) -> 2-step column ID
     uint16_t *ac_hot2;                // [ac_num_states * ac_pair_cols] for small machines
     uint8_t  raw_b64_nibble[16];
-    uint64_t soi_possible[256]; // SOI follow sets for offsets 1 and 2
+    uint64_t soi_possible[256]; // SOI + SOLStrict follow sets for offsets 1 and 2
+    ragel_c_morph_prog morph_prog;
 } ragel_c_prog;
 
+int ragel_c_prog_set_morpheme_prog(
+    ragel_c_prog *p,
+    uint32_t num_rules, uint32_t num_words,
+    uint32_t vocab_mask, uint16_t vocab_max_len,
+    const ragel_c_morph_vocab_entry *vocab_tab, uint32_t vocab_tab_len,
+    const ragel_c_morph_step *steps, uint32_t steps_len,
+    const uint32_t *vocab_start_lo, const uint32_t *vocab_start_hi, uint32_t vocab_start_len,
+    const ragel_c_morph_start_mask *start_pool, uint32_t start_pool_len,
+    const uint64_t *start_first16, const uint64_t *start_any16,
+    const uint32_t *class_start_lo64, const uint32_t *class_start_hi64,
+    const uint32_t *ch_start_lo128, const uint32_t *ch_start_hi128,
+    const uint64_t *fam_start_flat
+);
 void ragel_c_prog_finalize(ragel_c_prog *p);
 int ragel_sd_has_amp_entity(const uint8_t *src, int32_t i, int32_t n);
 

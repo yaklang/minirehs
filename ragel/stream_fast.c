@@ -216,6 +216,11 @@ void ragel_c_prog_free(ragel_c_prog *p) {
     free(p->ac_class_pair_col);
     free(p->plain_pairs);
     free(p->ac_hot2);
+    free(p->morph_prog.vocab_tab);
+    free(p->morph_prog.steps);
+    free(p->morph_prog.vocab_start_lo);
+    free(p->morph_prog.vocab_start_hi);
+    free(p->morph_prog.start_pool);
     free(p);
 }
 
@@ -728,6 +733,54 @@ int ragel_c_prog_set_standalone_dfa(
     return 0;
 }
 
+int ragel_c_prog_set_morpheme_prog(
+    ragel_c_prog *p,
+    uint32_t num_rules, uint32_t num_words,
+    uint32_t vocab_mask, uint16_t vocab_max_len,
+    const ragel_c_morph_vocab_entry *vocab_tab, uint32_t vocab_tab_len,
+    const ragel_c_morph_step *steps, uint32_t steps_len,
+    const uint32_t *vocab_start_lo, const uint32_t *vocab_start_hi, uint32_t vocab_start_len,
+    const ragel_c_morph_start_mask *start_pool, uint32_t start_pool_len,
+    const uint64_t *start_first16, const uint64_t *start_any16,
+    const uint32_t *class_start_lo64, const uint32_t *class_start_hi64,
+    const uint32_t *ch_start_lo128, const uint32_t *ch_start_hi128,
+    const uint64_t *fam_start_flat
+) {
+    if (!p || num_words > RAGEL_MORPH_MAX_WORDS || num_rules > RAGEL_MORPH_MAX_RULES) return -1;
+    ragel_c_morph_prog *mp = &p->morph_prog;
+    mp->num_rules = num_rules;
+    mp->num_words = num_words;
+    mp->vocab_mask = vocab_mask;
+    mp->vocab_max_len = vocab_max_len;
+    mp->vocab_start_len = vocab_start_len;
+    mp->start_pool_len = start_pool_len;
+    if (vocab_tab_len > 0) {
+        mp->vocab_tab = (ragel_c_morph_vocab_entry *)ragel_dup_buf(vocab_tab, (size_t)vocab_tab_len * sizeof(ragel_c_morph_vocab_entry));
+        if (!mp->vocab_tab) return -1;
+    }
+    if (steps_len > 0) {
+        mp->steps = (ragel_c_morph_step *)ragel_dup_buf(steps, (size_t)steps_len * sizeof(ragel_c_morph_step));
+        if (!mp->steps) return -1;
+    }
+    if (vocab_start_len > 0) {
+        mp->vocab_start_lo = (uint32_t *)ragel_dup_buf(vocab_start_lo, (size_t)vocab_start_len * sizeof(uint32_t));
+        mp->vocab_start_hi = (uint32_t *)ragel_dup_buf(vocab_start_hi, (size_t)vocab_start_len * sizeof(uint32_t));
+        if (!mp->vocab_start_lo || !mp->vocab_start_hi) return -1;
+    }
+    if (start_pool_len > 0) {
+        mp->start_pool = (ragel_c_morph_start_mask *)ragel_dup_buf(start_pool, (size_t)start_pool_len * sizeof(ragel_c_morph_start_mask));
+        if (!mp->start_pool) return -1;
+    }
+    if (start_first16) memcpy(mp->start_first, start_first16, sizeof(mp->start_first));
+    if (start_any16) memcpy(mp->start_any, start_any16, sizeof(mp->start_any));
+    if (class_start_lo64) memcpy(mp->class_start_lo, class_start_lo64, sizeof(mp->class_start_lo));
+    if (class_start_hi64) memcpy(mp->class_start_hi, class_start_hi64, sizeof(mp->class_start_hi));
+    if (ch_start_lo128) memcpy(mp->ch_start_lo, ch_start_lo128, sizeof(mp->ch_start_lo));
+    if (ch_start_hi128) memcpy(mp->ch_start_hi, ch_start_hi128, sizeof(mp->ch_start_hi));
+    if (fam_start_flat) memcpy(mp->fam_start, fam_start_flat, sizeof(mp->fam_start));
+    return 0;
+}
+
 // A low bit shared by two adjacent bytes means the first may start an
 // event. Keep the starter classes in the low byte. A decoder that needs
 // more context (e.g. an entity) always gets the exact scalar check.
@@ -862,7 +915,7 @@ void ragel_c_prog_finalize(ragel_c_prog *p) {
     // both tries and folding modulo 32 can only retain extra candidates.
     for (unsigned b = 0; b < 256; ++b) {
         uint64_t follow = ragel_trim_ws_lut[b] ? UINT64_MAX : 0;
-        for (unsigned k = 0; k < 2; ++k) {
+        for (unsigned k = 0; k < 3; ++k) {
             const ragel_c_trie *t = prefixes[k];
             if (!t->trans) continue;
             uint32_t first = t->trans[t->alpha_map[b]];
@@ -3943,16 +3996,25 @@ static RAGEL_NOINLINE void ragel_b64_range(
 // window and before any of it was passed to the Base64 tracker.
 // No uppercase means neither an eyJ header nor an eligible best run.
 // For a single unpadded body, leave length and decoding to finish.
-static inline int ragel_b64_whole(ragel_c_scan_state *st, uint8_t in_fence) {
+static inline int ragel_b64_whole(ragel_c_scan_state *st, int32_t dec_limit, uint8_t in_fence) {
+    if (dec_limit < 12) return 1;
     const uint64_t *mask = st->raw_byte_mask;
     const uint64_t upper = UINT64_C(0x3ffffff) << ('A' - 64);
     if (!(mask[1] & upper)) return 1;
     const uint64_t jwt = (UINT64_C(1) << ('J' - 64)) | (UINT64_C(1) << ('e' - 64)) |
                          (UINT64_C(1) << ('y' - 64));
+    const int may_jwt = (mask[1] & jwt) == jwt;
+    if (!may_jwt) {
+        if (dec_limit < 16) return 1;
+        const uint64_t punct0 = (UINT64_C(1) << '+') | (UINT64_C(1) << '-') |
+                                (UINT64_C(1) << '/') | (UINT64_C(1) << '=');
+        const uint64_t punct1 = UINT64_C(1) << ('_' - 64);
+        if (dec_limit < 24 && !(mask[0] & punct0) && !(mask[1] & punct1)) return 1;
+    }
     const uint64_t low = (UINT64_C(0x3ff) << '0') | (UINT64_C(1) << '+') |
                          (UINT64_C(1) << '-') | (UINT64_C(1) << '/');
     const uint64_t high = upper | (UINT64_C(0x3ffffff) << ('a' - 64)) | (UINT64_C(1) << ('_' - 64));
-    if ((mask[1] & jwt) == jwt || ((mask[0] & ~low) | (mask[1] & ~high) | mask[2] | mask[3])) return 0;
+    if (may_jwt || ((mask[0] & ~low) | (mask[1] & ~high) | mask[2] | mask[3])) return 0;
     st->b64_cur_start = 0;
     st->b64_cur_in_fence = in_fence;
     return 1;
@@ -4600,7 +4662,7 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
     if (i == 0 && scan_limit >= 3 &&
         (~prog->soi_possible[data[0]] & ((UINT64_C(1) << (data[1] & 31)) |
                                          (UINT64_C(1) << (32 + (data[2] & 31)))))) {
-        st->raw_soi_state = st->trim_soi_state = RAGEL_DEAD_DFA_STATE;
+        st->raw_soi_state = st->trim_soi_state = st->sol_strict_state = RAGEL_DEAD_DFA_STATE;
         st->in_lead_trim = 0;
     }
     int trie_live = prog->any_trie_enabled && ragel_trie_live(st);
@@ -5052,7 +5114,7 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
                               data + m_cur, m_cur, (unsigned)(i - m_cur), syntax);
         }
         if (b64_deferred && b64_cursor < i && b64_cursor < dec_limit &&
-            !(b64_cursor == 0 && i >= dec_limit && ragel_b64_whole(st, b64_fence))) {
+            !(b64_cursor == 0 && i >= dec_limit && ragel_b64_whole(st, dec_limit, b64_fence))) {
             int32_t b64_end = i < dec_limit ? i : dec_limit;
             ragel_b64_range(prog, st, data, b64_cursor, b64_end, dec_limit, n, b64_fence, &b64_class);
         }
@@ -5073,7 +5135,7 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
     if (!track_only && st->enable_morpheme && i == n) {
         uint8_t has_dec = enable_dec ? sd->has_decoded : 0;
         ragel_morpheme_scan_dual(
-            &cgo->morph, data, n,
+            &prog->morph_prog, &cgo->morph, data, n,
             has_dec ? norm_buf : NULL, has_dec ? sd->norm_out : 0,
             has_dec,
             enable_dec ? (uint32_t)sd->url_enc_bytes : 0,

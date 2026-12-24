@@ -93,6 +93,15 @@ type Program struct {
 	patMeta      []patternMeta
 	entryTable   []entryEdge
 	advanceTable []advanceEdge
+	morphProg    *compiledMorphemeProg
+}
+
+// NumMorphemeRules returns the number of precompiled reactive morpheme rules in Program.
+func (p *Program) NumMorphemeRules() int {
+	if p == nil || p.morphProg == nil {
+		return 0
+	}
+	return p.morphProg.numRules
 }
 
 // NumPatterns returns the number of unique deduplicated patterns compiled into minirehs.Database.
@@ -219,7 +228,7 @@ func (cs *compilerState) intern(expr string, flags minirehs.Flag, cat int, gOp g
 //   - Pass 2: Local step-free sub-graph regex fusion (Gap <= MaxLocalFusionGap)
 //   - Pass 3: Alphabet-compressed Aho-Corasick DFA, byte-level Glushkov NFAs, and flat CSR transition tables
 func (b *Builder) Compile(opts ...minirehs.Option) (*Program, error) {
-	if len(b.chains) == 0 && len(b.gates) == 0 && !b.hasMachineRules() {
+	if len(b.chains) == 0 && len(b.gates) == 0 && !b.hasMachineRules() && len(b.morphRules) == 0 {
 		return nil, errors.New("ragel.Compile: builder has no chains, gates, or machine rules")
 	}
 	return b.compileStreaming(opts...)

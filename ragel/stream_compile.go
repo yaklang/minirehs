@@ -3790,6 +3790,11 @@ func (b *Builder) compileStreaming(opts ...minirehs.Option) (*Program, error) {
 		}
 	}
 
+	morphProg, err := b.compileMorphemeProg()
+	if err != nil {
+		return nil, err
+	}
+
 	prog := &Program{
 		info:               info,
 		machines:           machines,
@@ -3825,6 +3830,7 @@ func (b *Builder) compileStreaming(opts ...minirehs.Option) (*Program, error) {
 		patMeta:            cs.metas,
 		entryTable:         entryTable,
 		advanceTable:       advanceTable,
+		morphProg:          morphProg,
 	}
 	if prog.rawACMachine(StreamOptions{}) {
 		prog.rawPairs = newRawPairs(&prog.machines[0].ac)

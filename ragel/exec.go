@@ -72,9 +72,11 @@ type Scratch struct {
 	preferNormSketch  bool
 	statsDirtyMorph   bool
 	statsDirtyRoles   bool
-	statsDirtyNorm    bool
-	statsDirtySketch  bool
-	morphemeDirty     bool
+	statsDirtyNorm       bool
+	statsDirtySketch     bool
+	statsDirtyNormSketch bool
+	statsDirtyB64Sketch  bool
+	morphemeDirty        bool
 	bitmapNorm        bool
 	legacyInitDone    bool
 	legacyChainsDirty bool

@@ -226,3 +226,210 @@ func TestMorphemeAndSingleLayerURLParity(t *testing.T) {
 		}
 	}
 }
+
+func TestPrecompiledReactiveMorphemeParity(t *testing.T) {
+	b := NewBuilder()
+	fDummy := b.Flag("dummy")
+	b.RuleFlag(fDummy, b.LitI("dummy_sentinel"))
+
+	// 1. Vocabulary & 64-bit word classes (including dunders, JSON keys, Mongo ops).
+	clsProto := b.MorphemeClass("proto_keys", "__proto__", "constructor", "prototype")
+	clsMongo := b.MorphemeClass("mongo_quoted", "$where", "$gt", "$ne", "$regex")
+	clsExec := b.MorphemeClass("exec_callees", "eval", "settimeout", "setinterval", "function")
+	clsFields := b.MorphemeClass("json_fields", "role", "is_admin", "access_token", "__viewstate")
+	wWhere := b.MorphemeWord("where")
+
+	// R0: Unified unquoted OR JSON-quoted dunder/proto key: __proto__ / "__proto__" followed by ':' or '[' or '.'
+	rProto := b.AddMorphemeRule("proto_access",
+		MorphStepClass(clsProto),
+		MorphStepFam((1<<MorphFamOperator)|(1<<MorphFamDelimiter)),
+	)
+	// R1: JSON quoted Mongo operator {"$where": ...}
+	rMongoQuoted := b.AddMorphemeRule("mongo_quoted_op",
+		MorphStepClass(clsMongo).ClosedString(),
+		MorphStepPunct(':'),
+	)
+	// R2: Unquoted Mongo operator $where (decomposed via ParseMorphemePhrase)
+	rMongoPhrase := b.AddMorphemeRule("mongo_unquoted_phrase",
+		b.ParseMorphemePhrase("$where")...,
+	)
+	// R3: Spring4Shell dotted phrase class.module.classloader
+	rSpringPhrase := b.AddMorphemeRule("spring_classloader_phrase",
+		b.ParseMorphemePhrase("class.module.classloader")...,
+	)
+	// R4: Bounded 16-slot ring lookbehind: same string/ident tautology ('x' == 'x' or role == role)
+	rSymTaut := b.AddMorphemeRule("sym_tautology",
+		MorphStepFam((1<<MorphFamIdentifier)|(1<<MorphFamQuoteString)),
+		MorphStepOp(MorphOpEq),
+		MorphStepFam((1<<MorphFamIdentifier)|(1<<MorphFamQuoteString)).Lookbehind(2, MorphLBSameSymHash, 0),
+	)
+	// R5: Bounded numeric magnitude lookbehind (0042 == 42)
+	rNumTaut := b.AddMorphemeRule("num_tautology",
+		MorphStepFam(1<<MorphFamNumeric),
+		MorphStepOp(MorphOpEq),
+		MorphStepFam(1<<MorphFamNumeric).Lookbehind(2, MorphLBMagEq, 0),
+	)
+	// R6: Callee + optional/gap + EOF length bound
+	rExecCall := b.AddMorphemeRule("exec_call",
+		MorphStepIdentClass(clsExec).AsCallee(),
+		MorphStepPunct('('),
+		MorphStepPunct(')').WithGap(MorphBoundLineBreak, 0, ';'),
+	)
+	// R7: Decoded-only rule (TrackMaskDecoded) for URL-encoded JSON member
+	rDecodedField := b.AddMorphemeRuleTracks("decoded_only_field", TrackMaskDecoded,
+		MorphStepClass(clsFields),
+		MorphStepOp(MorphOpAssign).Optional(),
+	)
+	// R8: First-token + short-field EOF check (<= 32 bytes)
+	rShortWhereEOF := b.AddMorphemeRule("short_where_eof",
+		MorphStepWord(wWhere).AtFirst(),
+		MorphStepEOF(32),
+	)
+
+	p, err := b.Compile()
+	if err != nil {
+		t.Fatalf("Compile reactive morpheme rules: %v", err)
+	}
+	defer p.Close()
+	pureGo := p.PureGoView()
+
+	cases := []struct {
+		name     string
+		input    string
+		wantHits []MorphemeRuleID
+		forbid   []MorphemeRuleID
+		wantRaw  []MorphemeRuleID
+		wantNorm []MorphemeRuleID
+	}{
+		{
+			name:     "unquoted_dunder_proto",
+			input:    "__proto__.polluted = 1",
+			wantHits: []MorphemeRuleID{rProto},
+			forbid:   []MorphemeRuleID{rMongoQuoted, rSpringPhrase},
+		},
+		{
+			name:     "json_quoted_dunder_proto_casefold",
+			input:    `{"__PROTO__": {"admin": true}}`,
+			wantHits: []MorphemeRuleID{rProto},
+		},
+		{
+			name:     "json_quoted_mongo_where",
+			input:    `{"$WHERE": "this.credits > 0"}`,
+			wantHits: []MorphemeRuleID{rMongoQuoted},
+			forbid:   []MorphemeRuleID{rMongoPhrase},
+		},
+		{
+			name:     "unquoted_mongo_phrase",
+			input:    `filter[$where]=1`,
+			wantHits: []MorphemeRuleID{rMongoPhrase},
+			forbid:   []MorphemeRuleID{rMongoQuoted},
+		},
+		{
+			name:     "spring4shell_phrase",
+			input:    `class.module.classLoader.resources.context.parent=1`,
+			wantHits: []MorphemeRuleID{rSpringPhrase},
+		},
+		{
+			name:     "lookbehind_string_and_numeric_tautology",
+			input:    `admin' || 'x'=='x' && 007 == 7`,
+			wantHits: []MorphemeRuleID{rSymTaut, rNumTaut},
+		},
+		{
+			name:   "lookbehind_distinct_strings_no_tautology",
+			input:  `'x' == 'y' && 007 == 8`,
+			forbid: []MorphemeRuleID{rSymTaut, rNumTaut},
+		},
+		{
+			name:     "callee_with_gap",
+			input:    `setTimeout(alert, 0)`,
+			wantHits: []MorphemeRuleID{rExecCall},
+		},
+		{
+			name:     "track_decoded_only_url_encoded",
+			input:    `%7B%22access_token%22%3A%22xyz%22%7D`,
+			wantHits: []MorphemeRuleID{rDecodedField},
+			forbid:   []MorphemeRuleID{},
+			wantNorm: []MorphemeRuleID{rDecodedField},
+		},
+		{
+			name:     "short_first_eof",
+			input:    `  WHERE  `,
+			wantHits: []MorphemeRuleID{rShortWhereEOF},
+		},
+		{
+			name:   "long_first_eof_rejected",
+			input:  `WHERE ` + strings.Repeat("a", 40),
+			forbid: []MorphemeRuleID{rShortWhereEOF},
+		},
+	}
+
+	opts := StreamOptions{
+		EnableInlineDecode: true,
+		MaxDecodeBytes:     32768,
+		EnableBase64Peek:   true,
+		CollectMorphology:  true,
+		EnableSketch12:     true,
+		EnableMorpheme:     true,
+	}
+
+	scC, err := p.NewScratch()
+	if err != nil {
+		t.Fatal(err)
+	}
+	scGo, err := pureGo.NewScratch()
+	if err != nil {
+		t.Fatal(err)
+	}
+	batchInputs := make([][]byte, len(cases))
+	batchSc := make([]*Scratch, len(cases))
+	for i := range cases {
+		batchInputs[i] = []byte(cases[i].input)
+		batchSc[i], err = p.NewScratch()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := p.ScanStreamBatch(batchInputs, 0, opts, batchSc); err != nil {
+		t.Fatalf("ScanStreamBatch: %v", err)
+	}
+
+	for idx, tc := range cases {
+		in := []byte(tc.input)
+		if _, err := p.ScanStream(in, 0, opts, scC); err != nil {
+			t.Fatalf("%s: C99 ScanStream: %v", tc.name, err)
+		}
+		if _, err := pureGo.ScanStream(in, 0, opts, scGo); err != nil {
+			t.Fatalf("%s: PureGo ScanStream: %v", tc.name, err)
+		}
+		if scC.Morpheme != scGo.Morpheme {
+			t.Fatalf("%s: C99 != PureGo MorphemeSummary:\n C99: %+v\n  Go: %+v", tc.name, scC.Morpheme, scGo.Morpheme)
+		}
+		if batchSc[idx].Morpheme != scGo.Morpheme {
+			t.Fatalf("%s: Batch8 != PureGo MorphemeSummary:\nBatch: %+v\n   Go: %+v", tc.name, batchSc[idx].Morpheme, scGo.Morpheme)
+		}
+		for _, r := range tc.wantHits {
+			if !scC.Morpheme.HasRule(r) {
+				t.Fatalf("%s: expected rule %d to match, Hits=%#x", tc.name, r, scC.Morpheme.Hits)
+			}
+		}
+		for _, r := range tc.forbid {
+			if scC.Morpheme.HasRule(r) {
+				t.Fatalf("%s: expected rule %d NOT to match, Hits=%#x", tc.name, r, scC.Morpheme.Hits)
+			}
+		}
+		for _, r := range tc.wantNorm {
+			if !scC.Morpheme.HasNormRule(r) || scC.Morpheme.HasRawRule(r) {
+				t.Fatalf("%s: expected rule %d on NormHits only (raw=%v norm=%v)",
+					tc.name, r, scC.Morpheme.HasRawRule(r), scC.Morpheme.HasNormRule(r))
+			}
+		}
+	}
+
+	// Zero steady-state heap allocations with active reactive rules.
+	sample := []byte(`{"__proto__":{"$where":"'x'=='x'"}}`)
+	if allocs := testing.AllocsPerRun(100, func() {
+		_, _ = p.ScanStream(sample, 0, opts, scC)
+	}); allocs != 0 {
+		t.Fatalf("expected 0 allocs/op, got %v", allocs)
+	}
+}

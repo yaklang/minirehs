@@ -119,8 +119,8 @@ var (
 	_ [unsafe.Offsetof(layoutAccum{}.limit) - unsafe.Offsetof(C.ragel_c_layout{}.limit)]byte
 	_ [unsafe.Offsetof(C.ragel_c_layout{}.limit) - unsafe.Offsetof(layoutAccum{}.limit)]byte
 
-	_ [unsafe.Sizeof(MorphemeSummary{}) - 64]byte
-	_ [64 - unsafe.Sizeof(MorphemeSummary{})]byte
+	_ [unsafe.Sizeof(MorphemeSummary{}) - 160]byte
+	_ [160 - unsafe.Sizeof(MorphemeSummary{})]byte
 	_ [unsafe.Sizeof(MorphemeSummary{}) - unsafe.Sizeof(C.ragel_c_morpheme_summary{})]byte
 	_ [unsafe.Sizeof(C.ragel_c_morpheme_summary{}) - unsafe.Sizeof(MorphemeSummary{})]byte
 	_ [unsafe.Offsetof(MorphemeSummary{}.IslandStart) - unsafe.Offsetof(C.ragel_c_morpheme_summary{}.island_start)]byte
@@ -133,6 +133,12 @@ var (
 	_ [unsafe.Offsetof(C.ragel_c_morpheme_summary{}.island_view) - unsafe.Offsetof(MorphemeSummary{}.IslandView)]byte
 	_ [unsafe.Offsetof(layoutAccum{}.extraDigits) - unsafe.Offsetof(C.ragel_c_layout{}.extra_digits)]byte
 	_ [unsafe.Offsetof(C.ragel_c_layout{}.extra_digits) - unsafe.Offsetof(layoutAccum{}.extraDigits)]byte
+	_ [unsafe.Sizeof(C.ragel_c_morph_vocab_entry{}) - unsafe.Sizeof(morphVocabEntry{})]byte
+	_ [unsafe.Sizeof(morphVocabEntry{}) - unsafe.Sizeof(C.ragel_c_morph_vocab_entry{})]byte
+	_ [unsafe.Sizeof(C.ragel_c_morph_step{}) - unsafe.Sizeof(compiledMorphStep{})]byte
+	_ [unsafe.Sizeof(compiledMorphStep{}) - unsafe.Sizeof(C.ragel_c_morph_step{})]byte
+	_ [unsafe.Sizeof(C.ragel_c_morph_start_mask{}) - unsafe.Sizeof(morphStartMask{})]byte
+	_ [unsafe.Sizeof(morphStartMask{}) - unsafe.Sizeof(C.ragel_c_morph_start_mask{})]byte
 )
 
 // Use the ordinary Go step for dense tracks until the live set fits.
@@ -431,6 +437,69 @@ func (p *Program) initC99Fast() {
 
 	cp.vector_stats = boolToU8(nativeVectorSupport())
 	ok := true
+	var pureDFAMask uint64
+	for si := range p.standaloneDFAs {
+		dfa := &p.standaloneDFAs[si]
+		if len(dfa.trans) == 0 || int(dfa.id) >= C.RAGEL_MAX_PRODS {
+			continue
+		}
+		allPure := true
+		cEffTab := make([]C.ragel_c_dfa_trans_eff, len(dfa.effTable))
+		for ei := range dfa.effTable {
+			ed := &dfa.effTable[ei]
+			for k := ed.effStart; k < ed.effEnd; k++ {
+				if dfa.effects[k].op > dfaEffSetRegMax {
+					allPure = false
+					break
+				}
+			}
+			if !allPure {
+				break
+			}
+			cEffTab[ei] = C.ragel_c_dfa_trans_eff{
+				next_state: C.uint16_t(ed.nextState),
+				pure_ok:    1,
+				eff_start:  C.uint32_t(ed.effStart),
+				eff_end:    C.uint32_t(ed.effEnd),
+			}
+		}
+		if !allPure {
+			continue
+		}
+		var cEffs []C.ragel_c_dfa_eff
+		if len(dfa.effTable) > 0 && len(dfa.effects) > 0 {
+			cEffs = make([]C.ragel_c_dfa_eff, len(dfa.effects))
+			for k := range dfa.effects {
+				e := &dfa.effects[k]
+				cEffs[k] = C.ragel_c_dfa_eff{
+					op:  C.uint8_t(e.op),
+					id:  C.uint16_t(e.id),
+					val: C.int32_t(e.val),
+				}
+			}
+		}
+		var etPtr *C.ragel_c_dfa_trans_eff
+		var efPtr *C.ragel_c_dfa_eff
+		if len(cEffTab) > 0 {
+			etPtr = &cEffTab[0]
+		}
+		if len(cEffs) > 0 {
+			efPtr = &cEffs[0]
+		}
+		if C.ragel_c_prog_set_standalone_dfa(
+			cp,
+			C.uint32_t(dfa.id),
+			C.uint8_t(dfa.alphaShift),
+			(*C.uint8_t)(unsafe.Pointer(&dfa.alphaMap[0])),
+			(*C.uint32_t)(unsafe.Pointer(&dfa.trans[0])),
+			C.uint32_t(len(dfa.trans)),
+			etPtr, C.uint32_t(len(cEffTab)),
+			efPtr, C.uint32_t(len(cEffs)),
+		) == 0 {
+			pureDFAMask |= uint64(1) << dfa.id
+		}
+	}
+	p.cPureDFAMask = pureDFAMask
 	if !cm.ac.use32 {
 		if C.ragel_c_prog_set_ac16(
 			cp,
@@ -1022,78 +1091,57 @@ func (p *Program) initC99Fast() {
 		}
 	}
 
-	var pureDFAMask uint64
-	if ok {
-		for si := range p.standaloneDFAs {
-			dfa := &p.standaloneDFAs[si]
-			if len(dfa.trans) == 0 || int(dfa.id) >= C.RAGEL_MAX_PRODS {
-				continue
-			}
-			allPure := true
-			cEffTab := make([]C.ragel_c_dfa_trans_eff, len(dfa.effTable))
-			for ei := range dfa.effTable {
-				ed := &dfa.effTable[ei]
-				for k := ed.effStart; k < ed.effEnd; k++ {
-					if dfa.effects[k].op > dfaEffSetRegMax {
-						allPure = false
-						break
-					}
-				}
-				if !allPure {
-					break
-				}
-				cEffTab[ei] = C.ragel_c_dfa_trans_eff{
-					next_state: C.uint16_t(ed.nextState),
-					pure_ok:    1,
-					eff_start:  C.uint32_t(ed.effStart),
-					eff_end:    C.uint32_t(ed.effEnd),
-				}
-			}
-			if !allPure {
-				continue
-			}
-			var cEffs []C.ragel_c_dfa_eff
-			if len(dfa.effTable) > 0 && len(dfa.effects) > 0 {
-				cEffs = make([]C.ragel_c_dfa_eff, len(dfa.effects))
-				for k := range dfa.effects {
-					e := &dfa.effects[k]
-					cEffs[k] = C.ragel_c_dfa_eff{
-						op:  C.uint8_t(e.op),
-						id:  C.uint16_t(e.id),
-						val: C.int32_t(e.val),
-					}
-				}
-			}
-			var etPtr *C.ragel_c_dfa_trans_eff
-			var efPtr *C.ragel_c_dfa_eff
-			if len(cEffTab) > 0 {
-				etPtr = &cEffTab[0]
-			}
-			if len(cEffs) > 0 {
-				efPtr = &cEffs[0]
-			}
-			if C.ragel_c_prog_set_standalone_dfa(
-				cp,
-				C.uint32_t(dfa.id),
-				C.uint8_t(dfa.alphaShift),
-				(*C.uint8_t)(unsafe.Pointer(&dfa.alphaMap[0])),
-				(*C.uint32_t)(unsafe.Pointer(&dfa.trans[0])),
-				C.uint32_t(len(dfa.trans)),
-				etPtr, C.uint32_t(len(cEffTab)),
-				efPtr, C.uint32_t(len(cEffs)),
-			) == 0 {
-				pureDFAMask |= uint64(1) << dfa.id
-			}
+	if ok && p.morphProg != nil {
+		mp := p.morphProg
+		var (
+			vtPtr  *C.ragel_c_morph_vocab_entry
+			stPtr  *C.ragel_c_morph_step
+			vloPtr *C.uint32_t
+			vhiPtr *C.uint32_t
+			spPtr  *C.ragel_c_morph_start_mask
+		)
+		if len(mp.vocabTab) > 0 {
+			vtPtr = (*C.ragel_c_morph_vocab_entry)(unsafe.Pointer(&mp.vocabTab[0]))
+		}
+		if len(mp.steps) > 0 {
+			stPtr = (*C.ragel_c_morph_step)(unsafe.Pointer(&mp.steps[0]))
+		}
+		if len(mp.vocabStartLo) > 0 {
+			vloPtr = (*C.uint32_t)(unsafe.Pointer(&mp.vocabStartLo[0]))
+			vhiPtr = (*C.uint32_t)(unsafe.Pointer(&mp.vocabStartHi[0]))
+		}
+		if len(mp.startPool) > 0 {
+			spPtr = (*C.ragel_c_morph_start_mask)(unsafe.Pointer(&mp.startPool[0]))
+		}
+		if C.ragel_c_prog_set_morpheme_prog(
+			cp,
+			C.uint32_t(mp.numRules),
+			C.uint32_t(mp.numWords),
+			C.uint32_t(mp.vocabMask),
+			C.uint16_t(mp.vocabMaxLen),
+			vtPtr, C.uint32_t(len(mp.vocabTab)),
+			stPtr, C.uint32_t(len(mp.steps)),
+			vloPtr, vhiPtr, C.uint32_t(len(mp.vocabStartLo)),
+			spPtr, C.uint32_t(len(mp.startPool)),
+			(*C.uint64_t)(unsafe.Pointer(&mp.startFirst[0])),
+			(*C.uint64_t)(unsafe.Pointer(&mp.startAny[0])),
+			(*C.uint32_t)(unsafe.Pointer(&mp.classStartLo[0])),
+			(*C.uint32_t)(unsafe.Pointer(&mp.classStartHi[0])),
+			(*C.uint32_t)(unsafe.Pointer(&mp.chStartLo[0])),
+			(*C.uint32_t)(unsafe.Pointer(&mp.chStartHi[0])),
+			(*C.uint64_t)(unsafe.Pointer(&mp.famStart[0][0])),
+		) != 0 {
+			ok = false
 		}
 	}
 
 	if !ok {
+		p.cPureDFAMask = 0
 		C.ragel_c_prog_free(cp)
 		return
 	}
 
 	C.ragel_c_prog_finalize(cp)
-	p.cPureDFAMask = pureDFAMask
 	p.cProg = unsafe.Pointer(cp)
 	runtime.SetFinalizer(p, (*Program).freeC99Fast)
 }
@@ -1750,18 +1798,20 @@ func (p *Program) unmarshalC99RawOut(data []byte, sc *Scratch, startI int, opts 
 	}
 
 	if opts.EnableBase64Peek {
-		sc.b64State.jwtPos = int(st.b64_jwt_pos)
-		sc.b64State.jwtStart = int(st.b64_jwt_start)
-		sc.b64State.jwtEnd = int(st.b64_jwt_end)
-		sc.b64State.jwtMatched = st.b64_jwt_matched != 0
-		sc.b64State.jwtActive = st.b64_jwt_active != 0
-		sc.b64State.jwtInFence = st.b64_jwt_in_fence != 0
-		sc.b64State.curStart = int(st.b64_cur_start)
-		sc.b64State.curPad = int(st.b64_cur_pad)
-		sc.b64State.curInFence = st.b64_cur_in_fence != 0
-		sc.b64State.bestFrom = int(st.b64_best_from)
-		sc.b64State.bestTo = int(st.b64_best_to)
-		sc.b64State.bestInFence = st.b64_best_in_fence != 0
+		if st.b64_cur_start >= 0 || st.b64_best_to > st.b64_best_from || st.b64_jwt_end > st.b64_jwt_start || st.b64_jwt_matched != 0 || newI < lv.n {
+			sc.b64State.jwtPos = int(st.b64_jwt_pos)
+			sc.b64State.jwtStart = int(st.b64_jwt_start)
+			sc.b64State.jwtEnd = int(st.b64_jwt_end)
+			sc.b64State.jwtMatched = st.b64_jwt_matched != 0
+			sc.b64State.jwtActive = st.b64_jwt_active != 0
+			sc.b64State.jwtInFence = st.b64_jwt_in_fence != 0
+			sc.b64State.curStart = int(st.b64_cur_start)
+			sc.b64State.curPad = int(st.b64_cur_pad)
+			sc.b64State.curInFence = st.b64_cur_in_fence != 0
+			sc.b64State.bestFrom = int(st.b64_best_from)
+			sc.b64State.bestTo = int(st.b64_best_to)
+			sc.b64State.bestInFence = st.b64_best_in_fence != 0
+		}
 	}
 
 	if opts.EnableMorpheme && st.morpheme_done != 0 {
