@@ -41,6 +41,7 @@ type patBinding struct {
 	gFlag      ContextFlag
 	primaryCat uint8 // 0 = none, else CategoryID + 1
 	captureEnd uint8 // destination register + 1, zero for an ordinary binding
+	restartDFA uint8 // target DFA + 1, zero for an ordinary binding
 	flagTest   bool  // sole action created by RuleFlagIf
 
 	entryStart   uint32
@@ -3174,11 +3175,12 @@ func (b *Builder) compileStreaming(opts ...minirehs.Option) (*Program, error) {
 			}
 			// Only lower the builder's own action. A decorated expression
 			// with other effects retains the ordinary Go callback.
-			if r.captureEnd != 0 || r.flagTest {
+			if r.captureEnd != 0 || r.restartDFA != 0 || r.flagTest {
 				for k := first; k < len(bindTasks); k++ {
 					pb := &bindTasks[k].binding
 					if len(pb.actions) == 1 && len(pb.slots) == 0 && len(pb.flags) == 0 && pb.gOp == gateNone && pb.primaryCat == 0 {
 						pb.captureEnd = r.captureEnd
+						pb.restartDFA = r.restartDFA
 						pb.flagTest = r.flagTest
 					}
 				}

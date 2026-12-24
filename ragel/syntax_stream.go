@@ -59,6 +59,7 @@ func (sc *Scratch) configurePlan(o SyntaxOptions, reduce TokenReducer, fieldOnly
 	if fieldOnly {
 		o.Languages = 0
 	}
+	sc.decTrackClean = false
 	sc.decTrack.configure(sc.rawTrack.prog, o, reduce)
 	if !o.IncludeBase64 {
 		o.Languages = 0
@@ -251,23 +252,24 @@ func (s *RegionScanner) selectSyntax(lanes []*Scratch) error {
 			if err != nil {
 				return err
 			}
-			if s.syntax.fieldOnly && (o.IncludeBase64 || o.FieldAlternatives != 0) {
+			if (s.syntax.fieldOnly || o.LocalField) && (o.IncludeBase64 || o.FieldAlternatives != 0) {
 				return errSyntaxLimits
 			}
 		} else if selectRegion := s.syntax.selectRegion; selectRegion != nil && !selectRegion(s.ids[i]) {
 			o.Languages = 0
 		}
+		fieldOnly := s.syntax.fieldOnly || o.LocalField
 		if o.Languages == 0 {
 			if sc.rawTrack.grammar == nil || sc.rawTrack.grammar.opts.Languages == 0 {
 				continue
 			}
-		} else if st := sc.rawTrack.grammar; st != nil && st.opts == o && st.fieldOnly == s.syntax.fieldOnly && reduce == nil && st.reduce == nil {
+		} else if st := sc.rawTrack.grammar; st != nil && st.opts == o && st.fieldOnly == fieldOnly && reduce == nil && st.reduce == nil {
 			continue
 		}
-		sc.configurePlan(o, reduce, s.syntax.fieldOnly)
+		sc.configurePlan(o, reduce, fieldOnly)
 		// Keep the synchronous lexer for large fields and observers that
 		// need the profile queue. This choice belongs to this input only.
-		sc.rawTrack.localTokens = s.syntax.localTokens && reduce != nil && o.Languages != 0 &&
+		sc.rawTrack.localTokens = (s.syntax.localTokens || o.LocalField) && reduce != nil && o.Languages != 0 &&
 			!o.FieldProfile && len(s.data[i]) <= maxLocalFieldBytes
 	}
 	return nil

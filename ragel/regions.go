@@ -233,8 +233,11 @@ func (s *RegionScanner) placeLongLanes(out *[8]*Scratch, first int) {
 }
 
 func (s *RegionScanner) abort() {
-	if s.shared.enabled {
+	if s.shared.dirty {
 		s.shared = regionSharing{}
+	} else {
+		s.shared.enabled = false
+		s.shared.misses = 0
 	}
 	clear(s.data[:s.pending])
 	s.decoding = 0

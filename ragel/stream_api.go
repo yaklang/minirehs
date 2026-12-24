@@ -516,6 +516,7 @@ func (d *ParallelDFABuilder) EOFAction(st DFAState, fn ActionFunc) {
 type machineRuleSpec struct {
 	flagTest   bool
 	captureEnd uint8
+	restartDFA uint8
 	expr       Expr
 }
 
@@ -947,6 +948,22 @@ func (b *Builder) CaptureEndOrCall(r RegID, e Expr, fn ActionFunc) {
 	ms.rules = append(ms.rules, machineRuleSpec{expr: b.Action(act, e), captureEnd: uint8(r + 1)})
 }
 
+// RuleRestartDFA restarts ParallelDFA id at DFAStart whenever e matches,
+// beginning transitions on the following byte. Pure DFAs execute natively in C99.
+func (b *Builder) RuleRestartDFA(id DFAID, e Expr) {
+	if e == nil {
+		return
+	}
+	if int(id) >= MaxParallelDFAs {
+		panic("ragel: invalid restart DFA")
+	}
+	act := func(c *ActionCtx) {
+		c.RestartDFA(id)
+	}
+	ms := b.ensureMachine(MachineMain)
+	ms.rules = append(ms.rules, machineRuleSpec{expr: b.Action(act, e), restartDFA: uint8(id + 1)})
+}
+
 // OnMatch registers a standalone rule inside MachineMain that invokes fn whenever e matches.
 func (b *Builder) OnMatch(e Expr, fn ActionFunc) {
 	if e == nil || fn == nil {
@@ -1239,6 +1256,11 @@ type StreamOptions struct {
 	// for shorter lanes. Use this for sparse evidence lookups. Leave it
 	// disabled for frequent per-byte NormRawRange calls.
 	CompactLargeOffsets bool
+	// EnableMorpheme collects the bounded single-pass C99/Go MorphemeSummary
+	// (lexical atoms, 24 boundary evidence classes, MagKey, 16-depth operator-precedence
+	// shift-reduce composites, TopIsland, and 2-gram/3-gram structural pair cues)
+	// into Scratch.Morpheme during ScanStream / ScanStreamBatch.
+	EnableMorpheme bool
 }
 
 // StreamStats holds zero-allocation morphology, lexical balance, UTF-8 validity,
@@ -1291,6 +1313,13 @@ type StreamStats struct {
 
 	HasDecoded       bool
 	QueryPlusDecoded bool // At least one raw '+' was inferred to be a query space.
+	// SingleLayerURL is true when inline decoding completed over the full input
+	// in exactly one URL percent-decode layer (optionally with QueryPlusDecoded)
+	// with zero non-URL escapes, zero NULs, zero comments, and zero residual '%'.
+	SingleLayerURL bool
+	// URLDecodedUpper is true when Stage-0 URL decoding observed at least one
+	// literal or percent-decoded uppercase ASCII letter ('A'..'Z') prior to case folding.
+	URLDecodedUpper bool
 	NormLen          int
 	URLEncBytes      int
 	HTMLEntCount     int

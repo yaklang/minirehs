@@ -3,6 +3,7 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#include "morpheme_fast.h"
 
 #if defined(__GNUC__) || defined(__clang__)
 #define RAGEL_FORCEINLINE __attribute__((always_inline))
@@ -155,6 +156,7 @@ typedef struct {
     uint8_t  mutates_fence;
     uint8_t  can_complete_chain;
     uint8_t  capture_end;  // one-based destination, zero if not a capture
+    uint8_t  restart_dfa;  // one-based pure DFA id, zero if not a restart
 } ragel_c_pure_bind;
 
 typedef struct {
@@ -387,7 +389,11 @@ typedef struct {
     uint8_t  has_decoded;
     uint8_t  norm_valid_utf8;
     uint8_t  used_query_plus;
+    uint8_t  url_has_upper;
+    uint8_t  s0_non_url;
+    uint8_t  single_layer_url;
     int32_t  s0_next_idx;
+    int32_t  raw_total;
     int32_t  dec_limit;
     int32_t  norm_cap;
     int32_t  norm_out;
@@ -569,12 +575,13 @@ static inline int32_t sd_update_tag_age(int32_t cur_age, uint8_t out_b) {
 // The caller has ruled out decoder leads and reserved queue capacity.
 // Keep the raw interval even when this byte needs only case folding.
 static inline void ragel_sd_plain_byte(ragel_c_sd_state *sd, uint8_t *bytes,
-                                      int32_t *to, uint8_t lower, int32_t i) {
+                                      int32_t *to, uint8_t raw_b, uint8_t lower, int32_t i) {
     ragel_sd_buffers q = ragel_sd_views(sd, bytes, to);
     int32_t pos = sd->q1_tail++;
     q.q1_data[pos] = lower;
     q.q1_rf[pos] = i;
     q.q1_rt[pos] = i + 1;
+    sd->url_has_upper |= (uint8_t)((unsigned)(raw_b - 'A') < 26u);
     sd->s0_next_idx = i + 1;
     sd->s0_in_css_hex = 0;
     sd->s0_tag_age = sd_update_tag_age(sd->s0_tag_age, lower);
@@ -602,6 +609,8 @@ typedef struct {
     uint8_t  defer_norm_sketch;
     uint8_t  enable_b64;
     uint8_t  enable_inline_decode;
+    uint8_t  enable_morpheme;
+    uint8_t  morpheme_done;
     uint8_t  num_runners;
     uint16_t ctx;
     uint16_t total_fence_toggles;
@@ -690,6 +699,7 @@ typedef struct {
     uint16_t prod_states[RAGEL_MAX_PRODS];
     uint64_t active_dfa_mask;
     uint64_t new_dfa_mask;
+    uint64_t restart_dfa_mask;
     uint16_t dfa_states[RAGEL_MAX_PRODS];
     // Only one track per lane executes in native code at a time.
     ragel_c_runner runners[RAGEL_INLINE_RUNNERS];
@@ -800,12 +810,25 @@ typedef union {
 
 // Per-Scratch CGO state (ptrdata == 0)
 typedef struct {
-    ragel_c_scan_state  st;
-    ragel_c_sd_state    sd;
-    int64_t             roles48[48];
+    ragel_c_scan_state       st;
+    ragel_c_scan_state       dec_st;
+    ragel_c_sd_state         sd;
+    ragel_c_morpheme_summary morph;
+    int64_t                  roles48[48];
     ragel_c_events      events;
+    uint64_t dec_prod_mask;
+    uint64_t dec_dfa_mask;
     uint32_t token_count;
     uint16_t field_count;
+    uint16_t dec_ctx;
+    uint16_t dec_raw_soi;
+    uint16_t dec_trim_soi;
+    uint16_t dec_sol_strict;
+    uint16_t dec_sol_indent;
+    uint8_t  dec_in_lead_trim;
+    uint8_t  dec_in_line_indent;
+    uint8_t  can_fuse_dec;
+    uint8_t  dec_fused;
     uint8_t syntax_yield;
     uint8_t field_bytes[RAGEL_FIELD_BATCH];
 } ragel_c_cgo_scratch;
@@ -921,21 +944,23 @@ int32_t ragel_scan_raw_fast(
     int64_t *roles48,
     int32_t *chain_arena,
     uint8_t *norm_buf,
-    int32_t *norm_span
+    int32_t *norm_span,
+    ragel_c_track_fixed *dec_tf,
+    int32_t *dec_ca
 );
 
 void ragel_scan_raw_batch8_fast(
     const ragel_c_prog *prog,
     const uint8_t *role_lut,
     int32_t count,
-    const uint8_t *d0, ragel_c_cgo_scratch *cgo0, ragel_c_track_fixed *tf0, ragel_c_scratch_fixed *sf0, int64_t *r0, int32_t *ca0, uint8_t *nb0, int32_t *ns0,
-    const uint8_t *d1, ragel_c_cgo_scratch *cgo1, ragel_c_track_fixed *tf1, ragel_c_scratch_fixed *sf1, int64_t *r1, int32_t *ca1, uint8_t *nb1, int32_t *ns1,
-    const uint8_t *d2, ragel_c_cgo_scratch *cgo2, ragel_c_track_fixed *tf2, ragel_c_scratch_fixed *sf2, int64_t *r2, int32_t *ca2, uint8_t *nb2, int32_t *ns2,
-    const uint8_t *d3, ragel_c_cgo_scratch *cgo3, ragel_c_track_fixed *tf3, ragel_c_scratch_fixed *sf3, int64_t *r3, int32_t *ca3, uint8_t *nb3, int32_t *ns3,
-    const uint8_t *d4, ragel_c_cgo_scratch *cgo4, ragel_c_track_fixed *tf4, ragel_c_scratch_fixed *sf4, int64_t *r4, int32_t *ca4, uint8_t *nb4, int32_t *ns4,
-    const uint8_t *d5, ragel_c_cgo_scratch *cgo5, ragel_c_track_fixed *tf5, ragel_c_scratch_fixed *sf5, int64_t *r5, int32_t *ca5, uint8_t *nb5, int32_t *ns5,
-    const uint8_t *d6, ragel_c_cgo_scratch *cgo6, ragel_c_track_fixed *tf6, ragel_c_scratch_fixed *sf6, int64_t *r6, int32_t *ca6, uint8_t *nb6, int32_t *ns6,
-    const uint8_t *d7, ragel_c_cgo_scratch *cgo7, ragel_c_track_fixed *tf7, ragel_c_scratch_fixed *sf7, int64_t *r7, int32_t *ca7, uint8_t *nb7, int32_t *ns7
+    const uint8_t *d0, ragel_c_cgo_scratch *cgo0, ragel_c_track_fixed *tf0, ragel_c_scratch_fixed *sf0, int64_t *r0, int32_t *ca0, uint8_t *nb0, int32_t *ns0, ragel_c_track_fixed *dtf0, int32_t *dca0,
+    const uint8_t *d1, ragel_c_cgo_scratch *cgo1, ragel_c_track_fixed *tf1, ragel_c_scratch_fixed *sf1, int64_t *r1, int32_t *ca1, uint8_t *nb1, int32_t *ns1, ragel_c_track_fixed *dtf1, int32_t *dca1,
+    const uint8_t *d2, ragel_c_cgo_scratch *cgo2, ragel_c_track_fixed *tf2, ragel_c_scratch_fixed *sf2, int64_t *r2, int32_t *ca2, uint8_t *nb2, int32_t *ns2, ragel_c_track_fixed *dtf2, int32_t *dca2,
+    const uint8_t *d3, ragel_c_cgo_scratch *cgo3, ragel_c_track_fixed *tf3, ragel_c_scratch_fixed *sf3, int64_t *r3, int32_t *ca3, uint8_t *nb3, int32_t *ns3, ragel_c_track_fixed *dtf3, int32_t *dca3,
+    const uint8_t *d4, ragel_c_cgo_scratch *cgo4, ragel_c_track_fixed *tf4, ragel_c_scratch_fixed *sf4, int64_t *r4, int32_t *ca4, uint8_t *nb4, int32_t *ns4, ragel_c_track_fixed *dtf4, int32_t *dca4,
+    const uint8_t *d5, ragel_c_cgo_scratch *cgo5, ragel_c_track_fixed *tf5, ragel_c_scratch_fixed *sf5, int64_t *r5, int32_t *ca5, uint8_t *nb5, int32_t *ns5, ragel_c_track_fixed *dtf5, int32_t *dca5,
+    const uint8_t *d6, ragel_c_cgo_scratch *cgo6, ragel_c_track_fixed *tf6, ragel_c_scratch_fixed *sf6, int64_t *r6, int32_t *ca6, uint8_t *nb6, int32_t *ns6, ragel_c_track_fixed *dtf6, int32_t *dca6,
+    const uint8_t *d7, ragel_c_cgo_scratch *cgo7, ragel_c_track_fixed *tf7, ragel_c_scratch_fixed *sf7, int64_t *r7, int32_t *ca7, uint8_t *nb7, int32_t *ns7, ragel_c_track_fixed *dtf7, int32_t *dca7
 );
 
 #endif

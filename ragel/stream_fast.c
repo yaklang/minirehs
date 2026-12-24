@@ -352,7 +352,7 @@ int ragel_c_prog_set_ac_outputs(
                 ent->bind_start >= binds_len) continue;
             const ragel_c_pure_bind *pb = &binds[ent->bind_start];
             if (pb->adv_start != pb->adv_end || pb->ent_start != pb->ent_end ||
-                pb->g_op || pb->primary_cat || pb->has_action || pb->capture_end ||
+                pb->g_op || pb->primary_cat || pb->has_action || pb->capture_end || pb->restart_dfa ||
                 pb->mutates_fence || pb->can_complete_chain) continue;
             if (pb->flag_start + 1 == pb->flag_end && pb->flag_start < flags_len &&
                 pb->slot_start == pb->slot_end && pb->guard_start == pb->guard_end) {
@@ -1639,6 +1639,9 @@ static RAGEL_NOINLINE int ragel_ac_check_yield(
                     captured = pb->capture_end;
                     continue;
                 }
+                if (pb->restart_dfa) {
+                    continue;
+                }
                 return 1;
             }
             continue;
@@ -1917,7 +1920,7 @@ static RAGEL_NOINLINE void ragel_apply_pure_binds(
 
     for (uint32_t bi = bind_start; bi < bind_end; bi++) {
         const ragel_c_pure_bind *pb = &prog->pure_binds[bi];
-        if (pb->has_action && !pb->capture_end) continue;
+        if (pb->has_action && !pb->capture_end && !pb->restart_dfa) continue;
         if (pb->guard_start < pb->guard_end) {
             if (!ragel_eval_c_guards(prog, st, pb->guard_start, pb->guard_end, data, n,
                                      flags16, regs128, unfenced_hits, 0, 0, 0, m_from, m_to)) {
@@ -1929,6 +1932,14 @@ static RAGEL_NOINLINE void ragel_apply_pure_binds(
             unsigned r = pb->capture_end - 1;
             regs128[r] = m_to;
             st->dirty_reg_mask[r >> 6] |= UINT64_C(1) << (r & 63);
+            continue;
+        }
+        if (pb->restart_dfa) {
+            unsigned d = pb->restart_dfa - 1;
+            uint64_t bit = UINT64_C(1) << d;
+            st->dfa_states[d] = 0;
+            st->new_dfa_mask |= bit;
+            st->restart_dfa_mask |= bit;
             continue;
         }
         // 1. Inline ContextFlag Gate transitions
@@ -4445,6 +4456,10 @@ static RAGEL_NOINLINE int32_t ragel_fork_prefix(
                 q.q1_data[k + 1] = (uint8_t)v1;
                 q.q1_data[k + 2] = (uint8_t)v2;
                 q.q1_data[k + 3] = (uint8_t)v3;
+                sd->url_has_upper |= (uint8_t)(((unsigned)(b - 'A') < 26u) |
+                                               ((unsigned)(data[i + 1] - 'A') < 26u) |
+                                               ((unsigned)(data[i + 2] - 'A') < 26u) |
+                                               ((unsigned)(data[i + 3] - 'A') < 26u));
                 for (int j = 0; j < 4; ++j) {
                     q.q1_rf[k + j] = i + j;
                     q.q1_rt[k + j] = i + j + 1;
@@ -4467,6 +4482,7 @@ static RAGEL_NOINLINE int32_t ragel_fork_prefix(
                 if (escaped) {
                     size = 3;
                     lower = ragel_lower_lut[escaped];
+                    sd->url_has_upper |= (uint8_t)((unsigned)(escaped - 'A') < 26u);
                     sd->s0_changed = 1;
                     sd->url_enc_bytes += 3;
                     sd->q1_may_decode |= ragel_sd_lead[lower];
@@ -4480,6 +4496,7 @@ static RAGEL_NOINLINE int32_t ragel_fork_prefix(
                             sd->bidi_mark_hits += sd_bidi_mark(data + i);
                         }
                         sd->s0_changed = 1;
+                        sd->s0_non_url = 1;
                         if (!emit) {
                             // No emission, so neither the queue nor the tag advances.
                             sd->s0_in_css_hex = 0;
@@ -4502,6 +4519,8 @@ static RAGEL_NOINLINE int32_t ragel_fork_prefix(
                     continue;
                 }
             }
+        } else {
+            sd->url_has_upper |= (uint8_t)((unsigned)(b - 'A') < 26u);
         }
         sd->s0_in_css_hex = 0;
         q.q1_data[k] = lower;
@@ -4534,6 +4553,7 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
     const uint8_t *restrict role_lut,
     const uint8_t *restrict data,
     ragel_c_cgo_scratch *restrict cgo,
+    ragel_c_scan_state *restrict st,
     ragel_c_track_fixed *restrict tf,
     ragel_c_scratch_fixed *restrict sf,
     int64_t *restrict roles48,
@@ -4541,7 +4561,6 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
     uint8_t *restrict norm_buf,
     int32_t *restrict norm_span
 ) {
-    ragel_c_scan_state *restrict st = &cgo->st;
     ragel_c_sd_state *restrict sd = &cgo->sd;
     ragel_c_runner *runners = st->runners;
 
@@ -4590,6 +4609,7 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
     int32_t ac_state = st->ac_state;
     uint64_t active_prod = st->active_prod_mask;
     uint64_t active_dfa = st->active_dfa_mask;
+    st->restart_dfa_mask = 0;
 
     // Batch committed sketch bytes locally. The decoder, lexer and rule
     // callbacks may yield at any byte, including a partial block.
@@ -4851,14 +4871,16 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
             active_prod = ragel_prods_step(prog, st, active_prod, b, post_fence,
                                              tf->flags, tf->unf_flags, tf->slots, tf->regs);
         }
-        if (RAGEL_UNLIKELY(active_dfa != 0)) {
-            active_dfa = ragel_dfas_step(prog, st, active_dfa, b, post_fence,
-                                         tf->flags, tf->unf_flags, tf->slots, tf->regs);
+        uint64_t step_dfa = active_dfa & ~st->restart_dfa_mask;
+        if (RAGEL_UNLIKELY(step_dfa != 0)) {
+            step_dfa = ragel_dfas_step(prog, st, step_dfa, b, post_fence,
+                                       tf->flags, tf->unf_flags, tf->slots, tf->regs);
         }
 
-        // Newly entered machines start on the next byte. An already
+        // Newly entered or restarted machines start on the next byte. An already
         // active target that just died must not be restarted here.
-        active_dfa |= enter_dfa;
+        active_dfa = step_dfa | enter_dfa | st->restart_dfa_mask;
+        st->restart_dfa_mask = 0;
 
         if (mode == STREAM_STRUCTURAL && (uint32_t)i < tf->lexer.limit) {
             if (tf->field_lex.mode) {
@@ -4935,7 +4957,7 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
                 int32_t drain_thr = sd->q1_drain_at;
                 if (!(info & (3u << BYTE_LEAD_SHIFT)) && sd->q1_tail < sd->stage_cap - 4 &&
                     sd->q1_tail - sd->q1_head < drain_thr - 1) {
-                    ragel_sd_plain_byte(sd, norm_buf, norm_raw_to, ragel_lower_lut[b], i);
+                    ragel_sd_plain_byte(sd, norm_buf, norm_raw_to, b, ragel_lower_lut[b], i);
                     int32_t pend = (sd->q1_tail - sd->q1_head) - RAGEL_SD_LOOKAHEAD;
                     if (RAGEL_LIKELY(pend <= 0 ||
                         sd->norm_out + pend - st->dec_track_cursor < 1024 + RAGEL_DEC_LOOKAHEAD_LAG)) {
@@ -5016,7 +5038,7 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
         int32_t m_cur = commit_start;
         if (m_cur < 3) {
             unsigned rem_n = (unsigned)(i - m_cur);
-            unsigned head_n = rem_n <= chunk_size ? rem_n : (unsigned)RAGEL_RAW_WIDTH;
+            unsigned head_n = rem_n <= (unsigned)RAGEL_RAW_WIDTH ? rem_n : (unsigned)RAGEL_RAW_WIDTH;
             for (int j = 1; j <= 3; ++j) {
                 sketch_bytes[-j] = m_cur >= j ? data[m_cur - j] : 0;
             }
@@ -5048,6 +5070,19 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
         ragel_sd_finish(sd, st, enable_sk && (!st->defer_norm_sketch || st->dec_sketch_cursor != 0),
                         norm_buf, norm_raw_from, norm_raw_to);
     }
+    if (!track_only && st->enable_morpheme && i == n) {
+        uint8_t has_dec = enable_dec ? sd->has_decoded : 0;
+        ragel_morpheme_scan_dual(
+            &cgo->morph, data, n,
+            has_dec ? norm_buf : NULL, has_dec ? sd->norm_out : 0,
+            has_dec,
+            enable_dec ? (uint32_t)sd->url_enc_bytes : 0,
+            enable_dec ? sd->used_query_plus : 0,
+            enable_dec ? (uint32_t)sd->html_ent_count : 0,
+            enable_dec ? (uint32_t)sd->hex_uni_esc : 0
+        );
+        st->morpheme_done = 1;
+    }
 
     st->pos = i;
     st->ac_state = ac_state;
@@ -5065,13 +5100,14 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
     const uint8_t *restrict role_lut, \
     const uint8_t *restrict data, \
     ragel_c_cgo_scratch *restrict cgo, \
+    ragel_c_scan_state *restrict st, \
     ragel_c_track_fixed *restrict tf, \
     ragel_c_scratch_fixed *restrict sf, \
     int64_t *restrict roles48, \
     int32_t *restrict chain_arena, \
     uint8_t *restrict norm_buf, \
     int32_t *restrict norm_span
-#define SCAN_ARGS prog, role_lut, data, cgo, tf, sf, roles48, chain_arena, norm_buf, norm_span
+#define SCAN_ARGS prog, role_lut, data, cgo, st, tf, sf, roles48, chain_arena, norm_buf, norm_span
 #define DEFINE_SCAN(mode) \
     static RAGEL_NOINLINE int32_t scan_##mode(SCAN_PARAMS) { \
         return ragel_scan_core(mode, SCAN_ARGS); \
@@ -5087,41 +5123,126 @@ DEFINE_SCAN(STREAM_CLEAN)
 DEFINE_SCAN(STREAM_TRIAGE)
 #undef DEFINE_SCAN
 
-int32_t ragel_scan_raw_fast(SCAN_PARAMS) {
-    const ragel_c_scan_state *st = &cgo->st;
-#define SCAN(mode) scan_##mode(SCAN_ARGS)
-    // Local reducers and alternative decoders use a Go lexer. The committed range is
-    // already in data, so they require neither native lexer nor queue.
-    if (tf->lexer.limit && st->lexer_mode != RAGEL_LEXER_LOCAL &&
-        tf->field_lex.profile != RAGEL_FIELD_ALTERNATIVES)
-        return SCAN(STREAM_STRUCTURAL);
-    if (!prog->ac_use32) {
-        if (st->track_only) {
-            if (tf->layout.limit) return SCAN(STREAM_GENERAL);
-            return SCAN(STREAM_TRACK);
-        }
-#ifdef RAGEL_RAW_AVX2
-        if (prog->vector_stats) {
-#endif
-        if (st->collect_morph && st->has_role_lut && role_lut && st->enable_inline_decode && norm_buf &&
-            st->enable_b64) {
-            if (sf->content.enabled) return SCAN(STREAM_CONTENT);
-            if (tf->layout.limit) return SCAN(STREAM_LAYOUT);
-            if (st->enable_syntax) return SCAN(STREAM_FULL);
-            return SCAN(STREAM_PAYLOAD);
-        }
-        if (st->collect_morph && !tf->layout.limit && !sf->content.enabled && !st->enable_syntax) {
-            if (st->has_role_lut && role_lut && st->enable_sketch12 &&
-                !st->enable_b64 && !st->enable_inline_decode)
-                return SCAN(STREAM_CLEAN);
-            if (!st->has_role_lut && st->enable_inline_decode && norm_buf)
-                return SCAN(STREAM_TRIAGE);
-        }
-#ifdef RAGEL_RAW_AVX2
-        }
-#endif
+static inline void ragel_init_fused_dec_state(const ragel_c_cgo_scratch *cgo, ragel_c_scan_state *dst) {
+    memset(dst, 0, offsetof(ragel_c_scan_state, prod_states));
+    dst->pos = 0;
+    dst->next_win_end = -1;
+    dst->track_only = 1;
+    dst->track_kind = 1;
+    dst->ctx = cgo->dec_ctx;
+    dst->prev_cat_from = -1;
+    dst->raw_soi_state = cgo->dec_raw_soi;
+    dst->trim_soi_state = cgo->dec_trim_soi;
+    dst->in_lead_trim = cgo->dec_in_lead_trim;
+    dst->sol_strict_state = cgo->dec_sol_strict;
+    dst->sol_indent_state = cgo->dec_sol_indent;
+    dst->in_line_indent = cgo->dec_in_line_indent;
+    dst->active_prod_mask = cgo->dec_prod_mask;
+    dst->active_dfa_mask = cgo->dec_dfa_mask;
+    dst->new_dfa_mask = 0;
+    dst->restart_dfa_mask = 0;
+    memset(dst->prod_states, 0, sizeof(dst->prod_states));
+    if (cgo->dec_dfa_mask != 0) {
+        memset(dst->dfa_states, 0, sizeof(dst->dfa_states));
     }
-    return SCAN(STREAM_GENERAL);
+}
+
+int32_t ragel_scan_raw_fast(
+    const ragel_c_prog *restrict prog,
+    const uint8_t *restrict role_lut,
+    const uint8_t *restrict data,
+    ragel_c_cgo_scratch *restrict cgo,
+    ragel_c_track_fixed *restrict tf,
+    ragel_c_scratch_fixed *restrict sf,
+    int64_t *restrict roles48,
+    int32_t *restrict chain_arena,
+    uint8_t *restrict norm_buf,
+    int32_t *restrict norm_span,
+    ragel_c_track_fixed *restrict dec_tf,
+    int32_t *restrict dec_ca
+) {
+    ragel_c_scan_state *restrict st = &cgo->st;
+    int32_t end_i;
+#define SCAN(mode) scan_##mode(SCAN_ARGS)
+    for (;;) {
+        // Local reducers and alternative decoders use a Go lexer. The committed range is
+        // already in data, so they require neither native lexer nor queue.
+        if (tf->lexer.limit && st->lexer_mode != RAGEL_LEXER_LOCAL &&
+            tf->field_lex.profile != RAGEL_FIELD_ALTERNATIVES) {
+            end_i = SCAN(STREAM_STRUCTURAL);
+        } else if (!prog->ac_use32) {
+            if (st->track_only) {
+                if (tf->layout.limit) return SCAN(STREAM_GENERAL);
+                return SCAN(STREAM_TRACK);
+            }
+#ifdef RAGEL_RAW_AVX2
+            if (prog->vector_stats) {
+#endif
+            if (st->collect_morph && st->has_role_lut && role_lut && st->enable_inline_decode && norm_buf &&
+                st->enable_b64) {
+                if (sf->content.enabled) end_i = SCAN(STREAM_CONTENT);
+                else if (tf->layout.limit) end_i = SCAN(STREAM_LAYOUT);
+                else if (st->enable_syntax) end_i = SCAN(STREAM_FULL);
+                else end_i = SCAN(STREAM_PAYLOAD);
+                goto maybe_fuse_dec;
+            }
+            if (st->collect_morph && !tf->layout.limit && !sf->content.enabled && !st->enable_syntax) {
+                if (st->has_role_lut && role_lut && st->enable_sketch12 &&
+                    !st->enable_b64 && !st->enable_inline_decode)
+                    return SCAN(STREAM_CLEAN);
+                if (!st->has_role_lut && st->enable_inline_decode && norm_buf) {
+                    end_i = SCAN(STREAM_TRIAGE);
+                    goto maybe_fuse_dec;
+                }
+            }
+#ifdef RAGEL_RAW_AVX2
+            }
+#endif
+            end_i = SCAN(STREAM_GENERAL);
+        } else {
+            end_i = SCAN(STREAM_GENERAL);
+        }
+maybe_fuse_dec:
+        if (!st->track_only && cgo->can_fuse_dec && dec_tf != NULL &&
+            st->enable_inline_decode && norm_buf != NULL) {
+            if (end_i < st->scan_limit && tf->lexer.limit == 0 &&
+                (cgo->dec_fused || st->dec_track_cursor == 0) &&
+                cgo->sd.norm_out - st->dec_track_cursor >= 1024 + RAGEL_DEC_LOOKAHEAD_LAG) {
+                ragel_c_scan_state *dst = &cgo->dec_st;
+                if (!cgo->dec_fused) {
+                    ragel_init_fused_dec_state(cgo, dst);
+                    cgo->dec_fused = 1;
+                }
+                int32_t target = cgo->sd.norm_out - RAGEL_DEC_LOOKAHEAD_LAG;
+                dst->pos = st->dec_track_cursor;
+                dst->scan_limit = target;
+                dst->n = cgo->sd.norm_out;
+                int32_t dec_end = scan_STREAM_TRACK(prog, NULL, norm_buf, cgo, dst, dec_tf, NULL, NULL, dec_ca, NULL, NULL);
+                st->dec_track_cursor = dec_end;
+                if (dec_end == target) {
+                    continue;
+                }
+                return end_i;
+            }
+            if (end_i == st->n && cgo->sd.has_decoded &&
+                (cgo->dec_fused || st->dec_track_cursor == 0) &&
+                cgo->sd.norm_out > st->dec_track_cursor) {
+                ragel_c_scan_state *dst = &cgo->dec_st;
+                if (!cgo->dec_fused) {
+                    ragel_init_fused_dec_state(cgo, dst);
+                    cgo->dec_fused = 1;
+                }
+                dst->pos = st->dec_track_cursor;
+                dst->scan_limit = cgo->sd.norm_out;
+                dst->n = cgo->sd.norm_out;
+                int32_t dec_end = scan_STREAM_TRACK(prog, NULL, norm_buf, cgo, dst, dec_tf, NULL, NULL, dec_ca, NULL, NULL);
+                st->dec_track_cursor = dec_end;
+            } else if (end_i == st->n && cgo->dec_fused && !cgo->sd.has_decoded) {
+                cgo->dec_fused = 0;
+            }
+        }
+        return end_i;
+    }
 #undef SCAN
 }
 #undef SCAN_ARGS
@@ -5131,23 +5252,23 @@ void ragel_scan_raw_batch8_fast(
     const ragel_c_prog *prog,
     const uint8_t *role_lut,
     int32_t count,
-    const uint8_t *d0, ragel_c_cgo_scratch *cgo0, ragel_c_track_fixed *tf0, ragel_c_scratch_fixed *sf0, int64_t *r0, int32_t *ca0, uint8_t *nb0, int32_t *ns0,
-    const uint8_t *d1, ragel_c_cgo_scratch *cgo1, ragel_c_track_fixed *tf1, ragel_c_scratch_fixed *sf1, int64_t *r1, int32_t *ca1, uint8_t *nb1, int32_t *ns1,
-    const uint8_t *d2, ragel_c_cgo_scratch *cgo2, ragel_c_track_fixed *tf2, ragel_c_scratch_fixed *sf2, int64_t *r2, int32_t *ca2, uint8_t *nb2, int32_t *ns2,
-    const uint8_t *d3, ragel_c_cgo_scratch *cgo3, ragel_c_track_fixed *tf3, ragel_c_scratch_fixed *sf3, int64_t *r3, int32_t *ca3, uint8_t *nb3, int32_t *ns3,
-    const uint8_t *d4, ragel_c_cgo_scratch *cgo4, ragel_c_track_fixed *tf4, ragel_c_scratch_fixed *sf4, int64_t *r4, int32_t *ca4, uint8_t *nb4, int32_t *ns4,
-    const uint8_t *d5, ragel_c_cgo_scratch *cgo5, ragel_c_track_fixed *tf5, ragel_c_scratch_fixed *sf5, int64_t *r5, int32_t *ca5, uint8_t *nb5, int32_t *ns5,
-    const uint8_t *d6, ragel_c_cgo_scratch *cgo6, ragel_c_track_fixed *tf6, ragel_c_scratch_fixed *sf6, int64_t *r6, int32_t *ca6, uint8_t *nb6, int32_t *ns6,
-    const uint8_t *d7, ragel_c_cgo_scratch *cgo7, ragel_c_track_fixed *tf7, ragel_c_scratch_fixed *sf7, int64_t *r7, int32_t *ca7, uint8_t *nb7, int32_t *ns7
+    const uint8_t *d0, ragel_c_cgo_scratch *cgo0, ragel_c_track_fixed *tf0, ragel_c_scratch_fixed *sf0, int64_t *r0, int32_t *ca0, uint8_t *nb0, int32_t *ns0, ragel_c_track_fixed *dtf0, int32_t *dca0,
+    const uint8_t *d1, ragel_c_cgo_scratch *cgo1, ragel_c_track_fixed *tf1, ragel_c_scratch_fixed *sf1, int64_t *r1, int32_t *ca1, uint8_t *nb1, int32_t *ns1, ragel_c_track_fixed *dtf1, int32_t *dca1,
+    const uint8_t *d2, ragel_c_cgo_scratch *cgo2, ragel_c_track_fixed *tf2, ragel_c_scratch_fixed *sf2, int64_t *r2, int32_t *ca2, uint8_t *nb2, int32_t *ns2, ragel_c_track_fixed *dtf2, int32_t *dca2,
+    const uint8_t *d3, ragel_c_cgo_scratch *cgo3, ragel_c_track_fixed *tf3, ragel_c_scratch_fixed *sf3, int64_t *r3, int32_t *ca3, uint8_t *nb3, int32_t *ns3, ragel_c_track_fixed *dtf3, int32_t *dca3,
+    const uint8_t *d4, ragel_c_cgo_scratch *cgo4, ragel_c_track_fixed *tf4, ragel_c_scratch_fixed *sf4, int64_t *r4, int32_t *ca4, uint8_t *nb4, int32_t *ns4, ragel_c_track_fixed *dtf4, int32_t *dca4,
+    const uint8_t *d5, ragel_c_cgo_scratch *cgo5, ragel_c_track_fixed *tf5, ragel_c_scratch_fixed *sf5, int64_t *r5, int32_t *ca5, uint8_t *nb5, int32_t *ns5, ragel_c_track_fixed *dtf5, int32_t *dca5,
+    const uint8_t *d6, ragel_c_cgo_scratch *cgo6, ragel_c_track_fixed *tf6, ragel_c_scratch_fixed *sf6, int64_t *r6, int32_t *ca6, uint8_t *nb6, int32_t *ns6, ragel_c_track_fixed *dtf6, int32_t *dca6,
+    const uint8_t *d7, ragel_c_cgo_scratch *cgo7, ragel_c_track_fixed *tf7, ragel_c_scratch_fixed *sf7, int64_t *r7, int32_t *ca7, uint8_t *nb7, int32_t *ns7, ragel_c_track_fixed *dtf7, int32_t *dca7
 ) {
-    if (count > 0) (void)ragel_scan_raw_fast(prog, role_lut, d0, cgo0, tf0, sf0, r0, ca0, nb0, ns0);
-    if (count > 1) (void)ragel_scan_raw_fast(prog, role_lut, d1, cgo1, tf1, sf1, r1, ca1, nb1, ns1);
-    if (count > 2) (void)ragel_scan_raw_fast(prog, role_lut, d2, cgo2, tf2, sf2, r2, ca2, nb2, ns2);
-    if (count > 3) (void)ragel_scan_raw_fast(prog, role_lut, d3, cgo3, tf3, sf3, r3, ca3, nb3, ns3);
-    if (count > 4) (void)ragel_scan_raw_fast(prog, role_lut, d4, cgo4, tf4, sf4, r4, ca4, nb4, ns4);
-    if (count > 5) (void)ragel_scan_raw_fast(prog, role_lut, d5, cgo5, tf5, sf5, r5, ca5, nb5, ns5);
-    if (count > 6) (void)ragel_scan_raw_fast(prog, role_lut, d6, cgo6, tf6, sf6, r6, ca6, nb6, ns6);
-    if (count > 7) (void)ragel_scan_raw_fast(prog, role_lut, d7, cgo7, tf7, sf7, r7, ca7, nb7, ns7);
+    if (count > 0) (void)ragel_scan_raw_fast(prog, role_lut, d0, cgo0, tf0, sf0, r0, ca0, nb0, ns0, dtf0, dca0);
+    if (count > 1) (void)ragel_scan_raw_fast(prog, role_lut, d1, cgo1, tf1, sf1, r1, ca1, nb1, ns1, dtf1, dca1);
+    if (count > 2) (void)ragel_scan_raw_fast(prog, role_lut, d2, cgo2, tf2, sf2, r2, ca2, nb2, ns2, dtf2, dca2);
+    if (count > 3) (void)ragel_scan_raw_fast(prog, role_lut, d3, cgo3, tf3, sf3, r3, ca3, nb3, ns3, dtf3, dca3);
+    if (count > 4) (void)ragel_scan_raw_fast(prog, role_lut, d4, cgo4, tf4, sf4, r4, ca4, nb4, ns4, dtf4, dca4);
+    if (count > 5) (void)ragel_scan_raw_fast(prog, role_lut, d5, cgo5, tf5, sf5, r5, ca5, nb5, ns5, dtf5, dca5);
+    if (count > 6) (void)ragel_scan_raw_fast(prog, role_lut, d6, cgo6, tf6, sf6, r6, ca6, nb6, ns6, dtf6, dca6);
+    if (count > 7) (void)ragel_scan_raw_fast(prog, role_lut, d7, cgo7, tf7, sf7, r7, ca7, nb7, ns7, dtf7, dca7);
 }
 
 

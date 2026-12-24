@@ -729,6 +729,7 @@ type decodeStepResult struct {
 	changed   bool
 	inCSSHex  bool
 	isComment bool // true if commentHits already incremented
+	nonURL    bool
 }
 
 // decodeOneStep decodes a single escape or normalized token at src[0:].
@@ -752,6 +753,7 @@ func decodeOneStep(
 		res.consumed, res.emitLen, res.emit[0] = 1, 1, asciiLowerLUT[b]
 		return res
 	}
+	res.nonURL = true
 	var lastByte byte
 	hasLast := len(prevTrail) > 0
 	if hasLast {
@@ -934,6 +936,7 @@ func decodeOneStep(
 		res.emitLen = 1
 		res.emit[0] = ' '
 		res.changed = true
+		res.nonURL = false
 		return res
 	}
 	// Dummy single-letter HTML tags <x>/<y>/<z>
@@ -1089,6 +1092,7 @@ func decodeOneStep(
 					}
 				}
 			}
+			wasNul := dec == 0
 			if dec == 0 {
 				stats.NullBytes++
 				dec = ' '
@@ -1104,6 +1108,7 @@ func decodeOneStep(
 			res.emitLen = 1
 			res.emit[0] = asciiLowerLUT[dec]
 			res.changed = true
+			res.nonURL = wasNul
 			return res
 		}
 		if (src[1] == 'u' || src[1] == 'U') && n >= 6 {
@@ -1323,6 +1328,7 @@ func decodeOneStep(
 	res.emitLen = 1
 	res.emit[0] = asciiLowerLUT[b]
 	res.changed = false
+	res.nonURL = false
 	return res
 }
 
@@ -1890,6 +1896,8 @@ type streamDecoder struct {
 	seenSpace   bool
 	seenPlus    bool
 	s0Changed   bool
+	urlHasUpper bool
+	s0NonURL    bool
 	q1MayDecode uint8
 	s0NextIdx   int
 	decLimit    int
@@ -1931,6 +1939,8 @@ func (sd *streamDecoder) reset(decLimit int) {
 	sd.seenSpace = false
 	sd.seenPlus = false
 	sd.s0Changed = false
+	sd.urlHasUpper = false
+	sd.s0NonURL = false
 	sd.q1MayDecode = 0
 	sd.s0NextIdx = 0
 	sd.decLimit = decLimit
@@ -2339,8 +2349,12 @@ func (sd *streamDecoder) stepRawByte(raw []byte, i int, normBuf []byte, normRawF
 			// True decode fork: backfill [0..i) and apply step at i
 			sd.forked = true
 			for k := 0; k < i; k++ {
-				outB := asciiLowerLUT[raw[k]]
-				if sd.s0.convertQueryPlus && raw[k] == '+' {
+				rk := raw[k]
+				if rk >= 'A' && rk <= 'Z' {
+					sd.urlHasUpper = true
+				}
+				outB := asciiLowerLUT[rk]
+				if sd.s0.convertQueryPlus && rk == '+' {
 					stats.QueryPlusDecoded = true
 					outB = ' '
 					sd.s0Changed = true
@@ -2365,6 +2379,9 @@ func (sd *streamDecoder) stepRawByte(raw []byte, i int, normBuf []byte, normRawF
 
 	if i == sd.s0NextIdx {
 		if decodeLead[b] == 0 {
+			if b >= 'A' && b <= 'Z' {
+				sd.urlHasUpper = true
+			}
 			out := asciiLowerLUT[b]
 			sd.s0.inCSSHexRun = false
 			sd.s0.tagOpenAge = updateTagAge(sd.s0.tagOpenAge, out)
@@ -2392,6 +2409,18 @@ func (sd *streamDecoder) stepRawByte(raw []byte, i int, normBuf []byte, normRawF
 			sd.s0.tagOpenAge,
 			stats,
 		)
+		if res.nonURL {
+			sd.s0NonURL = true
+		} else if !res.changed {
+			if b >= 'A' && b <= 'Z' {
+				sd.urlHasUpper = true
+			}
+		} else if b == '%' && res.consumed == 3 && i+2 < sd.decLimit {
+			dec := byte((unhexByte(raw[i+1]) << 4) | unhexByte(raw[i+2]))
+			if dec >= 'A' && dec <= 'Z' {
+				sd.urlHasUpper = true
+			}
+		}
 		if res.consumed <= 0 {
 			res.consumed = 1
 		}
@@ -2427,6 +2456,8 @@ func (sd *streamDecoder) stepRawByte(raw []byte, i int, normBuf []byte, normRawF
 func (sd *streamDecoder) finish(normBuf []byte, normRawFrom, normRawTo []int32, stats *StreamStats) {
 	if !sd.forked || !sd.s0Changed {
 		stats.HasDecoded = false
+		stats.SingleLayerURL = false
+		stats.URLDecodedUpper = false
 		stats.NormLen = 0
 		stats.NestedLayers = 0
 		stats.NormTrim = TrackTrimStats{FirstNonWS: -1, LastNonWS: -1}
@@ -2446,4 +2477,12 @@ func (sd *streamDecoder) finish(normBuf []byte, normRawFrom, normRawTo []int32, 
 		layers = 3
 	}
 	stats.NestedLayers = layers
+	stats.SingleLayerURL = layers == 1 &&
+		!sd.s0NonURL &&
+		sd.decLimit == stats.BytesTotal &&
+		sd.normOut < len(normBuf) &&
+		stats.URLEncBytes > 0 &&
+		(sd.decLimit-sd.normOut) == 2*(stats.URLEncBytes/3) &&
+		(stats.NormByteMask[0]&(uint64(1)<<'%')) == 0
+	stats.URLDecodedUpper = stats.SingleLayerURL && sd.urlHasUpper
 }

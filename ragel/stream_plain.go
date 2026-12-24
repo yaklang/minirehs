@@ -298,6 +298,9 @@ func (sd *streamDecoder) queuePlain(src []byte) {
 	q := &sd.q1
 	j, pos, age := q.tail, sd.s0NextIdx, sd.s0.tagOpenAge
 	for _, b := range src {
+		if b >= 'A' && b <= 'Z' {
+			sd.urlHasUpper = true
+		}
 		c := asciiLowerLUT[b]
 		q.data[j] = c
 		q.rawFrom[j], q.rawTo[j] = int32(pos), int32(pos+1)

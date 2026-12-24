@@ -36,6 +36,7 @@ type regionSharing struct {
 	data    [8][]byte
 	modes   [8]regionMode
 	enabled bool
+	dirty   bool
 	misses  uint8
 }
 
@@ -57,7 +58,11 @@ func (s *RegionScanner) scanShared(out []*Scratch) error {
 			syntax && out[i].rawTrack.grammar != nil && out[i].rawTrack.grammar.opts.Languages != 0 {
 			// Preserve the order chosen for long fields and the lane
 			// configured by selectSyntax. Any saved lane may be replaced.
-			*m = regionSharing{enabled: true}
+			if m.dirty {
+				*m = regionSharing{enabled: true}
+			} else {
+				m.misses = 0
+			}
 			return s.program.scanStreamBatch(data, s.ctx, s.opts, out, s.decoding)
 		}
 	}
@@ -84,6 +89,7 @@ func (s *RegionScanner) scanShared(out []*Scratch) error {
 			continue
 		}
 		m.buckets[key] = uint8(i + 9)
+		m.dirty = true
 	}
 
 	var inputs [8][]byte
@@ -98,6 +104,7 @@ func (s *RegionScanner) scanShared(out []*Scratch) error {
 			mode := s.decoding.at(i)
 			m.data[k], m.modes[k] = d, mode
 			m.buckets[regionBucket(d)] = uint8(k + 1)
+			m.dirty = true
 			out[i] = s.lanes[k]
 			inputs[n], lanes[n] = d, out[i]
 			modes |= regionModes(mode) << (n * 2)

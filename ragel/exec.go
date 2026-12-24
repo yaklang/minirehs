@@ -42,6 +42,7 @@ type Scratch struct {
 
 	// Streaming state-machine tracks, inline multi-layer decoder, and online statistical accumulators:
 	Stats           StreamStats
+	Morpheme        MorphemeSummary
 	rawTrack        trackRuntime
 	decTrack        derivedTrack
 	b64Track        derivedTrack
@@ -73,10 +74,13 @@ type Scratch struct {
 	statsDirtyRoles   bool
 	statsDirtyNorm    bool
 	statsDirtySketch  bool
+	morphemeDirty     bool
 	bitmapNorm        bool
 	legacyInitDone    bool
 	legacyChainsDirty bool
 	legacyCatsDirty   bool
+	decTrackClean     bool
+	decTrackProg      *Program
 	longestASCII      int
 	cachedRawEntropy  float64
 }

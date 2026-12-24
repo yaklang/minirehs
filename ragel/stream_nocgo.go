@@ -11,7 +11,7 @@ func (sc *Scratch) normHistogram() *[256]uint32 { return &sc.cgo.normFreq }
 func (p *Program) hasC99Fast() bool                                  { return false }
 func (p *Program) initC99Fast()                                      {}
 func (p *Program) freeC99Fast()                                      {}
-func (p *Program) initC99Decoder(_ *Scratch, _, _ int, _ regionMode) {}
+func (p *Program) initC99Decoder(_ *Scratch, _, _, _ int, _ regionMode) {}
 func (p *Program) c99NormOut(_ *Scratch) int                         { return 0 }
 func (p *Program) stepC99DecoderByte(_ *Scratch, _ []byte, _ int, _ bool, _ *int) int {
 	return 0
@@ -21,6 +21,8 @@ func (p *Program) finishC99Decoder(_ *Scratch, _ bool, _ *int, _ *bool) {}
 func (p *Program) marshalC99RawIn(_ *Scratch, _ int, _ *StreamOptions, _ *scanLoopVars, _ bool) c99AutoMasks {
 	return c99AutoMasks{}
 }
+
+func (p *Program) prepareFusedDecC99(_ *Scratch, _ ContextFlag, _ *StreamOptions) {}
 
 func (p *Program) unmarshalC99RawOut(_ []byte, _ *Scratch, startI int, _ *StreamOptions, _ *scanLoopVars, _ c99AutoMasks) int {
 	return startI
