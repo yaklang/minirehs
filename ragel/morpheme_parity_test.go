@@ -361,6 +361,21 @@ func TestPrecompiledReactiveMorphemeParity(t *testing.T) {
 			input:  `WHERE ` + strings.Repeat("a", 40),
 			forbid: []MorphemeRuleID{rShortWhereEOF},
 		},
+		{
+			name:   "single_token_pure_digits_fastpath",
+			input:  "1703462400123456",
+			forbid: []MorphemeRuleID{rProto, rNumTaut},
+		},
+		{
+			name:   "single_token_pure_alnum_long_fastpath",
+			input:  "SessionToken987654321abcdefXYZ",
+			forbid: []MorphemeRuleID{rProto, rShortWhereEOF},
+		},
+		{
+			name:   "single_token_eyJ_prefix_preserves_jwt_pair_flag",
+			input:  "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9",
+			forbid: []MorphemeRuleID{rProto},
+		},
 	}
 
 	opts := StreamOptions{

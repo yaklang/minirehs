@@ -778,6 +778,19 @@ int ragel_c_prog_set_morpheme_prog(
     if (ch_start_lo128) memcpy(mp->ch_start_lo, ch_start_lo128, sizeof(mp->ch_start_lo));
     if (ch_start_hi128) memcpy(mp->ch_start_hi, ch_start_hi128, sizeof(mp->ch_start_hi));
     if (fam_start_flat) memcpy(mp->fam_start, fam_start_flat, sizeof(mp->fam_start));
+    mp->max_lb_offset = 0;
+    for (uint32_t i = 0; i < steps_len; i++) {
+        if (steps[i].lb_offset > mp->max_lb_offset) mp->max_lb_offset = steps[i].lb_offset;
+    }
+    mp->start_first_words = 0;
+    for (uint32_t f = 0; f < 16; f++) mp->fam_start_words[f] = 0;
+    for (uint32_t w = 0; w < num_words; w++) {
+        if (mp->start_first[w] != 0) mp->start_first_words |= (uint16_t)(1u << w);
+        for (uint32_t f = 0; f < 16; f++) {
+            uint64_t m = mp->fam_start[f][w] | (f != RAGEL_MF_EOF ? mp->start_any[w] : 0);
+            if (m != 0) mp->fam_start_words[f] |= (uint16_t)(1u << w);
+        }
+    }
     return 0;
 }
 
@@ -5136,7 +5149,9 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
         uint8_t has_dec = enable_dec ? sd->has_decoded : 0;
         ragel_morpheme_scan_dual(
             &prog->morph_prog, &cgo->morph, data, n,
+            collect_morph ? st->raw_byte_mask : NULL,
             has_dec ? norm_buf : NULL, has_dec ? sd->norm_out : 0,
+            has_dec ? sd->norm_byte_mask : NULL,
             has_dec,
             enable_dec ? (uint32_t)sd->url_enc_bytes : 0,
             enable_dec ? sd->used_query_plus : 0,

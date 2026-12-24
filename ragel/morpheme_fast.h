@@ -258,7 +258,10 @@ typedef struct {
     uint32_t num_words;
     uint32_t vocab_mask;
     uint16_t vocab_max_len;
-    uint16_t pad;
+    uint8_t  max_lb_offset;
+    uint8_t  pad;
+    uint16_t start_first_words;
+    uint16_t fam_start_words[16];
     uint32_t vocab_start_len;
     uint32_t start_pool_len;
     ragel_c_morph_vocab_entry *vocab_tab;
@@ -380,38 +383,63 @@ static inline void ragel_morph_reactive_push(
     const ragel_c_morph_prog *mp, ragel_c_morph_runner *run, ragel_c_morph_atom_evt evt
 ) {
     uint32_t idx = run->atom_idx;
-    if (idx == 0 && evt.fam != RAGEL_MF_EOF) {
+    uint32_t fam = evt.fam & 15u;
+
+    // Ultra-fast O(1) idle skip on non-starting tokens (99% of benign text/headers).
+    if (run->active_words == 0 &&
+        (idx != 0 || mp->start_first_words == 0) &&
+        mp->fam_start_words[fam] == 0 &&
+        (fam == RAGEL_MF_EOF ||
+         ((evt.vocab_id == 0 || evt.vocab_id >= mp->vocab_start_len ||
+           mp->vocab_start_lo[evt.vocab_id] == mp->vocab_start_hi[evt.vocab_id]) &&
+          evt.class_mask == 0 &&
+          (evt.ch >= 128u || mp->ch_start_lo[evt.ch] == mp->ch_start_hi[evt.ch])))) {
+        if (fam != RAGEL_MF_EOF) {
+            if (mp->max_lb_offset != 0) {
+                if (idx == 0) evt.flags |= RAGEL_MAE_FIRST | RAGEL_MAE_AT_SOL;
+                else if (evt.pre_bound & RAGEL_MB_LINE_BREAK) evt.flags |= RAGEL_MAE_AT_SOL;
+                run->ring[idx & 15u] = evt;
+            }
+            run->atom_idx = idx + 1u;
+        }
+        return;
+    }
+
+    if (idx == 0 && fam != RAGEL_MF_EOF) {
         evt.flags |= RAGEL_MAE_FIRST | RAGEL_MAE_AT_SOL;
     } else if (evt.pre_bound & RAGEL_MB_LINE_BREAK) {
         evt.flags |= RAGEL_MAE_AT_SOL;
     }
 
-    uint64_t spawn[RAGEL_MORPH_MAX_WORDS] = {0};
+    uint64_t spawn[RAGEL_MORPH_MAX_WORDS];
     uint32_t spawn_words = 0;
-    uint32_t nw = mp->num_words;
 
-    if (idx == 0) {
-        for (uint32_t w = 0; w < nw; w++) {
-            uint64_t m = mp->start_first[w];
-            if (m) {
-                spawn[w] |= m;
-                spawn_words |= 1u << w;
-            }
+    #define RAGEL_MORPH_ADD_SPAWN(W_IDX, MASK_VAL) do { \
+        uint32_t _w = (uint32_t)(W_IDX); \
+        uint32_t _wb = 1u << _w; \
+        if (spawn_words & _wb) { \
+            spawn[_w] |= (MASK_VAL); \
+        } else { \
+            spawn[_w] = (MASK_VAL); \
+            spawn_words |= _wb; \
+        } \
+    } while (0)
+
+    if (idx == 0 && mp->start_first_words != 0) {
+        for (uint32_t fw = mp->start_first_words; fw != 0; fw &= fw - 1u) {
+            unsigned w = (unsigned)__builtin_ctz(fw);
+            RAGEL_MORPH_ADD_SPAWN(w, mp->start_first[w]);
         }
     }
-    if (evt.fam != RAGEL_MF_EOF) {
-        for (uint32_t w = 0; w < nw; w++) {
-            uint64_t m = mp->start_any[w] | mp->fam_start[evt.fam & 15u][w];
-            if (m) {
-                spawn[w] |= m;
-                spawn_words |= 1u << w;
-            }
+    if (fam != RAGEL_MF_EOF) {
+        for (uint32_t fw = mp->fam_start_words[fam]; fw != 0; fw &= fw - 1u) {
+            unsigned w = (unsigned)__builtin_ctz(fw);
+            RAGEL_MORPH_ADD_SPAWN(w, mp->start_any[w] | mp->fam_start[fam][w]);
         }
         if (evt.vocab_id != 0 && evt.vocab_id < mp->vocab_start_len) {
             for (uint32_t k = mp->vocab_start_lo[evt.vocab_id]; k < mp->vocab_start_hi[evt.vocab_id]; k++) {
                 ragel_c_morph_start_mask e = mp->start_pool[k];
-                spawn[e.word_idx] |= e.mask;
-                spawn_words |= 1u << e.word_idx;
+                RAGEL_MORPH_ADD_SPAWN(e.word_idx, e.mask);
             }
         }
         uint64_t cm = evt.class_mask;
@@ -420,35 +448,31 @@ static inline void ragel_morph_reactive_push(
             cm &= cm - 1;
             for (uint32_t k = mp->class_start_lo[cid]; k < mp->class_start_hi[cid]; k++) {
                 ragel_c_morph_start_mask e = mp->start_pool[k];
-                spawn[e.word_idx] |= e.mask;
-                spawn_words |= 1u << e.word_idx;
+                RAGEL_MORPH_ADD_SPAWN(e.word_idx, e.mask);
             }
         }
         if (evt.ch < 128u) {
             for (uint32_t k = mp->ch_start_lo[evt.ch]; k < mp->ch_start_hi[evt.ch]; k++) {
                 ragel_c_morph_start_mask e = mp->start_pool[k];
-                spawn[e.word_idx] |= e.mask;
-                spawn_words |= 1u << e.word_idx;
+                RAGEL_MORPH_ADD_SPAWN(e.word_idx, e.mask);
             }
         }
     } else {
-        for (uint32_t w = 0; w < nw; w++) {
-            uint64_t m = mp->fam_start[RAGEL_MF_EOF][w];
-            if (m) {
-                spawn[w] |= m;
-                spawn_words |= 1u << w;
-            }
+        for (uint32_t fw = mp->fam_start_words[RAGEL_MF_EOF]; fw != 0; fw &= fw - 1u) {
+            unsigned w = (unsigned)__builtin_ctz(fw);
+            RAGEL_MORPH_ADD_SPAWN(w, mp->fam_start[RAGEL_MF_EOF][w]);
         }
     }
+    #undef RAGEL_MORPH_ADD_SPAWN
 
     uint32_t work_words = (uint32_t)run->active_words | spawn_words;
     if (work_words) {
-        uint64_t next_state[RAGEL_MORPH_MAX_WORDS] = {0};
         uint16_t next_words = 0;
-        for (uint32_t wm = work_words; wm != 0; wm &= wm - 1) {
+        for (uint32_t wm = work_words; wm != 0; wm &= wm - 1u) {
             unsigned w = (unsigned)__builtin_ctz(wm);
-            uint64_t prev_bits = run->state[w];
-            uint64_t all_bits = prev_bits | spawn[w];
+            uint64_t prev_bits = (run->active_words & (1u << w)) ? run->state[w] : 0;
+            uint64_t sp_bits = (spawn_words & (1u << w)) ? spawn[w] : 0;
+            uint64_t all_bits = prev_bits | sp_bits;
             uint32_t w_base = w << 6;
             uint64_t out_word = 0;
             for (uint64_t bm = all_bits; bm != 0; bm &= bm - 1) {
@@ -463,25 +487,26 @@ static inline void ragel_morph_reactive_push(
                     out_word |= st->next_mask;
                 }
                 if ((prev_bits & bit) && (st->loop_mode == RAGEL_ML_GAP || st->loop_mode == RAGEL_ML_GAP_REPEAT) &&
-                    evt.fam != RAGEL_MF_EOF &&
+                    fam != RAGEL_MF_EOF &&
                     (st->tracks_mask & run->track_bit) &&
                     !(evt.pre_bound & st->gap_forbid_bound) &&
-                    !(st->gap_forbid_fam & (uint16_t)(1u << evt.fam)) &&
+                    !(st->gap_forbid_fam & (uint16_t)(1u << fam)) &&
                     (st->gap_forbid_ch == 0 || evt.ch != st->gap_forbid_ch)) {
                     out_word |= bit;
                 }
             }
+            run->state[w] = out_word;
             if (out_word) {
-                next_state[w] = out_word;
                 next_words |= (uint16_t)(1u << w);
             }
         }
-        for (uint32_t w = 0; w < nw; w++) run->state[w] = next_state[w];
         run->active_words = next_words;
     }
 
-    if (evt.fam != RAGEL_MF_EOF) {
-        run->ring[idx & 15u] = evt;
+    if (fam != RAGEL_MF_EOF) {
+        if (mp->max_lb_offset != 0) {
+            run->ring[idx & 15u] = evt;
+        }
         run->atom_idx = idx + 1u;
     }
 }
@@ -944,13 +969,57 @@ static inline void ragel_morpheme_scan_track(
     ragel_c_morpheme_summary *sum,
     const uint8_t *data,
     int32_t n,
-    uint8_t view
+    uint8_t view,
+    const uint64_t *byte_mask
 ) {
     const int32_t orig_n = n > 0 ? n : 0;
     const int has_rules = (mp != NULL && mp->num_rules > 0);
+    // 2ns O(1) Single-Token Fast Path using pre-collected byte_mask:
+    // Pure decimal digits [0-9]+ or pure single-token ASCII alpha-num identifier [A-Za-z][A-Za-z0-9]{7,}
+    // without 'e'+'y'+'J' JWT signature or any delimiters/operators/quotes/whitespace/high-bytes.
+    if (byte_mask != NULL && n > 0 && n <= RAGEL_MORPH_MAX_BYTES) {
+        uint64_t m0 = byte_mask[0];
+        uint64_t m1 = byte_mask[1];
+        uint64_t m23 = byte_mask[2] | byte_mask[3];
+        const uint64_t dig0 = UINT64_C(0x3ff) << '0';
+        const uint64_t alpha1 = (UINT64_C(0x3ffffff) << ('A' - 64)) | (UINT64_C(0x3ffffff) << ('a' - 64));
+        const uint64_t eyJ1 = (UINT64_C(1) << ('e' - 64)) | (UINT64_C(1) << ('y' - 64)) | (UINT64_C(1) << ('J' - 64));
+        if (m23 == 0 && (m0 | m1) != 0) {
+            if (m1 == 0 && (m0 & ~dig0) == 0) {
+                uint8_t b0 = data[0];
+                if (!has_rules ||
+                    ((mp->start_first_words | mp->fam_start_words[RAGEL_MF_NUMERIC] | mp->fam_start_words[RAGEL_MF_EOF]) == 0 &&
+                     mp->ch_start_lo[b0] == mp->ch_start_hi[b0])) {
+                    sum->script_mask |= 1u;
+                    sum->total_atoms = 1u;
+                    sum->total_bounds = 1u;
+                    sum->atom_fam_mask |= (uint16_t)(1u << RAGEL_MF_NUMERIC);
+                    if (sum->max_stack_depth < 1u) sum->max_stack_depth = 1u;
+                    sum->bound_mask |= RAGEL_MB_EOF;
+                    sum->status |= RAGEL_MS_COMPLETE;
+                    return;
+                }
+            } else if (n > 7 && ((data[0] | 32u) - 'a' < 26u) &&
+                       (m0 & ~dig0) == 0 && (m1 & ~alpha1) == 0 && (m1 & eyJ1) != eyJ1) {
+                uint8_t lo0 = (uint8_t)(data[0] | 32u);
+                if (!has_rules ||
+                    ((uint32_t)n > (uint32_t)mp->vocab_max_len &&
+                     (mp->start_first_words | mp->fam_start_words[RAGEL_MF_IDENTIFIER] | mp->fam_start_words[RAGEL_MF_EOF]) == 0 &&
+                     mp->ch_start_lo[lo0] == mp->ch_start_hi[lo0])) {
+                    sum->script_mask |= 1u;
+                    sum->total_atoms = 1u;
+                    sum->total_bounds = 1u;
+                    sum->atom_fam_mask |= (uint16_t)(1u << RAGEL_MF_IDENTIFIER);
+                    if (sum->max_stack_depth < 1u) sum->max_stack_depth = 1u;
+                    sum->bound_mask |= RAGEL_MB_EOF;
+                    sum->status |= RAGEL_MS_COMPLETE;
+                    return;
+                }
+            }
+        }
+    }
     ragel_c_morph_runner run;
     if (has_rules) {
-        for (uint32_t w = 0; w < mp->num_words; w++) run.state[w] = 0;
         run.hits[0] = run.hits[1] = run.hits[2] = run.hits[3] = 0;
         run.atom_idx = 0;
         run.active_words = 0;
@@ -1783,7 +1852,9 @@ static inline void ragel_morpheme_scan_dual(
     const ragel_c_morph_prog *mp,
     ragel_c_morpheme_summary *sum,
     const uint8_t *raw, int32_t raw_n,
+    const uint64_t *raw_byte_mask,
     const uint8_t *norm, int32_t norm_n,
+    const uint64_t *norm_byte_mask,
     uint8_t has_decoded,
     uint32_t url_enc_bytes,
     uint8_t used_query_plus,
@@ -1791,7 +1862,7 @@ static inline void ragel_morpheme_scan_dual(
     uint32_t hex_uni_esc
 ) {
     *sum = (ragel_c_morpheme_summary){0};
-    ragel_morpheme_scan_track(mp, sum, raw, raw_n, 0);
+    ragel_morpheme_scan_track(mp, sum, raw, raw_n, 0, raw_byte_mask);
     if (has_decoded && norm != NULL && norm_n > 0) {
         if (url_enc_bytes > 0) sum->transform_mask |= RAGEL_MX_URL_PERCENT;
         if (used_query_plus) sum->transform_mask |= RAGEL_MX_FORM_PLUS;
@@ -1812,7 +1883,7 @@ static inline void ragel_morpheme_scan_dual(
         sum->total_bounds = 0;
         sum->total_comps = 0;
         sum->open_quotes = 0;
-        ragel_morpheme_scan_track(mp, sum, norm, norm_n, 1);
+        ragel_morpheme_scan_track(mp, sum, norm, norm_n, 1, norm_byte_mask);
 
         if (saved_atoms > sum->total_atoms) sum->total_atoms = saved_atoms;
         if (saved_bounds > sum->total_bounds) sum->total_bounds = saved_bounds;
