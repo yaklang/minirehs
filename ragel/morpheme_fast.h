@@ -842,6 +842,15 @@ static inline void ragel_morph_observe_pair_at(
     uint8_t *seen_open_mask, uint32_t *eq_cnt, uint32_t *dot_cnt, uint32_t *pair_flags
 ) {
     uint8_t b = data[idx];
+    if (b >= 128u) return;
+    const uint64_t m0 = (UINT64_C(1)<<'=') | (UINT64_C(1)<<'.') | (UINT64_C(1)<<';') |
+                        (UINT64_C(1)<<'%') | (UINT64_C(1)<<'$') | (UINT64_C(1)<<'(') |
+                        (UINT64_C(1)<<')') | (UINT64_C(1)<<'<') | (UINT64_C(1)<<'/') |
+                        (UINT64_C(1)<<':') | (UINT64_C(1)<<'-');
+    const uint64_t m1 = (UINT64_C(1)<<('e'-64)) | (UINT64_C(1)<<('{'-64)) | (UINT64_C(1)<<('}'-64)) |
+                        (UINT64_C(1)<<('['-64)) | (UINT64_C(1)<<(']'-64)) | (UINT64_C(1)<<('\\'-64)) |
+                        (UINT64_C(1)<<('_'-64));
+    if (!(((b < 64u ? m0 : m1) >> (b & 63u)) & 1u)) return;
     switch (b) {
         case '=':
             (*eq_cnt)++;
@@ -1110,6 +1119,15 @@ static inline void ragel_morpheme_scan_track(
                 }
                 i = next_i;
                 while (i < n) {
+                    while (i < n && (uint32_t)(data[i] - '0') < 10u) {
+                        uint8_t d = (uint8_t)(data[i] - '0');
+                        if (d != 0 || sig_digits > 0) {
+                            if (sig_digits < 14) lead14 = lead14 * 10u + d;
+                            sig_digits++;
+                        }
+                        i++;
+                    }
+                    if (i >= n || data[i] < 0x80u) break;
                     uint8_t dc = data[i];
                     int32_t dw = 1;
                     if (dc >= 0x80) {
