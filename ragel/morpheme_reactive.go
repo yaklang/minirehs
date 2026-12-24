@@ -717,9 +717,7 @@ func (b *Builder) compileMorphemeProg() (*compiledMorphemeProg, error) {
 			st := &r.steps[j]
 			bit := uint64(1) << uint(baseBit+j)
 			w32 := uint32(placedWord)
-			if st.ReqFlags&MorphAtomFirst != 0 {
-				mp.startFirst[placedWord] |= bit
-			} else if st.ReqVocabID != 0 && int(st.ReqVocabID) < len(vocabBuckets) {
+			if st.ReqVocabID != 0 && int(st.ReqVocabID) < len(vocabBuckets) {
 				addBucket(&vocabBuckets[st.ReqVocabID], w32, bit)
 			} else if st.ReqClassMask != 0 {
 				for cm := st.ReqClassMask; cm != 0; cm &= cm - 1 {
@@ -735,6 +733,8 @@ func (b *Builder) compileMorphemeProg() (*compiledMorphemeProg, error) {
 				} else {
 					addBucket(&chBuckets[st.ReqCh], w32, bit)
 				}
+			} else if st.ReqFlags&MorphAtomFirst != 0 {
+				mp.startFirst[placedWord] |= bit
 			} else if st.FamMask != 0 && st.FamMask != 0x7fff {
 				for fm := uint32(st.FamMask); fm != 0; fm &= fm - 1 {
 					fid := bits.TrailingZeros32(fm)
