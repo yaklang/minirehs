@@ -1,6 +1,9 @@
 package ragel
 
-import "unicode/utf8"
+import (
+	"bytes"
+	"unicode/utf8"
+)
 
 // FieldEncoding requests a context-specific decoding path on a raw
 // syntax track. Percent escapes preserve case. Form encoding additionally
@@ -632,6 +635,14 @@ func (l *fieldLexer) sextet(c byte) (byte, bool) {
 // token. A split or invalid one stays on the ordinary decoder.
 func (tr *trackRuntime) consumeFieldSpan(data []byte, start uint32) {
 	s, l := tr.grammar, &tr.fieldLex
+	if l.only == 0 && (l.mode == FieldIdentity || (l.mode == FieldPercent && l.state == fieldPrefix && bytes.IndexByte(data, '%') < 0)) {
+		lex := tr.lexer
+		for j, b := range data {
+			lex.push(b, start+uint32(j), s)
+		}
+		tr.lexer = lex
+		return
+	}
 	for j := 0; j < len(data); j++ {
 		b, at := data[j], start+uint32(j)
 		if l.mode == FieldPercent && (l.state == fieldPrefix || l.state == fieldText) {

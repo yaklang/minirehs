@@ -130,7 +130,7 @@ jobs:
           go test -asan -count=1 -run "^(TestTDD|TestTeddy|TestCGOPrefilter|TestMVSKernel|TestMVSMerged|TestMVSSpecialized|TestNativeBaseArena|TestSmallWorker)" .
 
       - name: Run Go Native Differential Fuzz Target (C99 vs Pure-Go)
-        run: go test -run='^$' -fuzz="^FuzzScanStreamC99PureGoParity$" -fuzztime=5s ./ragel/...
+        run: go test -run='^$' -fuzz="^FuzzScanStreamC99PureGoParity$" -fuzztime=5s ./ragel
 
       - name: Run Benchmark Smoke Check (1x)
         run: go test -run='^$' -bench=. -benchtime=1x ./...

@@ -516,6 +516,9 @@ func (d *ParallelDFABuilder) EOFAction(st DFAState, fn ActionFunc) {
 type machineRuleSpec struct {
 	flagTest   bool
 	captureEnd uint8
+	restartDFA uint8
+	flagTestID FlagID
+	flagTestFn func(data []byte, start, end int) bool
 	expr       Expr
 }
 
@@ -913,7 +916,12 @@ func (b *Builder) RuleFlagIf(flag FlagID, e Expr, test func(data []byte, start, 
 		}
 	}
 	ms := b.ensureMachine(MachineMain)
-	ms.rules = append(ms.rules, machineRuleSpec{expr: b.Action(fn, e), flagTest: true})
+	ms.rules = append(ms.rules, machineRuleSpec{
+		expr:       b.Action(fn, e),
+		flagTest:   true,
+		flagTestID: flag,
+		flagTestFn: test,
+	})
 }
 
 // RuleCount registers a standalone rule inside MachineMain that adds delta to slot whenever e matches.
@@ -945,6 +953,22 @@ func (b *Builder) CaptureEndOrCall(r RegID, e Expr, fn ActionFunc) {
 	}
 	ms := b.ensureMachine(MachineMain)
 	ms.rules = append(ms.rules, machineRuleSpec{expr: b.Action(act, e), captureEnd: uint8(r + 1)})
+}
+
+// RuleRestartDFA restarts ParallelDFA id at DFAStart whenever e matches,
+// beginning transitions on the following byte. Pure DFAs execute natively in C99.
+func (b *Builder) RuleRestartDFA(id DFAID, e Expr) {
+	if e == nil {
+		return
+	}
+	if int(id) >= MaxParallelDFAs {
+		panic("ragel: invalid restart DFA")
+	}
+	act := func(c *ActionCtx) {
+		c.RestartDFA(id)
+	}
+	ms := b.ensureMachine(MachineMain)
+	ms.rules = append(ms.rules, machineRuleSpec{expr: b.Action(act, e), restartDFA: uint8(id + 1)})
 }
 
 // OnMatch registers a standalone rule inside MachineMain that invokes fn whenever e matches.
@@ -1239,6 +1263,17 @@ type StreamOptions struct {
 	// for shorter lanes. Use this for sparse evidence lookups. Leave it
 	// disabled for frequent per-byte NormRawRange calls.
 	CompactLargeOffsets bool
+	// EnableMorpheme collects the bounded single-pass C99/Go MorphemeSummary
+	// (lexical atoms, 24 boundary evidence classes, MagKey, 16-depth operator-precedence
+	// shift-reduce composites, TopIsland, and 2-gram/3-gram structural pair cues)
+	// into Scratch.Morpheme during ScanStream / ScanStreamBatch.
+	EnableMorpheme bool
+	// LazyMorpheme defers EnableMorpheme collection during ScanStream / ScanStreamBatch
+	// until Program.EnsureMorpheme(sc, raw) is explicitly requested on that lane.
+	LazyMorpheme bool
+	// MinC99Bytes optionally raises the minimum input / arena byte floor required
+	// before crossing CGO into the C99 kernel (0 uses package default).
+	MinC99Bytes int
 }
 
 // StreamStats holds zero-allocation morphology, lexical balance, UTF-8 validity,
@@ -1291,10 +1326,17 @@ type StreamStats struct {
 
 	HasDecoded       bool
 	QueryPlusDecoded bool // At least one raw '+' was inferred to be a query space.
-	NormLen          int
-	URLEncBytes      int
-	HTMLEntCount     int
-	HexUniEsc        int
+	// SingleLayerURL is true when inline decoding completed over the full input
+	// in exactly one URL percent-decode layer (optionally with QueryPlusDecoded)
+	// with zero non-URL escapes, zero NULs, zero comments, and zero residual '%'.
+	SingleLayerURL bool
+	// URLDecodedUpper is true when Stage-0 URL decoding observed at least one
+	// literal or percent-decoded uppercase ASCII letter ('A'..'Z') prior to case folding.
+	URLDecodedUpper bool
+	NormLen         int
+	URLEncBytes     int
+	HTMLEntCount    int
+	HexUniEsc       int
 	// Subsets of HexUniEsc and HTMLEntCount across all decoding layers.
 	// Count only lower-case \u00HH and semicolon-terminated numeric
 	// references for printable ASCII. These do not imply a JSON or HTML
@@ -1707,6 +1749,11 @@ func (c *ActionCtx) FHold() {
 
 // Scratch accessors for streaming features and per-track results.
 
+// MorphemeReady reports whether Scratch.Morpheme has been populated for the current scan.
+func (sc *Scratch) MorphemeReady() bool {
+	return sc != nil && sc.morphemeDirty
+}
+
 func (sc *Scratch) NormBytes() []byte {
 	if !sc.Stats.HasDecoded || sc.Stats.NormLen <= 0 {
 		return nil
@@ -1885,7 +1932,7 @@ func (sc *Scratch) TrackHasAnyFlag(tr TrackKind, mask *[FlagWords]uint64) bool {
 		return false
 	}
 	t := sc.trackPtr(tr)
-	if t == nil {
+	if t == nil || (t.initialized && t.dirtyFlagWords == 0) {
 		return false
 	}
 	for j, bits := range mask {
@@ -2131,6 +2178,32 @@ func (sc *Scratch) TrackActiveChainWords(tr TrackKind) [DirtyChainWords]uint64 {
 		return [DirtyChainWords]uint64{^uint64(0), ^uint64(0), ^uint64(0), ^uint64(0)}
 	}
 	return t.dirtyChainMask
+}
+
+func (t *trackRuntime) hasAnyDirtyEffect() bool {
+	if len(t.chainHits) > DirtyChainWords*64 {
+		return true
+	}
+	return (t.dirtyChainMask[0] | t.dirtyChainMask[1] | t.dirtyChainMask[2] | t.dirtyChainMask[3] |
+		uint64(t.dirtyFlagWords) |
+		t.dirtySlotMask[0] | t.dirtySlotMask[1] |
+		t.dirtyRegMask[0] | t.dirtyRegMask[1]) != 0
+}
+
+// ZeroTrackEffects reports in O(1) whether TrackRaw, any active TrackDecoded,
+// and any active TrackBase64 completed with zero chain progressions/hits,
+// zero flags, zero nonzero slots, and zero nonzero registers.
+func (sc *Scratch) ZeroTrackEffects() bool {
+	if sc == nil || sc.rawTrack.hasAnyDirtyEffect() {
+		return false
+	}
+	if sc.Stats.HasDecoded && sc.decTrack.trackRuntime != nil && sc.decTrack.hasAnyDirtyEffect() {
+		return false
+	}
+	if sc.Stats.B64Len > 0 && sc.b64Track.trackRuntime != nil && sc.b64Track.hasAnyDirtyEffect() {
+		return false
+	}
+	return true
 }
 
 // utf8CheckRuneLen keeps unused-import quiet if needed; incremental UTF-8 uses Bjoern Hoehrmann's DFA in stream_decode.go.

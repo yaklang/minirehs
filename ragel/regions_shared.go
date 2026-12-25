@@ -22,7 +22,7 @@ func (s *RegionScanner) ReuseEqualRegions() bool {
 // still runs for every index in order. A batch with any selected grammar
 // uses independent lanes and invalidates earlier shared results.
 func (s *RegionScanner) ReuseUnobservedRegions() bool {
-	if s.visit == nil || s.stats.Seen != 0 {
+	if s.visit == nil || s.stats.Seen != 0 || s.arenaOn {
 		return false
 	}
 	s.shared.enabled = true
@@ -36,6 +36,7 @@ type regionSharing struct {
 	data    [8][]byte
 	modes   [8]regionMode
 	enabled bool
+	dirty   bool
 	misses  uint8
 }
 
@@ -57,8 +58,12 @@ func (s *RegionScanner) scanShared(out []*Scratch) error {
 			syntax && out[i].rawTrack.grammar != nil && out[i].rawTrack.grammar.opts.Languages != 0 {
 			// Preserve the order chosen for long fields and the lane
 			// configured by selectSyntax. Any saved lane may be replaced.
-			*m = regionSharing{enabled: true}
-			return s.program.scanStreamBatch(data, s.ctx, s.opts, out, s.decoding)
+			if m.dirty {
+				*m = regionSharing{enabled: true}
+			} else {
+				m.misses = 0
+			}
+			return s.program.scanStreamBatchWS(data, s.ctx, s.opts, out, s.decoding, s.ensureExecWS())
 		}
 	}
 
@@ -84,6 +89,7 @@ func (s *RegionScanner) scanShared(out []*Scratch) error {
 			continue
 		}
 		m.buckets[key] = uint8(i + 9)
+		m.dirty = true
 	}
 
 	var inputs [8][]byte
@@ -98,9 +104,10 @@ func (s *RegionScanner) scanShared(out []*Scratch) error {
 			mode := s.decoding.at(i)
 			m.data[k], m.modes[k] = d, mode
 			m.buckets[regionBucket(d)] = uint8(k + 1)
+			m.dirty = true
 			out[i] = s.lanes[k]
 			inputs[n], lanes[n] = d, out[i]
-			modes |= regionModes(mode) << (n * 2)
+			modes |= regionModes(mode) << (n * 4)
 			n++
 		case id <= 8:
 			out[i] = s.lanes[id-1]
@@ -120,5 +127,5 @@ func (s *RegionScanner) scanShared(out []*Scratch) error {
 	if n == 0 {
 		return nil
 	}
-	return s.program.scanStreamBatch(inputs[:n], s.ctx, s.opts, lanes[:n], modes)
+	return s.program.scanStreamBatchWS(inputs[:n], s.ctx, s.opts, lanes[:n], modes, s.ensureExecWS())
 }

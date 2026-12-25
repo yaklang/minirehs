@@ -284,6 +284,35 @@ func (tr *trackRuntime) init(nc, ns int, p *Program, subs laneSubs) {
 }
 
 func (tr *trackRuntime) reset(nc, ns int, initCtx ContextFlag, p *Program, skipSubMask uint64) {
+	tr.resetCore(nc, ns, initCtx, p)
+	tr.resetSubs(p, skipSubMask)
+}
+
+func (tr *trackRuntime) resetSubs(p *Program, skipSubMask uint64) {
+	if p != nil && len(tr.subs) > 0 {
+		autoSubs := p.subAutoStartMask &^ skipSubMask
+		// A previous reset is still valid only if the observer was never
+		// borrowed, entered or called. A skipped observer starts cold next time.
+		m := autoSubs &^ (tr.freshSubs &^ tr.subAccessMask)
+		tr.freshSubs = autoSubs & tr.reuseResetMask
+		tr.subAccessMask = 0
+		for m != 0 {
+			bit := bits.TrailingZeros64(m)
+			m &= m - 1
+			if tr.subs[bit] != nil {
+				tr.subs[bit].Reset()
+			}
+		}
+		tr.activeSubMask = autoSubs &^ p.subEOFOnlyMask
+		tr.subEnteredMask = autoSubs
+	} else {
+		tr.activeSubMask = 0
+		tr.subEnteredMask = 0
+		tr.freshSubs = 0
+	}
+}
+
+func (tr *trackRuntime) resetCore(nc, ns int, initCtx ContextFlag, p *Program) {
 	if tr.grammar != nil {
 		tr.beginSyntax()
 	}
@@ -448,27 +477,6 @@ func (tr *trackRuntime) reset(nc, ns int, initCtx ContextFlag, p *Program, skipS
 	} else {
 		tr.activeDFAMask = 0
 		tr.dfaEnteredMask = 0
-	}
-	if p != nil && len(tr.subs) > 0 {
-		autoSubs := p.subAutoStartMask &^ skipSubMask
-		// A previous reset is still valid only if the observer was never
-		// borrowed, entered or called. A skipped observer starts cold next time.
-		m := autoSubs &^ (tr.freshSubs &^ tr.subAccessMask)
-		tr.freshSubs = autoSubs & tr.reuseResetMask
-		tr.subAccessMask = 0
-		for m != 0 {
-			bit := bits.TrailingZeros64(m)
-			m &= m - 1
-			if tr.subs[bit] != nil {
-				tr.subs[bit].Reset()
-			}
-		}
-		tr.activeSubMask = autoSubs &^ p.subEOFOnlyMask
-		tr.subEnteredMask = autoSubs
-	} else {
-		tr.activeSubMask = 0
-		tr.subEnteredMask = 0
-		tr.freshSubs = 0
 	}
 	if p != nil && len(p.machines) > 0 {
 		cm0 := &p.machines[0]
@@ -2540,9 +2548,10 @@ func ensureStreamDecodeBufs(sc *Scratch, decCap int, compact bool) {
 }
 
 var (
-	c99MinBytes  = 12
-	c99MinChunk  = 12
-	c99SkipBytes = 1
+	c99MinBytes      = 48
+	c99MinChunk      = 48
+	c99ArenaMinBytes = 12
+	c99SkipBytes     = 1
 )
 
 func (p *Program) stepTrackSlice(sc *Scratch, tr *trackRuntime, trackKind TrackKind, raw, trackBuf []byte, cur, limit int) int {
@@ -2616,11 +2625,15 @@ type scanLoopVars struct {
 	syntax         syntaxWindowAccum
 	decSketchCur   int
 	decTrackCur    int
+	b64TrackCur    int
 	decTrackReady  bool
+	decTrackFused  bool
 	decSketchReady bool
+	b64TrackReady  bool
 	collectMorph   bool
 	needQB         bool
 	useC99         bool
+	enableMorpheme bool
 	batchStarted   bool
 	syntaxYield    bool
 }
@@ -2770,7 +2783,11 @@ func (p *Program) prepareScanStream(data []byte, initCtx ContextFlag, opts *Stre
 	if decLimit > decCap {
 		decLimit = decCap
 	}
-	useC99 := p.hasC99Fast() && (forceC99 || n >= c99MinBytes) && n >= 1 && n <= 0x7fffffff
+	minC99 := c99MinBytes
+	if opts.MinC99Bytes > minC99 && c99MinBytes > 1 {
+		minC99 = opts.MinC99Bytes
+	}
+	useC99 := p.hasC99Fast() && (forceC99 || n >= minC99) && n >= 1 && n <= 0x7fffffff
 	if opts.EnableInlineDecode {
 		// Each canonicalization step emits at most one byte per input byte.
 		// Grow large lanes geometrically only when the actual input needs
@@ -2791,14 +2808,15 @@ func (p *Program) prepareScanStream(data []byte, initCtx ContextFlag, opts *Stre
 		}
 		ensureStreamDecodeBufs(sc, decCap, opts.CompactLargeOffsets)
 		if useC99 {
-			p.initC99Decoder(sc, decLimit, decCap, mode)
+			p.initC99Decoder(sc, n, decLimit, decCap, mode&regionDecodeModeMask)
 		} else {
 			sc.sd.reset(decLimit)
 			if sc.content.enabled != 0 {
 				sc.sd.contentFreq = sc.normHistogram()
 			}
-			sc.sd.s0.queryPlusChecked = mode != regionAuto
-			sc.sd.jsonString = mode == regionJSONString
+			decMode := mode & regionDecodeModeMask
+			sc.sd.s0.queryPlusChecked = decMode != regionAuto
+			sc.sd.jsonString = decMode == regionJSONString
 		}
 	}
 	if opts.EnableBase64Peek {
@@ -2848,15 +2866,16 @@ func (p *Program) prepareScanStream(data []byte, initCtx ContextFlag, opts *Stre
 	}
 
 	*lv = scanLoopVars{
-		n:            n,
-		half:         n / 2,
-		decLimit:     decLimit,
-		winStep:      winStep,
-		nextWinEnd:   nextWinEnd,
-		prevRole:     -1,
-		collectMorph: collectMorph,
-		needQB:       collectMorph || len(p.machines) > 1 || p.numFlags > 0 || p.numSlots > 0 || p.numRegs > 0 || p.numParallelDFAs > 0 || p.numSubMachines > 0,
-		useC99:       useC99,
+		n:              n,
+		half:           n / 2,
+		decLimit:       decLimit,
+		winStep:        winStep,
+		nextWinEnd:     nextWinEnd,
+		prevRole:       -1,
+		collectMorph:   collectMorph,
+		needQB:         collectMorph || len(p.machines) > 1 || p.numFlags > 0 || p.numSlots > 0 || p.numRegs > 0 || p.numParallelDFAs > 0 || p.numSubMachines > 0,
+		useC99:         useC99,
+		enableMorpheme: opts.EnableMorpheme && !opts.LazyMorpheme && (mode&regionNoMorpheme) == 0,
 	}
 	lv.rawTrimAcc.reset()
 }
@@ -2879,11 +2898,12 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 	resumeBatch := lv.syntaxYield
 	if startI > 0 && startI < n && lv.useC99 && opts.EnableInlineDecode {
 		normOut := p.c99NormOut(sc)
-		if lv.decTrackCur+1024 <= normOut-decLookaheadLag {
+		if lv.decTrackCur+1024 <= normOut-decLookaheadLag || (lv.decTrackReady && lv.decTrackCur < normOut-decLookaheadLag) {
 			resumeBatch = true
 			sc.Stats.HasDecoded = true
 			sc.statsDirtyNorm = true
 			if !lv.decTrackReady {
+				sc.decTrackClean = false
 				sc.decTrack.start(p, TrackDecoded, initCtx, opts, lv)
 				lv.decTrackReady = true
 			}
@@ -2939,6 +2959,7 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 							sc.Stats.HasDecoded = true
 							sc.statsDirtyNorm = true
 							if !lv.decTrackReady {
+								sc.decTrackClean = false
 								sc.decTrack.start(p, TrackDecoded, initCtx, opts, lv)
 								lv.decTrackReady = true
 							}
@@ -3231,6 +3252,7 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 					sc.Stats.HasDecoded = true
 					sc.statsDirtyNorm = true
 					if !lv.decTrackReady {
+						sc.decTrackClean = false
 						sc.decTrack.start(p, TrackDecoded, initCtx, opts, lv)
 						lv.decTrackReady = true
 					}
@@ -3302,10 +3324,41 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 				}
 				sc.decSketch.pushSlice(sc.normBuf[lv.decSketchCur:sc.Stats.NormLen])
 				sc.decSketch.finish(&sc.Stats.NormSketch12)
+				sc.statsDirtyNormSketch = true
 			}
 			if !lv.decTrackReady {
+				sc.decTrackClean = false
 				sc.decTrack.start(p, TrackDecoded, initCtx, opts, lv)
 				lv.decTrackReady = true
+			}
+		}
+	}
+	if lv.enableMorpheme && !sc.morphemeDirty {
+		scanMorphemeDualProgGo(p.morphProg, &sc.Morpheme, data, sc.NormBytes(), &sc.Stats)
+		sc.morphemeDirty = true
+	}
+}
+
+func (p *Program) prepareB64Stage(data []byte, opts *StreamOptions, sc *Scratch, lv *scanLoopVars) {
+	if !opts.EnableBase64Peek || lv.b64TrackReady {
+		return
+	}
+	if bt := &sc.b64State; bt.curStart >= 0 || bt.bestTo > bt.bestFrom || bt.jwtEnd > bt.jwtStart || bt.jwtMatched {
+		allB64Fenced := bt.finish(data, lv.decLimit, &sc.b64Buf, &sc.Stats, lv.collectMorph)
+		lv.b64TrackReady = true
+		if sc.Stats.B64Len > 0 {
+			sc.b64Track.start(p, TrackBase64, 0, opts, lv)
+			if allB64Fenced {
+				sc.b64Track.ctx = CtxMarkdownFence
+			} else {
+				sc.b64Track.ctx = 0
+			}
+			b64Slice := sc.b64Buf[:sc.Stats.B64Len]
+			if opts.EnableSketch12 {
+				sc.b64Sketch.reset()
+				sc.b64Sketch.pushSlice(b64Slice)
+				sc.b64Sketch.finish(&sc.Stats.B64Sketch12)
+				sc.statsDirtyB64Sketch = true
 			}
 		}
 	}
@@ -3326,21 +3379,10 @@ func (p *Program) finishDecodedAndB64Stage(data []byte, initCtx ContextFlag, opt
 
 	// Finalize Base64/JWT extraction & execute TrackBase64 + B64Sketch12
 	if opts.EnableBase64Peek {
-		allB64Fenced := sc.b64State.finish(data, lv.decLimit, &sc.b64Buf, &sc.Stats, lv.collectMorph)
-		if sc.Stats.B64Len > 0 {
-			sc.b64Track.start(p, TrackBase64, 0, opts, lv)
-			if allB64Fenced {
-				sc.b64Track.ctx = CtxMarkdownFence
-			} else {
-				sc.b64Track.ctx = 0
-			}
+		p.prepareB64Stage(data, opts, sc, lv)
+		if lv.b64TrackReady && sc.Stats.B64Len > 0 {
 			b64Slice := sc.b64Buf[:sc.Stats.B64Len]
-			if opts.EnableSketch12 {
-				sc.b64Sketch.reset()
-				sc.b64Sketch.pushSlice(b64Slice)
-				sc.b64Sketch.finish(&sc.Stats.B64Sketch12)
-			}
-			p.stepTrackSlice(sc, sc.b64Track.trackRuntime, TrackBase64, data, b64Slice, 0, len(b64Slice))
+			lv.b64TrackCur = p.stepTrackSlice(sc, sc.b64Track.trackRuntime, TrackBase64, data, b64Slice, lv.b64TrackCur, len(b64Slice))
 			if sc.b64Track.lexer.limit != 0 {
 				partial := lv.decLimit < lv.n || sc.b64State.bestCut || len(b64Slice) == len(sc.b64Buf)
 				sc.b64Track.grammar.finish(&sc.b64Track.lexer, uint64(len(b64Slice)), partial)
@@ -3384,7 +3426,7 @@ func (sc *Scratch) updateQuoteBracket(b byte) {
 // suffix, an anchored trie or an independent runner starter.
 func (p *Program) rawACMachine(opts StreamOptions) bool {
 	if len(p.machines) != 1 || p.numSubMachines != 0 || p.numParallelDFAs != 0 ||
-		opts.EnableInlineDecode || opts.EnableBase64Peek || opts.CollectMorphology ||
+		opts.EnableInlineDecode || opts.EnableBase64Peek || opts.CollectMorphology || opts.EnableMorpheme ||
 		opts.EnableSketch12 || opts.EnableWindowEntropy || opts.EnableSyntaxWindow || opts.ContentMinBytes > 0 || opts.CollectRawLayout {
 		return false
 	}
@@ -3514,6 +3556,10 @@ func (p *Program) scanStream(data []byte, initCtx ContextFlag, opts StreamOption
 	var lv scanLoopVars
 	p.prepareScanStream(data, initCtx, &opts, sc, &lv, false, mode)
 	if lv.n == 0 {
+		if lv.enableMorpheme && !sc.morphemeDirty {
+			scanMorphemeDualProgGo(p.morphProg, &sc.Morpheme, nil, nil, &sc.Stats)
+			sc.morphemeDirty = true
+		}
 		p.finalizeTrackEOF(sc, &sc.rawTrack, TrackRaw, data, data)
 		if !opts.SkipLegacyMaterialize {
 			p.materializeLegacyOutputs(sc)
@@ -3530,6 +3576,28 @@ func (p *Program) scanStream(data []byte, initCtx ContextFlag, opts StreamOption
 	return sc.rawTrack.ctx, nil
 }
 
+// HasC99Fast reports whether the compiled C99 batch/stream kernel is active on p.
+func (p *Program) HasC99Fast() bool {
+	return p != nil && p.hasC99Fast()
+}
+
+// EnsureMorpheme populates sc.Morpheme on demand for the completed scan in sc over raw
+// if it was deferred via StreamOptions.LazyMorpheme or PushNoMorpheme.
+func (p *Program) EnsureMorpheme(sc *Scratch, raw []byte) {
+	if p == nil || sc == nil || sc.morphemeDirty {
+		return
+	}
+	if len(raw) > sc.Stats.BytesTotal {
+		raw = raw[:sc.Stats.BytesTotal]
+	}
+	if p.hasC99Fast() && len(raw) <= 0x7fffffff && len(raw)+sc.Stats.NormLen >= max(512, c99MinBytes) {
+		p.ensureMorphemeC99(sc, raw)
+		return
+	}
+	scanMorphemeDualProgGo(p.morphProg, &sc.Morpheme, raw, sc.NormBytes(), &sc.Stats)
+	sc.morphemeDirty = true
+}
+
 // ScanStreamBatch executes ScanStream across len(inputs) slices into scratches[0:len(inputs)],
 // coalescing up to 8 C99-eligible segments per single CGO call (for both TrackRaw and TrackDecoded)
 // to amortize runtime.cgocall overhead.
@@ -3539,9 +3607,46 @@ func (p *Program) ScanStreamBatch(inputs [][]byte, initCtx ContextFlag, opts Str
 	return p.scanStreamBatch(inputs, initCtx, opts, scratches, 0)
 }
 
+type c99TrackJob struct {
+	idx   uint8
+	isB64 bool
+}
+
+type arenaExecWorkspace struct {
+	bData     [maxArenaRegions][]byte
+	bSc       [maxArenaRegions]*Scratch
+	bLV       [maxArenaRegions]scanLoopVars
+	bProdM    [maxArenaRegions]c99AutoMasks
+	trackJobs [2 * maxArenaRegions]c99TrackJob
+}
+
 // Only RegionScanner (up to eight inputs at a time) specifies a mask.
 // Select by input index before compacting or reordering scratch buffers.
 func (p *Program) scanStreamBatch(inputs [][]byte, initCtx ContextFlag, opts StreamOptions, scratches []*Scratch, modes regionModes) error {
+	return p.scanStreamBatchWS(inputs, initCtx, opts, scratches, modes, nil)
+}
+
+func (p *Program) scanStreamBatchWS(inputs [][]byte, initCtx ContextFlag, opts StreamOptions, scratches []*Scratch, modes regionModes, ws *arenaExecWorkspace) error {
+	var stackModes [8]regionMode
+	var modeSlice []regionMode
+	if modes != 0 {
+		if len(inputs) <= len(stackModes) {
+			modeSlice = stackModes[:len(inputs)]
+		} else {
+			modeSlice = make([]regionMode, len(inputs))
+		}
+		for i := range inputs {
+			modeSlice[i] = modes.at(i)
+		}
+	}
+	return p.scanStreamArenaWS(inputs, initCtx, opts, scratches, modeSlice, ws)
+}
+
+func (p *Program) scanStreamArena(inputs [][]byte, initCtx ContextFlag, opts StreamOptions, scratches []*Scratch, modes []regionMode) error {
+	return p.scanStreamArenaWS(inputs, initCtx, opts, scratches, modes, nil)
+}
+
+func (p *Program) scanStreamArenaWS(inputs [][]byte, initCtx ContextFlag, opts StreamOptions, scratches []*Scratch, modes []regionMode, ws *arenaExecWorkspace) error {
 	if len(scratches) < len(inputs) {
 		return errors.New("ragel.ScanStreamBatch: len(scratches) < len(inputs)")
 	}
@@ -3551,74 +3656,101 @@ func (p *Program) scanStreamBatch(inputs [][]byte, initCtx ContextFlag, opts Str
 	if !opts.validRoles() {
 		return errInvalidRoleLUT
 	}
-	if p == nil || len(p.machines) == 0 || !p.hasC99Fast() || p.rawACMachine(opts) {
+	modeAt := func(k int) regionMode {
+		if k < len(modes) {
+			return modes[k]
+		}
+		return regionAuto
+	}
+	totalBytes := 0
+	for _, d := range inputs {
+		if len(d) <= 0x7fffffff {
+			totalBytes += len(d)
+		}
+	}
+	arenaMin := c99ArenaMinBytes
+	if opts.MinC99Bytes > arenaMin && c99MinBytes > 1 {
+		arenaMin = opts.MinC99Bytes
+	}
+	if c99MinBytes <= 1 && c99MinBytes < arenaMin {
+		arenaMin = c99MinBytes
+	}
+	if p == nil || len(p.machines) == 0 || !p.hasC99Fast() || p.rawACMachine(opts) || totalBytes < arenaMin {
 		for k, data := range inputs {
-			if _, err := p.scanStream(data, initCtx, opts, scratches[k], modes.at(k)); err != nil {
+			if _, err := p.scanStream(data, initCtx, opts, scratches[k], modeAt(k)); err != nil {
 				return err
 			}
 		}
 		return nil
 	}
 
-	const batchChunk = 8
-	var (
-		bData  [batchChunk][]byte
-		bSc    [batchChunk]*Scratch
-		bLV    [batchChunk]scanLoopVars
-		bProdM [batchChunk]c99AutoMasks
-		decIdx [batchChunk]int
-		bCount int
-	)
-	flushBatch := func() {
+	if ws == nil {
+		ws = new(arenaExecWorkspace)
+	}
+	var bCount int
+	flushArenaChunk := func() {
 		if bCount == 0 {
 			return
 		}
-		p.runC99Batch8Fast(bData[:bCount], bSc[:bCount], bLV[:bCount], bProdM[:bCount], &opts)
-		dCount := 0
+		p.runC99ArenaFast(ws.bData[:bCount], ws.bSc[:bCount], ws.bLV[:bCount], &opts)
+		tCount := 0
 		for k := 0; k < bCount; k++ {
-			sc := bSc[k]
-			lv := &bLV[k]
-			newI := p.unmarshalC99RawOut(bData[k], sc, 0, &opts, lv, bProdM[k])
+			sc := ws.bSc[k]
+			lv := &ws.bLV[k]
+			newI := p.unmarshalC99RawOut(ws.bData[k], sc, 0, &opts, lv, ws.bProdM[k])
 			lv.batchStarted = true
-			p.finishRawAndDecodeStage(bData[k], newI, initCtx, &opts, sc, lv)
-			if opts.EnableInlineDecode && sc.Stats.HasDecoded && lv.decTrackCur < sc.Stats.NormLen &&
+			p.finishRawAndDecodeStage(ws.bData[k], newI, initCtx, &opts, sc, lv)
+			if opts.EnableInlineDecode && sc.Stats.HasDecoded && !lv.decTrackFused && sc.Stats.NormLen-lv.decTrackCur >= 64 &&
 				sc.decTrack.curMachine == MachineMain && len(sc.decTrack.runners) <= c99RunnerCapacity &&
 				(sc.decTrack.activeDFAMask&^p.cPureDFAMask) == 0 && sc.decTrack.activeSubMask == 0 {
-				decIdx[dCount] = k
-				dCount++
+				ws.trackJobs[tCount] = c99TrackJob{idx: uint8(k), isB64: false}
+				tCount++
+			}
+			if opts.EnableBase64Peek {
+				p.prepareB64Stage(ws.bData[k], &opts, sc, lv)
+				if lv.b64TrackReady && sc.Stats.B64Len > 0 && sc.Stats.B64Len-lv.b64TrackCur >= 64 &&
+					sc.b64Track.curMachine == MachineMain && len(sc.b64Track.runners) <= c99RunnerCapacity &&
+					(sc.b64Track.activeDFAMask&^p.cPureDFAMask) == 0 && sc.b64Track.activeSubMask == 0 {
+					ws.trackJobs[tCount] = c99TrackJob{idx: uint8(k), isB64: true}
+					tCount++
+				}
 			}
 		}
-		if dCount > 0 {
-			p.runC99TrackBatch8Fast(bSc[:bCount], bLV[:bCount], decIdx[:dCount])
+		if tCount > 0 {
+			p.runC99TracksBatchFast(ws.bSc[:bCount], ws.bLV[:bCount], ws.trackJobs[:tCount])
 		}
 		for k := 0; k < bCount; k++ {
-			p.finishDecodedAndB64Stage(bData[k], initCtx, &opts, bSc[k], &bLV[k])
+			p.finishDecodedAndB64Stage(ws.bData[k], initCtx, &opts, ws.bSc[k], &ws.bLV[k])
 		}
+		clear(ws.bData[:bCount])
+		clear(ws.bSc[:bCount])
 		bCount = 0
 	}
 
 	for idx, data := range inputs {
 		sc := scratches[idx]
+		m := modeAt(idx)
 		if len(data) == 0 || len(data) > 0x7fffffff {
-			if _, err := p.scanStream(data, initCtx, opts, sc, modes.at(idx)); err != nil {
+			if _, err := p.scanStream(data, initCtx, opts, sc, m); err != nil {
 				return err
 			}
 			continue
 		}
-		p.prepareScanStream(data, initCtx, &opts, sc, &bLV[bCount], true, modes.at(idx))
+		p.prepareScanStream(data, initCtx, &opts, sc, &ws.bLV[bCount], true, m)
 		if sc.rawTrack.curMachine != MachineMain || (sc.rawTrack.activeDFAMask&^p.cPureDFAMask) != 0 || sc.rawTrack.activeSubMask != 0 {
-			p.finishAndTailScanStream(data, 0, initCtx, &opts, sc, &bLV[bCount])
+			p.finishAndTailScanStream(data, 0, initCtx, &opts, sc, &ws.bLV[bCount])
 			continue
 		}
-		bData[bCount] = data
-		bSc[bCount] = sc
-		bProdM[bCount] = p.marshalC99RawIn(sc, 0, &opts, &bLV[bCount], true)
+		ws.bData[bCount] = data
+		ws.bSc[bCount] = sc
+		ws.bProdM[bCount] = p.marshalC99RawIn(sc, 0, &opts, &ws.bLV[bCount], true)
+		p.prepareFusedDecC99(sc, initCtx, &opts)
 		bCount++
-		if bCount == batchChunk {
-			flushBatch()
+		if bCount == maxArenaRegions {
+			flushArenaChunk()
 		}
 	}
-	flushBatch()
+	flushArenaChunk()
 	return nil
 }
 
@@ -3629,6 +3761,12 @@ func (sc *Scratch) resetStats(bytesTotal int, opts *StreamOptions) {
 	sc.cachedRawEntropy = 0
 	sc.longestASCII = 0
 	st.QueryPlusDecoded = false
+	st.SingleLayerURL = false
+	st.URLDecodedUpper = false
+	if sc.morphemeDirty {
+		sc.Morpheme = MorphemeSummary{}
+		sc.morphemeDirty = false
+	}
 	st.SyntaxWindow = SyntaxWindow{}
 	if sc.statsDirtyMorph {
 		// Keep full-width counts through the callback. On reuse clear
@@ -3714,11 +3852,17 @@ func (sc *Scratch) resetStats(bytesTotal int, opts *StreamOptions) {
 	}
 	if sc.statsDirtySketch {
 		st.RawSketch12 = [12]float32{}
-		st.NormSketch12 = [12]float32{}
-		st.B64Sketch12 = [12]float32{}
 		if !opts.EnableSketch12 {
 			sc.statsDirtySketch = false
 		}
+	}
+	if sc.statsDirtyNormSketch {
+		st.NormSketch12 = [12]float32{}
+		sc.statsDirtyNormSketch = false
+	}
+	if sc.statsDirtyB64Sketch {
+		st.B64Sketch12 = [12]float32{}
+		sc.statsDirtyB64Sketch = false
 	}
 	st.HasFences = false
 	st.ValidUTF8 = true

@@ -42,6 +42,7 @@ type Scratch struct {
 
 	// Streaming state-machine tracks, inline multi-layer decoder, and online statistical accumulators:
 	Stats           StreamStats
+	Morpheme        MorphemeSummary
 	rawTrack        trackRuntime
 	decTrack        derivedTrack
 	b64Track        derivedTrack
@@ -64,21 +65,26 @@ type Scratch struct {
 	b64State        b64Tracker
 	actx            ActionCtx
 	scratchFixed
-	cgo               cgoScratch
-	regionLane        bool
-	hasRawEntropy     bool
-	packedRawKeys     bool
-	preferNormSketch  bool
-	statsDirtyMorph   bool
-	statsDirtyRoles   bool
-	statsDirtyNorm    bool
-	statsDirtySketch  bool
-	bitmapNorm        bool
-	legacyInitDone    bool
-	legacyChainsDirty bool
-	legacyCatsDirty   bool
-	longestASCII      int
-	cachedRawEntropy  float64
+	cgo                  cgoScratch
+	regionLane           bool
+	hasRawEntropy        bool
+	packedRawKeys        bool
+	preferNormSketch     bool
+	statsDirtyMorph      bool
+	statsDirtyRoles      bool
+	statsDirtyNorm       bool
+	statsDirtySketch     bool
+	statsDirtyNormSketch bool
+	statsDirtyB64Sketch  bool
+	morphemeDirty        bool
+	bitmapNorm           bool
+	legacyInitDone       bool
+	legacyChainsDirty    bool
+	legacyCatsDirty      bool
+	decTrackClean        bool
+	decTrackProg         *Program
+	longestASCII         int
+	cachedRawEntropy     float64
 }
 
 // NewScratch allocates a reusable per-goroutine Scratch bound to this Program.

@@ -139,6 +139,12 @@ type Builder struct {
 	modules         []string
 	runePrefixes    bool
 	acLookbehind    bool
+
+	morphWordByStr  map[string]MorphemeVocabID
+	morphVocab      []morphVocabSpec
+	numMorphClasses int
+	morphClassNames []string
+	morphRules      []morphRuleSpec
 }
 
 // NewBuilder creates an empty Ragel-style operator chain compiler builder.

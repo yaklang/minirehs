@@ -408,6 +408,8 @@ typedef struct {
     uint8_t emit[RAGEL_SD_MAX_EMIT];
     uint8_t changed;
     uint8_t in_css_hex;
+    uint8_t orig_upper;
+    uint8_t non_url;
 } sd_step_res;
 
 static RAGEL_SD_NOINLINE sd_step_res sd_decode_special(
@@ -431,6 +433,8 @@ static RAGEL_SD_NOINLINE sd_step_res sd_decode_special(
     res.emit[2] = 0;
     res.changed = 0;
     res.in_css_hex = 0;
+    res.orig_upper = 0;
+    res.non_url = 1;
 
     uint8_t b = src[0];
     int has_last = (prev_len > 0);
@@ -540,6 +544,7 @@ static RAGEL_SD_NOINLINE sd_step_res sd_decode_special(
         res.emit_len = 1;
         res.emit[0] = ' ';
         res.changed = 1;
+        res.non_url = 0;
         return res;
     }
     if (b == '<' && n >= 3 && has_last && sd_is_alpha(last_byte) &&
@@ -667,6 +672,7 @@ static RAGEL_SD_NOINLINE sd_step_res sd_decode_special(
                     }
                 }
             }
+            uint8_t was_nul = (dec == 0);
             if (dec == 0) {
                 cnt->null_bytes++;
                 dec = ' ';
@@ -682,6 +688,8 @@ static RAGEL_SD_NOINLINE sd_step_res sd_decode_special(
             res.emit_len = 1;
             res.emit[0] = sd_lower(dec);
             res.changed = 1;
+            res.non_url = was_nul;
+            res.orig_upper = (uint8_t)((unsigned)(dec - 'A') < 26u);
             return res;
         }
         if ((src[1] == 'u' || src[1] == 'U') && n >= 6) {
@@ -885,6 +893,8 @@ static RAGEL_SD_NOINLINE sd_step_res sd_decode_special(
     res.emit_len = 1;
     res.emit[0] = sd_lower(b);
     res.changed = 0;
+    res.non_url = 0;
+    res.orig_upper = (uint8_t)((unsigned)(b - 'A') < 26u);
     return res;
 }
 
@@ -909,6 +919,7 @@ static inline sd_step_res sd_decode_one_step(
         sd_step_res r = {0};
         r.consumed = r.emit_len = 1;
         r.emit[0] = sd_lower(b);
+        r.orig_upper = (uint8_t)((unsigned)(b - 'A') < 26u);
         return r;
     }
     // Keep this fast path identical to direct first-queue emission.
@@ -919,6 +930,7 @@ static inline sd_step_res sd_decode_one_step(
             r.consumed = 3;
             r.emit_len = r.changed = 1;
             r.emit[0] = sd_lower(decoded);
+            r.orig_upper = (uint8_t)((unsigned)(decoded - 'A') < 26u);
             if (!pass) cnt->url_enc_bytes += 3;
             return r;
         }
@@ -1849,6 +1861,9 @@ void ragel_sd_drain_live(
 }
 
 static void sd_lazy_init_pipeline(ragel_c_sd_state *sd) {
+    sd->url_has_upper = 0;
+    sd->s0_non_url = 0;
+    sd->single_layer_url = 0;
     sd->s0_in_css_hex = 0;
     sd->s0_tag_age = -1;
     sd->s1_css_hex_run = 0;
@@ -1983,8 +1998,10 @@ RAGEL_SD_NOINLINE void ragel_sd_step_raw_byte(
             sd_lazy_init_pipeline(sd);
             sd->forked = 1;
             for (int32_t k = 0; k < i; k++) {
-                uint8_t out_b = sd_lower(raw[k]);
-                if (sd->s0_convert_query_plus && raw[k] == '+') {
+                uint8_t rk = raw[k];
+                sd->url_has_upper |= (uint8_t)((unsigned)(rk - 'A') < 26u);
+                uint8_t out_b = sd_lower(rk);
+                if (sd->s0_convert_query_plus && rk == '+') {
                     sd->used_query_plus = 1;
                     out_b = ' ';
                     sd->s0_changed = 1;
@@ -1994,7 +2011,7 @@ RAGEL_SD_NOINLINE void ragel_sd_step_raw_byte(
                 }
                 sd_q_push(sd->stage_cap, q.q1_data, q.q1_rf, q.q1_rt, &sd->q1_head, &sd->q1_tail, &sd->q1_history, out_b, k, k + 1);
                 sd->q1_may_decode |= ragel_sd_lead[out_b];
-                    sd->s0_tag_age = sd_update_tag_age(sd->s0_tag_age, out_b);
+                sd->s0_tag_age = sd_update_tag_age(sd->s0_tag_age, out_b);
             }
             sd->s0_next_idx = i;
         } else {
@@ -2006,7 +2023,7 @@ RAGEL_SD_NOINLINE void ragel_sd_step_raw_byte(
 
     if (i == sd->s0_next_idx) {
         if (!ragel_sd_lead[b] && sd->q1_tail < sd->stage_cap - 4) {
-            ragel_sd_plain_byte(sd, norm_buf, norm_raw_to, sd_lower(b), i);
+            ragel_sd_plain_byte(sd, norm_buf, norm_raw_to, b, sd_lower(b), i);
             int32_t drain_thr = sd->q1_drain_at;
             if (sd->q1_tail - sd->q1_head >= drain_thr || sd->q1_tail >= sd->stage_cap - 4) {
                 sd_drain_q1(sd, 0, norm_buf, norm_raw_from, norm_raw_to);
@@ -2027,6 +2044,8 @@ RAGEL_SD_NOINLINE void ragel_sd_step_raw_byte(
             sd->s0_in_css_hex, sd->s0_tag_age, &cnt
         );
         sd_store_counters(sd, &cnt);
+        sd->url_has_upper |= res.orig_upper;
+        sd->s0_non_url |= res.non_url;
         if (res.consumed <= 0) res.consumed = 1;
         if (i + res.consumed > sd->dec_limit) res.consumed = sd->dec_limit - i;
         sd->s0_in_css_hex = res.in_css_hex;
@@ -2088,6 +2107,8 @@ void ragel_sd_finish(
     sd->finished = 1;
     if (!sd->forked || !sd->s0_changed) {
         sd->has_decoded = 0;
+        sd->single_layer_url = 0;
+        sd->url_has_upper = 0;
         sd->norm_out = 0;
         sd->nested_layers = 0;
         sd->norm_valid_utf8 = 1;
@@ -2107,4 +2128,12 @@ void ragel_sd_finish(
     if (sd->q2_changed) layers = 2;
     if (sd->q3_changed) layers = 3;
     sd->nested_layers = layers;
+    sd->single_layer_url = (layers == 1 &&
+                            sd->s0_non_url == 0 &&
+                            sd->dec_limit == sd->raw_total &&
+                            sd->norm_out < sd->norm_cap &&
+                            sd->url_enc_bytes > 0 &&
+                            (sd->dec_limit - sd->norm_out) == 2 * (sd->url_enc_bytes / 3) &&
+                            (sd->norm_byte_mask[0] & (UINT64_C(1) << '%')) == 0) ? 1 : 0;
+    sd->url_has_upper &= sd->single_layer_url;
 }

@@ -51,7 +51,7 @@ func (p *Program) compileRawFlags() *[256]uint64 {
 		for i := range group {
 			b := &group[i]
 			if (len(b.actions) != 0 && !b.flagTest) || len(b.slots) != 0 ||
-				b.gOp != gateNone || b.captureEnd != 0 || b.primaryCat != 0 ||
+				b.gOp != gateNone || b.captureEnd != 0 || b.restartDFA != 0 || b.primaryCat != 0 ||
 				b.entryStart != b.entryEnd || b.advanceStart != b.advanceEnd {
 				return nil
 			}

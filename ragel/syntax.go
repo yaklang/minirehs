@@ -85,6 +85,10 @@ type SyntaxOptions struct {
 	// offset requires Languages and FieldAlternatives and must precede
 	// MaxBytes. Zero disables the observer. See SuffixView.
 	SuffixStart int
+	// LocalField restricts this region's syntax and reducer to the declared
+	// field view with deferred span tokenization (like SetLocalFieldTokenPlan),
+	// even when another region in the same RegionScanner batch uses full tracks.
+	LocalField bool
 }
 
 const (
