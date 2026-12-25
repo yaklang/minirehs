@@ -28,7 +28,7 @@ type RegionVisitor func(index int, data []byte, sc *Scratch)
 // be a subslice of a larger message. Flags, decoder state and EOF are local
 // to each region, never propagated across boundaries. Use one scanner per
 // goroutine. A scanner must not be copied after first use.
-const maxArenaRegions = 64
+const maxArenaRegions = 24
 
 type regionArena struct {
 	pending int

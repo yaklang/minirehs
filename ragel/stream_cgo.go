@@ -2023,7 +2023,7 @@ func (p *Program) runC99ArenaFast(bData [][]byte, bSc []*Scratch, bLV []scanLoop
 		p.runC99Batch8Fast(bData, bSc, bLV, nil, opts)
 		return
 	}
-	const maxC99ArenaBatchBytes = 2048
+	const maxC99ArenaBatchBytes = 4096
 	for off := 0; off < len(bData); {
 		end := off + 1
 		chunkBytes := len(bData[off])
@@ -2310,7 +2310,7 @@ func (p *Program) runC99TracksBatchFast(bSc []*Scratch, bLV []scanLoopVars, jobs
 		}
 	}
 
-	const maxC99TrackBatchBytes = 2048
+	const maxC99TrackBatchBytes = 32768
 	subCnt := 0
 	subBytes := 0
 	var usedMask uint64
