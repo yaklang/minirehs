@@ -2631,6 +2631,7 @@ type scanLoopVars struct {
 	decSketchReady bool
 	b64TrackReady  bool
 	collectMorph   bool
+	c99WitnessDone bool
 	needQB         bool
 	useC99         bool
 	enableMorpheme bool
@@ -3617,7 +3618,16 @@ type arenaExecWorkspace struct {
 	bSc       [maxArenaRegions]*Scratch
 	bLV       [maxArenaRegions]scanLoopVars
 	bProdM    [maxArenaRegions]c99AutoMasks
+	bCert     [maxArenaRegions]bool
 	trackJobs [2 * maxArenaRegions]c99TrackJob
+	zsGo      *zeroSigGoScratch
+}
+
+func (ws *arenaExecWorkspace) ensureZeroSigGo() *zeroSigGoScratch {
+	if ws.zsGo == nil {
+		ws.zsGo = new(zeroSigGoScratch)
+	}
+	return ws.zsGo
 }
 
 // Only RegionScanner (up to eight inputs at a time) specifies a mask.
@@ -3676,8 +3686,20 @@ func (p *Program) scanStreamArenaWS(inputs [][]byte, initCtx ContextFlag, opts S
 		arenaMin = c99MinBytes
 	}
 	if p == nil || len(p.machines) == 0 || !p.hasC99Fast() || p.rawACMachine(opts) || totalBytes < arenaMin {
+		var zsGo *zeroSigGoScratch
+		if opts.EnableZeroSignalFast && p != nil && len(p.machines) > 0 {
+			if ws != nil {
+				zsGo = ws.ensureZeroSigGo()
+			} else {
+				zsGo = new(zeroSigGoScratch)
+			}
+		}
 		for k, data := range inputs {
-			if _, err := p.scanStream(data, initCtx, opts, scratches[k], modeAt(k)); err != nil {
+			m := modeAt(k)
+			if zsGo != nil && (m&regionTryZeroSignal) != 0 && p.tryZeroSignalFastGo(data, initCtx, &opts, scratches[k], m, zsGo) {
+				continue
+			}
+			if _, err := p.scanStream(data, initCtx, opts, scratches[k], m); err != nil {
 				return err
 			}
 		}
@@ -3687,7 +3709,7 @@ func (p *Program) scanStreamArenaWS(inputs [][]byte, initCtx ContextFlag, opts S
 	if ws == nil {
 		ws = new(arenaExecWorkspace)
 	}
-	var bCount int
+	var bCount, bBytes int
 	flushArenaChunk := func() {
 		if bCount == 0 {
 			return
@@ -3696,6 +3718,11 @@ func (p *Program) scanStreamArenaWS(inputs [][]byte, initCtx ContextFlag, opts S
 		tCount := 0
 		for k := 0; k < bCount; k++ {
 			sc := ws.bSc[k]
+			if p.tryUnmarshalC99ZeroSig(sc, initCtx, &opts) {
+				ws.bCert[k] = true
+				continue
+			}
+			ws.bCert[k] = false
 			lv := &ws.bLV[k]
 			newI := p.unmarshalC99RawOut(ws.bData[k], sc, 0, &opts, lv, ws.bProdM[k])
 			lv.batchStarted = true
@@ -3720,11 +3747,15 @@ func (p *Program) scanStreamArenaWS(inputs [][]byte, initCtx ContextFlag, opts S
 			p.runC99TracksBatchFast(ws.bSc[:bCount], ws.bLV[:bCount], ws.trackJobs[:tCount])
 		}
 		for k := 0; k < bCount; k++ {
+			if ws.bCert[k] {
+				continue
+			}
 			p.finishDecodedAndB64Stage(ws.bData[k], initCtx, &opts, ws.bSc[k], &ws.bLV[k])
 		}
 		clear(ws.bData[:bCount])
 		clear(ws.bSc[:bCount])
 		bCount = 0
+		bBytes = 0
 	}
 
 	for idx, data := range inputs {
@@ -3736,6 +3767,9 @@ func (p *Program) scanStreamArenaWS(inputs [][]byte, initCtx ContextFlag, opts S
 			}
 			continue
 		}
+		if bCount > 0 && (bBytes+len(data) > 3072 || bCount == 8) {
+			flushArenaChunk()
+		}
 		p.prepareScanStream(data, initCtx, &opts, sc, &ws.bLV[bCount], true, m)
 		if sc.rawTrack.curMachine != MachineMain || (sc.rawTrack.activeDFAMask&^p.cPureDFAMask) != 0 || sc.rawTrack.activeSubMask != 0 {
 			p.finishAndTailScanStream(data, 0, initCtx, &opts, sc, &ws.bLV[bCount])
@@ -3744,9 +3778,11 @@ func (p *Program) scanStreamArenaWS(inputs [][]byte, initCtx ContextFlag, opts S
 		ws.bData[bCount] = data
 		ws.bSc[bCount] = sc
 		ws.bProdM[bCount] = p.marshalC99RawIn(sc, 0, &opts, &ws.bLV[bCount], true)
+		p.armC99ZeroSigLane(sc, &opts, m)
 		p.prepareFusedDecC99(sc, initCtx, &opts)
+		bBytes += len(data)
 		bCount++
-		if bCount == maxArenaRegions {
+		if bCount == 8 || bBytes >= 3072 {
 			flushArenaChunk()
 		}
 	}
@@ -3757,6 +3793,10 @@ func (p *Program) scanStreamArenaWS(inputs [][]byte, initCtx ContextFlag, opts S
 func (sc *Scratch) resetStats(bytesTotal int, opts *StreamOptions) {
 	st := &sc.Stats
 	st.BytesTotal = bytesTotal
+	st.ZeroSignalCertified = false
+	st.BehaviorWitness = 0
+	sc.witnessReady = false
+	sc.cgoWitnessValid = false
 	sc.hasRawEntropy = false
 	sc.cachedRawEntropy = 0
 	sc.longestASCII = 0
@@ -3864,6 +3904,10 @@ func (sc *Scratch) resetStats(bytesTotal int, opts *StreamOptions) {
 		st.B64Sketch12 = [12]float32{}
 		sc.statsDirtyB64Sketch = false
 	}
+	st.ZeroSignalCertified = false
+	st.BehaviorWitness = 0
+	sc.witnessReady = false
+	sc.cgoWitnessValid = false
 	st.HasFences = false
 	st.ValidUTF8 = true
 	st.NormValidUTF8 = true

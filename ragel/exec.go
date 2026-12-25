@@ -77,6 +77,10 @@ type Scratch struct {
 	statsDirtyNormSketch bool
 	statsDirtyB64Sketch  bool
 	morphemeDirty        bool
+	witnessReady         bool
+	cgoWitnessValid      bool
+	cgoWitnessVal        uint32
+	cgoWitnessNormLen    int32
 	bitmapNorm           bool
 	legacyInitDone       bool
 	legacyChainsDirty    bool

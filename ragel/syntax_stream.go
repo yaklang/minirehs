@@ -1,5 +1,7 @@
 package ragel
 
+import "unsafe"
+
 // SetSyntax enables optional structural summaries on streaming scans. It
 // does not change the compiled program, lane ordering or lexical results.
 // A zero configuration disables observation. Storage is local to this
@@ -172,6 +174,13 @@ func (s *RegionScanner) SetSyntax(opts SyntaxOptions, selector func(int) bool) e
 					sc.configureSyntax(o, nil)
 				}
 			}
+			if s.arena != nil {
+				for i := len(s.lanes); i < len(s.arena.lanes); i++ {
+					if sc := s.arena.lanes[i]; sc != nil {
+						sc.configureSyntax(o, nil)
+					}
+				}
+			}
 		}
 		s.syntax = regionSyntax{}
 		return nil
@@ -238,14 +247,18 @@ func (s *RegionScanner) SetLocalFieldTokenPlan(plan func(index int) (SyntaxOptio
 }
 
 func (s *RegionScanner) selectSyntax(lanes []*Scratch) error {
+	return s.selectSyntaxItems(lanes, s.ids[:len(lanes)], s.data[:len(lanes)])
+}
+
+func (s *RegionScanner) selectSyntaxItems(lanes []*Scratch, ids []int, data [][]byte) error {
 	for i, sc := range lanes {
 		o := s.syntax.opts
 		var reduce TokenReducer
 		if s.syntax.plan != nil || s.syntax.tokenPlan != nil {
 			if s.syntax.tokenPlan != nil {
-				o, reduce = s.syntax.tokenPlan(s.ids[i])
+				o, reduce = s.syntax.tokenPlan(ids[i])
 			} else {
-				o = s.syntax.plan(s.ids[i])
+				o = s.syntax.plan(ids[i])
 			}
 			var err error
 			o, err = o.limits()
@@ -255,22 +268,25 @@ func (s *RegionScanner) selectSyntax(lanes []*Scratch) error {
 			if (s.syntax.fieldOnly || o.LocalField) && (o.IncludeBase64 || o.FieldAlternatives != 0) {
 				return errSyntaxLimits
 			}
-		} else if selectRegion := s.syntax.selectRegion; selectRegion != nil && !selectRegion(s.ids[i]) {
+		} else if selectRegion := s.syntax.selectRegion; selectRegion != nil && !selectRegion(ids[i]) {
 			o.Languages = 0
 		}
 		fieldOnly := s.syntax.fieldOnly || o.LocalField
+		localTok := (s.syntax.localTokens || o.LocalField) && reduce != nil && o.Languages != 0 &&
+			!o.FieldProfile && len(data[i]) <= maxLocalFieldBytes
 		if o.Languages == 0 {
 			if sc.rawTrack.grammar == nil || sc.rawTrack.grammar.opts.Languages == 0 {
 				continue
 			}
-		} else if st := sc.rawTrack.grammar; st != nil && st.opts == o && st.fieldOnly == fieldOnly && reduce == nil && st.reduce == nil {
+		} else if st := sc.rawTrack.grammar; st != nil && st.opts == o && st.fieldOnly == fieldOnly &&
+			*(*uintptr)(unsafe.Pointer(&reduce)) == *(*uintptr)(unsafe.Pointer(&st.reduce)) {
+			sc.rawTrack.localTokens = localTok
 			continue
 		}
 		sc.configurePlan(o, reduce, fieldOnly)
 		// Keep the synchronous lexer for large fields and observers that
 		// need the profile queue. This choice belongs to this input only.
-		sc.rawTrack.localTokens = (s.syntax.localTokens || o.LocalField) && reduce != nil && o.Languages != 0 &&
-			!o.FieldProfile && len(s.data[i]) <= maxLocalFieldBytes
+		sc.rawTrack.localTokens = localTok
 	}
 	return nil
 }

@@ -36,6 +36,7 @@ type regionArena struct {
 	data    [maxArenaRegions][]byte
 	ids     [maxArenaRegions]int
 	lanes   [maxArenaRegions]*Scratch
+	ordered [maxArenaRegions]*Scratch
 }
 
 type RegionScanner struct {
@@ -47,6 +48,7 @@ type RegionScanner struct {
 	stats    RegionStats
 	pending  int
 	decoding regionModes
+	curMode  regionMode
 	data     [8][]byte
 	ids      [8]int
 	lanes    [8]*Scratch
@@ -77,6 +79,7 @@ const (
 
 	regionDecodeModeMask regionMode = 3
 	regionNoMorpheme     regionMode = 1 << 2
+	regionTryZeroSignal  regionMode = 1 << 3
 )
 
 func (m regionModes) at(i int) regionMode { return regionMode(m >> (4 * i) & 15) }
@@ -110,12 +113,12 @@ func (s *RegionScanner) Begin(ctx ContextFlag, opts StreamOptions, limits Region
 	return nil
 }
 
-// EnableArena coalesces up to 64 independent regions per Flush into a single
-// whole-request Arena scan (at most 1 CGO call per 64 regions), while
+// EnableArena coalesces up to 24 independent regions per Flush into a single
+// whole-request Arena scan (at most 1 CGO call per 24 regions), while
 // preserving logical 8-lane batch accounting in RegionStats.Batches.
-// Call immediately after Begin; incompatible with region sharing or syntax plans.
+// Call immediately after Begin; incompatible with region sharing.
 func (s *RegionScanner) EnableArena() bool {
-	if s.visit == nil || s.stats.Seen != 0 || s.shared.enabled || s.syntax.active() {
+	if s.visit == nil || s.stats.Seen != 0 || s.shared.enabled {
 		return false
 	}
 	if s.arena == nil {
@@ -124,6 +127,19 @@ func (s *RegionScanner) EnableArena() bool {
 	s.arena.pending = 0
 	s.arenaOn = true
 	return true
+}
+
+// MaterializeCurrent upgrades a Stage-0 ZeroSignalCertified scratch lane into a
+// full multi-track ScanStream result during a RegionVisitor callback, preserving
+// the current region's decoding mode and StreamOptions without altering stats.
+func (s *RegionScanner) MaterializeCurrent(data []byte, sc *Scratch) error {
+	if s == nil || s.program == nil || sc == nil || !sc.Stats.ZeroSignalCertified {
+		return nil
+	}
+	fullOpts := s.opts
+	fullOpts.EnableZeroSignalFast = false
+	_, err := s.program.scanStream(data, s.ctx, fullOpts, sc, s.curMode)
+	return err
 }
 
 // Push submits a complete region with a caller-defined identifier. Keep data
@@ -135,10 +151,20 @@ func (s *RegionScanner) Push(index int, data []byte) (bool, error) {
 	return s.push(index, data, regionAuto)
 }
 
+// PushZeroSignal is Push with Stage-0 ZeroSignalCertified pre-scan enabled on this region.
+func (s *RegionScanner) PushZeroSignal(index int, data []byte) (bool, error) {
+	return s.push(index, data, regionAuto|regionTryZeroSignal)
+}
+
 // PushNoMorpheme is Push with per-region MorphemeSummary tokenization suppressed
 // even when StreamOptions.EnableMorpheme is active on the batch.
 func (s *RegionScanner) PushNoMorpheme(index int, data []byte) (bool, error) {
 	return s.push(index, data, regionAuto|regionNoMorpheme)
+}
+
+// PushNoMorphemeZeroSignal combines PushNoMorpheme with Stage-0 ZeroSignalCertified pre-scan.
+func (s *RegionScanner) PushNoMorphemeZeroSignal(index int, data []byte) (bool, error) {
+	return s.push(index, data, regionAuto|regionNoMorpheme|regionTryZeroSignal)
 }
 
 // PushLiteralPlus is Push for a region whose '+' characters are data.
@@ -149,10 +175,25 @@ func (s *RegionScanner) PushLiteralPlus(index int, data []byte) (bool, error) {
 	return s.push(index, data, regionLiteralPlus)
 }
 
+// PushLiteralPlusZeroSignal combines PushLiteralPlus with Stage-0 ZeroSignalCertified pre-scan.
+func (s *RegionScanner) PushLiteralPlusZeroSignal(index int, data []byte) (bool, error) {
+	return s.push(index, data, regionLiteralPlus|regionTryZeroSignal)
+}
+
 // PushLiteralPlusNoMorpheme is PushLiteralPlus with per-region MorphemeSummary
 // tokenization suppressed even when StreamOptions.EnableMorpheme is active.
 func (s *RegionScanner) PushLiteralPlusNoMorpheme(index int, data []byte) (bool, error) {
 	return s.push(index, data, regionLiteralPlus|regionNoMorpheme)
+}
+
+// PushLiteralPlusNoMorphemeZeroSignal combines PushLiteralPlusNoMorpheme with Stage-0 ZeroSignalCertified pre-scan.
+func (s *RegionScanner) PushLiteralPlusNoMorphemeZeroSignal(index int, data []byte) (bool, error) {
+	return s.push(index, data, regionLiteralPlus|regionNoMorpheme|regionTryZeroSignal)
+}
+
+// PushJSONStringZeroSignal combines PushJSONString with Stage-0 ZeroSignalCertified pre-scan.
+func (s *RegionScanner) PushJSONStringZeroSignal(index int, data []byte) (bool, error) {
+	return s.push(index, data, regionJSONString|regionTryZeroSignal)
 }
 
 // PushJSONString submits the original contents of a framed JSON string,
@@ -261,8 +302,10 @@ func (s *RegionScanner) Flush() error {
 		return err
 	}
 	s.stats.Batches++
+	modes := s.decoding
 	for i := 0; i < n; i++ {
 		sc := lanes[i]
+		s.curMode = modes.at(i)
 		s.visit(s.ids[i], s.data[i], sc)
 		// The last streaming action may otherwise pin the entire message.
 		sc.actx.raw, sc.actx.trackBuf = nil, nil
@@ -280,6 +323,7 @@ func (s *RegionScanner) flushArena() error {
 	if n == 0 {
 		return nil
 	}
+	needPrimary := min(n, len(s.lanes))
 	for i := 0; i < n; i++ {
 		if i < len(s.lanes) {
 			if s.lanes[i] == nil {
@@ -301,6 +345,31 @@ func (s *RegionScanner) flushArena() error {
 		}
 	}
 	lanes := a.lanes[:n]
+	if s.opts.EnableInlineDecode && n > 1 && (s.opts.MaxDecodeBytes <= 0 || s.opts.MaxDecodeBytes > regionDecodeMin) {
+		for i, data := range a.data[:n] {
+			if len(data) > regionDecodeMin {
+				for k := needPrimary; k < len(s.lanes); k++ {
+					if s.lanes[k] == nil {
+						sc, err := s.program.newScratch(true)
+						if err != nil {
+							s.abort()
+							return err
+						}
+						s.lanes[k] = sc
+					}
+				}
+				s.placeLongLanesArena(a, i, n)
+				lanes = a.ordered[:n]
+				break
+			}
+		}
+	}
+	if s.syntax.active() {
+		if err := s.selectSyntaxItems(lanes, a.ids[:n], a.data[:n]); err != nil {
+			s.abort()
+			return err
+		}
+	}
 	if err := s.program.scanStreamArenaWS(a.data[:n], s.ctx, s.opts, lanes, a.modes[:n], s.ensureExecWS()); err != nil {
 		s.abort()
 		return err
@@ -308,13 +377,63 @@ func (s *RegionScanner) flushArena() error {
 	s.stats.Batches += (n + len(s.data) - 1) / len(s.data)
 	for i := 0; i < n; i++ {
 		sc := lanes[i]
+		s.curMode = a.modes[i]
 		s.visit(a.ids[i], a.data[i], sc)
 		sc.actx.raw, sc.actx.trackBuf = nil, nil
 		s.stats.Scanned++
 	}
+	clear(a.ordered[:n])
 	clear(a.data[:n])
 	a.pending = 0
 	return nil
+}
+
+// placeLongLanesArena assigns up to eight >regionDecodeMin inputs in an arena
+// batch to primary s.lanes[0..7] (sorted descending by length) so secondary
+// arena scratches a.lanes[8..23] stay compact and never grow large decode buffers.
+func (s *RegionScanner) placeLongLanesArena(a *regionArena, first, n int) {
+	clear(a.ordered[:n])
+	var topIdx [8]int
+	topN := 0
+	for i := first; i < n; i++ {
+		size := len(a.data[i])
+		if size <= regionDecodeMin {
+			continue
+		}
+		if topN < len(topIdx) {
+			j := topN
+			for j > 0 && len(a.data[topIdx[j-1]]) < size {
+				topIdx[j] = topIdx[j-1]
+				j--
+			}
+			topIdx[j] = i
+			topN++
+		} else if size > len(a.data[topIdx[len(topIdx)-1]]) {
+			j := len(topIdx) - 1
+			for j > 0 && len(a.data[topIdx[j-1]]) < size {
+				topIdx[j] = topIdx[j-1]
+				j--
+			}
+			topIdx[j] = i
+		}
+	}
+	for lane := 0; lane < topN; lane++ {
+		a.ordered[topIdx[lane]] = s.lanes[lane]
+	}
+	nextPrimary := topN
+	nextSecondary := len(s.lanes)
+	for i := 0; i < n; i++ {
+		if a.ordered[i] != nil {
+			continue
+		}
+		if nextPrimary < len(s.lanes) && s.lanes[nextPrimary] != nil {
+			a.ordered[i] = s.lanes[nextPrimary]
+			nextPrimary++
+		} else {
+			a.ordered[i] = a.lanes[nextSecondary]
+			nextSecondary++
+		}
+	}
 }
 
 // Place the longest input in lane zero, the next largest in lane one,
