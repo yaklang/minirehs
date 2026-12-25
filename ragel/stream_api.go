@@ -1271,6 +1271,9 @@ type StreamOptions struct {
 	// LazyMorpheme defers EnableMorpheme collection during ScanStream / ScanStreamBatch
 	// until Program.EnsureMorpheme(sc, raw) is explicitly requested on that lane.
 	LazyMorpheme bool
+	// MinC99Bytes optionally raises the minimum input / arena byte floor required
+	// before crossing CGO into the C99 kernel (0 uses package default).
+	MinC99Bytes int
 }
 
 // StreamStats holds zero-allocation morphology, lexical balance, UTF-8 validity,
@@ -1929,7 +1932,7 @@ func (sc *Scratch) TrackHasAnyFlag(tr TrackKind, mask *[FlagWords]uint64) bool {
 		return false
 	}
 	t := sc.trackPtr(tr)
-	if t == nil {
+	if t == nil || (t.initialized && t.dirtyFlagWords == 0) {
 		return false
 	}
 	for j, bits := range mask {
@@ -2175,6 +2178,32 @@ func (sc *Scratch) TrackActiveChainWords(tr TrackKind) [DirtyChainWords]uint64 {
 		return [DirtyChainWords]uint64{^uint64(0), ^uint64(0), ^uint64(0), ^uint64(0)}
 	}
 	return t.dirtyChainMask
+}
+
+func (t *trackRuntime) hasAnyDirtyEffect() bool {
+	if len(t.chainHits) > DirtyChainWords*64 {
+		return true
+	}
+	return (t.dirtyChainMask[0]|t.dirtyChainMask[1]|t.dirtyChainMask[2]|t.dirtyChainMask[3]|
+		uint64(t.dirtyFlagWords)|
+		t.dirtySlotMask[0]|t.dirtySlotMask[1]|
+		t.dirtyRegMask[0]|t.dirtyRegMask[1]) != 0
+}
+
+// ZeroTrackEffects reports in O(1) whether TrackRaw, any active TrackDecoded,
+// and any active TrackBase64 completed with zero chain progressions/hits,
+// zero flags, zero nonzero slots, and zero nonzero registers.
+func (sc *Scratch) ZeroTrackEffects() bool {
+	if sc == nil || sc.rawTrack.hasAnyDirtyEffect() {
+		return false
+	}
+	if sc.Stats.HasDecoded && sc.decTrack.trackRuntime != nil && sc.decTrack.hasAnyDirtyEffect() {
+		return false
+	}
+	if sc.Stats.B64Len > 0 && sc.b64Track.trackRuntime != nil && sc.b64Track.hasAnyDirtyEffect() {
+		return false
+	}
+	return true
 }
 
 // utf8CheckRuneLen keeps unused-import quiet if needed; incremental UTF-8 uses Bjoern Hoehrmann's DFA in stream_decode.go.

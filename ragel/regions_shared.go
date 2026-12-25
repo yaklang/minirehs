@@ -22,7 +22,7 @@ func (s *RegionScanner) ReuseEqualRegions() bool {
 // still runs for every index in order. A batch with any selected grammar
 // uses independent lanes and invalidates earlier shared results.
 func (s *RegionScanner) ReuseUnobservedRegions() bool {
-	if s.visit == nil || s.stats.Seen != 0 {
+	if s.visit == nil || s.stats.Seen != 0 || s.arenaOn {
 		return false
 	}
 	s.shared.enabled = true
@@ -63,7 +63,7 @@ func (s *RegionScanner) scanShared(out []*Scratch) error {
 			} else {
 				m.misses = 0
 			}
-			return s.program.scanStreamBatch(data, s.ctx, s.opts, out, s.decoding)
+			return s.program.scanStreamBatchWS(data, s.ctx, s.opts, out, s.decoding, s.ensureExecWS())
 		}
 	}
 
@@ -127,5 +127,5 @@ func (s *RegionScanner) scanShared(out []*Scratch) error {
 	if n == 0 {
 		return nil
 	}
-	return s.program.scanStreamBatch(inputs[:n], s.ctx, s.opts, lanes[:n], modes)
+	return s.program.scanStreamBatchWS(inputs[:n], s.ctx, s.opts, lanes[:n], modes, s.ensureExecWS())
 }

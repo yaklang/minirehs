@@ -36,6 +36,9 @@ func (p *Program) runC99TrackFast(_ []byte, cur, _ int, _ *Scratch, _ *trackRunt
 	return cur, false
 }
 
+func (p *Program) runC99ArenaFast(_ [][]byte, _ []*Scratch, _ []scanLoopVars, _ *StreamOptions) {
+}
+
 func (p *Program) runC99Batch8Fast(_ [][]byte, _ []*Scratch, _ []scanLoopVars, _ []c99AutoMasks, _ *StreamOptions) {
 }
 

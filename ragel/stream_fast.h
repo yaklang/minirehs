@@ -977,24 +977,34 @@ void ragel_scan_raw_batch8_fast(
     const uint8_t *d7, ragel_c_cgo_scratch *cgo7, ragel_c_track_fixed *tf7, ragel_c_scratch_fixed *sf7, int64_t *r7, int32_t *ca7, uint8_t *nb7, int32_t *ns7, ragel_c_track_fixed *dtf7, int32_t *dca7
 );
 
-typedef struct {
-    const uint8_t         *data;
-    ragel_c_cgo_scratch   *cgo;
-    ragel_c_track_fixed   *tf;
-    ragel_c_scratch_fixed *sf;
-    int64_t               *roles48;
-    int32_t               *ca;
-    uint8_t               *nb;
-    int32_t               *ns;
-    ragel_c_track_fixed   *dtf;
-    int32_t               *dca;
-} ragel_c_batch_item;
-
-void ragel_scan_raw_batch_items(
+void ragel_scan_raw_arena24_fast(
     const ragel_c_prog *prog,
     const uint8_t *role_lut,
-    const ragel_c_batch_item *items,
-    int32_t count
+    int32_t count,
+    const uint8_t *d0,  ragel_c_cgo_scratch *cgo0,  ragel_c_track_fixed *tf0,  ragel_c_scratch_fixed *sf0,  int64_t *r0,  int32_t *ca0,  uint8_t *nb0,  int32_t *ns0,  ragel_c_track_fixed *dtf0,  int32_t *dca0,
+    const uint8_t *d1,  ragel_c_cgo_scratch *cgo1,  ragel_c_track_fixed *tf1,  ragel_c_scratch_fixed *sf1,  int64_t *r1,  int32_t *ca1,  uint8_t *nb1,  int32_t *ns1,  ragel_c_track_fixed *dtf1,  int32_t *dca1,
+    const uint8_t *d2,  ragel_c_cgo_scratch *cgo2,  ragel_c_track_fixed *tf2,  ragel_c_scratch_fixed *sf2,  int64_t *r2,  int32_t *ca2,  uint8_t *nb2,  int32_t *ns2,  ragel_c_track_fixed *dtf2,  int32_t *dca2,
+    const uint8_t *d3,  ragel_c_cgo_scratch *cgo3,  ragel_c_track_fixed *tf3,  ragel_c_scratch_fixed *sf3,  int64_t *r3,  int32_t *ca3,  uint8_t *nb3,  int32_t *ns3,  ragel_c_track_fixed *dtf3,  int32_t *dca3,
+    const uint8_t *d4,  ragel_c_cgo_scratch *cgo4,  ragel_c_track_fixed *tf4,  ragel_c_scratch_fixed *sf4,  int64_t *r4,  int32_t *ca4,  uint8_t *nb4,  int32_t *ns4,  ragel_c_track_fixed *dtf4,  int32_t *dca4,
+    const uint8_t *d5,  ragel_c_cgo_scratch *cgo5,  ragel_c_track_fixed *tf5,  ragel_c_scratch_fixed *sf5,  int64_t *r5,  int32_t *ca5,  uint8_t *nb5,  int32_t *ns5,  ragel_c_track_fixed *dtf5,  int32_t *dca5,
+    const uint8_t *d6,  ragel_c_cgo_scratch *cgo6,  ragel_c_track_fixed *tf6,  ragel_c_scratch_fixed *sf6,  int64_t *r6,  int32_t *ca6,  uint8_t *nb6,  int32_t *ns6,  ragel_c_track_fixed *dtf6,  int32_t *dca6,
+    const uint8_t *d7,  ragel_c_cgo_scratch *cgo7,  ragel_c_track_fixed *tf7,  ragel_c_scratch_fixed *sf7,  int64_t *r7,  int32_t *ca7,  uint8_t *nb7,  int32_t *ns7,  ragel_c_track_fixed *dtf7,  int32_t *dca7,
+    const uint8_t *d8,  ragel_c_cgo_scratch *cgo8,  ragel_c_track_fixed *tf8,  ragel_c_scratch_fixed *sf8,  int64_t *r8,  int32_t *ca8,  uint8_t *nb8,  int32_t *ns8,  ragel_c_track_fixed *dtf8,  int32_t *dca8,
+    const uint8_t *d9,  ragel_c_cgo_scratch *cgo9,  ragel_c_track_fixed *tf9,  ragel_c_scratch_fixed *sf9,  int64_t *r9,  int32_t *ca9,  uint8_t *nb9,  int32_t *ns9,  ragel_c_track_fixed *dtf9,  int32_t *dca9,
+    const uint8_t *d10, ragel_c_cgo_scratch *cgo10, ragel_c_track_fixed *tf10, ragel_c_scratch_fixed *sf10, int64_t *r10, int32_t *ca10, uint8_t *nb10, int32_t *ns10, ragel_c_track_fixed *dtf10, int32_t *dca10,
+    const uint8_t *d11, ragel_c_cgo_scratch *cgo11, ragel_c_track_fixed *tf11, ragel_c_scratch_fixed *sf11, int64_t *r11, int32_t *ca11, uint8_t *nb11, int32_t *ns11, ragel_c_track_fixed *dtf11, int32_t *dca11,
+    const uint8_t *d12, ragel_c_cgo_scratch *cgo12, ragel_c_track_fixed *tf12, ragel_c_scratch_fixed *sf12, int64_t *r12, int32_t *ca12, uint8_t *nb12, int32_t *ns12, ragel_c_track_fixed *dtf12, int32_t *dca12,
+    const uint8_t *d13, ragel_c_cgo_scratch *cgo13, ragel_c_track_fixed *tf13, ragel_c_scratch_fixed *sf13, int64_t *r13, int32_t *ca13, uint8_t *nb13, int32_t *ns13, ragel_c_track_fixed *dtf13, int32_t *dca13,
+    const uint8_t *d14, ragel_c_cgo_scratch *cgo14, ragel_c_track_fixed *tf14, ragel_c_scratch_fixed *sf14, int64_t *r14, int32_t *ca14, uint8_t *nb14, int32_t *ns14, ragel_c_track_fixed *dtf14, int32_t *dca14,
+    const uint8_t *d15, ragel_c_cgo_scratch *cgo15, ragel_c_track_fixed *tf15, ragel_c_scratch_fixed *sf15, int64_t *r15, int32_t *ca15, uint8_t *nb15, int32_t *ns15, ragel_c_track_fixed *dtf15, int32_t *dca15,
+    const uint8_t *d16, ragel_c_cgo_scratch *cgo16, ragel_c_track_fixed *tf16, ragel_c_scratch_fixed *sf16, int64_t *r16, int32_t *ca16, uint8_t *nb16, int32_t *ns16, ragel_c_track_fixed *dtf16, int32_t *dca16,
+    const uint8_t *d17, ragel_c_cgo_scratch *cgo17, ragel_c_track_fixed *tf17, ragel_c_scratch_fixed *sf17, int64_t *r17, int32_t *ca17, uint8_t *nb17, int32_t *ns17, ragel_c_track_fixed *dtf17, int32_t *dca17,
+    const uint8_t *d18, ragel_c_cgo_scratch *cgo18, ragel_c_track_fixed *tf18, ragel_c_scratch_fixed *sf18, int64_t *r18, int32_t *ca18, uint8_t *nb18, int32_t *ns18, ragel_c_track_fixed *dtf18, int32_t *dca18,
+    const uint8_t *d19, ragel_c_cgo_scratch *cgo19, ragel_c_track_fixed *tf19, ragel_c_scratch_fixed *sf19, int64_t *r19, int32_t *ca19, uint8_t *nb19, int32_t *ns19, ragel_c_track_fixed *dtf19, int32_t *dca19,
+    const uint8_t *d20, ragel_c_cgo_scratch *cgo20, ragel_c_track_fixed *tf20, ragel_c_scratch_fixed *sf20, int64_t *r20, int32_t *ca20, uint8_t *nb20, int32_t *ns20, ragel_c_track_fixed *dtf20, int32_t *dca20,
+    const uint8_t *d21, ragel_c_cgo_scratch *cgo21, ragel_c_track_fixed *tf21, ragel_c_scratch_fixed *sf21, int64_t *r21, int32_t *ca21, uint8_t *nb21, int32_t *ns21, ragel_c_track_fixed *dtf21, int32_t *dca21,
+    const uint8_t *d22, ragel_c_cgo_scratch *cgo22, ragel_c_track_fixed *tf22, ragel_c_scratch_fixed *sf22, int64_t *r22, int32_t *ca22, uint8_t *nb22, int32_t *ns22, ragel_c_track_fixed *dtf22, int32_t *dca22,
+    const uint8_t *d23, ragel_c_cgo_scratch *cgo23, ragel_c_track_fixed *tf23, ragel_c_scratch_fixed *sf23, int64_t *r23, int32_t *ca23, uint8_t *nb23, int32_t *ns23, ragel_c_track_fixed *dtf23, int32_t *dca23
 );
 
 void ragel_ensure_morpheme_fast(

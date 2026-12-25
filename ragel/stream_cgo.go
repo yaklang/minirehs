@@ -1950,6 +1950,69 @@ func (p *Program) runC99RawFast(data []byte, i int, opts *StreamOptions, sc *Scr
 	return p.unmarshalC99RawOut(data, sc, i, opts, lv, preProdMask)
 }
 
+func (p *Program) runC99ArenaFast(bData [][]byte, bSc []*Scratch, bLV []scanLoopVars, opts *StreamOptions) {
+	for off := 0; off < len(bData); off += 24 {
+		end := min(len(bData), off+24)
+		subData, subSc, subLV := bData[off:end], bSc[off:end], bLV[off:end]
+		cnt := len(subData)
+		if cnt <= 8 {
+			p.runC99Batch8Fast(subData, subSc, subLV, nil, opts)
+			continue
+		}
+		var rolePtr *C.uint8_t
+		hasRoles := opts.RoleLUT != nil
+		if hasRoles {
+			rolePtr = (*C.uint8_t)(unsafe.Pointer(&opts.RoleLUT[0]))
+		}
+		var (
+			d   [24]*C.uint8_t
+			cgo [24]*C.ragel_c_cgo_scratch
+			tf  [24]*C.ragel_c_track_fixed
+			sf  [24]*C.ragel_c_scratch_fixed
+			r   [24]*C.int64_t
+			ca  [24]*C.int32_t
+			nb  [24]*C.uint8_t
+			ns  [24]*C.int32_t
+			dtf [24]*C.ragel_c_track_fixed
+			dca [24]*C.int32_t
+		)
+		for k := 0; k < cnt; k++ {
+			d[k], cgo[k], tf[k], sf[k], r[k], ca[k], nb[k], ns[k], dtf[k], dca[k] = rawItemPtrs(
+				subData[k], subSc[k], subLV[k].collectMorph, hasRoles, opts.EnableInlineDecode,
+			)
+		}
+		C.ragel_scan_raw_arena24_fast(
+			(*C.ragel_c_prog)(p.cProg),
+			rolePtr,
+			C.int32_t(cnt),
+			d[0], cgo[0], tf[0], sf[0], r[0], ca[0], nb[0], ns[0], dtf[0], dca[0],
+			d[1], cgo[1], tf[1], sf[1], r[1], ca[1], nb[1], ns[1], dtf[1], dca[1],
+			d[2], cgo[2], tf[2], sf[2], r[2], ca[2], nb[2], ns[2], dtf[2], dca[2],
+			d[3], cgo[3], tf[3], sf[3], r[3], ca[3], nb[3], ns[3], dtf[3], dca[3],
+			d[4], cgo[4], tf[4], sf[4], r[4], ca[4], nb[4], ns[4], dtf[4], dca[4],
+			d[5], cgo[5], tf[5], sf[5], r[5], ca[5], nb[5], ns[5], dtf[5], dca[5],
+			d[6], cgo[6], tf[6], sf[6], r[6], ca[6], nb[6], ns[6], dtf[6], dca[6],
+			d[7], cgo[7], tf[7], sf[7], r[7], ca[7], nb[7], ns[7], dtf[7], dca[7],
+			d[8], cgo[8], tf[8], sf[8], r[8], ca[8], nb[8], ns[8], dtf[8], dca[8],
+			d[9], cgo[9], tf[9], sf[9], r[9], ca[9], nb[9], ns[9], dtf[9], dca[9],
+			d[10], cgo[10], tf[10], sf[10], r[10], ca[10], nb[10], ns[10], dtf[10], dca[10],
+			d[11], cgo[11], tf[11], sf[11], r[11], ca[11], nb[11], ns[11], dtf[11], dca[11],
+			d[12], cgo[12], tf[12], sf[12], r[12], ca[12], nb[12], ns[12], dtf[12], dca[12],
+			d[13], cgo[13], tf[13], sf[13], r[13], ca[13], nb[13], ns[13], dtf[13], dca[13],
+			d[14], cgo[14], tf[14], sf[14], r[14], ca[14], nb[14], ns[14], dtf[14], dca[14],
+			d[15], cgo[15], tf[15], sf[15], r[15], ca[15], nb[15], ns[15], dtf[15], dca[15],
+			d[16], cgo[16], tf[16], sf[16], r[16], ca[16], nb[16], ns[16], dtf[16], dca[16],
+			d[17], cgo[17], tf[17], sf[17], r[17], ca[17], nb[17], ns[17], dtf[17], dca[17],
+			d[18], cgo[18], tf[18], sf[18], r[18], ca[18], nb[18], ns[18], dtf[18], dca[18],
+			d[19], cgo[19], tf[19], sf[19], r[19], ca[19], nb[19], ns[19], dtf[19], dca[19],
+			d[20], cgo[20], tf[20], sf[20], r[20], ca[20], nb[20], ns[20], dtf[20], dca[20],
+			d[21], cgo[21], tf[21], sf[21], r[21], ca[21], nb[21], ns[21], dtf[21], dca[21],
+			d[22], cgo[22], tf[22], sf[22], r[22], ca[22], nb[22], ns[22], dtf[22], dca[22],
+			d[23], cgo[23], tf[23], sf[23], r[23], ca[23], nb[23], ns[23], dtf[23], dca[23],
+		)
+	}
+}
+
 func (p *Program) runC99Batch8Fast(bData [][]byte, bSc []*Scratch, bLV []scanLoopVars, _ []c99AutoMasks, opts *StreamOptions) {
 	cnt := len(bData)
 	if cnt == 0 {
@@ -2013,13 +2076,13 @@ func (p *Program) runC99TracksBatchFast(bSc []*Scratch, bLV []scanLoopVars, jobs
 		idx := int(job.idx)
 		sc := bSc[idx]
 		if job.isB64 {
-			if sc.Stats.B64Len-bLV[idx].b64TrackCur < 64 {
+			if sc.Stats.B64Len-bLV[idx].b64TrackCur < c99MinChunk {
 				return
 			}
 			b64View := sc.b64Buf[:sc.Stats.B64Len]
 			bLV[idx].b64TrackCur, _ = p.runC99TrackFast(b64View, bLV[idx].b64TrackCur, sc.Stats.B64Len, sc, sc.b64Track.trackRuntime)
 		} else {
-			if sc.Stats.NormLen-bLV[idx].decTrackCur < 64 {
+			if sc.Stats.NormLen-bLV[idx].decTrackCur < c99MinChunk {
 				return
 			}
 			normView := sc.normBuf[:sc.Stats.NormLen]
@@ -2040,13 +2103,13 @@ func (p *Program) runC99TracksBatchFast(bSc []*Scratch, bLV []scanLoopVars, jobs
 		return
 	}
 	var (
-		d        [8]*C.uint8_t
-		cgo      [8]*C.ragel_c_cgo_scratch
-		tf       [8]*C.ragel_c_track_fixed
-		ca       [8]*C.int32_t
-		preProdM [8]c99AutoMasks
-		prevCur  [8]int
-		subJobs  [8]c99TrackJob
+		d        [24]*C.uint8_t
+		cgo      [24]*C.ragel_c_cgo_scratch
+		tf       [24]*C.ragel_c_track_fixed
+		ca       [24]*C.int32_t
+		preProdM [24]c99AutoMasks
+		prevCur  [24]int
+		subJobs  [24]c99TrackJob
 	)
 	flushSub := func(cnt int) {
 		if cnt == 0 {
@@ -2097,7 +2160,7 @@ func (p *Program) runC99TracksBatchFast(bSc []*Scratch, bLV []scanLoopVars, jobs
 		}
 		if cnt == 1 {
 			C.ragel_scan_raw_fast((*C.ragel_c_prog)(p.cProg), nil, d[0], cgo[0], tf[0], nil, nil, ca[0], nil, nil, nil, nil)
-		} else {
+		} else if cnt <= 8 {
 			C.ragel_scan_raw_batch8_fast(
 				(*C.ragel_c_prog)(p.cProg),
 				nil,
@@ -2110,6 +2173,36 @@ func (p *Program) runC99TracksBatchFast(bSc []*Scratch, bLV []scanLoopVars, jobs
 				d[5], cgo[5], tf[5], nil, nil, ca[5], nil, nil, nil, nil,
 				d[6], cgo[6], tf[6], nil, nil, ca[6], nil, nil, nil, nil,
 				d[7], cgo[7], tf[7], nil, nil, ca[7], nil, nil, nil, nil,
+			)
+		} else {
+			C.ragel_scan_raw_arena24_fast(
+				(*C.ragel_c_prog)(p.cProg),
+				nil,
+				C.int32_t(cnt),
+				d[0], cgo[0], tf[0], nil, nil, ca[0], nil, nil, nil, nil,
+				d[1], cgo[1], tf[1], nil, nil, ca[1], nil, nil, nil, nil,
+				d[2], cgo[2], tf[2], nil, nil, ca[2], nil, nil, nil, nil,
+				d[3], cgo[3], tf[3], nil, nil, ca[3], nil, nil, nil, nil,
+				d[4], cgo[4], tf[4], nil, nil, ca[4], nil, nil, nil, nil,
+				d[5], cgo[5], tf[5], nil, nil, ca[5], nil, nil, nil, nil,
+				d[6], cgo[6], tf[6], nil, nil, ca[6], nil, nil, nil, nil,
+				d[7], cgo[7], tf[7], nil, nil, ca[7], nil, nil, nil, nil,
+				d[8], cgo[8], tf[8], nil, nil, ca[8], nil, nil, nil, nil,
+				d[9], cgo[9], tf[9], nil, nil, ca[9], nil, nil, nil, nil,
+				d[10], cgo[10], tf[10], nil, nil, ca[10], nil, nil, nil, nil,
+				d[11], cgo[11], tf[11], nil, nil, ca[11], nil, nil, nil, nil,
+				d[12], cgo[12], tf[12], nil, nil, ca[12], nil, nil, nil, nil,
+				d[13], cgo[13], tf[13], nil, nil, ca[13], nil, nil, nil, nil,
+				d[14], cgo[14], tf[14], nil, nil, ca[14], nil, nil, nil, nil,
+				d[15], cgo[15], tf[15], nil, nil, ca[15], nil, nil, nil, nil,
+				d[16], cgo[16], tf[16], nil, nil, ca[16], nil, nil, nil, nil,
+				d[17], cgo[17], tf[17], nil, nil, ca[17], nil, nil, nil, nil,
+				d[18], cgo[18], tf[18], nil, nil, ca[18], nil, nil, nil, nil,
+				d[19], cgo[19], tf[19], nil, nil, ca[19], nil, nil, nil, nil,
+				d[20], cgo[20], tf[20], nil, nil, ca[20], nil, nil, nil, nil,
+				d[21], cgo[21], tf[21], nil, nil, ca[21], nil, nil, nil, nil,
+				d[22], cgo[22], tf[22], nil, nil, ca[22], nil, nil, nil, nil,
+				d[23], cgo[23], tf[23], nil, nil, ca[23], nil, nil, nil, nil,
 			)
 		}
 		for k := 0; k < cnt; k++ {
@@ -2139,10 +2232,10 @@ func (p *Program) runC99TracksBatchFast(bSc []*Scratch, bLV []scanLoopVars, jobs
 	}
 
 	subCnt := 0
-	var usedMask uint8
+	var usedMask uint64
 	for _, job := range jobs {
-		bit := uint8(1) << job.idx
-		if subCnt == 8 || (usedMask&bit) != 0 {
+		bit := uint64(1) << job.idx
+		if subCnt == 24 || (usedMask&bit) != 0 {
 			flushSub(subCnt)
 			subCnt = 0
 			usedMask = 0

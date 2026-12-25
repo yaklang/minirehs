@@ -5350,21 +5350,59 @@ void ragel_scan_raw_batch8_fast(
     if (count > 7) (void)ragel_scan_raw_fast(prog, role_lut, d7, cgo7, tf7, sf7, r7, ca7, nb7, ns7, dtf7, dca7);
 }
 
-void ragel_scan_raw_batch_items(
+void ragel_scan_raw_arena24_fast(
     const ragel_c_prog *prog,
     const uint8_t *role_lut,
-    const ragel_c_batch_item *items,
-    int32_t count
+    int32_t count,
+    const uint8_t *d0,  ragel_c_cgo_scratch *cgo0,  ragel_c_track_fixed *tf0,  ragel_c_scratch_fixed *sf0,  int64_t *r0,  int32_t *ca0,  uint8_t *nb0,  int32_t *ns0,  ragel_c_track_fixed *dtf0,  int32_t *dca0,
+    const uint8_t *d1,  ragel_c_cgo_scratch *cgo1,  ragel_c_track_fixed *tf1,  ragel_c_scratch_fixed *sf1,  int64_t *r1,  int32_t *ca1,  uint8_t *nb1,  int32_t *ns1,  ragel_c_track_fixed *dtf1,  int32_t *dca1,
+    const uint8_t *d2,  ragel_c_cgo_scratch *cgo2,  ragel_c_track_fixed *tf2,  ragel_c_scratch_fixed *sf2,  int64_t *r2,  int32_t *ca2,  uint8_t *nb2,  int32_t *ns2,  ragel_c_track_fixed *dtf2,  int32_t *dca2,
+    const uint8_t *d3,  ragel_c_cgo_scratch *cgo3,  ragel_c_track_fixed *tf3,  ragel_c_scratch_fixed *sf3,  int64_t *r3,  int32_t *ca3,  uint8_t *nb3,  int32_t *ns3,  ragel_c_track_fixed *dtf3,  int32_t *dca3,
+    const uint8_t *d4,  ragel_c_cgo_scratch *cgo4,  ragel_c_track_fixed *tf4,  ragel_c_scratch_fixed *sf4,  int64_t *r4,  int32_t *ca4,  uint8_t *nb4,  int32_t *ns4,  ragel_c_track_fixed *dtf4,  int32_t *dca4,
+    const uint8_t *d5,  ragel_c_cgo_scratch *cgo5,  ragel_c_track_fixed *tf5,  ragel_c_scratch_fixed *sf5,  int64_t *r5,  int32_t *ca5,  uint8_t *nb5,  int32_t *ns5,  ragel_c_track_fixed *dtf5,  int32_t *dca5,
+    const uint8_t *d6,  ragel_c_cgo_scratch *cgo6,  ragel_c_track_fixed *tf6,  ragel_c_scratch_fixed *sf6,  int64_t *r6,  int32_t *ca6,  uint8_t *nb6,  int32_t *ns6,  ragel_c_track_fixed *dtf6,  int32_t *dca6,
+    const uint8_t *d7,  ragel_c_cgo_scratch *cgo7,  ragel_c_track_fixed *tf7,  ragel_c_scratch_fixed *sf7,  int64_t *r7,  int32_t *ca7,  uint8_t *nb7,  int32_t *ns7,  ragel_c_track_fixed *dtf7,  int32_t *dca7,
+    const uint8_t *d8,  ragel_c_cgo_scratch *cgo8,  ragel_c_track_fixed *tf8,  ragel_c_scratch_fixed *sf8,  int64_t *r8,  int32_t *ca8,  uint8_t *nb8,  int32_t *ns8,  ragel_c_track_fixed *dtf8,  int32_t *dca8,
+    const uint8_t *d9,  ragel_c_cgo_scratch *cgo9,  ragel_c_track_fixed *tf9,  ragel_c_scratch_fixed *sf9,  int64_t *r9,  int32_t *ca9,  uint8_t *nb9,  int32_t *ns9,  ragel_c_track_fixed *dtf9,  int32_t *dca9,
+    const uint8_t *d10, ragel_c_cgo_scratch *cgo10, ragel_c_track_fixed *tf10, ragel_c_scratch_fixed *sf10, int64_t *r10, int32_t *ca10, uint8_t *nb10, int32_t *ns10, ragel_c_track_fixed *dtf10, int32_t *dca10,
+    const uint8_t *d11, ragel_c_cgo_scratch *cgo11, ragel_c_track_fixed *tf11, ragel_c_scratch_fixed *sf11, int64_t *r11, int32_t *ca11, uint8_t *nb11, int32_t *ns11, ragel_c_track_fixed *dtf11, int32_t *dca11,
+    const uint8_t *d12, ragel_c_cgo_scratch *cgo12, ragel_c_track_fixed *tf12, ragel_c_scratch_fixed *sf12, int64_t *r12, int32_t *ca12, uint8_t *nb12, int32_t *ns12, ragel_c_track_fixed *dtf12, int32_t *dca12,
+    const uint8_t *d13, ragel_c_cgo_scratch *cgo13, ragel_c_track_fixed *tf13, ragel_c_scratch_fixed *sf13, int64_t *r13, int32_t *ca13, uint8_t *nb13, int32_t *ns13, ragel_c_track_fixed *dtf13, int32_t *dca13,
+    const uint8_t *d14, ragel_c_cgo_scratch *cgo14, ragel_c_track_fixed *tf14, ragel_c_scratch_fixed *sf14, int64_t *r14, int32_t *ca14, uint8_t *nb14, int32_t *ns14, ragel_c_track_fixed *dtf14, int32_t *dca14,
+    const uint8_t *d15, ragel_c_cgo_scratch *cgo15, ragel_c_track_fixed *tf15, ragel_c_scratch_fixed *sf15, int64_t *r15, int32_t *ca15, uint8_t *nb15, int32_t *ns15, ragel_c_track_fixed *dtf15, int32_t *dca15,
+    const uint8_t *d16, ragel_c_cgo_scratch *cgo16, ragel_c_track_fixed *tf16, ragel_c_scratch_fixed *sf16, int64_t *r16, int32_t *ca16, uint8_t *nb16, int32_t *ns16, ragel_c_track_fixed *dtf16, int32_t *dca16,
+    const uint8_t *d17, ragel_c_cgo_scratch *cgo17, ragel_c_track_fixed *tf17, ragel_c_scratch_fixed *sf17, int64_t *r17, int32_t *ca17, uint8_t *nb17, int32_t *ns17, ragel_c_track_fixed *dtf17, int32_t *dca17,
+    const uint8_t *d18, ragel_c_cgo_scratch *cgo18, ragel_c_track_fixed *tf18, ragel_c_scratch_fixed *sf18, int64_t *r18, int32_t *ca18, uint8_t *nb18, int32_t *ns18, ragel_c_track_fixed *dtf18, int32_t *dca18,
+    const uint8_t *d19, ragel_c_cgo_scratch *cgo19, ragel_c_track_fixed *tf19, ragel_c_scratch_fixed *sf19, int64_t *r19, int32_t *ca19, uint8_t *nb19, int32_t *ns19, ragel_c_track_fixed *dtf19, int32_t *dca19,
+    const uint8_t *d20, ragel_c_cgo_scratch *cgo20, ragel_c_track_fixed *tf20, ragel_c_scratch_fixed *sf20, int64_t *r20, int32_t *ca20, uint8_t *nb20, int32_t *ns20, ragel_c_track_fixed *dtf20, int32_t *dca20,
+    const uint8_t *d21, ragel_c_cgo_scratch *cgo21, ragel_c_track_fixed *tf21, ragel_c_scratch_fixed *sf21, int64_t *r21, int32_t *ca21, uint8_t *nb21, int32_t *ns21, ragel_c_track_fixed *dtf21, int32_t *dca21,
+    const uint8_t *d22, ragel_c_cgo_scratch *cgo22, ragel_c_track_fixed *tf22, ragel_c_scratch_fixed *sf22, int64_t *r22, int32_t *ca22, uint8_t *nb22, int32_t *ns22, ragel_c_track_fixed *dtf22, int32_t *dca22,
+    const uint8_t *d23, ragel_c_cgo_scratch *cgo23, ragel_c_track_fixed *tf23, ragel_c_scratch_fixed *sf23, int64_t *r23, int32_t *ca23, uint8_t *nb23, int32_t *ns23, ragel_c_track_fixed *dtf23, int32_t *dca23
 ) {
-    for (int32_t k = 0; k < count; ++k) {
-        const ragel_c_batch_item *it = &items[k];
-        (void)ragel_scan_raw_fast(
-            prog, role_lut,
-            it->data, it->cgo, it->tf, it->sf,
-            it->roles48, it->ca, it->nb, it->ns,
-            it->dtf, it->dca
-        );
-    }
+    if (count > 0)  (void)ragel_scan_raw_fast(prog, role_lut, d0,  cgo0,  tf0,  sf0,  r0,  ca0,  nb0,  ns0,  dtf0,  dca0);
+    if (count > 1)  (void)ragel_scan_raw_fast(prog, role_lut, d1,  cgo1,  tf1,  sf1,  r1,  ca1,  nb1,  ns1,  dtf1,  dca1);
+    if (count > 2)  (void)ragel_scan_raw_fast(prog, role_lut, d2,  cgo2,  tf2,  sf2,  r2,  ca2,  nb2,  ns2,  dtf2,  dca2);
+    if (count > 3)  (void)ragel_scan_raw_fast(prog, role_lut, d3,  cgo3,  tf3,  sf3,  r3,  ca3,  nb3,  ns3,  dtf3,  dca3);
+    if (count > 4)  (void)ragel_scan_raw_fast(prog, role_lut, d4,  cgo4,  tf4,  sf4,  r4,  ca4,  nb4,  ns4,  dtf4,  dca4);
+    if (count > 5)  (void)ragel_scan_raw_fast(prog, role_lut, d5,  cgo5,  tf5,  sf5,  r5,  ca5,  nb5,  ns5,  dtf5,  dca5);
+    if (count > 6)  (void)ragel_scan_raw_fast(prog, role_lut, d6,  cgo6,  tf6,  sf6,  r6,  ca6,  nb6,  ns6,  dtf6,  dca6);
+    if (count > 7)  (void)ragel_scan_raw_fast(prog, role_lut, d7,  cgo7,  tf7,  sf7,  r7,  ca7,  nb7,  ns7,  dtf7,  dca7);
+    if (count > 8)  (void)ragel_scan_raw_fast(prog, role_lut, d8,  cgo8,  tf8,  sf8,  r8,  ca8,  nb8,  ns8,  dtf8,  dca8);
+    if (count > 9)  (void)ragel_scan_raw_fast(prog, role_lut, d9,  cgo9,  tf9,  sf9,  r9,  ca9,  nb9,  ns9,  dtf9,  dca9);
+    if (count > 10) (void)ragel_scan_raw_fast(prog, role_lut, d10, cgo10, tf10, sf10, r10, ca10, nb10, ns10, dtf10, dca10);
+    if (count > 11) (void)ragel_scan_raw_fast(prog, role_lut, d11, cgo11, tf11, sf11, r11, ca11, nb11, ns11, dtf11, dca11);
+    if (count > 12) (void)ragel_scan_raw_fast(prog, role_lut, d12, cgo12, tf12, sf12, r12, ca12, nb12, ns12, dtf12, dca12);
+    if (count > 13) (void)ragel_scan_raw_fast(prog, role_lut, d13, cgo13, tf13, sf13, r13, ca13, nb13, ns13, dtf13, dca13);
+    if (count > 14) (void)ragel_scan_raw_fast(prog, role_lut, d14, cgo14, tf14, sf14, r14, ca14, nb14, ns14, dtf14, dca14);
+    if (count > 15) (void)ragel_scan_raw_fast(prog, role_lut, d15, cgo15, tf15, sf15, r15, ca15, nb15, ns15, dtf15, dca15);
+    if (count > 16) (void)ragel_scan_raw_fast(prog, role_lut, d16, cgo16, tf16, sf16, r16, ca16, nb16, ns16, dtf16, dca16);
+    if (count > 17) (void)ragel_scan_raw_fast(prog, role_lut, d17, cgo17, tf17, sf17, r17, ca17, nb17, ns17, dtf17, dca17);
+    if (count > 18) (void)ragel_scan_raw_fast(prog, role_lut, d18, cgo18, tf18, sf18, r18, ca18, nb18, ns18, dtf18, dca18);
+    if (count > 19) (void)ragel_scan_raw_fast(prog, role_lut, d19, cgo19, tf19, sf19, r19, ca19, nb19, ns19, dtf19, dca19);
+    if (count > 20) (void)ragel_scan_raw_fast(prog, role_lut, d20, cgo20, tf20, sf20, r20, ca20, nb20, ns20, dtf20, dca20);
+    if (count > 21) (void)ragel_scan_raw_fast(prog, role_lut, d21, cgo21, tf21, sf21, r21, ca21, nb21, ns21, dtf21, dca21);
+    if (count > 22) (void)ragel_scan_raw_fast(prog, role_lut, d22, cgo22, tf22, sf22, r22, ca22, nb22, ns22, dtf22, dca22);
+    if (count > 23) (void)ragel_scan_raw_fast(prog, role_lut, d23, cgo23, tf23, sf23, r23, ca23, nb23, ns23, dtf23, dca23);
 }
 
 void ragel_ensure_morpheme_fast(
