@@ -40,23 +40,25 @@ type regionArena struct {
 }
 
 type RegionScanner struct {
-	program  *Program
-	ctx      ContextFlag
-	opts     StreamOptions
-	limits   RegionLimits
-	visit    RegionVisitor
-	stats    RegionStats
-	pending  int
-	decoding regionModes
-	curMode  regionMode
-	data     [8][]byte
-	ids      [8]int
-	lanes    [8]*Scratch
-	arena    *regionArena
-	execWS   *arenaExecWorkspace
-	arenaOn  bool
-	syntax   regionSyntax
-	shared   regionSharing
+	program         *Program
+	ctx             ContextFlag
+	opts            StreamOptions
+	limits          RegionLimits
+	visit           RegionVisitor
+	stats           RegionStats
+	pending         int
+	decoding        regionModes
+	curMode         regionMode
+	nextSyntax      regionMode
+	syntaxDirtyMask uint64
+	data            [8][]byte
+	ids             [8]int
+	lanes           [8]*Scratch
+	arena           *regionArena
+	execWS          *arenaExecWorkspace
+	arenaOn         bool
+	syntax          regionSyntax
+	shared          regionSharing
 }
 
 func (s *RegionScanner) ensureExecWS() *arenaExecWorkspace {
@@ -66,10 +68,11 @@ func (s *RegionScanner) ensureExecWS() *arenaExecWorkspace {
 	return s.execWS
 }
 
-// Four bits per input in an eight-region submission (low two bits: decoding
-// mode; bit two: suppress per-region morpheme scan). Resolve the mode before
+// Eight bits per input in an eight-region submission (low two bits: decoding
+// mode; bit two: suppress per-region morpheme scan; bit three: Stage-0 zero-sig;
+// bit four: per-slot syntax observer needed). Resolve the mode before
 // compacting nonempty lanes or borrowing another lane's scratch.
-type regionModes uint32
+type regionModes uint64
 type regionMode uint8
 
 const (
@@ -80,9 +83,10 @@ const (
 	regionDecodeModeMask regionMode = 3
 	regionNoMorpheme     regionMode = 1 << 2
 	regionTryZeroSignal  regionMode = 1 << 3
+	regionNeedSyntax     regionMode = 1 << 4
 )
 
-func (m regionModes) at(i int) regionMode { return regionMode(m >> (4 * i) & 15) }
+func (m regionModes) at(i int) regionMode { return regionMode(m >> (8 * i)) }
 
 var (
 	errRegionState  = errors.New("ragel: invalid region scanner state")
@@ -205,7 +209,15 @@ func (s *RegionScanner) PushJSONString(index int, data []byte) (bool, error) {
 	return s.push(index, data, regionJSONString)
 }
 
+// SetNextNeedSyntax marks the immediately following Push* call as requiring
+// the active per-slot syntax/token plan when SetPerSlotSyntax(true) is enabled.
+func (s *RegionScanner) SetNextNeedSyntax() {
+	s.nextSyntax = regionNeedSyntax
+}
+
 func (s *RegionScanner) push(index int, data []byte, mode regionMode) (bool, error) {
+	mode |= s.nextSyntax
+	s.nextSyntax = 0
 	if s.visit == nil {
 		return false, errRegionState
 	}
@@ -232,7 +244,7 @@ func (s *RegionScanner) push(index int, data []byte, mode regionMode) (bool, err
 		}
 		return true, nil
 	}
-	s.decoding |= regionModes(mode) << (4 * s.pending)
+	s.decoding |= regionModes(mode) << (8 * s.pending)
 	s.ids[s.pending], s.data[s.pending] = index, data
 	s.pending++
 	if s.pending == len(s.data) {
@@ -365,7 +377,7 @@ func (s *RegionScanner) flushArena() error {
 		}
 	}
 	if s.syntax.active() {
-		if err := s.selectSyntaxItems(lanes, a.ids[:n], a.data[:n]); err != nil {
+		if err := s.selectSyntaxItemsArena(lanes, a.ids[:n], a.data[:n], a.modes[:n]); err != nil {
 			s.abort()
 			return err
 		}
@@ -475,6 +487,7 @@ func (s *RegionScanner) abort() {
 	}
 	clear(s.data[:s.pending])
 	s.decoding = 0
+	s.nextSyntax = 0
 	s.pending = 0
 	if s.arena != nil && s.arena.pending > 0 {
 		clear(s.arena.data[:s.arena.pending])

@@ -149,6 +149,14 @@ type regionSyntax struct {
 	tokenPlan    func(index int) (SyntaxOptions, TokenReducer)
 	fieldOnly    bool
 	localTokens  bool
+	perSlot      bool
+}
+
+// SetPerSlotSyntax restricts the active syntax/token plan to regions explicitly
+// flagged with SetNextNeedSyntax before Push*. Unflagged regions skip plan
+// callbacks and grammar binding completely.
+func (s *RegionScanner) SetPerSlotSyntax(on bool) {
+	s.syntax.perSlot = on
 }
 
 func (r *regionSyntax) active() bool {
@@ -169,15 +177,34 @@ func (s *RegionScanner) SetSyntax(opts SyntaxOptions, selector func(int) bool) e
 	}
 	if o.Languages == 0 {
 		if s.syntax.active() {
-			for _, sc := range s.lanes {
-				if sc != nil {
-					sc.configureSyntax(o, nil)
+			if s.syntax.perSlot {
+				dirty := s.syntaxDirtyMask
+				s.syntaxDirtyMask = 0
+				for i := 0; dirty != 0 && i < len(s.lanes); i++ {
+					if dirty&(uint64(1)<<i) != 0 && s.lanes[i] != nil {
+						s.lanes[i].configureSyntax(o, nil)
+					}
+					dirty &^= uint64(1) << i
 				}
-			}
-			if s.arena != nil {
-				for i := len(s.lanes); i < len(s.arena.lanes); i++ {
-					if sc := s.arena.lanes[i]; sc != nil {
+				if dirty != 0 && s.arena != nil {
+					for i := len(s.lanes); dirty != 0 && i < len(s.arena.lanes); i++ {
+						if dirty&(uint64(1)<<i) != 0 && s.arena.lanes[i] != nil {
+							s.arena.lanes[i].configureSyntax(o, nil)
+						}
+						dirty &^= uint64(1) << i
+					}
+				}
+			} else {
+				for _, sc := range s.lanes {
+					if sc != nil {
 						sc.configureSyntax(o, nil)
+					}
+				}
+				if s.arena != nil {
+					for i := len(s.lanes); i < len(s.arena.lanes); i++ {
+						if sc := s.arena.lanes[i]; sc != nil {
+							sc.configureSyntax(o, nil)
+						}
 					}
 				}
 			}
@@ -246,30 +273,87 @@ func (s *RegionScanner) SetLocalFieldTokenPlan(plan func(index int) (SyntaxOptio
 	return nil
 }
 
-func (s *RegionScanner) selectSyntax(lanes []*Scratch) error {
-	return s.selectSyntaxItems(lanes, s.ids[:len(lanes)], s.data[:len(lanes)])
+func (s *RegionScanner) markSyntaxLaneDirty(sc *Scratch) {
+	for idx, lane := range s.lanes {
+		if lane == sc {
+			s.syntaxDirtyMask |= uint64(1) << idx
+			return
+		}
+	}
+	if s.arena != nil {
+		for idx := len(s.lanes); idx < len(s.arena.lanes); idx++ {
+			if s.arena.lanes[idx] == sc {
+				s.syntaxDirtyMask |= uint64(1) << idx
+				return
+			}
+		}
+	}
 }
 
-func (s *RegionScanner) selectSyntaxItems(lanes []*Scratch, ids []int, data [][]byte) error {
+func (s *RegionScanner) selectSyntax(lanes []*Scratch) error {
+	return s.selectSyntaxItems(lanes, s.ids[:len(lanes)], s.data[:len(lanes)], s.decoding, nil)
+}
+
+func (s *RegionScanner) selectSyntaxItemsArena(lanes []*Scratch, ids []int, data [][]byte, modes []regionMode) error {
+	return s.selectSyntaxItems(lanes, ids, data, 0, modes)
+}
+
+func (s *RegionScanner) selectSyntaxItems(lanes []*Scratch, ids []int, data [][]byte, packedModes regionModes, sliceModes []regionMode) error {
+	perSlot := s.syntax.perSlot
+	if perSlot && s.syntaxDirtyMask == 0 {
+		anyNeed := false
+		if sliceModes != nil {
+			for i := range lanes {
+				if sliceModes[i]&regionNeedSyntax != 0 {
+					anyNeed = true
+					break
+				}
+			}
+		} else {
+			const allNeedBits = (regionModes(regionNeedSyntax) << 0) |
+				(regionModes(regionNeedSyntax) << 8) |
+				(regionModes(regionNeedSyntax) << 16) |
+				(regionModes(regionNeedSyntax) << 24) |
+				(regionModes(regionNeedSyntax) << 32) |
+				(regionModes(regionNeedSyntax) << 40) |
+				(regionModes(regionNeedSyntax) << 48) |
+				(regionModes(regionNeedSyntax) << 56)
+			anyNeed = (packedModes & allNeedBits) != 0
+		}
+		if !anyNeed {
+			return nil
+		}
+	}
 	for i, sc := range lanes {
-		o := s.syntax.opts
+		var o SyntaxOptions
 		var reduce TokenReducer
-		if s.syntax.plan != nil || s.syntax.tokenPlan != nil {
-			if s.syntax.tokenPlan != nil {
-				o, reduce = s.syntax.tokenPlan(ids[i])
+		slotNeeds := true
+		if perSlot {
+			if sliceModes != nil {
+				slotNeeds = (sliceModes[i] & regionNeedSyntax) != 0
 			} else {
-				o = s.syntax.plan(ids[i])
+				slotNeeds = (packedModes.at(i) & regionNeedSyntax) != 0
 			}
-			var err error
-			o, err = o.limits()
-			if err != nil {
-				return err
+		}
+		if slotNeeds {
+			o = s.syntax.opts
+			if s.syntax.plan != nil || s.syntax.tokenPlan != nil {
+				if s.syntax.tokenPlan != nil {
+					o, reduce = s.syntax.tokenPlan(ids[i])
+				} else {
+					o = s.syntax.plan(ids[i])
+				}
+				var err error
+				o, err = o.limits()
+				if err != nil {
+					return err
+				}
+				if (s.syntax.fieldOnly || o.LocalField) && (o.IncludeBase64 || o.FieldAlternatives != 0) {
+					return errSyntaxLimits
+				}
+			} else if selectRegion := s.syntax.selectRegion; selectRegion != nil && !selectRegion(ids[i]) {
+				o.Languages = 0
 			}
-			if (s.syntax.fieldOnly || o.LocalField) && (o.IncludeBase64 || o.FieldAlternatives != 0) {
-				return errSyntaxLimits
-			}
-		} else if selectRegion := s.syntax.selectRegion; selectRegion != nil && !selectRegion(ids[i]) {
-			o.Languages = 0
 		}
 		fieldOnly := s.syntax.fieldOnly || o.LocalField
 		localTok := (s.syntax.localTokens || o.LocalField) && reduce != nil && o.Languages != 0 &&
@@ -278,10 +362,15 @@ func (s *RegionScanner) selectSyntaxItems(lanes []*Scratch, ids []int, data [][]
 			if sc.rawTrack.grammar == nil || sc.rawTrack.grammar.opts.Languages == 0 {
 				continue
 			}
-		} else if st := sc.rawTrack.grammar; st != nil && st.opts == o && st.fieldOnly == fieldOnly &&
-			*(*uintptr)(unsafe.Pointer(&reduce)) == *(*uintptr)(unsafe.Pointer(&st.reduce)) {
-			sc.rawTrack.localTokens = localTok
-			continue
+		} else {
+			if perSlot {
+				s.markSyntaxLaneDirty(sc)
+			}
+			if st := sc.rawTrack.grammar; st != nil && st.opts == o && st.fieldOnly == fieldOnly &&
+				*(*uintptr)(unsafe.Pointer(&reduce)) == *(*uintptr)(unsafe.Pointer(&st.reduce)) {
+				sc.rawTrack.localTokens = localTok
+				continue
+			}
 		}
 		sc.configurePlan(o, reduce, fieldOnly)
 		// Keep the synchronous lexer for large fields and observers that

@@ -107,7 +107,7 @@ func (s *RegionScanner) scanShared(out []*Scratch) error {
 			m.dirty = true
 			out[i] = s.lanes[k]
 			inputs[n], lanes[n] = d, out[i]
-			modes |= regionModes(mode) << (n * 4)
+			modes |= regionModes(mode) << (n * 8)
 			n++
 		case id <= 8:
 			out[i] = s.lanes[id-1]
