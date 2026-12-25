@@ -3758,10 +3758,7 @@ func (p *Program) scanStreamArenaWS(inputs [][]byte, initCtx ContextFlag, opts S
 		bBytes = 0
 	}
 
-	maxChunkBytes := 4096
-	if len(inputs) <= 8 {
-		maxChunkBytes = 8192
-	}
+	const maxChunkBytes = 2048
 	for idx, data := range inputs {
 		sc := scratches[idx]
 		m := modeAt(idx)
