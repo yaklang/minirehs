@@ -8,11 +8,11 @@ type cgoScratch struct{ normFreq [256]uint32 }
 
 func (sc *Scratch) normHistogram() *[256]uint32 { return &sc.cgo.normFreq }
 
-func (p *Program) hasC99Fast() bool                                  { return false }
-func (p *Program) initC99Fast()                                      {}
-func (p *Program) freeC99Fast()                                      {}
+func (p *Program) hasC99Fast() bool                                     { return false }
+func (p *Program) initC99Fast()                                         {}
+func (p *Program) freeC99Fast()                                         {}
 func (p *Program) initC99Decoder(_ *Scratch, _, _, _ int, _ regionMode) {}
-func (p *Program) c99NormOut(_ *Scratch) int                         { return 0 }
+func (p *Program) c99NormOut(_ *Scratch) int                            { return 0 }
 func (p *Program) stepC99DecoderByte(_ *Scratch, _ []byte, _ int, _ bool, _ *int) int {
 	return 0
 }

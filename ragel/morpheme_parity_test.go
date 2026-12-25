@@ -27,14 +27,14 @@ func buildMorphemeParityProgram(t *testing.T, withCallback bool) *Program {
 
 func TestMorphemeAndSingleLayerURLParity(t *testing.T) {
 	cases := []struct {
-		name           string
-		input          []byte
-		wantSingleURL  bool
-		wantUpper      bool
-		wantCompMask   uint32
-		wantPairMask   uint32
-		wantTruthTrue  bool
-		wantOverflow   bool
+		name          string
+		input         []byte
+		wantSingleURL bool
+		wantUpper     bool
+		wantCompMask  uint32
+		wantPairMask  uint32
+		wantTruthTrue bool
+		wantOverflow  bool
 	}{
 		{
 			name:  "empty",
@@ -112,16 +112,16 @@ func TestMorphemeAndSingleLayerURLParity(t *testing.T) {
 			wantPairMask: MorphPairJWTEyJ | MorphPairDoubleBrace | MorphPairDunder | MorphPairDollarBrace | MorphPairProtoSlash | MorphPairBracePair,
 		},
 		{
-			name:         "callback_yield_midstream",
-			input:        []byte("prefix%20yield_here%201=1;--"),
+			name:          "callback_yield_midstream",
+			input:         []byte("prefix%20yield_here%201=1;--"),
 			wantSingleURL: true,
-			wantCompMask: 1 << MorphCompNumericCmp,
-			wantPairMask: MorphPairSemiDashComment,
+			wantCompMask:  1 << MorphCompNumericCmp,
+			wantPairMask:  MorphPairSemiDashComment,
 			wantTruthTrue: true,
 		},
 		{
-			name:         "invalid_truncated_utf8",
-			input:        []byte("abc\xe2\x80"),
+			name:  "invalid_truncated_utf8",
+			input: []byte("abc\xe2\x80"),
 		},
 		{
 			name:         "depth_overflow",

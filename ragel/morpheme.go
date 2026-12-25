@@ -47,29 +47,29 @@ const (
 
 // Layer-2 first-class BoundaryMask bits in MorphemeSummary.BoundMask.
 const (
-	MorphBoundWhitespace     uint32 = 1 << 0
-	MorphBoundWhitespaceRun  uint32 = 1 << 1
-	MorphBoundLineBreak      uint32 = 1 << 2
-	MorphBoundCommentCand    uint32 = 1 << 3
-	MorphBoundString         uint32 = 1 << 4
-	MorphBoundQuote          uint32 = 1 << 5
-	MorphBoundIntraWord      uint32 = 1 << 6
-	MorphBoundNumIdent       uint32 = 1 << 7
-	MorphBoundOperator       uint32 = 1 << 8
-	MorphBoundBracket        uint32 = 1 << 9
-	MorphBoundTag            uint32 = 1 << 10
-	MorphBoundControlChar    uint32 = 1 << 11
-	MorphBoundUnicodeSep     uint32 = 1 << 12
-	MorphBoundEncEscape      uint32 = 1 << 13
-	MorphBoundDecodeDelta    uint32 = 1 << 14
-	MorphBoundTypeChange     uint32 = 1 << 15
-	MorphBoundParameter      uint32 = 1 << 16
-	MorphBoundHTTPField      uint32 = 1 << 17
-	MorphBoundJSONContainer  uint32 = 1 << 18
-	MorphBoundDocRegion      uint32 = 1 << 19
-	MorphBoundEOF            uint32 = 1 << 21
-	MorphBoundTruncation     uint32 = 1 << 22
-	MorphBoundUnparseable    uint32 = 1 << 23
+	MorphBoundWhitespace    uint32 = 1 << 0
+	MorphBoundWhitespaceRun uint32 = 1 << 1
+	MorphBoundLineBreak     uint32 = 1 << 2
+	MorphBoundCommentCand   uint32 = 1 << 3
+	MorphBoundString        uint32 = 1 << 4
+	MorphBoundQuote         uint32 = 1 << 5
+	MorphBoundIntraWord     uint32 = 1 << 6
+	MorphBoundNumIdent      uint32 = 1 << 7
+	MorphBoundOperator      uint32 = 1 << 8
+	MorphBoundBracket       uint32 = 1 << 9
+	MorphBoundTag           uint32 = 1 << 10
+	MorphBoundControlChar   uint32 = 1 << 11
+	MorphBoundUnicodeSep    uint32 = 1 << 12
+	MorphBoundEncEscape     uint32 = 1 << 13
+	MorphBoundDecodeDelta   uint32 = 1 << 14
+	MorphBoundTypeChange    uint32 = 1 << 15
+	MorphBoundParameter     uint32 = 1 << 16
+	MorphBoundHTTPField     uint32 = 1 << 17
+	MorphBoundJSONContainer uint32 = 1 << 18
+	MorphBoundDocRegion     uint32 = 1 << 19
+	MorphBoundEOF           uint32 = 1 << 21
+	MorphBoundTruncation    uint32 = 1 << 22
+	MorphBoundUnparseable   uint32 = 1 << 23
 )
 
 // Layer-3 CompositeKind ordinals in MorphemeSummary.CompMask and IslandComp.

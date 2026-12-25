@@ -65,26 +65,26 @@ type Scratch struct {
 	b64State        b64Tracker
 	actx            ActionCtx
 	scratchFixed
-	cgo               cgoScratch
-	regionLane        bool
-	hasRawEntropy     bool
-	packedRawKeys     bool
-	preferNormSketch  bool
-	statsDirtyMorph   bool
-	statsDirtyRoles   bool
+	cgo                  cgoScratch
+	regionLane           bool
+	hasRawEntropy        bool
+	packedRawKeys        bool
+	preferNormSketch     bool
+	statsDirtyMorph      bool
+	statsDirtyRoles      bool
 	statsDirtyNorm       bool
 	statsDirtySketch     bool
 	statsDirtyNormSketch bool
 	statsDirtyB64Sketch  bool
 	morphemeDirty        bool
-	bitmapNorm        bool
-	legacyInitDone    bool
-	legacyChainsDirty bool
-	legacyCatsDirty   bool
-	decTrackClean     bool
-	decTrackProg      *Program
-	longestASCII      int
-	cachedRawEntropy  float64
+	bitmapNorm           bool
+	legacyInitDone       bool
+	legacyChainsDirty    bool
+	legacyCatsDirty      bool
+	decTrackClean        bool
+	decTrackProg         *Program
+	longestASCII         int
+	cachedRawEntropy     float64
 }
 
 // NewScratch allocates a reusable per-goroutine Scratch bound to this Program.

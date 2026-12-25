@@ -1333,10 +1333,10 @@ type StreamStats struct {
 	// URLDecodedUpper is true when Stage-0 URL decoding observed at least one
 	// literal or percent-decoded uppercase ASCII letter ('A'..'Z') prior to case folding.
 	URLDecodedUpper bool
-	NormLen          int
-	URLEncBytes      int
-	HTMLEntCount     int
-	HexUniEsc        int
+	NormLen         int
+	URLEncBytes     int
+	HTMLEntCount    int
+	HexUniEsc       int
 	// Subsets of HexUniEsc and HTMLEntCount across all decoding layers.
 	// Count only lower-case \u00HH and semicolon-terminated numeric
 	// references for printable ASCII. These do not imply a JSON or HTML
@@ -2184,10 +2184,10 @@ func (t *trackRuntime) hasAnyDirtyEffect() bool {
 	if len(t.chainHits) > DirtyChainWords*64 {
 		return true
 	}
-	return (t.dirtyChainMask[0]|t.dirtyChainMask[1]|t.dirtyChainMask[2]|t.dirtyChainMask[3]|
-		uint64(t.dirtyFlagWords)|
-		t.dirtySlotMask[0]|t.dirtySlotMask[1]|
-		t.dirtyRegMask[0]|t.dirtyRegMask[1]) != 0
+	return (t.dirtyChainMask[0] | t.dirtyChainMask[1] | t.dirtyChainMask[2] | t.dirtyChainMask[3] |
+		uint64(t.dirtyFlagWords) |
+		t.dirtySlotMask[0] | t.dirtySlotMask[1] |
+		t.dirtyRegMask[0] | t.dirtyRegMask[1]) != 0
 }
 
 // ZeroTrackEffects reports in O(1) whether TrackRaw, any active TrackDecoded,

@@ -201,19 +201,22 @@ func MorphStepEOF(maxTrackBytes uint16) MorphemeStep {
 	}
 }
 
-func (s MorphemeStep) OnlyFam(famMask uint16) MorphemeStep    { s.FamMask = famMask; return s }
-func (s MorphemeStep) AtFirst() MorphemeStep                  { s.ReqFlags |= MorphAtomFirst; return s }
-func (s MorphemeStep) AtRawZero() MorphemeStep                { s.ReqFlags |= MorphAtomRawZero | MorphAtomFirst; return s }
-func (s MorphemeStep) AtSOL() MorphemeStep                    { s.ReqFlags |= MorphAtomAtSOL; return s }
-func (s MorphemeStep) Adjacent() MorphemeStep                 { s.ReqFlags |= MorphAtomAdjacent; return s }
-func (s MorphemeStep) NotAdjacent() MorphemeStep              { s.ForbidFlags |= MorphAtomAdjacent; return s }
-func (s MorphemeStep) AsCallee() MorphemeStep                 { s.ReqFlags |= MorphAtomCallee; return s }
-func (s MorphemeStep) PureAlpha() MorphemeStep                { s.ReqFlags |= MorphAtomPureAlpha; return s }
-func (s MorphemeStep) ClosedString() MorphemeStep             { s.ReqFlags |= MorphAtomClosedStr; return s }
-func (s MorphemeStep) ReqBound(mask uint32) MorphemeStep      { s.ReqBoundAny |= mask; return s }
+func (s MorphemeStep) OnlyFam(famMask uint16) MorphemeStep { s.FamMask = famMask; return s }
+func (s MorphemeStep) AtFirst() MorphemeStep               { s.ReqFlags |= MorphAtomFirst; return s }
+func (s MorphemeStep) AtRawZero() MorphemeStep {
+	s.ReqFlags |= MorphAtomRawZero | MorphAtomFirst
+	return s
+}
+func (s MorphemeStep) AtSOL() MorphemeStep                     { s.ReqFlags |= MorphAtomAtSOL; return s }
+func (s MorphemeStep) Adjacent() MorphemeStep                  { s.ReqFlags |= MorphAtomAdjacent; return s }
+func (s MorphemeStep) NotAdjacent() MorphemeStep               { s.ForbidFlags |= MorphAtomAdjacent; return s }
+func (s MorphemeStep) AsCallee() MorphemeStep                  { s.ReqFlags |= MorphAtomCallee; return s }
+func (s MorphemeStep) PureAlpha() MorphemeStep                 { s.ReqFlags |= MorphAtomPureAlpha; return s }
+func (s MorphemeStep) ClosedString() MorphemeStep              { s.ReqFlags |= MorphAtomClosedStr; return s }
+func (s MorphemeStep) ReqBound(mask uint32) MorphemeStep       { s.ReqBoundAny |= mask; return s }
 func (s MorphemeStep) ForbidBoundary(mask uint32) MorphemeStep { s.ForbidBound |= mask; return s }
-func (s MorphemeStep) ForbidClass(mask uint64) MorphemeStep   { s.ForbidClassMask |= mask; return s }
-func (s MorphemeStep) Optional() MorphemeStep                 { s.IsOptional = true; return s }
+func (s MorphemeStep) ForbidClass(mask uint64) MorphemeStep    { s.ForbidClassMask |= mask; return s }
+func (s MorphemeStep) Optional() MorphemeStep                  { s.IsOptional = true; return s }
 
 func (s MorphemeStep) LenBetween(minL, maxL uint16) MorphemeStep {
 	s.MinLen, s.MaxLen = minL, maxL
