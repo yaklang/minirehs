@@ -3767,7 +3767,7 @@ func (p *Program) scanStreamArenaWS(inputs [][]byte, initCtx ContextFlag, opts S
 			}
 			continue
 		}
-		if bCount > 0 && (bBytes+len(data) > 3072 || bCount == 8) {
+		if bCount > 0 && (bBytes+len(data) > 4096 || bCount == 24) {
 			flushArenaChunk()
 		}
 		p.prepareScanStream(data, initCtx, &opts, sc, &ws.bLV[bCount], true, m)
@@ -3782,7 +3782,7 @@ func (p *Program) scanStreamArenaWS(inputs [][]byte, initCtx ContextFlag, opts S
 		p.prepareFusedDecC99(sc, initCtx, &opts)
 		bBytes += len(data)
 		bCount++
-		if bCount == 8 || bBytes >= 3072 {
+		if bCount == 24 || bBytes >= 4096 {
 			flushArenaChunk()
 		}
 	}

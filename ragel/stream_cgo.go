@@ -2019,13 +2019,13 @@ func (p *Program) runC99RawFast(data []byte, i int, opts *StreamOptions, sc *Scr
 }
 
 func (p *Program) runC99ArenaFast(bData [][]byte, bSc []*Scratch, bLV []scanLoopVars, opts *StreamOptions) {
-	// Cap each CGO batch at <= 3 KiB (and <= 8 lanes) so single CGO calls
+	// Cap each CGO super-batch at <= 4 KiB (and <= 24 lanes) so single CGO calls
 	// stay well under Go runtime.sysmon's 20 us _Psyscall retake threshold.
-	const maxC99ArenaBatchBytes = 3072
+	const maxC99ArenaBatchBytes = 4096
 	for off := 0; off < len(bData); {
 		end := off + 1
 		chunkBytes := len(bData[off])
-		for end < len(bData) && end-off < 8 && chunkBytes+len(bData[end]) <= maxC99ArenaBatchBytes {
+		for end < len(bData) && end-off < 24 && chunkBytes+len(bData[end]) <= maxC99ArenaBatchBytes {
 			chunkBytes += len(bData[end])
 			end++
 		}
@@ -2421,7 +2421,9 @@ func (p *Program) armC99ZeroSigLane(sc *Scratch, opts *StreamOptions, mode regio
 	cgo := &sc.cgo.raw
 	cgo.try_zerosig = 0
 	cgo.zs.certified = 0
-	if !opts.EnableZeroSignalFast || (mode&regionTryZeroSignal) == 0 {
+	if !opts.EnableZeroSignalFast || (mode&regionTryZeroSignal) == 0 ||
+		sc.rawTrack.lexer.limit != 0 || sc.rawTrack.layout.limit != 0 || sc.content.enabled != 0 ||
+		opts.ContentMinBytes > 0 || opts.CollectRawLayout || opts.CollectDecodedLayout {
 		return
 	}
 	if (p.subAutoStartMask&^opts.SkipSubMachines&^p.subEOFOnlyMask) != 0 ||
