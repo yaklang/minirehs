@@ -2019,9 +2019,11 @@ func (p *Program) runC99RawFast(data []byte, i int, opts *StreamOptions, sc *Scr
 }
 
 func (p *Program) runC99ArenaFast(bData [][]byte, bSc []*Scratch, bLV []scanLoopVars, opts *StreamOptions) {
-	// Cap each CGO super-batch at <= 2 KiB (and <= 24 lanes) so single CGO calls
-	// stay strictly under ~12 us, well below Go runtime.sysmon's 20 us _Psyscall retake threshold.
-	const maxC99ArenaBatchBytes = 2048
+	if len(bData) <= 8 {
+		p.runC99Batch8Fast(bData, bSc, bLV, nil, opts)
+		return
+	}
+	const maxC99ArenaBatchBytes = 4096
 	for off := 0; off < len(bData); {
 		end := off + 1
 		chunkBytes := len(bData[off])
@@ -2308,7 +2310,7 @@ func (p *Program) runC99TracksBatchFast(bSc []*Scratch, bLV []scanLoopVars, jobs
 		}
 	}
 
-	const maxC99TrackBatchBytes = 2048
+	const maxC99TrackBatchBytes = 16384
 	subCnt := 0
 	subBytes := 0
 	var usedMask uint64

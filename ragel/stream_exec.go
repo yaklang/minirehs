@@ -3758,6 +3758,10 @@ func (p *Program) scanStreamArenaWS(inputs [][]byte, initCtx ContextFlag, opts S
 		bBytes = 0
 	}
 
+	maxChunkBytes := 4096
+	if len(inputs) <= 8 {
+		maxChunkBytes = 32768
+	}
 	for idx, data := range inputs {
 		sc := scratches[idx]
 		m := modeAt(idx)
@@ -3767,7 +3771,7 @@ func (p *Program) scanStreamArenaWS(inputs [][]byte, initCtx ContextFlag, opts S
 			}
 			continue
 		}
-		if bCount > 0 && (bBytes+len(data) > 2048 || bCount == 24) {
+		if bCount > 0 && (bBytes+len(data) > maxChunkBytes || bCount == 24) {
 			flushArenaChunk()
 		}
 		p.prepareScanStream(data, initCtx, &opts, sc, &ws.bLV[bCount], true, m)
@@ -3782,7 +3786,7 @@ func (p *Program) scanStreamArenaWS(inputs [][]byte, initCtx ContextFlag, opts S
 		p.prepareFusedDecC99(sc, initCtx, &opts)
 		bBytes += len(data)
 		bCount++
-		if bCount == 24 || bBytes >= 2048 {
+		if bCount == 24 || bBytes >= maxChunkBytes {
 			flushArenaChunk()
 		}
 	}
