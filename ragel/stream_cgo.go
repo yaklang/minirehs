@@ -2310,7 +2310,7 @@ func (p *Program) runC99TracksBatchFast(bSc []*Scratch, bLV []scanLoopVars, jobs
 		}
 	}
 
-	const maxC99TrackBatchBytes = 32768
+	const maxC99TrackBatchBytes = 4096
 	subCnt := 0
 	subBytes := 0
 	var usedMask uint64
