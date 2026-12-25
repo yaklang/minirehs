@@ -43,6 +43,8 @@ type patBinding struct {
 	captureEnd uint8 // destination register + 1, zero for an ordinary binding
 	restartDFA uint8 // target DFA + 1, zero for an ordinary binding
 	flagTest   bool  // sole action created by RuleFlagIf
+	flagTestID FlagID
+	flagTestFn func(data []byte, start, end int) bool
 
 	entryStart   uint32
 	entryEnd     uint32
@@ -3182,6 +3184,8 @@ func (b *Builder) compileStreaming(opts ...minirehs.Option) (*Program, error) {
 						pb.captureEnd = r.captureEnd
 						pb.restartDFA = r.restartDFA
 						pb.flagTest = r.flagTest
+						pb.flagTestID = r.flagTestID
+						pb.flagTestFn = r.flagTestFn
 					}
 				}
 			}

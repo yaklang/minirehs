@@ -103,13 +103,13 @@ func TestCachedRawEntropyRegionReuse(t *testing.T) {
 		morph bool
 		hit   bool
 	}{
-		{bytes.Repeat(pattern, 32)[:511], true, true},
-		{bytes.Repeat([]byte{'x'}, 512), true, false},
+		{bytes.Repeat(pattern, 128)[:regionLogLimit-1], true, true},
+		{bytes.Repeat([]byte{'x'}, regionLogLimit), true, false},
 		{pattern, true, true},
 		{pattern, false, false},
 		{[]byte("a"), true, true},
 		{nil, true, false},
-		{bytes.Repeat([]byte{0xff}, 511), true, true},
+		{bytes.Repeat([]byte{0xff}, regionLogLimit-1), true, true},
 		{bytes.Repeat([]byte{'A'}, 65536), true, false},
 	}
 	for i, c := range inputs {

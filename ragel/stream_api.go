@@ -517,6 +517,8 @@ type machineRuleSpec struct {
 	flagTest   bool
 	captureEnd uint8
 	restartDFA uint8
+	flagTestID FlagID
+	flagTestFn func(data []byte, start, end int) bool
 	expr       Expr
 }
 
@@ -914,7 +916,12 @@ func (b *Builder) RuleFlagIf(flag FlagID, e Expr, test func(data []byte, start, 
 		}
 	}
 	ms := b.ensureMachine(MachineMain)
-	ms.rules = append(ms.rules, machineRuleSpec{expr: b.Action(fn, e), flagTest: true})
+	ms.rules = append(ms.rules, machineRuleSpec{
+		expr:       b.Action(fn, e),
+		flagTest:   true,
+		flagTestID: flag,
+		flagTestFn: test,
+	})
 }
 
 // RuleCount registers a standalone rule inside MachineMain that adds delta to slot whenever e matches.
@@ -1261,6 +1268,9 @@ type StreamOptions struct {
 	// shift-reduce composites, TopIsland, and 2-gram/3-gram structural pair cues)
 	// into Scratch.Morpheme during ScanStream / ScanStreamBatch.
 	EnableMorpheme bool
+	// LazyMorpheme defers EnableMorpheme collection during ScanStream / ScanStreamBatch
+	// until Program.EnsureMorpheme(sc, raw) is explicitly requested on that lane.
+	LazyMorpheme bool
 }
 
 // StreamStats holds zero-allocation morphology, lexical balance, UTF-8 validity,
@@ -1735,6 +1745,11 @@ func (c *ActionCtx) FHold() {
 }
 
 // Scratch accessors for streaming features and per-track results.
+
+// MorphemeReady reports whether Scratch.Morpheme has been populated for the current scan.
+func (sc *Scratch) MorphemeReady() bool {
+	return sc != nil && sc.morphemeDirty
+}
 
 func (sc *Scratch) NormBytes() []byte {
 	if !sc.Stats.HasDecoded || sc.Stats.NormLen <= 0 {

@@ -44,18 +44,22 @@ type RegionScanner struct {
 	shared   regionSharing
 }
 
-// Two bits per input in an eight-region submission. Resolve the mode
-// before compacting nonempty lanes or borrowing another lane's scratch.
-type regionModes uint16
+// Four bits per input in an eight-region submission (low two bits: decoding
+// mode; bit two: suppress per-region morpheme scan). Resolve the mode before
+// compacting nonempty lanes or borrowing another lane's scratch.
+type regionModes uint32
 type regionMode uint8
 
 const (
 	regionAuto regionMode = iota
 	regionLiteralPlus
 	regionJSONString
+
+	regionDecodeModeMask regionMode = 3
+	regionNoMorpheme     regionMode = 1 << 2
 )
 
-func (m regionModes) at(i int) regionMode { return regionMode(m >> (2 * i) & 3) }
+func (m regionModes) at(i int) regionMode { return regionMode(m >> (4 * i) & 15) }
 
 var (
 	errRegionState  = errors.New("ragel: invalid region scanner state")
@@ -94,12 +98,24 @@ func (s *RegionScanner) Push(index int, data []byte) (bool, error) {
 	return s.push(index, data, regionAuto)
 }
 
+// PushNoMorpheme is Push with per-region MorphemeSummary tokenization suppressed
+// even when StreamOptions.EnableMorpheme is active on the batch.
+func (s *RegionScanner) PushNoMorpheme(index int, data []byte) (bool, error) {
+	return s.push(index, data, regionAuto|regionNoMorpheme)
+}
+
 // PushLiteralPlus is Push for a region whose '+' characters are data.
 // It also applies after a form parser has translated its separators.
 // Inline percent decoding stays enabled, but the decoder need not
 // infer query syntax from other bytes in this region.
 func (s *RegionScanner) PushLiteralPlus(index int, data []byte) (bool, error) {
 	return s.push(index, data, regionLiteralPlus)
+}
+
+// PushLiteralPlusNoMorpheme is PushLiteralPlus with per-region MorphemeSummary
+// tokenization suppressed even when StreamOptions.EnableMorpheme is active.
+func (s *RegionScanner) PushLiteralPlusNoMorpheme(index int, data []byte) (bool, error) {
+	return s.push(index, data, regionLiteralPlus|regionNoMorpheme)
 }
 
 // PushJSONString submits the original contents of a framed JSON string,
@@ -122,7 +138,7 @@ func (s *RegionScanner) push(index int, data []byte, mode regionMode) (bool, err
 		return false, nil
 	}
 	s.stats.Bytes += len(data)
-	s.decoding |= regionModes(mode) << (2 * s.pending)
+	s.decoding |= regionModes(mode) << (4 * s.pending)
 	s.ids[s.pending], s.data[s.pending] = index, data
 	s.pending++
 	if s.pending == len(s.data) {

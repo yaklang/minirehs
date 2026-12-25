@@ -125,7 +125,7 @@ func (sc *Scratch) finishHistogram(n int) {
 
 // Keep each term rounded before summation in byte order. In particular,
 // a multiply-add here could change the last bit on FMA targets.
-const regionLogLimit = 512
+const regionLogLimit = 2048
 
 var regionLogProducts = func() (t [regionLogLimit]float64) {
 	for i := 1; i < len(t); i++ {

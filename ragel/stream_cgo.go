@@ -1177,8 +1177,9 @@ func (p *Program) initC99Decoder(sc *Scratch, rawTotal, decLimit, decCap int, mo
 	sd.stage_cap = C.int32_t(len(sc.sd.q1.data))
 	sd.stage_bytes = C.int32_t(cap(sc.normBuf))
 	sd.stage_words = C.int32_t(cap(sc.normSpan) - len(sc.normRawFrom))
-	sd.s0_query_plus_checked = boolToU8(mode != regionAuto)
-	sd.json_string = boolToU8(mode == regionJSONString)
+	decMode := mode & regionDecodeModeMask
+	sd.s0_query_plus_checked = boolToU8(decMode != regionAuto)
+	sd.json_string = boolToU8(decMode == regionJSONString)
 	sd.s0_convert_query_plus = 0
 	sd.s0_short_flags_checked = 0
 	sd.s0_strip_json_split = 0
@@ -1625,7 +1626,7 @@ func (p *Program) marshalC99RawIn(sc *Scratch, startI int, opts *StreamOptions, 
 	st.enable_sketch12 = boolToU8(opts.EnableSketch12)
 	st.enable_b64 = boolToU8(opts.EnableBase64Peek)
 	st.enable_inline_decode = boolToU8(opts.EnableInlineDecode)
-	st.enable_morpheme = boolToU8(opts.EnableMorpheme)
+	st.enable_morpheme = boolToU8(lv.enableMorpheme)
 	st.morpheme_done = 0
 
 	st.has_win_entropy = boolToU8(sc.Stats.HasWinEntropy)
@@ -1814,7 +1815,7 @@ func (p *Program) unmarshalC99RawOut(data []byte, sc *Scratch, startI int, opts 
 		}
 	}
 
-	if opts.EnableMorpheme && st.morpheme_done != 0 {
+	if lv.enableMorpheme && st.morpheme_done != 0 {
 		sc.Morpheme = *(*MorphemeSummary)(unsafe.Pointer(&sc.cgo.raw.morph))
 		sc.morphemeDirty = true
 	}
@@ -2002,16 +2003,40 @@ func (p *Program) runC99Batch8Fast(bData [][]byte, bSc []*Scratch, bLV []scanLoo
 	)
 }
 
-func (p *Program) runC99TrackBatch8Fast(bSc []*Scratch, bLV []scanLoopVars, decIdx []int) {
-	cnt := len(decIdx)
-	if cnt == 0 {
+func (p *Program) runC99TracksBatchFast(bSc []*Scratch, bLV []scanLoopVars, jobs []c99TrackJob) {
+	total := len(jobs)
+	if total == 0 {
 		return
 	}
-	if cnt == 1 {
-		idx := decIdx[0]
+	if total == 1 {
+		job := jobs[0]
+		idx := int(job.idx)
 		sc := bSc[idx]
-		normView := sc.normBuf[:sc.Stats.NormLen]
-		bLV[idx].decTrackCur, _ = p.runC99TrackFast(normView, bLV[idx].decTrackCur, sc.Stats.NormLen, sc, sc.decTrack.trackRuntime)
+		if job.isB64 {
+			if sc.Stats.B64Len-bLV[idx].b64TrackCur < 64 {
+				return
+			}
+			b64View := sc.b64Buf[:sc.Stats.B64Len]
+			bLV[idx].b64TrackCur, _ = p.runC99TrackFast(b64View, bLV[idx].b64TrackCur, sc.Stats.B64Len, sc, sc.b64Track.trackRuntime)
+		} else {
+			if sc.Stats.NormLen-bLV[idx].decTrackCur < 64 {
+				return
+			}
+			normView := sc.normBuf[:sc.Stats.NormLen]
+			bLV[idx].decTrackCur, _ = p.runC99TrackFast(normView, bLV[idx].decTrackCur, sc.Stats.NormLen, sc, sc.decTrack.trackRuntime)
+		}
+		return
+	}
+	remBytes := 0
+	for _, job := range jobs {
+		idx := int(job.idx)
+		if job.isB64 {
+			remBytes += bSc[idx].Stats.B64Len - bLV[idx].b64TrackCur
+		} else {
+			remBytes += bSc[idx].Stats.NormLen - bLV[idx].decTrackCur
+		}
+	}
+	if remBytes < c99MinChunk {
 		return
 	}
 	var (
@@ -2021,63 +2046,112 @@ func (p *Program) runC99TrackBatch8Fast(bSc []*Scratch, bLV []scanLoopVars, decI
 		ca       [8]*C.int32_t
 		preProdM [8]c99AutoMasks
 		prevCur  [8]int
+		subJobs  [8]c99TrackJob
 	)
-	for k := 0; k < cnt; k++ {
-		idx := decIdx[k]
-		sc := bSc[idx]
-		tr := sc.decTrack.trackRuntime
-		cur := bLV[idx].decTrackCur
-		limit := sc.Stats.NormLen
-		prevCur[k] = cur
-
-		st := &sc.cgo.raw.st
-		st.pos = C.int32_t(cur)
-		st.scan_limit = C.int32_t(limit)
-		st.n = C.int32_t(limit)
-		st.dec_limit = 0
-		st.next_win_end = -1
-		st.track_only = 1
-		st.collect_morph = 0
-		st.has_role_lut = 0
-		st.need_quote_bracket = 0
-		st.enable_sketch12 = 0
-		st.enable_b64 = 0
-		st.enable_inline_decode = 0
-
-		preProdM[k] = marshalTrackAutomatonIn(st, tr)
-		d[k] = (*C.uint8_t)(unsafe.Pointer(&sc.normBuf[0]))
-		cgo[k] = &sc.cgo.raw
-		cgo[k].can_fuse_dec = 0
-		cgo[k].dec_fused = 0
-		tf[k] = (*C.ragel_c_track_fixed)(unsafe.Pointer(&tr.trackFixed))
-		ca[k] = trackArenaPtr(tr)
-	}
-	C.ragel_scan_raw_batch8_fast(
-		(*C.ragel_c_prog)(p.cProg),
-		nil,
-		C.int32_t(cnt),
-		d[0], cgo[0], tf[0], nil, nil, ca[0], nil, nil, nil, nil,
-		d[1], cgo[1], tf[1], nil, nil, ca[1], nil, nil, nil, nil,
-		d[2], cgo[2], tf[2], nil, nil, ca[2], nil, nil, nil, nil,
-		d[3], cgo[3], tf[3], nil, nil, ca[3], nil, nil, nil, nil,
-		d[4], cgo[4], tf[4], nil, nil, ca[4], nil, nil, nil, nil,
-		d[5], cgo[5], tf[5], nil, nil, ca[5], nil, nil, nil, nil,
-		d[6], cgo[6], tf[6], nil, nil, ca[6], nil, nil, nil, nil,
-		d[7], cgo[7], tf[7], nil, nil, ca[7], nil, nil, nil, nil,
-	)
-	for k := 0; k < cnt; k++ {
-		idx := decIdx[k]
-		sc := bSc[idx]
-		st := &sc.cgo.raw.st
-		newCur := int(st.pos)
-		if sc.decTrack.lexer.limit != 0 {
-			sc.decTrack.consumeSyntax(sc)
+	flushSub := func(cnt int) {
+		if cnt == 0 {
+			return
 		}
-		if newCur > prevCur[k] {
-			marshalTrackAutomatonOut(st, sc.decTrack.trackRuntime, preProdM[k])
-			bLV[idx].decTrackCur = newCur
+		for k := 0; k < cnt; k++ {
+			job := subJobs[k]
+			idx := int(job.idx)
+			sc := bSc[idx]
+			var tr *trackRuntime
+			var cur, limit int
+			var bufPtr *C.uint8_t
+			if job.isB64 {
+				tr = sc.b64Track.trackRuntime
+				cur = bLV[idx].b64TrackCur
+				limit = sc.Stats.B64Len
+				bufPtr = (*C.uint8_t)(unsafe.Pointer(&sc.b64Buf[0]))
+			} else {
+				tr = sc.decTrack.trackRuntime
+				cur = bLV[idx].decTrackCur
+				limit = sc.Stats.NormLen
+				bufPtr = (*C.uint8_t)(unsafe.Pointer(&sc.normBuf[0]))
+			}
+			prevCur[k] = cur
+
+			st := &sc.cgo.raw.st
+			st.pos = C.int32_t(cur)
+			st.scan_limit = C.int32_t(limit)
+			st.n = C.int32_t(limit)
+			st.dec_limit = 0
+			st.next_win_end = -1
+			st.track_only = 1
+			st.collect_morph = 0
+			st.has_role_lut = 0
+			st.need_quote_bracket = 0
+			st.enable_sketch12 = 0
+			st.enable_b64 = 0
+			st.enable_inline_decode = 0
+
+			preProdM[k] = marshalTrackAutomatonIn(st, tr)
+			c := &sc.cgo.raw
+			c.can_fuse_dec = 0
+			c.dec_fused = 0
+			d[k] = bufPtr
+			cgo[k] = c
+			tf[k] = (*C.ragel_c_track_fixed)(unsafe.Pointer(&tr.trackFixed))
+			ca[k] = trackArenaPtr(tr)
+		}
+		if cnt == 1 {
+			C.ragel_scan_raw_fast((*C.ragel_c_prog)(p.cProg), nil, d[0], cgo[0], tf[0], nil, nil, ca[0], nil, nil, nil, nil)
+		} else {
+			C.ragel_scan_raw_batch8_fast(
+				(*C.ragel_c_prog)(p.cProg),
+				nil,
+				C.int32_t(cnt),
+				d[0], cgo[0], tf[0], nil, nil, ca[0], nil, nil, nil, nil,
+				d[1], cgo[1], tf[1], nil, nil, ca[1], nil, nil, nil, nil,
+				d[2], cgo[2], tf[2], nil, nil, ca[2], nil, nil, nil, nil,
+				d[3], cgo[3], tf[3], nil, nil, ca[3], nil, nil, nil, nil,
+				d[4], cgo[4], tf[4], nil, nil, ca[4], nil, nil, nil, nil,
+				d[5], cgo[5], tf[5], nil, nil, ca[5], nil, nil, nil, nil,
+				d[6], cgo[6], tf[6], nil, nil, ca[6], nil, nil, nil, nil,
+				d[7], cgo[7], tf[7], nil, nil, ca[7], nil, nil, nil, nil,
+			)
+		}
+		for k := 0; k < cnt; k++ {
+			job := subJobs[k]
+			idx := int(job.idx)
+			sc := bSc[idx]
+			st := &sc.cgo.raw.st
+			newCur := int(st.pos)
+			if job.isB64 {
+				if sc.b64Track.lexer.limit != 0 {
+					sc.b64Track.consumeSyntax(sc)
+				}
+				if newCur > prevCur[k] {
+					marshalTrackAutomatonOut(st, sc.b64Track.trackRuntime, preProdM[k])
+					bLV[idx].b64TrackCur = newCur
+				}
+			} else {
+				if sc.decTrack.lexer.limit != 0 {
+					sc.decTrack.consumeSyntax(sc)
+				}
+				if newCur > prevCur[k] {
+					marshalTrackAutomatonOut(st, sc.decTrack.trackRuntime, preProdM[k])
+					bLV[idx].decTrackCur = newCur
+				}
+			}
 		}
 	}
+
+	subCnt := 0
+	var usedMask uint8
+	for _, job := range jobs {
+		bit := uint8(1) << job.idx
+		if subCnt == 8 || (usedMask&bit) != 0 {
+			flushSub(subCnt)
+			subCnt = 0
+			usedMask = 0
+		}
+		subJobs[subCnt] = job
+		subCnt++
+		usedMask |= bit
+	}
+	flushSub(subCnt)
 }
 
 func unmarshalRawTrim(st *C.ragel_c_scan_state, lv *scanLoopVars) {
@@ -2119,3 +2193,37 @@ func (p *Program) rawPrefix(data []byte, sc *Scratch, lv *scanLoopVars) int {
 func cgoMask(p *[4]C.uint64_t) *[4]uint64 { return (*[4]uint64)(unsafe.Pointer(p)) }
 
 func cgoSketch(p *[12]C.float) *[12]float32 { return (*[12]float32)(unsafe.Pointer(p)) }
+
+func (p *Program) ensureMorphemeC99(sc *Scratch, raw []byte) {
+	var rawPtr *C.uint8_t
+	if len(raw) > 0 {
+		rawPtr = (*C.uint8_t)(unsafe.Pointer(&raw[0]))
+	}
+	var rawMaskPtr *C.uint64_t
+	if sc.statsDirtyMorph {
+		rawMaskPtr = (*C.uint64_t)(unsafe.Pointer(&sc.Stats.RawByteMask[0]))
+	}
+	var normPtr *C.uint8_t
+	var normMaskPtr *C.uint64_t
+	var normLen C.int32_t
+	hasDec := sc.Stats.HasDecoded && sc.Stats.NormLen > 0 && len(sc.normBuf) >= sc.Stats.NormLen
+	if hasDec {
+		normPtr = (*C.uint8_t)(unsafe.Pointer(&sc.normBuf[0]))
+		normLen = C.int32_t(sc.Stats.NormLen)
+		normMaskPtr = (*C.uint64_t)(unsafe.Pointer(&sc.Stats.NormByteMask[0]))
+	}
+	C.ragel_ensure_morpheme_fast(
+		(*C.ragel_c_prog)(p.cProg),
+		(*C.ragel_c_morpheme_summary)(unsafe.Pointer(&sc.Morpheme)),
+		rawPtr, C.int32_t(len(raw)),
+		rawMaskPtr,
+		normPtr, normLen,
+		normMaskPtr,
+		boolToU8(hasDec),
+		C.uint32_t(sc.Stats.URLEncBytes),
+		boolToU8(sc.Stats.QueryPlusDecoded),
+		C.uint32_t(sc.Stats.HTMLEntCount),
+		C.uint32_t(sc.Stats.HexUniEsc),
+	)
+	sc.morphemeDirty = true
+}

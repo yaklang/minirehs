@@ -39,7 +39,9 @@ func (p *Program) runC99TrackFast(_ []byte, cur, _ int, _ *Scratch, _ *trackRunt
 func (p *Program) runC99Batch8Fast(_ [][]byte, _ []*Scratch, _ []scanLoopVars, _ []c99AutoMasks, _ *StreamOptions) {
 }
 
-func (p *Program) runC99TrackBatch8Fast(_ []*Scratch, _ []scanLoopVars, _ []int) {
+func (p *Program) runC99TracksBatchFast(_ []*Scratch, _ []scanLoopVars, _ []c99TrackJob) {
 }
 
 func (p *Program) rawPrefix(data []byte, sc *Scratch, lv *scanLoopVars) int { return 0 }
+
+func (p *Program) ensureMorphemeC99(_ *Scratch, _ []byte) {}

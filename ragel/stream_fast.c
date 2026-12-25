@@ -5280,9 +5280,11 @@ int32_t ragel_scan_raw_fast(
             end_i = SCAN(STREAM_GENERAL);
         }
 maybe_fuse_dec:
-        if (!st->track_only && cgo->can_fuse_dec && dec_tf != NULL &&
+        if (!st->track_only && cgo->can_fuse_dec && dec_tf != NULL && dec_tf->lexer.limit == 0 &&
             st->enable_inline_decode && norm_buf != NULL) {
-            if (end_i < st->scan_limit && tf->lexer.limit == 0 &&
+            if (end_i < st->scan_limit &&
+                (tf->lexer.limit == 0 || st->lexer_mode == RAGEL_LEXER_LOCAL ||
+                 tf->field_lex.profile == RAGEL_FIELD_ALTERNATIVES) &&
                 (cgo->dec_fused || st->dec_track_cursor == 0) &&
                 cgo->sd.norm_out - st->dec_track_cursor >= 1024 + RAGEL_DEC_LOOKAHEAD_LAG) {
                 ragel_c_scan_state *dst = &cgo->dec_st;
@@ -5348,6 +5350,42 @@ void ragel_scan_raw_batch8_fast(
     if (count > 7) (void)ragel_scan_raw_fast(prog, role_lut, d7, cgo7, tf7, sf7, r7, ca7, nb7, ns7, dtf7, dca7);
 }
 
+void ragel_scan_raw_batch_items(
+    const ragel_c_prog *prog,
+    const uint8_t *role_lut,
+    const ragel_c_batch_item *items,
+    int32_t count
+) {
+    for (int32_t k = 0; k < count; ++k) {
+        const ragel_c_batch_item *it = &items[k];
+        (void)ragel_scan_raw_fast(
+            prog, role_lut,
+            it->data, it->cgo, it->tf, it->sf,
+            it->roles48, it->ca, it->nb, it->ns,
+            it->dtf, it->dca
+        );
+    }
+}
+
+void ragel_ensure_morpheme_fast(
+    const ragel_c_prog *prog,
+    ragel_c_morpheme_summary *sum,
+    const uint8_t *raw, int32_t raw_n,
+    const uint64_t *raw_byte_mask,
+    const uint8_t *norm, int32_t norm_n,
+    const uint64_t *norm_byte_mask,
+    uint8_t has_decoded,
+    uint32_t url_enc_bytes,
+    uint8_t used_query_plus,
+    uint32_t html_ent_count,
+    uint32_t hex_uni_esc
+) {
+    ragel_morpheme_scan_dual(
+        &prog->morph_prog, sum, raw, raw_n, raw_byte_mask,
+        norm, norm_n, norm_byte_mask, has_decoded,
+        url_enc_bytes, used_query_plus, html_ent_count, hex_uni_esc
+    );
+}
 
 int32_t ragel_raw_prefix(const ragel_c_prog *p, const uint8_t *data, int32_t n, ragel_c_scan_state *st) {
     st->first_non_ws = st->last_non_ws = -1;

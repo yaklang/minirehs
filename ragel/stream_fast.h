@@ -977,4 +977,38 @@ void ragel_scan_raw_batch8_fast(
     const uint8_t *d7, ragel_c_cgo_scratch *cgo7, ragel_c_track_fixed *tf7, ragel_c_scratch_fixed *sf7, int64_t *r7, int32_t *ca7, uint8_t *nb7, int32_t *ns7, ragel_c_track_fixed *dtf7, int32_t *dca7
 );
 
+typedef struct {
+    const uint8_t         *data;
+    ragel_c_cgo_scratch   *cgo;
+    ragel_c_track_fixed   *tf;
+    ragel_c_scratch_fixed *sf;
+    int64_t               *roles48;
+    int32_t               *ca;
+    uint8_t               *nb;
+    int32_t               *ns;
+    ragel_c_track_fixed   *dtf;
+    int32_t               *dca;
+} ragel_c_batch_item;
+
+void ragel_scan_raw_batch_items(
+    const ragel_c_prog *prog,
+    const uint8_t *role_lut,
+    const ragel_c_batch_item *items,
+    int32_t count
+);
+
+void ragel_ensure_morpheme_fast(
+    const ragel_c_prog *prog,
+    ragel_c_morpheme_summary *sum,
+    const uint8_t *raw, int32_t raw_n,
+    const uint64_t *raw_byte_mask,
+    const uint8_t *norm, int32_t norm_n,
+    const uint64_t *norm_byte_mask,
+    uint8_t has_decoded,
+    uint32_t url_enc_bytes,
+    uint8_t used_query_plus,
+    uint32_t html_ent_count,
+    uint32_t hex_uni_esc
+);
+
 #endif
