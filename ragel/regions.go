@@ -118,7 +118,7 @@ func (s *RegionScanner) Begin(ctx ContextFlag, opts StreamOptions, limits Region
 // preserving logical 8-lane batch accounting in RegionStats.Batches.
 // Call immediately after Begin; incompatible with region sharing.
 func (s *RegionScanner) EnableArena() bool {
-	if s.visit == nil || s.stats.Seen != 0 || s.shared.enabled {
+	if s.visit == nil || s.stats.Seen != 0 || s.shared.enabled || s.syntax.active() {
 		return false
 	}
 	if s.arena == nil {
