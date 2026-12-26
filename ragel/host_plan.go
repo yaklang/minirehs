@@ -52,7 +52,7 @@ func CompileHostPlan(s HostSpec) (*HostPlan, error) {
 // penultimate label. Last, Prev and Third mark the last three label starts.
 // Decoded only includes successfully decoded ACE labels.
 type HostFacts struct {
-	Colon, Close                                                              int
+	Colon, Close, LastColon, LastClose                                        int
 	Last, Prev, Third                                                         int
 	Labels, NameEnd                                                           int
 	Final, Interior, Deep, Decoded                                            uint64
@@ -73,7 +73,7 @@ type HostReader struct {
 }
 
 func (p *HostPlan) Start() HostReader {
-	return HostReader{plan: p, dfa: 1, dash: -1, f: HostFacts{Colon: -1, Close: -1, Simple: true}}
+	return HostReader{plan: p, dfa: 1, dash: -1, f: HostFacts{Colon: -1, Close: -1, LastColon: -1, LastClose: -1, Simple: true}}
 }
 
 func (p *HostPlan) Inspect(b []byte) HostFacts {
@@ -95,6 +95,12 @@ func (s *HostReader) push(c byte) {
 	f := &s.f
 	i := s.n
 	s.n++
+	if c == ':' {
+		f.LastColon = i
+	}
+	if c == ']' {
+		f.LastClose = i
+	}
 	if c == ']' && f.Close < 0 {
 		f.Close = i
 	}
