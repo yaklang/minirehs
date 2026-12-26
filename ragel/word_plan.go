@@ -1,0 +1,164 @@
+package ragel
+
+import "errors"
+
+// WordSpec defines an alphabet and up to eight independent sets of
+// trigrams. Code zero separates words. Codes must be below Stride (2..64).
+// For codes x,y,z a set contains the trigram iff bit z is set in row
+// x*Stride+y. Tags are arbitrary byte classes ORed over each word.
+//
+// Adjacent byte pairs are observed even at a word boundary. Count selects
+// individual bytes to count across the whole input including delimiters.
+type WordSpec struct {
+	Stride     int
+	Code, Tags [256]uint8
+	Trigrams   [][]uint64
+	Pairs      []BytePair
+	Count      [4]uint64
+}
+
+// BytePair contributes Bits to the cursor for each adjacent First, Second.
+type BytePair struct {
+	First, Second, Bits byte
+}
+
+type wordEntry struct {
+	id, tags, count byte
+}
+
+// WordPlan is an immutable compiled word projection. The table fuses
+// overlapping trigram declarations into one lookup per input symbol.
+type WordPlan struct {
+	alphabet [256]wordEntry
+	stride   int
+	out      []byte
+	first    [256]uint16
+	second   [][256]byte
+}
+
+// CompileWordPlan snapshots the caller's definitions. A dense alphabet
+// keeps the table small (at most 64^3 bytes for all eight projections).
+func CompileWordPlan(spec WordSpec) (*WordPlan, error) {
+	n := spec.Stride
+	if n < 2 || n > 64 || len(spec.Trigrams) > 8 || len(spec.Pairs) > 4096 {
+		return nil, errors.New("ragel: invalid word projection size")
+	}
+	p := &WordPlan{stride: n}
+	for i, c := range spec.Code {
+		if int(c) >= n {
+			return nil, errors.New("ragel: word code outside alphabet")
+		}
+		p.alphabet[i] = wordEntry{c, spec.Tags[i], uint8(spec.Count[i>>6]>>(i&63)) & 1}
+	}
+	p.out = make([]byte, n*n*n)
+	for k, rows := range spec.Trigrams {
+		if len(rows) != n*n {
+			return nil, errors.New("ragel: word trigram table has wrong dimensions")
+		}
+		for i, row := range rows {
+			if row>>n != 0 || row&1 != 0 || row != 0 && (i < n || i%n == 0) {
+				return nil, errors.New("ragel: word trigram contains delimiter or unknown code")
+			}
+			for z := 1; z < n; z++ {
+				if row>>(z&63)&1 != 0 {
+					p.out[i*n+z] |= 1 << k
+				}
+			}
+		}
+	}
+	for _, pair := range spec.Pairs {
+		row := p.first[pair.First]
+		if row == 0 {
+			p.second = append(p.second, [256]byte{})
+			row = uint16(len(p.second))
+			p.first[pair.First] = row
+		}
+		p.second[row-1][pair.Second] |= pair.Bits
+	}
+	return p, nil
+}
+
+// MatchWord recognizes one nonempty word. The tags and hits are only
+// meaningful when ok is true. An early separator rejects the whole word.
+func (p *WordPlan) MatchWord(data []byte) (tags, hits byte, ok bool) {
+	if p == nil || len(data) == 0 {
+		return 0, 0, false
+	}
+	n := p.stride
+	prev, base := 0, 0
+	for _, b := range data {
+		e := p.alphabet[b]
+		if e.id == 0 {
+			return 0, 0, false
+		}
+		tags |= e.tags
+		v := int(e.id)
+		hits |= p.out[base+v]
+		base = (prev + v) * n
+		prev = v * n
+	}
+	return tags, hits, true
+}
+
+// WordSpan identifies a maximal word, with byte offsets relative to the
+// current input only. A delimiter resets the trigram state.
+type WordSpan struct {
+	Start, End int
+	Tags, Hits byte
+}
+
+// WordCursor is a single-pass, allocation-free iterator. Mask, Pairs and
+// Count are final once Next returns false. The cursor borrows its data.
+type WordCursor struct {
+	plan  *WordPlan
+	data  []byte
+	pos   int
+	prev  uint16
+	Mask  [4]uint64
+	Count int
+	Pairs byte
+}
+
+// Words begins a new input. No bytes or adjacency state cross this boundary.
+func (p *WordPlan) Words(data []byte) WordCursor {
+	return WordCursor{plan: p, data: data}
+}
+
+// Next returns the next nonempty span in input order.
+func (s *WordCursor) Next() (WordSpan, bool) {
+	p := s.plan
+	if p == nil || s.pos >= len(s.data) {
+		return WordSpan{}, false
+	}
+	start, prev, base := s.pos, 0, 0
+	n := p.stride
+	var tags, hits byte
+	for i := s.pos; i < len(s.data); i++ {
+		b := s.data[i]
+		e := p.alphabet[b]
+		s.Mask[b>>6] |= uint64(1) << (b & 63)
+		s.Count += int(e.count)
+		if s.prev != 0 {
+			s.Pairs |= p.second[s.prev-1][b]
+		}
+		s.prev = p.first[b]
+		if e.id == 0 {
+			if start < i {
+				s.pos = i + 1
+				return WordSpan{start, i, tags, hits}, true
+			}
+			start = i + 1
+			continue
+		}
+		tags |= e.tags
+		v := int(e.id)
+		hits |= p.out[base+v]
+		base = (prev + v) * n
+		prev = v * n
+	}
+	s.pos = len(s.data)
+	if start == s.pos {
+		return WordSpan{}, false
+	}
+	return WordSpan{start, s.pos, tags, hits}, true
+}
