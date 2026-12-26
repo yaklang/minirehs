@@ -224,13 +224,81 @@ func (r *JSONStringReader) consume(b []byte, final bool) int {
 	return r.consumeField(b, final, nil, nil)
 }
 
-// When the field requests JSON, one decoder delivers both the token
-// facts and the derived grammar lane. Other transports remain independent.
+// asciiNamePrefix advances the canonical and mapped dictionary in
+// lockstep while both see the same bytes. Path and key hashes are
+// independent: the former consumes original octets, the latter folded
+// decoded octets. The first non-ASCII, control or escape remains owned
+// by the incremental decoder.
+type asciiNamePrefix struct {
+	state, first, starts    uint64
+	shape, firstShape, tags uint32
+	path, folded, history   uint64
+}
+
+func (p *JSONStringPlan) namePrefix(b []byte, x *asciiNamePrefix) int {
+	n := p.names
+	state, starts := uint64(0), n.starts|n.anchored
+	var first, history uint64
+	var shape, firstShape, tags uint32
+	path, fold := x.path, x.folded
+	i := 0
+	for ; i < len(b); i++ {
+		c := b[i]
+		if c-' ' >= 128-' ' || c == '"' || c == '\\' {
+			break
+		}
+		tags |= p.raw[c]
+		sym := &n.key[c]
+		shape += sym.shape
+		state = (state<<1&^n.anchored | starts) & sym.positions
+		starts = n.starts
+		if hit := state & n.hit; hit != 0 && first == 0 {
+			first, firstShape = hit, shape
+		}
+		history = history<<8 | uint64(c)
+		path = (path ^ uint64(c)) * jsonFNVPrime
+		fold = (fold ^ uint64(asciiLowerLUT[c])) * jsonFNVPrime
+	}
+	*x = asciiNamePrefix{state, first, starts, shape, firstShape, tags, path, fold, history}
+	return i
+}
+
+// A chunk may end in the prefix. Commit only what was consumed and
+// preserve the exact dictionary and escape states for the next chunk.
+func (r *JSONStringReader) beginName(b []byte, path *uint64) int {
+	if r.spelling != nil && len(b) > len(r.spelling.data) {
+		b = b[:len(r.spelling.data)]
+	}
+	x := asciiNamePrefix{path: *path, folded: r.key.hash}
+	n := r.plan.namePrefix(b, &x)
+	*path = x.path
+	if r.key.hashing {
+		r.key.hash = x.folded
+	}
+	r.state, r.starts, r.history = x.state, x.starts, x.history
+	f := &r.facts
+	f.Bytes, f.Tags = n, uint16(x.tags)
+	f.Name.Shape, f.Name.first, f.Name.FirstShape = x.shape, x.first, x.firstShape
+	if r.dest != nil && copy(r.dest, b[:n]) < n {
+		f.Status |= Overflow
+	}
+	if v := r.spelling; v != nil {
+		r.alias = x.state
+		v.Tags = byte(x.tags >> 16)
+		v.n = uint8(copy(v.data[:], b[:n]))
+	}
+	return n
+}
+
+// The same decoder supplies text facts and any active grammar lane.
 func (r *JSONStringReader) consumeField(b []byte, final bool, field *GrammarStream, path *uint64) int {
 	i, base := 0, r.facts.End
 	t := jsonSink{text: &r.jsonStringState}
 	if field != nil && field.field.Derived.View == JSONView {
 		t.stream = field
+	}
+	if path != nil && field == nil && base == r.facts.Start && r.plan.names != nil {
+		i = r.beginName(b, path)
 	}
 	for ; i < len(b); i++ {
 		c := b[i]
@@ -346,21 +414,10 @@ func (p *JSONStringPlan) read(b []byte, dst []byte, boundaries bool, spelling *J
 			tags |= p.raw[c]
 		}
 	} else {
-		starts = n.starts | n.anchored
-		for ; i < len(b); i++ {
-			c := b[i]
-			if c < 32 || c >= 128 || c == '"' || c == '\\' {
-				break
-			}
-			tags |= p.raw[c]
-			sym := &n.key[c]
-			shape += sym.shape
-			state = (state<<1&^n.anchored | starts) & sym.positions
-			starts = n.starts
-			if hit := state & n.hit; hit != 0 && first == 0 {
-				first, firstShape = hit, shape
-			}
-		}
+		var x asciiNamePrefix
+		i = p.namePrefix(b, &x)
+		state, first, starts = x.state, x.first, x.starts
+		shape, firstShape, tags = x.shape, x.firstShape, x.tags
 	}
 	closed := i < len(b) && b[i] == '"'
 	if spelling != nil {

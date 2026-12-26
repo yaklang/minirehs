@@ -142,3 +142,40 @@ func FuzzJSONProjectionChunks(f *testing.F) {
 		checkProjectedKey(t, p, b, int(i)%(len(b)+1))
 	})
 }
+
+func TestJSONMemberPrefixContinuation(t *testing.T) {
+	p := projectedText(t)
+	for _, s := range []string{"", "Book", "aBc.Name", "notebook", "key\\u0061", "Name\\n界", "B\\u016fok", "prefix\\\"", "a\\uD83D\\uDE03", "a\\x", "a\\", "a\x02b", "a\xff", strings.Repeat("book", 20) + "\\u00e1"} {
+		for _, size := range []int{0, 3, 64, 256} {
+			b := []byte(s + "\"next")
+			for cut := 0; cut <= len(b); cut++ {
+				var a, d JSONStringReader
+				var x, y JSONSpelling
+				var left, right [256]byte
+				if a.ResetSpelling(p, 7, left[:size], &x) != nil || d.ResetSpelling(p, 7, right[:size], &y) != nil {
+					t.Fatal("reset")
+				}
+				a.wantMarks, d.wantMarks = true, true
+				a.key = jsonKeyProjection{recover: true, hashing: true, hash: 23}
+				d.key = a.key
+				hash, want := uint64(33), uint64(33)
+				for i, part := range [][]byte{b[:cut], b[cut:]} {
+					// The standalone decoder supplies a byte-by-byte reference.
+					n := a.consumeField(part, i == 1, nil, &hash)
+					if d.consumeField(part, i == 1, nil, nil) != n {
+						t.Fatal("width")
+					}
+					if a.done {
+						break
+					}
+				}
+				for _, c := range b[:a.facts.End-7] {
+					want = (want ^ uint64(c)) * jsonFNVPrime
+				}
+				if hash != want || a.key != d.key || a.marks != d.marks || a.facts != d.facts || left != right || x != y {
+					t.Fatalf("projection mismatch size=%d cut=%d name=%q", size, cut, s)
+				}
+			}
+		}
+	}
+}
