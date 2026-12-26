@@ -256,3 +256,24 @@ func TestJSONFieldRootPairs(t *testing.T) {
 		}
 	}
 }
+
+func TestJSONCursorCommittedSpans(t *testing.T) {
+	raw := []byte("{\"blue\":true}")
+	p, err := CompileJSONContainer(JSONContainerSpec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := p.Read(raw, 0)
+	var e JSONEvent
+	if c.Slice(0, 1) != nil || !c.Next(&e) || c.Offset() == 0 {
+		t.Fatal("prefix")
+	}
+	n := c.Offset()
+	got := c.Slice(0, n)
+	if string(got) != string(raw[:n]) || cap(got) != n || &got[0] != &raw[0] {
+		t.Fatal("expected bounded borrowed span")
+	}
+	if c.Slice(-1, 0) != nil || c.Slice(1, 0) != nil || c.Slice(0, n+1) != nil {
+		t.Fatal("uncommitted span exposed")
+	}
+}

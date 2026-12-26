@@ -565,6 +565,16 @@ func (p *JSONContainerPlan) Read(data []byte, parent uint64) JSONCursor {
 
 // Next returns a pending JSONPrefix only when requested. If the consumer
 // does not claim any bytes the string proceeds normally on the next call.
+// Slice borrows a committed raw span. No pending suffix or bytes from
+// another cursor can enter a projection. A reader fed separate chunks
+// must retain its own materialized events instead.
+func (c *JSONCursor) Slice(start, end int) []byte {
+	if start < 0 || end < start || end > c.pos || end > len(c.data) {
+		return nil
+	}
+	return c.data[start:end:end]
+}
+
 func (c *JSONCursor) Next(out *JSONEvent) bool {
 	return c.nextEvent(out, 0, false)
 }
