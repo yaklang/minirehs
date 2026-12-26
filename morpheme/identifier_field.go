@@ -42,12 +42,28 @@ func (f *IdentifierField) Decimal(at int) int                { return f.field.De
 // complete, matching raw spans inside this chunk can advance a lane. No
 // source, projection or cursor is retained in the workspace.
 func (w *Workspace) FeedProjected(chunk []byte, f *IdentifierField) {
-	if f == nil || !f.field.HasSpans() || len(chunk) == 0 {
-		w.feedChunk(chunk, nil)
+	w.feedField(chunk, f, ragel.FormSpelling{})
+}
+
+// An attached single layer is only meaningful in the whole-field
+// declared form/query path. The ordinary byte decoder is authoritative
+// for independent hypotheses, incomplete inputs and nonprintable data.
+func (w *Workspace) feedField(chunk []byte, f *IdentifierField, form ragel.FormSpelling) {
+	var c ragel.LexemeCursor
+	words := f != nil && f.field.HasSpans() && len(chunk) > 0
+	if words {
+		c = f.field.Cursor(chunk, int(w.rawPos))
+	}
+	var attached bool
+	if form.Valid() && w.rawPos == 0 && w.cfg.DeclaredOnly &&
+		(w.cfg.Mode == ModeForm || w.cfg.Mode == ModeQuery) {
+		c, attached = c.WithForm(chunk, form)
+	}
+	if attached || words {
+		w.feedChunk(chunk, &c)
 		return
 	}
-	c := f.field.Cursor(chunk, int(w.rawPos))
-	w.feedChunk(chunk, &c)
+	w.feedChunk(chunk, nil)
 }
 
 func (l *laneLexer) comparisonKey() *ragel.LexemeMatch {

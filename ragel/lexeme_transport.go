@@ -70,6 +70,18 @@ func (f *LexemeField) BorrowForm(p *PercentPlan) bool {
 	return f.form != nil
 }
 
+// WithForm binds a complete, immutable, single-field input. Incremental
+// chunks cannot assume the same origins or decoder output coordinates.
+// Returning the cursor by value keeps its borrowed input local to the caller.
+func (c LexemeCursor) WithForm(src []byte, f FormSpelling) (LexemeCursor, bool) {
+	if !f.Valid() || len(src) != len(f.source) || &src[0] != &f.source[0] {
+		c.form = FormSpelling{}
+		return c, false
+	}
+	c.form = f
+	return c, true
+}
+
 // FormByte returns a single literal form escape at a known introducer.
 // Width is zero for incomplete or invalid input. A consumer crossing a
 // physical cut must resume its incremental decoder instead of looking
@@ -88,6 +100,9 @@ func (c *LexemeCursor) FormByte(b []byte, at, view int) (value byte, width int) 
 	}
 	if len(b) < width {
 		return 0, 0
+	}
+	if c != nil && uint(view) < uint(len(c.form.value)) && uint(at) < uint(len(c.form.source)) && &b[0] == &c.form.source[at] {
+		return c.form.value[view], width
 	}
 	if c != nil && c.field.live() && at >= c.begin && at < c.end {
 		f := c.field

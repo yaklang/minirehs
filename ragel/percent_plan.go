@@ -190,6 +190,7 @@ type PercentProjection struct {
 	mask                [4]uint64
 	ok, valid, expanded bool
 	trace               percentTrace
+	source              []byte
 }
 
 // Project decodes once for several consumers with different acceptance
@@ -214,6 +215,41 @@ func (p *PercentPlan) Project(storage, src []byte, sc *Scratch) PercentProjectio
 	v.valid = v.ok && (p.options.RequireUTF8 || v.mask[2]|v.mask[3] == 0 || utf8.Valid(v.data))
 	return v
 }
+
+// ProjectField additionally binds the immutable source for delivery to a
+// field reducer. Release the projection before reusing the input, storage
+// or Scratch. Project is sufficient for standalone decoding.
+func (p *PercentPlan) ProjectField(storage, src []byte, sc *Scratch) PercentProjection {
+	v := p.Project(storage, src, sc)
+	if v.ok {
+		v.source = src
+	}
+	return v
+}
+
+// FormSpelling is the exact, one-layer printable spelling of a single
+// immutable field. Its zero value has no authority over a decoder.
+type FormSpelling struct{ source, value []byte }
+
+// FormSpelling accepts a URI projection only when both plus interpretations
+// agree. Invalid escapes, controls and Unicode retain the incremental decoder
+// and its independent error, transform and output-budget accounting.
+func (v *PercentProjection) FormSpelling(src []byte) FormSpelling {
+	if v == nil || v.plan == nil || !v.ok || v.expanded || len(src) == 0 ||
+		len(src) != len(v.source) || &src[0] != &v.source[0] ||
+		v.trace.malformed || v.trace.escapedNUL || v.trace.rawNUL ||
+		v.mask[0]&0xffffffff != 0 || v.mask[1]>>63 != 0 || v.mask[2]|v.mask[3] != 0 {
+		return FormSpelling{}
+	}
+	opt := v.plan.options
+	if !opt.PlusAsSpace && v.trace.literalPlus || opt.EscapedPlusAsSpace && v.trace.escapedPlus {
+		return FormSpelling{}
+	}
+	return FormSpelling{source: src, value: v.data}
+}
+
+// Valid reports whether a committed layer is available.
+func (f FormSpelling) Valid() bool { return len(f.value) > 0 }
 
 // Read returns a read-only view, its exact mask, acceptance, and whether
 // the result is conclusive. A conclusive rejection can be shared as well.

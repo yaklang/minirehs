@@ -7,6 +7,7 @@ import "github.com/yaklang/minirehs/ragel"
 // SingleView and PreForkDerived require complete transport information.
 // The zero value keeps both views available and activates all grammars.
 type FieldRequest struct {
+	Form                                                          ragel.FormSpelling
 	Words                                                         *IdentifierField
 	Transfer, Hypothesis, Operand, Compact, Columns, Layout, Pair bool
 	SingleView, PreForkDerived, StopAfterRetained                 bool
@@ -50,7 +51,7 @@ func (w *Workspace) ReduceField(raw []byte, mode InputMode, view FieldRequest) {
 	} else if view.Pair && !view.Hypothesis {
 		w.ObserveEscapedLinePair()
 	}
-	w.FeedProjected(raw, view.Words)
+	w.feedField(raw, view.Words, view.Form)
 	if cfg.DeclaredOnly {
 		w.InsertTransportBoundary()
 	}

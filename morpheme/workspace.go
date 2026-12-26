@@ -541,6 +541,12 @@ func (w *Workspace) DeclaredFieldOverflowsSinglePrechecked(field []byte, mode In
 // already activated field. It borrows the same lexical projection as a
 // full reduction. The cursor rejects stale storage and unrelated views.
 func (w *Workspace) DeclaredFieldOverflowsProjected(field []byte, mode InputMode, singleView bool, words *IdentifierField) bool {
+	return w.DeclaredFieldOverflowsWithForm(field, mode, singleView, words, ragel.FormSpelling{})
+}
+
+// DeclaredFieldOverflowsWithForm keeps the exact physical positions, EOF
+// and overflow semantics while consuming an available one-layer spelling.
+func (w *Workspace) DeclaredFieldOverflowsWithForm(field []byte, mode InputMode, singleView bool, words *IdentifierField, form ragel.FormSpelling) bool {
 	cfg := DefaultConfig()
 	cfg.Mode, cfg.DeclaredOnly, cfg.Route, cfg.StopOnOverflow = mode, true, RouteShiftReduceB, true
 	if singleView && mode != ModePayload && len(field) <= int(cfg.Budget.MaxDecodeBytes) {
@@ -558,7 +564,7 @@ func (w *Workspace) DeclaredFieldOverflowsProjected(field []byte, mode InputMode
 		w.lanes[0].active = false
 		w.resetLane(1, w.derivedView, 0, true)
 	}
-	w.FeedProjected(field, words)
+	w.feedField(field, words, form)
 	w.InsertTransportBoundary()
 	w.Finish()
 	over := w.Status.HasOverflow()
