@@ -91,6 +91,7 @@ type Workspace struct {
 	observeColumns bool
 	observeLayout  bool
 	overflowOnly   bool
+	effectiveOnly  bool
 	layout         fieldLayout
 	columns        ColumnRecord
 	operand        operandObserver
@@ -135,6 +136,7 @@ func (w *Workspace) Reset(cfg Config) {
 	w.observeColumns = false
 	w.observeLayout = false
 	w.overflowOnly = false
+	w.effectiveOnly = false
 	w.rawPos = 0
 	w.curFieldID = 0
 	w.eventsByte = 0
@@ -606,6 +608,15 @@ func (w *Workspace) feedChunk(chunk []byte, tokens *ragel.LexemeCursor) {
 		if maxB > 0 && w.rawPos >= maxB {
 			w.Status |= StatusOverflowBytes | StatusPartial | StatusTruncated
 			return
+		}
+		// The derived lane owns the full prefix after the first real
+		// transport change. The old wire reducer then receives no new
+		// atoms. Reserve the maximum remaining stack flush even though no
+		// wire composites were requested. The derived budgets stay live.
+		if wire && w.effectiveOnly && w.derived.drv.changed && w.lanes[1].active &&
+			w.lanes[0].totalComps+2*MaxExprStackDepth < w.cfg.Budget.MaxComposites {
+			w.lanes[0].active = false
+			wire = false
 		}
 		if !w.overflowOnly && w.cfg.StopAfterRetained {
 			effIdx := 0

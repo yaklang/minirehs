@@ -7,6 +7,12 @@ import "github.com/yaklang/minirehs/ragel"
 // SingleView and PreForkDerived require complete transport information.
 // The zero value keeps both views available and activates all grammars.
 type FieldRequest struct {
+	// EffectiveTrack requests only the application grammar and original
+	// offsets. Supply complete upstream statistics for exactly this wire
+	// field. Only a confirmed declared transform can end the wire lexer.
+	// Leave nil for primary tokens, cross-view statistics, vectors, or any
+	// diagnostic requiring both the raw and effective interpretations.
+	EffectiveTrack                                                *ragel.StreamStats
 	Form                                                          ragel.FormSpelling
 	Words                                                         *IdentifierField
 	Transfer, Hypothesis, Operand, Compact, Columns, Layout, Pair bool
@@ -35,6 +41,15 @@ func (w *Workspace) ReduceField(raw []byte, mode InputMode, view FieldRequest) {
 		cfg.PreForkDerived = true
 	}
 	w.Reset(cfg)
+	// An ASCII spelling cannot leave an unfinished UTF-8 code point.
+	// Even one lexical event per input byte is below both budgets here.
+	// No shortcut applies to a private decoder or an ambiguous view.
+	if st := view.EffectiveTrack; st != nil && !privateView && !view.Columns && !view.Layout &&
+		(mode == ModeQuery || mode == ModeForm || mode == ModeJSON) && cfg.EnableDerivedView &&
+		st.BytesTotal == len(raw) && st.ValidUTF8 && st.HighBytes == 0 && st.HasDecoded &&
+		len(raw) < int(cfg.Budget.MaxAtoms) && len(raw) < int(cfg.Budget.MaxDecodeBytes) {
+		w.effectiveOnly = true
+	}
 	if view.Layout && !view.Hypothesis {
 		w.ObserveLayout()
 	}

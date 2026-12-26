@@ -2306,6 +2306,9 @@ func (w *Workspace) feedDualASCIIFast(chunk []byte, tokens *ragel.LexemeCursor, 
 				return i
 			}
 			i += k
+			if w.effectiveOnly {
+				return i
+			}
 			continue
 		}
 		if b < ' ' || b >= 0x7f || (bsSpecial && b == '\\') || (ampSpecial && b == '&') {
