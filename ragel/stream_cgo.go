@@ -1998,7 +1998,7 @@ func rawItemPtrs(data []byte, sc *Scratch, collectMorph, hasRoles, enableDec boo
 	return
 }
 
-const maxC99SingleCallBytes = 4096
+const maxC99SingleCallBytes = 16384
 
 func callScanRawFastChunked(
 	cProg *C.ragel_c_prog,
@@ -2058,7 +2058,7 @@ func (p *Program) runC99ArenaFast(bData [][]byte, bSc []*Scratch, bLV []scanLoop
 		p.runC99Batch8Fast(bData, bSc, bLV, nil, opts)
 		return
 	}
-	const maxC99ArenaBatchBytes = 4096
+	const maxC99ArenaBatchBytes = 8192
 	for off := 0; off < len(bData); {
 		end := off + 1
 		chunkBytes := len(bData[off])
@@ -2367,7 +2367,7 @@ func (p *Program) runC99TracksBatchFast(bSc []*Scratch, bLV []scanLoopVars, jobs
 		}
 	}
 
-	const maxC99TrackBatchBytes = 4096
+	const maxC99TrackBatchBytes = 16384
 	subCnt := 0
 	subBytes := 0
 	var usedMask uint64
