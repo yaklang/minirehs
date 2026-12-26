@@ -23,6 +23,7 @@ type TextPlan struct {
 	wordStats   bool
 	forms       *ASCIIClassifier
 	lex         grammarLexicon
+	contains    *literalPositions
 }
 
 func CompileTextPlan(s TextSpec) (*TextPlan, error) {
@@ -36,9 +37,25 @@ func CompileTextPlan(s TextSpec) (*TextPlan, error) {
 		}
 		p.open, p.close = s.Brackets[0], s.Brackets[1]
 	}
-	if err := p.lex.compile(s.Words); err != nil {
+	if err := p.lex.declare(s.Words); err != nil {
 		return nil, err
 	}
+	// A small set of substring terms needs no boundary, prefix or
+	// suffix state. Compile exact and folded positions in one register.
+	if p.lex.ids != 0 && p.lex.ids == p.lex.modes[WordContains] {
+		total := 0
+		for _, w := range s.Words {
+			total += len(w.Text)
+		}
+		if total <= 64 {
+			p.contains = new(literalPositions)
+			for _, w := range s.Words {
+				p.contains.appendWord(w.Text, int(w.ID-1), w.FoldASCII)
+			}
+			return p, nil
+		}
+	}
+	p.lex.build(s.Words)
 	return p, nil
 }
 
@@ -56,6 +73,7 @@ type TextReader struct {
 	trigrams                         *WordPlan
 	run                              wordRun
 	match                            wordState
+	positions                        uint64
 	wire                             requestValueState
 	status                           GrammarStatus
 	form                             uint16
@@ -144,7 +162,13 @@ func (s *TextReader) step(c byte, visit func(WordSpan)) {
 	if s.form != 0 && p.forms != nil {
 		s.form = p.forms.next[s.form][c]
 	}
-	if p.lex.ids != 0 {
+	if t := p.contains; t != nil {
+		s.positions = (s.positions<<1 | t.starts) & t.accept[c]
+		if s.positions&t.ends != 0 {
+			hits, _ := t.outputs(s.positions)
+			s.Words |= hits
+		}
+	} else if p.lex.ids != 0 {
 		ident := grammarIdent(c)
 		if s.match.right != 0 {
 			if !ident {
@@ -193,6 +217,20 @@ func (s *TextReader) Feed(chunk []byte, final bool, visit func(WordSpan)) Gramma
 		for _, c := range chunk {
 			if s.wireForm != 0 && s.wireForms != nil {
 				s.wireForm = s.wireForms.next[s.wireForm][c]
+			}
+			// Text projections that do not request source offsets need
+			// neither an assignment key nor a second source alphabet.
+			// Emit ordinary bytes straight into the view and grammar.
+			// Leave all escapes, pending and exceptional bytes to the
+			// transport state so a split triplet has exactly one owner.
+			if w.omitOffsets && w.pending == 0 && c != '%' && c != '+' && c != 0 &&
+				s.folded == nil && s.Bytes < len(w.data) && w.Status&Overflow == 0 {
+				w.RawEnd++
+				w.data[s.Bytes] = c
+				w.view.data = w.data[:s.Bytes+1]
+				w.view.mask[c>>6] |= uint64(1) << (c & 63)
+				s.step(c, visit)
+				continue
 			}
 			w.put(c)
 			// A malformed escape releases at most two pending bytes

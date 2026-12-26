@@ -199,11 +199,10 @@ type grammarLexicon struct {
 	classSet Class
 }
 
-func (l *grammarLexicon) compile(words []Word) error {
+func (l *grammarLexicon) declare(words []Word) error {
 	if len(words) > 64 {
 		return errors.New("ragel: more than 64 word IDs")
 	}
-	var items [2][]acItem
 	for i, w := range words {
 		if w.ID == 0 || w.ID > 64 || w.Match > WordBoundary || len(w.Text) == 0 || len(w.Text) > 64 {
 			return fmt.Errorf("ragel: invalid word at index %d", i)
@@ -218,6 +217,22 @@ func (l *grammarLexicon) compile(words []Word) error {
 		l.classes[k] = w.Class
 		l.classSet |= w.Class
 		l.modes[w.Match] |= bit
+	}
+	return nil
+}
+
+func (l *grammarLexicon) compile(words []Word) error {
+	if err := l.declare(words); err != nil {
+		return err
+	}
+	l.build(words)
+	return nil
+}
+
+func (l *grammarLexicon) build(words []Word) {
+	var items [2][]acItem
+	for _, w := range words {
+		k := w.ID - 1
 		group := 0
 		if w.FoldASCII {
 			group = 1
@@ -256,7 +271,6 @@ func (l *grammarLexicon) compile(words []Word) error {
 		m.buildTransitions(set, alpha, width, n)
 		l.ac[i] = m
 	}
-	return nil
 }
 
 type grammarCompiler struct {

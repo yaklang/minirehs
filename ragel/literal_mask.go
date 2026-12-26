@@ -223,21 +223,28 @@ type literalPositions struct {
 
 func compileLiteralPositions(spec []LiteralBit) *literalPositions {
 	p := new(literalPositions)
-	k := 0
 	for _, word := range spec {
-		p.starts |= uint64(1) << k
-		for i := 0; i < len(word.Text); i++ {
-			c := asciiLowerLUT[word.Text[i]]
-			p.accept[c] |= uint64(1) << k
-			if c >= 'a' && c <= 'z' {
-				p.accept[c-32] |= uint64(1) << k
-			}
-			k++
-		}
-		p.ends |= uint64(1) << (k - 1)
-		p.result[k-1] = uint8(word.Bit)
+		p.appendWord(word.Text, word.Bit, true)
 	}
 	return p
+}
+
+// The caller has already bounded the total length by the register width.
+// Case folding belongs to the individual term, not to the input view.
+func (p *literalPositions) appendWord(text string, bit int, fold bool) {
+	k := bits.Len64(p.ends)
+	p.starts |= uint64(1) << k
+	for i := 0; i < len(text); i++ {
+		c := text[i]
+		pos := uint64(1) << k
+		p.accept[c] |= pos
+		if fold && c|32 >= 'a' && c|32 <= 'z' {
+			p.accept[c^32] |= pos
+		}
+		k++
+	}
+	p.ends |= uint64(1) << (k - 1)
+	p.result[k-1] = uint8(bit)
 }
 
 func (p *literalPositions) outputs(seen uint64) (uint64, uint64) {

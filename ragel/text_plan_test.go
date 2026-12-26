@@ -313,3 +313,69 @@ func TestTextWordCallbackOrder(t *testing.T) {
 		}
 	}
 }
+
+func TestTextPlanSubstringRegister(t *testing.T) {
+	for _, count := range []int{56, 57, 58} {
+		words := []Word{
+			{ID: 64, Text: "aB", Match: WordContains, Class: 4},
+			{ID: 5, Text: "BaB", Match: WordContains, FoldASCII: true, Class: 2},
+			{ID: 2, Text: "\x00\xff", Match: WordContains, FoldASCII: true, Class: 8},
+			{ID: 3, Text: string(bytes.Repeat([]byte{'g'}, count)), Match: WordContains, FoldASCII: true, Class: 1},
+		}
+		p, e := CompileTextPlan(TextSpec{Words: words})
+		if e != nil || (p.contains != nil) != (count+7 <= 64) {
+			t.Fatal(count, e)
+		}
+		wire := CompilePercentPlan(PercentOptions{AllowMalformed: true})
+		for _, last := range []string{"bAB", "bab", "baB", "bAbab", "aB", "a"} {
+			raw := []byte(words[3].Text[:count-1] + "G%00%ff" + last)
+			want := uint64(1<<(3-1) | 1<<(2-1))
+			cl := Class(1 | 8)
+			if bytes.Contains([]byte(last), []byte("aB")) {
+				want |= 1 << 63
+				cl |= 4
+			}
+			if bytes.Contains(bytes.ToLower([]byte(last)), []byte("bab")) {
+				want |= 1 << 4
+				cl |= 2
+			}
+			for cut := 0; cut <= len(raw); cut++ {
+				var storage [96]byte
+				r := p.StartPercent(nil, wire, storage[:], nil)
+				r.Feed(raw[:cut], false, nil)
+				if st := r.Feed(raw[cut:], true, nil); st != 0 || r.Words != want || r.Classes != cl {
+					t.Fatalf("n=%d cut=%d last=%q status %v bits %x/%x class %x/%x", count, cut, last, st, r.Words, want, r.Classes, cl)
+				}
+			}
+		}
+	}
+}
+
+func TestTextProjectionIndependentOfOriginTracking(t *testing.T) {
+	p, err := CompileTextPlan(TextSpec{Words: []Word{{ID: 5, Text: "Ab", FoldASCII: true, Match: WordContains, Class: 3}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, plus := range []bool{true, false} {
+		wire := CompilePercentPlan(PercentOptions{AllowMalformed: true, PlusAsSpace: plus, EscapedPlusAsSpace: !plus})
+		for _, src := range [][]byte{[]byte("Ab+%2B%30%41b"), []byte("\x00\xff%00a%4%62bb"), []byte("aBC%dZb%"), []byte("a%62%f0%9f%8c%a6%2"), []byte("ab%" + "xx%0+%A%")} {
+			for sz := 0; sz <= len(src); sz++ {
+				for cut := 0; cut <= len(src); cut++ {
+					var buf, other [64]byte
+					var o [64]uint16
+					a, b := p.StartPercent(nil, wire, buf[:sz], nil), p.StartPercent(nil, wire, other[:sz], o[:])
+					for i, x := range [][]byte{src[:cut], src[cut:]} {
+						u, v := a.Feed(x, i == 1, nil), b.Feed(x, i == 1, nil)
+						if u != v || a.Bytes != b.Bytes || a.RawBytes != b.RawBytes || !bytes.Equal(buf[:], other[:]) || a.Words != b.Words || a.Classes != b.Classes || a.Mask != b.Mask {
+							t.Fatalf("%q plus=%v sz=%d cut=%d part=%d inconsistent emission", src, plus, sz, cut, i)
+						}
+					}
+					y, z := a.Projection(), b.Projection()
+					if y.ok != z.ok || y.valid != z.valid || y.trace != z.trace || y.mask != z.mask || !bytes.Equal(y.data, z.data) {
+						t.Fatalf("%q plus=%v sz=%d cut=%d inconsistent projection", src, plus, sz, cut)
+					}
+				}
+			}
+		}
+	}
+}
