@@ -26,8 +26,8 @@ func (p *FoldedTokenPlan) Header(data, scratch []byte, hash bool) HeaderName {
 // A line-bound reader stops an unfinished name at the first LF. The
 // standalone Header API has always accepted a preframed field.
 type headerBreak struct {
-	end int
-	nul bool
+	end, start int
+	nul        bool
 }
 
 func (p *FoldedTokenPlan) header(data, scratch []byte, hash bool, line *headerBreak) HeaderName {
@@ -104,6 +104,9 @@ func (p *FoldedTokenPlan) finishHeader(data, scratch []byte, i int, h uint64, ha
 	}
 	if i == 0 {
 		return HeaderName{}
+	}
+	if line != nil {
+		line.start = start
 	}
 	out := HeaderName{Delimiter: i, Raw: data[start:end], Valid: valid}
 	if end-start > len(scratch) {

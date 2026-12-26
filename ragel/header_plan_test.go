@@ -58,11 +58,11 @@ func checkHeaderBlock(t testing.TB, p *HeaderPlan, b []byte, cut int) {
 			raw = bytes.TrimRight(raw, "\r")
 			first := base + committed
 			committed = len(b) - len(tail)
-			line, rest := p.Split(src, scratch[:], true, &f)
+			line, rest, low := p.Split(src, scratch[:], true, &f)
 			name := p.tokens.Header(raw, ref[:], true)
 			nul := bytes.IndexByte(raw, 0) >= 0
 			if !bytes.Equal(line, raw) || !bytes.Equal(rest, tail) || (rest != nil) != term ||
-				f.Delimiter != name.Delimiter || !bytes.Equal(f.Raw, name.Raw) || !bytes.Equal(f.Lower, name.Lower) ||
+				f.Delimiter != name.Delimiter || !bytes.Equal(f.Raw(line), name.Raw) || !bytes.Equal(low, name.Lower) ||
 				name.Valid != f.Valid || f.HasNUL != nul || f.Hash != name.Hash {
 				t.Fatalf("line %q split %+v name %+v", raw, f, name)
 			}
@@ -77,8 +77,8 @@ func checkHeaderBlock(t testing.TB, p *HeaderPlan, b []byte, cut int) {
 				want.ValueStart = want.Delimiter + 1 + len(value) - len(bytes.TrimLeft(value, " \t\r"))
 				v := bytes.Trim(value, " \t\r")
 				want.ValueEnd = want.ValueStart + len(v)
-				if !bytes.Equal(v, f.Value) {
-					t.Fatalf("value mismatch %q %q", v, f.Value)
+				if !bytes.Equal(v, f.Value(line)) {
+					t.Fatalf("value mismatch %q %q", v, f.Value(line))
 				}
 				for _, key := range p.fields[1:] {
 					if len(key.name) == len(name.Raw) && strings.ToLower(string(name.Raw)) == key.name {
@@ -129,7 +129,7 @@ func TestHeaderPlanBlock(t *testing.T) {
 	var f HeaderLine
 	b := []byte("TAG: flags\r\nextension: first\n\r\n")
 	if n := testing.AllocsPerRun(300, func() {
-		_, tail := p.Split(b, scratch[:], false, &f)
+		_, tail, _ := p.Split(b, scratch[:], false, &f)
 		if f.ID != 2 || f.Hash != 0 {
 			panic("first")
 		}

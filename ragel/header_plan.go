@@ -109,42 +109,43 @@ func (p *HeaderPlan) identify(b []byte) HeaderIdentity {
 	return p.fields[id].HeaderIdentity
 }
 
-// HeaderLine borrows the original name and value. Lower uses caller
-// scratch for short names. Wire padding is excluded from Raw and Value.
-// HasNUL covers the entire line, not the next field or the body.
+// HeaderLine contains offsets into one physical line. Neither the
+// caller's scratch nor the source is retained in this result.
 type HeaderLine struct {
 	HeaderIdentity
-	HeaderName
-	Value  []byte
-	HasNUL bool
+	NameStart, NameEnd, Delimiter int
+	ValueStart, ValueEnd          int
+	Hash                          uint64
+	Valid, HasNUL                 bool
 }
 
-// Split reads exactly one header line. A zero-length line ends the block.
-// A nil suffix means that no LF was present. The returned line excludes
-// LF and trailing CRs. A known key commits its prefix before the value
-// scan. On a dispatch miss the token reader handles malformed names and
-// the line boundary together. Scratch must not overlap the input.
-func (p *HeaderPlan) Split(data, scratch []byte, hash bool, out *HeaderLine) (line, rest []byte) {
+func (f *HeaderLine) Raw(line []byte) []byte   { return line[f.NameStart:f.NameEnd] }
+func (f *HeaderLine) Value(line []byte) []byte { return line[f.ValueStart:f.ValueEnd] }
+
+// Split reads one line. An empty line ends the block. A nil suffix
+// means that no LF was present. The line excludes LF and trailing CRs.
+// Lower is returned separately because it borrows scratch for short
+// names, while callers may keep the wire offsets. Scratch must not
+// overlap the input. A dispatch miss resumes with the bounded token
+// recognizer and cannot consume a delimiter from a later field.
+func (p *HeaderPlan) Split(data, scratch []byte, hash bool, out *HeaderLine) (line, rest, lower []byte) {
 	id, n := p.keys.Prefix(data)
 	var stop headerBreak
 	if id != 0 {
 		entry := &p.fields[id]
-		low := scratch
-		if len(low) < len(entry.name) {
-			low = make([]byte, len(entry.name))
+		if len(scratch) < len(entry.name) {
+			scratch = make([]byte, len(entry.name))
 		}
-		low = low[:len(entry.name)]
-		copy(low, entry.name)
-		out.HeaderIdentity = entry.HeaderIdentity
-		out.HeaderName = HeaderName{Delimiter: n - 1, Raw: data[:n-1], Lower: low, Valid: true}
+		lower = scratch[:len(entry.name)]
+		copy(lower, entry.name)
+		*out = HeaderLine{HeaderIdentity: entry.HeaderIdentity, Delimiter: n - 1, NameEnd: n - 1, Valid: true}
 		if hash {
 			out.Hash = entry.hash
 		}
 	} else {
 		stop.end = len(data)
-		out.HeaderName = p.tokens.header(data, scratch, hash, &stop)
-		out.HeaderIdentity = HeaderIdentity{}
-		if out.Delimiter < 0 {
+		name := p.tokens.header(data, scratch, hash, &stop)
+		if name.Delimiter < 0 {
 			if stop.end < len(data) {
 				rest = data[stop.end+1:]
 			}
@@ -152,24 +153,26 @@ func (p *HeaderPlan) Split(data, scratch []byte, hash bool, out *HeaderLine) (li
 			for i > 0 && data[i-1] == '\r' {
 				i--
 			}
-			out.Value = nil
-			out.HasNUL = stop.nul
-			return data[:i], rest
+			*out = HeaderLine{Delimiter: -1, ValueStart: i, ValueEnd: i, HasNUL: stop.nul}
+			return data[:i], rest, nil
 		}
-		if !out.Valid {
-			out.HeaderIdentity = p.identify(out.Raw)
+		*out = HeaderLine{Delimiter: name.Delimiter, NameStart: stop.start, NameEnd: stop.start + len(name.Raw), Hash: name.Hash, Valid: name.Valid}
+		lower = name.Lower
+		if !name.Valid {
+			out.HeaderIdentity = p.identify(name.Raw)
 		}
-		n = out.Delimiter + 1
+		n = name.Delimiter + 1
 	}
 	value, rest, nul := p.lines.Marked(data[n:])
 	out.HasNUL = stop.nul || nul
 	line = data[:n+len(value)]
-	for len(value) > 0 && cookieSpace(value[0]) {
-		value = value[1:]
+	start, end := 0, len(value)
+	for start < end && cookieSpace(value[start]) {
+		start++
 	}
-	for len(value) > 0 && cookieSpace(value[len(value)-1]) {
-		value = value[:len(value)-1]
+	for end > start && cookieSpace(value[end-1]) {
+		end--
 	}
-	out.Value = value
-	return line, rest
+	out.ValueStart, out.ValueEnd = n+start, n+end
+	return line, rest, lower
 }
