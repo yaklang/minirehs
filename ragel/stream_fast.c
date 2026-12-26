@@ -2809,6 +2809,64 @@ static RAGEL_NOINLINE void ragel_morph_bracket_quote(ragel_c_scan_state *st, uin
 #include "morph_block.h"
 
 #ifdef RAGEL_BLOCK_STATS
+#ifdef RAGEL_RAW_NEON
+// Consecutive 24-byte windows at stride 12 share one complete half.
+// Retain that half's bytes, frequencies and preceding occurrence tags
+// in registers. Each new half supplies just 12 bytes, including at EOF.
+static RAGEL_NOINLINE void ragel_win24_run(
+    const uint8_t *data, ragel_c_scan_state *st, unsigned windows
+) {
+    // Zero means unseen. A run in a field of at most 512 bytes has at
+    // most 42 halves, so one-based half numbers fit without wrapping.
+    uint8_t last[256] = {0};
+    uint8x16_t left = vdupq_n_u8(0), left_freq = left, left_prev = left;
+    for (unsigned j = 0; j <= windows; ++j) {
+        uint8x16_t right = vdupq_n_u8(0), right_freq = right, right_prev = right;
+        memcpy(&right, data + 12 * j, 12);
+        uint8x16_t total = left_freq;
+#if defined(__clang__)
+#pragma clang loop unroll(full)
+#elif defined(__GNUC__) && __GNUC__ >= 8
+#pragma GCC unroll 12
+#endif
+        for (unsigned k = 0; k < 12; ++k) {
+            uint8_t b = right[k];
+            right_prev[k] = last[b];
+            last[b] = (uint8_t)(j + 1);
+            // Subtracting an equality mask increments matching lanes.
+            uint8x16_t key = vdupq_n_u8(b);
+            right_freq = vsubq_u8(right_freq, vceqq_u8(right, key));
+            total = vsubq_u8(total, vceqq_u8(left, key));
+        }
+        if (j) {
+            // A previous tag below j means first occurrence in this
+            // window. For a first occurrence on the right, its local
+            // frequency already covers the whole window.
+            uint8x16_t start = vdupq_n_u8((uint8_t)j);
+            uint8x16_t one = vdupq_n_u8(1);
+            uint32_t mask = raw_bits_pair(
+                vandq_u8(vcltq_u8(left_prev, start), vcgtq_u8(total, one)),
+                vandq_u8(vcltq_u8(right_prev, start), vcgtq_u8(right_freq, one))
+            ) & 0x0fff0fffu;
+            uint8_t freq[32];
+            vst1q_u8(freq, total);
+            vst1q_u8(freq + 16, right_freq);
+            // Visit only repeated bytes, still in first-occurrence order.
+            double sum = 0;
+            for (; mask; mask &= mask - 1)
+                sum += ragel_win24_clog2c[freq[__builtin_ctz(mask)]];
+            double h = ragel_win24_finish(sum);
+            if (h < st->min_win_entropy) st->min_win_entropy = h;
+            if (h > st->max_win_entropy) st->max_win_entropy = h;
+        }
+        left = right;
+        left_freq = right_freq;
+        left_prev = right_prev;
+    }
+    st->has_win_entropy = 1;
+}
+#endif
+
 // In each band of twelve, a byte belongs to one or two adjacent windows.
 // Accumulate the suffix counts from right to left. Each byte of counts
 // is a separate counter, with at most 24 increments and no carry.
@@ -5140,6 +5198,16 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
             int32_t wi = st->next_win_end;
             if (!content && st->win_step < i - wi) {
                 if (st->win_step == 12 && i - wi > 24) {
+#ifdef RAGEL_RAW_NEON
+                    // Share halves across groups only when more than four
+                    // complete windows fit before this commit boundary.
+                    if (n <= 512 && i - wi > 48) {
+                        int32_t windows = 1 + (i - 1 - wi) / 12;
+                        ragel_win24_run(data + (wi - 23), st, (unsigned)windows);
+                        st->next_win_end = wi + 12 * windows;
+                        break;
+                    }
+#endif
                     int four = i - wi > 36;
                     int32_t advance = four ? 48 : 36;
                     ragel_win24_overlap(data + (wi - 23), st, four);

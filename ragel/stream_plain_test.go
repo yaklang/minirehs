@@ -940,3 +940,30 @@ func TestWindowEntropyOverlap(t *testing.T) {
 		check(distinct)
 	}
 }
+
+func TestWindowEntropyHalfHistory(t *testing.T) {
+	x := newProductPrefixTest(t)
+	// The same value occurs again just outside each window. Make a
+	// single pair repeat across the boundary of two adjacent halves.
+	// A stale tag or a dropped lane changes that window's minimum.
+	text := bytes.Repeat([]byte("BCDEFGHIJKLMnopqrstuvwxy"), 22)
+	for half := 0; half < 41; half++ {
+		for lane := 0; lane < 12; lane++ {
+			at := 12*half + lane
+			raw := bytes.Clone(text[:504])
+			raw[at+12] = raw[at]
+			x.check(t, raw, 0, x.modes[1])
+		}
+	}
+	// Exercise the single-group boundary, the longest run and the
+	// change of stride. A callback ends the current committed span.
+	for _, n := range []int{71, 72, 73, 503, 504, 505, 512, 513} {
+		for _, split := range []int{0, 69, 70, 71, 72, 83, 287, 407} {
+			raw := bytes.Repeat([]byte("MMMMMMNNNOPPQQRRRTTTTUUV"), 22)[:n:n]
+			if split+2 <= n {
+				copy(raw[split:], "AS")
+			}
+			x.check(t, raw, 0, x.modes[1])
+		}
+	}
+}
