@@ -194,7 +194,7 @@ func TestFormRandomChunkAndQuerySemantics(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if q.value['+'] != 32 || p.value['+'] != 1 {
+	if uint16(q.value['+']) != 32 || uint16(p.value['+']) != 1 {
 		t.Fatal("plus semantics")
 	}
 	if _, err := CompileQueryPlan(FormSpec{Root: '&'}); err == nil {

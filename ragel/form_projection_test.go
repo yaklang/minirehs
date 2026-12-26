@@ -164,3 +164,72 @@ func TestFormProjectionResetAndIsolation(t *testing.T) {
 		}
 	}
 }
+
+func TestFormValueInstructionsAcrossChunks(t *testing.T) {
+	spec := FormSpec{}
+	spec.ValueFlags['+'], spec.ValueFlags[' '], spec.ValueFlags['&'] = 1, 2, 4
+	var a AssignmentSpec
+	a.Tags['+'], a.Tags[' '], a.Tags['&'] = 8, 16, 32
+	a.Fragments = []LiteralBit{{0, "+x"}, {1, "x+"}, {2, "++"}, {3, "r+"}, {4, "&x"}}
+	a.Followed = 1 << 2
+	actions, err := CompileAssignments(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, compile := range []func(FormSpec) (*FormPlan, error){CompileFormPlan, CompileQueryPlan} {
+		base, err := compile(spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		plan := base.WithAssignments(actions)
+		b := []byte("a=x+Xr++&b=++")
+		for _, p := range []*FormPlan{base, plan, plan.WithAssignments(nil)} {
+			for cut := 0; cut <= len(b); cut++ {
+				var r FormReader
+				if r.Reset(p, 0, FormComponents{}, nil) != nil {
+					t.Fatal("reset")
+				}
+				count := 0
+				for part, chunk := range [][]byte{b[:cut], b[cut:]} {
+					for {
+						var e FormEvent
+						n, ok, err := r.Next(chunk, part == 1, &e)
+						if err != nil {
+							t.Fatal(err)
+						}
+						chunk = chunk[n:]
+						if !ok {
+							break
+						}
+						want := uint16(2)
+						if p.literalPlus {
+							want = 1
+						}
+						if e.ValueFlags != want || !e.Plus {
+							t.Fatalf("split %d tags %+v", cut, e)
+						}
+						var tokens uint64
+						var tags uint16
+						if p == plan {
+							tags = 8
+							if count == 0 {
+								tokens = 15
+							}
+						}
+						got := r.Assignment()
+						if got.ValueTags != tags || got.ValueTokens != tokens {
+							t.Fatalf("split %d value %d: %+v", cut, count, got)
+						}
+						count++
+						if len(chunk) == 0 {
+							break
+						}
+					}
+				}
+				if count != 2 {
+					t.Fatalf("split %d count %d", cut, count)
+				}
+			}
+		}
+	}
+}

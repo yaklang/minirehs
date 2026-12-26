@@ -74,12 +74,15 @@ func CompileAssignments(s AssignmentSpec) (*AssignmentPlan, error) {
 func (p *FormPlan) WithAssignments(a *AssignmentPlan) *FormPlan {
 	clone := *p
 	clone.assignment = a
-	// The low half is the translated value view. Wire tags in the
-	// upper half describe the same octet before any form translation.
+	// Bits 0..15 describe the translated value. Bits 16..31 describe
+	// the raw octet. Rebinding must keep the framing actions intact.
 	for i := range clone.value {
-		clone.value[i] &= 65535
+		clone.value[i] &^= 0xffff0000 | formActionWord
 		if a != nil {
-			clone.value[i] |= uint32(a.tags[i]) << 16
+			clone.value[i] |= uint64(a.tags[i]) << 16
+			if a.start[i] {
+				clone.value[i] |= formActionWord
+			}
 		}
 	}
 	return &clone

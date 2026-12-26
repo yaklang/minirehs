@@ -331,29 +331,36 @@ func (c *formScan) read(p *FormPlan, raw []byte, final bool, out *FormPair, inde
 				c.object.step(p.objects, ch, at-first)
 			}
 			if at == first && ch == p.root && p.root != 0 {
-				flags |= p.value[ch] & 0xffff0000
+				flags |= uint32(p.value[ch]) & 0xffff0000
 				out.Rooted = true
 			} else {
-				flags |= p.value[ch]
+				flags |= uint32(p.value[ch])
 			}
 			last = ch
 			i++
 		}
 	tags:
-		for i < len(raw) {
-			ch := raw[i]
-			if ch == '&' {
-				break
+		{
+			live := c.assignment.ac != 0 || c.assignment.deferred != 0
+			for i < len(raw) {
+				ch := raw[i]
+				op := p.value[ch]
+				if live || op>>32 != 0 {
+					if op&formActionEnd != 0 {
+						break
+					}
+					if live || op&formActionWord != 0 {
+						c.assignment.facts.ValueTokens |= c.assignment.fragment(p.assignment, ch)
+						live = c.assignment.ac != 0 || c.assignment.deferred != 0
+					}
+					if op&formActionPlus != 0 {
+						c.details.ValuePlus = true
+						c.notePlus(base + i)
+					}
+				}
+				flags |= uint32(op)
+				i++
 			}
-			if a := p.assignment; a != nil && (c.assignment.ac != 0 || c.assignment.deferred != 0 || a.start[ch]) {
-				c.assignment.facts.ValueTokens |= c.assignment.fragment(a, ch)
-			}
-			if ch == '+' {
-				c.details.ValuePlus = true
-				c.notePlus(base + i)
-			}
-			flags |= p.value[ch]
-			i++
 		}
 	valueEnd:
 		out.ValueFlags = uint16(flags)

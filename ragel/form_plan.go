@@ -13,13 +13,22 @@ type FormSpec struct {
 	MaxDepth, MaxPartBytes int
 }
 
+// The low lanes retain translated and wire tags. The upper bits mark
+// the few bytes that can change framing, plus positions or a literal
+// automaton at rest. Continuation always takes precedence over a skip.
+const (
+	formActionPlus uint64 = 1 << (32 + iota)
+	formActionEnd
+	formActionWord
+)
+
 // FormPlan is immutable. Only the optional index projection needs state
 // beyond a single pair. A nil FormIndex disables subscript projection.
 type FormPlan struct {
 	assignment        *AssignmentPlan
 	names             *NamePlan
 	objects           *EncodedObjectPlan
-	value             [256]uint32
+	value             [256]uint64
 	root              byte
 	literalPlus       bool
 	maxDepth, maxPart uint8
@@ -36,9 +45,10 @@ func CompileFormPlan(s FormSpec) (*FormPlan, error) {
 	p := &FormPlan{names: s.Names, objects: s.Objects, root: s.Root,
 		maxDepth: uint8(s.MaxDepth), maxPart: uint8(s.MaxPartBytes)}
 	for c, v := range s.ValueFlags {
-		p.value[c] = uint32(v)
+		p.value[c] = uint64(v)
 	}
-	p.value['+'] = p.value[' ']
+	p.value['+'] = p.value[' '] | formActionPlus
+	p.value['&'] |= formActionEnd
 	return p, nil
 }
 
@@ -50,7 +60,7 @@ func CompileQueryPlan(spec FormSpec) (*FormPlan, error) {
 		return nil, err
 	}
 	p.literalPlus = true
-	p.value['+'] = uint32(spec.ValueFlags['+'])
+	p.value['+'] = uint64(spec.ValueFlags['+']) | formActionPlus
 	return p, nil
 }
 
