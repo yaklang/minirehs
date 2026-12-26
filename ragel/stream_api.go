@@ -2228,12 +2228,12 @@ func (sc *Scratch) TrackActiveChainWords(tr TrackKind) [DirtyChainWords]uint64 {
 	return t.dirtyChainMask
 }
 
-func (t *trackRuntime) hasAnyDirtyEffect() bool {
+func (t *trackRuntime) hasDirtyEffectExcept(ignore uint32) bool {
 	if len(t.chainHits) > DirtyChainWords*64 {
 		return true
 	}
 	return (t.dirtyChainMask[0] | t.dirtyChainMask[1] | t.dirtyChainMask[2] | t.dirtyChainMask[3] |
-		uint64(t.dirtyFlagWords) |
+		uint64(t.dirtyFlagWords&^ignore) |
 		t.dirtySlotMask[0] | t.dirtySlotMask[1] |
 		t.dirtyRegMask[0] | t.dirtyRegMask[1]) != 0
 }
@@ -2241,14 +2241,15 @@ func (t *trackRuntime) hasAnyDirtyEffect() bool {
 // ZeroTrackEffects reports in O(1) whether TrackRaw, any active TrackDecoded,
 // and any active TrackBase64 completed with zero chain progressions/hits,
 // zero flags, zero nonzero slots, and zero nonzero registers.
-func (sc *Scratch) ZeroTrackEffects() bool {
-	if sc == nil || sc.rawTrack.hasAnyDirtyEffect() {
+func (sc *Scratch) ZeroTrackEffects() bool { return sc.zeroTrackEffectsExcept(0) }
+func (sc *Scratch) zeroTrackEffectsExcept(ignore uint32) bool {
+	if sc == nil || sc.rawTrack.hasDirtyEffectExcept(ignore) {
 		return false
 	}
-	if sc.Stats.HasDecoded && sc.decTrack.trackRuntime != nil && sc.decTrack.hasAnyDirtyEffect() {
+	if sc.Stats.HasDecoded && sc.decTrack.trackRuntime != nil && sc.decTrack.hasDirtyEffectExcept(ignore) {
 		return false
 	}
-	if sc.Stats.B64Len > 0 && sc.b64Track.trackRuntime != nil && sc.b64Track.hasAnyDirtyEffect() {
+	if sc.Stats.B64Len > 0 && sc.b64Track.trackRuntime != nil && sc.b64Track.hasDirtyEffectExcept(ignore) {
 		return false
 	}
 	return true

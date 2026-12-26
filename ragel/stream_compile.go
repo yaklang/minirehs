@@ -3822,6 +3822,8 @@ func (b *Builder) compileStreaming(opts ...minirehs.Option) (*Program, error) {
 		machines:           machines,
 		maxGlushkov:        maxGlushkov,
 		numFlags:           b.numFlags,
+		factWord:           b.factWord,
+		factIndex:          b.factIndex,
 		numSlots:           b.numSlots,
 		numRegs:            b.numRegs,
 		numPatterns:        numPats,

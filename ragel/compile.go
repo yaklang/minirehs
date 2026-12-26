@@ -57,6 +57,8 @@ type Program struct {
 	plain         *[256]uint32
 	maxGlushkov   int
 	numFlags      int
+	factWord      uint32
+	factIndex     uint8
 	numSlots      int
 	numRegs       int
 	numPatterns   int
