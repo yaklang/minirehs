@@ -7,21 +7,35 @@ import "errors"
 // trigram vocabulary at field start. A rejected form never stops the
 // other independent facts or the transport projection.
 type TextSpec struct {
-	Forms *ASCIIClassifier
-	Words []Word
+	// Brackets, when nonempty, is the explicit opening and closing
+	// byte pair. Balance is lexical and independent of quoting.
+	Brackets string
+	// WordStats requests count and adjacent-pair outputs from the
+	// supplied WordPlan, including pairs that cross run boundaries.
+	WordStats bool
+	Forms     *ASCIIClassifier
+	Words     []Word
 }
 
 // TextPlan is immutable. It borrows a compiled DFA, never input bytes.
 type TextPlan struct {
-	forms *ASCIIClassifier
-	lex   grammarLexicon
+	open, close byte
+	wordStats   bool
+	forms       *ASCIIClassifier
+	lex         grammarLexicon
 }
 
 func CompileTextPlan(s TextSpec) (*TextPlan, error) {
 	if s.Forms != nil && len(s.Forms.next) < 2 {
 		return nil, errors.New("ragel: uninitialized text classifier")
 	}
-	p := &TextPlan{forms: s.Forms}
+	p := &TextPlan{forms: s.Forms, wordStats: s.WordStats}
+	if s.Brackets != "" {
+		if len(s.Brackets) != 2 || s.Brackets[0] == s.Brackets[1] {
+			return nil, errors.New("ragel: expected distinct opening and closing bytes")
+		}
+		p.open, p.close = s.Brackets[0], s.Brackets[1]
+	}
 	if err := p.lex.compile(s.Words); err != nil {
 		return nil, err
 	}
@@ -32,18 +46,24 @@ func CompileTextPlan(s TextSpec) (*TextPlan, error) {
 // and Mask are final only after a successful last Feed. Word callbacks
 // are provisional and receive offsets in the emitted view.
 type TextReader struct {
-	plan            *TextPlan
-	trigrams        *WordPlan
-	run             wordRun
-	match           wordState
-	wire            requestValueState
-	status          GrammarStatus
-	form            uint16
-	done            bool
-	RawBytes, Bytes int
-	Mask            [4]uint64
-	Words, Forms    uint64
-	Classes         Class
+	// Depth is signed. MinDepth exposes a premature close even if a
+	// later opening would make the final net balance appear valid.
+	Depth, MinDepth, MaxDepth, Opens int
+	Count                            int
+	Pairs                            byte
+	prevPair                         uint16
+	plan                             *TextPlan
+	trigrams                         *WordPlan
+	run                              wordRun
+	match                            wordState
+	wire                             requestValueState
+	status                           GrammarStatus
+	form                             uint16
+	done                             bool
+	RawBytes, Bytes                  int
+	Mask                             [4]uint64
+	Words, Forms                     uint64
+	Classes                          Class
 }
 
 func (p *TextPlan) Start(w *WordPlan) TextReader {
@@ -81,8 +101,26 @@ func (s *TextReader) step(c byte, visit func(WordSpan)) {
 		}
 		s.Words |= s.match.step(&p.lex, c, s.Bytes, ident, s.Words)
 	}
-	if s.trigrams != nil {
-		s.run.step(s.trigrams, c, s.Bytes, visit)
+	if p.open != p.close {
+		switch c {
+		case p.open:
+			s.Opens++
+			s.Depth++
+			s.MaxDepth = max(s.MaxDepth, s.Depth)
+		case p.close:
+			s.Depth--
+			s.MinDepth = min(s.MinDepth, s.Depth)
+		}
+	}
+	if w := s.trigrams; w != nil {
+		if p.wordStats {
+			s.Count += int(w.alphabet[c].count)
+			if s.prevPair != 0 {
+				s.Pairs |= w.second[s.prevPair-1][c]
+			}
+			s.prevPair = w.first[c]
+		}
+		s.run.step(w, c, s.Bytes, visit)
 	}
 	s.Bytes++
 }

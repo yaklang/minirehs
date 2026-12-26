@@ -141,3 +141,37 @@ func TestTextPlanBounds(t *testing.T) {
 		t.Fatal(n)
 	}
 }
+
+func TestTextLexicalDepthAndWordStatistics(t *testing.T) {
+	for _, bad := range []string{"a", "{{", "abc"} {
+		if _, err := CompileTextPlan(TextSpec{Brackets: bad}); err == nil {
+			t.Fatalf("accepted %q", bad)
+		}
+	}
+	p, err := CompileTextPlan(TextSpec{Brackets: "{}", WordStats: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec := WordSpec{Stride: 4, Pairs: []BytePair{{'a', '{', 1}, {'}', 'a', 2}, {'{', '}', 4}}}
+	spec.Count[0] = 1 << '.'
+	spec.Code['a'] = 1
+	w, err := CompileWordPlan(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	field := []byte("}aa.{{{}}a.{}}{")
+	it := w.Words(field)
+	for _, ok := it.Next(); ok; _, ok = it.Next() {
+	}
+	for i := 0; i <= len(field); i++ {
+		s := p.Start(w)
+		s.Feed(field[:i], false, nil)
+		if st := s.Feed(field[i:], true, nil); st != 0 {
+			t.Fatal(st)
+		}
+		if s.Count != it.Count || s.Pairs != it.Pairs || s.Mask != it.Mask || s.Count != 2 || s.Pairs != 6 ||
+			s.Opens != 5 || s.Depth != 0 || s.MinDepth != -1 || s.MaxDepth != 2 {
+			t.Fatalf("cut %d stats %d/%d depth %d %d %d %d", i, s.Count, s.Pairs, s.Opens, s.Depth, s.MinDepth, s.MaxDepth)
+		}
+	}
+}
