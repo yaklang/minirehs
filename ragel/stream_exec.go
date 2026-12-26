@@ -289,8 +289,16 @@ func (tr *trackRuntime) reset(nc, ns int, initCtx ContextFlag, p *Program, skipS
 }
 
 func (tr *trackRuntime) resetSubs(p *Program, skipSubMask uint64) {
-	if p != nil && len(tr.subs) > 0 {
-		autoSubs := p.subAutoStartMask &^ skipSubMask
+	var autoSubs, live uint64
+	if p != nil {
+		autoSubs = p.subAutoStartMask &^ skipSubMask
+		live = autoSubs &^ p.subEOFOnlyMask
+	}
+	tr.activateSubs(autoSubs, live)
+}
+
+func (tr *trackRuntime) activateSubs(autoSubs, live uint64) {
+	if autoSubs != 0 && len(tr.subs) > 0 {
 		// A previous reset is still valid only if the observer was never
 		// borrowed, entered or called. A skipped observer starts cold next time.
 		m := autoSubs &^ (tr.freshSubs &^ tr.subAccessMask)
@@ -303,12 +311,13 @@ func (tr *trackRuntime) resetSubs(p *Program, skipSubMask uint64) {
 				tr.subs[bit].Reset()
 			}
 		}
-		tr.activeSubMask = autoSubs &^ p.subEOFOnlyMask
+		tr.activeSubMask = live
 		tr.subEnteredMask = autoSubs
 	} else {
 		tr.activeSubMask = 0
 		tr.subEnteredMask = 0
 		tr.freshSubs = 0
+		tr.subAccessMask = 0
 	}
 }
 
@@ -2773,6 +2782,11 @@ func (sc *Scratch) pushRawSketchBatch(data []byte) {
 }
 
 func (p *Program) prepareScanStream(data []byte, initCtx ContextFlag, opts *StreamOptions, sc *Scratch, lv *scanLoopVars, forceC99 bool, mode regionMode) {
+	k := p.laneKernel(opts)
+	p.prepareLane(data, initCtx, opts, sc, lv, forceC99, mode, &k)
+}
+
+func (p *Program) prepareLane(data []byte, initCtx ContextFlag, opts *StreamOptions, sc *Scratch, lv *scanLoopVars, forceC99 bool, mode regionMode, k *regionKernel) {
 	n := len(data)
 	sc.resetStats(n, opts)
 	sc.clearLayouts()
@@ -2789,13 +2803,11 @@ func (p *Program) prepareScanStream(data []byte, initCtx ContextFlag, opts *Stre
 	nc := p.numChains
 	ns := p.totalStepSlots
 	sc.rawTrack.trackKind = TrackRaw
-	sc.rawTrack.reset(nc, ns, initCtx, p, opts.SkipSubMachines)
+	sc.rawTrack.resetCore(nc, ns, initCtx, p)
+	sc.rawTrack.activateSubs(k.autoSubs, k.liveSubs)
 	sc.rawTrack.positions.reset(opts.CollectChainPositions)
 
-	decCap := opts.MaxDecodeBytes
-	if decCap <= 0 {
-		decCap = DefaultMaxDecodeBytes
-	}
+	decCap := k.decodeCap
 	decLimit := n
 	if decLimit > decCap {
 		decLimit = decCap
@@ -2808,7 +2820,7 @@ func (p *Program) prepareScanStream(data []byte, initCtx ContextFlag, opts *Stre
 	// committed byte. It shares the general Go cursor on either build.
 	certifying := mode&regionCertifyZero != 0 && opts.EnableZeroSignalFast &&
 		sc.beginZeroSignal(p, initCtx, opts, n)
-	useC99 := !certifying && p.hasC99Fast() && (forceC99 || n >= minC99) && n >= 1 && n <= 0x7fffffff
+	useC99 := !certifying && k.native && (forceC99 || n >= minC99) && n >= 1 && n <= 0x7fffffff
 	if opts.EnableInlineDecode {
 		// Each canonicalization step emits at most one byte per input byte.
 		// Grow large lanes geometrically only when the actual input needs
@@ -2894,9 +2906,9 @@ func (p *Program) prepareScanStream(data []byte, initCtx ContextFlag, opts *Stre
 		nextWinEnd:     nextWinEnd,
 		prevRole:       -1,
 		collectMorph:   collectMorph,
-		needQB:         collectMorph || len(p.machines) > 1 || p.numFlags > 0 || p.numSlots > 0 || p.numRegs > 0 || p.numParallelDFAs > 0 || p.numSubMachines > 0,
+		needQB:         collectMorph || k.needQB,
 		useC99:         useC99,
-		enableMorpheme: opts.EnableMorpheme && !opts.LazyMorpheme && (mode&regionNoMorpheme) == 0,
+		enableMorpheme: k.eagerMorph && (mode&regionNoMorpheme) == 0,
 	}
 	lv.rawTrimAcc.reset()
 }
@@ -3687,6 +3699,7 @@ type c99TrackJob struct {
 }
 
 type arenaExecWorkspace struct {
+	plan      *RegionPlan
 	bData     [maxArenaRegions][]byte
 	bSc       [maxArenaRegions]*Scratch
 	bLV       [maxArenaRegions]scanLoopVars
@@ -3727,8 +3740,14 @@ func (p *Program) scanStreamArenaWS(inputs [][]byte, initCtx ContextFlag, opts S
 	if len(inputs) == 0 {
 		return nil
 	}
-	if !opts.validRoles() {
-		return errInvalidRoleLUT
+	var k regionKernel
+	if ws != nil && ws.plan != nil {
+		k = ws.plan.kernel
+	} else {
+		if !opts.validRoles() {
+			return errInvalidRoleLUT
+		}
+		k = p.regionKernel(&opts)
 	}
 	modeAt := func(k int) regionMode {
 		if k < len(modes) {
@@ -3736,20 +3755,20 @@ func (p *Program) scanStreamArenaWS(inputs [][]byte, initCtx ContextFlag, opts S
 		}
 		return regionAuto
 	}
-	totalBytes := 0
-	for _, d := range inputs {
-		if len(d) <= 0x7fffffff {
-			totalBytes += len(d)
+	// A short batch can stay in Go. Stop adding sizes at the plan's
+	// activation threshold, even with unbounded public batch lengths.
+	remaining := k.arenaMin
+	if k.native {
+		for _, d := range inputs {
+			if len(d) <= 0x7fffffff {
+				remaining -= len(d)
+			}
+			if remaining <= 0 {
+				break
+			}
 		}
 	}
-	arenaMin := c99ArenaMinBytes
-	if opts.MinC99Bytes > arenaMin && c99MinBytes > 1 {
-		arenaMin = opts.MinC99Bytes
-	}
-	if c99MinBytes <= 1 && c99MinBytes < arenaMin {
-		arenaMin = c99MinBytes
-	}
-	if p == nil || len(p.machines) == 0 || !p.hasC99Fast() || p.rawACMachine(opts) || totalBytes < arenaMin {
+	if !k.native || remaining > 0 {
 		for k, data := range inputs {
 			m := modeAt(k)
 			if _, err := p.scanStream(data, initCtx, opts, scratches[k], m); err != nil {
@@ -3821,7 +3840,7 @@ func (p *Program) scanStreamArenaWS(inputs [][]byte, initCtx ContextFlag, opts S
 		if bCount > 0 && (bBytes+len(data) > maxChunkBytes || bCount == 24) {
 			flushArenaChunk()
 		}
-		p.prepareScanStream(data, initCtx, &opts, sc, &ws.bLV[bCount], true, m)
+		p.prepareLane(data, initCtx, &opts, sc, &ws.bLV[bCount], true, m, &k)
 		if sc.rawTrack.curMachine != MachineMain || (sc.rawTrack.activeDFAMask&^p.cPureDFAMask) != 0 || sc.rawTrack.activeSubMask != 0 {
 			p.finishAndTailScanStream(data, 0, initCtx, &opts, sc, &ws.bLV[bCount])
 			continue
@@ -3829,7 +3848,7 @@ func (p *Program) scanStreamArenaWS(inputs [][]byte, initCtx ContextFlag, opts S
 		ws.bData[bCount] = data
 		ws.bSc[bCount] = sc
 		ws.bProdM[bCount] = p.marshalC99RawIn(sc, 0, &opts, &ws.bLV[bCount], true)
-		p.prepareFusedDecC99(sc, initCtx, &opts)
+		p.prepareFusedDecC99(sc, initCtx, &opts, k.fuseDecoded)
 		bBytes += len(data)
 		bCount++
 		if bCount == 24 || bBytes >= maxChunkBytes {

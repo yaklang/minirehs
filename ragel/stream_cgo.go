@@ -1884,17 +1884,11 @@ func (p *Program) unmarshalC99RawOut(data []byte, sc *Scratch, startI int, opts 
 	return newI
 }
 
-func (p *Program) prepareFusedDecC99(sc *Scratch, initCtx ContextFlag, opts *StreamOptions) {
+func (p *Program) prepareFusedDecC99(sc *Scratch, initCtx ContextFlag, opts *StreamOptions, enabled bool) {
 	cgo := &sc.cgo.raw
 	cgo.can_fuse_dec = 0
 	cgo.dec_fused = 0
-	if !opts.EnableInlineDecode || opts.CollectDecodedLayout || sc.Stats.BytesTotal > 4096 {
-		return
-	}
-	if (p.subAutoStartMask &^ opts.SkipSubMachines &^ p.subEOFOnlyMask) != 0 {
-		return
-	}
-	if (p.standaloneAutoMask &^ p.cPureDFAMask) != 0 {
+	if !enabled || sc.Stats.BytesTotal > 4096 {
 		return
 	}
 	if sc.decTrack.trackRuntime != nil && sc.decTrack.grammar != nil && sc.decTrack.grammar.opts.Languages != 0 {

@@ -22,7 +22,7 @@ func (p *Program) marshalC99RawIn(_ *Scratch, _ int, _ *StreamOptions, _ *scanLo
 	return c99AutoMasks{}
 }
 
-func (p *Program) prepareFusedDecC99(_ *Scratch, _ ContextFlag, _ *StreamOptions) {}
+func (p *Program) prepareFusedDecC99(_ *Scratch, _ ContextFlag, _ *StreamOptions, _ bool) {}
 
 func (p *Program) unmarshalC99RawOut(_ []byte, _ *Scratch, startI int, _ *StreamOptions, _ *scanLoopVars, _ c99AutoMasks) int {
 	return startI

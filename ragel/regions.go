@@ -55,6 +55,7 @@ type RegionScanner struct {
 	lanes           [8]*Scratch
 	arena           *regionArena
 	execWS          *arenaExecWorkspace
+	plan            *RegionPlan
 	arenaOn         bool
 	syntax          regionSyntax
 	shared          regionSharing
@@ -65,6 +66,7 @@ func (s *RegionScanner) ensureExecWS() *arenaExecWorkspace {
 	if s.execWS == nil {
 		s.execWS = new(arenaExecWorkspace)
 	}
+	s.execWS.plan = s.plan
 	return s.execWS
 }
 
@@ -113,23 +115,9 @@ func (s *RegionScanner) Begin(ctx ContextFlag, opts StreamOptions, limits Region
 	}
 	// Resolve the mask once, without mutating the program or caller's options.
 	if opts.EnableZeroSignalFast {
-		base, extra := s.program.zeroSignalReject, opts.ZeroSignalRejectFlags
-		switch {
-		case extra == nil || (base != nil && *extra == *base):
-			opts.ZeroSignalRejectFlags = base
-		default:
-			s.rejectFlags = *extra
-			if base != nil {
-				for i, word := range base {
-					s.rejectFlags[i] |= word
-				}
-			}
-			opts.ZeroSignalRejectFlags = &s.rejectFlags
-		}
+		opts.ZeroSignalRejectFlags = s.program.mergeReject(opts.ZeroSignalRejectFlags, &s.rejectFlags)
 	}
-	s.ctx, s.opts, s.limits, s.visit = ctx, opts, limits, visit
-	s.arenaOn = false
-	s.stats = RegionStats{}
+	s.startMessage(ctx, opts, limits, visit, nil)
 	return nil
 }
 
@@ -516,6 +504,10 @@ func (s *RegionScanner) abort() {
 	s.arenaOn = false
 	s.visit = nil
 	s.opts = StreamOptions{}
+	s.plan = nil
+	if s.execWS != nil {
+		s.execWS.plan = nil
+	}
 }
 
 // Finish flushes the tail and releases the visitor, retaining the lanes.
