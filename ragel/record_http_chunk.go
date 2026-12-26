@@ -71,17 +71,38 @@ type RecordChunkReader struct {
 // final chunk may have written to the remaining scratch. Keep the data
 // buffer disjoint from input supplied to Feed.
 func (r *RecordChunkReader) Reset(p *RecordChunkPlan, base int, data []byte, spans []GrammarSpan, trailers []RecordChunkTrailer) error {
+	next, err := p.reader(base, data, spans, trailers)
+	if err == nil {
+		*r = next
+	}
+	return err
+}
+
+// Read consumes a complete capture with caller-owned, bounded output.
+// It uses the incremental machine without retaining any result slices.
+func (p *RecordChunkPlan) Read(src, data []byte, spans []GrammarSpan, trailers []RecordChunkTrailer) (RecordChunkFacts, error) {
+	r, err := p.reader(0, data, spans, trailers)
+	if err != nil {
+		return RecordChunkFacts{}, err
+	}
+	if err = r.Feed(src, true); err != nil {
+		return RecordChunkFacts{}, err
+	}
+	return r.Facts(), nil
+}
+
+func (p *RecordChunkPlan) reader(base int, data []byte, spans []GrammarSpan, trailers []RecordChunkTrailer) (RecordChunkReader, error) {
 	if p == nil || len(data) == 0 {
-		return errGrammarLifecycle
+		return RecordChunkReader{}, errGrammarLifecycle
 	}
 	if base < 0 {
-		return errGrammarOffset
+		return RecordChunkReader{}, errGrammarOffset
 	}
-	*r = RecordChunkReader{p: p, data: data, spans: spans, trailers: trailers, line: base,
+	r := RecordChunkReader{p: p, data: data, spans: spans, trailers: trailers, line: base,
 		f: RecordChunkFacts{Next: base, LastNonSpace: base}}
 	_ = r.transfer.Reset(&p.framing, base, len(data))
 	r.transfer.startLine(base)
-	return nil
+	return r, nil
 }
 
 func (r *RecordChunkReader) Status() GrammarStatus {

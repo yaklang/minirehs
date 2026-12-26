@@ -68,7 +68,7 @@ func (l *multipartLane) reset(p *MultipartPlan, base, view int, boundary []byte)
 	l.facts = MultipartFacts{Start: base, End: base}
 	l.part = MultipartPart{MultipartScope: MultipartScope{View: view}}
 	l.inHead, l.admit = false, false
-	l.head = multipartHeaderState{}
+	l.head = multipartHeaderState{unfolded: l.head.unfolded}
 	l.candidate, l.dashes, l.length = false, 0, 0
 	if len(boundary) == 0 || len(boundary) > p.maxBoundary {
 		l.facts.Status = Invalid

@@ -15,6 +15,7 @@ type multipartHeaderState struct {
 	folded, continuation         bool
 	firstEnd, contStart, contEnd int
 	fold, cont                   [MaxMultipartFold]byte
+	unfolded                     *[MaxMultipartFold]byte
 	origin                       [MaxMultipartFold + 1]int
 }
 
@@ -43,7 +44,14 @@ func (h *multipartHeaderState) raw(pos int) int {
 func (h *multipartHeaderState) source(start, end int) (GrammarSpan, []byte) {
 	s := GrammarSpan{RawStart: h.raw(start), RawEnd: h.raw(end), Start: start - h.Start, End: end - h.Start}
 	if h.folded && end > h.firstEnd {
-		return s, h.fold[s.Start:s.End:s.End]
+		// A callback can outlive its caller from the compiler's perspective.
+		// Expose only the requested folded bytes, never the whole parser.
+		if h.unfolded == nil {
+			h.unfolded = new([MaxMultipartFold]byte)
+		}
+		view := h.unfolded[s.Start:s.End:s.End]
+		copy(view, h.fold[s.Start:s.End])
+		return s, view
 	}
 	return s, nil
 }

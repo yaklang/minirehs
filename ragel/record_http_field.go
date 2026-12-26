@@ -56,7 +56,7 @@ func (v *recordHTTPFieldReader) maybeStart(r *RecordHTTPReader, pos int, c byte)
 	v.noStart = v.startState == 0 && v.startMask == 0
 }
 
-func (v *recordHTTPFieldReader) put(r *RecordHTTPReader, pos int, c byte) {
+func (v *recordHTTPFieldReader) put(r *RecordHTTPReader, out *recordTables, pos int, c byte) {
 	h := &v.h
 	space := recordHTTPSpace(c)
 	if h.Delimiter < 0 {
@@ -115,7 +115,7 @@ func (v *recordHTTPFieldReader) put(r *RecordHTTPReader, pos int, c byte) {
 	}
 	if p := v.project.List; p != nil {
 		if c == ',' {
-			v.list.commit(r, v, p)
+			v.list.commit(r, out, v, p)
 			v.list.reset(pos + 1)
 		} else {
 			v.list.put(pos, c, space)
@@ -141,7 +141,7 @@ func (v *recordHTTPFieldReader) put(r *RecordHTTPReader, pos int, c byte) {
 	h.put(r.p.headers, pos, c, space)
 }
 
-func (v *recordHTTPFieldReader) finish(r *RecordHTTPReader, end, next int, terminated bool) RecordHTTPLine {
+func (v *recordHTTPFieldReader) finish(r *RecordHTTPReader, out *recordTables, end, next int, terminated bool) RecordHTTPLine {
 	e := &v.out
 	st := e.Status
 	e.HeaderEvent = v.h.finish(end, next)
@@ -172,7 +172,7 @@ func (v *recordHTTPFieldReader) finish(r *RecordHTTPReader, end, next int, termi
 		e.Status |= e.Parameter.Status
 	}
 	if p := v.project.List; p != nil {
-		v.list.commit(r, v, p)
+		v.list.commit(r, out, v, p)
 	}
 	return *e
 }
@@ -195,7 +195,7 @@ func (l *recordHTTPList) put(pos int, c byte, space bool) {
 		l.End = pos + 1
 	}
 }
-func (l *recordHTTPList) commit(r *RecordHTTPReader, v *recordHTTPFieldReader, p *HeaderPlan) {
+func (l *recordHTTPList) commit(r *RecordHTTPReader, out *recordTables, v *recordHTTPFieldReader, p *HeaderPlan) {
 	n := l.End - l.Start
 	if n <= 0 {
 		return
@@ -203,11 +203,11 @@ func (l *recordHTTPList) commit(r *RecordHTTPReader, v *recordHTTPFieldReader, p
 	if n <= len(l.key) {
 		v.out.MemberClasses |= p.identify(l.key[:n]).Class
 	}
-	if r.f.Members >= len(r.members) {
+	if r.f.Members >= len(out.members) {
 		v.out.Status |= Overflow
 		return
 	}
-	r.members[r.f.Members] = l.RecordHTTPMember
+	out.members[r.f.Members] = l.RecordHTTPMember
 	r.f.Members++
 }
 

@@ -119,8 +119,7 @@ type RecordHTTPFacts struct {
 // The caller provides bounded metadata tables, not a message buffer.
 type RecordHTTPReader struct {
 	p                                      *RecordHTTPPlan
-	lines                                  []RecordHTTPLine
-	members                                []RecordHTTPMember
+	out                                    recordTables
 	f, lf                                  RecordHTTPFacts
 	start                                  StartReader
 	field                                  recordHTTPFieldReader
@@ -136,7 +135,7 @@ func (r *RecordHTTPReader) Reset(p *RecordHTTPPlan, base int, response bool, lin
 	if base < 0 {
 		return errGrammarOffset
 	}
-	*r = RecordHTTPReader{p: p, lines: lines, members: members, first: true, response: response, line: base,
+	*r = RecordHTTPReader{p: p, out: recordTables{lines: lines, members: members}, first: true, response: response, line: base,
 		f: RecordHTTPFacts{Next: base, HeadEnd: base, BodyStart: base}}
 	_ = r.start.Reset(p.start, base, response)
 	r.field.begin(base)
@@ -174,6 +173,18 @@ func (r *RecordHTTPReader) Facts() RecordHTTPFacts {
 // the suffix for the selected body decoder. With capture framing an LF
 // checkpoint is resolved by final=true or a later definitive separator.
 func (r *RecordHTTPReader) Feed(src []byte, final bool) (used int, err error) {
+	return r.feed(src, final, &r.out)
+}
+
+// Output slices are kept separate from the line state. A contiguous
+// read can then lend stack tables to the incremental engine, without
+// storing them alongside references to the compiled dictionaries.
+type recordTables struct {
+	lines   []RecordHTTPLine
+	members []RecordHTTPMember
+}
+
+func (r *RecordHTTPReader) feed(src []byte, final bool, out *recordTables) (used int, err error) {
 	if r.p == nil || r.done {
 		return 0, errGrammarLifecycle
 	}
@@ -190,12 +201,12 @@ func (r *RecordHTTPReader) Feed(src []byte, final bool) (used int, err error) {
 				continue
 			}
 			if r.nextCR && c == '\n' {
-				r.commit(r.lfPos-1, true, true)
+				r.commit(out, r.lfPos-1, true, true)
 				r.separate(r.lfPos - 1)
 				return used, nil
 			}
 			lf := !r.p.strict && !r.lf.Separated && !r.nextCR && c == '\n'
-			r.commit(r.lfPos, true, false)
+			r.commit(out, r.lfPos, true, false)
 			if lf {
 				r.lf = r.f
 				r.lf.BareBreak = true
@@ -210,7 +221,7 @@ func (r *RecordHTTPReader) Feed(src []byte, final bool) (used int, err error) {
 				}
 				r.lf.HeadEnd, r.lf.BodyStart, r.lf.Separated = r.lfPos, r.f.Next, true
 			}
-			r.advance()
+			r.advance(out)
 		}
 		if c == '\n' {
 			r.pending, r.lfPos = true, pos
@@ -220,13 +231,13 @@ func (r *RecordHTTPReader) Feed(src []byte, final bool) (used int, err error) {
 			if r.cr == 2 {
 				r.f.BareBreak = true
 				r.f.Status |= Invalid | Recovered
-				r.put(pos-2, '\r')
+				r.put(out, pos-2, '\r')
 			} else {
 				r.cr++
 			}
 		} else {
-			r.flushCR(pos)
-			r.put(pos, c)
+			r.flushCR(out, pos)
+			r.put(out, pos, c)
 		}
 	}
 	if final {
@@ -236,11 +247,11 @@ func (r *RecordHTTPReader) Feed(src []byte, final bool) (used int, err error) {
 			r.f.Next = next
 		} else {
 			if r.pending {
-				r.commit(r.lfPos, true, false)
-				r.advance()
+				r.commit(out, r.lfPos, true, false)
+				r.advance(out)
 			}
 			if r.line < r.f.Next || r.first {
-				r.commit(r.f.Next, false, false)
+				r.commit(out, r.f.Next, false, false)
 			}
 			r.f.HeadEnd, r.f.BodyStart = r.f.Next, r.f.Next
 			r.f.Status |= Partial
@@ -258,7 +269,7 @@ func (r *RecordHTTPReader) separate(end int) {
 	r.done = true
 }
 
-func (r *RecordHTTPReader) advance() {
+func (r *RecordHTTPReader) advance(out *recordTables) {
 	if r.cr > 0 {
 		r.mark('\r')
 	}
@@ -269,7 +280,7 @@ func (r *RecordHTTPReader) advance() {
 	}
 	r.pending, r.nextCR = false, false
 	r.line = r.lfPos + 1
-	if r.f.Lines < len(r.lines) {
+	if r.f.Lines < len(out.lines) {
 		r.field.begin(r.line)
 	}
 }
@@ -286,18 +297,18 @@ func (r *RecordHTTPReader) mark(c byte) {
 	}
 }
 
-func (r *RecordHTTPReader) flushCR(pos int) {
+func (r *RecordHTTPReader) flushCR(out *recordTables, pos int) {
 	if r.cr != 0 {
 		r.f.BareBreak = true
 		r.f.Status |= Invalid | Recovered
 		for r.cr > 0 {
-			r.put(pos-r.cr, '\r')
+			r.put(out, pos-r.cr, '\r')
 			r.cr--
 		}
 	}
 }
 
-func (r *RecordHTTPReader) put(pos int, c byte) {
+func (r *RecordHTTPReader) put(out *recordTables, pos int, c byte) {
 	r.mark(c)
 	if r.first {
 		r.start.consume(c)
@@ -323,16 +334,16 @@ func (r *RecordHTTPReader) put(pos int, c byte) {
 				}
 			}
 		}
-		if r.p.strict || r.response || len(r.lines) == 0 {
+		if r.p.strict || r.response || len(out.lines) == 0 {
 			return
 		}
-	} else if r.f.Lines >= len(r.lines) {
+	} else if r.f.Lines >= len(out.lines) {
 		return
 	}
-	r.field.put(r, pos, c)
+	r.field.put(r, out, pos, c)
 }
 
-func (r *RecordHTTPReader) commit(end int, terminated, sep bool) {
+func (r *RecordHTTPReader) commit(out *recordTables, end int, terminated, sep bool) {
 	// The separator is outside the head. Capture mode then removes a
 	// single terminal CR from each line, including the final fragment.
 	if sep && !r.first && end == r.line {
@@ -356,7 +367,7 @@ func (r *RecordHTTPReader) commit(end int, terminated, sep bool) {
 	}
 	held := r.cr
 	r.cr = n
-	r.flushCR(end)
+	r.flushCR(out, end)
 	r.cr = held
 	if r.first {
 		r.start.cr = next - end
@@ -387,13 +398,13 @@ func (r *RecordHTTPReader) commit(end int, terminated, sep bool) {
 			return
 		}
 	}
-	if r.f.Lines >= len(r.lines) {
+	if r.f.Lines >= len(out.lines) {
 		r.f.Status |= Overflow
 		return
 	}
-	e := r.field.finish(r, end, next, terminated)
+	e := r.field.finish(r, out, end, next, terminated)
 	e.MemberEnd = r.f.Members
-	r.lines[r.f.Lines] = e
+	out.lines[r.f.Lines] = e
 	r.f.Lines++
 	r.f.Status |= e.Status
 }
@@ -404,7 +415,7 @@ func (r *RecordHTTPReader) commit(end int, terminated, sep bool) {
 func (p *RecordHTTPPlan) Read(src []byte, response bool, lines []RecordHTTPLine, members []RecordHTTPMember) RecordHTTPFacts {
 	var r RecordHTTPReader
 	_ = r.Reset(p, 0, response, nil, nil)
-	r.lines, r.members = lines, members
-	_, _ = r.Feed(src, true)
+	out := recordTables{lines, members}
+	_, _ = r.feed(src, true, &out)
 	return r.f
 }

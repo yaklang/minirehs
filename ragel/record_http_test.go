@@ -273,3 +273,26 @@ func TestRecordHTTPBoundedCR(t *testing.T) {
 		t.Fatal(lines[0], err)
 	}
 }
+
+func TestRecordBorrowedBuffers(t *testing.T) {
+	p, chunks := testHTTPRecord(t, false), testRecordChunks(t, 24)
+	src := []byte("GET /note HTTP/1.1\r\nNote: hello\r\n\r\n")
+	body := []byte("3\r\nsky\r\n0\r\n\r\n")
+	if n := testing.AllocsPerRun(200, func() {
+		var fields [40]RecordHTTPLine
+		var members [12]RecordHTTPMember
+		f := p.Read(src, false, fields[:], members[:])
+		if !f.HasStart || f.Lines != 1 || f.BodyStart != len(src) {
+			panic("HTTP fields")
+		}
+		var data [512]byte
+		var spans [16]GrammarSpan
+		var trailers [48]RecordChunkTrailer
+		c, err := chunks.Read(body, data[:], spans[:], trailers[:])
+		if err != nil || c.Decoded != 3 || c.Chunks != 1 || string(data[:3]) != "sky" {
+			panic("body")
+		}
+	}); n != 0 {
+		t.Fatalf("%g allocations per borrowed record", n)
+	}
+}
