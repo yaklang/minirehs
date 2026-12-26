@@ -31,6 +31,8 @@ type pathByte struct {
 }
 type PathPlan struct {
 	segment              *GrammarPlan
+	words                *pathWords
+	decisions            pathDecisions
 	table                [256]pathByte
 	count                byte
 	mask                 *LiteralMask
@@ -59,6 +61,8 @@ func CompilePathSchema(s PathSchema) (*PathPlan, error) {
 			return nil, errors.New("ragel: path segment depends on an unavailable view")
 		}
 	}
+	p.words = compilePathWords(&plan.lex, s.Segment.Words)
+	p.decisions = compilePathDecisions(plan)
 	for i, t := range s.Tags {
 		b := byte(i)
 		p.table[i] = pathByte{tags: t, hex: isHexByte(b), sextet: pathSextet(b)}
@@ -115,6 +119,7 @@ type pathPart struct {
 	e              PathSegment
 	names          wordState
 	boundaries     uint32
+	node           uint16
 	lastKind       byte
 	b64            [6]byte
 	pad            byte
@@ -248,7 +253,12 @@ func (a *pathPart) consume(p *PathPlan, c byte, pos int) {
 	if c == p.count {
 		e.Count++
 	}
-	if p.segment.lex.ids != 0 {
+	if w := p.words; w != nil {
+		if i == 0 || a.node != 0 {
+			a.node = w.next[a.node|uint16(w.alpha[c])]
+			e.Words |= w.end[a.node>>w.shift].prefix
+		}
+	} else if p.segment.lex.ids != 0 {
 		ident := grammarIdent(c)
 		if !ident {
 			e.Words |= a.names.right
@@ -307,18 +317,26 @@ func (r *PathReader) commit(out *PathSegment, more bool) {
 		e.EncodedText = n-int(a.pad) >= 8 && printablePrefix(a.b64[:])
 	}
 	p := r.plan.segment
-	e.Words |= a.names.right | a.names.suffix
+	if w := r.plan.words; w != nil {
+		e.Words |= w.end[a.node>>w.shift].exact | w.suffix[w.alpha[e.Last]]
+	} else {
+		e.Words |= a.names.right | a.names.suffix
+	}
 	e.Classes = p.lex.classify(e.Words)
 	if len(p.rules) != 0 {
-		role := PathLeaf
-		if e.Terminated {
-			role = PathDirectory
+		if d := &r.plan.decisions; e.Words == 0 && d.empty != nil {
+			row := &d.empty[(r.facts.Exports&d.mask)>>d.shift]
+			e.Facts = row[0]
+			if e.Terminated {
+				e.Facts = row[1]
+			}
+		} else {
+			role := PathLeaf
+			if e.Terminated {
+				role = PathDirectory
+			}
+			e.Facts = p.pathResult(role, r.facts.Exports, e.Words, e.Classes, a.boundaries)
 		}
-		eval := grammarEval{plan: p, prior: r.facts.Exports, field: FieldFacts{Role: role, Raw: ViewFacts{
-			Words: e.Words, Classes: e.Classes, Boundaries: a.boundaries | MorphBoundEOF,
-		}}}
-		eval.commit()
-		e.Facts = eval.field.Facts
 		r.facts.Exports |= e.Facts & p.exports
 	}
 	*out = *e
