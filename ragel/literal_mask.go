@@ -1,0 +1,171 @@
+package ragel
+
+import (
+	"bytes"
+	"errors"
+	"math/bits"
+)
+
+// LiteralBit assigns a fact to an ASCII-case-insensitive literal. Multiple
+// literals may set the same bit and a literal may have multiple outputs.
+type LiteralBit struct {
+	Bit  int
+	Text string
+}
+
+// LiteralMask is a read-only projection of the stream compiler's AC machine.
+// It can be shared by lexers. Only the state belongs to the current field.
+type LiteralMask struct {
+	alpha    [256]uint8
+	shift    uint8
+	trans    []uint16
+	output   [][2]uint64
+	single   int
+	minLen   int
+	required [4]uint64
+	needs    [][4]uint64
+}
+
+// CompileLiteralMask compiles a nonempty set of at most 4096 declarations
+// and 16384 literal bytes into a single matcher. Bits 0..63 are in the
+// first result word and bits 64..127 in the second. Only ASCII letters
+// fold. NUL and non-ASCII bytes are ordinary, distinct symbols.
+func CompileLiteralMask(spec []LiteralBit) (*LiteralMask, error) {
+	if len(spec) == 0 || len(spec) > 4096 {
+		return nil, errors.New("ragel: invalid literal mask declaration count")
+	}
+	left := 16384
+	m := &LiteralMask{single: -1, minLen: left}
+	items := make([]acItem, 0, len(spec))
+	seen := make(map[[4]uint64]bool)
+	for i, lit := range spec {
+		n := len(lit.Text)
+		if n == 0 || n > left || uint(lit.Bit) > 127 {
+			return nil, errors.New("ragel: invalid literal mask bit, empty literal or excessive source length")
+		}
+		left -= n
+		m.minLen = min(m.minLen, n)
+		b := lit.Text[0]
+		if i == 0 {
+			m.single = int(b)
+		}
+		if int(b) != m.single || (b|32) >= 'a' && (b|32) <= 'z' {
+			m.single = -1
+		}
+		key := []byte(lit.Text)
+		var need [4]uint64
+		for _, c := range key {
+			c = asciiLowerLUT[c]
+			need[c>>6] |= uint64(1) << (c & 63)
+		}
+		if i == 0 {
+			m.required = need
+		} else {
+			for j := range need {
+				m.required[j] &= need[j]
+			}
+		}
+		if !seen[need] {
+			m.needs = append(m.needs, need)
+			seen[need] = true
+		}
+		items = append(items, acItem{keyBytes: key, entry: acOutEntry{targetIdx: uint16(lit.Bit)}})
+	}
+	alpha, width, n := acAlphabet(items)
+	nodes := acBuildTrie(items, &alpha, n+1)
+	m.alpha = alpha
+	m.shift = uint8(bits.Len(uint(width - 1)))
+	width = 1 << m.shift
+	m.trans = make([]uint16, len(nodes)*width)
+	m.output = make([][2]uint64, len(nodes))
+	acFillRowsWithOutput(nodes, m.trans, width, 0x8000, func(id, node, fail int) bool {
+		out := m.output[fail]
+		for _, o := range nodes[node].outs {
+			out[o.targetIdx>>6] |= uint64(1) << (o.targetIdx & 63)
+		}
+		m.output[id] = out
+		return out[0]|out[1] != 0
+	})
+	return m, nil
+}
+
+// Step consumes one byte. Start with zero, carry the returned state across
+// chunks, and reset to zero at each field boundary. The output contains all
+// literals ending at this byte, including suffix and overlapping matches.
+func (m *LiteralMask) Step(state uint16, b byte) (uint16, uint64, uint64) {
+	x := m.trans[int(state)<<m.shift|int(m.alpha[b])]
+	if x < 0x8000 {
+		return x, 0, 0
+	}
+	x &= 0x7fff
+	v := m.output[x]
+	return x, v[0], v[1]
+}
+
+func coversLiteral(have, need *[4]uint64) bool {
+	return (need[0]&^have[0])|(need[1]&^have[1])|(need[2]&^have[2])|(need[3]&^have[3]) == 0
+}
+
+// Possible is a necessary, not sufficient, check on a byte-presence
+// mask from the same view or a superset. A nil mask never rejects.
+func (m *LiteralMask) Possible(mask *[4]uint64) bool {
+	if mask == nil {
+		return true
+	}
+	have := *mask
+	have[1] |= (have[1] & 0x07fffffe) << 32
+	if !coversLiteral(&have, &m.required) {
+		return false
+	}
+	for i := range m.needs {
+		if coversLiteral(&have, &m.needs[i]) {
+			return true
+		}
+	}
+	return false
+}
+
+// Matches returns the union of all outputs on this independent field.
+func (m *LiteralMask) Matches(data []byte) (lo, hi uint64) {
+	if len(data) < m.minLen {
+		return 0, 0
+	}
+	var state uint16
+	if m.single >= 0 {
+		// Only the root can skip a span. A suffix may start in the
+		// middle of an earlier match, so follow failure transitions first.
+		for len(data) > 0 {
+			if state == 0 {
+				if len(data) < m.minLen {
+					break
+				}
+				i := bytes.IndexByte(data, byte(m.single))
+				if i < 0 {
+					break
+				}
+				data = data[i:]
+			}
+			var a, b uint64
+			state, a, b = m.Step(state, data[0])
+			lo |= a
+			hi |= b
+			data = data[1:]
+		}
+		return
+	}
+	for _, c := range data {
+		var a, b uint64
+		state, a, b = m.Step(state, c)
+		lo |= a
+		hi |= b
+	}
+	return
+}
+
+// MatchesMasked accepts either an exact or ASCII-folded presence mask.
+func (m *LiteralMask) MatchesMasked(data []byte, mask *[4]uint64) (uint64, uint64) {
+	if len(data) < m.minLen || !m.Possible(mask) {
+		return 0, 0
+	}
+	return m.Matches(data)
+}
