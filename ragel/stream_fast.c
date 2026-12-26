@@ -5380,7 +5380,7 @@ int32_t ragel_scan_raw_fast(
 maybe_fuse_dec:
         if (!st->track_only && cgo->can_fuse_dec && dec_tf != NULL && dec_tf->lexer.limit == 0 &&
             st->enable_inline_decode && norm_buf != NULL) {
-            if (end_i < st->n &&
+            if (end_i < st->n && cgo->sd.has_decoded &&
                 (tf->lexer.limit == 0 || st->lexer_mode == RAGEL_LEXER_LOCAL ||
                  tf->field_lex.profile == RAGEL_FIELD_ALTERNATIVES) &&
                 (cgo->dec_fused || st->dec_track_cursor == 0) &&
