@@ -20,6 +20,17 @@ type HeaderName struct {
 // invalid short names receive ASCII folding; long names and hashes
 // of non-ASCII names use Unicode lowercase. Scratch must not alias data.
 func (p *FoldedTokenPlan) Header(data, scratch []byte, hash bool) HeaderName {
+	return p.header(data, scratch, hash, nil)
+}
+
+// A line-bound reader stops an unfinished name at the first LF. The
+// standalone Header API has always accepted a preframed field.
+type headerBreak struct {
+	end int
+	nul bool
+}
+
+func (p *FoldedTokenPlan) header(data, scratch []byte, hash bool, line *headerBreak) HeaderName {
 	pos := 0
 	h := p.seed
 	for pos < len(data) && pos < len(scratch) {
@@ -43,10 +54,10 @@ func (p *FoldedTokenPlan) Header(data, scratch []byte, hash bool) HeaderName {
 		}
 		return HeaderName{Delimiter: pos, Raw: data[:pos], Lower: scratch[:pos], Valid: true, Hash: h}
 	}
-	return p.finishHeader(data, scratch, pos, h, hash)
+	return p.finishHeader(data, scratch, pos, h, hash, line)
 }
 
-func (p *FoldedTokenPlan) finishHeader(data, scratch []byte, i int, h uint64, hash bool) HeaderName {
+func (p *FoldedTokenPlan) finishHeader(data, scratch []byte, i int, h uint64, hash bool, line *headerBreak) HeaderName {
 	start, end := 0, i
 	trimmed := h
 	valid, high := true, false
@@ -54,6 +65,13 @@ func (p *FoldedTokenPlan) finishHeader(data, scratch []byte, i int, h uint64, ha
 		b := data[i]
 		if b == p.delim {
 			break
+		}
+		if line != nil {
+			if b == '\n' {
+				line.end = i
+				return HeaderName{Delimiter: -1}
+			}
+			line.nul = line.nul || b == 0
 		}
 		c := p.fold[b]
 		if c == 0 {
