@@ -227,6 +227,32 @@ func (r *StartReader) method(n int) string {
 	return r.plan.methods[bits.TrailingZeros64(m)]
 }
 
+func (r *StartReader) methodByte(i int, c byte) {
+	e := &r.event
+	if !cookieNameOctet(c) {
+		r.badMethod = true
+	}
+	if e.Record.HeadEnd == startUnset {
+		if c >= 'a' && c <= 'z' {
+			e.RecordLower = true
+		}
+		if c != '\t' && r.plan.verb != nil && i < 32 {
+			r.methodState, r.methodMask, _ = r.plan.verb.Step(r.methodState, c)
+		}
+	}
+}
+
+// Before any SP or HTAB, a nonempty method followed by SP closes
+// the same column in both grammars. The space can also start a marker.
+func (r *StartReader) finishMethod(n int) {
+	e := &r.event
+	e.Method = r.method(n)
+	e.RecordMethod = e.Method
+	e.Primary.separator(n, startUnset)
+	e.Record = e.Primary
+	r.match = 1
+}
+
 func (r *StartReader) consume(c byte) {
 	i := r.n
 	r.n++
@@ -246,27 +272,16 @@ func (r *StartReader) consume(c byte) {
 		}
 		return
 	}
-	if e.Primary.HeadEnd == startUnset {
-		if c == ' ' {
-			if e.Record.HeadEnd == startUnset {
-				e.Method = r.method(i)
-			}
-		} else {
-			if !cookieNameOctet(c) {
-				r.badMethod = true
-			}
-			if e.Record.HeadEnd == startUnset {
-				if c >= 'a' && c <= 'z' {
-					e.RecordLower = true
-				}
-				if c != '\t' && r.plan.verb != nil && i < 32 {
-					r.methodState, r.methodMask, _ = r.plan.verb.Step(r.methodState, c)
-				}
-			}
-		}
+	if e.Primary.HeadEnd == startUnset && c != ' ' {
+		r.methodByte(i, c)
 	}
 	if c == ' ' || c == '\t' {
 		if e.Record.HeadEnd == startUnset {
+			if c == ' ' && i > 0 {
+				r.finishMethod(i)
+				r.uri.reset()
+				return
+			}
 			e.RecordMethod = r.method(i)
 		}
 		if c == '\t' && (e.Record.End == startUnset || i == e.Record.Tail) {

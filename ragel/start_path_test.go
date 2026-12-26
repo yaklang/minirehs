@@ -264,3 +264,52 @@ func TestStartPathAllocations(t *testing.T) {
 		t.Fatalf("allocations per request: %g", n)
 	}
 }
+
+// A complete method and a full directory batch can both bypass general
+// framing. Compare their combined output with the independent readers,
+// including cuts inside the first word and a literal spanning the query.
+func TestStartPathMethodAndDeferredTail(t *testing.T) {
+	paths, err := CompilePathSchema(pathDecisionSchema())
+	if err != nil {
+		t.Fatal(err)
+	}
+	percent, err := CompileLiteralMask([]LiteralBit{{91, "%20"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	terms, err := CompileLiteralMask([]LiteralBit{{0, "GET"}, {74, "e?ref"}, {127, "leaf"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	methods := []string{"G", "GET", "GETS", "OPTIONS", "PROPFIND"}
+	for _, spec := range []StartSpec{
+		{},
+		{Methods: methods, Target: percent, TargetSkip: 1, TargetLimit: 24},
+		{Methods: methods, Target: terms},
+	} {
+		start, err := CompileStartPlan(spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		check := func(text string) {
+			t.Helper()
+			compareStartPath(t, start, paths, text)
+			for i := len(text); i >= 0; i-- {
+				compareStartPath(t, start, paths, text, i, i)
+			}
+		}
+		const prefix = "/a/b/c/d/"
+		for _, method := range []string{"G", "gEt", "GETS", "opTions", "PROPFIND", "A-B", "A:B", "mÉ", "GET\t", "GET  ", ""} {
+			check(method + " " + prefix + "e?ref=one HTTP/1.1\r\nTitle: next")
+		}
+		for pad := 0; pad < 8; pad++ {
+			// Move the first query and percent delimiter across all word lanes.
+			base := "GET " + prefix + "e" + strings.Repeat("z", pad)
+			check(base + "?ref=blue%20sky?view=day HTTP/1.0\n")
+			check(base + "%20leaf?ref=x HTTP/1.1\r\n")
+		}
+		for _, tail := range []string{"?", "e?ref\r", "e?ref\tHTTP/2\n", "e part HTTP/1.1\r\r\n", "e\rnote?ref HTTP/1.1\n", "e\x00note?ref", "e//leaf HTTP/1.1\n"} {
+			check("GET " + prefix + tail)
+		}
+	}
+}

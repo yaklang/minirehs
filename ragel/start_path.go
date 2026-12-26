@@ -69,9 +69,9 @@ func (p *PathPrefix) Next(path []byte, out *PathSegment) (bool, error) {
 
 // NextPath is Next with an optional path projection. The same prefix must
 // be supplied for each chunk of a line. Only bytes guaranteed to be part
-// of the final path may enter the cursor. A query, ambiguous separator or
-// full directory buffer returns control to the regular framing grammar.
-// An absolute URI is left to that grammar to resolve the authority first.
+// of the final path may enter the cursor. When the directory buffer fills,
+// continue framing the target and defer the remaining segments to Next.
+// An absolute URI is left to the regular grammar to resolve the authority.
 func (r *StartReader) NextPath(b []byte, final bool, out *StartLine, path *PathPrefix) (used int, ok bool, err error) {
 	if path == nil || r.response {
 		if path != nil && path.reader.plan != nil {
@@ -90,12 +90,8 @@ func (r *StartReader) NextPath(b []byte, final bool, out *StartLine, path *PathP
 		return i, false, nil
 	}
 	if path.reader.facts.Bytes > 0 && r.cr == 0 && r.event.Primary.End == startUnset && r.event.Record.End == startUnset {
-		if i < len(b) && b[i] == '?' && r.uri.query < 0 {
-			r.consume('?')
-			i++
-		}
-		if r.uri.query >= 0 {
-			i += r.queryTarget(b[i:])
+		if path.count == len(path.dirs) || r.uri.query >= 0 || i < len(b) && b[i] == '?' {
+			i += r.targetTail(b[i:])
 		}
 		if n := r.endOrigin(b[i:]); n != 0 {
 			*out = r.event
@@ -112,6 +108,22 @@ func (r *StartReader) projectPath(b []byte, path *PathPrefix) int {
 		return 0
 	}
 	i := 0
+	if r.n == 0 && len(b) >= 8 {
+		word := binary.LittleEndian.Uint64(b)
+		stop := (word - 0x2121212121212121) &^ word & 0x8080808080808080
+		n := bits.TrailingZeros64(stop) >> 3
+		if n > 0 && n < 8 && byte(word>>(8*n)) == ' ' {
+			// A nonempty method closed by SP cannot be part of the
+			// target. Skip tentative URI work that SP would discard.
+			for j := 0; j < n; j++ {
+				r.methodByte(j, byte(word))
+				word >>= 8
+			}
+			r.finishMethod(n)
+			i = n + 1
+			r.n = i
+		}
+	}
 	for i < len(b) && (a.HeadEnd == startUnset || r.n == a.Start && b[i] == ' ') {
 		c := b[i]
 		if c == '\r' || c == '\n' {
@@ -164,16 +176,19 @@ func (r *StartReader) originTarget() *LiteralMask {
 	return p.target
 }
 
-// In a query the path is closed. Skip runs up to the next possible
-// literal or column delimiter, advancing the same DFA at live positions.
-// A zero mask skips eight bytes, including when the literal is disabled.
-func (r *StartReader) queryTarget(b []byte) int {
+// After a query delimiter or a full directory batch only the first '?',
+// the live target literal and column boundaries still matter for framing.
+// The opening slash has already ruled out an authority.
+func (r *StartReader) targetTail(b []byte) int {
 	m := r.originTarget()
 	i := 0
 	for i < len(b) {
 		if len(b)-i >= 8 && (m == nil || m.single >= 0 && r.uri.state == 0) {
 			x := binary.LittleEndian.Uint64(b[i:])
 			stop := (x - 0x2121212121212121) &^ x & 0x8080808080808080
+			if r.uri.query < 0 {
+				stop |= firstColumnMask(x ^ ('?' * 0x0101010101010101))
+			}
 			if m != nil {
 				stop |= firstColumnMask(x ^ uint64(m.single)*0x0101010101010101)
 			}
@@ -188,7 +203,8 @@ func (r *StartReader) queryTarget(b []byte) int {
 		if c <= ' ' {
 			break
 		}
-		if m != nil && (r.uri.state != 0 || m.single < 0 || int(c) == m.single) {
+		firstQuery := c == '?' && r.uri.query < 0
+		if firstQuery || m != nil && (r.uri.state != 0 || m.single < 0 || int(c) == m.single) {
 			r.uri.push(r.plan, r.n-r.event.Primary.Start, c)
 			m = r.originTarget()
 		}
