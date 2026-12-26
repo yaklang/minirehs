@@ -207,3 +207,28 @@ func TestCookieBlockEveryCut(t *testing.T) {
 		}
 	}
 }
+
+func TestCookieBlockBranchWithNoLoop(t *testing.T) {
+	// Both alternatives stay live at the first byte. Only the larger
+	// group should qualify for the eight-byte transition.
+	q, err := CompileASCIIClassifier([]string{"[0-9]{8}", "[a-z]{8}"}, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, err := CompileCookieSchema(CookieSchema{Fields: CookieSpec{Forms: q}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	step := g.fields.steps.blocks[1]
+	var want [2]uint64
+	for c := byte('a'); c <= 'z'; c++ {
+		want[c>>6] |= 1 << (c & 63)
+	}
+	if step.mask != want || q.output[step.next] != 2 {
+		t.Fatal("missed the larger uniform branch")
+	}
+	raw := []byte("a=abcdefgh; b=01234567; c=abcd1234; d=ABcdEfgh; e=abcdefghx")
+	for cut := range raw {
+		checkCookieEquivalence(t, g, raw, [][]byte{raw[:cut], nil, raw[cut:]})
+	}
+}

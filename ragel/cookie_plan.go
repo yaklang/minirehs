@@ -382,35 +382,51 @@ func (p *CookiePlan) compileValueSteps() *cookieValueSteps {
 	if p.limit > 0 && p.limit < 8 || p.formLimit > 0 && p.formLimit < 8 {
 		return s
 	}
-	edges := make([]cookieBlockStep, len(q.next))
+	// Use a temporary count per destination while building a row.
+	// The counts share storage with the edge table during compilation.
+	type edge struct {
+		mask  [2]uint64
+		next  uint16
+		count byte
+	}
+	edges := make([]edge, len(q.next))
+	// Prefer a self-loop. Where none exists, take the broadest live
+	// transition. Only symbols reaching that destination can enter its mask.
+	// At most 93 non-delimiter symbols can enter one destination.
 	for k := 1; k < len(q.next); k++ {
-		// Keep the unique live edge when possible, otherwise only self-loops.
-		var live, self cookieBlockStep
-		many := false
+		row := &q.next[k]
+		var dst uint16
 		for b := byte('!'); b < 127; b++ {
-			next := q.next[k][b]
+			next := row[b]
 			if b == ';' || next == 0 {
 				continue
 			}
-			if live.next != 0 && live.next != next {
-				many = true
-			}
-			live.next = next
-			live.mask[b>>6] |= uint64(1) << (b & 63)
-			if next == uint16(k) {
-				self.next = next
-				self.mask[b>>6] |= uint64(1) << (b & 63)
+			edges[next].count++
+			if edges[next].count > edges[dst].count {
+				dst = next
 			}
 		}
-		if many {
-			live = self
+		if dst == 0 {
+			continue
 		}
-		edges[k] = live
+		if edges[k].count != 0 {
+			dst = uint16(k)
+		}
+		step := edge{next: dst}
+		for b := byte('!'); b < 127; b++ {
+			next := row[b]
+			edges[next].count = 0
+			if b != ';' && next == dst {
+				step.mask[b>>6] |= uint64(1) << (b & 63)
+			}
+		}
+		edges[k] = step
 	}
 	// Intersect the edge labels along eight transitions. This is also
 	// valid for cycles, where the eighth state can differ from the first.
 	s.blocks = make([]cookieBlockStep, len(edges))
-	for k, step := range edges {
+	for k, first := range edges {
+		step := cookieBlockStep{mask: first.mask, next: first.next}
 		for i := 1; i < 8; i++ {
 			next := edges[step.next]
 			step.mask[0] &= next.mask[0]
