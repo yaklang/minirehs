@@ -268,3 +268,30 @@ func TestJSONRecordNumberProjection(t *testing.T) {
 		}
 	}
 }
+
+func TestJSONRecordBorrowedBuffer(t *testing.T) {
+	plan := jsonTestPlan(t, JSONContainerSpec{TextMarks: true})
+	var count int
+	allocs := testing.AllocsPerRun(100, func() {
+		var local [512]byte
+		n := copy(local[:], "{\"items\":[\"green\",2]}")
+		c := plan.Read(local[:n], 0)
+		var index JSONRecordIndex
+		if index.Reset(0, n) != nil {
+			t.Fatal("reset")
+		}
+		var e JSONEvent
+		count = 0
+		for c.Next(&e) {
+			index.Observe(&c, e)
+			count++
+		}
+		index.Finish()
+		if !index.Complete() {
+			t.Fatal("missing committed root")
+		}
+	})
+	if count == 0 || allocs != 0 {
+		t.Fatalf("events %d allocations %g", count, allocs)
+	}
+}

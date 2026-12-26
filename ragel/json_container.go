@@ -551,7 +551,10 @@ type JSONCursor struct {
 
 func (p *JSONContainerPlan) Read(data []byte, parent uint64) JSONCursor {
 	var c JSONCursor
-	p.ReadInto(data, parent, &c)
+	if p != nil {
+		p.initRead(parent, &c)
+		c.data = data
+	}
 	return c
 }
 
@@ -566,12 +569,19 @@ func (p *JSONContainerPlan) ReadInto(data []byte, parent uint64, c *JSONCursor) 
 		*c = JSONCursor{}
 		return
 	}
+	p.initRead(parent, c)
+	c.data = data
+}
+
+// Read binds the spelling to a value cursor, so temporary decoder
+// buffers need not escape through the caller-owned output pointer.
+func (p *JSONContainerPlan) initRead(parent uint64, c *JSONCursor) {
 	var scratch *GrammarStream
 	if p.components.Plan != nil {
 		scratch = new(GrammarStream)
 	}
 	_ = c.ResetFields(p, 0, scratch, nil)
-	c.root, c.data = parent, data
+	c.root = parent
 	c.ProbeNext, c.ProbeContainers, c.probing = false, false, false
 }
 
