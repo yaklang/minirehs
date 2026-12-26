@@ -251,7 +251,7 @@ func (r *HTTPReader) Next(src []byte, final bool, out *HTTPEvent) (used int, ok 
 		}
 	case httpChunks:
 		var e ChunkEvent
-		used, ok, err = r.chunks.next(src, final, &e, &r.syntax)
+		used, ok, err = r.chunks.next(src, final, &e, &r.syntax, nil)
 		r.pos += used
 		if ok {
 			out.Status = e.Status

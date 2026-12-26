@@ -134,10 +134,13 @@ func chunkSpace(c byte) bool { return c == ' ' || c == '\t' }
 // complete message or an undecipherable size belongs to the caller.
 // No guessed size can turn that suffix into another chunk.
 func (r *ChunkReader) Next(src []byte, final bool, out *ChunkEvent) (used int, ok bool, err error) {
-	return r.next(src, final, out, nil)
+	return r.next(src, final, out, nil, nil)
 }
 
-func (r *ChunkReader) next(src []byte, final bool, out *ChunkEvent, raw *httpAtoms) (used int, ok bool, err error) {
+// Wire syntax observes control bytes. The capture grammar additionally
+// tracks physical lines and opaque payload spans in its own reader.
+// Neither changes framing for a plain ChunkReader.
+func (r *ChunkReader) next(src []byte, final bool, out *ChunkEvent, raw *httpAtoms, capture *RecordChunkReader) (used int, ok bool, err error) {
 	if r.plan == nil || out == nil || r.Done() {
 		return 0, false, errGrammarLifecycle
 	}
@@ -154,6 +157,9 @@ func (r *ChunkReader) next(src []byte, final bool, out *ChunkEvent, raw *httpAto
 				f.DataLimited = true
 			}
 			start := f.Next
+			if capture != nil {
+				capture.payload(src[used:used+n], f.Decoded)
+			}
 			f.Next += n
 			used += n
 			r.remaining -= uint64(n)
@@ -173,6 +179,9 @@ func (r *ChunkReader) next(src []byte, final bool, out *ChunkEvent, raw *httpAto
 			raw.put(c)
 		}
 		pos := f.Next
+		if capture != nil {
+			capture.observe(c)
+		}
 		f.Next++
 		used++
 		switch r.phase {
@@ -211,10 +220,17 @@ func (r *ChunkReader) next(src []byte, final bool, out *ChunkEvent, raw *httpAto
 				ok = r.commitLine(pos, out)
 			} else {
 				if r.cr {
-					r.sizeByte('\r')
+					if capture != nil {
+						r.sizeByte(' ')
+					} else {
+						r.sizeByte('\r')
+					}
 				}
 				r.cr = c == '\r'
 				if !r.cr {
+					if capture != nil && (c == '\v' || c == '\f') {
+						c = ' '
+					}
 					r.sizeByte(c)
 				}
 			}
