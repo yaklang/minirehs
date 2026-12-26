@@ -1628,7 +1628,7 @@ func (p *Program) runC99TrackFast(trackBuf []byte, cur, limit int, sc *Scratch, 
 	sc.cgo.raw.can_fuse_dec = 0
 	sc.cgo.raw.dec_fused = 0
 
-	newCur := int(C.ragel_scan_raw_fast(
+	newCur := int(callScanRawFastChunked(
 		(*C.ragel_c_prog)(p.cProg),
 		nil,
 		(*C.uint8_t)(unsafe.Pointer(&trackBuf[0])),
@@ -1912,7 +1912,7 @@ func (p *Program) prepareFusedDecC99(sc *Scratch, initCtx ContextFlag, opts *Str
 	cgo := &sc.cgo.raw
 	cgo.can_fuse_dec = 0
 	cgo.dec_fused = 0
-	if !opts.EnableInlineDecode || opts.CollectDecodedLayout || sc.Stats.BytesTotal > 4096 {
+	if !opts.EnableInlineDecode || opts.CollectDecodedLayout || sc.Stats.BytesTotal > 131072 {
 		return
 	}
 	if (p.subAutoStartMask &^ opts.SkipSubMachines &^ p.subEOFOnlyMask) != 0 {
@@ -1998,6 +1998,41 @@ func rawItemPtrs(data []byte, sc *Scratch, collectMorph, hasRoles, enableDec boo
 	return
 }
 
+const maxC99SingleCallBytes = 4096
+
+func callScanRawFastChunked(
+	cProg *C.ragel_c_prog,
+	rolePtr *C.uint8_t,
+	dP *C.uint8_t,
+	cgoP *C.ragel_c_cgo_scratch,
+	tfP *C.ragel_c_track_fixed,
+	sfP *C.ragel_c_scratch_fixed,
+	rP *C.int64_t,
+	caP *C.int32_t,
+	nbP *C.uint8_t,
+	nsP *C.int32_t,
+	dtfP *C.ragel_c_track_fixed,
+	dcaP *C.int32_t,
+) C.int32_t {
+	st := &cgoP.st
+	targetLimit := int(st.scan_limit)
+	if targetLimit-int(st.pos) <= maxC99SingleCallBytes {
+		return C.ragel_scan_raw_fast(cProg, rolePtr, dP, cgoP, tfP, sfP, rP, caP, nbP, nsP, dtfP, dcaP)
+	}
+	var lastEnd C.int32_t
+	for int(st.pos) < targetLimit {
+		prev := st.pos
+		step := min(targetLimit, int(prev)+maxC99SingleCallBytes)
+		st.scan_limit = C.int32_t(step)
+		lastEnd = C.ragel_scan_raw_fast(cProg, rolePtr, dP, cgoP, tfP, sfP, rP, caP, nbP, nsP, dtfP, dcaP)
+		if st.pos < C.int32_t(step) || st.pos <= prev || cgoP.syntax_yield != 0 {
+			break
+		}
+	}
+	st.scan_limit = C.int32_t(targetLimit)
+	return lastEnd
+}
+
 func (p *Program) runC99RawFast(data []byte, i int, opts *StreamOptions, sc *Scratch, lv *scanLoopVars) int {
 	sc.cgo.raw.can_fuse_dec = 0
 	sc.cgo.raw.dec_fused = 0
@@ -2010,7 +2045,7 @@ func (p *Program) runC99RawFast(data []byte, i int, opts *StreamOptions, sc *Scr
 	dP, cgoP, tfP, sfP, rP, caP, nbP, nsP, dtfP, dcaP := rawItemPtrs(
 		data, sc, lv.collectMorph, opts.RoleLUT != nil, opts.EnableInlineDecode,
 	)
-	C.ragel_scan_raw_fast(
+	callScanRawFastChunked(
 		(*C.ragel_c_prog)(p.cProg),
 		rolePtr,
 		dP, cgoP, tfP, sfP, rP, caP, nbP, nsP, dtfP, dcaP,
@@ -2093,56 +2128,78 @@ func (p *Program) runC99ArenaFast(bData [][]byte, bSc []*Scratch, bLV []scanLoop
 }
 
 func (p *Program) runC99Batch8Fast(bData [][]byte, bSc []*Scratch, bLV []scanLoopVars, _ []c99AutoMasks, opts *StreamOptions) {
-	cnt := len(bData)
-	if cnt == 0 {
+	total := len(bData)
+	if total == 0 {
 		return
 	}
 	var rolePtr *C.uint8_t
-	if opts.RoleLUT != nil {
+	hasRoles := opts.RoleLUT != nil
+	if hasRoles {
 		rolePtr = (*C.uint8_t)(unsafe.Pointer(&opts.RoleLUT[0]))
 	}
-	if cnt == 1 {
+	if total == 1 {
 		d0, cgo0, tf0, sf0, r0, ca0, nb0, ns0, dtf0, dca0 := rawItemPtrs(
-			bData[0], bSc[0], bLV[0].collectMorph, opts.RoleLUT != nil, opts.EnableInlineDecode,
+			bData[0], bSc[0], bLV[0].collectMorph, hasRoles, opts.EnableInlineDecode,
 		)
-		C.ragel_scan_raw_fast(
+		callScanRawFastChunked(
 			(*C.ragel_c_prog)(p.cProg),
 			rolePtr,
 			d0, cgo0, tf0, sf0, r0, ca0, nb0, ns0, dtf0, dca0,
 		)
 		return
 	}
-	var (
-		d   [8]*C.uint8_t
-		cgo [8]*C.ragel_c_cgo_scratch
-		tf  [8]*C.ragel_c_track_fixed
-		sf  [8]*C.ragel_c_scratch_fixed
-		r   [8]*C.int64_t
-		ca  [8]*C.int32_t
-		nb  [8]*C.uint8_t
-		ns  [8]*C.int32_t
-		dtf [8]*C.ragel_c_track_fixed
-		dca [8]*C.int32_t
-	)
-	hasRoles := opts.RoleLUT != nil
-	for k := 0; k < cnt; k++ {
-		d[k], cgo[k], tf[k], sf[k], r[k], ca[k], nb[k], ns[k], dtf[k], dca[k] = rawItemPtrs(
-			bData[k], bSc[k], bLV[k].collectMorph, hasRoles, opts.EnableInlineDecode,
+	for off := 0; off < total; {
+		end := off + 1
+		chunkBytes := len(bData[off])
+		for end < total && end-off < 8 && chunkBytes+len(bData[end]) <= maxC99SingleCallBytes {
+			chunkBytes += len(bData[end])
+			end++
+		}
+		cnt := end - off
+		if cnt == 1 {
+			d0, cgo0, tf0, sf0, r0, ca0, nb0, ns0, dtf0, dca0 := rawItemPtrs(
+				bData[off], bSc[off], bLV[off].collectMorph, hasRoles, opts.EnableInlineDecode,
+			)
+			callScanRawFastChunked(
+				(*C.ragel_c_prog)(p.cProg),
+				rolePtr,
+				d0, cgo0, tf0, sf0, r0, ca0, nb0, ns0, dtf0, dca0,
+			)
+			off = end
+			continue
+		}
+		var (
+			d   [8]*C.uint8_t
+			cgo [8]*C.ragel_c_cgo_scratch
+			tf  [8]*C.ragel_c_track_fixed
+			sf  [8]*C.ragel_c_scratch_fixed
+			r   [8]*C.int64_t
+			ca  [8]*C.int32_t
+			nb  [8]*C.uint8_t
+			ns  [8]*C.int32_t
+			dtf [8]*C.ragel_c_track_fixed
+			dca [8]*C.int32_t
 		)
+		for k := 0; k < cnt; k++ {
+			d[k], cgo[k], tf[k], sf[k], r[k], ca[k], nb[k], ns[k], dtf[k], dca[k] = rawItemPtrs(
+				bData[off+k], bSc[off+k], bLV[off+k].collectMorph, hasRoles, opts.EnableInlineDecode,
+			)
+		}
+		C.ragel_scan_raw_batch8_fast(
+			(*C.ragel_c_prog)(p.cProg),
+			rolePtr,
+			C.int32_t(cnt),
+			d[0], cgo[0], tf[0], sf[0], r[0], ca[0], nb[0], ns[0], dtf[0], dca[0],
+			d[1], cgo[1], tf[1], sf[1], r[1], ca[1], nb[1], ns[1], dtf[1], dca[1],
+			d[2], cgo[2], tf[2], sf[2], r[2], ca[2], nb[2], ns[2], dtf[2], dca[2],
+			d[3], cgo[3], tf[3], sf[3], r[3], ca[3], nb[3], ns[3], dtf[3], dca[3],
+			d[4], cgo[4], tf[4], sf[4], r[4], ca[4], nb[4], ns[4], dtf[4], dca[4],
+			d[5], cgo[5], tf[5], sf[5], r[5], ca[5], nb[5], ns[5], dtf[5], dca[5],
+			d[6], cgo[6], tf[6], sf[6], r[6], ca[6], nb[6], ns[6], dtf[6], dca[6],
+			d[7], cgo[7], tf[7], sf[7], r[7], ca[7], nb[7], ns[7], dtf[7], dca[7],
+		)
+		off = end
 	}
-	C.ragel_scan_raw_batch8_fast(
-		(*C.ragel_c_prog)(p.cProg),
-		rolePtr,
-		C.int32_t(cnt),
-		d[0], cgo[0], tf[0], sf[0], r[0], ca[0], nb[0], ns[0], dtf[0], dca[0],
-		d[1], cgo[1], tf[1], sf[1], r[1], ca[1], nb[1], ns[1], dtf[1], dca[1],
-		d[2], cgo[2], tf[2], sf[2], r[2], ca[2], nb[2], ns[2], dtf[2], dca[2],
-		d[3], cgo[3], tf[3], sf[3], r[3], ca[3], nb[3], ns[3], dtf[3], dca[3],
-		d[4], cgo[4], tf[4], sf[4], r[4], ca[4], nb[4], ns[4], dtf[4], dca[4],
-		d[5], cgo[5], tf[5], sf[5], r[5], ca[5], nb[5], ns[5], dtf[5], dca[5],
-		d[6], cgo[6], tf[6], sf[6], r[6], ca[6], nb[6], ns[6], dtf[6], dca[6],
-		d[7], cgo[7], tf[7], sf[7], r[7], ca[7], nb[7], ns[7], dtf[7], dca[7],
-	)
 }
 
 func (p *Program) runC99TracksBatchFast(bSc []*Scratch, bLV []scanLoopVars, jobs []c99TrackJob) {
@@ -2238,7 +2295,7 @@ func (p *Program) runC99TracksBatchFast(bSc []*Scratch, bLV []scanLoopVars, jobs
 			ca[k] = trackArenaPtr(tr)
 		}
 		if cnt == 1 {
-			C.ragel_scan_raw_fast((*C.ragel_c_prog)(p.cProg), nil, d[0], cgo[0], tf[0], nil, nil, ca[0], nil, nil, nil, nil)
+			callScanRawFastChunked((*C.ragel_c_prog)(p.cProg), nil, d[0], cgo[0], tf[0], nil, nil, ca[0], nil, nil, nil, nil)
 		} else if cnt <= 8 {
 			C.ragel_scan_raw_batch8_fast(
 				(*C.ragel_c_prog)(p.cProg),
