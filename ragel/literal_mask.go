@@ -268,3 +268,20 @@ func (m *LiteralMask) Observe(a *LiteralView, chunk []byte) {
 	}
 	a.Bits, a.state = [2]uint64{lo, hi}, state
 }
+
+// Terminal returns only literals that end at the field boundary. No
+// earlier position can contribute, so inspect at most the longest declared
+// spelling. For an active stream the final Step already holds this result.
+func (m *LiteralMask) Terminal(data []byte) (lo, hi uint64) {
+	if m == nil || len(data) < m.minLen || m.maxLen == 0 {
+		return
+	}
+	if len(data) > m.maxLen {
+		data = data[len(data)-m.maxLen:]
+	}
+	var state uint16
+	for _, b := range data {
+		state, lo, hi = m.Step(state, b)
+	}
+	return
+}

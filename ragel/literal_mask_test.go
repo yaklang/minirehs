@@ -225,3 +225,21 @@ func TestLiteralViewEveryCut(t *testing.T) {
 		t.Fatal(n)
 	}
 }
+
+func TestLiteralTerminal(t *testing.T) {
+	m, err := CompileLiteralMask([]LiteralBit{{0, "ice"}, {2, ".ice"}, {64, ".i"}, {65, "twig"}, {66, "ce"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		text      string
+		low, high uint64
+	}{
+		{"", 0, 0}, {"ic", 0, 0}, {"ice", 1, 4}, {"br.ICE", 5, 4}, {"br.icE.", 0, 0}, {"br.I", 0, 1}, {"\xff.iCE", 5, 4}, {"twig", 0, 2}, {"twig.ice ", 0, 0},
+	} {
+		l, h := m.Terminal([]byte(c.text))
+		if l != c.low || h != c.high {
+			t.Errorf("%q: %d %d", c.text, l, h)
+		}
+	}
+}
