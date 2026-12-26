@@ -64,7 +64,11 @@ func (p *PercentPlan) Decode(dst, src []byte, seen *[4]uint64) ([]byte, bool) {
 	return p.decode(dst, src, seen, nil)
 }
 
-func (p *PercentPlan) decode(dst, src []byte, seen *[4]uint64, kept *bool) ([]byte, bool) {
+type percentTrace struct {
+	literalPlus, escapedPlus, malformed, rawNUL, escapedNUL bool
+}
+
+func (p *PercentPlan) decode(dst, src []byte, seen *[4]uint64, trace *percentTrace) ([]byte, bool) {
 	if p == nil {
 		return nil, false
 	}
@@ -73,12 +77,32 @@ func (p *PercentPlan) decode(dst, src []byte, seen *[4]uint64, kept *bool) ([]by
 	high := byte(0)
 	for i := 0; i < len(src); i++ {
 		x := p.literal[src[i]]
+		if trace != nil {
+			switch src[i] {
+			case '+':
+				trace.literalPlus = true
+			case 0:
+				trace.rawNUL = true
+			}
+		}
 		if x == percentEscape {
 			if i+2 < len(src) && (syntaxBytes[src[i+1]].hex|syntaxBytes[src[i+2]].hex) < 16 {
-				x = p.escaped[syntaxBytes[src[i+1]].hex<<4|syntaxBytes[src[i+2]].hex]
+				code := syntaxBytes[src[i+1]].hex<<4 | syntaxBytes[src[i+2]].hex
+				x = p.escaped[code]
+				if trace != nil {
+					switch code {
+					case '+':
+						trace.escapedPlus = true
+					case 0:
+						trace.escapedNUL = true
+					}
+				}
 				i += 2
 			} else if p.options.AllowMalformed {
 				x = p.escaped['%']
+				if trace != nil {
+					trace.malformed = true
+				}
 			} else {
 				return out[:n], false
 			}
@@ -87,9 +111,7 @@ func (p *PercentPlan) decode(dst, src []byte, seen *[4]uint64, kept *bool) ([]by
 			if x != percentKeep || len(out)-n < 3 {
 				return out[:n], false
 			}
-			if kept != nil {
-				*kept = true
-			}
+
 			out[n], out[n+1], out[n+2] = '%', '0', '0'
 			if seen != nil {
 				seen[0] |= 1<<'%' | 1<<'0'
@@ -163,10 +185,11 @@ func (p *PercentPlan) foldAligned(sc *Scratch) bool {
 // field. It borrows either the completed stream or the caller's storage.
 // Discard it before reusing either buffer, including on a failed decode.
 type PercentProjection struct {
-	plan            *PercentPlan
-	data            []byte
-	mask            [4]uint64
-	ok, kept, valid bool
+	plan                *PercentPlan
+	data                []byte
+	mask                [4]uint64
+	ok, valid, expanded bool
+	trace               percentTrace
 }
 
 // Project decodes once for several consumers with different acceptance
@@ -180,10 +203,14 @@ func (p *PercentPlan) Project(storage, src []byte, sc *Scratch) PercentProjectio
 	if sc != nil && sc.Stats.BytesTotal == len(src) {
 		if b, ok := p.Borrow(sc); ok {
 			v.data, v.mask, v.ok, v.valid = b, sc.Stats.NormByteMask, true, true
+			v.trace.literalPlus = sc.Stats.RawByteMask[0]&(1<<'+') != 0
+			// A normalized space does not distinguish %2B from another
+			// folded separator. Never infer a different plus policy from it.
+			v.trace.escapedPlus = p.options.EscapedPlusAsSpace || v.mask[0]&(1<<'+') != 0
 			return v
 		}
 	}
-	v.data, v.ok = p.decode(storage[:0], src, &v.mask, &v.kept)
+	v.data, v.ok = p.decode(storage[:0], src, &v.mask, &v.trace)
 	v.valid = v.ok && (p.options.RequireUTF8 || v.mask[2]|v.mask[3] == 0 || utf8.Valid(v.data))
 	return v
 }
@@ -198,18 +225,41 @@ func (v *PercentProjection) Read(p *PercentPlan) (data []byte, mask [4]uint64, o
 		return
 	}
 	a, b := v.plan.options, p.options
-	if v.plan != p {
-		if a.PlusAsSpace != b.PlusAsSpace || a.EscapedPlusAsSpace != b.EscapedPlusAsSpace ||
-			a.AllowMalformed != b.AllowMalformed || a.Reject != b.Reject || a.RequireUTF8 && !b.RequireUTF8 {
+	if v.expanded {
+		a.PreserveEscapedNUL = true
+	}
+	if v.plan != p || v.expanded {
+		if !v.ok {
+			// Reuse a conclusive rejection only when the proposed view
+			// imposes every original constraint on the same spelling.
+			if a.PlusAsSpace == b.PlusAsSpace && a.EscapedPlusAsSpace == b.EscapedPlusAsSpace &&
+				a.Reject == b.Reject && a.AllowMalformed == b.AllowMalformed && (!a.RequireUTF8 || b.RequireUTF8) &&
+				(a.PreserveEscapedNUL == b.PreserveEscapedNUL || a.PreserveEscapedNUL && b.Reject[0]&1 != 0 && a.Reject[0]&(1<<'%'|1<<'0') == 0) {
+				known = true
+			}
 			return
 		}
-		if a.PreserveEscapedNUL != b.PreserveEscapedNUL {
-			if !a.PreserveEscapedNUL || b.Reject[0]&1 == 0 || a.Reject[0]&(1<<'%'|1<<'0') != 0 {
-				return
-			}
-			if v.kept {
+		t := &v.trace
+		if t.malformed && !b.AllowMalformed || t.rawNUL && b.Reject[0]&1 != 0 {
+			known = true
+			return
+		}
+		if a.PlusAsSpace != b.PlusAsSpace && t.literalPlus || a.EscapedPlusAsSpace != b.EscapedPlusAsSpace && t.escapedPlus {
+			return
+		}
+		if t.escapedNUL && a.PreserveEscapedNUL != b.PreserveEscapedNUL {
+			if !b.PreserveEscapedNUL && b.Reject[0]&1 != 0 ||
+				b.PreserveEscapedNUL && b.Reject[0]&(1<<'%'|1<<'0') != 0 {
 				known = true
-				return
+			}
+			return
+		}
+		if a.Reject != b.Reject {
+			for i, word := range v.mask {
+				if word&b.Reject[i] != 0 {
+					known = true
+					return
+				}
 			}
 		}
 	}
@@ -218,4 +268,35 @@ func (v *PercentProjection) Read(p *PercentPlan) (data []byte, mask [4]uint64, o
 		return
 	}
 	return v.data[:len(v.data):len(v.data)], v.mask, true, true
+}
+
+// ExpandNUL derives a spelling that preserves %00 from an already
+// decoded layer. Raw NULs must not be confused with escaped ones. The
+// input remains read-only. Storage must not overlap the projection.
+func (v *PercentProjection) ExpandNUL(storage []byte) PercentProjection {
+	if v == nil || !v.ok || v.trace.rawNUL || !v.trace.escapedNUL || v.plan.options.PreserveEscapedNUL {
+		return PercentProjection{}
+	}
+	dst := storage[:cap(storage)]
+	n := 0
+	for _, c := range v.data {
+		if c == 0 {
+			if len(dst)-n < 3 {
+				return PercentProjection{}
+			}
+			dst[n], dst[n+1], dst[n+2] = '%', '0', '0'
+			n += 3
+		} else {
+			if n == len(dst) {
+				return PercentProjection{}
+			}
+			dst[n] = c
+			n++
+		}
+	}
+	out := *v
+	out.data = dst[:n:n]
+	out.mask[0] = out.mask[0]&^1 | 1<<'%' | 1<<'0'
+	out.expanded = true
+	return out
 }

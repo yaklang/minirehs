@@ -215,3 +215,31 @@ func TestPercentFoldedFacts(t *testing.T) {
 		}
 	}
 }
+
+func TestPercentProjectionIndependentConsumers(t *testing.T) {
+	for _, form := range []bool{true, false} {
+		base := CompilePercentPlan(PercentOptions{AllowMalformed: true, PlusAsSpace: form})
+		for _, raw := range []string{"", "%00%2b", "A%0aB", "x+y%25", "x%2B%20z%", "A\x00%00", "%E6%89%8B", "%F0%80%20", "%zz%00", "a%00z+%2B", "%2b%00%2B"} {
+			b := []byte(raw)
+			var storage, expanded, reference [80]byte
+			v := base.Project(storage[:0], b, nil)
+			for _, preserve := range []bool{true, false} {
+				for _, strict := range []bool{true, false} {
+					policy := PercentOptions{AllowMalformed: !strict, PlusAsSpace: form, RequireUTF8: strict, PreserveEscapedNUL: preserve}
+					policy.Reject[0] = 1
+					q := CompilePercentPlan(policy)
+					data, m, ok, known := v.Read(q)
+					if !known {
+						a := v.ExpandNUL(expanded[:0])
+						data, m, ok, known = a.Read(q)
+					}
+					var expected [4]uint64
+					want, valid := q.Decode(reference[:0], b, &expected)
+					if !known || ok != valid || ok && (!bytes.Equal(data, want) || m != expected) || !ok && (data != nil || m != [4]uint64{}) {
+						t.Fatalf("%q %+v known %t accepted %t want %t", raw, policy, known, ok, valid)
+					}
+				}
+			}
+		}
+	}
+}
