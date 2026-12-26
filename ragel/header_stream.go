@@ -20,12 +20,11 @@ func (e *HeaderEvent) Empty() bool { return e.Start == e.End }
 // offsets and flags, never a chunk or field value. The caller retains
 // the suffix after an empty line for its selected body grammar.
 type HeaderReader struct {
-	plan            *HeaderPlan
-	event           HeaderEvent
-	key             [31]byte
-	pos             int
-	malformed, done bool
-	status          GrammarStatus
+	plan   *HeaderPlan
+	field  bodyHeader
+	pos    int
+	done   bool
+	status GrammarStatus
 }
 
 func (r *HeaderReader) Reset(p *HeaderPlan, offset int) error {
@@ -41,15 +40,16 @@ func (r *HeaderReader) Reset(p *HeaderPlan, offset int) error {
 }
 
 func (r *HeaderReader) begin() {
-	r.malformed = false
-	r.event = HeaderEvent{Start: r.pos, End: r.pos, NameStart: r.pos, NameEnd: r.pos, Delimiter: -1}
+	r.field.begin(r.pos)
+	r.field.End = r.pos
+
 }
 
 func (r *HeaderReader) Status() GrammarStatus {
 	s := r.status
 	if r.plan != nil && !r.done {
 		s |= Partial
-		if r.event.Start != r.pos {
+		if r.field.Start != r.pos {
 			s |= Pending
 		}
 	}
@@ -60,13 +60,17 @@ func (r *HeaderReader) Status() GrammarStatus {
 // A final unterminated line is observable as Partial. A final block
 // without a blank line remains Partial even with a complete last field.
 func (r *HeaderReader) Next(chunk []byte, final bool, out *HeaderEvent) (used int, ok bool, err error) {
+	return r.next(chunk, final, out, nil)
+}
+
+func (r *HeaderReader) next(chunk []byte, final bool, out *HeaderEvent, http *HTTPHeaderReader) (used int, ok bool, err error) {
 	if r.plan == nil || r.done || out == nil {
 		return 0, false, errGrammarLifecycle
 	}
 	if len(chunk) > int(^uint(0)>>1)-r.pos {
 		return 0, false, errGrammarOffset
 	}
-	e := &r.event
+	e := &r.field.HeaderEvent
 	for _, b := range chunk {
 		pos := r.pos
 		r.pos++
@@ -78,34 +82,23 @@ func (r *HeaderReader) Next(chunk []byte, final bool, out *HeaderEvent) (used in
 		if b != '\r' {
 			e.End = r.pos
 		}
-		e.HasNUL = e.HasNUL || b == 0
-		if e.Delimiter < 0 {
-			if b == ':' {
-				e.Delimiter = pos
-				e.Valid = pos > e.Start && !r.malformed
-				if n := e.NameEnd - e.NameStart; n > 0 && n <= len(r.key) {
-					e.HeaderIdentity = r.plan.identify(r.key[:n])
+		if http != nil {
+			if e.Delimiter < 0 {
+				r.field.put(r.plan, pos, b, cookieSpace(b))
+				if e.Delimiter >= 0 && http.plan.actions[e.ID].kind != HTTPPlain {
+					http.value.begin(http.plan, e.ID, r.pos, http.limit, &http.control)
 				}
-				e.ValueStart, e.ValueEnd = r.pos, r.pos
 				continue
 			}
-			r.malformed = r.malformed || r.plan.tokens.fold[b] == 0
-			if cookieSpace(b) && e.NameStart == pos {
-				e.NameStart, e.NameEnd = r.pos, r.pos
+			if http.control.Kind != HTTPPlain {
+				e.HasNUL = e.HasNUL || b == 0
+				e.ValueTags |= uint16(r.plan.value[b]) & e.ValueMask
+				http.value.put(&http.control, b, pos)
 				continue
 			}
-			if i := pos - e.NameStart; i < len(r.key) {
-				r.key[i] = b
-			}
-			if !cookieSpace(b) {
-				e.NameEnd = r.pos
-			}
-		} else if !cookieSpace(b) {
-			e.ValueTags |= uint16(r.plan.value[b]) & e.ValueMask
-			e.ValueEnd = r.pos
-		} else if pos == e.ValueStart {
-			e.ValueStart, e.ValueEnd = r.pos, r.pos
 		}
+		r.field.put(r.plan, pos, b, cookieSpace(b))
+
 	}
 	if !e.Terminated {
 		if !final {
@@ -117,6 +110,10 @@ func (r *HeaderReader) Next(chunk []byte, final bool, out *HeaderEvent) (used in
 			return used, false, nil
 		}
 		e.Status |= Partial
+	}
+	if http != nil && http.control.Kind != HTTPPlain {
+		e.ValueStart, e.ValueEnd = http.value.finish(&http.control, e.End)
+		r.status |= http.control.Status
 	}
 	if e.Delimiter < 0 {
 		e.NameStart, e.NameEnd = e.Start, e.Start
@@ -141,4 +138,39 @@ func (r *HeaderReader) Next(chunk []byte, final bool, out *HeaderEvent) (used in
 	*out = *e
 	r.begin()
 	return used, true, nil
+}
+
+// HTTPHeaderReader commits a field and its control projection together.
+// A partial event does not become a declaration for a later field.
+type HTTPHeaderReader struct {
+	plan    *HTTPPlan
+	line    HeaderReader
+	limit   int
+	value   httpValue
+	control HTTPControl
+}
+
+func (r *HTTPHeaderReader) Reset(p *HTTPPlan, offset, lengthLimit int) error {
+	if p == nil {
+		return errGrammarLifecycle
+	}
+	if err := r.line.Reset(p.headers, offset); err != nil {
+		return err
+	}
+	r.plan, r.limit, r.control = p, lengthLimit, HTTPControl{}
+	return nil
+}
+
+func (r *HTTPHeaderReader) Status() GrammarStatus { return r.line.Status() }
+func (r *HTTPHeaderReader) Done() bool            { return r.line.done }
+
+func (r *HTTPHeaderReader) Next(chunk []byte, final bool, out *HeaderEvent, control *HTTPControl) (used int, ok bool, err error) {
+	if control == nil {
+		return 0, false, errGrammarLifecycle
+	}
+	used, ok, err = r.line.next(chunk, final, out, r)
+	if ok {
+		*control, r.control = r.control, HTTPControl{}
+	}
+	return
 }

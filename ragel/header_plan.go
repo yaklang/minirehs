@@ -145,6 +145,10 @@ func (f *HeaderLine) Value(line []byte) []byte { return line[f.ValueStart:f.Valu
 // borrowing scratch for short names. Scratch must not overlap the input.
 // A dispatch miss cannot consume a delimiter from a later field.
 func (p *HeaderPlan) Split(data, scratch []byte, hash bool, out *HeaderLine) (line, rest, lower []byte) {
+	return p.split(data, scratch, hash, out, nil, 0, nil)
+}
+
+func (p *HeaderPlan) split(data, scratch []byte, hash bool, out *HeaderLine, http *HTTPPlan, limit int, control *HTTPControl) (line, rest, lower []byte) {
 	id, n := p.keys.Prefix(data)
 	var keyNUL bool
 	if id != 0 {
@@ -178,6 +182,11 @@ func (p *HeaderPlan) Split(data, scratch []byte, hash bool, out *HeaderLine) (li
 			out.HeaderIdentity = p.identify(name.Raw)
 		}
 		n = name.Delimiter + 1
+	}
+	if http != nil && http.actions[out.ID].kind != HTTPPlain {
+		out.HasNUL = keyNUL
+		line, rest = http.controlLine(data, n, limit, out, control)
+		return line, rest, lower
 	}
 	var value []byte
 	var nul bool

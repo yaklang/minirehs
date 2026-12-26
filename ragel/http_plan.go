@@ -1,0 +1,300 @@
+package ragel
+
+import "errors"
+
+// HTTPSpec binds one direction of a message. Role zero disables that
+// control. A field has one value grammar. Terms maps other roles to
+// case-insensitive literals over the OWS-trimmed value.
+type HTTPSpec struct {
+	Start                         *StartPlan
+	Headers                       *HeaderPlan
+	Response                      bool
+	Length, Transfer, ContentType Role
+	Media                         *MediaPlan
+	Terms                         map[Role]*LiteralMask
+}
+
+// HTTPPlan dispatches at the colon. A plan is immutable and never
+// retains a cursor or a source buffer.
+type HTTPPlan struct {
+	start    *StartPlan
+	headers  *HeaderPlan
+	response bool
+	media    *MediaPlan
+	actions  []httpAction
+}
+
+type HTTPFieldKind uint8
+
+const (
+	HTTPPlain HTTPFieldKind = iota
+	HTTPLength
+	HTTPTransfer
+	HTTPMedia
+	HTTPLiterals
+)
+
+type httpAction struct {
+	kind  HTTPFieldKind
+	terms *LiteralMask
+}
+
+func CompileHTTPPlan(s HTTPSpec) (*HTTPPlan, error) {
+	if s.Start == nil || s.Headers == nil || len(s.Headers.fields) < 2 || (s.ContentType != 0) != (s.Media != nil) {
+		return nil, errors.New("ragel: incomplete HTTP declaration")
+	}
+	p := &HTTPPlan{start: s.Start, headers: s.Headers, response: s.Response, media: s.Media, actions: make([]httpAction, len(s.Headers.fields))}
+	assign := func(role Role, kind HTTPFieldKind, m *LiteralMask) bool {
+		if role == 0 {
+			return kind != HTTPLiterals
+		}
+		found := false
+		for i, key := range s.Headers.fields {
+			if key.Role != role {
+				continue
+			}
+			if p.actions[i].kind != HTTPPlain {
+				return false
+			}
+			p.actions[i] = httpAction{kind, m}
+			found = true
+		}
+		return found
+	}
+	if !assign(s.Length, HTTPLength, nil) || !assign(s.Transfer, HTTPTransfer, httpTransferWords) || !assign(s.ContentType, HTTPMedia, nil) {
+		return nil, errors.New("ragel: missing or ambiguous HTTP control role")
+	}
+	for role, m := range s.Terms {
+		if m == nil || len(m.trans) == 0 || !assign(role, HTTPLiterals, m) {
+			return nil, errors.New("ragel: invalid HTTP literal role")
+		}
+	}
+	return p, nil
+}
+
+var httpTransferWords = func() *LiteralMask {
+	m, err := CompileLiteralMask([]LiteralBit{{0, "chunked"}, {1, "identity"}})
+	if err != nil {
+		panic(err)
+	}
+	return m
+}()
+
+// HTTPControl is the projection of one occurrence, including malformed
+// fields with a recognized name. Never use a recovered fact to infer
+// that the original framing is valid. Length stops on the first prefix
+// above the supplied limit. TooLarge and InvalidLength are independent.
+// Media offsets have the same origin as the enclosing field.
+type HTTPControl struct {
+	Kind                                    HTTPFieldKind
+	Status                                  GrammarStatus
+	Length                                  int
+	InvalidLength, TooLarge, LeadingZero    bool
+	ContainsChunked, Chunked, Identity      bool
+	ControlByte, DoubleSpace, TrailingSpace bool
+	Lo, Hi                                  uint64
+	Media                                   MediaFacts
+	// First min(64, value length) ASCII-folded media bytes. A bounded
+	// prefix never limits the media or parameter classification.
+	Folded [64]byte
+}
+
+// SplitStart leaves every byte after the first line untouched.
+func (p *HTTPPlan) SplitStart(data []byte, out *StartLine) (line, rest []byte) {
+	return p.start.Split(data, p.response, out)
+}
+
+// SplitHeader is the borrowed-buffer form of HTTPHeaderReader.Next.
+// Offsets are relative to data. A negative lengthLimit means no caller
+// limit. Always provide distinct field and control destinations.
+func (p *HTTPPlan) SplitHeader(data, scratch []byte, hash bool, lengthLimit int, out *HeaderLine, control *HTTPControl) (line, rest, lower []byte) {
+	*control = HTTPControl{}
+	return p.headers.split(data, scratch, hash, out, p, lengthLimit, control)
+}
+
+type httpValueState struct {
+	media  MediaReader
+	lo, hi uint64
+	state  uint16
+}
+
+// The saved state excludes the current run of optional whitespace.
+// It is a constant-size checkpoint, not a buffer of delayed input.
+type httpValue struct {
+	action                    httpAction
+	live, saved               httpValueState
+	first, start, end, limit  int
+	cr, ctl, space, gap, zero bool
+}
+
+func (v *httpValue) begin(p *HTTPPlan, id uint16, first, limit int, c *HTTPControl) {
+	*v = httpValue{action: p.actions[id], first: first, start: first, end: first, limit: limit}
+	c.Kind = v.action.kind
+	if c.Kind == HTTPMedia {
+		v.live.media.plan = p.media
+	}
+}
+
+func (v *httpValue) put(c *HTTPControl, b byte, pos int) {
+	if c.Kind == HTTPTransfer {
+		// CRs are part of the line ending only when no other byte follows.
+		if b == '\r' {
+			v.cr = true
+		} else {
+			v.ctl = v.ctl || v.cr || b < 0x20
+			if pos == v.first+1 {
+				c.DoubleSpace = v.space && b == ' '
+			}
+			v.space = b == ' '
+		}
+	}
+	padding := cookieSpace(b)
+	if padding && v.start == pos {
+		v.start, v.end = pos+1, pos+1
+		return
+	}
+	if c.Kind == HTTPLength {
+		if padding {
+			v.gap = true
+			return
+		}
+		if pos == v.start {
+			v.zero = b == '0'
+		}
+		v.end = pos + 1
+		if v.gap || b < '0' || b > '9' {
+			c.InvalidLength = true
+			return
+		}
+		if c.InvalidLength || c.TooLarge {
+			return
+		}
+		const maxInt = int(^uint(0) >> 1)
+		d := int(b - '0')
+		if c.Length > (maxInt-d)/10 {
+			c.TooLarge, c.Length = true, maxInt
+		} else {
+			c.Length = c.Length*10 + d
+			c.TooLarge = v.limit >= 0 && c.Length > v.limit
+		}
+		return
+	}
+	if padding {
+		if !v.gap {
+			v.saved = v.live
+			v.gap = true
+		}
+	} else {
+		v.end = pos + 1
+		v.gap = false
+	}
+	a := &v.live
+	if c.Kind == HTTPMedia {
+		if pos == v.start {
+			v.startMedia(pos)
+		}
+		var dst []byte
+		if pos-v.start < len(c.Folded) {
+			dst = c.Folded[:]
+		}
+		a.media.put(b, dst)
+		return
+	}
+	next, lo, hi := v.action.terms.Step(a.state, b)
+	a.state = next
+	a.lo |= lo
+	a.hi |= hi
+}
+
+func (v *httpValue) startMedia(pos int) {
+	v.live.media.facts = MediaFacts{Start: pos, End: pos, EssenceStart: pos, EssenceEnd: pos, SubtypeStart: pos}
+}
+
+func (v *httpValue) finish(c *HTTPControl, lineEnd int) (start, end int) {
+	if v.start > lineEnd {
+		v.start, v.end = lineEnd, lineEnd
+	}
+	n := v.end - v.start
+	switch c.Kind {
+	case HTTPLength:
+		c.LeadingZero = n > 1 && v.zero
+		if n == 0 || c.InvalidLength {
+			c.Status |= Invalid | Recovered
+		}
+		if c.TooLarge {
+			c.Status |= Overflow
+		}
+	case HTTPMedia:
+		if n == 0 {
+			v.startMedia(v.start)
+		}
+		if v.gap {
+			v.live = v.saved
+			if n < len(c.Folded) {
+				clear(c.Folded[n:])
+			}
+		}
+		v.live.media.finish(&c.Media)
+		c.Status = c.Media.Status
+	case HTTPTransfer, HTTPLiterals:
+		a := &v.live
+		if v.gap {
+			a = &v.saved
+		}
+		c.Lo, c.Hi = a.lo, a.hi
+		if c.Kind == HTTPTransfer {
+			c.ContainsChunked = c.Lo&1 != 0
+			c.Chunked = n == 7 && c.ContainsChunked
+			c.Identity = n == 8 && c.Lo&2 != 0
+			c.ControlByte, c.TrailingSpace = v.ctl, v.space
+			if n == 0 {
+				c.Status |= Invalid | Recovered
+			}
+		}
+	}
+	return v.start, v.end
+}
+
+// controlLine is reached only for the roles with additional work.
+// Header grammar, presence masks, length and lexical observations share
+// a single cursor. CR padding never requires a backwards scan.
+func (p *HTTPPlan) controlLine(data []byte, n, limit int, f *HeaderLine, c *HTTPControl) (line, rest []byte) {
+	var v httpValue
+	v.begin(p, f.ID, n, limit, c)
+	end := n
+	var seen uint32
+	for i := n; i < len(data); i++ {
+		b := data[i]
+		if b == '\n' {
+			rest = data[i+1:]
+			break
+		}
+		if b != '\r' {
+			end = i + 1
+		}
+		seen |= p.headers.value[b]
+		v.put(c, b, i)
+	}
+	f.HasNUL = f.HasNUL || seen&headerNUL != 0
+	f.ValueTags = uint16(seen) & f.ValueMask
+	f.ValueStart, f.ValueEnd = v.finish(c, end)
+	return data[:end], rest
+}
+
+// CopyMedia materializes the ASCII-lowercase spelling without repeating
+// lexical analysis. raw is the original trimmed value, not the whole line.
+// For long values only the uncaptured suffix needs conversion.
+func (c *HTTPControl) CopyMedia(dst, raw []byte) bool {
+	if c.Kind != HTTPMedia || len(raw) != c.Media.End-c.Media.Start || len(dst) < len(raw) {
+		return false
+	}
+	n := copy(dst[:len(raw)], c.Folded[:])
+	if !c.Media.Upper {
+		copy(dst[n:], raw[n:])
+	} else {
+		for i := n; i < len(raw); i++ {
+			dst[i] = asciiLowerLUT[raw[i]]
+		}
+	}
+	return true
+}

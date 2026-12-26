@@ -1,0 +1,185 @@
+package ragel
+
+import (
+	"bytes"
+	"math"
+	"strings"
+	"testing"
+)
+
+func sampleHTTP(t testing.TB) *HTTPPlan {
+	t.Helper()
+	h, err := CompileHeaderPlan(HeaderSpec{
+		Keys:  []HeaderKey{{"content-length", 1, 0}, {"transfer-encoding", 2, 0}, {"content-type", 3, 0}, {"notes", 4, 0}, {"other", 5, 0}},
+		Marks: []HeaderMark{{[]Role{2, 3, 4}, "=,\x00", 1}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, _ := CompileLiteralMask([]LiteralBit{{0, "road"}, {65, "road "}, {127, "way"}})
+	start, _ := CompileStartPlan(StartSpec{Methods: []string{"GET", "POST"}})
+	p, err := CompileHTTPPlan(HTTPSpec{Start: start, Headers: h, Length: 1, Transfer: 2, ContentType: 3, Media: exampleMedia(t), Terms: map[Role]*LiteralMask{4: a}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func TestHTTPPlanCompile(t *testing.T) {
+	p := sampleHTTP(t)
+	for _, bad := range []HTTPSpec{
+		{}, {Start: p.start, Headers: p.headers, Length: 33},
+		{Start: p.start, Headers: p.headers, Length: 1, Transfer: 1},
+		{Start: p.start, Headers: p.headers, ContentType: 3},
+		{Start: p.start, Headers: p.headers, Media: p.media},
+		{Start: p.start, Headers: p.headers, Terms: map[Role]*LiteralMask{1: nil}},
+		{Start: p.start, Headers: p.headers, Terms: map[Role]*LiteralMask{0: httpTransferWords}},
+	} {
+		if _, err := CompileHTTPPlan(bad); err == nil {
+			t.Fatalf("accepted %+v", bad)
+		}
+	}
+	var r HTTPHeaderReader
+	var f HeaderEvent
+	var c HTTPControl
+	if r.Reset(p, math.MaxInt, -1) != nil {
+		t.Fatal("reset")
+	}
+	if _, _, err := r.Next([]byte("x"), false, &f, &c); err == nil {
+		t.Fatal("offset overflow")
+	}
+}
+
+func checkHTTPControl(t testing.TB, p *HTTPPlan, b []byte, cut, limit int) {
+	t.Helper()
+	var a, bf HeaderLine
+	var scratch, ref [64]byte
+	var want HTTPControl
+	line, rest, low := p.SplitHeader(b, scratch[:], true, limit, &a, &want)
+	wline, wrest, wlow := p.headers.Split(b, ref[:], true, &bf)
+	if a != bf || !bytes.Equal(line, wline) || !bytes.Equal(rest, wrest) || !bytes.Equal(low, wlow) {
+		t.Fatalf("header %q %+v != %+v", b, a, bf)
+	}
+	val := a.Value(line)
+	switch want.Kind {
+	case HTTPMedia:
+		var m MediaReader
+		var wf MediaFacts
+		folded := make([]byte, len(val))
+		m.Reset(p.media, a.ValueStart, folded)
+		m.Feed(val)
+		m.End(&wf)
+		dst := make([]byte, len(val))
+		if want.Media != wf || !want.CopyMedia(dst, val) || !bytes.Equal(dst, folded) {
+			t.Fatalf("media %q %+v != %+v", b, want.Media, wf)
+		}
+	case HTTPLength:
+		n := 0
+		bad, large := false, false
+		for _, ch := range val {
+			if ch < '0' || ch > '9' {
+				bad = true
+				break
+			}
+			if !large {
+				d := int(ch - '0')
+				if n > (math.MaxInt-d)/10 {
+					large, n = true, math.MaxInt
+					continue
+				}
+				n = n*10 + d
+				large = limit >= 0 && n > limit
+			}
+		}
+		if n != want.Length || bad != want.InvalidLength || large != want.TooLarge || (len(val) > 1 && val[0] == '0') != want.LeadingZero {
+			t.Fatalf("length %q got %d %v %v want %d %v %v", b, want.Length, want.InvalidLength, want.TooLarge, n, bad, large)
+		}
+	case HTTPTransfer, HTTPLiterals:
+		m := p.actions[a.ID].terms
+		x, y := m.Matches(val)
+		if x != want.Lo || y != want.Hi {
+			t.Fatalf("terms %q", b)
+		}
+		if want.Kind == HTTPTransfer {
+			raw := line[a.Delimiter+1:]
+			ctl := false
+			for _, c := range raw {
+				ctl = ctl || c < 0x20
+			}
+			_, low := asciiMediaReference(val)
+			if want.ControlByte != ctl || want.DoubleSpace != bytes.HasPrefix(raw, []byte("  ")) || want.TrailingSpace != bytes.HasSuffix(raw, []byte(" ")) ||
+				want.ContainsChunked != bytes.Contains(low, []byte("chunked")) || want.Chunked != (string(low) == "chunked") || want.Identity != (string(low) == "identity") {
+				t.Fatalf("transfer %q %+v", b, want)
+			}
+		}
+	}
+	var r HTTPHeaderReader
+	var e HeaderEvent
+	var got HTTPControl
+	r.Reset(p, 0, limit)
+	total := 0
+	for i, part := range [][]byte{b[:cut], nil, b[cut:]} {
+		n, ok, err := r.Next(part, i == 2, &e, &got)
+		total += n
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ok {
+			if total != len(b)-len(rest) || e.HeaderIdentity != a.HeaderIdentity || e.HasNUL != a.HasNUL || e.End != len(line) || e.ValueStart != a.ValueStart || e.ValueEnd != a.ValueEnd || e.ValueTags != a.ValueTags || got != want {
+				t.Fatalf("cut %d input %q: %+v %+v / %+v %+v", cut, b, e, a, want, got)
+			}
+			return
+		}
+	}
+	if len(b) > 0 {
+		t.Fatal("uncommitted input")
+	}
+}
+
+func TestHTTPControlEveryCut(t *testing.T) {
+	p := sampleHTTP(t)
+	for _, s := range []string{
+		"Content-Length: 001\r\nlater", "Content-Length:\r\r\n", "Content-Length: 3 0", "Content-Length :\t92\r1",
+		"Content-Length: 9999999999999999999999999999\r\n", "Content-Length: 999999999bad\r\n",
+		"Transfer-Encoding: Chunked\r\n", "transfer-encoding:  identITY \r\n", "transfer-encoding: \tchunked, a\r b\r\n",
+		"Content-type:\tAPPLICATION/JSON \r\n", "CONTENT-type:   \r\r\n", "content-type: \rx/abc+json;x=\"a b\"  \t\n",
+		"content-type: text/plain;z=" + strings.Repeat("UPdown ", 18) + "\r\n",
+		"Notes: Road \r\n", "Notes: road way\x00", "Notes:  WAY ROAD\r\n \r\n",
+		"Other: hello\r\n", "X \r:(zz)\r\n", "broken\r\n", "\r\n",
+	} {
+		for _, limit := range []int{-1, 15} {
+			for cut := 0; cut <= len(s); cut++ {
+				checkHTTPControl(t, p, []byte(s), cut, limit)
+			}
+		}
+	}
+	data := []byte("Content-Type: application/json\r\n")
+	if n := testing.AllocsPerRun(100, func() {
+		var r HTTPHeaderReader
+		var c HTTPControl
+		var e HeaderEvent
+		var a HeaderLine
+		r.Reset(p, 97, -1)
+		r.Next(data, false, &e, &c)
+		if c.Media.Start != 97+14 {
+			panic("offset")
+		}
+		p.SplitHeader(data, nil, false, -1, &a, &c)
+	}); n != 0 {
+		t.Fatalf("allocated %g", n)
+	}
+}
+
+func FuzzHTTPControl(f *testing.F) {
+	p := sampleHTTP(f)
+	f.Add([]byte("0\t123 \r\n"), uint16(1), uint8(17))
+	f.Add([]byte("application/json \t\n"), uint16(3), uint8(0))
+	f.Fuzz(func(t *testing.T, v []byte, id uint16, at uint8) {
+		if len(v) > 1024 {
+			return
+		}
+		field := p.headers.Name(id%5 + 1)
+		b := append([]byte(field+":"), v...)
+		checkHTTPControl(t, p, b, int(at)%(len(b)+1), 512)
+	})
+}

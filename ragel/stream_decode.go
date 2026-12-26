@@ -247,7 +247,18 @@ func computeWin24EntropyBuf(seg []byte, f *[256]uint8) float64 {
 // ==================== Streaming Multi-Layer Transducer & Base64 Peek ====================
 
 var (
-	asciiLowerLUT [256]byte
+	// Plan constructors may run in package variable initializers, before
+	// any init functions. Their folded alphabets must already be valid.
+	asciiLowerLUT = func() (table [256]byte) {
+		for i := range table {
+			b := byte(i)
+			if b >= 'A' && b <= 'Z' {
+				b += 'a' - 'A'
+			}
+			table[i] = b
+		}
+		return
+	}()
 	escapeCandLUT [256]bool
 	// In an active decoder, additional bytes can continue an escape
 	// or depend on lookbehind. Matches ragel_sd_lead in the C kernel.
@@ -257,11 +268,6 @@ var (
 func init() {
 	for i := 0; i < 256; i++ {
 		b := byte(i)
-		if b >= 'A' && b <= 'Z' {
-			asciiLowerLUT[i] = b + ('a' - 'A')
-		} else {
-			asciiLowerLUT[i] = b
-		}
 		switch b {
 		case 0, '%', '\\', '&', '/', '$', '<',
 			0xc0, 0xc1, 0xc4, 0xe0, 0xe2, 0xe5, 0xef, 0xf0,

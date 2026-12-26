@@ -237,104 +237,105 @@ func (r *MediaReader) finish(out *MediaFacts) {
 }
 
 func (r *MediaReader) consume(b, lower []byte) {
+	for _, c := range b {
+		r.put(c, lower)
+	}
+}
+
+// put also drives the HTTP line cursor. It never retains the destination.
+func (r *MediaReader) put(c byte, lower []byte) {
 	f, p := &r.facts, r.plan
-	machine := p.lex.ac[1]
-	ac, ends, words := r.ac, r.ends, f.Words
-	for j, c := range b {
-		pos := f.End + j
-		low := asciiLowerLUT[c]
-		if c != low {
-			f.Upper = true
-		}
-		if c >= 128 {
-			f.NonASCII = true
-		}
-		f.Tags |= p.tags[c]
-		if lower != nil {
-			if k := pos - f.Start; k < len(lower) {
-				lower[k] = low
-			} else {
-				f.Status |= Overflow
-			}
-		}
-		if c == 0 || c == '\r' || c == '\n' {
-			f.Status |= Invalid | Recovered
-		}
-		var hits uint64
-		ac, hits, _ = machine.Step(ac, c)
-		// End-anchored matches expire when their own scope advances.
-		// Whitespace delays the commit and never moves a trimmed end.
-		ends &^= p.scopes[MediaWhole]
-		if f.Parameters {
-			if r.escaped {
-				r.escaped = false
-			} else if r.quote && c == '\\' {
-				r.escaped = true
-			} else if c == '"' {
-				r.quote = !r.quote
-			}
-			hits &= p.scopes[MediaWhole]
-		} else if c == ';' {
-			f.Parameters = true
-			hits &= p.scopes[MediaWhole]
-		} else if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f' {
-			if r.started {
-				r.space = true
-			}
-			hits &= p.scopes[MediaWhole]
+	pos := f.End
+	f.End++
+	low := asciiLowerLUT[c]
+	if c != low {
+		f.Upper = true
+	}
+	if c >= 128 {
+		f.NonASCII = true
+	}
+	f.Tags |= p.tags[c]
+	if lower != nil {
+		if k := pos - f.Start; k < len(lower) {
+			lower[k] = low
 		} else {
-			ends &= p.scopes[MediaWhole]
-			if !r.started {
-				r.started = true
-				f.EssenceStart = pos
-			}
-			if r.space {
-				f.Status |= Invalid | Recovered
-				r.space = false
-			}
-			if c == '/' && !r.slash {
-				if pos == f.EssenceStart {
-					f.Status |= Invalid | Recovered
-				}
-				r.slash = true
-			} else {
-				if !cookieNameOctet(c) {
-					f.Status |= Invalid | Recovered
-				}
-				if r.slash && !r.subtype {
-					f.SubtypeStart = pos
-					r.subtype = true
-				}
-			}
-			f.EssenceEnd = pos + 1
-			if !r.subtype {
-				hits &^= p.scopes[MediaSubtype]
-			}
-		}
-		for mask := hits; mask != 0; mask &= mask - 1 {
-			k := bits.TrailingZeros64(mask)
-			bit := uint64(1) << k
-			start := f.Start
-			if p.scopes[MediaEssence]&bit != 0 {
-				start = f.EssenceStart
-			}
-			if p.scopes[MediaSubtype]&bit != 0 {
-				start = f.SubtypeStart
-			}
-			first := pos + 1 - int(p.lex.size[k])
-			if first < start || (first != start && bit&(p.lex.modes[WordPrefix]|p.lex.modes[WordExact]) != 0) {
-				continue
-			}
-			if bit&(p.lex.modes[WordSuffix]|p.lex.modes[WordExact]) != 0 {
-				ends |= bit
-			} else {
-				words |= bit
-			}
+			f.Status |= Overflow
 		}
 	}
-	r.ac, r.ends = ac, ends
-	f.End += len(b)
-	f.Words = words
+	if c == 0 || c == '\r' || c == '\n' {
+		f.Status |= Invalid | Recovered
+	}
+	var hits uint64
+	r.ac, hits, _ = p.lex.ac[1].Step(r.ac, c)
+	// End-anchored matches expire when their own scope advances.
+	// Whitespace delays the commit and never moves a trimmed end.
+	r.ends &^= p.scopes[MediaWhole]
+	if f.Parameters {
+		if r.escaped {
+			r.escaped = false
+		} else if r.quote && c == '\\' {
+			r.escaped = true
+		} else if c == '"' {
+			r.quote = !r.quote
+		}
+		hits &= p.scopes[MediaWhole]
+	} else if c == ';' {
+		f.Parameters = true
+		hits &= p.scopes[MediaWhole]
+	} else if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f' {
+		if r.started {
+			r.space = true
+		}
+		hits &= p.scopes[MediaWhole]
+	} else {
+		r.ends &= p.scopes[MediaWhole]
+		if !r.started {
+			r.started = true
+			f.EssenceStart = pos
+		}
+		if r.space {
+			f.Status |= Invalid | Recovered
+			r.space = false
+		}
+		if c == '/' && !r.slash {
+			if pos == f.EssenceStart {
+				f.Status |= Invalid | Recovered
+			}
+			r.slash = true
+		} else {
+			if !cookieNameOctet(c) {
+				f.Status |= Invalid | Recovered
+			}
+			if r.slash && !r.subtype {
+				f.SubtypeStart = pos
+				r.subtype = true
+			}
+		}
+		f.EssenceEnd = pos + 1
+		if !r.subtype {
+			hits &^= p.scopes[MediaSubtype]
+		}
+	}
+	for mask := hits; mask != 0; mask &= mask - 1 {
+		k := bits.TrailingZeros64(mask)
+		bit := uint64(1) << k
+		start := f.Start
+		if p.scopes[MediaEssence]&bit != 0 {
+			start = f.EssenceStart
+		}
+		if p.scopes[MediaSubtype]&bit != 0 {
+			start = f.SubtypeStart
+		}
+		first := pos + 1 - int(p.lex.size[k])
+		if first < start || (first != start && bit&(p.lex.modes[WordPrefix]|p.lex.modes[WordExact]) != 0) {
+			continue
+		}
+		if bit&(p.lex.modes[WordSuffix]|p.lex.modes[WordExact]) != 0 {
+			r.ends |= bit
+		} else {
+			f.Words |= bit
+		}
+	}
 }
 
 // MediaReference is a message-level control fact. The first source
