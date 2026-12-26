@@ -76,6 +76,13 @@ func CompileLiteralMask(spec []LiteralBit) (*LiteralMask, error) {
 		m.packed = compileLiteralPositions(spec)
 	}
 	alpha, width, n := acAlphabet(items)
+	m.buildTransitions(items, alpha, width, n)
+	return m, nil
+}
+
+// buildTransitions is shared by LiteralMask and grammar lexicons. The
+// alphabet controls folding. The transition sequence itself is identical.
+func (m *LiteralMask) buildTransitions(items []acItem, alpha [256]byte, width, n int) {
 	nodes := acBuildTrie(items, &alpha, n+1)
 	m.alpha = alpha
 	shift := uint8(bits.Len(uint(width - 1)))
@@ -102,7 +109,6 @@ func CompileLiteralMask(spec []LiteralBit) (*LiteralMask, error) {
 	} else {
 		m.rowShift = shift
 	}
-	return m, nil
 }
 
 // Step consumes one byte. Start with zero, carry the returned state across
