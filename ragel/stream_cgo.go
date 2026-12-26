@@ -1879,9 +1879,6 @@ func (p *Program) unmarshalC99RawOut(data []byte, sc *Scratch, startI int, opts 
 			})
 			lv.decTrackCur = newDecCur
 		}
-		if newI == lv.n && lv.decTrackCur == int(sc.cgo.raw.sd.norm_out) {
-			lv.decTrackFused = true
-		}
 	}
 	marshalTrackAutomatonOut(st, &sc.rawTrack, preProdMask)
 	return newI

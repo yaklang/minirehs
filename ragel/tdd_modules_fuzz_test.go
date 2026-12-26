@@ -381,7 +381,7 @@ func TestBatchBase64Transitions(t *testing.T) {
 		return sc
 	}
 	want := alloc()
-	lanes := make([]*Scratch, 11)
+	lanes := make([]*Scratch, 13)
 	for i := range lanes {
 		lanes[i] = alloc()
 	}
@@ -400,8 +400,16 @@ func TestBatchBase64Transitions(t *testing.T) {
 		// the next reset, then force a Go callback near the first byte.
 		[]byte("  \t[[(AbCdE xyz%20 \nABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789\\\" "),
 		[]byte("ey  !"),
+		// Exercise both completed and interrupted derived jobs above
+		// the native batch minimum. Rotate empty selections onto them.
+		bytes.Repeat([]byte("b3JkaW5hcnkgdGV4"), 9),
+		append(bytes.Repeat([]byte("row%20"), 18), []byte("ey%20tail")...),
 	}
-	for n := 1; n <= 40; n++ {
+	for pass := 1; pass <= 40+2*len(values); pass++ {
+		n := pass
+		if pass > 40 {
+			n = 256
+		}
 		opts := StreamOptions{
 			MaxDecodeBytes: n, EnableBase64Peek: true, EnableInlineDecode: true,
 			CollectMorphology: true, EnableSketch12: true,

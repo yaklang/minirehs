@@ -2646,9 +2646,7 @@ type scanLoopVars struct {
 	decTrackCur    int
 	b64TrackCur    int
 	decTrackReady  bool
-	decTrackFused  bool
 	decSketchReady bool
-	b64TrackReady  bool
 	collectMorph   bool
 	needQB         bool
 	useC99         bool
@@ -3409,12 +3407,8 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 }
 
 func (p *Program) prepareB64Stage(data []byte, opts *StreamOptions, sc *Scratch, lv *scanLoopVars) {
-	if !opts.EnableBase64Peek || lv.b64TrackReady {
-		return
-	}
 	if bt := &sc.b64State; bt.curStart >= 0 || bt.bestTo > bt.bestFrom || bt.jwtEnd > bt.jwtStart || bt.jwtMatched {
 		allB64Fenced := bt.finish(data, lv.decLimit, &sc.b64Buf, &sc.Stats, lv.collectMorph)
-		lv.b64TrackReady = true
 		if sc.Stats.B64Len > 0 {
 			sc.b64Track.start(p, TrackBase64, 0, opts, lv)
 			if allB64Fenced {
@@ -3436,7 +3430,9 @@ func (p *Program) prepareB64Stage(data []byte, opts *StreamOptions, sc *Scratch,
 func (p *Program) finishDecodedAndB64Stage(data []byte, initCtx ContextFlag, opts *StreamOptions, sc *Scratch, lv *scanLoopVars) {
 	if opts.EnableInlineDecode && sc.Stats.HasDecoded {
 		normView := sc.normBuf[:sc.Stats.NormLen]
-		lv.decTrackCur = p.stepTrackSlice(sc, sc.decTrack.trackRuntime, TrackDecoded, data, normView, lv.decTrackCur, sc.Stats.NormLen)
+		if lv.decTrackCur < len(normView) {
+			lv.decTrackCur = p.stepTrackSlice(sc, sc.decTrack.trackRuntime, TrackDecoded, data, normView, lv.decTrackCur, sc.Stats.NormLen)
+		}
 		if sc.decTrack.lexer.limit != 0 {
 			sc.decTrack.grammar.finish(&sc.decTrack.lexer, uint64(len(normView)), lv.decLimit < lv.n)
 		}
@@ -3448,10 +3444,16 @@ func (p *Program) finishDecodedAndB64Stage(data []byte, initCtx ContextFlag, opt
 
 	// Finalize Base64/JWT extraction & execute TrackBase64 + B64Sketch12
 	if opts.EnableBase64Peek {
-		p.prepareB64Stage(data, opts, sc, lv)
-		if lv.b64TrackReady && sc.Stats.B64Len > 0 {
+		// The arena resolves the candidate before scheduling derived tracks.
+		// An empty selection is final too. Only a standalone scan owns it here.
+		if !lv.batchStarted {
+			p.prepareB64Stage(data, opts, sc, lv)
+		}
+		if sc.Stats.B64Len > 0 {
 			b64Slice := sc.b64Buf[:sc.Stats.B64Len]
-			lv.b64TrackCur = p.stepTrackSlice(sc, sc.b64Track.trackRuntime, TrackBase64, data, b64Slice, lv.b64TrackCur, len(b64Slice))
+			if lv.b64TrackCur < len(b64Slice) {
+				lv.b64TrackCur = p.stepTrackSlice(sc, sc.b64Track.trackRuntime, TrackBase64, data, b64Slice, lv.b64TrackCur, len(b64Slice))
+			}
 			if sc.b64Track.lexer.limit != 0 {
 				partial := lv.decLimit < lv.n || sc.b64State.bestCut || len(b64Slice) == len(sc.b64Buf)
 				sc.b64Track.grammar.finish(&sc.b64Track.lexer, uint64(len(b64Slice)), partial)
@@ -3773,7 +3775,7 @@ func (p *Program) scanStreamArenaWS(inputs [][]byte, initCtx ContextFlag, opts S
 			newI := p.unmarshalC99RawOut(ws.bData[k], sc, 0, &opts, lv, ws.bProdM[k])
 			lv.batchStarted = true
 			p.finishRawAndDecodeStage(ws.bData[k], newI, initCtx, &opts, sc, lv)
-			if opts.EnableInlineDecode && sc.Stats.HasDecoded && !lv.decTrackFused && sc.Stats.NormLen-lv.decTrackCur >= 64 &&
+			if opts.EnableInlineDecode && sc.Stats.HasDecoded && sc.Stats.NormLen-lv.decTrackCur >= 64 &&
 				sc.decTrack.curMachine == MachineMain && len(sc.decTrack.runners) <= c99RunnerCapacity &&
 				(sc.decTrack.activeDFAMask&^p.cPureDFAMask) == 0 && sc.decTrack.activeSubMask == 0 {
 				ws.trackJobs[tCount] = c99TrackJob{idx: uint8(k), isB64: false}
@@ -3781,7 +3783,7 @@ func (p *Program) scanStreamArenaWS(inputs [][]byte, initCtx ContextFlag, opts S
 			}
 			if opts.EnableBase64Peek {
 				p.prepareB64Stage(ws.bData[k], &opts, sc, lv)
-				if lv.b64TrackReady && sc.Stats.B64Len > 0 && sc.Stats.B64Len-lv.b64TrackCur >= 64 &&
+				if sc.Stats.B64Len-lv.b64TrackCur >= 64 &&
 					sc.b64Track.curMachine == MachineMain && len(sc.b64Track.runners) <= c99RunnerCapacity &&
 					(sc.b64Track.activeDFAMask&^p.cPureDFAMask) == 0 && sc.b64Track.activeSubMask == 0 {
 					ws.trackJobs[tCount] = c99TrackJob{idx: uint8(k), isB64: true}
