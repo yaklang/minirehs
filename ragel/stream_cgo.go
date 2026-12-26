@@ -1912,7 +1912,9 @@ func (p *Program) prepareFusedDecC99(sc *Scratch, initCtx ContextFlag, opts *Str
 	cgo := &sc.cgo.raw
 	cgo.can_fuse_dec = 0
 	cgo.dec_fused = 0
-	if !opts.EnableInlineDecode || opts.CollectDecodedLayout || sc.Stats.BytesTotal > 4096 {
+	if !opts.EnableInlineDecode || opts.CollectDecodedLayout ||
+		sc.Stats.BytesTotal > len(sc.normBuf) ||
+		(sc.Stats.BytesTotal > 4096 && sc.rawTrack.lexer.limit != 0) {
 		return
 	}
 	if (p.subAutoStartMask &^ opts.SkipSubMachines &^ p.subEOFOnlyMask) != 0 {
@@ -1999,8 +2001,8 @@ func rawItemPtrs(data []byte, sc *Scratch, collectMorph, hasRoles, enableDec boo
 }
 
 const (
-	maxC99SingleCallBytes     = 6144
-	maxC99StructuralCallBytes = 2048
+	maxC99SingleCallBytes     = 2560
+	maxC99StructuralCallBytes = 1536
 )
 
 func callScanRawFastChunked(
@@ -2065,7 +2067,7 @@ func (p *Program) runC99ArenaFast(bData [][]byte, bSc []*Scratch, bLV []scanLoop
 		p.runC99Batch8Fast(bData, bSc, bLV, nil, opts)
 		return
 	}
-	const maxC99ArenaBatchBytes = 6144
+	const maxC99ArenaBatchBytes = 2560
 	for off := 0; off < len(bData); {
 		end := off + 1
 		chunkBytes := len(bData[off])
@@ -2400,18 +2402,24 @@ func (p *Program) runC99TracksBatchFast(bSc []*Scratch, bLV []scanLoopVars, jobs
 		}
 	}
 
-	const maxC99TrackBatchBytes = 6144
+	const maxC99TrackBatchBytes = 2560
 	subCnt := 0
 	subBytes := 0
 	var usedMask uint64
 	for _, job := range jobs {
 		idx := int(job.idx)
 		jb := bSc[idx].Stats.NormLen - bLV[idx].decTrackCur
+		hasLex := bSc[idx].decTrack.lexer.limit != 0
 		if job.isB64 {
 			jb = bSc[idx].Stats.B64Len - bLV[idx].b64TrackCur
+			hasLex = bSc[idx].b64Track.lexer.limit != 0
+		}
+		capBytes := maxC99TrackBatchBytes
+		if hasLex {
+			capBytes = maxC99StructuralCallBytes
 		}
 		bit := uint64(1) << job.idx
-		if subCnt == 8 || (usedMask&bit) != 0 || (subCnt > 0 && subBytes+jb > maxC99TrackBatchBytes) {
+		if subCnt == 8 || (usedMask&bit) != 0 || (subCnt > 0 && subBytes+jb > capBytes) {
 			flushSub(subCnt)
 			subCnt = 0
 			subBytes = 0
