@@ -7,6 +7,10 @@ import (
 )
 
 func TestWordClassesExactEnds(t *testing.T) {
+	forms, err := CompileASCIIClassifier([]string{"(?i:ab|b|abbb)", "ab", "[aAbB]*", "a[bB].*"}, 128)
+	if err != nil {
+		t.Fatal(err)
+	}
 	r := rand.New(rand.NewSource(741))
 	for pass := 0; pass < 64; pass++ {
 		spec := []Word{
@@ -33,7 +37,12 @@ func TestWordClassesExactEnds(t *testing.T) {
 		if pass%7 == 0 {
 			spec = append(spec, Word{ID: 62, Text: strings.Repeat("x", 64), Match: WordExact, FoldASCII: true})
 		}
-		p, err := CompileTextPlan(TextSpec{Words: spec})
+		if pass == 1 {
+			spec = nil
+		} else if pass == 2 {
+			spec = spec[1:2]
+		}
+		p, err := CompileTextPlan(TextSpec{Words: spec, Forms: forms})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -47,13 +56,17 @@ func TestWordClassesExactEnds(t *testing.T) {
 			want := ref.Start(nil)
 			want.Feed(b, true, nil)
 			ids, cl := p.WordClasses(s)
+			id2, cl2, whole := p.ClassifyString(s)
+			if id2 != ids || cl2 != cl || whole != forms.Classify(b) {
+				t.Fatalf("pass %d %q joint %x, %x, %x", pass, s, id2, cl2, whole)
+			}
 			if ids != want.Words || cl != want.Classes {
 				t.Fatalf("pass %d %q got %x,%x want %x,%x", pass, s, ids, cl, want.Words, want.Classes)
 			}
 			for cut := 0; cut <= len(b); cut++ {
 				got := p.Start(nil)
 				got.Feed(b[:cut], false, nil)
-				if st := got.Feed(b[cut:], true, nil); st != 0 || got.Words != ids || got.Classes != cl || got.Mask != want.Mask {
+				if st := got.Feed(b[cut:], true, nil); st != 0 || got.Words != ids || got.Classes != cl || got.Forms != whole || got.Mask != want.Mask {
 					t.Fatalf("pass %d cut %d %q %x,%x", pass, cut, s, got.Words, got.Classes)
 				}
 			}

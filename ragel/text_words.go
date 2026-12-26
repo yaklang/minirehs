@@ -61,10 +61,36 @@ func (p *fieldPositions) wordBits(state uint64) uint64 {
 // immutable field. This is the word-only projection of TextReader, with
 // no mutable input conversion, form DFA or extra byte statistics.
 func (p *TextPlan) WordClasses(text string) (uint64, Class) {
-	var ids uint64
+	ids, classes, _ := p.classifyString(text, nil)
+	return ids, classes
+}
+
+// ClassifyString projects the word IDs, their classes and whole-field forms
+// together from an immutable spelling. An impossible form stops only the
+// form DFA. Overlapping words and terminal matches still see the entire
+// field. For chunked fields use Start and Feed.
+func (p *TextPlan) ClassifyString(text string) (uint64, Class, uint64) {
+	return p.classifyString(text, p.forms)
+}
+
+func (p *TextPlan) classifyString(text string, forms *ASCIIClassifier) (uint64, Class, uint64) {
+	var ids, accepted uint64
+	if forms != nil && (len(text) == 0 || p.lex.ids == 0) {
+		return 0, 0, forms.Classify([]byte(text))
+	}
+	if forms != nil && p.fields == nil {
+		// The ordinary text reducer handles boundary lookahead and the
+		// general vocabulary. Finalize with no second input submission.
+		s := p.Start(nil)
+		for i := 0; i < len(text); i++ {
+			s.step(text[i], nil)
+		}
+		s.Feed(nil, true, nil)
+		return s.Words, s.Classes, s.Forms
+	}
 	switch {
 	case len(text) == 0 || p.lex.ids == 0:
-		return 0, 0
+		return 0, 0, 0
 	case p.contains != nil:
 		var state, seen uint64
 		q := p.contains
@@ -78,7 +104,22 @@ func (p *TextPlan) WordClasses(text string) (uint64, Class) {
 		c := text[0]
 		x, y := (a.starts|a.anchored)&a.accept[c], (b.starts|b.anchored)&b.accept[c]
 		xs, ys := x, y
-		if b.ends == 0 {
+		if forms != nil {
+			// State zero is the absorbing dead row. Once there no further
+			// access to the form table is required.
+			state := forms.next[1][c]
+			for i := 1; i < len(text); i++ {
+				c = text[i]
+				x = a.advance(x, c)
+				y = b.advance(y, c)
+				xs |= x
+				ys |= y
+				if state != 0 {
+					state = forms.next[state][c]
+				}
+			}
+			accepted = forms.output[state]
+		} else if b.ends == 0 {
 			for i := 1; i < len(text); i++ {
 				x = a.advance(x, text[i])
 				xs |= x
@@ -100,7 +141,7 @@ func (p *TextPlan) WordClasses(text string) (uint64, Class) {
 		}
 		ids |= s.right | s.suffix
 	}
-	return ids, p.lex.classify(ids)
+	return ids, p.lex.classify(ids), accepted
 }
 
 func (s *wordState) textStep(lex *grammarLexicon, c byte, offset int, seen uint64) uint64 {
