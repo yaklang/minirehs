@@ -64,10 +64,61 @@ void ragel_c_set_win24_lut(double log2_24, const double *clog2c25) {
 
 static uint8_t ragel_tables_ready = 0;
 static uint8_t ragel_lower_lut[256];
-// Bits 0..7 are the folded byte, 8..9 the SD lead category.
-// A triple is always a lead, so the ordinary run check stays unchanged.
-enum { EMIT_TRIPLE = 1u << 10 };
-static uint16_t ragel_emit_lut[256];
+#ifdef RAGEL_BLOCK_STATS
+// Stage zero is fixed for a field once it forks. Compile each spelling
+// into a byte, its *emitted* lead class and monotone side effects. Only
+// contextual bytes need a separate dispatch. Keep the source width at
+// the call site, since the raw track still consumes each input byte.
+enum {
+    EMIT_LEAD = 3u << 8, EMIT_TRIPLE = 1u << 10, EMIT_UPPER = 1u << 11,
+    EMIT_SPACE = 1u << 12, EMIT_DISPATCH = 1u << 15
+};
+static uint16_t ragel_emit_lut[2][256];
+static uint16_t ragel_pct_hi[256], ragel_pct_lo[256], ragel_pct_action[512];
+static uint32_t ragel_entity_pairs[32];
+
+static void ragel_compile_emissions(void) {
+    // Both ASCII cases share the low five bits. Aliases only keep
+    // extra candidates for the full decoder. Numeric entities use '#'.
+#define ADD_ENTITY_PAIR(name, value) \
+    ragel_entity_pairs[(name)[1] & 31] |= UINT32_C(1) << ((name)[2] & 31);
+    RAGEL_SD_NAMED_ENTITIES(ADD_ENTITY_PAIR)
+#undef ADD_ENTITY_PAIR
+    for (unsigned b = 0; b < 256; ++b) {
+        uint8_t lower = ragel_lower_lut[b];
+        unsigned cell = lower | ((unsigned)ragel_sd_lead[lower] << 8);
+        if (lower != b) cell |= EMIT_UPPER;
+        if (ragel_sd_lead[b] && b != '+') cell |= EMIT_DISPATCH;
+        if (b == 0xe2 || b == 0xe5 || b == 0xef) cell |= EMIT_TRIPLE;
+        ragel_emit_lut[0][b] = ragel_emit_lut[1][b] = (uint16_t)cell;
+    }
+    ragel_emit_lut[1]['+'] = EMIT_SPACE | ' ';
+
+    // High and low spellings share an invalid bit. Entries 256..511
+    // stay zero. Reuse the decoder's exact predicate for the remaining
+    // pairs, including the exclusions for controls and compound forms.
+    static const uint8_t hex[] = "0123456789abcdef";
+    for (unsigned b = 0; b < 256; ++b) {
+        int d = sd_unhex((uint8_t)b);
+        ragel_pct_hi[b] = d < 0 ? 256 : d << 4;
+        ragel_pct_lo[b] = d < 0 ? 256 : d;
+        uint8_t text[3] = {'%', hex[b >> 4], hex[b & 15]};
+        uint8_t decoded = ragel_sd_percent_byte(text, 3);
+        // An encoded plus stays a plus in either mode.
+        if (decoded)
+            ragel_pct_action[b] = ragel_emit_lut[0][decoded] & (255u | EMIT_LEAD | EMIT_UPPER);
+    }
+}
+
+static inline unsigned ragel_pct_lookup(const uint8_t *src) {
+    return ragel_pct_action[ragel_pct_hi[src[1]] | ragel_pct_lo[src[2]]];
+}
+
+static inline int ragel_entity_possible(const uint8_t *src, int32_t n) {
+    return n >= 4 && (src[1] == '#' ||
+           (ragel_entity_pairs[src[1] & 31] & (UINT32_C(1) << (src[2] & 31))));
+}
+#endif
 static uint8_t ragel_trim_ws_lut[256];
 static uint8_t ragel_morph_lut[256];
 static uint8_t ragel_b64_body_lut[256];
@@ -105,8 +156,6 @@ int ragel_c_init_tables(const uint64_t *syntax_table) {
         ragel_syntax_lut[i] = syntax_table[i];
         ragel_lower_lut[i] = (b >= 'A' && b <= 'Z') ? (uint8_t)(b + ('a' - 'A')) : b;
         ragel_trim_ws_lut[i] = (b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\v' || b == '\f') ? 1 : 0;
-        ragel_emit_lut[i] = (uint16_t)ragel_lower_lut[i] | ((uint16_t)ragel_sd_lead[i] << 8);
-        if (i == 0xe2 || i == 0xe5 || i == 0xef) ragel_emit_lut[i] |= EMIT_TRIPLE;
         ragel_morph_lut[i] = 0;
         if (b >= 'a' && b <= 'z') {
             ragel_morph_lut[i] = 1;
@@ -138,6 +187,9 @@ int ragel_c_init_tables(const uint64_t *syntax_table) {
     ragel_morph_lut['\''] = 9;
     ragel_morph_lut['"'] = 9;
     ragel_morph_lut['`'] = 9;
+#ifdef RAGEL_BLOCK_STATS
+    ragel_compile_emissions();
+#endif
 #ifdef RAGEL_RAW_NEON
     ragel_b64_init_runs();
 #endif
@@ -3962,7 +4014,8 @@ static inline int ragel_plain_can_ignore_fork(const uint8_t *data, int32_t i, in
         case '<':
             return dec_limit - i < 3 || data[i + 2] != '>';
         case '&':
-            return !ragel_sd_has_amp_entity(data, i, dec_limit);
+            return !ragel_entity_possible(data + i, dec_limit - i) ||
+                   !ragel_sd_has_amp_entity(data, i, dec_limit);
         default:
             return 0;
     }
@@ -4692,11 +4745,11 @@ static inline int ragel_fork_literal(const ragel_c_sd_state *sd,
         case '0': return n < 8 || (src[1] | 32) != 'x';
         case '/': return n < 4 || src[1] != '*';
         case '*': return n < 2 || src[1] != '/';
+        case '&': return !ragel_entity_possible(src, n);
         case '$': return n < 5 || src[1] != '{';
         case '<': return n < 3 || src[2] != '>';
         case '"':
         case 0x27: return !sd->s0_strip_shell_empty_q || n < 2 || src[1] != src[0];
-        case '+': return !sd->s0_convert_query_plus;
         default: return 0;
     }
 }
@@ -4742,24 +4795,23 @@ static RAGEL_NOINLINE int32_t ragel_fork_prefix(
     if (sd->s0_next_idx >= committed) return committed;
     ragel_sd_buffers q = ragel_sd_views(sd, norm_buf, norm_to);
     int32_t i = sd->s0_next_idx, k = sd->q1_tail, tag = sd->s0_tag_age;
+    const uint16_t *plan = ragel_emit_lut[sd->s0_convert_query_plus != 0];
+    unsigned effects = 0;
     while (i < committed) {
         uint8_t b = data[i];
-        uint16_t cell = ragel_emit_lut[b];
-        // Outside a tag, an ordinary group cannot change tag history:
-        // '<' is itself a decoder lead. Preserve each individual span.
-        if (committed - i >= 4 && tag < 0 && cell < 256) {
-            uint16_t v1 = ragel_emit_lut[data[i + 1]];
-            uint16_t v2 = ragel_emit_lut[data[i + 2]];
-            uint16_t v3 = ragel_emit_lut[data[i + 3]];
-            if ((v1 | v2 | v3) < 256) {
+        uint16_t cell = plan[b];
+        // A group of one-to-one actions cannot open a tag.
+        if (committed - i >= 4 && tag < 0 && !(cell & EMIT_DISPATCH)) {
+            uint16_t v1 = plan[data[i + 1]];
+            uint16_t v2 = plan[data[i + 2]];
+            uint16_t v3 = plan[data[i + 3]];
+            unsigned group = cell | v1 | v2 | v3;
+            if (!(group & EMIT_DISPATCH)) {
+                effects |= group;
                 q.q1_data[k] = (uint8_t)cell;
                 q.q1_data[k + 1] = (uint8_t)v1;
                 q.q1_data[k + 2] = (uint8_t)v2;
                 q.q1_data[k + 3] = (uint8_t)v3;
-                sd->url_has_upper |= (uint8_t)(((unsigned)(b - 'A') < 26u) |
-                                               ((unsigned)(data[i + 1] - 'A') < 26u) |
-                                               ((unsigned)(data[i + 2] - 'A') < 26u) |
-                                               ((unsigned)(data[i + 3] - 'A') < 26u));
                 for (int j = 0; j < 4; ++j) {
                     q.q1_rf[k + j] = i + j;
                     q.q1_rt[k + j] = i + j + 1;
@@ -4772,18 +4824,17 @@ static RAGEL_NOINLINE int32_t ragel_fork_prefix(
         }
         uint8_t lower = (uint8_t)cell;
         int size = 1;
-        if (cell >= 256) {
+        if (cell & EMIT_DISPATCH) {
             if (ragel_fork_literal(sd, data + i, st->dec_limit - i)) {
-                sd->q1_may_decode |= ragel_sd_lead[b];
+                effects |= cell;
             } else {
-                uint8_t escaped = b == '%' ? ragel_sd_percent_byte(data + i, st->dec_limit - i) : 0;
+                unsigned escaped = b == '%' && st->dec_limit - i >= 3 ? ragel_pct_lookup(data + i) : 0;
                 if (escaped) {
                     size = 3;
-                    lower = ragel_lower_lut[escaped];
-                    sd->url_has_upper |= (uint8_t)((unsigned)(escaped - 'A') < 26u);
+                    lower = (uint8_t)escaped;
+                    effects |= escaped;
                     sd->s0_changed = 1;
                     sd->url_enc_bytes += 3;
-                    sd->q1_may_decode |= ragel_sd_lead[lower];
                 } else if ((cell & EMIT_TRIPLE) && k > 0) {
                     // At k == 0 the last byte may be in compacted history.
                     int emit = sd_utf8_triple(data + i, st->dec_limit - i);
@@ -4818,7 +4869,7 @@ static RAGEL_NOINLINE int32_t ragel_fork_prefix(
                 }
             }
         } else {
-            sd->url_has_upper |= (uint8_t)((unsigned)(b - 'A') < 26u);
+            effects |= cell;
         }
         sd->s0_in_css_hex = 0;
         q.q1_data[k] = lower;
@@ -4828,9 +4879,14 @@ static RAGEL_NOINLINE int32_t ragel_fork_prefix(
         // Match ragel_sd_step_raw_byte. A substitution extends an open
         // tag by one output byte. Its value is literal only at the next
         // decoder stage and cannot open or close this stage's tag.
-        if (size == 1) tag = sd_update_tag_age(tag, lower);
+        if (size == 1 && !(cell & EMIT_SPACE)) tag = sd_update_tag_age(tag, lower);
         else if (tag >= 0) ++tag;
     }
+    // These sticky fields are not predicates of any stage-zero step.
+    // Publish them together before a drain, track handoff or callback.
+    sd->url_has_upper |= (effects & EMIT_UPPER) != 0;
+    sd->q1_may_decode |= (uint8_t)((effects & EMIT_LEAD) >> 8);
+    if (effects & EMIT_SPACE) sd->used_query_plus = sd->s0_changed = 1;
     sd->s0_next_idx = i;
     sd->q1_tail = k;
     sd->s0_tag_age = tag;

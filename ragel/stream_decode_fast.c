@@ -347,18 +347,13 @@ static int32_t sd_decode_html_entity(const uint8_t *s, int32_t n, uint8_t *out_b
         }
         return 0;
     }
-    if (sd_has_prefix_fold(s, n, "&lt;", 4))      { *out_b = '<';  return 4; }
-    if (sd_has_prefix_fold(s, n, "&gt;", 4))      { *out_b = '>';  return 4; }
-    if (sd_has_prefix_fold(s, n, "&amp;", 5))     { *out_b = '&';  return 5; }
-    if (sd_has_prefix_fold(s, n, "&quot;", 6))    { *out_b = '"';  return 6; }
-    if (sd_has_prefix_fold(s, n, "&apos;", 6))    { *out_b = '\''; return 6; }
-    if (sd_has_prefix_fold(s, n, "&tab;", 5))     { *out_b = '\t'; return 5; }
-    if (sd_has_prefix_fold(s, n, "&newline;", 9)) { *out_b = '\n'; return 9; }
-    if (sd_has_prefix_fold(s, n, "&comma;", 7))   { *out_b = ',';  return 7; }
-    if (sd_has_prefix_fold(s, n, "&colon;", 7))   { *out_b = ':';  return 7; }
-    if (sd_has_prefix_fold(s, n, "&sol;", 5))     { *out_b = '/';  return 5; }
-    if (sd_has_prefix_fold(s, n, "&lpar;", 6))    { *out_b = '(';  return 6; }
-    if (sd_has_prefix_fold(s, n, "&rpar;", 6))    { *out_b = ')';  return 6; }
+#define SD_MATCH_ENTITY(name, value) \
+    if (sd_has_prefix_fold(s, n, name, sizeof(name) - 1)) { \
+        *out_b = value; \
+        return sizeof(name) - 1; \
+    }
+    RAGEL_SD_NAMED_ENTITIES(SD_MATCH_ENTITY)
+#undef SD_MATCH_ENTITY
     return 0;
 }
 

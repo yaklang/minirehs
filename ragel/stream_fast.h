@@ -376,6 +376,14 @@ int ragel_c_prog_set_morpheme_prog(
     const uint64_t *fam_start_flat
 );
 void ragel_c_prog_finalize(ragel_c_prog *p);
+
+// Shared by the exact decoder and its conservative two-letter prefix plan.
+#define RAGEL_SD_NAMED_ENTITIES(X) \
+    X("&lt;", '<') X("&gt;", '>') X("&amp;", '&') \
+    X("&quot;", '"') X("&apos;", '\'') X("&tab;", '\t') \
+    X("&newline;", '\n') X("&comma;", ',') X("&colon;", ':') \
+    X("&sol;", '/') X("&lpar;", '(') X("&rpar;", ')')
+
 int ragel_sd_has_amp_entity(const uint8_t *src, int32_t i, int32_t n);
 
 typedef struct {
