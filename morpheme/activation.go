@@ -17,3 +17,18 @@ func (f *IdentifierField) Activate(p *ragel.ActivationPlan, decoder *ragel.Symbo
 	}
 	return f.field.Activate(p, decoder, hits)
 }
+
+// RequestJSONKeys adds a bounded key projection to the activation walk.
+func (f *IdentifierField) RequestJSONKeys(plan *ragel.JSONKeyPlan, layout bool) {
+	if f != nil {
+		f.field.RequestJSONKeys(plan, layout)
+	}
+}
+
+// JSONKeys never substitutes a different spelling or another field's facts.
+func (f *IdentifierField) JSONKeys(plan *ragel.JSONKeyPlan, view []byte, layout bool) (ragel.JSONKeyFacts, bool) {
+	if f == nil {
+		return ragel.JSONKeyFacts{}, false
+	}
+	return f.field.JSONKeys(plan, view, layout)
+}

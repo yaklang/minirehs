@@ -29,20 +29,23 @@ func (f *LexemeField) putWord(x LexemeFacts, start, end int) {
 // offered to the raw consumer. An escape or elision remains logical-only.
 // The two DFA states share every identical transition, including after
 // reconvergence. The fingerprints always use their own spelling.
-func (f *LexemeField) mappedWord(at int, b []byte, indexed int) (int, uint64, uint32) {
+func (f *LexemeField) mappedWord(at int, b []byte, indexed int, keys *JSONKeyReader) (int, uint64, uint32) {
 	p := f.p.words
 	from, to, ok := f.mapping.TrackRawRange(TrackDecoded, at, at+1)
 	if !ok || to != from+1 {
 		if f.work != nil {
 			f.work.LogicalOnly++
 		}
-		return p.Prefix(b)
+		return p.prefix(b, keys)
 	}
 	x := p.StartFacts()
 	logical := p.Start()
 	n := 0
 	for n < len(b) && (n < indexed || p.accept[b[n]]) {
 		c := b[n]
+		if keys != nil {
+			keys.push(c)
+		}
 		prev := logical.state
 		logical.state = p.class.next[prev][c]
 		logical.hash = (logical.hash ^ uint32(c)) * 16777619

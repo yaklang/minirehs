@@ -15,6 +15,7 @@ func ASCIIHexValue(b byte) int {
 type LexemeSymbols struct {
 	cursor SymbolCursor
 	field  *LexemeField
+	keys   *JSONKeyReader
 }
 
 // Symbols reads the same direct source as this field. Decoded input cannot
@@ -31,6 +32,15 @@ func (s *LexemeSymbols) Peek() Symbol { return s.cursor.Peek() }
 func (s *LexemeSymbols) Next() Symbol {
 	v := s.cursor.Next()
 	f := s.field
+	if k := s.keys; k != nil && !k.done() && v.End > v.Start {
+		// Punctuation and literal bytes are shared. The key grammar needs the
+		// original wire spelling of a transformed unit, never its replacement.
+		if v.Source == SymbolRaw && v.End == v.Start+1 && v.Class == ActivationASCII {
+			k.push(v.Byte)
+		} else {
+			k.Feed(f.src[v.Start:v.End])
+		}
+	}
 	if !f.live() || f.buf == nil {
 		return v
 	}

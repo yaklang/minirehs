@@ -56,8 +56,14 @@ func (p *LexemePlan) Result(s LexemeState) (classes uint64, hash uint32) {
 // Prefix consumes the first token, leaving any separator to the caller.
 // The result is identical to Start, repeated Step and Result on that token.
 func (p *LexemePlan) Prefix(b []byte) (end int, classes uint64, hash uint32) {
+	return p.prefix(b, nil)
+}
+func (p *LexemePlan) prefix(b []byte, keys *JSONKeyReader) (end int, classes uint64, hash uint32) {
 	s := p.Start()
 	for end < len(b) && p.Step(&s, b[end]) {
+		if keys != nil {
+			keys.push(b[end])
+		}
 		end++
 	}
 	classes, hash = p.Result(s)

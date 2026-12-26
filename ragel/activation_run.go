@@ -12,6 +12,13 @@ func (words *LexemeField) Activate(p *ActivationPlan, decoder *SymbolPlan, hitsO
 		decoder != nil && words.mapping != nil {
 		return 0, false
 	}
+	if words.keys.plan != nil && !words.keys.ready {
+		return words.activateKeys(p, decoder, hitsOut)
+	}
+	return words.activate(p, decoder, hitsOut, nil)
+}
+
+func (words *LexemeField) activate(p *ActivationPlan, decoder *SymbolPlan, hitsOut *[]ActivationHit, keys *JSONKeyReader) (uint32, bool) {
 	raw := words.src
 	n := len(raw)
 	e := &p.effects
@@ -64,6 +71,7 @@ func (words *LexemeField) Activate(p *ActivationPlan, decoder *SymbolPlan, hitsO
 	decoded := decoder != nil
 	if decoded {
 		symbols = words.Symbols(decoder)
+		symbols.keys = keys
 	}
 	i := 0
 	for i < n {
@@ -73,6 +81,13 @@ func (words *LexemeField) Activate(p *ActivationPlan, decoder *SymbolPlan, hitsO
 		var esc bool
 		if !decoded {
 			lb = raw[i]
+			if keys != nil {
+				switch p.byteClass[lb] {
+				case p.word, p.number, p.space: // The run consumes its own initial.
+				default:
+					keys.push(lb)
+				}
+			}
 			i++
 		} else {
 			cur = symbols.Next()
@@ -326,7 +341,7 @@ func (words *LexemeField) Activate(p *ActivationPlan, decoder *SymbolPlan, hitsO
 		case p.space:
 			spaceRuns++
 			if !decoded {
-				i = tokStart + words.Horizontal(words.base+tokStart)
+				i = tokStart + words.horizontal(words.base+tokStart, keys)
 			} else {
 				for i < n {
 					peek := symbols.Peek()
@@ -351,7 +366,7 @@ func (words *LexemeField) Activate(p *ActivationPlan, decoder *SymbolPlan, hitsO
 
 		case p.number:
 			if !decoded {
-				i = tokStart + words.Decimal(words.base+tokStart)
+				i = tokStart + words.decimal(words.base+tokStart, keys)
 				lastTrimLB = raw[i-1]
 			} else {
 				for i < n {
@@ -383,7 +398,7 @@ func (words *LexemeField) Activate(p *ActivationPlan, decoder *SymbolPlan, hitsO
 			var sub []byte
 			var lastPrefix byte
 			if !decoded {
-				size, c, h := words.Word(words.base + tokStart)
+				size, c, h := words.word(words.base+tokStart, keys)
 				i = tokStart + size
 				lastTrimLB = raw[i-1]
 				lastPrefix = lastTrimLB

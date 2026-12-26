@@ -79,6 +79,7 @@ type LexemeField struct {
 	base, next, n int
 	runs          RunIndex
 	run           int
+	keys          fieldJSONKeys
 }
 
 // Begin starts a field. runs, when present, must belong to src and remain
@@ -167,7 +168,8 @@ func (f *LexemeField) indexedEnd(at int) int {
 // Word classifies one maximal run at start. The state used for the first
 // consumer's class bits also supplies the continuation for the second.
 // Its return values match LexemePlan.Prefix, including the relative length.
-func (f *LexemeField) Word(start int) (int, uint64, uint32) {
+func (f *LexemeField) Word(start int) (int, uint64, uint32) { return f.word(start, nil) }
+func (f *LexemeField) word(start int, keys *JSONKeyReader) (int, uint64, uint32) {
 	if !f.live() || start < f.next || start-f.base >= len(f.src) {
 		return 0, 0, 0
 	}
@@ -175,10 +177,10 @@ func (f *LexemeField) Word(start int) (int, uint64, uint32) {
 	p := f.p.words
 	b := f.src[at:]
 	if f.buf == nil {
-		return p.Prefix(b)
+		return p.prefix(b, keys)
 	}
 	if f.n == len(f.buf.spans) {
-		n, c, h := p.Prefix(b)
+		n, c, h := p.prefix(b, keys)
 		f.put(lexemeSpan{start: start, end: start + n})
 		return n, c, h
 	}
@@ -190,13 +192,16 @@ func (f *LexemeField) Word(start int) (int, uint64, uint32) {
 		}
 	}
 	if f.mapping != nil {
-		return f.mappedWord(at, b, indexed)
+		return f.mappedWord(at, b, indexed, keys)
 	}
 	x := p.StartFacts()
 	h := uint32(2166136261)
 	n := 0
 	for n < len(b) && (n < indexed || p.accept[b[n]]) {
 		c := b[n]
+		if keys != nil {
+			keys.push(c)
+		}
 		x.Match.state = p.class.next[x.Match.state][c]
 		x.project(c)
 		h = (h ^ uint32(c)) * 16777619
@@ -208,10 +213,14 @@ func (f *LexemeField) Word(start int) (int, uint64, uint32) {
 
 // DecimalPrefix returns the value and length of at most limit leading
 // digits without consuming a delimiter.
-func DecimalPrefix(b []byte, limit int) (uint64, int) {
+func DecimalPrefix(b []byte, limit int) (uint64, int) { return decimalPrefix(b, limit, nil) }
+func decimalPrefix(b []byte, limit int, keys *JSONKeyReader) (uint64, int) {
 	var value uint64
 	i := 0
 	for i < len(b) && i < limit && i < 19 && b[i]-'0' < 10 {
+		if keys != nil {
+			keys.push(b[i])
+		}
 		value = value*10 + uint64(b[i]-'0')
 		i++
 	}
@@ -220,7 +229,8 @@ func DecimalPrefix(b []byte, limit int) (uint64, int) {
 
 // Decimal consumes the entire decimal run but retains only its bounded
 // leading value. Its end never claims an uncomputed suffix.
-func (f *LexemeField) Decimal(start int) int {
+func (f *LexemeField) Decimal(start int) int { return f.decimal(start, nil) }
+func (f *LexemeField) decimal(start int, keys *JSONKeyReader) int {
 	if !f.live() || start < f.next || start-f.base >= len(f.src) {
 		return 0
 	}
@@ -228,12 +238,15 @@ func (f *LexemeField) Decimal(start int) int {
 	n := 0
 	if f.mapping == nil && f.buf != nil && f.n < len(f.buf.spans) {
 		var value uint64
-		value, n = DecimalPrefix(b, f.p.digits)
+		value, n = decimalPrefix(b, f.p.digits, keys)
 		f.put(lexemeSpan{start: start, end: start + n, raw: value, kind: spanDecimal})
 	} else if f.mapping == nil && f.work != nil {
 		f.work.Overflow++
 	}
 	for n < len(b) && b[n]-'0' < 10 {
+		if keys != nil {
+			keys.push(b[n])
+		}
 		n++
 	}
 	return n
@@ -251,7 +264,8 @@ func SpacePrefix(b []byte) int {
 
 // Horizontal consumes spaces and tabs as one run and projects each
 // literal space span. Tabs stay visible to the second grammar.
-func (f *LexemeField) Horizontal(start int) int {
+func (f *LexemeField) Horizontal(start int) int { return f.horizontal(start, nil) }
+func (f *LexemeField) horizontal(start int, keys *JSONKeyReader) int {
 	if !f.live() || start < f.next || start-f.base >= len(f.src) {
 		return 0
 	}
@@ -261,9 +275,17 @@ func (f *LexemeField) Horizontal(start int) int {
 		switch b[i] {
 		case ' ':
 			n := SpacePrefix(b[i:])
+			if keys != nil {
+				for j := 0; j < n; j++ {
+					keys.push(' ')
+				}
+			}
 			f.put(lexemeSpan{start: start + i, end: start + i + n, kind: spanSpaces})
 			i += n
 		case '\t':
+			if keys != nil {
+				keys.push('\t')
+			}
 			i++
 		default:
 			return i
