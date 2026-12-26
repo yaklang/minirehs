@@ -24,6 +24,7 @@ type TextPlan struct {
 	forms       *ASCIIClassifier
 	lex         grammarLexicon
 	contains    *literalPositions
+	fields      *[2]fieldPositions
 }
 
 func CompileTextPlan(s TextSpec) (*TextPlan, error) {
@@ -55,6 +56,12 @@ func CompileTextPlan(s TextSpec) (*TextPlan, error) {
 			return p, nil
 		}
 	}
+	if p.lex.ids != p.lex.modes[WordContains] {
+		p.fields = buildFieldPositions(s.Words)
+		if p.fields != nil {
+			return p, nil
+		}
+	}
 	p.lex.build(s.Words)
 	return p, nil
 }
@@ -73,7 +80,7 @@ type TextReader struct {
 	trigrams                         *WordPlan
 	run                              wordRun
 	match                            wordState
-	positions                        uint64
+	positions, positions2            uint64
 	wire                             requestValueState
 	status                           GrammarStatus
 	form                             uint16
@@ -168,15 +175,10 @@ func (s *TextReader) step(c byte, visit func(WordSpan)) {
 			hits, _ := t.outputs(s.positions)
 			s.Words |= hits
 		}
+	} else if p.fields != nil {
+		s.stepFieldWords(c)
 	} else if p.lex.ids != 0 {
-		ident := grammarIdent(c)
-		if s.match.right != 0 {
-			if !ident {
-				s.Words |= s.match.right
-			}
-			s.match.right = 0
-		}
-		s.Words |= s.match.step(&p.lex, c, s.Bytes, ident, s.Words)
+		s.Words |= s.match.textStep(&p.lex, c, s.Bytes, s.Words)
 	}
 	if p.open != p.close {
 		switch c {
@@ -272,7 +274,11 @@ func (s *TextReader) Feed(chunk []byte, final bool, visit func(WordSpan)) Gramma
 	if s.wireForms != nil {
 		s.WireForms = s.wireForms.output[s.wireForm]
 	}
-	s.Words |= s.match.right | s.match.suffix
+	if p := s.plan.fields; p != nil {
+		s.Words |= p[0].wordBits(s.positions&p[0].terminal) | p[1].wordBits(s.positions2&p[1].terminal)
+	} else {
+		s.Words |= s.match.right | s.match.suffix
+	}
 	s.Classes = s.plan.lex.classify(s.Words)
 	return s.status
 }
