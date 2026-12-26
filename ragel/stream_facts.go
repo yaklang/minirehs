@@ -1,6 +1,9 @@
 package ragel
 
-import "math/bits"
+import (
+	"math/bits"
+	"slices"
+)
 
 // ObserveLiterals binds a dictionary of passive facts to the main stream's
 // literal transitions. Each bit can have several spellings. Calls share one
@@ -24,8 +27,9 @@ func (b *Builder) ObserveLiterals(spec ...LiteralBit) {
 }
 
 type literalBinding struct {
-	mask        *LiteralMask
-	base, words uint8
+	mask         *LiteralMask
+	base, words  uint8
+	shift, width uint8 // width zero denotes the complete aligned word(s)
 }
 
 func (b *Builder) reserveFacts(words uint8) uint8 {
@@ -70,8 +74,78 @@ func (b *Builder) ObserveMask(mask *LiteralMask) {
 		}
 	}
 	base := b.reserveFacts(n)
-	b.observedMasks = append(b.observedMasks, literalBinding{mask, base, n})
+	b.observedMasks = append(b.observedMasks, literalBinding{mask: mask, base: base, words: n})
 	b.registerFacts(base, mask.terms)
+}
+
+// ObserveMasks compiles independent passive dictionaries together. Small
+// results share aligned flag words, without exposing a peer's bits to a
+// reader. Equal declarations share both their output and their AC actions.
+// Multiword masks keep the ObserveMask layout. As with ObserveMask, call
+// before Compile. An invalid mask or an exhausted flag budget panics.
+func (b *Builder) ObserveMasks(masks ...*LiteralMask) {
+	type request struct {
+		mask  *LiteralMask
+		width int
+	}
+	items := make([]request, 0, len(masks))
+	for _, m := range masks {
+		if m == nil || len(m.terms) == 0 {
+			panic("ragel: expected a compiled literal mask")
+		}
+		w := 0
+		for _, t := range m.terms {
+			w = max(w, t.Bit+1)
+		}
+		items = append(items, request{m, w})
+	}
+	slices.SortStableFunc(items, func(a, b request) int { return b.width - a.width })
+	type bank struct {
+		index uint8
+		used  int
+	}
+	var banks []bank
+	for _, r := range items {
+		if b.bindExistingMask(r.mask) {
+			continue
+		}
+		if r.width >= 64 {
+			b.ObserveMask(r.mask)
+			continue
+		}
+		i := 0
+		for i < len(banks) && banks[i].used+r.width > 64 {
+			i++
+		}
+		if i == len(banks) {
+			banks = append(banks, bank{index: b.reserveFacts(1)})
+		}
+		word := &banks[i]
+		base := int(word.index)*64 + word.used
+		b.observedMasks = append(b.observedMasks, literalBinding{
+			mask: r.mask, base: word.index, words: 1, shift: uint8(word.used), width: uint8(r.width),
+		})
+		word.used += r.width
+		for _, t := range r.mask.terms {
+			b.RuleFlag(FlagID(base+t.Bit), b.LitI(t.Text))
+		}
+	}
+}
+
+func (b *Builder) bindExistingMask(m *LiteralMask) bool {
+	for _, v := range b.observedMasks {
+		if v.mask == m {
+			return true
+		}
+	}
+	for _, v := range b.observedMasks {
+		if slices.Equal(v.mask.terms, m.terms) {
+			v.mask = m
+			b.observedMasks = append(b.observedMasks, v)
+			return true
+		}
+	}
+	return false
 }
 
 // ObservedMask reads the two words for an entire committed track.
@@ -94,6 +168,9 @@ func (sc *Scratch) ObservedMask(kind TrackKind, mask *LiteralMask) (result [2]ui
 		dirty := t.dirtyFlagWords >> i
 		if dirty&1 != 0 {
 			result[0] = t.flags[i]
+			if bound.width != 0 {
+				result[0] = (result[0] >> bound.shift) & (uint64(1)<<bound.width - 1)
+			}
 		}
 		if bound.words == 2 && dirty&2 != 0 {
 			result[1] = t.flags[i+1]

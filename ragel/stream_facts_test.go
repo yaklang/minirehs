@@ -168,3 +168,67 @@ func TestStreamMaskBindings(t *testing.T) {
 		p.Close()
 	}
 }
+
+// The packed layout is private to the program. In particular, a dirty
+// flag word cannot turn an empty neighboring mask into positive evidence.
+func TestPackedStreamMaskBindings(t *testing.T) {
+	compile := func(spec ...LiteralBit) *LiteralMask {
+		m, err := CompileLiteralMask(spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+	a := compile(LiteralBit{0, "tea"}, LiteralBit{60, "cup"})
+	b := compile(LiteralBit{1, "cup"}, LiteralBit{0, "teacup"})
+	c := compile(LiteralBit{0, "iced"})
+	equal, foreign := compile(LiteralBit{0, "iced"}), compile(LiteralBit{0, "iced"})
+	outside := compile(LiteralBit{62, "shop"})
+	full := compile(LiteralBit{63, "hot"})
+	wide := compile(LiteralBit{0, "day"}, LiteralBit{127, "tea"})
+	builder := NewBuilder()
+	ordinary := builder.Flag("real")
+	builder.RuleFlag(ordinary, builder.LitI("separate"))
+	masks := []*LiteralMask{c, b, wide, a, c, outside, full, equal}
+	builder.ObserveMasks(masks...)
+	builder.ObserveMask(c)
+	builder.ObserveMasks(a, b, wide, full, equal)
+	// 1 partially used decision word + 2 for wide + 1 for full
+	// + 63/1 and 61/2 in two further words.
+	if n := builder.Flag("after"); n != 6*64 {
+		t.Fatalf("bound flag count %d", n)
+	}
+	p, err := builder.Compile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	for _, pr := range []*Program{p, p.PureGoView()} {
+		sc, e := pr.NewScratch()
+		if e != nil {
+			t.Fatal(e)
+		}
+		opts := StreamOptions{EnableInlineDecode: true, EnableBase64Peek: true}
+		for _, text := range []string{"ICED TEACUP", "%74ea%63up", "shop", "iced", "%49ced", "cup", "hot tea day", "separate", "table", "dGhlIGljZWQgdGVhY3VwIGluIHRoZSBzaG9w", "tea"} {
+			raw := []byte(text)
+			if _, err := pr.ScanStream(raw, 0, opts, sc); err != nil {
+				t.Fatal(err)
+			}
+			if sc.ZeroDecisionEffects() == (text == "separate") {
+				t.Fatal("passive and ordinary flags crossed")
+			}
+			for i, view := range [][]byte{raw, sc.NormBytes(), sc.B64Bytes()} {
+				if _, ok := sc.ObservedMask(TrackKind(i), foreign); ok {
+					t.Fatal("unbound alias")
+				}
+				for j, m := range masks {
+					lo, hi := m.Matches(view)
+					got, ok := sc.ObservedMask(TrackKind(i), m)
+					if ok != (i == 0 || len(view) > 0) || got != [2]uint64{lo, hi} {
+						t.Fatalf("view %d group %d got %#x want %#x,%#x", i, j, got, lo, hi)
+					}
+				}
+			}
+		}
+	}
+}
