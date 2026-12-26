@@ -114,19 +114,23 @@ type grammarGroup struct {
 	head              GrammarSpan
 	open              byte
 }
-type grammarLane struct {
+type wordState struct {
 	ac                       [2]uint16
-	rawStarts                [64]int
 	prevIdent, right, suffix uint64
-	last                     byte
-	lastKind                 byte
-	haveIdent                bool
-	identStart, identRaw     int
-	groups                   [maxGrammarDepth]grammarGroup
-	depth                    int
-	quote                    byte
-	escape                   bool
-	stopped                  bool
+}
+
+type grammarLane struct {
+	wordState
+	rawStarts            [64]int
+	last                 byte
+	lastKind             byte
+	haveIdent            bool
+	identStart, identRaw int
+	groups               [maxGrammarDepth]grammarGroup
+	depth                int
+	quote                byte
+	escape               bool
+	stopped              bool
 }
 
 type grammarEscape struct {
@@ -139,15 +143,21 @@ type grammarEscape struct {
 // The observer must not call back into this stream. Reset releases prior
 // exports and all message budgets. Use one stream per concurrent message.
 type GrammarStream struct {
+	grammarEval
+	observe func(GrammarEvent)
+	stats   GrammarStats
+
+	raw, derived grammarLane
+	escape       grammarEscape
+	active       bool
+}
+
+type grammarEval struct {
 	plan             *GrammarPlan
-	observe          func(GrammarEvent)
 	field            FieldFacts
-	stats            GrammarStats
 	prior, uncertain uint64
 	evaluated        [maxGrammarNodes]grammarTruth
-	raw, derived     grammarLane
-	escape           grammarEscape
-	active           bool
+	truncated        bool
 }
 
 var (
@@ -160,7 +170,7 @@ func (s *GrammarStream) Reset(p *GrammarPlan, observe func(GrammarEvent)) {
 	if p == nil {
 		observe = nil
 	}
-	*s = GrammarStream{plan: p, observe: observe}
+	*s = GrammarStream{grammarEval: grammarEval{plan: p}, observe: observe}
 }
 func (s *GrammarStream) Stats() GrammarStats { return s.stats }
 
@@ -174,6 +184,7 @@ func (s *GrammarStream) Begin(role Role, rawStart int) error {
 		return errGrammarOffset
 	}
 	s.active = true
+	s.truncated = false
 	s.field = FieldFacts{Role: role, RawStart: rawStart, RawEnd: rawStart}
 	s.raw.begin()
 	s.escape = grammarEscape{}
@@ -254,6 +265,7 @@ func (s *GrammarStream) derive(b byte, start, end int) {
 	v := &s.field.Derived
 	if s.stats.DerivedBytes >= s.plan.limits.DerivedBytes {
 		s.derived.stopped = true
+		s.truncated = true
 		v.Status |= Overflow
 		v.Boundaries |= MorphBoundTruncation
 		s.escape.n = 0
@@ -326,6 +338,16 @@ func (s *GrammarStream) End() (FieldFacts, error) {
 			s.derived.finish(s, &f.Derived, f.RawEnd)
 		}
 	}
+	s.commit()
+	s.prior |= f.Facts & s.plan.exports
+	s.uncertain = (s.uncertain | (s.plan.exports &^ f.Known)) &^ s.prior
+	s.stats.Fields++
+	s.active = false
+	f.Status = s.Status()
+	return *f, nil
+}
+func (s *grammarEval) commit() {
+	f := &s.field
 	for _, r := range s.plan.rules {
 		switch s.eval(r.node) {
 		case matched:
@@ -335,14 +357,9 @@ func (s *GrammarStream) End() (FieldFacts, error) {
 			f.Known |= r.bit
 		}
 	}
-	s.prior |= f.Facts & s.plan.exports
-	s.uncertain = (s.uncertain | (s.plan.exports &^ f.Known)) &^ s.prior
-	s.stats.Fields++
-	s.active = false
-	f.Status = s.Status()
-	return *f, nil
 }
-func (s *GrammarStream) eval(id uint8) grammarTruth {
+
+func (s *grammarEval) eval(id uint8) grammarTruth {
 	if z := s.evaluated[id]; z != notEvaluated {
 		return z
 	}
@@ -377,7 +394,7 @@ func (s *GrammarStream) eval(id uint8) grammarTruth {
 			case condDerivedBound:
 				mask = uint64(f.Derived.Boundaries)
 			}
-			if mask&x.arg != 0 || !s.derived.stopped {
+			if mask&x.arg != 0 || !s.truncated {
 				t = grammarBool(mask&x.arg != 0)
 			}
 		}
@@ -422,77 +439,87 @@ func (l *grammarLane) consume(s *GrammarStream, v *ViewFacts, b byte, start, end
 		l.right = 0
 	}
 	i := v.Bytes
-	v.Mask[b>>6] |= 1 << (b & 63)
-	if b < 128 {
-		v.Boundaries |= morphASCIIBound[b]
-		kind := morphASCIIKind[b]
-		if i == 0 || kind != l.lastKind || !ident && kind != morphKindWhitespace {
-			v.Atoms++
-		}
-		if i > 0 && kind != l.lastKind {
-			v.Boundaries |= MorphBoundTypeChange
-		}
-		if kind == morphKindWhitespace && l.lastKind == kind {
-			v.Boundaries |= MorphBoundWhitespaceRun
-		}
-		if kind == morphKindAlpha && l.lastKind == morphKindDigit {
-			v.Boundaries |= MorphBoundNumIdent
-		}
-		l.lastKind = kind
-	} else {
-		if l.lastKind != 255 {
-			v.Atoms++
-			if i > 0 {
-				v.Boundaries |= MorphBoundTypeChange
-			}
-		}
-		l.lastKind = 255
-	}
+	l.lastKind = observeGrammarByte(v, b, i, ident, l.lastKind)
 	if s.field.Active&ProjectGroups != 0 {
 		l.structure(s, v, b, start, end)
 	}
 	if lex.ids != 0 {
 		l.rawStarts[i&63] = start
-		var hits uint64
-		for j, m := range lex.ac {
-			if m == nil {
-				continue
-			}
-			state, lo, _ := m.Step(l.ac[j], b)
-			l.ac[j] = state
-			hits |= lo
-		}
-		hits &^= v.Words
-		l.suffix = hits & lex.modes[WordSuffix]
-		direct := hits & lex.modes[WordContains]
-		for q := hits &^ (l.suffix | direct); q != 0; q &= q - 1 {
-			k := bits.TrailingZeros64(q)
-			bit := uint64(1) << k
-			width := int(lex.size[k])
-			if lex.modes[WordBoundary]&bit != 0 {
-				if l.prevIdent&(uint64(1)<<(width-1)) == 0 {
-					l.right |= bit
-				}
-			} else if i+1 == width {
-				if lex.modes[WordExact]&bit != 0 {
-					l.suffix |= bit
-				} else {
-					direct |= bit
-				}
-			}
-		}
+		direct := l.wordState.step(lex, b, i, ident, v.Words)
 		v.Bytes++
 		if direct != 0 {
 			l.accept(s, v, direct, end)
-		}
-		l.prevIdent <<= 1
-		if ident {
-			l.prevIdent |= 1
 		}
 	} else {
 		v.Bytes++
 	}
 	l.last = b
+}
+
+func observeGrammarByte(v *ViewFacts, b byte, i int, ident bool, lastKind byte) byte {
+	v.Mask[b>>6] |= 1 << (b & 63)
+	if b < 128 {
+		v.Boundaries |= morphASCIIBound[b]
+		kind := morphASCIIKind[b]
+		if i == 0 || kind != lastKind || !ident && kind != morphKindWhitespace {
+			v.Atoms++
+		}
+		if i > 0 && kind != lastKind {
+			v.Boundaries |= MorphBoundTypeChange
+		}
+		if kind == morphKindWhitespace && lastKind == kind {
+			v.Boundaries |= MorphBoundWhitespaceRun
+		}
+		if kind == morphKindAlpha && lastKind == morphKindDigit {
+			v.Boundaries |= MorphBoundNumIdent
+		}
+		lastKind = kind
+	} else {
+		if lastKind != 255 {
+			v.Atoms++
+			if i > 0 {
+				v.Boundaries |= MorphBoundTypeChange
+			}
+		}
+		lastKind = 255
+	}
+	return lastKind
+}
+
+func (l *wordState) step(lex *grammarLexicon, b byte, i int, ident bool, seen uint64) uint64 {
+	var hits uint64
+	for j, m := range lex.ac {
+		if m == nil {
+			continue
+		}
+		state, lo, _ := m.Step(l.ac[j], b)
+		l.ac[j] = state
+		hits |= lo
+	}
+	hits &^= seen
+	l.suffix = hits & lex.modes[WordSuffix]
+	direct := hits & lex.modes[WordContains]
+	for q := hits &^ (l.suffix | direct); q != 0; q &= q - 1 {
+		k := bits.TrailingZeros64(q)
+		bit := uint64(1) << k
+		width := int(lex.size[k])
+		if lex.modes[WordBoundary]&bit != 0 {
+			if l.prevIdent&(uint64(1)<<(width-1)) == 0 {
+				l.right |= bit
+			}
+		} else if i+1 == width {
+			if lex.modes[WordExact]&bit != 0 {
+				l.suffix |= bit
+			} else {
+				direct |= bit
+			}
+		}
+	}
+	l.prevIdent <<= 1
+	if ident {
+		l.prevIdent |= 1
+	}
+	return direct
 }
 
 func (l *grammarLane) accept(s *GrammarStream, v *ViewFacts, mask uint64, end int) {

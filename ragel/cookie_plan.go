@@ -151,6 +151,10 @@ func (p *CookiePlan) Read(data []byte) CookieCursor {
 // operation can insert another field or move its boundaries. Pass
 // nil for names to disable duplicate tracking.
 func (c *CookieCursor) Next(out *CookiePair, names *CookieNames) bool {
+	return c.next(out, names, nil, nil, false)
+}
+
+func (c *CookieCursor) next(out *CookiePair, names *CookieNames, g *CookieGrammar, event *CookieEvent, extra bool) bool {
 	p, raw := c.p, c.data
 	first := c.pos == 0
 	i := c.pos
@@ -176,6 +180,14 @@ func (c *CookieCursor) Next(out *CookiePair, names *CookieNames) bool {
 	var invalid uint8
 	h := uint32(2166136261)
 	colon := -1
+	var compact *cookieWords
+	var words, wordState, wordStarts, term uint64
+	var nameEnd int
+	header, headerEnd := uint16(1), uint16(1)
+	if g != nil && g.compact != nil {
+		compact = g.compact
+		wordStarts = compact.starts
+	}
 	matcher := p.names
 	starts := matcher.starts | matcher.anchored
 	for i < len(raw) {
@@ -190,8 +202,29 @@ func (c *CookieCursor) Next(out *CookiePair, names *CookieNames) bool {
 		seen |= state
 		starts = matcher.starts
 		h = (h ^ uint32(b)) * 16777619
-		if b == ':' && colon < 0 {
-			colon = i
+		space := cookieSpace(b)
+		if compact != nil {
+			wordState = (wordState<<1&^compact.starts | wordStarts) & compact.accept[b]
+			wordStarts = compact.repeat
+			words |= wordState
+			if !space {
+				term = wordState | (words & compact.everywhere)
+			}
+		}
+		if !space {
+			nameEnd = i + 1
+		}
+		if colon < 0 && p.orphans != nil && !first {
+			if b == ':' {
+				colon = i
+			} else if header != 0 {
+				header = p.orphans.next[header][b]
+				if !space {
+					headerEnd = header
+				}
+			} else if !space {
+				headerEnd = 0
+			}
 		}
 		i++
 	}
@@ -206,6 +239,21 @@ func (c *CookieCursor) Next(out *CookiePair, names *CookieNames) bool {
 		}
 		i++
 		b := raw[i:]
+		if extra {
+			n, trim := g.extraEnd(b, event)
+			c.pos = i + n
+			if c.pos < len(raw) {
+				c.pos++
+			}
+			out.End = i + trim
+			if trim != 0 {
+				left, right := b[0] == '"', b[trim-1] == '"'
+				out.Quoted = left && right && trim >= 2
+				out.Unbalanced = !out.Quoted && (left || right)
+			}
+			event.setStatus()
+			return true
+		}
 		end := -1
 		if p.objects != nil && len(b) > 0 && b[0] == '%' {
 			end, _, out.AssignmentDepth = p.objects.fieldEnd(b, ';')
@@ -223,24 +271,31 @@ func (c *CookieCursor) Next(out *CookiePair, names *CookieNames) bool {
 	if c.pos < len(raw) {
 		c.pos++
 	}
-	for i > a && cookieSpace(raw[i-1]) {
-		out.Value = CookieValue{}
-		i--
+	if out.Equal < 0 {
+		i = nameEnd
+	} else {
+		for i > a && cookieSpace(raw[i-1]) {
+			out.Value = CookieValue{}
+			i--
+		}
 	}
 	out.End = i
 	if out.Equal < 0 {
 		out.BadName = true
-		if !first && colon > a && i > colon+1 && p.orphans != nil {
-			j := colon
-			for j > a && cookieSpace(raw[j-1]) {
-				j--
-			}
-			out.OrphanHeader = p.orphans.Classify(raw[a:j]) != 0
+		if colon > a && i > colon+1 {
+			out.OrphanHeader = p.orphans.output[headerEnd] != 0
+		}
+		if compact != nil {
+			event.FragmentWords, _ = compact.outputs(term)
+			event.commitFragment(g.fragment, 0)
 		}
 	} else if j := out.Equal + 1; j < i {
 		left, right := raw[j] == '"', raw[i-1] == '"'
 		out.Quoted = left && right && i-j >= 2
 		out.Unbalanced = !out.Quoted && (left || right)
+	}
+	if event != nil {
+		event.setStatus()
 	}
 	return true
 }
