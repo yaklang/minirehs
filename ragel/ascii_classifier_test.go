@@ -165,3 +165,27 @@ func TestOpaqueHighByteColumn(t *testing.T) {
 		}
 	}
 }
+
+func TestASCIIClassifierPrefixClasses(t *testing.T) {
+	p, err := CompileASCIIClassifier([]string{"", "(?i:ab)", "abc", "abcd", "[a-z]{3}"}, 48)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, text := range []string{"", "ab", "ABcd", "abcd!", "ab\xc3\xa9", "abc", "abx", "!a"} {
+		b := []byte(text)
+		var all, last uint64
+		var cut int
+		for i := 0; i <= len(b); i++ {
+			if bits := p.Classify(b[:i]); bits != 0 {
+				all |= bits
+				last, cut = bits, i
+			}
+		}
+		if v, n := p.PrefixClasses(b); v != all || n != cut {
+			t.Fatalf("%q: prefixes %#x @%d", text, v, n)
+		}
+		if v, n := p.LongestPrefix(b); v != last || n != cut {
+			t.Fatalf("%q: terminal %#x @%d", text, v, n)
+		}
+	}
+}

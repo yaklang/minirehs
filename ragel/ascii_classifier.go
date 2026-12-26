@@ -119,6 +119,17 @@ func (m *ASCIIClassifier) ClassifyWithMask(data []byte) (uint64, [4]uint64) {
 // search. A successful empty match has a nonzero output and end 0.
 // No byte following a dead transition is visited.
 func (m *ASCIIClassifier) LongestPrefix(data []byte) (bits uint64, end int) {
+	return m.prefixes(data, 0)
+}
+
+// PrefixClasses reports the union of outputs at all accepted prefixes
+// and the end of the longest one. It also includes an accepted empty
+// prefix. Shorter independent classes survive a later match.
+func (m *ASCIIClassifier) PrefixClasses(data []byte) (bits uint64, end int) {
+	return m.prefixes(data, ^uint64(0))
+}
+
+func (m *ASCIIClassifier) prefixes(data []byte, keep uint64) (bits uint64, end int) {
 	if m == nil || len(m.next) < 2 {
 		return 0, 0
 	}
@@ -130,7 +141,7 @@ func (m *ASCIIClassifier) LongestPrefix(data []byte) (bits uint64, end int) {
 			break
 		}
 		if accepted := m.output[state]; accepted != 0 {
-			bits, end = accepted, i+1
+			bits, end = bits&keep|accepted, i+1
 		}
 	}
 	return bits, end
