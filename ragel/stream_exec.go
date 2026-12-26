@@ -2909,7 +2909,16 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 				lv.decTrackReady = true
 			}
 			normView := sc.normBuf[:normOut]
-			lv.decTrackCur = p.stepTrackSlice(sc, sc.decTrack.trackRuntime, TrackDecoded, data, normView, lv.decTrackCur, normOut-decLookaheadLag)
+			decLim := normOut - decLookaheadLag
+			if decLim-lv.decTrackCur >= c99MinChunk &&
+				sc.decTrack.curMachine == MachineMain && len(sc.decTrack.runners) <= c99RunnerCapacity &&
+				(sc.decTrack.activeDFAMask&^p.cPureDFAMask) == 0 && sc.decTrack.activeSubMask == 0 &&
+				sc.decTrack.layout.limit == 0 {
+				lv.decTrackCur, _ = p.runC99TrackFast(normView, lv.decTrackCur, decLim, sc, sc.decTrack.trackRuntime)
+			}
+			if lv.decTrackCur < decLim {
+				lv.decTrackCur = p.stepTrackSlice(sc, sc.decTrack.trackRuntime, TrackDecoded, data, normView, lv.decTrackCur, decLim)
+			}
 		}
 	}
 
@@ -2965,7 +2974,16 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 								lv.decTrackReady = true
 							}
 							normView := sc.normBuf[:normOut]
-							lv.decTrackCur = p.stepTrackSlice(sc, sc.decTrack.trackRuntime, TrackDecoded, data, normView, lv.decTrackCur, normOut-decLookaheadLag)
+							decLim := normOut - decLookaheadLag
+							if decLim-lv.decTrackCur >= c99MinChunk &&
+								sc.decTrack.curMachine == MachineMain && len(sc.decTrack.runners) <= c99RunnerCapacity &&
+								(sc.decTrack.activeDFAMask&^p.cPureDFAMask) == 0 && sc.decTrack.activeSubMask == 0 &&
+								sc.decTrack.layout.limit == 0 {
+								lv.decTrackCur, _ = p.runC99TrackFast(normView, lv.decTrackCur, decLim, sc, sc.decTrack.trackRuntime)
+							}
+							if lv.decTrackCur < decLim {
+								lv.decTrackCur = p.stepTrackSlice(sc, sc.decTrack.trackRuntime, TrackDecoded, data, normView, lv.decTrackCur, decLim)
+							}
 							i = newI - 1
 							continue
 						}
