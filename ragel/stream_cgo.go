@@ -1277,21 +1277,67 @@ func (p *Program) c99NormOut(sc *Scratch) int {
 	return int(sc.cgo.raw.sd.norm_out)
 }
 
+// Rule out only impossible compound leads, within this field's decode
+// budget. The remaining cases still need the native contextual decoder.
+func c99LiteralForkByte(b byte, data []byte) bool {
+	n := len(data)
+	switch b {
+	case '0':
+		return n < 8 || data[1]|32 != 'x'
+	case '/':
+		return n < 4 || data[1] != '*'
+	case '\'', '"':
+		return n < 2 || data[1] != b
+	case '$':
+		return n < 5 || data[1] != '{'
+	case '<':
+		return n < 3 || data[2] != '>'
+	}
+	return false
+}
+
 func (p *Program) stepC99DecoderByte(sc *Scratch, data []byte, i int, enableSk bool, decSketchCur *int) int {
 	sd := &sc.cgo.raw.sd
 	b := data[i]
-	if sd.forked == 0 && !escapeCandLUT[b] {
-		if b == ' ' {
-			sd.seen_space = 1
-		} else if b == '+' {
-			sd.seen_plus = 1
+	if sd.forked == 0 {
+		if !escapeCandLUT[b] {
+			if b == ' ' {
+				sd.seen_space = 1
+			} else if b == '+' {
+				sd.seen_plus = 1
+			}
+			return int(sd.norm_out)
 		}
-		return int(sd.norm_out)
-	}
-	// The raw automaton still visits every position within a multi-byte
-	// escape. Its decoder has already committed the entire interval.
-	if sd.forked != 0 && i < int(sd.s0_next_idx) && *decSketchCur == int(sd.norm_out) {
-		return int(sd.norm_out)
+		if c99LiteralForkByte(b, data[i:sd.dec_limit]) {
+			return int(sd.norm_out)
+		}
+	} else if *decSketchCur == int(sd.norm_out) {
+		// A multi-byte escape owns the whole interval even though
+		// raw rules still see each individual byte.
+		if i < int(sd.s0_next_idx) {
+			return int(sd.norm_out)
+		}
+		// The native and Go paths share queue storage. A literal that
+		// cannot drain q1 has no decoded emission or sketch to commit.
+		// Keep the C cursors authoritative through a raw callback.
+		queued := sd.q1_tail - sd.q1_head
+		if i == int(sd.s0_next_idx) && sd.q1_tail+1 < sd.stage_cap-4 &&
+			queued+1 < C.int32_t(sd.q1_drain_at) && queued < C.RAGEL_SD_LOOKAHEAD &&
+			(decodeLead[b] == 0 || c99LiteralForkByte(b, data[i:sd.dec_limit])) {
+			if decodeLead[b] != 0 {
+				// Its neighbor can change in the next layer.
+				sd.q1_may_decode |= C.RAGEL_SD_FORK
+			}
+			q, k := &sc.sd.q1, int(sd.q1_tail)
+			lower := asciiLowerLUT[b]
+			q.data[k], q.rawFrom[k], q.rawTo[k] = lower, int32(i), int32(i+1)
+			sd.q1_tail++
+			sd.s0_next_idx = C.int32_t(i + 1)
+			sd.url_has_upper |= boolToU8(lower != b)
+			sd.s0_in_css_hex = 0
+			sd.s0_tag_age = C.int32_t(updateTagAge(int(sd.s0_tag_age), lower))
+			return int(sd.norm_out)
+		}
 	}
 	st := &sc.cgo.raw.st
 	st.dec_sketch_cursor = C.int32_t(*decSketchCur)

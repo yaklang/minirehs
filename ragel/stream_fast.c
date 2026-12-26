@@ -934,7 +934,10 @@ void ragel_c_prog_finalize(ragel_c_prog *p) {
         uint64_t follow = ragel_trim_ws_lut[b] ? UINT64_MAX : 0;
         for (unsigned k = 0; k < 3; ++k) {
             const ragel_c_trie *t = prefixes[k];
-            if (!t->trans) continue;
+            // Match resetCore: an after-break-only strict trie starts
+            // dead on every track. Its first-byte outputs must not keep
+            // unrelated SOI tries alive. CR/LF still restart it normally.
+            if (!t->trans || (t == &p->sol_strict && !t->soi_track_mask)) continue;
             uint32_t first = t->trans[t->alpha_map[b]];
             if (first & 0x80000000u) {
                 follow = UINT64_MAX;
@@ -3824,6 +3827,17 @@ static inline void syntax_field_push(ragel_c_track_fixed *tf, uint8_t b, uint32_
     syntax_field_byte(l, b, out);
 }
 
+// Negative proof only. A live subset at the end of a visible
+// decoder span, or at the shortest individual probe limit, must
+// leave the byte unconsumed for ordered starter dispatch.
+static inline int ragel_starter_possible(const ragel_c_prog *p, const uint8_t *d, int32_t n) {
+    unsigned s = p->starter_union[d[0]];
+    int32_t limit = n - 1 < p->starter_depth ? n - 1 : p->starter_depth;
+    for (int32_t j = 1; s >= 2 && j <= limit; ++j)
+        s = p->starter_probe[((p->starter_base + s - 2) << 8) | d[j]];
+    return s != 0;
+}
+
 #ifdef RAGEL_BLOCK_STATS
 static inline int ragel_plain_can_ignore_fork(const uint8_t *data, int32_t i, int32_t dec_limit, uint8_t b) {
     switch (b) {
@@ -4229,17 +4243,6 @@ static inline int ragel_prefix_effect(const ragel_c_prog *p, uint16_t next,
     return 0;
 }
 
-// Negative proof only. A live subset at the end of a visible
-// decoder span, or at the shortest individual probe limit, must
-// leave the byte unconsumed for ordered starter dispatch.
-static inline int ragel_starter_possible(const ragel_c_prog *p, const uint8_t *d, int32_t n) {
-    unsigned s = p->starter_union[d[0]];
-    int32_t limit = n - 1 < p->starter_depth ? n - 1 : p->starter_depth;
-    for (int32_t j = 1; s >= 2 && j <= limit; ++j)
-        s = p->starter_probe[((p->starter_base + s - 2) << 8) | d[j]];
-    return s != 0;
-}
-
 static inline uint16_t ragel_product_pair(const ragel_c_prod *pr, uint16_t state, unsigned col) {
     if (pr->pair_index)
         return pr->trans2[((uint32_t)state << 8) | pr->pair_index[col]];
@@ -4520,6 +4523,25 @@ static RAGEL_NOINLINE int32_t ragel_plain_prefix(
     return i;
 }
 
+// After a fork the raw decoder must also handle continuation bytes.
+// A lone delimiter that cannot start its corresponding substitution
+// is literal on this pass. Keep the lead hint for later layers, whose
+// neighbors can change. Leave all contextual actions in the decoder.
+static inline int ragel_fork_literal(const ragel_c_sd_state *sd,
+                                     const uint8_t *src, int32_t n) {
+    switch (src[0]) {
+        case '0': return n < 8 || (src[1] | 32) != 'x';
+        case '/': return n < 4 || src[1] != '*';
+        case '*': return n < 2 || src[1] != '/';
+        case '$': return n < 5 || src[1] != '{';
+        case '<': return n < 3 || src[2] != '>';
+        case '"':
+        case 0x27: return !sd->s0_strip_shell_empty_q || n < 2 || src[1] != src[0];
+        case '+': return !sd->s0_convert_query_plus;
+        default: return 0;
+    }
+}
+
 // After the first substitution the decoder must consume every ordinary
 // byte too. Advance raw automata for every byte, including both
 // digits already consumed by an ordinary percent escape. Leave the byte
@@ -4592,10 +4614,8 @@ static RAGEL_NOINLINE int32_t ragel_fork_prefix(
         uint8_t lower = (uint8_t)cell;
         int size = 1;
         if (cell >= 256) {
-            if (b == '0' && (data[i + 1] | 32) != 'x') {
-                // A later substitution can still supply an 'x'.
-                // Keep earlier producer hints in this queue.
-                sd->q1_may_decode |= ragel_sd_lead['0'];
+            if (ragel_fork_literal(sd, data + i, st->dec_limit - i)) {
+                sd->q1_may_decode |= ragel_sd_lead[b];
             } else {
                 uint8_t escaped = b == '%' ? ragel_sd_percent_byte(data + i, st->dec_limit - i) : 0;
                 if (escaped) {
@@ -4737,8 +4757,7 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
     // Amortize histogram reductions and exact quarter-unit merges
     // over longer runs without changing any event boundaries.
     enum { chunk_size = 256 };
-    uint8_t committed[3 + chunk_size];
-    uint8_t *sketch_bytes = committed + 3;
+    uint8_t sketch_bytes[chunk_size];
     unsigned buffered = 0;
 #ifdef RAGEL_BLOCK_STATS
     const int block_stats = mode == STREAM_PAYLOAD || mode == STREAM_FULL || mode == STREAM_CONTENT ||
@@ -5153,23 +5172,10 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
             st->has_win_entropy = 1;
             st->next_win_end = st->win_step <= INT32_MAX - wi ? wi + st->win_step : -1;
         }
-        // L1-tiled zero-copy morphology + raw Sketch12 over [commit_start .. i)
-        int32_t m_cur = commit_start;
-        if (m_cur < 3) {
-            unsigned rem_n = (unsigned)(i - m_cur);
-            unsigned head_n = rem_n <= (unsigned)RAGEL_RAW_WIDTH ? rem_n : (unsigned)RAGEL_RAW_WIDTH;
-            for (int j = 1; j <= 3; ++j) {
-                sketch_bytes[-j] = m_cur >= j ? data[m_cur - j] : 0;
-            }
-            memcpy(sketch_bytes, data + m_cur, head_n);
-            ragel_morph_chunk(prog, st, freq256, roles48, triage ? NULL : role_lut,
-                              sketch_bytes, m_cur, head_n, syntax);
-            m_cur += (int32_t)head_n;
-        }
-        if (m_cur < i) {
-            ragel_morph_chunk(prog, st, freq256, roles48, triage ? NULL : role_lut,
-                              data + m_cur, m_cur, (unsigned)(i - m_cur), syntax);
-        }
+        // Keep histogram, role and syntax accumulation on one contiguous
+        // committed span, including the first vector after a restart.
+        ragel_morph_chunk(prog, st, freq256, roles48, triage ? NULL : role_lut,
+                          data + commit_start, commit_start, (unsigned)(i - commit_start), syntax);
         if (b64_deferred && b64_cursor < i && b64_cursor < dec_limit &&
             !(b64_cursor == 0 && i >= dec_limit && ragel_b64_whole(st, dec_limit, b64_fence))) {
             int32_t b64_end = i < dec_limit ? i : dec_limit;
