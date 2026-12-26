@@ -181,6 +181,12 @@ func (r *PathReader) put(c byte, out *PathSegment) (ready bool) {
 			v.Counts[1]++
 		}
 	}
+	// A captured target consumes only whole-path facts, including
+	// byte tags. It never starts or commits a segment production.
+	if out == nil {
+		v.Tags |= p.table[c].tags
+		return false
+	}
 	if c == '/' {
 		v.Tags |= p.table['/'].tags
 		if r.have {

@@ -147,7 +147,7 @@ func (x *requestRecordState) target(pos int, c byte) {
 		if c == '?' {
 			x.f.Query = pos
 		} else {
-			x.path.whole(c)
+			x.path.put(c, nil)
 		}
 	}
 }
