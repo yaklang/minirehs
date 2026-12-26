@@ -107,3 +107,38 @@ func TestSyntaxWindow(t *testing.T) {
 		}
 	}
 }
+
+func TestObserveSyntaxIndependentConsumers(t *testing.T) {
+	forms, err := CompileASCIIClassifier([]string{"[a-z ]*", "[A-Za-z. ]+"}, 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := rand.New(rand.NewSource(912))
+	for n := 0; n <= 388; n++ {
+		b := bytes.Repeat([]byte("a"), n)
+		for j := 0; j < 5; j++ {
+			if j == 1 && n > 0 {
+				b[n/2] = '.'
+			}
+			if j == 2 && n > 0 {
+				b[0] = 0xff
+			}
+			if j == 3 {
+				r.Read(b)
+			}
+			if j == 4 {
+				b = bytes.Repeat([]byte("+"), n)
+			}
+			want := referenceWindow(b)
+			for _, f := range []*ASCIIClassifier{nil, {}, forms} {
+				wantForms, wantMask := f.ClassifyWithMask(b)
+				mask := [4]uint64{1, 2, 3, 4}
+				win, bits := ObserveSyntax(b, f, &mask)
+				win2, bits2 := ObserveSyntax(b, f, nil)
+				if win != want || win2 != want || bits != wantForms || bits2 != wantForms || mask != wantMask {
+					t.Fatalf("n=%d j=%d got %v %v #%x mask=%x want %v #%x mask=%x", n, j, win, win2, bits, mask, want, wantForms, wantMask)
+				}
+			}
+		}
+	}
+}
