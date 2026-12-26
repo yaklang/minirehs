@@ -59,7 +59,10 @@ const (
 	ProjectPercent Projection = 1 << iota
 	ProjectForm               // percent escapes and raw '+' as a space
 	ProjectGroups             // bounded quote-aware group and call nodes
+	ProjectJSON               // JSON string content excluding its delimiters
 )
+
+const grammarDecoders = ProjectPercent | ProjectForm | ProjectJSON
 
 // Trigger conditions may use the current role and previous message facts.
 // A trigger cannot depend on evidence which has yet to be observed.
@@ -308,13 +311,13 @@ func CompileSchema(s Schema) (*GrammarPlan, error) {
 		if e != nil {
 			return nil, e
 		}
-		if !c.early[root] || t.Enable == 0 || t.Enable&^(ProjectPercent|ProjectForm|ProjectGroups) != 0 {
+		if !c.early[root] || t.Enable == 0 || t.Enable&^(grammarDecoders|ProjectGroups) != 0 {
 			return nil, fmt.Errorf("ragel: invalid or late activation %d", i)
 		}
 		enabled |= t.Enable
 		p.triggers = append(p.triggers, grammarActivation{root, t.Enable})
 	}
-	if enabled&(ProjectPercent|ProjectForm) == 0 {
+	if enabled&grammarDecoders == 0 {
 		for _, op := range p.nodes {
 			if op.op == condDerivedWord || op.op == condDerivedClass || op.op == condDerivedBound {
 				return nil, errors.New("ragel: decoded fact without a decode trigger")

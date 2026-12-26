@@ -24,6 +24,7 @@ const (
 	RawView GrammarView = iota
 	PercentView
 	FormView
+	JSONView
 )
 
 type GrammarEventKind uint8
@@ -149,6 +150,7 @@ type GrammarStream struct {
 
 	raw, derived grammarLane
 	escape       grammarEscape
+	json         jsonDecoder
 	active       bool
 }
 
@@ -188,6 +190,7 @@ func (s *GrammarStream) Begin(role Role, rawStart int) error {
 	s.field = FieldFacts{Role: role, RawStart: rawStart, RawEnd: rawStart}
 	s.raw.begin()
 	s.escape = grammarEscape{}
+	s.json = jsonDecoder{}
 	clear(s.evaluated[:len(s.plan.nodes)])
 	for _, tr := range s.plan.triggers {
 		switch s.eval(tr.node) {
@@ -197,17 +200,21 @@ func (s *GrammarStream) Begin(role Role, rawStart int) error {
 			s.field.Status |= Invalid
 		}
 	}
-	switch s.field.Active & (ProjectPercent | ProjectForm) {
+	switch s.field.Active & grammarDecoders {
+	case 0:
 	case ProjectPercent:
 		s.derived.begin()
 		s.field.Derived.View = PercentView
 	case ProjectForm:
 		s.derived.begin()
 		s.field.Derived.View = FormView
-	case ProjectForm | ProjectPercent:
+	case ProjectJSON:
+		s.derived.begin()
+		s.field.Derived.View = JSONView
+	default:
 		// Ambiguous transport. Raw evidence survives unchanged.
 		s.field.Status |= Invalid | Recovered
-		s.field.Active &^= ProjectForm | ProjectPercent
+		s.field.Active &^= grammarDecoders
 		s.stats.Recoveries++
 	}
 	return nil
@@ -229,7 +236,7 @@ func (s *GrammarStream) Status() GrammarStatus {
 	st := s.field.Status | s.field.Raw.Status | s.field.Derived.Status
 	if s.active {
 		st |= Partial
-		if s.raw.pending() || s.escape.n != 0 || s.field.Derived.View != RawView && s.derived.pending() {
+		if s.raw.pending() || s.escape.n != 0 || s.json.pending() || s.field.Derived.View != RawView && s.derived.pending() {
 			st |= Pending
 		}
 	}
@@ -260,7 +267,11 @@ func (s *GrammarStream) acceptByte(b byte) {
 	s.field.RawEnd++
 	s.raw.consume(s, &s.field.Raw, b, pos, pos+1)
 	if s.field.Derived.View != RawView && !s.derived.stopped {
-		s.decode(b, pos)
+		if s.field.Derived.View == JSONView {
+			s.json.step(jsonSink{stream: s}, b, pos)
+		} else {
+			s.decode(b, pos)
+		}
 	}
 }
 
@@ -339,7 +350,13 @@ func (s *GrammarStream) End() (FieldFacts, error) {
 	f := &s.field
 	s.raw.finish(s, &f.Raw, f.RawEnd)
 	if f.Derived.View != RawView {
-		s.flushEscape()
+		if f.Derived.View == JSONView {
+			if !s.derived.stopped {
+				s.json.close(jsonSink{stream: s}, f.RawEnd)
+			}
+		} else {
+			s.flushEscape()
+		}
 		if !s.derived.stopped {
 			s.derived.finish(s, &f.Derived, f.RawEnd)
 		}

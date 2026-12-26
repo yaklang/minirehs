@@ -109,7 +109,7 @@ func TestGrammarRejectsBadGraphs(t *testing.T) {
 		{Grammar: Grammar{Rules: []Production{When(1, deep)}}},
 		{Grammar: Grammar{Rules: []Production{When(1, DecodedBoundary(1))}}},
 		{Grammar: Grammar{Triggers: []Trigger{{HasBoundary(1), ProjectForm}}}},
-		{Grammar: Grammar{Triggers: []Trigger{{Always(), 8}}}},
+		{Grammar: Grammar{Triggers: []Trigger{{Always(), 1 << 7}}}},
 	}
 	for i, sch := range cases {
 		if _, e := CompileSchema(sch); e == nil {
