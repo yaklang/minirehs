@@ -16,13 +16,13 @@ func (m *LiteralMask) ContainsAny(data []byte) bool {
 		}
 		return false
 	}
-	var state uint16
+	var state int
 	for _, c := range data {
-		next, lo, hi := m.Step(state, c)
+		next, lo, hi := m.step(state, c)
 		if lo|hi != 0 {
 			return true
 		}
-		state = next
+		state = int(next)
 	}
 	return false
 }

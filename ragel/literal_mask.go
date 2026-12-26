@@ -166,19 +166,8 @@ func (m *LiteralMask) Possible(mask *[4]uint64) bool {
 
 // Matches returns the union of all outputs on this independent field.
 func (m *LiteralMask) Matches(data []byte) (lo, hi uint64) {
-	if len(data) < m.minLen {
-		return 0, 0
-	}
-	if p := m.packed; p != nil {
-		var state, seen uint64
-		for _, c := range data {
-			state = (state<<1 | p.starts) & p.accept[c]
-			seen |= state
-		}
-		return p.outputs(seen)
-	}
-	var state int
 	if m.single >= 0 {
+		var state int
 		// Only the root can skip a span. A suffix may start in the
 		// middle of an earlier match, so follow failure transitions first.
 		for len(data) > 0 {
@@ -200,7 +189,31 @@ func (m *LiteralMask) Matches(data []byte) (lo, hi uint64) {
 		}
 		return
 	}
-	for _, c := range data {
+	return matchLiterals(m, data)
+}
+
+// MatchesString projects an immutable field name without a length-dependent
+// byte copy. Both spellings keep byte offsets and identical suffix behavior.
+func (m *LiteralMask) MatchesString(text string) (lo, hi uint64) {
+	return matchLiterals(m, text)
+}
+
+func matchLiterals[T []byte | string](m *LiteralMask, data T) (lo, hi uint64) {
+	if len(data) < m.minLen {
+		return 0, 0
+	}
+	if p := m.packed; p != nil {
+		var state, seen uint64
+		for i := 0; i < len(data); i++ {
+			c := data[i]
+			state = (state<<1 | p.starts) & p.accept[c]
+			seen |= state
+		}
+		return p.outputs(seen)
+	}
+	var state int
+	for i := 0; i < len(data); i++ {
+		c := data[i]
 		next, a, b := m.step(state, c)
 		state = int(next)
 		lo |= a

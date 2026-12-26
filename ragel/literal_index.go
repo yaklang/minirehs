@@ -104,27 +104,3 @@ func (p FoldedLiteral) matches(b []byte) bool {
 	}
 	return true
 }
-
-// MatchesString projects an immutable key without copying it, including
-// keys longer than a stack conversion buffer. Indexing stays byte based.
-func (m *LiteralMask) MatchesString(text string) (lo, hi uint64) {
-	if len(text) < m.minLen {
-		return 0, 0
-	}
-	if p := m.packed; p != nil {
-		var state, seen uint64
-		for i := 0; i < len(text); i++ {
-			state = (state<<1 | p.starts) & p.accept[text[i]]
-			seen |= state
-		}
-		return p.outputs(seen)
-	}
-	var state uint16
-	for i := 0; i < len(text); i++ {
-		var a, b uint64
-		state, a, b = m.Step(state, text[i])
-		lo |= a
-		hi |= b
-	}
-	return
-}
