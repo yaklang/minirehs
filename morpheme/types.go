@@ -189,11 +189,11 @@ type Config struct {
 	StopAfterRetained bool   // Switch to overflow-only checking once effective lane exceeds MaxRetainedAtoms
 }
 
-func (c Config) grammarEnabled(mask uint32) bool {
+func (c *Config) grammarEnabled(mask uint32) bool {
 	return c.ActiveGrammars == 0 || c.ActiveGrammars&mask != 0
 }
 
-func (c Config) astEnabled(sub uint32) bool {
+func (c *Config) astEnabled(sub uint32) bool {
 	if c.ActiveGrammars == 0 || c.ActiveGrammars&GrammarASTAll == 0 {
 		return true
 	}

@@ -970,38 +970,17 @@ func (w *Workspace) reduceShiftReduceB(laneIdx int, bnd *BoundaryEvidence, atom 
 			}
 			// Collapse older loose operand so stack depth never grows linearly on long prose!
 			dst := &sr.stack[sr.depth-1]
-			*dst = exprStackNode{
-				itemKind: stkOperand,
-				atomKind: atom.Kind,
-				before:   bnd.EffectiveKindMask(),
-				roles:    atom.Roles,
-				rawStart: atom.RawStart,
-				rawEnd:   atom.RawEnd,
-				fieldID:  atom.FieldID,
-				scopeID:  atom.ScopeID,
-				lowConf:  lowConf,
-				decoded:  decoded,
-				inFence:  inFence,
-			}
+			dst.resetTerminal(stkOperand, atom, bnd, lowConf, decoded, inFence)
 			ln.lexer.fillOperand(&dst.val, atom)
 			return
 		}
-
-		node := exprStackNode{
-			itemKind: stkOperand,
-			atomKind: atom.Kind,
-			before:   bnd.EffectiveKindMask(),
-			roles:    atom.Roles,
-			rawStart: atom.RawStart,
-			rawEnd:   atom.RawEnd,
-			fieldID:  atom.FieldID,
-			scopeID:  atom.ScopeID,
-			lowConf:  lowConf,
-			decoded:  decoded,
-			inFence:  inFence,
+		node := sr.terminalSlot()
+		if node == nil {
+			node = &exprStackNode{}
 		}
+		node.resetTerminal(stkOperand, atom, bnd, lowConf, decoded, inFence)
 		ln.lexer.fillOperand(&node.val, atom)
-		w.pushStackNode(laneIdx, &node)
+		w.pushStackNode(laneIdx, node)
 		return
 	}
 
@@ -1039,22 +1018,13 @@ func (w *Workspace) reduceShiftReduceB(laneIdx int, bnd *BoundaryEvidence, atom 
 			edge = ln.qualifiedEdge(*atom, *bnd, sr.stack[0])
 		}
 
-		w.pushStackNode(laneIdx, &exprStackNode{
-			itemKind: stkOperator,
-			atomKind: atom.Kind,
-			before:   bnd.EffectiveKindMask(),
-			op:       atom.Op,
-			edge:     edge,
-			prec:     prec,
-			roles:    atom.Roles,
-			rawStart: atom.RawStart,
-			rawEnd:   atom.RawEnd,
-			fieldID:  atom.FieldID,
-			scopeID:  atom.ScopeID,
-			lowConf:  lowConf,
-			decoded:  decoded,
-			inFence:  inFence,
-		})
+		node := sr.terminalSlot()
+		if node == nil {
+			node = &exprStackNode{}
+		}
+		node.resetTerminal(stkOperator, atom, bnd, lowConf, decoded, inFence)
+		node.op, node.edge, node.prec = atom.Op, edge, prec
+		w.pushStackNode(laneIdx, node)
 	}
 }
 
@@ -1093,6 +1063,27 @@ func (w *Workspace) topIsNumericOrExpr(sr *shiftReduceState) bool {
 	return top.itemKind == stkOperand && (top.val.Kind == absNumber || top.compKind != CompNone || top.roles&RoleIdentifier != 0)
 }
 
+// Reused slots may contain a reduced value, binding or delimiter from
+// an earlier field. Clear the destination before filling the shared span.
+func (n *exprStackNode) resetTerminal(kind stackItemKind, a *Atom, b *BoundaryEvidence, lowConf, decoded, inFence bool) {
+	*n = exprStackNode{}
+	n.itemKind, n.atomKind, n.roles = kind, a.Kind, a.Roles
+	n.before = b.EffectiveKindMask()
+	n.rawStart, n.rawEnd = a.RawStart, a.RawEnd
+	n.fieldID, n.scopeID = a.FieldID, a.ScopeID
+	n.lowConf, n.decoded, n.inFence = lowConf, decoded, inFence
+}
+
+// Stage new terminals above the live stack. At physical capacity the
+// caller uses a local node because prepareShift may still make room
+// before the configured depth budget is checked.
+func (s *shiftReduceState) terminalSlot() *exprStackNode {
+	if int(s.depth) == len(s.stack) {
+		return nil
+	}
+	return &s.stack[s.depth]
+}
+
 func (w *Workspace) pushStackNode(laneIdx int, node *exprStackNode) {
 	ln := &w.lanes[laneIdx]
 	sr := &ln.sr
@@ -1109,7 +1100,11 @@ func (w *Workspace) pushStackNode(laneIdx int, node *exprStackNode) {
 		copy(sr.stack[:maxD-1], sr.stack[1:maxD])
 		sr.depth = uint8(maxD - 1)
 	}
-	sr.stack[sr.depth] = *node
+	// Compaction or overflow can move the destination below a staged
+	// terminal. Other producers still supply independent nodes.
+	if dst := &sr.stack[sr.depth]; dst != node {
+		*dst = *node
+	}
 	sr.depth++
 	if sr.depth > w.Ledger.PeakStackDepth {
 		w.Ledger.PeakStackDepth = sr.depth
