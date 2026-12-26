@@ -496,14 +496,6 @@ func (p *Program) initC99Fast() {
 			etPtr, C.uint32_t(len(cEffTab)),
 			efPtr, C.uint32_t(len(cEffs)),
 		) == 0 {
-			if len(dfa.eofStart) > 0 && len(dfa.eofEnd) == len(dfa.eofStart) {
-				_ = C.ragel_c_prog_set_prod_eof(
-					cp, 1, C.uint32_t(dfa.id),
-					(*C.uint32_t)(unsafe.Pointer(&dfa.eofStart[0])),
-					(*C.uint32_t)(unsafe.Pointer(&dfa.eofEnd[0])),
-					C.uint32_t(len(dfa.eofStart)),
-				)
-			}
 			pureDFAMask |= uint64(1) << dfa.id
 		}
 	}
@@ -1097,17 +1089,6 @@ func (p *Program) initC99Fast() {
 			ok = false
 			break
 		}
-		if len(pr.eofStart) > 0 && len(pr.eofEnd) == len(pr.eofStart) {
-			if C.ragel_c_prog_set_prod_eof(
-				cp, 0, C.uint32_t(pi),
-				(*C.uint32_t)(unsafe.Pointer(&pr.eofStart[0])),
-				(*C.uint32_t)(unsafe.Pointer(&pr.eofEnd[0])),
-				C.uint32_t(len(pr.eofStart)),
-			) != 0 {
-				ok = false
-				break
-			}
-		}
 	}
 
 	if ok && p.morphProg != nil {
@@ -1160,45 +1141,9 @@ func (p *Program) initC99Fast() {
 		return
 	}
 
-	var eofProdMask uint64
-	for pi := range p.prodDFAs {
-		if p.prodDFAs[pi].hasEOF {
-			eofProdMask |= uint64(1) << pi
-		}
-	}
-	C.ragel_c_prog_set_zerosig_config(
-		cp,
-		nil,
-		C.uint64_t(p.standaloneAutoMask),
-		C.uint64_t(eofProdMask),
-		C.uint64_t(p.standaloneAutoMask&p.standaloneEOFMask),
-	)
 	C.ragel_c_prog_finalize(cp)
 	p.cProg = unsafe.Pointer(cp)
 	runtime.SetFinalizer(p, (*Program).freeC99Fast)
-}
-
-func (p *Program) setC99ZeroSignalRejectFlags(reject *[FlagWords]uint64) {
-	if !p.hasC99Fast() {
-		return
-	}
-	var eofProdMask uint64
-	for pi := range p.prodDFAs {
-		if p.prodDFAs[pi].hasEOF {
-			eofProdMask |= uint64(1) << pi
-		}
-	}
-	var rejPtr *C.uint64_t
-	if reject != nil {
-		rejPtr = (*C.uint64_t)(unsafe.Pointer(&reject[0]))
-	}
-	C.ragel_c_prog_set_zerosig_config(
-		(*C.ragel_c_prog)(p.cProg),
-		rejPtr,
-		C.uint64_t(p.standaloneAutoMask),
-		C.uint64_t(eofProdMask),
-		C.uint64_t(p.standaloneAutoMask&p.standaloneEOFMask),
-	)
 }
 
 func (p *Program) freeC99Fast() {
@@ -2077,7 +2022,6 @@ func callScanRawFastChunked(
 func (p *Program) runC99RawFast(data []byte, i int, opts *StreamOptions, sc *Scratch, lv *scanLoopVars) int {
 	sc.cgo.raw.can_fuse_dec = 0
 	sc.cgo.raw.dec_fused = 0
-	sc.cgo.raw.try_zerosig = 0
 	preProdMask := p.marshalC99RawIn(sc, i, opts, lv, false)
 	var rolePtr *C.uint8_t
 	if opts.RoleLUT != nil {
@@ -2537,129 +2481,4 @@ func (p *Program) ensureMorphemeC99(sc *Scratch, raw []byte) {
 		C.uint32_t(sc.Stats.HexUniEsc),
 	)
 	sc.morphemeDirty = true
-}
-
-func (p *Program) armC99ZeroSigLane(sc *Scratch, opts *StreamOptions, mode regionMode) {
-	cgo := &sc.cgo.raw
-	cgo.try_zerosig = 0
-	cgo.zs.certified = 0
-	if !opts.EnableZeroSignalFast || (mode&regionTryZeroSignal) == 0 ||
-		sc.rawTrack.lexer.limit != 0 || sc.rawTrack.layout.limit != 0 || sc.content.enabled != 0 ||
-		opts.ContentMinBytes > 0 || opts.CollectRawLayout || opts.CollectDecodedLayout {
-		return
-	}
-	if (p.subAutoStartMask&^opts.SkipSubMachines&^p.subEOFOnlyMask) != 0 ||
-		(p.standaloneAutoMask&^p.cPureDFAMask) != 0 {
-		return
-	}
-	// The native program is immutable during scans. Keep a message-specific
-	// mask in the lane, without passing any Go pointer into native storage.
-	cgo.use_local_reject = 0
-	if mask := opts.ZeroSignalRejectFlags; mask != nil && mask != p.zeroSignalReject {
-		cgo.use_local_reject = 1
-		for i, word := range mask {
-			cgo.local_reject_flags[i] = C.uint64_t(word)
-		}
-	}
-	cgo.try_zerosig = 1
-	cgo.zerosig_dec_mode = C.uint8_t(mode & regionDecodeModeMask)
-}
-
-func (p *Program) tryUnmarshalC99ZeroSig(sc *Scratch, initCtx ContextFlag, opts *StreamOptions) bool {
-	cgo := &sc.cgo.raw
-	if cgo.zs.certified == 0 {
-		return false
-	}
-	it := &cgo.zs
-	cgo.zs.certified = 0
-	cgo.can_fuse_dec = 0
-	cgo.dec_fused = 0
-	n := int(it.len)
-
-	if dirtyRaw := uint32(it.dirty_raw_flags); dirtyRaw != 0 {
-		sc.rawTrack.dirtyFlagWords = dirtyRaw
-	}
-
-	st := &sc.Stats
-	st.ZeroSignalCertified = true
-	st.BehaviorWitness = 0
-	sc.witnessReady = false
-	m0, m1 := uint64(it.raw_byte_mask[0]), uint64(it.raw_byte_mask[1])
-	st.RawByteMask = [4]uint64{m0, m1, 0, 0}
-	st.Freq['%'] = uint16(it.pct_count)
-	sc.statsDirtyMorph = true
-
-	digits := int(it.raw_digits)
-	uppers := int(it.raw_uppers)
-	lowers := int(it.raw_lowers)
-	alphas := uppers + lowers
-	spaces := int(it.raw_spaces)
-	qs := int(it.raw_quotes_single)
-	qd := int(it.raw_quotes_double)
-
-	st.Digits = digits
-	st.Uppers = uppers
-	st.Lowers = lowers
-	st.Alphas = alphas
-	st.Spaces = spaces
-	st.Slashes = int(it.raw_slashes)
-	st.QuotesSingle = qs
-	st.QuotesDouble = qd
-	st.Symbols = n - (alphas + digits + spaces)
-	st.DistinctSyms = bits.OnesCount64(m0&histSymbols[0]) + bits.OnesCount64(m1&histSymbols[1])
-	st.RawMaxBracketNest = int(it.raw_max_nest)
-	st.RawBracketImb = int(it.raw_bracket_imb)
-	st.LexUnclosedQuote = (qs&1) == 1 || (qd&1) == 1
-	st.LexBracketImb = st.RawBracketImb
-	st.RawTrim = makeFastTrimStats(
-		n, int(it.rt_first_non_ws), int(it.rt_last_non_ws), int(it.rt_trim_spaces),
-		byte(it.rt_first_byte), byte(it.rt_last_byte),
-	)
-
-	if it.has_decoded != 0 {
-		sc.decTrack.ensure(p)
-		sc.decTrack.trackKind = TrackDecoded
-		sc.decTrack.reset(p.numChains, p.totalStepSlots, initCtx, p, opts.SkipSubMachines)
-		sc.decTrack.positions.reset(opts.CollectChainPositions)
-		dirtyDec := uint32(it.dirty_dec_flags)
-		sc.decTrackClean = dirtyDec == 0
-		sc.decTrackProg = p
-		if dirtyDec != 0 {
-			for m := dirtyDec; m != 0; m &= m - 1 {
-				w := bits.TrailingZeros32(m)
-				val := uint64(it.dec_flags[w])
-				sc.decTrack.flags[w] = val
-				sc.decTrack.unfFlags[w] = val
-			}
-			sc.decTrack.dirtyFlagWords = dirtyDec
-		}
-		normLen := int(it.norm_len)
-		normDigits := int(it.norm_digits)
-		normAlphas := int(it.norm_alphas)
-		normSpaces := int(it.norm_spaces)
-		st.HasDecoded = true
-		st.SingleLayerURL = true
-		st.QueryPlusDecoded = it.query_plus_decoded != 0
-		st.URLDecodedUpper = it.url_decoded_upper != 0
-		st.NestedLayers = 1
-		st.NormLen = normLen
-		st.URLEncBytes = 3 * int(it.pct_count)
-		st.NormDigits = normDigits
-		st.NormAlphas = normAlphas
-		st.NormSlashes = int(it.norm_slashes)
-		st.NormSpaces = normSpaces
-		st.NormBlanks = normSpaces
-		st.NormSymbols = normLen - (normAlphas + normDigits + normSpaces)
-		st.NormValidUTF8 = true
-		st.NormByteMask = [4]uint64{uint64(it.norm_byte_mask[0]), uint64(it.norm_byte_mask[1]), 0, 0}
-		st.NormTrim = makeFastTrimStats(
-			normLen, int(it.nt_first_non_ws), int(it.nt_last_non_ws), int(it.nt_trim_spaces),
-			byte(it.nt_first_byte), byte(it.nt_last_byte),
-		)
-		sc.statsDirtyNorm = true
-	}
-	if !opts.SkipLegacyMaterialize {
-		p.materializeLegacyOutputs(sc)
-	}
-	return true
 }

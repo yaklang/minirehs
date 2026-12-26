@@ -1274,13 +1274,15 @@ type StreamOptions struct {
 	// MinC99Bytes optionally raises the minimum input / arena byte floor required
 	// before crossing CGO into the C99 kernel (0 uses package default).
 	MinC99Bytes int
-	// EnableZeroSignalFast enables Stage-0 C99/Go inline zero-signal pre-scanning
-	// inside RegionScanner / ScanStreamBatch for bounded printable ASCII regions
+	// EnableZeroSignalFast requests inline certification on the ZeroSignal
+	// variants of RegionScanner.Push. Batch execution uses the same contract.
+	// Candidates are bounded printable ASCII regions
 	// (raw or single-layer URL-encoded) that produce zero reject flags, zero slots,
 	// zero chains, zero registers, and zero Base64 extractions.
-	// When certified, Scratch.Stats.ZeroSignalCertified is set to true and heavy
-	// dual-track histogram/role/entropy/Sketch12 synthesis is bypassed unless
-	// RegionScanner.MaterializeCurrent is called.
+	// Both backends use the ordinary stream once. For a certified lane,
+	// ZeroSignalCertified is true and full histogram, role, entropy and
+	// Sketch12 synthesis is deferred until RegionScanner.MaterializeCurrent.
+	// A failed certification supplies the complete result of that same scan.
 	EnableZeroSignalFast bool
 	// ZeroSignalRejectFlags adds to the program's disqualifying FlagID bits
 	// for this message. Begin copies this mask. A match requires a full scan.
@@ -1418,8 +1420,8 @@ type StreamStats struct {
 	RawByteMask  [4]uint64
 	NormByteMask [4]uint64
 
-	// ZeroSignalCertified is true when Stage-0 EnableZeroSignalFast certified
-	// zero threat track effects and bypassed full histogram/role/entropy/Sketch12 synthesis.
+	// ZeroSignalCertified identifies a region certified by EnableZeroSignalFast
+	// with full histogram, role, entropy and Sketch12 synthesis still deferred.
 	ZeroSignalCertified bool
 	// BehaviorWitness is lazy. Call Scratch.EnsureBehaviorWitness with the
 	// current raw region before reading it. A zero value before that call

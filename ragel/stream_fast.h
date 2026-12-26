@@ -227,14 +227,11 @@ typedef struct {
     uint32_t trans_len;
     uint32_t eff_table_len;
     uint32_t effects_len;
-    uint32_t eof_len;
     uint32_t *trans;
     uint16_t *trans2;
     uint8_t  *pair_index; // Optional remap at the end of trans2.
     ragel_c_dfa_trans_eff *eff_table;
     ragel_c_dfa_eff *effects;
-    uint32_t *eof_start;
-    uint32_t *eof_end;
 } ragel_c_prod;
 
 typedef struct {
@@ -362,30 +359,8 @@ typedef struct {
     uint16_t *ac_hot2;                // [ac_num_states * ac_pair_cols] for small machines
     uint8_t  raw_b64_nibble[16];
     uint64_t soi_possible[256]; // SOI + SOLStrict follow sets for offsets 1 and 2
-    uint8_t  has_zerosig_reject;
-    uint64_t zerosig_reject_flags[RAGEL_FLAG_WORDS];
-    uint64_t auto_dfa_mask;
-    uint64_t eof_prod_mask;
-    uint64_t eof_dfa_mask;
     ragel_c_morph_prog morph_prog;
 } ragel_c_prog;
-
-void ragel_c_prog_set_zerosig_config(
-    ragel_c_prog *p,
-    const uint64_t *reject_flags,
-    uint64_t auto_dfa_mask,
-    uint64_t eof_prod_mask,
-    uint64_t eof_dfa_mask
-);
-
-int ragel_c_prog_set_prod_eof(
-    ragel_c_prog *p,
-    uint8_t is_standalone,
-    uint32_t idx,
-    const uint32_t *eof_start,
-    const uint32_t *eof_end,
-    uint32_t eof_len
-);
 
 int ragel_c_prog_set_morpheme_prog(
     ragel_c_prog *p,
@@ -847,54 +822,6 @@ typedef union {
     uint32_t raw_keys[RAGEL_RAW_SKETCH_KEYS];
 } ragel_c_events;
 
-typedef struct {
-    int32_t  len;
-    uint8_t  dec_mode;
-    uint8_t  enable_dec;
-    uint8_t  enable_b64;
-    uint8_t  certified;
-
-    uint32_t dirty_raw_flags;
-    uint32_t dirty_dec_flags;
-    uint64_t raw_flags[RAGEL_FLAG_WORDS];
-    uint64_t dec_flags[RAGEL_FLAG_WORDS];
-
-    uint64_t raw_byte_mask[2];
-    uint64_t norm_byte_mask[2];
-
-    int32_t  raw_digits;
-    int32_t  raw_uppers;
-    int32_t  raw_lowers;
-    int32_t  raw_slashes;
-    int32_t  raw_spaces;
-    int32_t  raw_quotes_single;
-    int32_t  raw_quotes_double;
-    int32_t  raw_max_nest;
-    int32_t  raw_bracket_imb;
-    uint16_t pct_count;
-    uint8_t  has_decoded;
-    uint8_t  query_plus_decoded;
-    uint8_t  url_decoded_upper;
-    uint8_t  rt_first_byte;
-    uint8_t  rt_last_byte;
-    uint8_t  nt_first_byte;
-    uint8_t  nt_last_byte;
-    uint8_t  pad[3];
-
-    int32_t  rt_first_non_ws;
-    int32_t  rt_last_non_ws;
-    int32_t  rt_trim_spaces;
-
-    int32_t  norm_len;
-    int32_t  norm_digits;
-    int32_t  norm_alphas;
-    int32_t  norm_slashes;
-    int32_t  norm_spaces;
-    int32_t  nt_first_non_ws;
-    int32_t  nt_last_non_ws;
-    int32_t  nt_trim_spaces;
-} ragel_c_zerosig_item;
-
 // Per-Scratch CGO state (ptrdata == 0)
 typedef struct {
     ragel_c_scan_state       st;
@@ -917,11 +844,6 @@ typedef struct {
     uint8_t  can_fuse_dec;
     uint8_t  dec_fused;
     uint8_t  syntax_yield;
-    uint8_t  try_zerosig;
-    uint8_t  zerosig_dec_mode;
-    uint8_t  use_local_reject;
-    ragel_c_zerosig_item zs;
-    uint64_t local_reject_flags[RAGEL_FLAG_WORDS];
     uint8_t field_bytes[RAGEL_FIELD_BATCH];
 } ragel_c_cgo_scratch;
 

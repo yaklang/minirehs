@@ -41,8 +41,8 @@ func (p *Program) DecisionFlags(flags [FlagWords]uint64) [FlagWords]uint64 {
 }
 
 // LiteralFacts reads one finished track. A false second result means that
-// there was no fact bank or this track was unavailable. A lightweight
-// pre-scan has no complete facts until the full stream is materialized.
+// there was no fact bank or this track was unavailable. A certified
+// lane exposes the complete fact bank after MaterializeCurrent.
 func (sc *Scratch) LiteralFacts(kind TrackKind) (uint64, bool) {
 	if sc == nil || kind > TrackBase64 || sc.Stats.ZeroSignalCertified {
 		return 0, false

@@ -48,7 +48,6 @@ type RegionScanner struct {
 	stats           RegionStats
 	pending         int
 	decoding        regionModes
-	curMode         regionMode
 	nextSyntax      regionMode
 	syntaxDirtyMask uint64
 	data            [8][]byte
@@ -70,7 +69,7 @@ func (s *RegionScanner) ensureExecWS() *arenaExecWorkspace {
 }
 
 // Eight bits per input in an eight-region submission (low two bits: decoding
-// mode; bit two: suppress per-region morpheme scan; bit three: Stage-0 zero-sig;
+// mode; bit two: suppress per-region morpheme scan; bit three: zero-signal certification;
 // bit four: per-slot syntax observer needed). Resolve the mode before
 // compacting nonempty lanes or borrowing another lane's scratch.
 type regionModes uint64
@@ -83,7 +82,7 @@ const (
 
 	regionDecodeModeMask regionMode = 3
 	regionNoMorpheme     regionMode = 1 << 2
-	regionTryZeroSignal  regionMode = 1 << 3
+	regionCertifyZero    regionMode = 1 << 3
 	regionNeedSyntax     regionMode = 1 << 4
 )
 
@@ -150,17 +149,20 @@ func (s *RegionScanner) EnableArena() bool {
 	return true
 }
 
-// MaterializeCurrent upgrades a Stage-0 ZeroSignalCertified scratch lane into a
-// full multi-track ScanStream result during a RegionVisitor callback, preserving
-// the current region's decoding mode and StreamOptions without altering stats.
-func (s *RegionScanner) MaterializeCurrent(data []byte, sc *Scratch) error {
+// MaterializeCurrent upgrades a certified lane during its RegionVisitor
+// callback. The scan already committed the current region's tracks, spans,
+// decoding mode and effects. Publish the deferred statistics from those
+// facts without replaying the input or changing RegionStats. Repeated
+// calls on the same completed lane are harmless.
+func (s *RegionScanner) MaterializeCurrent(_ []byte, sc *Scratch) error {
 	if s == nil || s.program == nil || sc == nil || !sc.Stats.ZeroSignalCertified {
 		return nil
 	}
-	fullOpts := s.opts
-	fullOpts.EnableZeroSignalFast = false
-	_, err := s.program.scanStream(data, s.ctx, fullOpts, sc, s.curMode)
-	return err
+	if sc.zero == nil || sc.rawTrack.prog != s.program {
+		return errRegionState
+	}
+	sc.publishZeroSignal()
+	return nil
 }
 
 // Push submits a complete region with a caller-defined identifier. Keep data
@@ -172,9 +174,9 @@ func (s *RegionScanner) Push(index int, data []byte) (bool, error) {
 	return s.push(index, data, regionAuto)
 }
 
-// PushZeroSignal is Push with Stage-0 ZeroSignalCertified pre-scan enabled on this region.
+// PushZeroSignal is Push with inline zero-signal certification enabled on this region.
 func (s *RegionScanner) PushZeroSignal(index int, data []byte) (bool, error) {
-	return s.push(index, data, regionAuto|regionTryZeroSignal)
+	return s.push(index, data, regionAuto|regionCertifyZero)
 }
 
 // PushNoMorpheme is Push with per-region MorphemeSummary tokenization suppressed
@@ -183,9 +185,9 @@ func (s *RegionScanner) PushNoMorpheme(index int, data []byte) (bool, error) {
 	return s.push(index, data, regionAuto|regionNoMorpheme)
 }
 
-// PushNoMorphemeZeroSignal combines PushNoMorpheme with Stage-0 ZeroSignalCertified pre-scan.
+// PushNoMorphemeZeroSignal combines PushNoMorpheme with inline zero-signal certification.
 func (s *RegionScanner) PushNoMorphemeZeroSignal(index int, data []byte) (bool, error) {
-	return s.push(index, data, regionAuto|regionNoMorpheme|regionTryZeroSignal)
+	return s.push(index, data, regionAuto|regionNoMorpheme|regionCertifyZero)
 }
 
 // PushLiteralPlus is Push for a region whose '+' characters are data.
@@ -196,9 +198,9 @@ func (s *RegionScanner) PushLiteralPlus(index int, data []byte) (bool, error) {
 	return s.push(index, data, regionLiteralPlus)
 }
 
-// PushLiteralPlusZeroSignal combines PushLiteralPlus with Stage-0 ZeroSignalCertified pre-scan.
+// PushLiteralPlusZeroSignal combines PushLiteralPlus with inline zero-signal certification.
 func (s *RegionScanner) PushLiteralPlusZeroSignal(index int, data []byte) (bool, error) {
-	return s.push(index, data, regionLiteralPlus|regionTryZeroSignal)
+	return s.push(index, data, regionLiteralPlus|regionCertifyZero)
 }
 
 // PushLiteralPlusNoMorpheme is PushLiteralPlus with per-region MorphemeSummary
@@ -207,14 +209,14 @@ func (s *RegionScanner) PushLiteralPlusNoMorpheme(index int, data []byte) (bool,
 	return s.push(index, data, regionLiteralPlus|regionNoMorpheme)
 }
 
-// PushLiteralPlusNoMorphemeZeroSignal combines PushLiteralPlusNoMorpheme with Stage-0 ZeroSignalCertified pre-scan.
+// PushLiteralPlusNoMorphemeZeroSignal combines PushLiteralPlusNoMorpheme with inline zero-signal certification.
 func (s *RegionScanner) PushLiteralPlusNoMorphemeZeroSignal(index int, data []byte) (bool, error) {
-	return s.push(index, data, regionLiteralPlus|regionNoMorpheme|regionTryZeroSignal)
+	return s.push(index, data, regionLiteralPlus|regionNoMorpheme|regionCertifyZero)
 }
 
-// PushJSONStringZeroSignal combines PushJSONString with Stage-0 ZeroSignalCertified pre-scan.
+// PushJSONStringZeroSignal combines PushJSONString with inline zero-signal certification.
 func (s *RegionScanner) PushJSONStringZeroSignal(index int, data []byte) (bool, error) {
-	return s.push(index, data, regionJSONString|regionTryZeroSignal)
+	return s.push(index, data, regionJSONString|regionCertifyZero)
 }
 
 // PushJSONString submits the original contents of a framed JSON string,
@@ -332,10 +334,8 @@ func (s *RegionScanner) Flush() error {
 		return err
 	}
 	s.stats.Batches++
-	modes := s.decoding
 	for i := 0; i < n; i++ {
 		sc := lanes[i]
-		s.curMode = modes.at(i)
 		s.visit(s.ids[i], s.data[i], sc)
 		// The last streaming action may otherwise pin the entire message.
 		sc.actx.raw, sc.actx.trackBuf = nil, nil
@@ -410,7 +410,6 @@ func (s *RegionScanner) flushArena() error {
 	s.stats.Batches += (n + len(s.data) - 1) / len(s.data)
 	for i := 0; i < n; i++ {
 		sc := lanes[i]
-		s.curMode = a.modes[i]
 		s.visit(a.ids[i], a.data[i], sc)
 		sc.actx.raw, sc.actx.trackBuf = nil, nil
 		s.stats.Scanned++

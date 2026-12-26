@@ -79,6 +79,7 @@ type Scratch struct {
 	morphemeDirty        bool
 	regionLaneIndex      uint8 // Physical index within the owning RegionScanner.
 	witnessReady         bool
+	zero                 *zeroSignalState // allocated only for explicit region certification
 	bitmapNorm           bool
 	legacyInitDone       bool
 	legacyChainsDirty    bool

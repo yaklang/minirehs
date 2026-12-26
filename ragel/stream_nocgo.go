@@ -48,11 +48,3 @@ func (p *Program) runC99TracksBatchFast(_ []*Scratch, _ []scanLoopVars, _ []c99T
 func (p *Program) rawPrefix(data []byte, sc *Scratch, lv *scanLoopVars) int { return 0 }
 
 func (p *Program) ensureMorphemeC99(_ *Scratch, _ []byte) {}
-
-func (p *Program) setC99ZeroSignalRejectFlags(_ *[FlagWords]uint64) {}
-
-func (p *Program) armC99ZeroSigLane(_ *Scratch, _ *StreamOptions, _ regionMode) {}
-
-func (p *Program) tryUnmarshalC99ZeroSig(_ *Scratch, _ ContextFlag, _ *StreamOptions) bool {
-	return false
-}
