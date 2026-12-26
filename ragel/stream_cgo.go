@@ -1912,9 +1912,7 @@ func (p *Program) prepareFusedDecC99(sc *Scratch, initCtx ContextFlag, opts *Str
 	cgo := &sc.cgo.raw
 	cgo.can_fuse_dec = 0
 	cgo.dec_fused = 0
-	if !opts.EnableInlineDecode || opts.CollectDecodedLayout ||
-		sc.Stats.BytesTotal > len(sc.normBuf) ||
-		(sc.Stats.BytesTotal > 4096 && sc.rawTrack.lexer.limit != 0) {
+	if !opts.EnableInlineDecode || opts.CollectDecodedLayout || sc.Stats.BytesTotal > 4096 {
 		return
 	}
 	if (p.subAutoStartMask &^ opts.SkipSubMachines &^ p.subEOFOnlyMask) != 0 {
