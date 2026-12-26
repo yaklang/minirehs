@@ -79,12 +79,20 @@ type JSONStringReader struct {
 }
 
 type jsonStringState struct {
-	plan                   *JSONStringPlan
+	plan *JSONStringPlan
+	jsonStringProgress
+	dest     []byte
+	spelling *JSONSpelling
+}
+
+// Keep continuation facts separate from caller-owned destinations.
+// The container can then use its inline buffers without storing pointers
+// back into itself between calls.
+type jsonStringProgress struct {
+	key                    jsonKeyProjection
 	facts                  JSONString
-	dest                   []byte
 	state, starts, history uint64
 	quotePrefix            bool
-	spelling               *JSONSpelling
 	alias                  uint64
 	changed                bool
 }
@@ -118,6 +126,13 @@ func (r *JSONStringReader) Status() GrammarStatus {
 
 func (s *jsonStringState) output(c byte) {
 	i := s.facts.Bytes
+	if s.key.recover && s.key.changed && i >= len(s.dest) {
+		s.facts.Status |= Overflow
+		return
+	}
+	if s.key.hashing {
+		s.key.fold(c)
+	}
 	if s.dest != nil {
 		if i < len(s.dest) {
 			s.dest[i] = c
@@ -140,6 +155,9 @@ func (s *jsonStringState) output(c byte) {
 
 func (s *jsonStringState) simple(code byte) {
 	s.facts.Simple = true
+	if code != '"' {
+		s.key.otherEscape = true
+	}
 	if code == '"' && s.quotePrefix {
 		s.facts.BeforeQuote = true
 	}
@@ -191,13 +209,25 @@ func (r *JSONStringReader) Next(b []byte, final bool, out *JSONString) (used int
 }
 
 func (r *JSONStringReader) consume(b []byte, final bool) int {
+	return r.consumeField(b, final, nil, nil)
+}
+
+// When the field requests JSON, one decoder delivers both the token
+// facts and the derived grammar lane. Other transports remain independent.
+func (r *JSONStringReader) consumeField(b []byte, final bool, field *GrammarStream, path *uint64) int {
 	i, base := 0, r.facts.End
 	t := jsonSink{text: &r.jsonStringState}
+	if field != nil && field.field.Derived.View == JSONView {
+		t.stream = field
+	}
 	for ; i < len(b); i++ {
 		c := b[i]
 		if c == '"' && r.decoder.n != 1 {
 			r.facts.Closed = true
 			break
+		}
+		if r.decoder.n == 1 && r.facts.Bytes < len(r.dest) {
+			r.key.changed = true
 		}
 		if c == '\\' && r.decoder.n != 1 {
 			r.facts.Escaped = true
@@ -214,6 +244,15 @@ func (r *JSONStringReader) consume(b []byte, final bool) int {
 					r.facts.Wide = true
 				}
 			}
+		}
+		if path != nil {
+			*path = (*path ^ uint64(c)) * jsonFNVPrime
+		}
+		if t.stream != nil {
+			field.field.RawEnd++
+			field.raw.consume(field, &field.field.Raw, c, base+i, base+i+1)
+		} else if field != nil {
+			field.acceptByte(c)
 		}
 		r.decoder.step(t, c, base+i)
 	}

@@ -1,0 +1,258 @@
+package ragel
+
+// startString selects just one projection. A key's spelling is computed
+// while the quote is open, but its member role commits only at a colon.
+func (r *JSONContainerReader) startString(phase jsonPhase) {
+	r.phase, r.plainUTF, r.pendingUTF = phase, 0, 0
+	spec := &r.p.spec
+	r.key = r.state.WantsKey() || phase == jsonBare
+	// In a damaged object an omitted comma can still be followed by a
+	// complete member. Prepare its spelling before seeing the colon,
+	// without granting it a valid transition or exporting its role.
+	if spec.Records != JSONQuotedRecord && r.state.AfterValue() && r.event.Scope >= 0 && !r.event.Array {
+		r.key = true
+	}
+	p, size, role := spec.Strings, spec.MaxStringBytes, r.p.components.String
+	if r.key {
+		p, size, role = spec.Keys, spec.MaxKeyBytes, r.p.components.Key
+		r.memberHash = r.event.Path ^ jsonFNVOffset
+	}
+	r.beginField(role, r.pos)
+	r.copied = size != 0
+	r.capacity = min(size, spec.Limits.DerivedBytes-r.summary.DerivedBytes)
+	r.str = JSONStringReader{}
+	r.str.plan = p
+	if r.key {
+		r.str.key.recover = spec.RecoverKeys
+		r.str.key.hashing = spec.FoldedKeySeed != 0
+		r.str.key.hash = spec.FoldedKeySeed
+	}
+	r.str.facts.Start, r.str.facts.End = r.pos, r.pos
+	if n := p.names; n != nil {
+		r.str.starts = n.starts | n.anchored
+	}
+	r.spelling = JSONSpelling{}
+}
+
+func (r *JSONContainerReader) continueString(b []byte, final bool) bool {
+	if r.phase != jsonDecide {
+		used := r.stringBytes(b, final)
+		r.pos += used
+		if !r.str.done {
+			return false
+		}
+		f := &r.str.facts
+		if r.copied {
+			r.summary.DerivedBytes += min(f.Bytes, r.capacity)
+		}
+		if !r.key && r.p.spec.BoundariesOnly {
+			f.Tags = 0
+		}
+		if !f.Closed {
+			r.broken(Invalid)
+		}
+		if f.Status&Invalid != 0 && !r.p.spec.Loose {
+			r.invalid()
+		}
+		r.event.Status |= f.Status
+		if r.spelling.Overflow {
+			r.event.Status |= Overflow
+		}
+		r.event.End = r.pos
+		if r.p.spec.Records == JSONQuotedRecord {
+			return r.commitString(r.key)
+		}
+		r.phase = jsonDecide
+		b = b[used:]
+	}
+	// Consume whitespace once. A physical newline can also be the
+	// separator after a top-level string in a line-oriented stream.
+	i := 0
+	for i < len(b) && jsonSpace(b[i]) {
+		if b[i] == '\r' || b[i] == '\n' {
+			r.newline = true
+		}
+		i++
+	}
+	r.pos += i
+	if i == len(b) && !final {
+		return false
+	}
+	return r.commitString(i < len(b) && b[i] == ':')
+}
+
+func (r *JSONContainerReader) commitString(key bool) bool {
+	expected := r.state.WantsKey()
+	ok := true
+	if key {
+		r.event.Kind = JSONKey
+		ok = r.state.Key()
+		r.member = JSONSpan{r.str.facts.Start, r.str.facts.End}
+	} else {
+		r.event.Kind = JSONStringValue
+		ok = r.state.Value('v')
+		r.member, r.expect = JSONSpan{}, false
+	}
+	if r.delimiters.active {
+		r.delimiters.text(&r.event, expected, ok, r.str.facts.Closed)
+	}
+	if !ok && !r.p.spec.Loose {
+		r.invalid()
+	}
+	r.endField(key && r.key && ok)
+	return true
+}
+
+func (r *JSONContainerReader) stringBytes(b []byte, final bool) int {
+	s := &r.str
+	var dst []byte
+	if r.copied {
+		dst = r.buf[:r.capacity]
+	}
+	var path *uint64
+	if r.key && r.p.spec.Paths {
+		path = &r.memberHash
+	}
+	var v *JSONSpelling
+	if s.plan.mapping != nil {
+		v = &r.spelling
+	}
+	if r.phase == jsonStringBody && final && r.pos == s.facts.Start && r.lex == nil &&
+		!r.key {
+		// The fast contiguous reader carries its ASCII prefix state into
+		// the very same decoder. No search for the end precedes this call.
+		start := r.pos
+		s.plan.read(b, dst, !r.key && r.p.spec.BoundariesOnly, v, &s.facts)
+		n := s.facts.End
+		s.facts.Start, s.facts.End, s.done = start, start+n, true
+		if s.facts.Closed {
+			if dst != nil && !s.facts.Escaped && !s.facts.RawNonASCII && s.facts.Status&Invalid == 0 {
+				copy(dst, b[:n])
+			}
+			n++
+		}
+		return n
+	}
+	// Install the bounded destinations only for this call. There are no
+	// internal self-references when a partially read cursor is moved.
+	part := *s
+	part.dest, part.spelling = dst, v
+	var n int
+	if r.phase == jsonStringBody {
+		n = part.consumeField(b, final, r.lex, path)
+	} else {
+		n = r.literalBytes(&part, b, final, path)
+	}
+	s.jsonStringProgress, s.decoder, s.done = part.jsonStringProgress, part.decoder, part.done
+	return n
+}
+
+// Bare names are ASCII identifiers. Single-quoted strings are literal
+// UTF-8, without a backslash dialect. A raw quote inside a literal is
+// data, and an invalid continuation cannot reach the next token.
+func (r *JSONContainerReader) literalBytes(s *JSONStringReader, b []byte, final bool, path *uint64) int {
+	sink := jsonSink{text: &s.jsonStringState}
+	i := 0
+	quoted := r.phase == jsonQuotedBody || r.phase == jsonQuotedEnd
+	for ; i < len(b); i++ {
+		c := b[i]
+		if quoted && (r.phase == jsonQuotedEnd || c == '\\' || c == '"' || c < 0x20) {
+			break
+		}
+		if r.phase == jsonBare {
+			if !jsonBareStart(c) && c-'0' > 9 {
+				break
+			}
+		} else {
+			if !quoted && c == '\'' {
+				break
+			}
+			if c == '\\' || c < 0x20 {
+				s.facts.Status |= Invalid
+			}
+			r.plainUTF = (r.plainUTF<<8 | uint32(c)) & 0xffffff
+			if !quoted && (r.plainUTF == 0xe280a8 || r.plainUTF == 0xe280a9) {
+				s.facts.Status |= Invalid
+			}
+			if c >= 128 || s.decoder.remaining != 0 {
+				if quoted && s.decoder.remaining == 0 {
+					r.pendingUTF = s.facts.End + i
+				}
+				s.decoder.rawUTF(sink, c)
+				if quoted {
+					if s.facts.Status&Invalid != 0 {
+						break
+					}
+					if s.decoder.remaining == 0 {
+						r.pendingUTF = 0
+					}
+				}
+				if c >= 128 {
+					s.facts.RawNonASCII = true
+				}
+				if c >= 0xc4 {
+					s.facts.Wide = true
+				}
+			}
+		}
+		if path != nil {
+			*path = (*path ^ uint64(c)) * jsonFNVPrime
+		}
+		if r.lex != nil {
+			r.lex.acceptByte(c)
+		}
+		s.facts.Tags |= uint16(s.plan.raw[c])
+		if r.phase == jsonSingleBody && s.key.recover && (c == '\\' || s.decoder.n != 0) {
+			if s.decoder.n == 1 && s.facts.Bytes < len(s.dest) {
+				s.key.changed = true
+			}
+			s.facts.Escaped = true
+			s.decoder.step(sink, c, s.facts.End+i)
+			continue
+		}
+		if c < 128 && s.spelling != nil {
+			s.symbol(rune(c))
+		}
+		s.output(c)
+	}
+	s.facts.End += i
+	if i == len(b) && !final {
+		return i
+	}
+	if quoted && r.phase == jsonQuotedBody && i < len(b) && b[i] == '\\' {
+		r.phase = jsonQuotedEnd
+		i++
+		if i == len(b) && !final {
+			return i
+		}
+	}
+	s.decoder.close(sink, s.facts.End)
+	s.facts.Closed = r.phase == jsonBare || i < len(b)
+	if quoted {
+		s.facts.Closed = r.phase == jsonQuotedEnd && i < len(b) && b[i] == '"'
+		if s.facts.Closed {
+			i++
+		}
+	}
+	if !s.facts.Closed {
+		s.facts.Status |= Invalid
+	}
+	s.commit()
+	s.finishSpelling()
+	s.done = true
+	if r.phase == jsonSingleBody && i < len(b) {
+		i++
+	}
+	return i
+}
+
+// QuotedPrefixEnd is the end of the validated wire prefix for the last
+// string in JSONQuotedRecord. When a UTF-8 sequence is interrupted the
+// enclosing decoder must resume at its lead byte, including across chunks.
+// Text().End still describes the consumed content, even on failure.
+func (r *JSONContainerReader) QuotedPrefixEnd() int {
+	if r.pendingUTF != 0 {
+		return r.pendingUTF
+	}
+	return r.str.facts.End
+}

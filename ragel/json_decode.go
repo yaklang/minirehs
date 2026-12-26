@@ -59,6 +59,11 @@ func (t jsonSink) rune(r rune, first, end int) {
 	}
 	var buf [utf8.UTFMax]byte
 	n := utf8.EncodeRune(buf[:], r)
+	if s := t.text; s != nil && s.key.recover && s.key.changed && len(s.dest)-s.facts.Bytes < n {
+		// The bounded view admits only whole escaped code points.
+		s.facts.Status |= Overflow
+		return
+	}
 	for i := 0; i < n; i++ {
 		t.byte(buf[i], first, end)
 	}
@@ -126,6 +131,9 @@ func (d *jsonDecoder) invalidEscape(t jsonSink, end int) {
 	d.flushHigh(t, first)
 	t.invalid(false)
 	for j, c := range d.pendingBytes[:d.n] {
+		if j == 0 && d.n > 1 && t.text != nil && t.text.key.recover {
+			continue
+		}
 		t.byte(c, first+j, first+j+1)
 	}
 	d.n, d.unit = 0, 0
@@ -149,12 +157,27 @@ func (d *jsonDecoder) step(t jsonSink, c byte, pos int) {
 			t.rune(rune(value), pos-1, pos+1)
 			return
 		}
-		d.invalidEscape(t, pos)
+		if t.text != nil && t.text.key.recover {
+			t.invalid(false)
+			if c == 'x' {
+				d.pendingBytes[1] = 'x'
+				d.n, d.unit = 2, 0
+				return
+			}
+			d.n = 0
+		} else {
+			d.invalidEscape(t, pos)
+		}
 	} else if d.n >= 2 {
 		if x := unhexByte(c); x >= 0 {
 			d.pendingBytes[d.n] = c
 			d.unit = d.unit<<4 | uint16(x)
 			d.n++
+			if d.n == 4 && d.pendingBytes[1] == 'x' {
+				d.n = 0
+				t.byte(byte(d.unit), pos-3, pos+1)
+				return
+			}
 			if d.n < 6 {
 				return
 			}

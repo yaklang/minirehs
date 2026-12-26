@@ -154,6 +154,12 @@ func (r *JSONScalarReader) digit(b byte) {
 }
 
 func (r *JSONScalarReader) read(b []byte, final bool) int {
+	return r.readField(b, final, nil, false)
+}
+
+// Only consumed bytes enter a component grammar. The separator which
+// terminated a number belongs to the outer container.
+func (r *JSONScalarReader) readField(b []byte, final bool, field *GrammarStream, quoted bool) int {
 	t := &r.token
 	i := 0
 	for i < len(b) {
@@ -187,12 +193,17 @@ func (r *JSONScalarReader) read(b []byte, final bool) int {
 			if c != r.word[0] {
 				t.Status |= Invalid
 				r.phase = scalarFragment
-				if jsonRecoveryByte(c) {
+				// A quoted record may return the short literal prefix to
+				// its owner. Do not swallow arbitrary bytes after it.
+				if quoted || jsonRecoveryByte(c) {
 					goto commit
 				}
 			} else {
 				r.word = r.word[1:]
 				if len(r.word) == 0 {
+					if field != nil {
+						field.acceptByte(c)
+					}
 					i++
 					goto commit
 				}
@@ -257,6 +268,9 @@ func (r *JSONScalarReader) read(b []byte, final bool) int {
 				}
 				goto commit
 			}
+		}
+		if field != nil {
+			field.acceptByte(c)
 		}
 		i++
 	}
