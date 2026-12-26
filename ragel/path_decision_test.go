@@ -123,3 +123,33 @@ func TestPathSpecializationGuards(t *testing.T) {
 		comparePathCuts(t, p, "/CATalog//catalog/tag/items/one", 1, 4, 8, 15, 19)
 	}
 }
+
+func TestPathSharedTags(t *testing.T) {
+	s := PathSchema{}
+	s.Tags['/'], s.Tags['a'], s.Tags['b'], s.Tags['c'] = 1, 2, 4, 8
+	p, err := CompilePathSchema(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var r PathReader
+	_ = r.Reset(p, 17)
+	path := []byte("/a//bc/")
+	var seg PathSegment
+	var tags uint16
+	for i, c := range path {
+		tags |= s.Tags[c]
+		n, ok, err := r.Next(path[i:i+1], false, &seg)
+		if n != 1 || err != nil || r.Facts().Tags != tags || ok != (i == 4) {
+			t.Fatal(i, seg, r.Facts(), err)
+		}
+		if ok && (seg.Tags != 2 || !seg.More) {
+			t.Fatal(seg)
+		}
+	}
+	if _, ok, err := r.Next(nil, true, &seg); err != nil || !ok || seg.Tags != 12 || seg.More || !seg.Terminated {
+		t.Fatal(seg, err)
+	}
+	if p.Segment(path).Tags != tags {
+		t.Fatal("slash is data in a framed segment")
+	}
+}

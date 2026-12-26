@@ -28,6 +28,16 @@ func (p *PathPrefix) Reset(plan *PathPlan) error {
 // complete after the last segment or an empty path has been delivered.
 func (p *PathPrefix) Facts() PathFacts { return p.reader.Facts() }
 
+// stage advances the live cursor and reports when the directory batch
+// is full. Each directory is delivered before its slot can be reused.
+func (p *PathPrefix) stage(c byte) bool {
+	if p.reader.put(c, &p.dirs[p.count]) {
+		p.count++
+		return p.count == len(p.dirs)
+	}
+	return false
+}
+
 // Next yields one segment. More has the same meaning as in PathReader.Next.
 // The suffix starts at the next unread byte, even if the last directory
 // already consumed the first byte of the following segment.
@@ -38,6 +48,15 @@ func (p *PathPrefix) Next(path []byte, out *PathSegment) (bool, error) {
 	n := p.reader.facts.Bytes
 	if n > len(path) {
 		return false, errGrammarOffset
+	}
+	if p.read == p.count && n < len(path) {
+		p.read, p.count = 0, 0
+		for _, c := range path[n:] {
+			if p.stage(c) {
+				break
+			}
+		}
+		n = p.reader.facts.Bytes
 	}
 	if p.read < p.count {
 		*out = p.dirs[p.read]
@@ -128,11 +147,8 @@ func (r *StartReader) projectPath(b []byte, path *PathPrefix) int {
 		}
 		r.n++
 		i++
-		if path.reader.put(c, &path.dirs[path.count]) {
-			path.count++
-			if path.count == len(path.dirs) {
-				break
-			}
+		if path.stage(c) {
+			break
 		}
 	}
 	return i

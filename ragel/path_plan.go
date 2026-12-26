@@ -158,12 +158,14 @@ func (r *PathReader) Status() GrammarStatus {
 }
 func (r *PathReader) Facts() PathFacts { return r.facts }
 
-func (r *PathReader) whole(c byte) {
+// put advances both whole-path and segment state. The byte that resolves
+// a directory also belongs to the next segment, including at a chunk cut.
+func (r *PathReader) put(c byte, out *PathSegment) (ready bool) {
+	pos := r.start + r.facts.Bytes
 	p := r.plan
 	v := &r.facts
 	v.Bytes++
 	v.Mask[c>>6] |= 1 << (c & 63)
-	v.Tags |= p.table[c].tags
 	if p.mask != nil {
 		r.ac, v.Last, _ = p.mask.Step(r.ac, c)
 		v.Seen |= v.Last
@@ -179,14 +181,8 @@ func (r *PathReader) whole(c byte) {
 			v.Counts[1]++
 		}
 	}
-}
-
-// put advances both whole-path and segment state. The byte that resolves
-// a directory also belongs to the next segment, including at a chunk cut.
-func (r *PathReader) put(c byte, out *PathSegment) (ready bool) {
-	pos := r.start + r.facts.Bytes
-	r.whole(c)
 	if c == '/' {
+		v.Tags |= p.table['/'].tags
 		if r.have {
 			r.gap++
 		}
@@ -203,7 +199,7 @@ func (r *PathReader) put(c byte, out *PathSegment) (ready bool) {
 		r.have = true
 		r.part = pathPart{e: PathSegment{Index: index, Start: pos, First: c}}
 	}
-	r.part.consume(r.plan, c, pos)
+	v.Tags |= r.part.consume(p, c, pos)
 	return ready
 }
 
@@ -249,7 +245,8 @@ func (p *PathPlan) Segment(b []byte) PathSegment {
 	return e
 }
 
-func (a *pathPart) consume(p *PathPlan, c byte, pos int) {
+// Return the same byte classification for the whole-path projection.
+func (a *pathPart) consume(p *PathPlan, c byte, pos int) uint16 {
 	e := &a.e
 	t := p.table[c]
 	i := pos - e.Start
@@ -308,6 +305,7 @@ func (a *pathPart) consume(p *PathPlan, c byte, pos int) {
 			}
 		}
 	}
+	return t.tags
 }
 
 func (r *PathReader) commit(out *PathSegment, more bool) {
