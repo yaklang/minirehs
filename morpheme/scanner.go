@@ -2113,103 +2113,16 @@ func (w *Workspace) feedASCIIFast(chunk []byte, tokens *ragel.LexemeCursor) int 
 				continue
 			}
 
-		case lexQuoteBuf:
+		case lexQuoteBuf, lexQuoteLong:
 			if !l.quoteEsc {
-				q := byte(l.quoteChar)
-				remCap := maxQuoteLookahead - int(l.quoteBufLen)
-				lim := minInt(n, i+remCap+1)
-				j := i
-				found := false
-				for j < lim {
-					c := chunk[j]
-					if c == q {
-						found = true
-						break
+				if tokens != nil {
+					if k := w.feedQuotedRun(l, chunk[i:n], tokens, false); k > 0 {
+						i += k
+						continue
 					}
-					if c < ' ' || c >= 0x7f || c == '\\' || (checkFork && (c == '%' || c == '&' || plusTrigger && c == '+')) {
-						break
-					}
-					j++
 				}
-				if found {
-					feedLit := l.quoteAfterValOp || l.quoteOpenVStart == 0
-					for p := i; p < j; p++ {
-						c := chunk[p]
-						if l.inlineLen != ^uint16(0) {
-							l.inlineLen++
-						}
-						l.rawHash = (l.rawHash ^ uint64(c)) * fnvPrime64
-						l.foldHash = (l.foldHash ^ uint64(lowerASCII(c))) * fnvPrime64
-						l.observeHexRune(rune(c))
-						if feedLit {
-							l.literal.feed(rune(c))
-						}
-						l.spelling.observe(rune(c), false, l.quoteChar)
-						qn := l.quotedNameLen
-						if qn == l.quoteBufLen && qn < MaxVerifySpanBytes && ((c|0x20 >= 'a' && c|0x20 <= 'z') || c == '_' || qn > 0 && c >= '0' && c <= '9') {
-							l.inlineBuf[qn] = c
-							l.quotedNameLen++
-						} else {
-							l.quotedNameLen = 0
-						}
-						l.quoteBufLen++
-					}
-					if l.inlineLen != ^uint16(0) {
-						l.inlineLen++
-					}
-					l.rawHash = (l.rawHash ^ uint64(q)) * fnvPrime64
-					l.foldHash = (l.foldHash ^ uint64(q)) * fnvPrime64
-					l.spelling.observe(l.quoteChar, false, l.quoteChar)
-					k := uint32(j - i + 1)
-					w.rawPos += k
-					w.Ledger.BytesScanned += k
-					w.Ledger.RunesDecoded += k
-					l.viewPos += k
-					l.tokRawEnd = w.rawPos
-					l.tokViewEnd = l.viewPos
-					w.eventsByte = 0
-					l.quoteBufLen = 0
-					w.finishQuoteAtom(l, true)
-					if w.eventsByte > w.Ledger.MaxEventsOnSingleByte {
-						w.Ledger.MaxEventsOnSingleByte = w.eventsByte
-					}
-					i = j + 1
-					continue
-				}
-			}
-
-		case lexQuoteLong:
-			if !l.quoteEsc {
-				q := byte(l.quoteChar)
-				if b != q && b != '\\' {
-					feedLit := l.quoteAfterValOp
-					j := i
-					for j < n {
-						c := chunk[j]
-						if c < ' ' || c >= 0x7f || c == q || c == '\\' || (checkFork && (c == '%' || c == '&' || plusTrigger && c == '+')) {
-							break
-						}
-						l.observeHexRune(rune(c))
-						if feedLit {
-							l.literal.feed(rune(c))
-						}
-						if l.inlineLen != ^uint16(0) {
-							l.inlineLen++
-						}
-						l.rawHash = (l.rawHash ^ uint64(c)) * fnvPrime64
-						l.foldHash = (l.foldHash ^ uint64(lowerASCII(c))) * fnvPrime64
-						l.spelling.observe(rune(c), false, l.quoteChar)
-						j++
-					}
-					k := uint32(j - i)
-					w.rawPos += k
-					w.Ledger.BytesScanned += k
-					w.Ledger.RunesDecoded += k
-					w.eventsByte = 0
-					l.viewPos += k
-					l.tokRawEnd = w.rawPos
-					l.tokViewEnd = l.viewPos
-					i = j
+				if k := w.feedRawQuote(l, chunk[i:n], checkFork, plusTrigger, tokens != nil); k > 0 {
+					i += k
 					continue
 				}
 			}
@@ -2426,6 +2339,12 @@ func (w *Workspace) feedDerivedOnlyASCIIFast(chunk []byte, tokens *ragel.LexemeC
 		}
 		if b < ' ' || b >= 0x7f || (bsSpecial && b == '\\') || (ampSpecial && b == '&') {
 			return i
+		}
+		if (drv.mode == lexQuoteBuf || drv.mode == lexQuoteLong) && tokens != nil && !drv.quoteEsc {
+			if k := w.feedQuotedRun(drv, chunk[i:n], tokens, true); k > 0 {
+				i += k
+				continue
+			}
 		}
 		if drv.mode == lexIdent && drv.canAppendASCII() && asciiIdentByte(b) {
 			j := i + drv.extendASCII(chunk[i:n], w.rawPos, nil, tokens)
