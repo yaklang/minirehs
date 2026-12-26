@@ -32,10 +32,16 @@ type fieldBinding struct {
 // budgets admit no bindings. A rejected insert sets a sticky Overflow.
 func StartFieldBindings(limit int) FieldBindings { return FieldBindings{limit: limit} }
 
+// Reset drops all borrowed names and values, including spill entries.
+// Retain at most 1024 extra entries for the next message.
 func (b *FieldBindings) Reset(limit int) {
 	clear(b.short[:min(b.used, len(b.short))])
 	clear(b.extra)
-	b.extra = b.extra[:0]
+	if cap(b.extra) > 1024 {
+		b.extra = nil
+	} else {
+		b.extra = b.extra[:0]
+	}
 	b.root, b.used, b.limit, b.status = 0, 0, limit, 0
 }
 
