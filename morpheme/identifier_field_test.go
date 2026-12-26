@@ -185,3 +185,31 @@ func TestIdentifierFieldIndependentConsumers(t *testing.T) {
 		}
 	}
 }
+
+func TestDeclaredFieldProjectedLimits(t *testing.T) {
+	p, err := CompileIdentifierPlan([]string{"Label|Stock"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, b := NewWorkspace(), NewWorkspace()
+	var storage ragel.LexemeBuffer
+	var work ragel.LexemeWork
+	for _, mode := range []InputMode{ModeForm, ModeQuery, ModeJSON, ModeHTTPField} {
+		for _, prefix := range []string{"Entry ", "%20Entry+", "%2B", "\\n", "界"} {
+			for _, depth := range []int{0, 3, MaxExprStackDepth - 1, MaxExprStackDepth, MaxExprStackDepth + 1} {
+				raw := []byte(prefix + "Stock 12 " + strings.Repeat("(", depth) + "Label 42" + strings.Repeat(")", depth))
+				f := projectLabels(p, raw, 0, &storage, &work)
+				for _, single := range []bool{false, true} {
+					before := a.DeclaredFieldOverflowsSinglePrechecked(raw, mode, single)
+					after := b.DeclaredFieldOverflowsProjected(raw, mode, single, &f)
+					if before != after || a.Status != b.Status || a.Ledger != b.Ledger {
+						t.Fatalf("mode %v depth %d single %v: %v vs %v", mode, depth, single, a.Status, b.Status)
+					}
+				}
+			}
+		}
+	}
+	if work.UsedWords == 0 || work.Rejected != 0 {
+		t.Fatalf("projection reuse %+v", work)
+	}
+}

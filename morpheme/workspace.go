@@ -534,6 +534,13 @@ func (w *Workspace) DeclaredFieldOverflowsSingle(field []byte, mode InputMode, s
 // DeclaredFieldOverflowsSinglePrechecked is DeclaredFieldOverflowsSingle when
 // declaredFieldCannotOverflowASCII has already been evaluated by the caller.
 func (w *Workspace) DeclaredFieldOverflowsSinglePrechecked(field []byte, mode InputMode, singleView bool) bool {
+	return w.DeclaredFieldOverflowsProjected(field, mode, singleView, nil)
+}
+
+// DeclaredFieldOverflowsProjected is the exact limit reducer for an
+// already activated field. It borrows the same lexical projection as a
+// full reduction. The cursor rejects stale storage and unrelated views.
+func (w *Workspace) DeclaredFieldOverflowsProjected(field []byte, mode InputMode, singleView bool, words *IdentifierField) bool {
 	cfg := DefaultConfig()
 	cfg.Mode, cfg.DeclaredOnly, cfg.Route, cfg.StopOnOverflow = mode, true, RouteShiftReduceB, true
 	if singleView && mode != ModePayload && len(field) <= int(cfg.Budget.MaxDecodeBytes) {
@@ -551,7 +558,7 @@ func (w *Workspace) DeclaredFieldOverflowsSinglePrechecked(field []byte, mode In
 		w.lanes[0].active = false
 		w.resetLane(1, w.derivedView, 0, true)
 	}
-	w.FeedChunk(field)
+	w.FeedProjected(field, words)
 	w.InsertTransportBoundary()
 	w.Finish()
 	over := w.Status.HasOverflow()
