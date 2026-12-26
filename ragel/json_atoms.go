@@ -127,6 +127,10 @@ type JSONMemberView struct {
 	pos     int
 	want    byte
 	escaped bool
+	// MarkedTextOnly emits a string only if it has text marks. Unmarked
+	// names still own their values, and scalars are always eligible.
+	// Record has no inline marks, so it omits all strings in this mode.
+	MarkedTextOnly bool
 }
 
 // Next consumes one observation in e. Drain each committed event until
@@ -147,10 +151,10 @@ func (v *JSONMemberView) Next(c *JSONCursor, e JSONEvent, out *JSONMemberToken) 
 		case JSONKey, JSONStringValue:
 			if e.First == '"' {
 				v.pos = e.End
-				if !c.Text().Closed {
+				if !c.str.facts.Closed {
 					return false
 				}
-				return v.stringToken(out, JSONSpan{e.Start + 1, e.End - 1}, c.TextMarks(), c.Text().Escaped)
+				return v.stringToken(out, JSONSpan{e.Start + 1, e.End - 1}, c.str.marks, c.str.facts.Escaped)
 			}
 		case JSONScalarValue:
 			if e.Status&Invalid == 0 && (e.End == len(c.data) || jsonAtomEnd(c.data[e.End])) {
@@ -187,9 +191,14 @@ func (v *JSONMemberView) punct(c byte) {
 func (v *JSONMemberView) stringToken(out *JSONMemberToken, s JSONSpan, m JSONTextMarks, esc bool) bool {
 	want := v.want
 	v.want = 0
+	if want == 'k' {
+		v.name, v.escaped = s, esc
+	}
+	if v.MarkedTextOnly && m == (JSONTextMarks{}) {
+		return false
+	}
 	switch want {
 	case 'k':
-		v.name, v.escaped = s, esc
 		*out = JSONMemberToken{Content: s, Kind: JSONKey, Marks: m}
 	case ':':
 		*out = JSONMemberToken{Content: s, Name: v.name, NameEscaped: v.escaped, Kind: JSONStringValue, Marks: m}

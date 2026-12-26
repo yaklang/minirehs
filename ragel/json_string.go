@@ -239,11 +239,11 @@ type asciiNamePrefix struct {
 	path, folded, history   uint64
 }
 
-func (p *JSONStringPlan) namePrefix(b []byte, x *asciiNamePrefix) int {
+func (p *JSONStringPlan) namePrefix(b []byte, x *asciiNamePrefix, hash bool) int {
 	n := p.names
-	state, starts := uint64(0), n.starts|n.anchored
-	var first, history uint64
-	var shape, firstShape, tags uint32
+	state, starts := x.state, x.starts
+	first, history := x.first, x.history
+	shape, firstShape, tags := x.shape, x.firstShape, x.tags
 	path, fold := x.path, x.folded
 	i := 0
 	for ; i < len(b); i++ {
@@ -261,50 +261,204 @@ func (p *JSONStringPlan) namePrefix(b []byte, x *asciiNamePrefix) int {
 		}
 		history = history<<8 | uint64(c)
 		path = (path ^ uint64(c)) * jsonFNVPrime
-		fold = (fold ^ uint64(asciiLowerLUT[c])) * jsonFNVPrime
+		if hash {
+			fold = (fold ^ uint64(asciiLowerLUT[c])) * jsonFNVPrime
+		}
 	}
 	*x = asciiNamePrefix{state, first, starts, shape, firstShape, tags, path, fold, history}
 	return i
 }
 
-// A chunk may end in the prefix. Commit only what was consumed and
-// preserve the exact dictionary and escape states for the next chunk.
-func (r *JSONStringReader) beginName(b []byte, path *uint64) int {
-	if r.spelling != nil && len(b) > len(r.spelling.data) {
-		b = b[:len(r.spelling.data)]
+// ASCII units have identical canonical and alternate spellings. A
+// successful ASCII escape can be followed by another shared run, too.
+// Keep the two lanes separate once mapping or recovery has changed one.
+func (r *JSONStringReader) nameRun(b, dst []byte, v *JSONSpelling, path *uint64) int {
+	f := &r.facts
+	x := asciiNamePrefix{starts: r.starts, path: *path, folded: r.key.hash}
+	if f.Bytes != 0 || f.Status != 0 {
+		if r.changed || f.RawNonASCII || f.Status&Invalid != 0 || f.Unpaired {
+			return 0
+		}
+		if r.key.recover && r.key.changed {
+			if f.Bytes >= len(dst) {
+				return 0
+			}
+			b = b[:min(len(b), len(dst)-f.Bytes)]
+		}
+		x.state, x.first, x.history = r.state, f.Name.first, r.history
+		x.shape, x.firstShape, x.tags = f.Name.Shape, f.Name.FirstShape, uint32(f.Tags)
 	}
-	x := asciiNamePrefix{path: *path, folded: r.key.hash}
-	n := r.plan.namePrefix(b, &x)
+	// Stop at the spelling budget once. The next nonempty run marks
+	// overflow while the canonical dictionary and hashes continue.
+	if v != nil && !v.skip && int(v.n) < len(v.data) {
+		b = b[:min(len(b), len(v.data)-int(v.n))]
+	}
+	i := r.plan.namePrefix(b, &x, r.key.hashing)
 	*path = x.path
 	if r.key.hashing {
 		r.key.hash = x.folded
 	}
 	r.state, r.starts, r.history = x.state, x.starts, x.history
-	f := &r.facts
-	f.Bytes, f.Tags = n, uint16(x.tags)
+	f.Tags = uint16(x.tags)
 	f.Name.Shape, f.Name.first, f.Name.FirstShape = x.shape, x.first, x.firstShape
-	if r.dest != nil && copy(r.dest, b[:n]) < n {
-		f.Status |= Overflow
+	if v != nil && !v.skip && i != 0 {
+		if int(v.n) == len(v.data) {
+			v.skip, v.Overflow = true, true
+		} else {
+			r.alias = x.state
+			v.Tags |= byte(x.tags >> 16)
+			v.n += uint8(copy(v.data[v.n:], b[:i]))
+		}
 	}
-	if v := r.spelling; v != nil {
-		r.alias = x.state
-		v.Tags = byte(x.tags >> 16)
-		v.n = uint8(copy(v.data[:], b[:n]))
+	return f.appendRun(b[:i], dst)
+}
+
+// Non-ASCII octets have zero shape and no transitions in NamePlan.
+// The spelling still observes each complete code point, while the raw
+// route and byte tags see every original octet, including invalid UTF-8.
+// A clipped transformed key must retain output's per-byte admission.
+func (r *JSONStringReader) nameUTF(b []byte, path *uint64) int {
+	f := &r.facts
+	tags, h, history := uint32(f.Tags), *path, r.history
+	t := jsonSink{text: &r.jsonStringState}
+	i := 0
+	for ; i < len(b) && b[i] >= 128; i++ {
+		c := b[i]
+		r.decoder.rawUTF(t, c)
+		if r.key.hashing {
+			if r.spelling != nil && !f.Escaped && f.Status&Invalid == 0 {
+				r.key.foldMapped(c, &r.decoder)
+			} else {
+				r.key.fold(c)
+			}
+		}
+		if c >= 0xc4 {
+			f.Wide = true
+		}
+		tags |= r.plan.raw[c]
+		h = (h ^ uint64(c)) * jsonFNVPrime
+		history = history<<8 | uint64(c)
 	}
-	return n
+	*path, r.history = h, history
+	f.RawNonASCII, f.Tags = true, uint16(tags)
+	r.state, r.starts = 0, r.plan.names.starts
+	return f.appendRun(b[:i], r.dest)
+}
+
+// appendRun counts the entire untransformed run independently of the
+// remaining output budget. Recovery of transformed keys uses output.
+func (f *JSONString) appendRun(raw, dst []byte) int {
+	i := len(raw)
+	if dst != nil && i > 0 {
+		if f.Bytes >= len(dst) || copy(dst[f.Bytes:], raw) < i {
+			f.Status |= Overflow
+		}
+	}
+	f.Bytes += i
+	return i
+}
+
+// A raw value has no name, spelling or path consumer. Validate UTF-8
+// with the existing continuation state, and materialize the run once.
+// The first escape, control or quote stays with the token grammar.
+func (r *JSONStringReader) valueRun(b, dst []byte) int {
+	f := &r.facts
+	tags, history := uint32(f.Tags), r.history
+	i := 0
+	for ; i < len(b); i++ {
+		c := b[i]
+		if c < ' ' || c == '"' || c == '\\' {
+			break
+		}
+		if c >= 128 || r.decoder.remaining != 0 {
+			r.decoder.rawUTF(jsonSink{text: &r.jsonStringState}, c)
+			f.RawNonASCII = true
+			if c >= 0xc4 {
+				f.Wide = true
+			}
+		}
+		tags |= r.plan.raw[c]
+		history = history<<8 | uint64(c)
+	}
+	f.Tags, r.history = uint16(tags), history
+	return f.appendRun(b[:i], dst)
+}
+
+func (r *JSONStringReader) plainValue() bool {
+	return r.plan.names == nil && !r.key.hashing && !r.key.recover
+}
+
+// consumeRun borrows output buffers only for this call. Common chunks
+// never need a copy of the reader or a reference to container scratch.
+// handled means the chunk ended or the token closed.
+func (r *JSONStringReader) consumeRun(b []byte, final bool, dst []byte, v *JSONSpelling, path *uint64) (n int, handled bool) {
+	if r.decoder.n != 0 || r.decoder.high != 0 {
+		return 0, false
+	}
+	if path == nil && r.plainValue() {
+		n = r.valueRun(b, dst)
+	} else if path != nil && r.plan.names != nil && (len(b) == 0 || b[0] < 128) {
+		n = r.nameRun(b, dst, v, path)
+	} else {
+		return 0, false
+	}
+	r.facts.End += n
+	if n == len(b) {
+		return n, !final
+	}
+	if b[n] != '"' || r.decoder.remaining != 0 {
+		return n, false
+	}
+	r.facts.Closed, r.done = true, true
+	r.commit()
+	r.finishSpelling(v)
+	return n + 1, true
+}
+
+func (r *JSONStringReader) consumeField(b []byte, final bool, field *GrammarStream, path *uint64) int {
+	i := 0
+	if field == nil {
+		var handled bool
+		i, handled = r.consumeRun(b, final, r.dest, r.spelling, path)
+		if handled {
+			return i
+		}
+	}
+	return i + r.decodeField(b[i:], final, field, path)
 }
 
 // The same decoder supplies text facts and any active grammar lane.
-func (r *JSONStringReader) consumeField(b []byte, final bool, field *GrammarStream, path *uint64) int {
+func (r *JSONStringReader) decodeField(b []byte, final bool, field *GrammarStream, path *uint64) int {
 	i, base := 0, r.facts.End
 	t := jsonSink{text: &r.jsonStringState}
 	if field != nil && field.field.Derived.View == JSONView {
 		t.stream = field
 	}
-	if path != nil && field == nil && base == r.facts.Start && r.plan.names != nil {
-		i = r.beginName(b, path)
-	}
+	plain := field == nil && path == nil && r.plainValue()
+	name := field == nil && path != nil && r.plan.names != nil
 	for ; i < len(b); i++ {
+		// Hand a boundary byte straight to the decoder. The run which
+		// stopped there has already classified it as exceptional.
+		if (plain || name) && r.decoder.n == 0 && r.decoder.high == 0 &&
+			b[i] >= ' ' && b[i] != '\\' && b[i] != '"' {
+			switch {
+			case plain:
+				i += r.valueRun(b[i:], r.dest)
+			case b[i] >= 128:
+				if !(r.key.recover && r.key.changed) {
+					i += r.nameUTF(b[i:], path)
+				}
+			default:
+				n := r.nameRun(b[i:], r.dest, r.spelling, path)
+				i += n
+				if n == 0 {
+					name = false
+				}
+			}
+			if i == len(b) {
+				break
+			}
+		}
 		c := b[i]
 		if c == '"' && r.decoder.n != 1 {
 			r.facts.Closed = true
@@ -350,7 +504,7 @@ func (r *JSONStringReader) consumeField(b []byte, final bool, field *GrammarStre
 			r.facts.Status |= Invalid
 		}
 		r.commit()
-		r.finishSpelling()
+		r.finishSpelling(r.spelling)
 		r.done = true
 		if r.facts.Closed {
 			i++
@@ -418,8 +572,8 @@ func (p *JSONStringPlan) read(b []byte, dst []byte, boundaries bool, spelling *J
 			tags |= p.raw[c]
 		}
 	} else {
-		var x asciiNamePrefix
-		i = p.namePrefix(b, &x)
+		x := asciiNamePrefix{starts: n.starts | n.anchored}
+		i = p.namePrefix(b, &x, false)
 		state, first, starts = x.state, x.first, x.starts
 		shape, firstShape, tags = x.shape, x.firstShape, x.tags
 	}
@@ -473,7 +627,7 @@ func (p *JSONStringPlan) readSuffix(b, dst []byte, spelling *JSONSpelling, f *JS
 			r.facts.Status |= Overflow
 		}
 	}
-	r.consume(b[i:], true)
+	r.decodeField(b[i:], true, nil, nil)
 	*f = r.facts
 	return r.marks
 }

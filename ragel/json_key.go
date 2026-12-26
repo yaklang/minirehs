@@ -30,7 +30,21 @@ func (k *jsonKeyProjection) fold(c byte) {
 		k.invalid, k.hashing = true, false
 		return
 	}
-	n = utf8.EncodeRune(k.pending[:], unicode.ToLower(v))
+	k.foldRune(v)
+}
+
+// foldMapped shares the validated raw UTF-8 scalar from the spelling
+// projection. Keep the prefix across cuts for fallback on a bad suffix.
+func (k *jsonKeyProjection) foldMapped(c byte, d *jsonDecoder) {
+	k.pending[k.n] = c
+	k.n++
+	if d.remaining == 0 {
+		k.foldRune(d.point)
+	}
+}
+
+func (k *jsonKeyProjection) foldRune(v rune) {
+	n := utf8.EncodeRune(k.pending[:], unicode.ToLower(v))
 	for _, b := range k.pending[:n] {
 		k.hash = (k.hash ^ uint64(b)) * jsonFNVPrime
 	}

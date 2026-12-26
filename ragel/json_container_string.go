@@ -133,18 +133,27 @@ func (r *JSONContainerReader) stringBytes(b []byte, final bool) int {
 		}
 		return n
 	}
+	var prefix int
+	if r.phase == jsonStringBody && r.lex == nil {
+		var handled bool
+		prefix, handled = s.consumeRun(b, final, dst, v, path)
+		if handled {
+			return prefix
+		}
+		b = b[prefix:]
+	}
 	// Install the bounded destinations only for this call. There are no
 	// internal self-references when a partially read cursor is moved.
 	part := *s
 	part.dest, part.spelling = dst, v
 	var n int
 	if r.phase == jsonStringBody {
-		n = part.consumeField(b, final, r.lex, path)
+		n = part.decodeField(b, final, r.lex, path)
 	} else {
 		n = r.literalBytes(&part, b, final, path)
 	}
 	s.jsonStringProgress, s.decoder, s.done = part.jsonStringProgress, part.decoder, part.done
-	return n
+	return prefix + n
 }
 
 // Bare names are ASCII identifiers. Single-quoted strings are literal
@@ -241,7 +250,7 @@ func (r *JSONContainerReader) literalBytes(s *JSONStringReader, b []byte, final 
 		s.facts.Status |= Invalid
 	}
 	s.commit()
-	s.finishSpelling()
+	s.finishSpelling(s.spelling)
 	s.done = true
 	if r.phase == jsonSingleBody && i < len(b) {
 		i++

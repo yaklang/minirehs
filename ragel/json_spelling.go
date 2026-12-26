@@ -157,8 +157,7 @@ func (s *jsonStringState) symbol(c rune) {
 	v.n++
 }
 
-func (s *jsonStringState) finishSpelling() {
-	v := s.spelling
+func (s *jsonStringState) finishSpelling(v *JSONSpelling) {
 	if v == nil {
 		return
 	}
@@ -197,5 +196,5 @@ func (p *JSONStringPlan) ProjectDecoded(b []byte, v *JSONSpelling) {
 		s.symbol(c)
 		b = b[w:]
 	}
-	s.finishSpelling()
+	s.finishSpelling(s.spelling)
 }

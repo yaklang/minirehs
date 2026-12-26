@@ -828,10 +828,15 @@ func (r *JSONContainerReader) clearExports() {
 	r.lex.prior, r.lex.uncertain = 0, 0
 }
 
+// Token framing needs no grammar scratch until a component plan is
+// present. Keep component setup and export work off that common path.
 func (r *JSONContainerReader) beginField(role Role, start int) {
-	if r.lex == nil {
-		return
+	if r.lex != nil {
+		r.beginComponent(role, start)
 	}
+}
+
+func (r *JSONContainerReader) beginComponent(role Role, start int) {
 	if r.state != ':' || r.member.Start == 0 {
 		r.clearExports()
 	}
@@ -841,9 +846,12 @@ func (r *JSONContainerReader) beginField(role Role, start int) {
 
 func (r *JSONContainerReader) endField(key bool) {
 	r.summary.Fields++
-	if r.lex == nil {
-		return
+	if r.lex != nil {
+		r.endComponent(key)
 	}
+}
+
+func (r *JSONContainerReader) endComponent(key bool) {
 	f, _ := r.lex.End()
 	r.lex.stats.RawBytes += f.RawEnd - f.RawStart
 	r.event.Status |= f.Status
