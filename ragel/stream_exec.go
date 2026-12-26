@@ -2631,7 +2631,6 @@ type scanLoopVars struct {
 	decSketchReady bool
 	b64TrackReady  bool
 	collectMorph   bool
-	c99WitnessDone bool
 	needQB         bool
 	useC99         bool
 	enableMorpheme bool
@@ -3815,7 +3814,6 @@ func (sc *Scratch) resetStats(bytesTotal int, opts *StreamOptions) {
 	st.ZeroSignalCertified = false
 	st.BehaviorWitness = 0
 	sc.witnessReady = false
-	sc.cgoWitnessValid = false
 	sc.hasRawEntropy = false
 	sc.cachedRawEntropy = 0
 	sc.longestASCII = 0
@@ -3926,7 +3924,6 @@ func (sc *Scratch) resetStats(bytesTotal int, opts *StreamOptions) {
 	st.ZeroSignalCertified = false
 	st.BehaviorWitness = 0
 	sc.witnessReady = false
-	sc.cgoWitnessValid = false
 	st.HasFences = false
 	st.ValidUTF8 = true
 	st.NormValidUTF8 = true

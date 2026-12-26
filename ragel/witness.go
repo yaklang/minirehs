@@ -245,17 +245,6 @@ func (sc *Scratch) EnsureBehaviorWitness(raw []byte) uint32 {
 		return sc.Stats.BehaviorWitness
 	}
 	hasDec := sc.Stats.HasDecoded && sc.Stats.NormLen > 0
-	if sc.cgoWitnessValid {
-		curNorm := 0
-		if hasDec {
-			curNorm = sc.Stats.NormLen
-		}
-		if int(sc.cgoWitnessNormLen) == curNorm {
-			sc.Stats.BehaviorWitness = sc.cgoWitnessVal
-			sc.witnessReady = true
-			return sc.cgoWitnessVal
-		}
-	}
 	var norm []byte
 	if hasDec {
 		norm = sc.NormBytes()

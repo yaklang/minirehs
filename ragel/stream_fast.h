@@ -854,7 +854,6 @@ typedef struct {
     uint8_t  enable_b64;
     uint8_t  certified;
 
-    uint32_t witness;
     uint32_t dirty_raw_flags;
     uint32_t dirty_dec_flags;
     uint64_t raw_flags[RAGEL_FLAG_WORDS];
@@ -920,7 +919,6 @@ typedef struct {
     uint8_t  syntax_yield;
     uint8_t  try_zerosig;
     uint8_t  zerosig_dec_mode;
-    uint8_t  witness_done;
     uint8_t  use_local_reject;
     ragel_c_zerosig_item zs;
     uint64_t local_reject_flags[RAGEL_FLAG_WORDS];
@@ -1086,8 +1084,6 @@ void ragel_scan_raw_arena24_fast(
     const uint8_t *d22, ragel_c_cgo_scratch *cgo22, ragel_c_track_fixed *tf22, ragel_c_scratch_fixed *sf22, int64_t *r22, int32_t *ca22, uint8_t *nb22, int32_t *ns22, ragel_c_track_fixed *dtf22, int32_t *dca22,
     const uint8_t *d23, ragel_c_cgo_scratch *cgo23, ragel_c_track_fixed *tf23, ragel_c_scratch_fixed *sf23, int64_t *r23, int32_t *ca23, uint8_t *nb23, int32_t *ns23, ragel_c_track_fixed *dtf23, int32_t *dca23
 );
-
-uint32_t ragel_compute_witness16(const uint8_t *s, int32_t n);
 
 void ragel_ensure_morpheme_fast(
     const ragel_c_prog *prog,

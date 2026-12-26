@@ -1939,16 +1939,6 @@ func (p *Program) unmarshalC99RawOut(data []byte, sc *Scratch, startI int, opts 
 		}
 	}
 	marshalTrackAutomatonOut(st, &sc.rawTrack, preProdMask)
-	if sc.cgo.raw.witness_done != 0 {
-		sc.cgoWitnessVal = uint32(sc.cgo.raw.zs.witness)
-		if sc.cgo.raw.sd.has_decoded != 0 {
-			sc.cgoWitnessNormLen = int32(sc.cgo.raw.sd.norm_out)
-		} else {
-			sc.cgoWitnessNormLen = 0
-		}
-		sc.cgoWitnessValid = true
-		sc.cgo.raw.witness_done = 0
-	}
 	return newI
 }
 
@@ -2549,16 +2539,6 @@ func (p *Program) ensureMorphemeC99(sc *Scratch, raw []byte) {
 	sc.morphemeDirty = true
 }
 
-func computeWitness16C99(s []byte) uint32 {
-	if len(s) == 0 {
-		return 0
-	}
-	if len(s) > maxWitnessScanBytes {
-		return WitnessRawAll
-	}
-	return uint32(C.ragel_compute_witness16((*C.uint8_t)(unsafe.Pointer(&s[0])), C.int32_t(len(s))))
-}
-
 func (p *Program) armC99ZeroSigLane(sc *Scratch, opts *StreamOptions, mode regionMode) {
 	cgo := &sc.cgo.raw
 	cgo.try_zerosig = 0
@@ -2592,16 +2572,6 @@ func (p *Program) tryUnmarshalC99ZeroSig(sc *Scratch, initCtx ContextFlag, opts 
 	}
 	it := &cgo.zs
 	cgo.zs.certified = 0
-	if cgo.witness_done != 0 {
-		sc.cgoWitnessVal = uint32(it.witness)
-		if it.has_decoded != 0 {
-			sc.cgoWitnessNormLen = int32(it.norm_len)
-		} else {
-			sc.cgoWitnessNormLen = 0
-		}
-		sc.cgoWitnessValid = true
-	}
-	cgo.witness_done = 0
 	cgo.can_fuse_dec = 0
 	cgo.dec_fused = 0
 	n := int(it.len)

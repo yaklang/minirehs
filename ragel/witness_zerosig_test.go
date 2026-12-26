@@ -65,12 +65,26 @@ func TestBehaviorWitnessAndZeroSignalParity(t *testing.T) {
 		"YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXo=",
 	}
 
-	for _, tc := range cases {
+	// Frozen while the original Go and C implementations agreed on
+	// each input. Keep this independent oracle after retiring the C copy.
+	expected := [...]uint32{
+		0x0000, 0x0000, 0x1000, 0x0110, 0x0610, 0x0400, 0x00a2,
+		0x1000, 0x1000, 0x1000, 0x0003, 0x1000, 0x0017, 0x0218,
+		0x0010, 0x0030, 0x0040, 0x0040, 0x0040, 0x1080, 0x1080,
+		0x1080, 0x1080, 0x0122, 0x0100, 0x0100, 0x0618, 0x0200,
+		0x0400, 0x0c20, 0x0400, 0x1000, 0x0700, 0x1080, 0x1000,
+	}
+	if len(expected) != len(cases) {
+		t.Fatal("missing witness expectations")
+	}
+	for i, tc := range cases {
 		raw := []byte(tc)
-		gotGo := computeWitness16(raw)
-		gotC := computeWitness16C99(raw)
-		if gotGo != gotC {
-			t.Fatalf("witness16 mismatch on %q: go=%#x c99=%#x", tc, gotGo, gotC)
+		if got := ComputeBehaviorWitness(raw, nil, false); got != expected[i] {
+			t.Fatalf("witness16 mismatch on %q: got=%#x want=%#x", tc, got, expected[i])
+		}
+		next := (i + 1) % len(cases)
+		if got, want := ComputeBehaviorWitness(raw, []byte(cases[next]), true), expected[i]|expected[next]<<WitnessNormShift; got != want {
+			t.Fatalf("packed witness %d: got=%#x want=%#x", i, got, want)
 		}
 	}
 
