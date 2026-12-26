@@ -153,6 +153,9 @@ func (c *formScan) begin(p *FormPlan, out *FormPair, index *FormIndex) {
 	c.details = FormDetails{}
 	if p.assignment != nil {
 		c.assignment = assignmentState{facts: Assignment{KeyHash: 2166136261}}
+		if p.assignment.keyMap != nil {
+			c.assignment.facts.MappedHash = 2166136261
+		}
 	}
 	c.start = c.pos
 	*out = FormPair{Start: c.pos, Equal: -1}
@@ -212,6 +215,9 @@ func (c *formScan) read(p *FormPlan, raw []byte, final bool, out *FormPair, inde
 					x.keyActive = a.head[ch]
 				}
 				x.facts.KeyHash = (x.facts.KeyHash ^ uint32(asciiLowerLUT[ch])) * 16777619
+				if a.keyMap != nil {
+					x.facts.MappedHash = (x.facts.MappedHash ^ uint32(a.keyMap[ch])) * 16777619
+				}
 				x.facts.KeyTags |= a.tags[ch]
 				if x.keyActive {
 					x.keyAC, x.keyWord, _ = a.keys.ac[1].Step(x.keyAC, ch)

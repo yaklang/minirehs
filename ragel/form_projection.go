@@ -19,6 +19,7 @@ type AssignmentSpec struct {
 }
 
 type AssignmentPlan struct {
+	keyMap    *[256]byte
 	head      [256]bool
 	keys      grammarLexicon
 	tags      [256]uint16
@@ -69,6 +70,15 @@ func CompileAssignments(s AssignmentSpec) (*AssignmentPlan, error) {
 	return p, nil
 }
 
+// WithKeyMap requests a second FNV-1a fingerprint using caller-declared
+// byte classes, in the same transitions as KeyHash. MappedHash is zero
+// when not requested. Hash equality is never positive identity evidence.
+func (p *AssignmentPlan) WithKeyMap(classes [256]byte) *AssignmentPlan {
+	clone := *p
+	clone.keyMap = &classes
+	return &clone
+}
+
 // WithAssignments returns an independent immutable form plan sharing
 // its grammar with p. Passing nil removes the optional projection.
 func (p *FormPlan) WithAssignments(a *AssignmentPlan) *FormPlan {
@@ -94,7 +104,7 @@ func (p *FormPlan) WithAssignments(a *AssignmentPlan) *FormPlan {
 type Assignment struct {
 	KeyTokens, ValueTokens uint64
 	KeyClass               Class
-	KeyHash                uint32
+	KeyHash, MappedHash    uint32
 	KeyTags, ValueTags     uint16
 }
 

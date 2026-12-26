@@ -233,3 +233,50 @@ func TestFormValueInstructionsAcrossChunks(t *testing.T) {
 		}
 	}
 }
+
+func TestAssignmentAlternateKeyProjection(t *testing.T) {
+	assignments, err := CompileAssignments(AssignmentSpec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	base, _ := CompileFormPlan(FormSpec{})
+	var mapping [256]byte
+	for i := range mapping {
+		mapping[i] = byte(i) | 32
+	}
+	with := base.WithAssignments(assignments.WithKeyMap(mapping))
+	without := base.WithAssignments(assignments)
+	mapping = [256]byte{}
+	raw := []byte("A_X=one&a_x=two&bi.b=three")
+	cur, plain := with.Read(raw), without.Read(raw)
+	var pair FormPair
+	var prev Assignment
+	for j := 0; cur.Next(&pair, nil); j++ {
+		v := cur.Assignment()
+		if !plain.Next(&pair, nil) {
+			t.Fatal("missing base")
+		}
+		orig := plain.Assignment()
+		if v.KeyHash != orig.KeyHash || orig.MappedHash != 0 || v.MappedHash == 0 || j == 0 && v.KeyHash == v.MappedHash {
+			t.Fatal(j, v, orig)
+		}
+		if j == 1 && v.MappedHash != prev.MappedHash {
+			t.Fatal("case changed")
+		}
+		prev = v
+	}
+	var r FormReader
+	if err := r.Reset(with, 0, FormComponents{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	var e FormEvent
+	for i, c := range raw {
+		_, ok, err := r.Next([]byte{c}, i == len(raw)-1, &e)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i == len(raw)-1 && (!ok || prev != r.Assignment()) {
+			t.Fatal("split projection")
+		}
+	}
+}
