@@ -1,0 +1,41 @@
+package ragel
+
+import (
+	"bytes"
+	"encoding/base64"
+	"math/rand"
+	"testing"
+)
+
+func TestBase64Label(t *testing.T) {
+	std, url := base64.RawStdEncoding.Strict(), base64.RawURLEncoding.Strict()
+	r := rand.New(rand.NewSource(117))
+	alpha := []byte("abcdAz+/12-_\n\r==\xFE")
+	var dst, ref [144]byte
+	for i := 0; i < 16000; i++ {
+		src := make([]byte, r.Intn(152))
+		for k := range src {
+			src[k] = alpha[r.Intn(len(alpha))]
+		}
+		if i%3 == 0 {
+			src = []byte(url.EncodeToString(src[:min(len(src), 88)]) + "===")
+		}
+		p := Base64Label{TrimPadding: i%4 < 2, IgnoreCRLF: i%2 == 1}
+		v := src
+		if p.TrimPadding {
+			v = bytes.TrimRight(src, "=")
+		}
+		n, err := std.Decode(ref[:], v)
+		if err != nil {
+			n, err = url.Decode(ref[:], v)
+		}
+		ok := err == nil && (p.IgnoreCRLF || !bytes.ContainsAny(v, "\n\r"))
+		got := p.Decode(src, dst[:])
+		if (got.Status == 0) != ok || ok && (got.Written != n || !bytes.Equal(dst[:n], ref[:n])) {
+			t.Fatalf("case %d len=%d match=%t status=%d", i, len(src), ok, got.Status)
+		}
+	}
+	if (Base64Label{}).Decode([]byte("TWFu"), nil).Status&Overflow == 0 {
+		t.Fatal("short destination reported complete")
+	}
+}

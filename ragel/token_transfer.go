@@ -218,6 +218,7 @@ type RadixReader struct {
 	value               uint32
 	used, alphabet, pad uint8
 	closed              bool
+	rawOnly, skipCRLF   bool
 }
 
 func (r *RadixReader) Reset(kind TransferKind) {
@@ -270,8 +271,11 @@ func (r *RadixReader) Feed(src, dst []byte, final bool) (n int, facts TransferFa
 			}
 		} else {
 			for _, c := range src {
+				if r.skipCRLF && (c == '\r' || c == '\n') {
+					continue
+				}
 				if c == '=' {
-					if r.used < 2 || r.used+r.pad >= 4 {
+					if r.rawOnly || r.used < 2 || r.used+r.pad >= 4 {
 						r.f.Status |= Invalid
 						break
 					}
@@ -348,4 +352,25 @@ func (t TransferToken) Decode(dst []byte) TransferFacts {
 		return f
 	}
 	return TransferFacts{Status: Invalid}
+}
+
+// Base64Label describes one raw Base64 field. Either the standard or
+// URL-safe alphabet is permitted, never both in the same field. The raw
+// decoder always verifies the unused bits. Optional terminal '=' bytes
+// belong to the envelope and are removed before ignoring line breaks.
+type Base64Label struct {
+	TrimPadding, IgnoreCRLF bool
+}
+
+// Decode consumes a complete isolated label and returns independent facts
+// for the decoded layer. Any uncommitted output must be discarded on error.
+func (p Base64Label) Decode(src, dst []byte) TransferFacts {
+	if p.TrimPadding {
+		src = bytes.TrimRight(src, "=")
+	}
+	var r RadixReader
+	r.Reset(Base64Transfer)
+	r.rawOnly, r.skipCRLF = true, p.IgnoreCRLF
+	_, f := r.Feed(src, dst, true)
+	return f
 }
