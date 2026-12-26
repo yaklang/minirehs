@@ -12,16 +12,29 @@ type HTTPSpec struct {
 	Length, Transfer, ContentType Role
 	Media                         *MediaPlan
 	Terms                         map[Role]*LiteralMask
+	// Body rules may refer only to the committed media, BodyRole and
+	// other such rules. Omit them for a framing-only plan.
+	BodyRole  Role
+	BodyRules []Production
+	Chunks    *ChunkPlan
+	// LineWindow limits line-ending telemetry, not message parsing.
+	// Zero observes every physical line.
+	LineWindow int
 }
 
 // HTTPPlan dispatches at the colon. A plan is immutable and never
 // retains a cursor or a source buffer.
 type HTTPPlan struct {
-	start    *StartPlan
-	headers  *HeaderPlan
-	response bool
-	media    *MediaPlan
-	actions  []httpAction
+	start     *StartPlan
+	headers   *HeaderPlan
+	response  bool
+	media     *MediaPlan
+	actions   []httpAction
+	body      *GrammarPlan
+	plainBody HTTPBodyFacts
+	role      Role
+	chunks    *ChunkPlan
+	window    int
 }
 
 type HTTPFieldKind uint8
@@ -68,6 +81,28 @@ func CompileHTTPPlan(s HTTPSpec) (*HTTPPlan, error) {
 		if m == nil || len(m.trans) == 0 || !assign(role, HTTPLiterals, m) {
 			return nil, errors.New("ragel: invalid HTTP literal role")
 		}
+	}
+	if s.LineWindow < 0 {
+		return nil, errors.New("ragel: negative HTTP line window")
+	}
+	p.window, p.role, p.chunks = s.LineWindow, s.BodyRole, s.Chunks
+	if p.chunks == nil {
+		p.chunks, _ = CompileChunkPlan(ChunkSpec{Trailers: p.headers})
+	}
+	if len(s.BodyRules) > 0 {
+		body, err := CompileSchema(Schema{Media: p.media, Grammar: Grammar{Rules: s.BodyRules}})
+		if err != nil {
+			return nil, err
+		}
+		for _, op := range body.nodes {
+			switch op.op {
+			case condFalse, condTrue, condRole, condChoice, condMedia:
+			default:
+				return nil, errors.New("ragel: body selector depends on unavailable field")
+			}
+		}
+		p.body = body
+		p.plainBody = p.evaluateBody(MediaReference{})
 	}
 	return p, nil
 }

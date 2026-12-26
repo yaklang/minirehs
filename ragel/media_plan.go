@@ -355,16 +355,19 @@ func (s *GrammarStream) BindMedia(f *MediaFacts) error {
 	if s.plan == nil || s.active || f == nil || f.plan == nil || s.plan.media != f.plan {
 		return errGrammarLifecycle
 	}
-	m := &s.media
+	s.media.commit(f, 0)
+	return nil
+}
+
+func (m *MediaReference) commit(f *MediaFacts, base int) {
 	if m.Present {
 		m.Status |= f.Status | Invalid | Recovered
 	} else {
-		*m = MediaReference{Start: f.Start, End: f.End, Classes: f.Classes, Status: f.Status, Present: true}
+		*m = MediaReference{Start: base + f.Start, End: base + f.End, Classes: f.Classes, Status: f.Status, Present: true}
 	}
 	if m.Status != 0 {
 		m.Classes = 0
 	}
-	return nil
 }
 
 func (s *GrammarStream) Media() MediaReference { return s.media }

@@ -133,6 +133,10 @@ func (r *StartReader) Status() GrammarStatus {
 // Next consumes through the first LF. A CR run is held as a length until
 // the next octet distinguishes embedded data from a line terminator.
 func (r *StartReader) Next(b []byte, final bool, out *StartLine) (used int, ok bool, err error) {
+	return r.next(b, final, out, nil)
+}
+
+func (r *StartReader) next(b []byte, final bool, out *StartLine, raw *httpAtoms) (used int, ok bool, err error) {
 	if r.plan == nil || out == nil || r.done {
 		return 0, false, errGrammarLifecycle
 	}
@@ -140,7 +144,7 @@ func (r *StartReader) Next(b []byte, final bool, out *StartLine) (used int, ok b
 		return 0, false, errGrammarOffset
 	}
 	for used < len(b) {
-		if r.cr == 0 && len(b)-used >= 8 && r.canSkip() {
+		if raw == nil && r.cr == 0 && len(b)-used >= 8 && r.canSkip() {
 			// Once URI shape and literal projections are settled, word-at-a-time
 			// scanning still observes both separators, CR and LF.
 			x := binary.LittleEndian.Uint64(b[used:])
@@ -152,6 +156,9 @@ func (r *StartReader) Next(b []byte, final bool, out *StartLine) (used int, ok b
 			}
 		}
 		c := b[used]
+		if raw != nil {
+			raw.put(c)
+		}
 		used++
 		if c == '\n' {
 			r.event.Terminated = true

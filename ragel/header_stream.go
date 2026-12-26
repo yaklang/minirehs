@@ -75,6 +75,9 @@ func (r *HeaderReader) next(chunk []byte, final bool, out *HeaderEvent, http *HT
 		pos := r.pos
 		r.pos++
 		used++
+		if http != nil && http.baseline {
+			http.raw.put(b)
+		}
 		if b == '\n' {
 			e.Terminated = true
 			break
@@ -143,11 +146,13 @@ func (r *HeaderReader) next(chunk []byte, final bool, out *HeaderEvent, http *HT
 // HTTPHeaderReader commits a field and its control projection together.
 // A partial event does not become a declaration for a later field.
 type HTTPHeaderReader struct {
-	plan    *HTTPPlan
-	line    HeaderReader
-	limit   int
-	value   httpValue
-	control HTTPControl
+	baseline bool
+	raw      httpAtoms
+	plan     *HTTPPlan
+	line     HeaderReader
+	limit    int
+	value    httpValue
+	control  HTTPControl
 }
 
 func (r *HTTPHeaderReader) Reset(p *HTTPPlan, offset, lengthLimit int) error {
@@ -158,6 +163,7 @@ func (r *HTTPHeaderReader) Reset(p *HTTPPlan, offset, lengthLimit int) error {
 		return err
 	}
 	r.plan, r.limit, r.control = p, lengthLimit, HTTPControl{}
+	r.baseline, r.raw = false, httpAtoms{}
 	return nil
 }
 

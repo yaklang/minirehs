@@ -134,6 +134,10 @@ func chunkSpace(c byte) bool { return c == ' ' || c == '\t' }
 // complete message or an undecipherable size belongs to the caller.
 // No guessed size can turn that suffix into another chunk.
 func (r *ChunkReader) Next(src []byte, final bool, out *ChunkEvent) (used int, ok bool, err error) {
+	return r.next(src, final, out, nil)
+}
+
+func (r *ChunkReader) next(src []byte, final bool, out *ChunkEvent, raw *httpAtoms) (used int, ok bool, err error) {
 	if r.plan == nil || out == nil || r.Done() {
 		return 0, false, errGrammarLifecycle
 	}
@@ -165,6 +169,9 @@ func (r *ChunkReader) Next(src []byte, final bool, out *ChunkEvent) (used int, o
 			continue
 		}
 		c := src[used]
+		if raw != nil {
+			raw.put(c)
+		}
 		pos := f.Next
 		f.Next++
 		used++
