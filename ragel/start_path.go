@@ -55,6 +55,9 @@ func (p *PathPrefix) Next(path []byte, out *PathSegment) (bool, error) {
 // An absolute URI is left to that grammar to resolve the authority first.
 func (r *StartReader) NextPath(b []byte, final bool, out *StartLine, path *PathPrefix) (used int, ok bool, err error) {
 	if path == nil || r.response {
+		if path != nil && path.reader.plan != nil {
+			*path = PathPrefix{}
+		}
 		return r.Next(b, final, out)
 	}
 	if r.plan == nil || out == nil || r.done || path.reader.plan == nil || path.reader.done || path.read != 0 {
@@ -207,8 +210,12 @@ func (r *StartReader) endOrigin(b []byte) int {
 
 // SplitStartPath is SplitStart with a caller-owned path cursor. It has the
 // same borrowed line, remaining header bytes and HTTPHead initialization.
+// Responses and a nil path plan disable projection and clear any prior cursor.
 func (h *HTTPHead) SplitStartPath(p *HTTPPlan, data []byte, out *StartLine, plan *PathPlan, path *PathPrefix) (line, rest []byte) {
 	if path == nil || plan == nil || p.response {
+		if path != nil {
+			*path = PathPrefix{}
+		}
 		return h.SplitStart(p, data, out)
 	}
 	var r StartReader

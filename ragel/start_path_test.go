@@ -189,3 +189,78 @@ func TestStartPathTargetWindows(t *testing.T) {
 		}
 	}
 }
+
+func TestStartPathIsolation(t *testing.T) {
+	request, response := exampleHTTPMessage(t, false), exampleHTTPMessage(t, true)
+	paths, err := CompilePathSchema(pathDecisionSchema())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var h HTTPHead
+	var prefix PathPrefix
+	var line StartLine
+	var seg PathSegment
+	data := []byte("GET /catalog/tag/title HTTP/1.1\r\nmore")
+	status := []byte("HTTP/1.1 204 Ready\r\nmore")
+	for _, mode := range []string{"off", "response", "chunked input"} {
+		h.SplitStartPath(request, data, &line, paths, &prefix)
+		if prefix.Facts().Exports == 0 || prefix.count == 0 {
+			t.Fatal("no directories")
+		}
+		switch mode {
+		case "off":
+			h.SplitStartPath(request, data, &line, nil, &prefix)
+		case "response":
+			h.SplitStartPath(response, status, &line, paths, &prefix)
+			if line.Code != 204 {
+				t.Fatal(line)
+			}
+		default:
+			var r StartReader
+			_ = r.Reset(response.start, 0, true)
+			_, _, _ = r.NextPath(status[:3], false, &line, &prefix)
+			_, _, _ = r.NextPath(status[3:], true, &line, &prefix)
+			if line.Code != 204 {
+				t.Fatal(line)
+			}
+		}
+		if prefix.Facts() != (PathFacts{}) || prefix.count != 0 {
+			t.Fatal(mode, "stale facts")
+		}
+		if _, err := prefix.Next(data, &seg); err == nil {
+			t.Fatal(mode, "stale cursor")
+		}
+	}
+}
+
+func TestStartPathAllocations(t *testing.T) {
+	plan := exampleHTTPMessage(t, false)
+	paths, err := CompilePathSchema(pathDecisionSchema())
+	if err != nil {
+		t.Fatal(err)
+	}
+	wire := []byte("GET /catalog/tag/a/b/c/d/leaf?ref=page HTTP/1.1\r\nmore")
+	n := testing.AllocsPerRun(50, func() {
+		var head HTTPHead
+		var line StartLine
+		var prefix PathPrefix
+		var seg PathSegment
+		src, _ := head.SplitStartPath(plan, wire, &line, paths, &prefix)
+		path := src[line.PathStart:line.PathEnd]
+		for {
+			ok, err := prefix.Next(path, &seg)
+			if err != nil {
+				panic(err)
+			}
+			if !ok || !seg.More {
+				break
+			}
+		}
+		if prefix.Facts().Bytes != len(path) {
+			panic("incomplete path")
+		}
+	})
+	if n != 0 {
+		t.Fatalf("allocations per request: %g", n)
+	}
+}
