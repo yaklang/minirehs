@@ -1693,22 +1693,7 @@ func appendDecodedB64TokenInto(seg []byte, dst *[512]byte, writePos int, require
 	} else if classes&b64URL != 0 {
 		enc = base64.URLEncoding
 	}
-	n, err := enc.Decode(decBuf[:], trimmed)
-	if err != nil || n < 4 {
-		return writePos
-	}
-	var counts uint32
-	for i, c := range decBuf[:n] {
-		counts += decodedClass[c]
-		decBuf[i] = asciiLowerLUT[c]
-	}
-	printable, hasSpaceOrOp := counts&0xffff, counts>>16 != 0
-	isJavaMagic := n >= 4 && decBuf[0] == 0xac && decBuf[1] == 0xed
-	minPrintable := 0.72
-	if requireSpaceOrOp {
-		minPrintable = 0.88
-	}
-	if isJavaMagic || (float64(printable)/float64(n) >= minPrintable && (!requireSpaceOrOp || hasSpaceOrOp)) {
+	if n := decodeB64Preview(trimmed, &decBuf, enc, requireSpaceOrOp); n > 0 {
 		if writePos > 0 && writePos < len(dst) {
 			dst[writePos] = ' '
 			writePos++
@@ -1722,6 +1707,59 @@ func appendDecodedB64TokenInto(seg []byte, dst *[512]byte, writePos int, require
 		stats.B64Len = writePos
 	}
 	return writePos
+}
+
+// Base64WordTags supplies the low three tag bits of a WordSpec or
+// RecordSpec for unpadded URL-alphabet tokens. Other bits remain free.
+func Base64WordTags() (out [256]byte) {
+	for c, t := range tokenClass {
+		if t&b64Std == 0 && c != '=' {
+			out[c] = t & (b64Upper | b64Other | b64Punct)
+		}
+	}
+	return
+}
+
+// Base64WordPreview reports whether the stream's bounded text preview
+// would open a derived view of one unpadded URL-alphabet word. tags is
+// the OR of Base64WordTags on this exact spelling. For a long token the
+// decision concerns only its bounded prefix, not its remaining suffix.
+func Base64WordPreview(src []byte, tags byte) bool {
+	n := len(src)
+	if n < 16 || (n <= 680 && n%4 == 1) || tags&(b64Upper|b64Other) != b64Upper|b64Other || n < 24 && tags&b64Punct == 0 {
+		return false
+	}
+	src = src[:min(n, 680)]
+	classes := eligibleB64Classes(src, nil, false)
+	if classes&(b64Upper|b64Other) != b64Upper|b64Other {
+		return false
+	}
+	var buf [512]byte
+	return decodeB64Preview(src, &buf, base64.RawURLEncoding, classes&b64Punct == 0) > 0
+}
+
+// Decoding, printable accounting and normalization are shared by
+// streaming and word-level callers. No partial output can be admitted.
+func decodeB64Preview(trimmed []byte, decBuf *[512]byte, enc *base64.Encoding, requireSpaceOrOp bool) int {
+	n, err := enc.Decode(decBuf[:], trimmed)
+	if err != nil || n < 4 {
+		return 0
+	}
+	var counts uint32
+	for i, c := range decBuf[:n] {
+		counts += decodedClass[c]
+		decBuf[i] = asciiLowerLUT[c]
+	}
+	printable, hasSpaceOrOp := counts&0xffff, counts>>16 != 0
+	isJavaMagic := n >= 4 && decBuf[0] == 0xac && decBuf[1] == 0xed
+	minPrintable := 0.72
+	if requireSpaceOrOp {
+		minPrintable = 0.88
+	}
+	if isJavaMagic || (float64(printable)/float64(n) >= minPrintable && (!requireSpaceOrOp || hasSpaceOrOp)) {
+		return n
+	}
+	return 0
 }
 
 // ==================== 3-Layer Pipelined Streaming Transducer ====================

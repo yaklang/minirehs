@@ -434,3 +434,31 @@ func TestPercentHexAlphabet(t *testing.T) {
 		}
 	}
 }
+
+func TestBase64WordPreview(t *testing.T) {
+	tags := Base64WordTags()
+	for _, s := range []string{
+		"", "a", "abcdefghijklmnop", "ABCDEF0123456789", "AbCdEf01234567890",
+		"bGlnaHQgYmx1ZSBza3kgYW5kIGdyZWVuIHRyZWVz",
+		strings.Repeat("QUFC", 175) + "a", "a" + strings.Repeat("QUFC", 200),
+		strings.Repeat("YWJj", 8), strings.Repeat("YWJj", 7) + "IGQ",
+		strings.Repeat("YWJj", 7) + "IGQ_", strings.Repeat("YWJj", 7) + "KG4-",
+	} {
+		b := []byte(s)
+		var bucket byte
+		for _, c := range b {
+			bucket |= tags[c]
+		}
+		var tracker b64Tracker
+		tracker.reset()
+		for i, c := range b {
+			tracker.step(c, i, false)
+		}
+		var buf [512]byte
+		var stats StreamStats
+		tracker.finish(b, len(b), &buf, &stats, false)
+		if Base64WordPreview(b, bucket|0xf8) != (stats.B64Len > 0) {
+			t.Fatalf("preview disagrees at length %d", len(s))
+		}
+	}
+}
