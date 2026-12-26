@@ -102,3 +102,31 @@ func BenchmarkASCIIClassifier(b *testing.B) {
 		}
 	}
 }
+
+func TestLongestPrefix(t *testing.T) {
+	m, err := CompileASCIIClassifier([]string{"", "ab", "(?i:abc)", "ab[cd]", "abcde", "abc"}, 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		input string
+		bits  uint64
+		end   int
+	}{
+		{"", 1, 0}, {"zab", 1, 0}, {"ab", 2, 2}, {"abcf", 44, 3}, {"abcd.F", 44, 3},
+		{"ABC", 4, 3}, {"abd", 8, 3}, {"abcde\xff", 16, 5}, {"\xffab", 1, 0}, {"ab\xffcde", 2, 2},
+	} {
+		if bits, end := m.LongestPrefix([]byte(tc.input)); bits != tc.bits || end != tc.end {
+			t.Fatalf("prefix of %q = %x/%d, want %x/%d", tc.input, bits, end, tc.bits, tc.end)
+		}
+	}
+	for _, empty := range []*ASCIIClassifier{nil, {}} {
+		if bits, end := empty.LongestPrefix([]byte("abc")); bits != 0 || end != 0 {
+			t.Fatal("uninitialized machine accepted a prefix")
+		}
+	}
+	text := []byte("abc " + strings.Repeat("z", 1<<15))
+	if n := testing.AllocsPerRun(500, func() { m.LongestPrefix(text) }); n != 0 {
+		t.Fatalf("prefix classifier allocated %v", n)
+	}
+}

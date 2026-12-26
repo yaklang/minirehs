@@ -113,3 +113,25 @@ func (m *ASCIIClassifier) ClassifyWithMask(data []byte) (uint64, [4]uint64) {
 	}
 	return m.output[state], mask
 }
+
+// LongestPrefix reports the outputs at the longest accepted prefix and
+// its end offset. A dead transition (including a high byte) stops the
+// search. A successful empty match has a nonzero output and end 0.
+// No byte following a dead transition is visited.
+func (m *ASCIIClassifier) LongestPrefix(data []byte) (bits uint64, end int) {
+	if m == nil || len(m.next) < 2 {
+		return 0, 0
+	}
+	state := uint16(1)
+	bits = m.output[state]
+	for i, c := range data {
+		state = m.next[state][c]
+		if state == 0 {
+			break
+		}
+		if accepted := m.output[state]; accepted != 0 {
+			bits, end = accepted, i+1
+		}
+	}
+	return bits, end
+}
