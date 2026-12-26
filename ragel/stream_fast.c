@@ -598,38 +598,38 @@ int ragel_c_prog_set_trie(
 // into a byte index when that saves space. A pair that needs ordered
 // dispatch is a distinct transition, just like any destination state.
 static void ragel_pack_product(ragel_c_prod *pr) {
-    enum { WIDTH = 1024, ROW = 256 };
+    enum { WIDTH = 1024, MAX_COLUMNS = 256 };
     if (pr->alpha_shift != 5 || pr->num_states < 2) return;
     uint8_t index[WIDTH];
-    unsigned representatives[ROW], count = 0;
-    // Hash in row order. A hash match only nominates a column for
-    // comparison. Stops and ordinary destinations must agree in every row.
-    uint32_t hashes[WIDTH] = {0};
-    for (unsigned i = 0; i < pr->num_states; ++i)
-        for (unsigned c = 0; c < WIDTH; ++c)
-            hashes[c] = hashes[c] * 65599u + pr->trans2[i * WIDTH + c];
+    unsigned representatives[MAX_COLUMNS], count = 0;
+    // Independent weighted terms let the compiler reduce a column in
+    // parallel. A checksum match only nominates a column for memcmp,
+    // including every ordered stop and every ordinary destination.
+    const unsigned n = pr->num_states;
+    const size_t bytes = n * sizeof(*pr->trans2);
+    uint32_t hashes[MAX_COLUMNS];
     for (unsigned c = 0; c < WIDTH; ++c) {
+        const uint16_t *column = pr->trans2 + c * n;
+        uint32_t hash = 0;
+        for (unsigned i = 0; i < n; ++i) hash += (i + 1u) * column[i];
         unsigned j;
         for (j = 0; j < count; ++j) {
-            if (hashes[representatives[j]] != hashes[c]) continue;
-            unsigned i = 0;
-            while (i < pr->num_states && pr->trans2[i * WIDTH + c] ==
-                   pr->trans2[i * WIDTH + representatives[j]]) ++i;
-            if (i == pr->num_states) break;
+            if (hashes[j] == hash &&
+                !memcmp(column, pr->trans2 + representatives[j] * n, bytes)) break;
         }
         if (j == count) {
-            if (count == ROW) return;
+            if (count == MAX_COLUMNS) return;
+            hashes[count] = hash;
             representatives[count++] = c;
         }
         index[c] = (uint8_t)j;
     }
-    uint16_t *packed = malloc(pr->num_states * ROW * sizeof(*packed) + sizeof(index));
+    uint16_t *packed = malloc(count * bytes + sizeof(index));
     if (!packed) return;
-    pr->pair_index = (uint8_t *)(packed + pr->num_states * ROW);
+    pr->pair_index = (uint8_t *)(packed + count * n);
     memcpy(pr->pair_index, index, sizeof(index));
-    for (unsigned i = 0; i < pr->num_states; ++i)
-        for (unsigned c = 0; c < count; ++c)
-            packed[i * ROW + c] = pr->trans2[i * WIDTH + representatives[c]];
+    for (unsigned c = 0; c < count; ++c)
+        memcpy(packed + c * n, pr->trans2 + representatives[c] * n, bytes);
     free(pr->trans2);
     pr->trans2 = packed;
 }
@@ -669,24 +669,23 @@ int ragel_c_prog_add_prod(
         uint32_t stride2 = 1u << (2u * shift);
         pr->trans2 = (uint16_t *)malloc((size_t)pr->num_states * (size_t)stride2 * sizeof(uint16_t));
         if (pr->trans2) {
-            for (uint32_t s = 0; s < pr->num_states; ++s) {
-                uint16_t *row2 = pr->trans2 + (size_t)s * stride2;
-                const uint32_t *row1 = pr->trans + (size_t)s * stride;
-                for (uint32_t c0 = 0; c0 < stride; ++c0) {
-                    uint32_t v0 = row1[c0];
+            // A pair selects a contiguous column before the previous
+            // state is ready. Build one first-symbol group at a time.
+            const uint32_t n = pr->num_states;
+            for (uint32_t c0 = 0; c0 < stride; ++c0) {
+                uint16_t *group = pr->trans2 + c0 * stride * n;
+                for (uint32_t s = 0; s < n; ++s) {
+                    uint32_t v0 = pr->trans[s * stride + c0];
                     if (s == dead_state || (v0 & 0x80000000u) || v0 == dead_state) {
                         for (uint32_t c1 = 0; c1 < stride; ++c1) {
-                            row2[(c0 << shift) | c1] = 0xFFFFu;
+                            group[c1 * n + s] = 0xFFFFu;
                         }
                     } else {
                         const uint32_t *next_row = pr->trans + (size_t)v0 * stride;
                         for (uint32_t c1 = 0; c1 < stride; ++c1) {
                             uint32_t v1 = next_row[c1];
-                            if ((v1 & 0x80000000u) || v1 == dead_state) {
-                                row2[(c0 << shift) | c1] = 0xFFFFu;
-                            } else {
-                                row2[(c0 << shift) | c1] = (uint16_t)v1;
-                            }
+                            group[c1 * n + s] = ((v1 & 0x80000000u) || v1 == dead_state)
+                                ? 0xFFFFu : (uint16_t)v1;
                         }
                     }
                 }
@@ -4240,9 +4239,8 @@ static inline int ragel_prefix_effect(const ragel_c_prog *p, uint16_t next,
 }
 
 static inline uint16_t ragel_product_pair(const ragel_c_prod *pr, uint16_t state, unsigned col) {
-    if (pr->pair_index)
-        return pr->trans2[((uint32_t)state << 8) | pr->pair_index[col]];
-    return pr->trans2[((uint32_t)state << (2 * pr->alpha_shift)) | col];
+    if (pr->pair_index) col = pr->pair_index[col];
+    return pr->trans2[(size_t)col * pr->num_states + state];
 }
 
 // Specialize for zero, one or two active products. The caller
@@ -4265,8 +4263,6 @@ static inline RAGEL_FORCEINLINE int32_t ragel_step_products(
     if (st->dec_limit >= RAGEL_SD_QUOTE_LIMIT) watch &= ~(PAIR_DQUOTE | PAIR_SQUOTE);
 
     const unsigned events = ragel_adj_events(watch);
-    const unsigned qa = pr0->pair_index ? 8 : 2 * sh0;
-    const unsigned qb = pr1->pair_index ? 8 : 2 * sh1;
     int32_t i = pos;
     while (i < end) {
         // Speculate from the previous two bytes, then compare the
@@ -4285,8 +4281,8 @@ static inline RAGEL_FORCEINLINE int32_t ragel_step_products(
                 event = (unsigned)(item | pairs[ragel_adj_key(data + i + 1)]) & events;
                 cx = (uint8_t)(item >> ADJ_X);
                 cy = (uint8_t)(item >> ADJ_Y);
-                if (active & 1u) a = pr0->trans2[((unsigned)s0 << qa) | ((item >> ADJ_P0) & ADJ_COLUMN_MASK)];
-                if (active & 2u) b = pr1->trans2[((unsigned)s1 << qb) | ((item >> ADJ_P1) & ADJ_COLUMN_MASK)];
+                if (active & 1u) a = pr0->trans2[((item >> ADJ_P0) & ADJ_COLUMN_MASK) * pr0->num_states + s0];
+                if (active & 2u) b = pr1->trans2[((item >> ADJ_P1) & ADJ_COLUMN_MASK) * pr1->num_states + s1];
             } else {
                 uint64_t x = keys[data[i]], y = keys[data[i + 1]], z = keys[data[i + 2]];
                 event = (unsigned)((x & (y >> 16)) | (y & (z >> 16))) & watch;
@@ -4306,7 +4302,9 @@ static inline RAGEL_FORCEINLINE int32_t ragel_step_products(
             uint16_t mid = ac16[predicted * stride + cx];
             uint16_t next = ac16[(mid & 0x7fffu) * stride + cy];
             if (RAGEL_UNLIKELY(event | ((a | b) & 0x8000u))) break;
-            uint16_t actual = ac16[(state * stride) + cx];
+            // Equal incoming states already share the exact first edge,
+            // including its output bit. Only divergent rows need a read.
+            uint16_t actual = state == predicted ? mid : ac16[(state * stride) + cx];
             if (RAGEL_UNLIKELY(actual != mid)) {
                 mid = actual;
                 if (mid & 0x8000u) break;
