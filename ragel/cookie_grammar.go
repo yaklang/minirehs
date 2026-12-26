@@ -21,6 +21,7 @@ const (
 type CookieGrammar struct {
 	fields     *CookiePlan
 	compact    *cookieHeadPlan
+	object     *cookieObjectPlan
 	fragment   *GrammarPlan
 	extra      *ASCIIClassifier
 	extraLimit int
@@ -299,6 +300,10 @@ func (s *cookieScan) value(g *CookieGrammar, b byte, i int, space bool) {
 	}
 	if s.object {
 		s.obj.step(p.objects, b, i)
+		if g.object != nil && s.forms && s.obj.candidate&1 != 0 {
+			d := g.object
+			s.extraState = d.lex[int(s.extraState)*d.width+int(d.class[b])]
+		}
 	}
 	if s.extra && (g.extraLimit == 0 || i < g.extraLimit) {
 		s.extraState = g.extra.next[s.extraState][b]
@@ -344,7 +349,13 @@ func (r *CookieReader) complete(end int, out *CookieEvent) {
 		p := g.fields
 		if s.object && s.obj.depth != 0 {
 			e.AssignmentDepth = s.obj.finish(p.objects, end-e.Equal-1)
-			e.Value = CookieValue{}
+			if s.obj.depth != 1 || g.object == nil || !s.forms || end != e.End {
+				e.Value = CookieValue{}
+			} else {
+				e.Value.Known, e.Value.FormsKnown = true, true
+				e.Value.Forms = p.forms.output[s.formState]
+				g.object.publish(e, s.extraState)
+			}
 		} else if s.forms && end == e.End {
 			e.Value.Known = true
 			if s.formState == 0 || p.formLimit == 0 || n <= p.formLimit {

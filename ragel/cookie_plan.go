@@ -235,7 +235,13 @@ func (c *CookieCursor) next(out *CookiePair, names *CookieNames, g *CookieGramma
 		}
 		end := -1
 		if p.objects != nil && len(b) > 0 && b[0] == '%' {
-			end, _, out.AssignmentDepth = p.objects.objectEnd(b, ';', wire)
+			if g != nil && g.object != nil && !out.NameMatch && out.Equal > a && len(b) > 1 && b[1] == '7' {
+				if objectHead(b) == 6 {
+					end = g.object.read(b, p, event, wire)
+				}
+			} else {
+				end, _, out.AssignmentDepth = p.objects.objectEnd(b, ';', wire)
+			}
 		}
 		if end < 0 {
 			if p.forms != nil && !out.NameMatch && out.Equal > a {
