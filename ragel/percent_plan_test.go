@@ -161,3 +161,57 @@ func TestPercentProjectionFieldReuse(t *testing.T) {
 		t.Fatalf("allocs = %v", allocs)
 	}
 }
+
+func TestPercentFoldedFacts(t *testing.T) {
+	b := NewBuilder()
+	spec := []LiteralBit{{Text: "banana", Bit: 0}, {Text: "+", Bit: 1}, {Text: " ", Bit: 2}, {Text: "cat", Bit: 63}}
+	b.ObserveLiterals(spec...)
+	program, err := b.Compile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer program.Close()
+	reference, err := CompileLiteralMask(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, pr := range []*Program{program, program.PureGoView()} {
+		sc, err := pr.NewScratch()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, options := range []PercentOptions{{}, {PlusAsSpace: true}, {EscapedPlusAsSpace: true}, {PreserveEscapedNUL: true}} {
+			p := CompilePercentPlan(options)
+			r := rand.New(rand.NewSource(7028))
+			found := 0
+			for i := 0; i < 1200; i++ {
+				pieces := []string{"BAN%41na", "CaT", "a%2bb", "a+B", "%20", "%56", "%4A", "%2520", "%00", "c%41t", "%70qr", "space here", "%0d", "Ü"}
+				raw := []byte(strings.Repeat("Aa", i%108) + "Ba%4Eana")
+				for j := i % 9; j > 0; j-- {
+					raw = append(raw, pieces[r.Intn(len(pieces))]...)
+				}
+				if _, err := pr.ScanStream(raw, 0, StreamOptions{EnableInlineDecode: true, CollectMorphology: true}, sc); err != nil {
+					t.Fatal(err)
+				}
+				var buf [512]byte
+				d, ok := p.Decode(buf[:0], raw, nil)
+				if !ok {
+					continue
+				}
+				if facts, known := p.FoldedLiteralFacts(sc, len(d)); known {
+					found++
+					want, _ := reference.Matches(d)
+					if facts != want || !bytes.EqualFold(d, sc.NormBytes()) {
+						t.Fatalf("case %d misaligned", i)
+					}
+					if _, ok := p.FoldedLiteralFacts(sc, len(d)-1); ok {
+						t.Fatal("accepted prefix")
+					}
+				}
+			}
+			if found < 100 {
+				t.Fatal("no folded facts for ordinary views")
+			}
+		}
+	}
+}

@@ -117,26 +117,46 @@ func (p *PercentPlan) decode(dst, src []byte, seen *[4]uint64, kept *bool) ([]by
 // separate case-preserving or layer-limited view is still needed. The
 // returned slice is valid only for the current Scratch epoch.
 func (p *PercentPlan) Borrow(sc *Scratch) ([]byte, bool) {
-	if sc == nil || p == nil {
+	if !p.foldAligned(sc) || sc.Stats.URLDecodedUpper || sc.Stats.RawByteMask[1]&0x07fffffe != 0 {
 		return nil, false
 	}
 	s := &sc.Stats
-	if !s.SingleLayerURL || !s.HasDecoded || s.NormLen <= 0 || s.URLDecodedUpper ||
-		s.RawByteMask[0]&(1<<'%') == 0 || s.NormByteMask == ([4]uint64{}) ||
-		s.RawByteMask[1]&0x07fffffe != 0 || s.NormHighBytes != 0 || s.HighBytes != 0 ||
-		s.RawByteMask[0]&1 != 0 || s.NormByteMask[0]&(1|1<<'%') != 0 ||
-		s.BytesTotal-s.NormLen != 2*(s.URLEncBytes/3) || s.URLEncBytes < 3 ||
-		s.NullBytes != 0 || s.Backslashes != 0 || s.CommentHits != 0 || s.HexUniEsc != 0 || s.HTMLEntCount != 0 ||
-		s.QueryPlusDecoded != p.options.PlusAsSpace && s.RawByteMask[0]&(1<<'+') != 0 ||
-		p.options.EscapedPlusAsSpace && s.NormByteMask[0]&(1<<'+') != 0 {
-		return nil, false
-	}
 	for i, b := range s.NormByteMask {
 		if p.options.Reject[i]&b != 0 {
 			return nil, false
 		}
 	}
 	return sc.NormBytes(), true
+}
+
+// FoldedLiteralFacts returns the passive literal matches for a successful
+// full-field Decode of size n in this Scratch epoch. Only the ASCII-folded
+// spelling is shared. The caller must still validate Decode and use its own
+// case-preserving bytes and mask for any case-sensitive operation. Neither
+// partial fields nor subsequent decoding layers are eligible.
+func (p *PercentPlan) FoldedLiteralFacts(sc *Scratch, n int) (uint64, bool) {
+	if sc == nil || sc.Stats.NormLen != n || !p.foldAligned(sc) {
+		return 0, false
+	}
+	return sc.LiteralFacts(TrackDecoded)
+}
+
+func (p *PercentPlan) foldAligned(sc *Scratch) bool {
+	if sc == nil || p == nil {
+		return false
+	}
+	s := &sc.Stats
+	if !s.SingleLayerURL || !s.HasDecoded || s.NormLen <= 0 ||
+		s.RawByteMask[0]&(1<<'%') == 0 || s.NormByteMask == ([4]uint64{}) ||
+		s.NormHighBytes != 0 || s.HighBytes != 0 ||
+		s.RawByteMask[0]&1 != 0 || s.NormByteMask[0]&(1|1<<'%') != 0 ||
+		s.BytesTotal-s.NormLen != 2*(s.URLEncBytes/3) || s.URLEncBytes < 3 ||
+		s.NullBytes != 0 || s.Backslashes != 0 || s.CommentHits != 0 || s.HexUniEsc != 0 || s.HTMLEntCount != 0 ||
+		s.QueryPlusDecoded != p.options.PlusAsSpace && s.RawByteMask[0]&(1<<'+') != 0 ||
+		p.options.EscapedPlusAsSpace && s.NormByteMask[0]&(1<<'+') != 0 {
+		return false
+	}
+	return true
 }
 
 // PercentProjection records one immutable, case-preserving layer of one
