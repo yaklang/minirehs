@@ -135,8 +135,16 @@ func TestLiteralMaskRowEncoding(t *testing.T) {
 			t.Fatalf("size %d whole %x/%x", n, lo, hi)
 		}
 		var state uint16
+		var view LiteralView
 		for i, c := range raw {
 			next, lo, hi := mask.Step(state, c)
+			mask.Observe(&view, raw[i:i+1])
+			if view.state != next {
+				t.Fatalf("size %d byte %d: chunk state %d, want %d", n, i, view.state, next)
+			}
+			if a, b := mask.Terminal(raw[:i+1]); a != lo || b != hi {
+				t.Fatalf("size %d byte %d: terminal %x/%x, want %x/%x", n, i, a, b, lo, hi)
+			}
 			if i == n-1 && (lo != 1 || hi != 1<<63) || i < n-1 && lo != 0 {
 				t.Fatalf("size %d byte %d outputs %x/%x", n, i, lo, hi)
 			}

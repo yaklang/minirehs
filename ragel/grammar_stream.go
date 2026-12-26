@@ -516,13 +516,15 @@ func observeGrammarByte(v *ViewFacts, b byte, i int, ident bool, lastKind byte) 
 
 func (l *wordState) step(lex *grammarLexicon, b byte, i int, ident bool, seen uint64) uint64 {
 	var hits uint64
-	for j, m := range lex.ac {
-		if m == nil {
-			continue
-		}
-		state, lo, _ := m.Step(l.ac[j], b)
-		l.ac[j] = state
-		hits |= lo
+	// Exact and ASCII-folded machines have independent states. Keep
+	// their indices constant and avoid copying the pair for every byte.
+	if m := lex.ac[0]; m != nil {
+		l.ac[0], hits, _ = m.Step(l.ac[0], b)
+	}
+	if m := lex.ac[1]; m != nil {
+		var folded uint64
+		l.ac[1], folded, _ = m.Step(l.ac[1], b)
+		hits |= folded
 	}
 	hits &^= seen
 	l.suffix = hits & lex.modes[WordSuffix]

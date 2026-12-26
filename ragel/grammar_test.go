@@ -267,6 +267,35 @@ func TestGrammarWordBoundaries(t *testing.T) {
 	}
 }
 
+func TestGrammarExactAndFoldedOverlap(t *testing.T) {
+	// Distinct machines can finish on the same byte. Retain both hits,
+	// defer the boundary, and clear the suffix on the next byte.
+	p := testGrammar(t, Schema{Words: []Word{
+		{ID: 1, Text: "Ab", Match: WordExact},
+		{ID: 2, Text: "b", Match: WordSuffix},
+		{ID: 3, Text: "aB", Match: WordBoundary, FoldASCII: true},
+		{ID: 64, Text: "B", Match: WordContains, FoldASCII: true},
+	}})
+	const high = uint64(1) << 63
+	var s GrammarStream
+	s.Reset(p, nil)
+	for _, tc := range []struct {
+		text string
+		want uint64
+	}{
+		{"Ab", high | 7}, {"ab", high | 6}, {"Ab.", high | 4},
+		{"Abc", high}, {"A", 0}, {"b", high | 2},
+	} {
+		data := []byte(tc.text)
+		for cut := 0; cut <= len(data); cut++ {
+			f := grammarField(t, &s, 0, 11, data[:cut], nil, data[cut:])
+			if f.Raw.Words != tc.want {
+				t.Fatalf("size %d cut %d: got %x, want %x", len(data), cut, f.Raw.Words, tc.want)
+			}
+		}
+	}
+}
+
 func checkGrammarChunks(t *testing.T, p *GrammarPlan, raw []byte, parts [][]byte) {
 	t.Helper()
 	run := func(chunks ...[]byte) (FieldFacts, []GrammarEvent, GrammarStats) {

@@ -112,12 +112,26 @@ func (m *LiteralMask) buildTransitions(items []acItem, alpha [256]byte, width, n
 	}
 }
 
+// A byte alphabet has at most 256 classes, so both row shifts are
+// in [0, 8]. Bound the shift operands to avoid variable-shift guards.
+const literalShiftMask = 15
+
+func (m *LiteralMask) next(state uint16, b byte) uint16 {
+	// The compact state is already a row offset. Only a wide table
+	// needs a shift on the dependency chain between transitions.
+	row := int(state)
+	if m.rowShift != 0 {
+		row <<= m.rowShift & literalShiftMask
+	}
+	return m.trans[row|int(m.alpha[b])]
+}
+
 // Step consumes one byte. Start with zero, carry the returned state across
 // chunks, and reset to zero at each field boundary. The output contains all
 // literals ending at this byte, including suffix and overlapping matches.
 func (m *LiteralMask) Step(state uint16, b byte) (uint16, uint64, uint64) {
-	x := m.trans[int(state)<<m.rowShift|int(m.alpha[b])]
-	v := m.output[x>>m.outputShift]
+	x := m.next(state, b)
+	v := &m.output[x>>(m.outputShift&literalShiftMask)]
 	return x, v[0], v[1]
 }
 
@@ -177,15 +191,6 @@ func (m *LiteralMask) Matches(data []byte) (lo, hi uint64) {
 			lo |= a
 			hi |= b
 			data = data[1:]
-		}
-		return
-	}
-	if m.rowShift == 0 {
-		for _, c := range data {
-			state = m.trans[state|uint16(m.alpha[c])]
-			v := m.output[state>>m.outputShift]
-			lo |= v[0]
-			hi |= v[1]
 		}
 		return
 	}
@@ -281,7 +286,8 @@ func (m *LiteralMask) Terminal(data []byte) (lo, hi uint64) {
 	}
 	var state uint16
 	for _, b := range data {
-		state, lo, hi = m.Step(state, b)
+		state = m.next(state, b)
 	}
-	return
+	v := &m.output[state>>(m.outputShift&literalShiftMask)]
+	return v[0], v[1]
 }
