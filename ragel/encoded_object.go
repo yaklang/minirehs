@@ -67,11 +67,15 @@ func objectHead(b []byte) int {
 }
 
 func (p *EncodedObjectPlan) fieldEnd(b []byte, sep byte) (int, bool, uint8) {
+	return p.objectEnd(b, sep, nil)
+}
+
+func (p *EncodedObjectPlan) objectEnd(b []byte, sep byte, wire *cookieWire) (int, bool, uint8) {
 	head := objectHead(b)
 	if head == 0 {
 		return -1, false, 0
 	}
-	n, plus, ok := p.scan(b, sep, head == 10, head)
+	n, plus, ok := p.scan(b, sep, head == 10, head, wire)
 	if ok {
 		if head == 6 && n >= p.minSingle {
 			return n, plus, 1
@@ -87,26 +91,46 @@ func (p *EncodedObjectPlan) fieldEnd(b []byte, sep byte) (int, bool, uint8) {
 // one field. Only '&' and ';' have object syntax. The caller can select
 // a minimum size after framing. The length limit never clips the field.
 func (p *EncodedObjectPlan) Scan(b []byte, sep byte, repeated bool) (end int, plus, hint bool) {
-	return p.scan(b, sep, repeated, 0)
+	return p.scan(b, sep, repeated, 0, nil)
 }
 
 // A validated object opener comprises %7B%22 or %257B%2522. Respect
 // vetoes for the projected prefix without feeding it a second time.
-func (p *EncodedObjectPlan) scan(b []byte, sep byte, repeated bool, head int) (end int, plus, hint bool) {
+func (p *EncodedObjectPlan) scan(b []byte, sep byte, repeated bool, head int, wire *cookieWire) (end int, plus, hint bool) {
 	end = head
 	if head != 0 && (repeated && (p.repeated['{'] || p.repeated['"']) || !repeated && (p.single['%'] || p.single['7'] || p.single['"'])) {
 		goto tail
 	}
 	if p != nil && (sep == ';' || sep == '&') {
-		if repeated {
-			for end < len(b) && end < p.limit && b[end] != sep {
-				c := b[end]
-				end++
-				if c == '+' {
-					plus = true
-					hint = false
-					break
+		if head != 0 && !repeated {
+			// The last token of the committed prefix was a quote.
+			end, hint = p.assignment(b, end)
+		}
+		for end < len(b) && end < p.limit && b[end] != sep {
+			c := b[end]
+			if c <= ' ' && wire != nil {
+				if c == 0 {
+					wire.nul = true
+				} else if cookieSpace(c) {
+					next, veto := wire.objectSpace(b, end, p, repeated)
+					if next == end {
+						return end, plus, hint
+					}
+					end = next
+					if veto {
+						hint = false
+						break
+					}
+					continue
 				}
+			}
+			end++
+			if c == '+' {
+				plus = true
+				hint = false
+				break
+			}
+			if repeated {
 				if c != '%' {
 					continue
 				}
@@ -121,35 +145,35 @@ func (p *EncodedObjectPlan) scan(b []byte, sep byte, repeated bool, head int) (e
 				}
 				hint = hint || x == '='
 				end += 4
+				continue
 			}
-		} else {
-			// The last token of the committed prefix was a quote.
-			if head != 0 {
+			if c == '%' && len(b)-end >= 2 && b[end] == '2' && b[end+1]-'0' <= 9 {
+				c = ' ' + b[end+1] - '0'
+				end += 2
+			}
+			if p.single[c] {
+				hint = false
+				break
+			}
+			if c == '"' && !hint {
 				end, hint = p.assignment(b, end)
-			}
-			for end < len(b) && end < p.limit && b[end] != sep {
-				c := b[end]
-				end++
-				if c == '+' {
-					plus = true
-					hint = false
-					break
-				}
-				if c == '%' && len(b)-end >= 2 && b[end] == '2' && b[end+1]-'0' <= 9 {
-					c = ' ' + b[end+1] - '0'
-					end += 2
-				}
-				if p.single[c] {
-					hint = false
-					break
-				}
-				if c == '"' && !hint {
-					end, hint = p.assignment(b, end)
-				}
 			}
 		}
 	}
 tail:
+	if wire != nil {
+		// At the exact activation budget only physical whitespace can
+		// still complete a valid object. Past it we only need framing.
+		if hint && end == p.limit && end < len(b) && cookieSpace(b[end]) {
+			next, _ := wire.objectSpace(b, end, p, repeated)
+			if next == end {
+				return end, plus, true
+			}
+			end = next
+		}
+		end += wire.stop(b[end:])
+		return end, plus, hint && !plus && end <= p.limit
+	}
 	for end < len(b) && b[end] != sep {
 		plus = plus || b[end] == '+'
 		end++

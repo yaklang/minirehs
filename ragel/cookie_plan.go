@@ -224,11 +224,7 @@ func (c *CookieCursor) next(out *CookiePair, names *CookieNames, g *CookieGramma
 		}
 		end := -1
 		if p.objects != nil && len(b) > 0 && b[0] == '%' {
-			if wire != nil && objectHead(b) != 0 {
-				end, out.AssignmentDepth = wire.object(b, p.objects)
-			} else if wire == nil {
-				end, _, out.AssignmentDepth = p.objects.fieldEnd(b, ';')
-			}
+			end, _, out.AssignmentDepth = p.objects.objectEnd(b, ';', wire)
 		}
 		if end < 0 {
 			if p.forms != nil && !out.NameMatch && out.Equal > a {
@@ -363,19 +359,23 @@ func (p *CookiePlan) projectValue(b []byte, out *CookieValue, wire *cookieWire) 
 	end := 0
 	for end < formEnd && state != 0 {
 		c := b[end]
-		if c == ';' {
-			break
-		}
-		if wire != nil && c <= ' ' {
-			if c == 0 {
-				wire.nul = true
+		// Printable bytes can go straight into the projection. Fold
+		// control, high-byte and delimiter dispatch into one guard.
+		if c-'!' >= 128-'!' || c == ';' {
+			if c == ';' {
+				break
 			}
-			if cookieSpace(c) {
-				return wire.spaced(b, end, state, lo, hi, p, out)
+			if c >= 128 {
+				return end + cookieStop(b[end:], wire)
 			}
-		}
-		if c >= 128 {
-			return end + cookieStop(b[end:], wire)
+			if wire != nil {
+				if c == 0 {
+					wire.nul = true
+				}
+				if cookieSpace(c) {
+					return wire.spaced(b, end, state, lo, hi, p, out)
+				}
+			}
 		}
 		state = q.next[state][c]
 		lo |= uint64(1) << c
@@ -384,19 +384,23 @@ func (p *CookiePlan) projectValue(b []byte, out *CookieValue, wire *cookieWire) 
 	}
 	for end < stop {
 		c := b[end]
-		if c == ';' {
-			break
-		}
-		if wire != nil && c <= ' ' {
-			if c == 0 {
-				wire.nul = true
+		// Printable bytes can go straight into the projection. Fold
+		// control, high-byte and delimiter dispatch into one guard.
+		if c-'!' >= 128-'!' || c == ';' {
+			if c == ';' {
+				break
 			}
-			if cookieSpace(c) {
-				return wire.spaced(b, end, state, lo, hi, p, out)
+			if c >= 128 {
+				return end + cookieStop(b[end:], wire)
 			}
-		}
-		if c >= 128 {
-			return end + cookieStop(b[end:], wire)
+			if wire != nil {
+				if c == 0 {
+					wire.nul = true
+				}
+				if cookieSpace(c) {
+					return wire.spaced(b, end, state, lo, hi, p, out)
+				}
+			}
 		}
 		lo |= uint64(1) << c
 		hi |= uint64(1) << (c - 64)

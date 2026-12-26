@@ -166,28 +166,18 @@ func (w *cookieWire) spaced(b []byte, i int, state uint16, lo, hi uint64, p *Coo
 	return i
 }
 
-// No escape may advance across a physical line. The same bounded object
-// transitions are used by the incremental and borrowed request readers.
-func (w *cookieWire) object(b []byte, p *EncodedObjectPlan) (int, uint8) {
-	var v, saved objectStream
-	gap, i := -1, 0
-	for ; i < len(b) && b[i] != ';' && b[i] != '\n'; i++ {
-		c := b[i]
-		if c == 0 {
-			w.nul = true
-		}
-		if cookieSpace(c) {
-			if gap < 0 {
-				gap, saved = i, v
-			}
-		} else {
-			gap = -1
-		}
-		v.step(p, c, i)
+// A wire object shares the borrowed single/double escape decoder. Only
+// a run of physical whitespace needs a provisional transition: discard
+// it at LF or EOF, otherwise commit the configured single-layer veto.
+func (w *cookieWire) objectSpace(b []byte, i int, p *EncodedObjectPlan, repeated bool) (int, bool) {
+	end, veto := i, false
+	for end < len(b) && b[end] != '\n' && cookieSpace(b[end]) {
+		veto = veto || (!repeated && p.single[b[end]])
+		end++
 	}
-	if gap >= 0 && (i == len(b) || b[i] == '\n') {
-		w.skip = i - gap
-		i, v = gap, saved
+	if end == len(b) || b[end] == '\n' {
+		w.skip = end - i
+		return i, false
 	}
-	return i, v.finish(p, i)
+	return end, veto
 }

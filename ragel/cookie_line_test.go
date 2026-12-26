@@ -138,3 +138,23 @@ func FuzzCookiePhysicalLine(f *testing.F) {
 		}
 	})
 }
+
+func TestEncodedCookieWireBudget(t *testing.T) {
+	p, gs := linePlans(t)
+	g := gs[0]
+	for _, veto := range []string{"(", "\t\r (", "*"} {
+		obj, err := CompileEncodedObjectPlan(EncodedObjectSpec{Prefix: "Item", Limit: 40, SingleVeto: veto, RepeatedVeto: "%+"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		g.fields.objects = obj
+		for _, head := range []string{"%7B%22Item%3D", "%257B%2522%253D", "%7B%22item=", "%7B%22Item%2"} {
+			for _, n := range []int{26, 38, 39, 40, 41, 97} {
+				for _, tail := range []string{"\r\n", "\t  \r\n", " \t ;more=p\r\n", " \tx\r\n", "\r \r\n", "%2\r\n", "\x00y\r\n", "+\r\n"} {
+					b := []byte("Cookie: v=" + head + strings.Repeat("a", n-len(head)) + tail + "Notes: value\r\n")
+					compareCookieLine(t, p, g, b)
+				}
+			}
+		}
+	}
+}
