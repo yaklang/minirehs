@@ -68,12 +68,13 @@ const (
 // JSONScalarReader never borrows input. After commitment, bytes following
 // the scalar remain with the caller, including the first separator.
 type JSONScalarReader struct {
-	plan     *JSONScalarPlan
-	token    JSONScalar
-	phase    scalarPhase
-	exponent int16
-	invert   bool
-	word     string
+	plan        *JSONScalarPlan
+	token       JSONScalar
+	phase       scalarPhase
+	exponent    int16
+	invert      bool
+	expOverflow bool
+	word        string
 }
 
 // Reset starts a field whose absolute wire offset is start.
@@ -258,6 +259,7 @@ func (r *JSONScalarReader) readField(b []byte, final bool, field *GrammarStream,
 				r.phase = scalarPower
 				next := int(r.exponent)*10 + int(c-'0')
 				if next > int(r.plan.exponent) {
+					r.expOverflow = true
 					t.Status |= Overflow
 				} else {
 					r.exponent = int16(next)

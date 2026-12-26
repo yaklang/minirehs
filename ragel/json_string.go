@@ -90,6 +90,8 @@ type jsonStringState struct {
 // back into itself between calls.
 type jsonStringProgress struct {
 	key                    jsonKeyProjection
+	marks                  JSONTextMarks
+	wantMarks              bool
 	facts                  JSONString
 	state, starts, history uint64
 	quotePrefix            bool
@@ -167,6 +169,16 @@ func (s *jsonStringState) simple(code byte) {
 }
 
 func (s *jsonStringState) unicode(u uint16) {
+	if s.wantMarks {
+		switch {
+		case u < 32:
+			s.marks.EscapedC0 |= uint32(1) << u
+		case u == 0x2028:
+			s.marks.EscapedLine = true
+		case u == 0x2029:
+			s.marks.EscapedParagraph = true
+		}
+	}
 	f := &s.facts
 	f.UnicodeUnits++
 	if t := s.plan.units; t != nil && t[u>>6]&(uint64(1)<<(u&63)) != 0 {
@@ -226,6 +238,9 @@ func (r *JSONStringReader) consumeField(b []byte, final bool, field *GrammarStre
 			r.facts.Closed = true
 			break
 		}
+		if c < 32 && r.wantMarks && r.decoder.n != 1 {
+			r.marks.RawC0 |= uint32(1) << c
+		}
 		if r.decoder.n == 1 && r.facts.Bytes < len(r.dest) {
 			r.key.changed = true
 		}
@@ -279,7 +294,7 @@ func (r *JSONStringReader) consumeField(b []byte, final bool, field *GrammarStre
 // so that fragmented and contiguous callers see the same overflow.
 // To collect across fragments use JSONStringReader instead.
 func (p *JSONStringPlan) Read(b []byte, dst []byte) (v JSONString) {
-	p.read(b, dst, false, nil, &v)
+	p.read(b, dst, false, nil, &v, false)
 	return
 }
 
@@ -303,16 +318,16 @@ func (p *JSONStringPlan) ReadInto(b, dst []byte, out *JSONString, spelling *JSON
 			spelling = nil
 		}
 	}
-	p.read(b, dst, false, spelling, out)
+	p.read(b, dst, false, spelling, out, false)
 }
 
 // BoundariesInto writes the result of Boundaries to reusable storage.
 func (p *JSONStringPlan) BoundariesInto(b, dst []byte, out *JSONString) {
-	p.read(b, dst, true, nil, out)
+	p.read(b, dst, true, nil, out, false)
 	out.Tags = 0
 }
 
-func (p *JSONStringPlan) read(b []byte, dst []byte, boundaries bool, spelling *JSONSpelling, f *JSONString) {
+func (p *JSONStringPlan) read(b []byte, dst []byte, boundaries bool, spelling *JSONSpelling, f *JSONString, marks bool) JSONTextMarks {
 	// Stay in registers for the ordinary ASCII case. The reader and
 	// pending decoder state are needed only from the first special byte.
 	var state, first, starts uint64
@@ -373,15 +388,16 @@ func (p *JSONStringPlan) read(b []byte, dst []byte, boundaries bool, spelling *J
 				f.Name.FirstShape = shape
 			}
 		}
-		return
+		return JSONTextMarks{}
 	}
-	p.readSuffix(b, dst, spelling, f, state, starts)
+	return p.readSuffix(b, dst, spelling, f, state, starts, marks)
 }
 
 // Carry the complete prefix state into the incremental decoder. Copies
 // only materialize requested output or bounded lookbehind.
-func (p *JSONStringPlan) readSuffix(b, dst []byte, spelling *JSONSpelling, f *JSONString, state, starts uint64) {
+func (p *JSONStringPlan) readSuffix(b, dst []byte, spelling *JSONSpelling, f *JSONString, state, starts uint64, marks bool) JSONTextMarks {
 	var r JSONStringReader
+	r.wantMarks = marks
 	i := f.End
 	r.plan, r.facts, r.state, r.starts = p, *f, state, starts
 	r.spelling, r.alias = spelling, state
@@ -398,6 +414,7 @@ func (p *JSONStringPlan) readSuffix(b, dst []byte, spelling *JSONSpelling, f *JS
 	}
 	r.consume(b[i:], true)
 	*f = r.facts
+	return r.marks
 }
 
 // JSONASCIIEnd skips full ASCII words up to a quote, backslash, control

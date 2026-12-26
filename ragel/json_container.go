@@ -37,6 +37,9 @@ type JSONContainerSpec struct {
 	Loose bool
 	// BoundariesOnly omits the raw string alphabet for values.
 	BoundariesOnly bool
+	// TextMarks records raw and escaped control spelling independently
+	// of RawTags, including when BoundariesOnly is set.
+	TextMarks bool
 	// Paths projects a 64-bit FNV-1a route from raw member names and
 	// opening delimiters. A route is a grouping hint, not key identity.
 	Paths bool
@@ -72,8 +75,9 @@ const (
 
 // JSONContainerPlan is immutable and safe to share between readers.
 type JSONContainerPlan struct {
-	spec       JSONContainerSpec
-	components JSONComponents
+	spec         JSONContainerSpec
+	components   JSONComponents
+	borrowQuotes bool
 }
 
 func CompileJSONContainer(s JSONContainerSpec) (*JSONContainerPlan, error) {
@@ -100,6 +104,13 @@ func CompileJSONContainer(s JSONContainerSpec) (*JSONContainerPlan, error) {
 	if s.Limits.DerivedBytes == 0 {
 		s.Limits.DerivedBytes = 128 << 10
 	}
+	// A named string production may depend on raw tags even when
+	// value boundaries alone were requested. Decide eligibility once,
+	// before supplying default empty text plans.
+	borrow := s.BoundariesOnly && !s.TextMarks && !s.Paths && !s.Loose &&
+		!s.SingleQuotes && !s.BareKeys && s.Records == JSONSingle && s.FoldedKeySeed == 0 &&
+		s.Components == nil && s.Keys == nil && s.Strings == nil &&
+		s.MaxStringBytes == 0 && s.MaxKeyBytes == 0
 	if s.Scalars == nil {
 		s.Scalars, _ = CompileJSONScalars(JSONScalarSpec{})
 	}
@@ -117,7 +128,7 @@ func CompileJSONContainer(s JSONContainerSpec) (*JSONContainerPlan, error) {
 			return nil, errors.New("ragel: JSON field projections require a grammar and strict framing")
 		}
 	}
-	return &JSONContainerPlan{spec: s, components: fields}, nil
+	return &JSONContainerPlan{spec: s, components: fields, borrowQuotes: borrow}, nil
 }
 
 type JSONEventKind uint8
@@ -394,7 +405,7 @@ func (r *JSONContainerReader) finish() {
 			s.SyntaxError = true
 			s.Status |= Invalid
 		}
-		s.Complete = !s.SyntaxError && !s.Broken
+		s.Complete = !s.SyntaxError && !s.Broken && s.Status&Partial == 0
 	}
 }
 
@@ -555,10 +566,14 @@ func (p *JSONContainerPlan) Read(data []byte, parent uint64) JSONCursor {
 // Next returns a pending JSONPrefix only when requested. If the consumer
 // does not claim any bytes the string proceeds normally on the next call.
 func (c *JSONCursor) Next(out *JSONEvent) bool {
+	return c.nextEvent(out, 0, false)
+}
+
+func (c *JSONCursor) nextEvent(out *JSONEvent, end int, escaped bool) bool {
 	if c.p == nil || out == nil || c.pos > len(c.data) {
 		return false
 	}
-	probe := jsonProbe{containers: c.ProbeContainers, any: c.ProbeNext}
+	probe := jsonProbe{containers: c.ProbeContainers, any: c.ProbeNext, end: end, escaped: escaped}
 	c.ProbeNext, c.probing = false, false
 	ok := c.next(c.data[c.pos:], true, out, &probe)
 	c.probing = ok && out.Kind == JSONPrefix
@@ -586,7 +601,10 @@ func (c *JSONCursor) AdvancePrefix(end int) error {
 	return nil
 }
 
-type jsonProbe struct{ containers, any bool }
+type jsonProbe struct {
+	containers, any, escaped bool
+	end                      int
+}
 
 func (r *JSONContainerReader) next(b []byte, final bool, out *JSONEvent, probe *jsonProbe) bool {
 	base := r.pos
@@ -634,6 +652,9 @@ func (r *JSONContainerReader) next(b []byte, final bool, out *JSONEvent, probe *
 					}
 					r.pos++
 					r.startString(jsonStringBody)
+					if probe != nil && probe.end != 0 && r.borrowQuote(probe, b, base) {
+						break
+					}
 					if probe != nil && !r.key && r.lex == nil && r.summary.Events < spec.Limits.Events &&
 						(probe.any || probe.containers && i+1 < len(b) && (b[i+1] == '{' || b[i+1] == '[')) {
 						*out = r.event
