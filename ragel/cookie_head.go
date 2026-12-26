@@ -18,6 +18,7 @@ const (
 	headWord
 	headSpace
 	headColon
+	headNUL
 )
 
 func compileCookieHead(p *CookiePlan, f *GrammarPlan, words []Word) *cookieHeadPlan {
@@ -79,6 +80,9 @@ func compileCookieHead(p *CookiePlan, f *GrammarPlan, words []Word) *cookieHeadP
 			if cookieSpace(b) {
 				flags |= headSpace
 			}
+			if b == 0 {
+				flags |= headNUL
+			}
 			if b == ':' {
 				flags |= headColon
 			}
@@ -101,7 +105,7 @@ func compileCookieHead(p *CookiePlan, f *GrammarPlan, words []Word) *cookieHeadP
 // Only the assignment delimiter selects name facts. A bare fragment
 // instead learns the word set at its final non-space byte. This keeps
 // a match in pending whitespace from crossing either boundary.
-func (p *cookieHeadPlan) read(raw []byte, a int, names *NamePlan, out *CookiePair, e *CookieEvent) (i int, h uint32) {
+func (p *cookieHeadPlan) read(raw []byte, a int, names *NamePlan, out *CookiePair, e *CookieEvent, wire *cookieWire) (i int, h uint32) {
 	h = 2166136261
 	var state, seen, trimmed uint16
 	var sticky, committed uint64
@@ -109,7 +113,7 @@ func (p *cookieHeadPlan) read(raw []byte, a int, names *NamePlan, out *CookiePai
 	end, colon := a, -1
 	for i = a; i < len(raw); i++ {
 		b := raw[i]
-		if b == '=' || b == ';' {
+		if b == '=' || b == ';' || wire != nil && b == '\n' {
 			break
 		}
 		state = p.next[byte(state)][b]
@@ -128,6 +132,9 @@ func (p *cookieHeadPlan) read(raw []byte, a int, names *NamePlan, out *CookiePai
 			}
 		}
 		end, trimmed, committed = i+1, state, sticky
+	}
+	if wire != nil && seen&headNUL != 0 {
+		wire.nul = true
 	}
 	if i < len(raw) && raw[i] == '=' {
 		out.NameShape = shape

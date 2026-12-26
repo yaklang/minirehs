@@ -14,6 +14,9 @@ type HTTPSpec struct {
 	Terms                         map[Role]*LiteralMask
 	// Body rules may refer only to the committed media, BodyRole and
 	// other such rules. Omit them for a framing-only plan.
+	// Cookie binds a request Cookie role. A consumer may request a
+	// pull cursor on that role while reading the borrowed HTTP head.
+	Cookie    Role
 	BodyRole  Role
 	BodyRules []Production
 	Chunks    *ChunkPlan
@@ -32,6 +35,7 @@ type HTTPPlan struct {
 	actions   []httpAction
 	body      *GrammarPlan
 	plainBody HTTPBodyFacts
+	cookie    Role
 	role      Role
 	chunks    *ChunkPlan
 	window    int
@@ -84,6 +88,19 @@ func CompileHTTPPlan(s HTTPSpec) (*HTTPPlan, error) {
 	}
 	if s.LineWindow < 0 {
 		return nil, errors.New("ragel: negative HTTP line window")
+	}
+	if s.Cookie != 0 {
+		for i, key := range s.Headers.fields {
+			if key.Role == s.Cookie {
+				if p.actions[i].kind != HTTPPlain || key.ValueMask != 0 || s.Response {
+					return nil, errors.New("ragel: cookie role conflicts with field projection")
+				}
+				p.cookie = s.Cookie
+			}
+		}
+		if p.cookie == 0 {
+			return nil, errors.New("ragel: undeclared cookie role")
+		}
 	}
 	p.window, p.role, p.chunks = s.LineWindow, s.BodyRole, s.Chunks
 	if p.chunks == nil {
@@ -144,7 +161,7 @@ func (p *HTTPPlan) SplitStart(data []byte, out *StartLine) (line, rest []byte) {
 // limit. Always provide distinct field and control destinations.
 func (p *HTTPPlan) SplitHeader(data, scratch []byte, hash bool, lengthLimit int, out *HeaderLine, control *HTTPControl) (line, rest, lower []byte) {
 	*control = HTTPControl{}
-	return p.headers.split(data, scratch, hash, out, p, lengthLimit, control)
+	return p.headers.split(data, scratch, hash, out, p, lengthLimit, control, nil)
 }
 
 type httpValueState struct {

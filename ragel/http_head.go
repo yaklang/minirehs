@@ -74,6 +74,11 @@ func (h *HTTPHead) SplitStart(p *HTTPPlan, data []byte, out *StartLine) (line, r
 // It must not skip fields with independent control identities.
 func (h *HTTPHead) SplitHeader(data, scratch []byte, hash bool, out *HeaderLine, c *HTTPControl) (line, rest, lower []byte) {
 	line, rest, lower = h.plan.SplitHeader(data, scratch, hash, h.maxLength, out, c)
+	h.commitHeader(data, line, rest, out, c)
+	return
+}
+
+func (h *HTTPHead) commitHeader(data, line, rest []byte, out *HeaderLine, c *HTTPControl) {
 	base := h.maxLength - len(data)
 	h.Next = h.maxLength - len(rest)
 	if len(line) == 0 {
@@ -86,7 +91,6 @@ func (h *HTTPHead) SplitHeader(data, scratch []byte, hash bool, out *HeaderLine,
 		h.Status |= Partial
 	}
 	h.observe(c, base, out.Valid && !out.HasNUL)
-	return
 }
 
 func (h *HTTPHead) observe(c *HTTPControl, base int, valid bool) {

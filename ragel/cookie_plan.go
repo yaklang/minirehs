@@ -137,6 +137,7 @@ func (n *CookieNames) observe(k []byte, h uint32) (bool, bool) {
 
 // CookieCursor borrows the unchanged field.
 type CookieCursor struct {
+	wire cookieWire
 	p    *CookiePlan
 	data []byte
 	pos  int
@@ -156,20 +157,41 @@ func (c *CookieCursor) Next(out *CookiePair, names *CookieNames) bool {
 
 func (c *CookieCursor) next(out *CookiePair, names *CookieNames, g *CookieGrammar, event *CookieEvent, extra bool) bool {
 	p, raw := c.p, c.data
+	var wire *cookieWire
+	if c.wire.active {
+		if c.wire.done {
+			return false
+		}
+		wire = &c.wire
+	}
 	first := c.pos == 0
 	i := c.pos
 	for i < len(raw) {
+		if wire != nil && raw[i] == '\n' {
+			c.pos = i
+			wire.done = true
+			return false
+		}
 		if cookieSpace(raw[i]) {
 			i++
 			continue
+		}
+		if wire != nil && wire.start < 0 {
+			wire.start = i
 		}
 		if raw[i] != ';' {
 			break
 		}
 		i++
 		first = false
+		if wire != nil {
+			wire.end = i
+		}
 	}
 	if i >= len(raw) {
+		if wire != nil {
+			wire.done = true
+		}
 		c.pos = len(raw)
 		return false
 	}
@@ -177,9 +199,9 @@ func (c *CookieCursor) next(out *CookiePair, names *CookieNames, g *CookieGramma
 	*out = CookiePair{Start: a, Equal: -1, First: first}
 	var h uint32
 	if g != nil && g.compact != nil {
-		i, h = g.compact.read(raw, a, p.names, out, event)
+		i, h = g.compact.read(raw, a, p.names, out, event, wire)
 	} else {
-		i, h = p.readName(raw, a, out)
+		i, h = p.readName(raw, a, out, wire)
 	}
 	if i < len(raw) && raw[i] == '=' {
 		out.Equal = i
@@ -189,12 +211,9 @@ func (c *CookieCursor) next(out *CookiePair, names *CookieNames, g *CookieGramma
 		i++
 		b := raw[i:]
 		if extra {
-			n, trim := g.extraEnd(b, event)
-			c.pos = i + n
-			if c.pos < len(raw) {
-				c.pos++
-			}
+			n, trim := g.extraEnd(b, event, wire)
 			out.End = i + trim
+			c.advance(i+n, out.End)
 			if trim != 0 {
 				left, right := b[0] == '"', b[trim-1] == '"'
 				out.Quoted = left && right && trim >= 2
@@ -205,21 +224,22 @@ func (c *CookieCursor) next(out *CookiePair, names *CookieNames, g *CookieGramma
 		}
 		end := -1
 		if p.objects != nil && len(b) > 0 && b[0] == '%' {
-			end, _, out.AssignmentDepth = p.objects.fieldEnd(b, ';')
+			if wire != nil && objectHead(b) != 0 {
+				end, out.AssignmentDepth = wire.object(b, p.objects)
+			} else if wire == nil {
+				end, _, out.AssignmentDepth = p.objects.fieldEnd(b, ';')
+			}
 		}
 		if end < 0 {
 			if p.forms != nil && !out.NameMatch && out.Equal > a {
-				end = p.projectValue(b, &out.Value)
+				end = p.projectValue(b, &out.Value, wire)
 			} else {
-				end = cookieStop(b)
+				end = cookieStop(b, wire)
 			}
 		}
 		i += end
 	}
-	c.pos = i
-	if c.pos < len(raw) {
-		c.pos++
-	}
+	stop := i
 	if out.Equal < 0 {
 		i = out.End
 	} else {
@@ -228,6 +248,7 @@ func (c *CookieCursor) next(out *CookiePair, names *CookieNames, g *CookieGramma
 			i--
 		}
 	}
+	c.advance(stop, i)
 	out.End = i
 	if out.Equal < 0 {
 		out.BadName = true
@@ -246,7 +267,7 @@ func (c *CookieCursor) next(out *CookiePair, names *CookieNames, g *CookieGramma
 }
 
 // Legacy cursors only request the original key and orphan facts.
-func (p *CookiePlan) readName(raw []byte, a int, out *CookiePair) (i int, h uint32) {
+func (p *CookiePlan) readName(raw []byte, a int, out *CookiePair, wire *cookieWire) (i int, h uint32) {
 	i, first := a, out.First
 	var shape uint32
 	var state uint64
@@ -260,7 +281,10 @@ func (p *CookiePlan) readName(raw []byte, a int, out *CookiePair) (i int, h uint
 	starts := matcher.starts | matcher.anchored
 	for i < len(raw) {
 		b := raw[i]
-		if b == '=' || b == ';' {
+		if wire != nil && b == 0 {
+			wire.nul = true
+		}
+		if b == '=' || b == ';' || wire != nil && b == '\n' {
 			break
 		}
 		sym := &matcher.key[b]
@@ -314,14 +338,17 @@ type CookieValue struct {
 	Known      bool
 }
 
-func cookieStop(b []byte) int {
+func cookieStop(b []byte, wire *cookieWire) int {
+	if wire != nil {
+		return wire.stop(b)
+	}
 	if j := bytes.IndexByte(b, ';'); j >= 0 {
 		return j
 	}
 	return len(b)
 }
 
-func (p *CookiePlan) projectValue(b []byte, out *CookieValue) int {
+func (p *CookiePlan) projectValue(b []byte, out *CookieValue, wire *cookieWire) int {
 	stop := len(b)
 	if p.limit > 0 && p.limit < stop {
 		stop = p.limit
@@ -339,8 +366,16 @@ func (p *CookiePlan) projectValue(b []byte, out *CookieValue) int {
 		if c == ';' {
 			break
 		}
+		if wire != nil && c <= ' ' {
+			if c == 0 {
+				wire.nul = true
+			}
+			if cookieSpace(c) {
+				return wire.spaced(b, end, state, lo, hi, p, out)
+			}
+		}
 		if c >= 128 {
-			return end + cookieStop(b[end:])
+			return end + cookieStop(b[end:], wire)
 		}
 		state = q.next[state][c]
 		lo |= uint64(1) << c
@@ -352,15 +387,26 @@ func (p *CookiePlan) projectValue(b []byte, out *CookieValue) int {
 		if c == ';' {
 			break
 		}
+		if wire != nil && c <= ' ' {
+			if c == 0 {
+				wire.nul = true
+			}
+			if cookieSpace(c) {
+				return wire.spaced(b, end, state, lo, hi, p, out)
+			}
+		}
 		if c >= 128 {
-			return end + cookieStop(b[end:])
+			return end + cookieStop(b[end:], wire)
 		}
 		lo |= uint64(1) << c
 		hi |= uint64(1) << (c - 64)
 		end++
 	}
+	if wire != nil && end < len(b) && cookieSpace(b[end]) {
+		return wire.spaced(b, end, state, lo, hi, p, out)
+	}
 	if end < len(b) && b[end] != ';' {
-		return end + cookieStop(b[end:])
+		return end + cookieStop(b[end:], wire)
 	}
 	out.Known = true
 	out.Mask = [2]uint64{lo, hi}

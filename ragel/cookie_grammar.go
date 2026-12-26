@@ -424,10 +424,18 @@ func (e *CookieEvent) commitFragment(f *GrammarPlan, bounds uint32) {
 
 // extraEnd updates the complete-value DFA in the delimiter loop, saving
 // the last non-OWS state. No trimming pass or second classification.
-func (g *CookieGrammar) extraEnd(raw []byte, e *CookieEvent) (stop, trim int) {
+func (g *CookieGrammar) extraEnd(raw []byte, e *CookieEvent, wire *cookieWire) (stop, trim int) {
 	state, last := uint16(1), uint16(1)
 	for stop < len(raw) && raw[stop] != ';' {
 		b := raw[stop]
+		if wire != nil {
+			if b == '\n' {
+				break
+			}
+			if b == 0 {
+				wire.nul = true
+			}
+		}
 		stop++
 		state = g.extra.next[state][b]
 		if !cookieSpace(b) {

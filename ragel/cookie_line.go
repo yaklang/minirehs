@@ -1,0 +1,193 @@
+package ragel
+
+import "encoding/binary"
+
+// CookieHeaders prepares an optional child cursor for HTTPHead.OpenHeader.
+// Only the compact, single-lane grammar can borrow a not-yet-framed
+// suffix. Other configurations use the ordinary complete-value adapter.
+func (g *CookieGrammar) CookieHeaders() CookieBatch { return CookieBatch{grammar: g} }
+
+// InHeader is true between OpenHeader and CloseCookie, even after the
+// last pair. Pair offsets are relative to the byte after the colon, not
+// to a subsequently trimmed value.
+func (b *CookieBatch) InHeader() bool { return b.cursor.wire.active }
+
+func (b *CookieBatch) startLine(raw []byte) bool {
+	g := b.grammar
+	if g == nil || g.fragment != nil && g.compact == nil || g.extra != nil && (g.fields.forms != nil || g.fields.objects != nil) {
+		return false
+	}
+	b.cursor = CookieCursor{p: g.fields, data: raw, wire: cookieWire{active: true, start: -1}}
+	return true
+}
+
+// OpenHeader behaves like SplitHeader except on a declared Cookie with a
+// compatible grammar. In that case line and rest are nil, and InHeader
+// reports true. Drain Next and call CloseCookie with the original input.
+// Physical LF, NUL, the name grammar and the pair boundary share a cursor.
+func (h *HTTPHead) OpenHeader(data, scratch []byte, hash bool, out *HeaderLine, control *HTTPControl, cookies *CookieBatch) (line, rest, lower []byte) {
+	*control = HTTPControl{}
+	line, rest, lower = h.plan.headers.split(data, scratch, hash, out, h.plan, h.maxLength, control, cookies)
+	if cookies == nil || !cookies.InHeader() {
+		h.commitHeader(data, line, rest, out, control)
+	}
+	return
+}
+
+// CloseCookie commits framing even when the caller stopped consuming
+// events early. Skipped pairs cannot become a prefix of the next field.
+// For full duplicate accounting the caller must drain all pair events.
+func (h *HTTPHead) CloseCookie(data []byte, out *HeaderLine, cookies *CookieBatch) (line, rest []byte) {
+	if cookies == nil || !cookies.InHeader() || out == nil {
+		return nil, nil
+	}
+	cur := &cookies.cursor
+	value := out.Delimiter + 1
+	if value <= 0 || value > len(data) || len(data)-value != len(cur.data) || (len(cur.data) > 0 && &data[value] != &cur.data[0]) {
+		return nil, nil
+	}
+	if !cur.wire.done {
+		var tmp CookieEvent
+		for cookies.Next(&tmp, nil, false) {
+		}
+	}
+	w := cur.wire
+	end := value + cur.pos
+	if end < len(data) {
+		rest = data[end+1:]
+	}
+	for end > value && data[end-1] == '\r' {
+		end--
+	}
+	line = data[:end]
+	out.HasNUL = out.HasNUL || w.nul
+	if w.start < 0 {
+		out.ValueStart, out.ValueEnd = end, end
+	} else {
+		out.ValueStart, out.ValueEnd = value+w.start, value+w.end
+	}
+	*cur = CookieCursor{}
+	h.commitHeader(data, line, rest, out, &HTTPControl{})
+	return
+}
+
+type cookieWire struct {
+	start, end, skip  int
+	active, done, nul bool
+}
+
+func (c *CookieCursor) advance(stop, trim int) {
+	w := &c.wire
+	if w.active {
+		stop += w.skip
+		w.skip = 0
+		if stop >= len(c.data) || c.data[stop] == '\n' {
+			w.end, w.done, c.pos = trim, true, stop
+			return
+		}
+		w.end = stop + 1
+	}
+	c.pos = stop
+	if stop < len(c.data) {
+		c.pos++
+	}
+}
+
+// The unprojected suffix still owns three byte classes. The vector
+// filter checks all three before committing a block as uninteresting.
+func (w *cookieWire) stop(b []byte) int {
+	i := 0
+	for len(b)-i >= 8 {
+		x := binary.LittleEndian.Uint64(b[i:])
+		if firstColumnMask(x^0x3b3b3b3b3b3b3b3b)|firstColumnMask(x^0x0a0a0a0a0a0a0a0a)|firstColumnMask(x) != 0 {
+			break
+		}
+		i += 8
+	}
+	for ; i < len(b); i++ {
+		c := b[i]
+		if c == ';' || c == '\n' {
+			break
+		}
+		if c == 0 {
+			w.nul = true
+		}
+	}
+	return i
+}
+
+// A pending whitespace run belongs to the field unless a physical
+// terminator follows. Only the preceding state is saved. The common
+// trailing CR takes no copying or speculative DFA transitions.
+func (w *cookieWire) spaced(b []byte, i int, state uint16, lo, hi uint64, p *CookiePlan, out *CookieValue) int {
+	if b[i] == '\r' && (i+1 == len(b) || b[i+1] == '\n') {
+		w.skip = 1
+	} else if b[i] != '\n' {
+		start := -1
+		var prior uint16
+		var left, right uint64
+		for ; i < len(b) && b[i] != ';' && b[i] != '\n'; i++ {
+			c := b[i]
+			if cookieSpace(c) {
+				if start < 0 {
+					start, prior, left, right = i, state, lo, hi
+				}
+			} else {
+				start = -1
+				if c == 0 {
+					w.nul = true
+				}
+				if c >= 128 || p.limit > 0 && i >= p.limit {
+					return i + w.stop(b[i:])
+				}
+			}
+			if p.formLimit == 0 || i < p.formLimit {
+				state = p.forms.next[state][c]
+			}
+			lo |= uint64(1) << c
+			hi |= uint64(1) << (c - 64)
+		}
+		if start >= 0 {
+			if i < len(b) && b[i] == ';' {
+				return i
+			}
+			w.skip = i - start
+			i, state, lo, hi = start, prior, left, right
+		}
+	}
+	if p.limit == 0 || i <= p.limit {
+		out.Known = true
+		out.Mask = [2]uint64{lo, hi}
+		if state == 0 || p.formLimit == 0 || i <= p.formLimit {
+			out.FormsKnown = true
+			out.Forms = p.forms.output[state]
+		}
+	}
+	return i
+}
+
+// No escape may advance across a physical line. The same bounded object
+// transitions are used by the incremental and borrowed request readers.
+func (w *cookieWire) object(b []byte, p *EncodedObjectPlan) (int, uint8) {
+	var v, saved objectStream
+	gap, i := -1, 0
+	for ; i < len(b) && b[i] != ';' && b[i] != '\n'; i++ {
+		c := b[i]
+		if c == 0 {
+			w.nul = true
+		}
+		if cookieSpace(c) {
+			if gap < 0 {
+				gap, saved = i, v
+			}
+		} else {
+			gap = -1
+		}
+		v.step(p, c, i)
+	}
+	if gap >= 0 && (i == len(b) || b[i] == '\n') {
+		w.skip = i - gap
+		i, v = gap, saved
+	}
+	return i, v.finish(p, i)
+}
