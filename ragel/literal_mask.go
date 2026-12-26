@@ -16,6 +16,7 @@ type LiteralBit struct {
 // LiteralMask is a read-only projection of the stream compiler's AC machine.
 // It can be shared by lexers. Only the state belongs to the current field.
 type LiteralMask struct {
+	packed                *literalPositions
 	alpha                 [256]uint8
 	rowShift, outputShift uint8
 	trans                 []uint16
@@ -70,6 +71,9 @@ func CompileLiteralMask(spec []LiteralBit) (*LiteralMask, error) {
 			seen[need] = true
 		}
 		items = append(items, acItem{keyBytes: key, entry: acOutEntry{targetIdx: uint16(lit.Bit)}})
+	}
+	if 16384-left <= 64 && m.single < 0 {
+		m.packed = compileLiteralPositions(spec)
 	}
 	alpha, width, n := acAlphabet(items)
 	nodes := acBuildTrie(items, &alpha, n+1)
@@ -138,6 +142,14 @@ func (m *LiteralMask) Matches(data []byte) (lo, hi uint64) {
 	if len(data) < m.minLen {
 		return 0, 0
 	}
+	if p := m.packed; p != nil {
+		var state, seen uint64
+		for _, c := range data {
+			state = (state<<1 | p.starts) & p.accept[c]
+			seen |= state
+		}
+		return p.outputs(seen)
+	}
 	var state uint16
 	if m.single >= 0 {
 		// Only the root can skip a span. A suffix may start in the
@@ -185,4 +197,42 @@ func (m *LiteralMask) MatchesMasked(data []byte, mask *[4]uint64) (uint64, uint6
 		return 0, 0
 	}
 	return m.Matches(data)
+}
+
+// literalPositions is the Shift-And form of a small literal set. One bit
+// represents one byte position. Each word's first position is seeded every
+// step, independent of the last position of the preceding word. The public
+// Step cursor continues to use the AC state, including across chunk splits.
+type literalPositions struct {
+	accept       [256]uint64
+	starts, ends uint64
+	result       [64]uint8
+}
+
+func compileLiteralPositions(spec []LiteralBit) *literalPositions {
+	p := new(literalPositions)
+	k := 0
+	for _, word := range spec {
+		p.starts |= uint64(1) << k
+		for i := 0; i < len(word.Text); i++ {
+			c := asciiLowerLUT[word.Text[i]]
+			p.accept[c] |= uint64(1) << k
+			if c >= 'a' && c <= 'z' {
+				p.accept[c-32] |= uint64(1) << k
+			}
+			k++
+		}
+		p.ends |= uint64(1) << (k - 1)
+		p.result[k-1] = uint8(word.Bit)
+	}
+	return p
+}
+
+func (p *literalPositions) outputs(seen uint64) (uint64, uint64) {
+	var out [2]uint64
+	for hit := seen & p.ends; hit != 0; hit &= hit - 1 {
+		i := p.result[bits.TrailingZeros64(hit)]
+		out[i>>6] |= uint64(1) << (i & 63)
+	}
+	return out[0], out[1]
 }

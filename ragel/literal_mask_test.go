@@ -164,3 +164,36 @@ func BenchmarkLiteralMaskProjection(b *testing.B) {
 		})
 	}
 }
+
+func TestLiteralMaskPackedBoundary(t *testing.T) {
+	// Test overlapping matches, multiple outputs, NUL and high bytes,
+	// including the last position of the packed word and one beyond it.
+	for _, n := range []int{63, 64, 65} {
+		spec := []LiteralBit{{0, "aA"}, {64, "aa"}, {65, "AAa"}, {2, "\x00\x80b"}, {127, strings.Repeat("a", n-10)}}
+		m, err := CompileLiteralMask(spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if (m.packed != nil) != (n <= 64) {
+			t.Fatalf("unexpected representation at size %d", n)
+		}
+		raw := []byte("\xffaAaa_\x00\x80B" + strings.Repeat("Aa", 35))
+		var state uint16
+		var lo, hi uint64
+		for i, c := range raw {
+			next, x, y := m.Step(state, c)
+			state = next
+			lo |= x
+			hi |= y
+			if a, b := m.Matches(raw[:i+1]); a != lo || b != hi {
+				t.Fatalf("size %d prefix %d got %x/%x want %x/%x", n, i+1, a, b, lo, hi)
+			}
+		}
+		if lo != 5 || hi != 3|1<<63 {
+			t.Fatalf("missing outputs at size %d: %x/%x", n, lo, hi)
+		}
+		if n := testing.AllocsPerRun(100, func() { m.Matches(raw) }); n != 0 {
+			t.Fatalf("allocated %v times", n)
+		}
+	}
+}
