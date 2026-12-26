@@ -67,6 +67,7 @@ func CompileMIMEPlan(s MIMESpec) (*MIMEPlan, error) {
 // MIMEParameter preserves the full spelling [Start,End), excluding
 // surrounding semicolons. Name and Value are trimmed absolute half-open
 // intervals. Quotes are excluded, quoted-pairs are NOT unescaped.
+// Terminated distinguishes a real semicolon from field EOF.
 // ID is one-based in the declaration, zero for an unregistered spelling.
 type MIMEParameter struct {
 	Start, End, NameStart, NameEnd, Equal, ValueStart, ValueEnd int
@@ -74,7 +75,7 @@ type MIMEParameter struct {
 	Role                                                        Role
 	Class                                                       Class
 	Quote                                                       byte
-	Escaped, Duplicate                                          bool
+	Escaped, Duplicate, Terminated                              bool
 	ValueTags                                                   uint16
 	Name                                                        NameFacts
 	Status                                                      GrammarStatus
@@ -107,19 +108,21 @@ const (
 // MIMEReader consumes a single header value. It retains only a bounded
 // key, match states and offsets. Reset at every field boundary.
 type MIMEReader struct {
-	plan              *MIMEPlan
-	facts             MIMEFacts
-	param             MIMEParameter
-	key               [32]byte
-	seen              uint64
-	nameState, starts uint64
-	name              NameFacts
-	tags              uint16
-	trim              int
-	trimTags          uint16
-	trimName          NameFacts
-	state             mimeState
-	prevQuote, done   bool
+	plan                            *MIMEPlan
+	facts                           MIMEFacts
+	param                           MIMEParameter
+	key                             [32]byte
+	seen                            uint64
+	nameState, starts               uint64
+	name                            NameFacts
+	tags                            uint16
+	trim                            int
+	trimTags                        uint16
+	trimName                        NameFacts
+	state                           mimeState
+	doubleCut, maybeStart, maybeEnd int
+	doubleText, commaSeen           bool
+	prevQuote, done                 bool
 }
 
 func (r *MIMEReader) Reset(p *MIMEPlan, start int) error {
@@ -181,7 +184,8 @@ func (r *MIMEReader) Next(src []byte, final bool, out *MIMEParameter) (used int,
 func (r *MIMEReader) begin(pos int) {
 	r.param = MIMEParameter{Start: pos, NameStart: pos, NameEnd: pos, Equal: -1}
 	r.state = mimeKey
-	r.prevQuote = false
+	r.prevQuote, r.doubleText, r.commaSeen = false, false, false
+	r.doubleCut = 0
 }
 
 func (r *MIMEReader) assign(pos int) {
@@ -244,7 +248,7 @@ func (r *MIMEReader) step(c byte, out *MIMEParameter) bool {
 	pos := r.facts.End
 	r.facts.End++
 	e := &r.param
-	if c == ';' && r.state != mimeQuoted && r.state != mimeEscape {
+	if c == ';' && r.state != mimeQuoted && r.state != mimeEscape && !(r.state == mimeDouble && r.doubleText) {
 		ok := r.commit(pos, out)
 		r.begin(pos + 1)
 		return ok
@@ -293,11 +297,14 @@ func (r *MIMEReader) step(c byte, out *MIMEParameter) bool {
 		r.state = mimeBare
 		fallthrough
 	case mimeBare:
-		if c == ',' && pos > e.ValueStart && r.plan.entries[e.ID].CommaList {
-			e.ValueEnd, e.Name, e.ValueTags = r.trim, r.trimName, r.trimTags
-			e.Status |= Invalid | Recovered
-			r.state = mimeSkip
-			break
+		if c == ',' && !r.commaSeen && r.plan.entries[e.ID].CommaList {
+			r.commaSeen = true
+			if pos > e.ValueStart {
+				e.ValueEnd, e.Name, e.ValueTags = r.trim, r.trimName, r.trimTags
+				e.Status |= Invalid | Recovered
+				r.state = mimeSkip
+				break
+			}
 		}
 		r.value(c, pos, !chunkSpace(c))
 		if r.plan.entries[e.ID].CommaList && !chunkSpace(c) && c != '"' && c != '\'' {
@@ -318,9 +325,10 @@ func (r *MIMEReader) step(c byte, out *MIMEParameter) bool {
 		r.state = mimeQuoted
 	case mimeAfterQuote:
 		if r.plan.doubled && e.ValueStart == e.ValueEnd && pos == e.ValueStart+1 && c != e.Quote {
-			// Imported records can double both delimiters. Delay an
-			// empty value until the matching pair or the next separator.
+			// Imported records can double both delimiters. Delay the
+			// empty value while there is an unresolved quote pair.
 			r.state = mimeDouble
+			r.doubleText = !chunkSpace(c)
 			r.value(e.Quote, pos-1, false)
 			r.value(c, pos, false)
 		}
@@ -328,6 +336,31 @@ func (r *MIMEReader) step(c byte, out *MIMEParameter) bool {
 			e.Status |= Invalid | Recovered
 		}
 	case mimeDouble:
+		// Keep semicolons inside the pair. A new assignment before
+		// closure is a recovery point. Track only its bounded key and
+		// offsets, so an unfinished quote never requires a rewind.
+		if c == ';' {
+			r.doubleCut, r.maybeStart, r.maybeEnd = pos, pos+1, pos+1
+		} else if r.doubleCut != 0 {
+			if c == '=' && r.maybeEnd > r.maybeStart {
+				cut, start, end := r.doubleCut, r.maybeStart, r.maybeEnd
+				ok := r.commit(cut, out)
+				r.begin(cut + 1)
+				r.param.NameStart, r.param.NameEnd = start, end
+				r.assign(pos)
+				return ok
+			}
+			if chunkSpace(c) && pos == r.maybeStart {
+				r.maybeStart, r.maybeEnd = pos+1, pos+1
+			} else {
+				if i := pos - r.maybeStart; i < len(r.key)-1 {
+					r.key[i] = c
+				}
+				if !chunkSpace(c) {
+					r.maybeEnd = pos + 1
+				}
+			}
+		}
 		if c == e.Quote && r.prevQuote {
 			e.Status |= Invalid | Recovered
 			r.state = mimeSkip
@@ -340,6 +373,7 @@ func (r *MIMEReader) step(c byte, out *MIMEParameter) bool {
 		}
 		if !chunkSpace(c) {
 			e.Status |= Invalid | Recovered
+			r.doubleText = true
 		}
 		r.prevQuote = c == e.Quote
 		r.value(c, pos, false)
@@ -372,7 +406,7 @@ func (r *MIMEReader) commit(end int, out *MIMEParameter) bool {
 	case mimeQuoted, mimeEscape:
 		e.Status |= Partial | Invalid
 	}
-	e.End = end
+	e.End, e.Terminated = end, !r.done
 	r.facts.Status |= e.Status
 	r.facts.Assignments++
 	if r.facts.Assignments > r.plan.maxParams {

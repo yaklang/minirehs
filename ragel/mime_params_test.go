@@ -135,3 +135,29 @@ func TestMIMEParamRecoveryAndBudget(t *testing.T) {
 		t.Fatal("reused")
 	}
 }
+
+func TestMIMEParamTerminatorAndImportedQuotes(t *testing.T) {
+	p := testMIMEPlan(t, 0)
+	for _, tc := range []struct {
+		wire, value string
+		terms       int
+		terminated  bool
+	}{
+		{"text; name=", "", 1, false},
+		{"text; name= ;name=next", "", 2, true},
+		{"text; name=\"\"a;b\"\"; file*0*=x", "\"a;b\"", 2, true},
+		{"text; name=\"\"book; file*0*=next", "", 2, true},
+		{"text; boundary=,B, C", ",B, C", 1, false},
+	} {
+		want, f := collectParams(t, p, tc.wire)
+		if len(want) != tc.terms || want[0].Terminated != tc.terminated || tc.wire[want[0].ValueStart-27:want[0].ValueEnd-27] != tc.value {
+			t.Fatal(tc, want)
+		}
+		for i := 0; i <= len(tc.wire); i++ {
+			es, fs := collectParams(t, p, tc.wire[:i], tc.wire[i:])
+			if !reflect.DeepEqual(want, es) || f != fs {
+				t.Fatalf("cut %d %+v %+v", i, es, fs)
+			}
+		}
+	}
+}
