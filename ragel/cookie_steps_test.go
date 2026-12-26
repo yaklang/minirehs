@@ -25,11 +25,11 @@ func TestCookieStepColumns(t *testing.T) {
 				}
 				continue
 			}
-			if id == 0 || id >= 128 {
+			if id == 0 || int(id) >= s.stride {
 				t.Fatalf("invalid code %d for %02x %02x", id, a, b)
 			}
 			for k := range q.next {
-				if got, want := s.next[k][id], q.next[q.next[k][a]][b]; got != want {
+				if got, want := s.step(uint16(k), id), q.next[q.next[k][a]][b]; got != want {
 					t.Fatalf("state %d on %02x %02x got %d want %d", k, a, b, got, want)
 				}
 			}
@@ -38,28 +38,38 @@ func TestCookieStepColumns(t *testing.T) {
 }
 
 func TestCookieStepBudget(t *testing.T) {
-	// A single literal with 144 distinct lower/upper pairs has more
-	// composed columns than fit. Keep all transitions in the original DFA.
-	var word strings.Builder
-	for a := byte('a'); a < 'm'; a++ {
-		for b := byte('A'); b < 'M'; b++ {
-			word.WriteByte(a)
-			word.WriteByte(b)
+	// The literal distinguishes both aligned and unaligned pairs.
+	// The first two plans require column IDs with the high bit set.
+	// The last two exceed the byte budget and use the single-byte DFA.
+	for _, width := range []byte{9, 11, 12, 16} {
+		var word strings.Builder
+		for a := byte('a'); a < 'a'+width; a++ {
+			for b := byte('A'); b < 'A'+width; b++ {
+				word.WriteByte(a)
+				word.WriteByte(b)
+			}
 		}
-	}
-	q, err := CompileASCIIClassifier([]string{word.String()}, 512)
-	if err != nil {
-		t.Fatal(err)
-	}
-	p, err := CompileCookiePlan(CookieSpec{Forms: q})
-	if err != nil || p.steps != nil {
-		t.Fatal("expected single-byte plan", err)
-	}
-	c := p.Read([]byte("k=" + word.String() + "; j=" + word.String() + "z"))
-	var pair CookiePair
-	for _, want := range []uint64{1, 0} {
-		if !c.Next(&pair, nil) || !pair.Value.FormsKnown || pair.Value.Forms != want {
-			t.Fatalf("fallback classification %v want %d", pair.Value, want)
+		q, err := CompileASCIIClassifier([]string{word.String()}, 1024)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p, err := CompileCookiePlan(CookieSpec{Forms: q})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if width < 12 {
+			if p.steps == nil || p.steps.stride <= 128 || p.steps.stride > 256 || len(p.steps.next) != p.steps.stride*len(q.next) {
+				t.Fatalf("missing compact wide plan for width %d", width)
+			}
+		} else if p.steps != nil {
+			t.Fatalf("expected single-byte plan for width %d", width)
+		}
+		c := p.Read([]byte("k=" + word.String() + "; j=" + word.String() + "z"))
+		var pair CookiePair
+		for _, want := range []uint64{1, 0} {
+			if !c.Next(&pair, nil) || !pair.Value.FormsKnown || pair.Value.Forms != want {
+				t.Fatalf("width %d: classification %v want %d", width, pair.Value, want)
+			}
 		}
 	}
 }

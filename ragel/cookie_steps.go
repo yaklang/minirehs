@@ -6,14 +6,17 @@ import "encoding/binary"
 // marks a boundary or a byte requiring individual handling. Two byte pairs
 // share a nonzero code only if their transitions agree in every state.
 type cookieSteps struct {
-	next [][128]uint16
-	code [128][128]byte
+	next   []uint16
+	stride int
+	code   [128][128]byte
 }
 
 // Merge identical single-byte columns first. Then intern composed
 // columns, retaining the original DFA state IDs for arbitrary tails.
-// At most 93 printable non-delimiter symbols and 127 composed columns
+// At most 93 printable non-delimiter symbols and 255 composed columns
 // are retained. A more diverse grammar uses the single-byte DFA.
+// Lay out just the distinct columns. This keeps small grammars compact
+// and avoids falling off the block path when a plan needs the high bit.
 func compileCookieSteps(q *ASCIIClassifier) *cookieSteps {
 	buf := make([]byte, 2*len(q.next))
 	ids := make(map[string]byte)
@@ -34,7 +37,7 @@ func compileCookieSteps(q *ASCIIClassifier) *cookieSteps {
 		repr[c] = a
 	}
 	clear(ids)
-	s := &cookieSteps{next: make([][128]uint16, len(q.next))}
+	s := new(cookieSteps)
 	for i, a := range repr {
 		if a == 0 {
 			continue
@@ -52,19 +55,27 @@ func compileCookieSteps(q *ASCIIClassifier) *cookieSteps {
 			}
 			id := ids[string(buf)]
 			if id == 0 {
-				if len(ids)+1 >= len(s.next[0]) {
+				if len(ids) == 255 {
 					return nil
 				}
 				id = byte(len(ids) + 1)
 				ids[string(buf)] = id
-				for k := range q.next {
-					s.next[k][id] = binary.LittleEndian.Uint16(buf[2*k:])
-				}
 			}
 			s.code[i][j] = id
 		}
 	}
+	s.stride = len(ids) + 1
+	s.next = make([]uint16, s.stride*len(q.next))
+	for col, id := range ids {
+		for k := range q.next {
+			s.next[k*s.stride+int(id)] = uint16(col[2*k]) | uint16(col[2*k+1])<<8
+		}
+	}
 	return s
+}
+
+func (s *cookieSteps) step(state uint16, code byte) uint16 {
+	return s.next[int(state)*s.stride+int(code)]
 }
 
 // Aliases share a DFA transition but must still contribute their own

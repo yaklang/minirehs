@@ -451,7 +451,7 @@ func cookieBreaks(word uint64) uint64 {
 }
 
 func (s *cookieSteps) pair(state uint16, word uint64) uint16 {
-	return s.next[state][s.code[byte(word)&127][byte(word>>8)&127]&127]
+	return s.step(state, s.code[byte(word)&127][byte(word>>8)&127])
 }
 
 // Follow ordered pairs of the loaded word when order matters.
@@ -569,7 +569,7 @@ func (p *CookiePlan) projectValue(b []byte, out *CookieValue, wire *cookieWire) 
 				break
 			}
 			if state != 0 {
-				state = pairs.next[state][code&127]
+				state = pairs.step(state, code)
 			}
 			lo |= cookieMasks[x][0] | cookieMasks[y][0]
 			hi |= cookieMasks[x][1] | cookieMasks[y][1]
