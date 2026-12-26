@@ -52,6 +52,13 @@ func CompileHostPlan(s HostSpec) (*HostPlan, error) {
 // penultimate label. Last, Prev and Third mark the last three label starts.
 // Decoded only includes successfully decoded ACE labels.
 type HostFacts struct {
+	// Penultimate is the class mask of the label immediately before Final.
+	// LDHName describes only the dotted character repertoire and the first
+	// octet. Internal label length, hyphen edges and empty labels have
+	// independent semantics in Qualified. PortDigits is lexical (1..5
+	// digits), so it does not imply a valid nonzero numeric service.
+	Penultimate                                                               uint64
+	LDHName, PortDigits                                                       bool
 	Colon, Close, LastColon, LastClose                                        int
 	Last, Prev, Third                                                         int
 	Labels, NameEnd                                                           int
@@ -127,6 +134,9 @@ func (s *HostReader) push(c byte) {
 	}
 	if i == 0 {
 		f.Bracketed = c == '['
+		f.LDHName = alpha || digit
+	} else if !alpha && !digit && c != '-' && c != '.' {
+		f.LDHName = false
 	}
 	if c == '.' {
 		s.commit(i)
@@ -178,6 +188,7 @@ func (s *HostReader) commit(end int) {
 		s.pending = f.Final
 		f.Interior |= f.Final
 	}
+	f.Penultimate = f.Final
 	if s.plan.labels != nil {
 		f.Final = s.plan.labels.output[s.dfa]
 	}
@@ -213,6 +224,7 @@ func (s *HostReader) Finish() HostFacts {
 	end := s.n
 	if f.Colon >= 0 {
 		end = f.Colon
+		f.PortDigits = !s.badPort && s.n > f.Colon+1
 		f.DecimalPort = !s.badPort && s.port > 0 && s.port <= 65535
 		f.PaddedPort = s.numbered && s.n-f.Colon > 2
 	}

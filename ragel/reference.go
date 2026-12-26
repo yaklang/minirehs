@@ -18,6 +18,7 @@ type ReferenceSpec struct {
 	MaxSeparators, MaxAuthority int
 	Host                        *HostPlan
 	Query                       *LiteralMask
+	Components                  *ReferenceComponents
 }
 
 // ReferencePlan is immutable. A reference is scoped to one input view.
@@ -25,6 +26,7 @@ type ReferencePlan struct {
 	scheme          *ASCIIClassifier
 	host            *HostPlan
 	words           *LiteralMask
+	components      *ReferenceComponents
 	aliases         []rune
 	kinds           [256]byte
 	tolerant        uint64
@@ -49,6 +51,13 @@ func CompileReferencePlan(s ReferenceSpec) (*ReferencePlan, error) {
 		return nil, err
 	}
 	p := &ReferencePlan{scheme: dfa, host: s.Host, words: s.Query, tolerant: s.Tolerant, maxSep: s.MaxSeparators, maxAuth: s.MaxAuthority}
+	if s.Components != nil {
+		c := *s.Components
+		if c.Schemes == 0 || c.Schemes>>len(s.Schemes) != 0 || c.Terms != nil && len(c.Terms.trans) == 0 || c.Extension != nil && len(c.Extension.next) < 2 {
+			return nil, errors.New("ragel: invalid reference component projection")
+		}
+		p.components = &c
+	}
 	for _, r := range s.Separators {
 		if r < 128 || r == utf8.RuneError {
 			return nil, errors.New("ragel: expected non-ASCII separator")
@@ -84,6 +93,7 @@ func CompileReferencePlan(s ReferenceSpec) (*ReferencePlan, error) {
 // encoded separator shortens the tolerant authority. -1 denotes absence.
 // Host data is complete only when Status does not contain Overflow.
 type ReferenceFacts struct {
+	Components                                                ComponentFacts
 	Scheme                                                    uint64
 	Begin, Colon, Start, End, At                              int
 	Direct, Limit, DirectAt                                   int
@@ -142,6 +152,7 @@ const (
 // ReferenceReader stores at most six lookahead bytes, one label and the
 // fixed authority delimiter set. It never retains slices from a Feed.
 type ReferenceReader struct {
+	component             componentCursor
 	plan                  *ReferencePlan
 	f                     ReferenceFacts
 	host                  HostReader
@@ -170,6 +181,9 @@ func (s *ReferenceReader) Facts() ReferenceFacts {
 	f := s.f
 	if !s.closed {
 		f.Status |= Partial
+		if s.component.pending != 0 {
+			f.Components.Escapes |= Pending
+		}
 	}
 	return f
 }
@@ -238,6 +252,9 @@ func (s *ReferenceReader) Feed(chunk []byte, final bool) GrammarStatus {
 	if s.phase == referenceAuthority {
 		s.flush(s.n)
 		f.End = s.n
+	}
+	if s.component.plan != nil {
+		s.component.finish(&f.Components)
 	}
 	f.Host = s.host.Finish()
 	return f.Status
@@ -351,6 +368,7 @@ func (s *ReferenceReader) separator(c byte, i int) {
 			if s.rawSlashes == 2 {
 				if !f.Relative && f.Begin == 0 && !f.Gapped {
 					f.Direct = i + 1
+					s.startComponents()
 				}
 				if f.Relative && f.Space {
 					f.Leading = true
@@ -450,6 +468,9 @@ func (s *ReferenceReader) network(c byte, i int) {
 }
 func (s *ReferenceReader) direct(c byte, i int) {
 	f := &s.f
+	if s.component.plan != nil {
+		s.component.step(&f.Components, c, i, f.Tail.Query >= 0)
+	}
 	if f.Limit < 0 {
 		if c == '/' || c == '?' || c == '#' {
 			f.Limit = i
