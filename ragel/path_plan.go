@@ -181,6 +181,32 @@ func (r *PathReader) whole(c byte) {
 	}
 }
 
+// put advances both whole-path and segment state. The byte that resolves
+// a directory also belongs to the next segment, including at a chunk cut.
+func (r *PathReader) put(c byte, out *PathSegment) (ready bool) {
+	pos := r.start + r.facts.Bytes
+	r.whole(c)
+	if c == '/' {
+		if r.have {
+			r.gap++
+		}
+		return false
+	}
+	if !r.have || r.gap != 0 {
+		index := 0
+		if r.have {
+			index = r.part.e.Index + r.gap
+			r.commit(out, true)
+			ready = true
+		}
+		r.gap = 0
+		r.have = true
+		r.part = pathPart{e: PathSegment{Index: index, Start: pos, First: c}}
+	}
+	r.part.consume(r.plan, c, pos)
+	return ready
+}
+
 // Next consumes up to and including the first byte needed to resolve
 // the previous segment. Advance by used even when no event was emitted.
 // The final segment may thus be delivered with used == 0 on final input.
@@ -193,28 +219,8 @@ func (r *PathReader) Next(chunk []byte, final bool, out *PathSegment) (used int,
 	}
 	for _, c := range chunk {
 		used++
-		pos := r.start + r.facts.Bytes
-		r.whole(c)
-		if c == '/' {
-			if r.have {
-				r.gap++
-			}
-			continue
-		}
-		if !r.have || r.gap != 0 {
-			index := 0
-			if r.have {
-				index = r.part.e.Index + r.gap
-				r.commit(out, true)
-				ok = true
-			}
-			r.gap = 0
-			r.have = true
-			r.part = pathPart{e: PathSegment{Index: index, Start: pos, First: c}}
-		}
-		r.part.consume(r.plan, c, pos)
-		if ok {
-			return
+		if r.put(c, out) {
+			return used, true, nil
 		}
 	}
 	if final {
