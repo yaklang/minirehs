@@ -62,6 +62,29 @@ func checkHTTPControl(t testing.TB, p *HTTPPlan, b []byte, cut, limit int) {
 	}
 	val := a.Value(line)
 	switch want.Kind {
+	case HTTPSetCookie:
+		r := p.attributes.Reader()
+		var part SetCookiePart
+		var facts SetCookieFacts
+		for {
+			n, ok := r.Next(val, true, &part)
+			if !ok {
+				break
+			}
+			val = val[n:]
+			if part.Control || part.Unbalanced || part.BadName || part.Primary && part.Equal < 0 {
+				facts.Malformed++
+			}
+			if !part.Primary && part.End > part.Start {
+				facts.Attributes++
+				if part.Duplicate {
+					facts.Duplicates++
+				}
+			}
+		}
+		if facts != want.SetCookie {
+			t.Fatalf("line %q: %+v want %+v", b, want.SetCookie, facts)
+		}
 	case HTTPMedia:
 		var m MediaReader
 		var wf MediaFacts
@@ -182,4 +205,41 @@ func FuzzHTTPControl(f *testing.F) {
 		b := append([]byte(field+":"), v...)
 		checkHTTPControl(t, p, b, int(at)%(len(b)+1), 512)
 	})
+}
+
+func TestHTTPSetCookieControl(t *testing.T) {
+	p := sampleHTTP(t)
+	attributes, err := CompileSetCookiePlan(SetCookieSpec{Attributes: []string{"path", "secure", "expires"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := HTTPSpec{Start: p.start, Headers: p.headers, Response: true, SetCookie: 4, Attributes: attributes}
+	h, err := CompileHTTPPlan(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, value := range []string{"", "  \r", ";", "i=abc; Path=/; Secure; SECURE; expires=Wed, 09 Dec 2037 10:15:47 GMT", "i=\"ok\"; Path=\r\r ;\t ; Secure;", "bad name;Path;Path=\x00", "\r\nNext: y", "t=a; Path \r\t \r=blue; path", "x=\"test; Path=/;\t\r;", "x=;path; path \t \r \t"} {
+		b := []byte("Notes: \t" + value + "\r\nOther: a=b; secure\r\n")
+		for cut := 0; cut <= len(b); cut++ {
+			checkHTTPControl(t, h, b, cut, len(b))
+		}
+	}
+	var f HeaderLine
+	var c HTTPControl
+	raw := []byte("notes: a=b;secure;path=/;SECURE; x=y\r\n")
+	allocs := testing.AllocsPerRun(300, func() { h.SplitHeader(raw, nil, false, -1, &f, &c) })
+	if allocs != 0 || c.Kind != HTTPSetCookie || c.SetCookie != (SetCookieFacts{Attributes: 4, Duplicates: 1}) {
+		t.Fatalf("allocs %g, facts %+v", allocs, c.SetCookie)
+	}
+	for _, modify := range []func(*HTTPSpec){
+		func(s *HTTPSpec) { s.Response = false }, func(s *HTTPSpec) { s.Attributes = nil },
+		func(s *HTTPSpec) { s.SetCookie = 0 }, func(s *HTTPSpec) { s.SetCookie = 88 },
+		func(s *HTTPSpec) { s.Length = s.SetCookie },
+	} {
+		bad := s
+		modify(&bad)
+		if _, err := CompileHTTPPlan(bad); err == nil {
+			t.Fatalf("accepted %+v", bad)
+		}
+	}
 }

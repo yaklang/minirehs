@@ -98,7 +98,6 @@ func (r *SetCookieReader) Next(chunk []byte, final bool, out *SetCookiePart) (us
 	if r.done {
 		return 0, false
 	}
-	part := &r.part
 	base := r.pos
 	atEnd := true
 	for i, c := range chunk {
@@ -108,50 +107,7 @@ func (r *SetCookieReader) Next(chunk []byte, final bool, out *SetCookiePart) (us
 			atEnd = false
 			break
 		}
-		if c == ' ' || c == '\t' {
-			if r.started && part.Equal < 0 {
-				r.space = true
-			}
-			continue
-		}
-		if c < 32 || c == 127 {
-			part.Control = true
-		}
-		if !r.started {
-			r.started = true
-			part.Start, part.NameEnd = at, at
-		}
-		if part.Equal < 0 {
-			if c == '=' {
-				part.Equal = at
-				part.End = at + 1
-				continue
-			}
-			part.NameEnd, part.End = at+1, at+1
-			if r.space || !cookieNameOctet(c) {
-				part.BadName = true
-				r.state = 0
-			}
-			if !part.Primary && r.state != 0 && r.p.attributes != nil {
-				r.state = r.p.attributes.next[r.state][c]
-			}
-			continue
-		}
-		if !r.inValue {
-			r.inValue = true
-			part.ValueStart = at
-			r.leftQuote = c == '"'
-		}
-		r.rightQuote = c == '"'
-		part.End = at + 1
-		switch c {
-		case ',':
-			part.Comma = true
-		case '%':
-			part.Percent = true
-		case '+':
-			part.Plus = true
-		}
+		r.put(c, at)
 	}
 	if atEnd {
 		r.pos = base + len(chunk)
@@ -160,11 +116,70 @@ func (r *SetCookieReader) Next(chunk []byte, final bool, out *SetCookiePart) (us
 		}
 		r.done = true
 	}
-	if !r.started {
-		n := r.pos
-		if !atEnd {
-			n--
+	end := r.pos
+	if !atEnd {
+		end--
+	}
+	r.finish(end)
+	*out = r.part
+	if !atEnd {
+		r.begin(false)
+	}
+	return r.pos - base, true
+}
+
+func (r *SetCookieReader) put(c byte, at int) {
+	part := &r.part
+	if c == ' ' || c == '\t' {
+		if r.started && part.Equal < 0 {
+			r.space = true
 		}
+		return
+	}
+	if c < 32 || c == 127 {
+		part.Control = true
+	}
+	if !r.started {
+		r.started = true
+		part.Start, part.NameEnd = at, at
+	}
+	if part.Equal < 0 {
+		if c == '=' {
+			part.Equal = at
+			part.End = at + 1
+			return
+		}
+		part.NameEnd, part.End = at+1, at+1
+		if r.space || !cookieNameOctet(c) {
+			part.BadName = true
+			r.state = 0
+		}
+		if !part.Primary && r.state != 0 && r.p.attributes != nil {
+			r.state = r.p.attributes.next[r.state][c]
+		}
+		return
+	}
+	if !r.inValue {
+		r.inValue = true
+		part.ValueStart = at
+		r.leftQuote = c == '"'
+	}
+	r.rightQuote = c == '"'
+	part.End = at + 1
+	switch c {
+	case ',':
+		part.Comma = true
+	case '%':
+		part.Percent = true
+	case '+':
+		part.Plus = true
+	}
+}
+
+func (r *SetCookieReader) finish(end int) {
+	part := &r.part
+	if !r.started {
+		n := end
 		part.Start, part.NameEnd, part.End = n, n, n
 	}
 	if part.Start == part.NameEnd {
@@ -181,9 +196,26 @@ func (r *SetCookieReader) Next(chunk []byte, final bool, out *SetCookiePart) (us
 		part.Duplicate = r.seen&part.Attribute != 0
 		r.seen |= part.Attribute
 	}
-	*out = *part
-	if !atEnd {
-		r.begin(false)
+
+}
+
+// SetCookieFacts counts lexical structure in one physical response field.
+// The cookie name is not an attribute. An empty trailing segment is a
+// malformed part but cannot contribute an attribute or a duplicate.
+type SetCookieFacts struct {
+	Attributes, Duplicates, Malformed int
+}
+
+func (f *SetCookieFacts) commit(r *SetCookieReader, end int) {
+	r.finish(end)
+	a := &r.part
+	if a.Control || a.Unbalanced || a.BadName || a.Primary && a.Equal < 0 {
+		f.Malformed++
 	}
-	return r.pos - base, true
+	if !a.Primary && a.End > a.Start {
+		f.Attributes++
+		if a.Duplicate {
+			f.Duplicates++
+		}
+	}
 }

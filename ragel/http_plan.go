@@ -12,11 +12,14 @@ type HTTPSpec struct {
 	Length, Transfer, ContentType Role
 	Media                         *MediaPlan
 	Terms                         map[Role]*LiteralMask
-	// Body rules may refer only to the committed media, BodyRole and
-	// other such rules. Omit them for a framing-only plan.
 	// Cookie binds a request Cookie role. A consumer may request a
 	// pull cursor on that role while reading the borrowed HTTP head.
-	Cookie    Role
+	Cookie Role
+	// SetCookie and Attributes bind one response field grammar.
+	SetCookie  Role
+	Attributes *SetCookiePlan
+	// Body rules may refer only to the committed media, BodyRole and
+	// other such rules. Omit them for a framing-only plan.
 	BodyRole  Role
 	BodyRules []Production
 	Chunks    *ChunkPlan
@@ -28,17 +31,18 @@ type HTTPSpec struct {
 // HTTPPlan dispatches at the colon. A plan is immutable and never
 // retains a cursor or a source buffer.
 type HTTPPlan struct {
-	start     *StartPlan
-	headers   *HeaderPlan
-	response  bool
-	media     *MediaPlan
-	actions   []httpAction
-	body      *GrammarPlan
-	plainBody HTTPBodyFacts
-	cookie    Role
-	role      Role
-	chunks    *ChunkPlan
-	window    int
+	start      *StartPlan
+	headers    *HeaderPlan
+	response   bool
+	media      *MediaPlan
+	actions    []httpAction
+	body       *GrammarPlan
+	plainBody  HTTPBodyFacts
+	cookie     Role
+	attributes *SetCookiePlan
+	role       Role
+	chunks     *ChunkPlan
+	window     int
 }
 
 type HTTPFieldKind uint8
@@ -49,6 +53,7 @@ const (
 	HTTPTransfer
 	HTTPMedia
 	HTTPLiterals
+	HTTPSetCookie
 )
 
 type httpAction struct {
@@ -88,6 +93,12 @@ func CompileHTTPPlan(s HTTPSpec) (*HTTPPlan, error) {
 	}
 	if s.LineWindow < 0 {
 		return nil, errors.New("ragel: negative HTTP line window")
+	}
+	if s.SetCookie != 0 || s.Attributes != nil {
+		if !s.Response || s.SetCookie == 0 || s.Attributes == nil || !assign(s.SetCookie, HTTPSetCookie, nil) {
+			return nil, errors.New("ragel: invalid Set-Cookie declaration")
+		}
+		p.attributes = s.Attributes
 	}
 	if s.Cookie != 0 {
 		for i, key := range s.Headers.fields {
@@ -146,6 +157,7 @@ type HTTPControl struct {
 	ControlByte, DoubleSpace, TrailingSpace bool
 	Lo, Hi                                  uint64
 	Media                                   MediaFacts
+	SetCookie                               SetCookieFacts
 	// First min(64, value length) ASCII-folded media bytes. A bounded
 	// prefix never limits the media or parameter classification.
 	Folded [64]byte
@@ -175,6 +187,7 @@ type httpValueState struct {
 type httpValue struct {
 	action                    httpAction
 	live, saved               httpValueState
+	set                       SetCookieReader
 	first, start, end, limit  int
 	cr, ctl, space, gap, zero bool
 }
@@ -184,6 +197,8 @@ func (v *httpValue) begin(p *HTTPPlan, id uint16, first, limit int, c *HTTPContr
 	c.Kind = v.action.kind
 	if c.Kind == HTTPMedia {
 		v.live.media.plan = p.media
+	} else if c.Kind == HTTPSetCookie {
+		v.set = p.attributes.Reader()
 	}
 }
 
@@ -203,6 +218,10 @@ func (v *httpValue) put(c *HTTPControl, b byte, pos int) {
 	padding := cookieSpace(b)
 	if padding && v.start == pos {
 		v.start, v.end = pos+1, pos+1
+		return
+	}
+	if c.Kind == HTTPSetCookie {
+		v.cookiePart(&c.SetCookie, b, pos, padding)
 		return
 	}
 	if c.Kind == HTTPLength {
@@ -268,6 +287,8 @@ func (v *httpValue) finish(c *HTTPControl, lineEnd int) (start, end int) {
 	}
 	n := v.end - v.start
 	switch c.Kind {
+	case HTTPSetCookie:
+		c.SetCookie.commit(&v.set, v.end)
 	case HTTPLength:
 		c.LeadingZero = n > 1 && v.zero
 		if n == 0 || c.InvalidLength {
@@ -349,4 +370,32 @@ func (c *HTTPControl) CopyMedia(dst, raw []byte) bool {
 		}
 	}
 	return true
+}
+
+// SP and HT do not change a committed part. Remember one CR in a
+// padding run: only a following non-padding byte makes it an internal
+// control. A trailing run is excluded by the header grammar. Offsets
+// used here are physical, independent of slice and chunk boundaries.
+func (v *httpValue) cookiePart(f *SetCookieFacts, b byte, pos int, padding bool) {
+	r := &v.set
+	if padding {
+		if b == '\r' {
+			r.pos = pos
+			v.gap = true
+		} else {
+			r.put(b, pos)
+		}
+		return
+	}
+	if v.gap {
+		r.put('\r', r.pos)
+		v.gap = false
+	}
+	v.end = pos + 1
+	if b == ';' {
+		f.commit(r, pos)
+		r.begin(false)
+	} else {
+		r.put(b, pos)
+	}
 }
