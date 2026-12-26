@@ -106,3 +106,29 @@ func (f *LexemeFacts) Extend(b []byte) int {
 	}
 	return len(b)
 }
+
+// ExtendParallel feeds an already aligned stretch to continuations which
+// may have different prefixes. Both projections must accept the byte.
+// Optional comparison spellings receive exactly the ASCII fold of this
+// stretch. Identical histories need only Extend followed by a state copy.
+func (f *LexemeFacts) ExtendParallel(b []byte, other *LexemeFacts, alt, otherAlt *LexemeMatch) int {
+	p := f.Match.plan
+	for i, c := range b {
+		if !p.accept[c] || other != nil && other.Match.plan != p && !other.Match.plan.accept[c] {
+			return i
+		}
+		f.Match.state = p.class.next[f.Match.state][c]
+		fold := f.project(c)
+		if alt != nil {
+			alt.Advance(rune(fold))
+		}
+		if other != nil {
+			other.Match.state = other.Match.plan.class.next[other.Match.state][c]
+			other.project(c)
+			if otherAlt != nil {
+				otherAlt.Advance(rune(fold))
+			}
+		}
+	}
+	return len(b)
+}
