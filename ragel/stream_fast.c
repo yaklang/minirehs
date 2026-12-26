@@ -298,10 +298,9 @@ static uint16_t ragel_first_range(const ragel_c_glushkov *g, uint64_t init) {
     return AC_PREFIX_RANGE | (lo << AC_RANGE_BITS) | (hi - lo);
 }
 
-// A suffix group is indivisible. Only flag writes and slot deltas can
-// commute with the silent product transitions in a committed prefix.
-// The existing commit routine evaluates case and guard checks once,
-// in order. It must not need a chain arena or change scanner control.
+// A suffix group is indivisible. Flags, counters and categories are
+// local to the track. Evaluate the ordered group before product effects.
+// Neither chain storage nor changes to scanner control are allowed.
 static int ragel_local_leaf(const ragel_c_ac_out *out,
                             const ragel_c_pure_bind *binds, uint32_t binds_len,
                             const ragel_c_guard *guards, uint32_t guards_len) {
@@ -309,7 +308,7 @@ static int ragel_local_leaf(const ragel_c_ac_out *out,
     for (uint32_t j = out->bind_start; j < out->bind_end; ++j) {
         const ragel_c_pure_bind *b = &binds[j];
         if (b->adv_start != b->adv_end || b->ent_start != b->ent_end ||
-            b->g_op || b->primary_cat || b->has_action || b->capture_end || b->restart_dfa ||
+            b->g_op || b->has_action || b->capture_end || b->restart_dfa ||
             b->mutates_fence || b->can_complete_chain || b->guard_end > guards_len) return 0;
         for (uint32_t g = b->guard_start; g < b->guard_end; ++g) {
             unsigned kind = guards[g].kind;
@@ -382,6 +381,7 @@ int ragel_c_prog_set_ac_outputs(
                 ent->lit_len > AC_LITERAL_LEN_MASK || ent->bind_end != ent->bind_start + 1 ||
                 ent->bind_start >= binds_len) continue;
             const ragel_c_pure_bind *pb = &binds[ent->bind_start];
+            if (pb->primary_cat) continue; // Retain the ordered category and bigram writes.
             if (pb->flag_start + 1 == pb->flag_end && pb->flag_start < flags_len &&
                 pb->slot_start == pb->slot_end && pb->guard_start == pb->guard_end) {
                 unsigned flag = flags[pb->flag_start];
@@ -1676,6 +1676,14 @@ static inline int ragel_prefix_width(
     return 0;
 }
 
+static inline int32_t ragel_ac_start(const ragel_c_prog *p, const ragel_c_ac_out *out,
+                                     const uint8_t *data, int32_t end) {
+    int32_t from = end - (int32_t)out->lit_len;
+    if (from >= 0 && out->case_exact &&
+        memcmp(data + from, p->raw_bytes_pool + out->raw_off, out->lit_len) != 0) return -1;
+    return from;
+}
+
 static RAGEL_NOINLINE int ragel_ac_check_yield(
     const ragel_c_prog *prog, const ragel_c_scan_state *st,
     const uint8_t *data, int32_t i, int32_t n, int32_t next_ac,
@@ -1703,11 +1711,8 @@ static RAGEL_NOINLINE int ragel_ac_check_yield(
             if (ent->can_complete_chain) chain_uncertain = 1;
             continue;
         }
-        int32_t m_from = i + 1 - (int32_t)ent->lit_len;
+        int32_t m_from = ragel_ac_start(prog, ent, data, i + 1);
         if (m_from < 0) continue;
-        if (ent->case_exact && memcmp(data + m_from, prog->raw_bytes_pool + ent->raw_off, ent->lit_len) != 0) {
-            continue;
-        }
         if (ent->kind == RAGEL_AC_YIELD) {
             if (ent->bind_start >= ent->bind_end) {
                 return 1;
@@ -1964,6 +1969,61 @@ static inline size_t ragel_chain_count_offset(const ragel_c_prog *prog) {
     return 3 * hist + 4 * (size_t)prog->num_chains;
 }
 
+// Shared by general bindings and the local suffix dispatcher. A later
+// binding can guard on a flag written by an earlier binding in the group.
+static inline RAGEL_FORCEINLINE void ragel_leaf_writes(
+    const ragel_c_prog *prog, const ragel_c_pure_bind *pb, int32_t m_from,
+    ragel_c_scan_state *st, ragel_c_track_fixed *tf, uint8_t is_fenced
+) {
+    uint64_t *restrict flags16 = tf->flags;
+    uint64_t *restrict unf_flags16 = tf->unf_flags;
+    int32_t *restrict slots128 = tf->slots;
+    uint16_t *restrict cat_hits16 = tf->cat_hits;
+    uint16_t *restrict bigram256 = &tf->bigram[0][0];
+
+    // Committed flag and counter writes.
+    for (uint32_t fi = pb->flag_start; fi < pb->flag_end; fi++) {
+        uint16_t f = prog->flag_pool[fi];
+        if (f < RAGEL_MAX_FLAGS) {
+            uint16_t w = f >> 6;
+            uint64_t bit = 1ULL << (f & 63);
+            flags16[w] |= bit;
+            if (!is_fenced) unf_flags16[w] |= bit;
+            st->dirty_flag_words |= 1U << w;
+        }
+    }
+    for (uint32_t si = pb->slot_start; si < pb->slot_end; si++) {
+        const ragel_c_slot_delta *sd = &prog->slot_pool[si];
+        if (sd->slot < RAGEL_MAX_SLOTS) {
+            ragel_add_counter(&slots128[sd->slot], sd->delta);
+            st->dirty_slot_mask[sd->slot >> 6] |= 1ULL << (sd->slot & 63);
+        }
+    }
+
+    // Categories and adjacent category pairs are ordered by origin.
+    if (pb->primary_cat > 0) {
+        uint8_t cat = pb->primary_cat - 1;
+        if (cat < RAGEL_MAX_CATEGORIES) {
+            if (m_from != st->prev_cat_from || !st->has_prev_cat || cat != st->prev_cat) {
+                if (cat_hits16[cat] < 0xffffU) {
+                    cat_hits16[cat]++;
+                }
+                st->dirty_cat_mask |= (uint16_t)(1U << cat);
+                if (st->has_prev_cat) {
+                    uint32_t bidx = ((uint32_t)st->prev_cat << 4) | (uint32_t)cat;
+                    if (bigram256[bidx] < 0xffffU) {
+                        bigram256[bidx]++;
+                    }
+                    st->dirty_bigram_row |= (uint16_t)(1U << st->prev_cat);
+                }
+                st->prev_cat = cat;
+                st->prev_cat_from = m_from;
+                st->has_prev_cat = 1;
+            }
+        }
+    }
+}
+
 static RAGEL_NOINLINE void ragel_apply_pure_binds(
     const ragel_c_prog *prog, const uint8_t *data,
     uint32_t bind_start, uint32_t bind_end,
@@ -1972,12 +2032,7 @@ static RAGEL_NOINLINE void ragel_apply_pure_binds(
 ) {
     const int32_t n = st->n;
     ragel_c_positions *positions = &tf->positions;
-    uint64_t *restrict flags16 = tf->flags;
-    uint64_t *restrict unf_flags16 = tf->unf_flags;
-    int32_t *restrict slots128 = tf->slots;
     int32_t *restrict regs128 = tf->regs;
-    uint16_t *restrict cat_hits16 = tf->cat_hits;
-    uint16_t *restrict bigram256 = &tf->bigram[0][0];
 
     int32_t *restrict step_last_to = NULL;
     int32_t *restrict step_unfenced_to = NULL;
@@ -2018,7 +2073,7 @@ static RAGEL_NOINLINE void ragel_apply_pure_binds(
         if (pb->has_action && !pb->capture_end && !pb->restart_dfa) continue;
         if (pb->guard_start < pb->guard_end) {
             if (!ragel_eval_c_guards(prog, st, pb->guard_start, pb->guard_end, data, n,
-                                     flags16, regs128, unfenced_hits, 0, 0, 0, m_from, m_to)) {
+                                     tf->flags, regs128, unfenced_hits, 0, 0, 0, m_from, m_to)) {
                 continue;
             }
         }
@@ -2064,49 +2119,9 @@ static RAGEL_NOINLINE void ragel_apply_pure_binds(
 
         uint8_t is_fenced = (st->ctx & RAGEL_CTX_CODE_FENCE_MASK) != 0;
 
-        // 2. Compiled FlagIDs & SlotIDs
-        for (uint32_t fi = pb->flag_start; fi < pb->flag_end; fi++) {
-            uint16_t f = prog->flag_pool[fi];
-            if (f < RAGEL_MAX_FLAGS) {
-                uint16_t w = f >> 6;
-                uint64_t bit = 1ULL << (f & 63);
-                flags16[w] |= bit;
-                if (!is_fenced) unf_flags16[w] |= bit;
-                st->dirty_flag_words |= 1U << w;
-            }
-        }
-        for (uint32_t si = pb->slot_start; si < pb->slot_end; si++) {
-            const ragel_c_slot_delta *sd = &prog->slot_pool[si];
-            if (sd->slot < RAGEL_MAX_SLOTS) {
-                ragel_add_counter(&slots128[sd->slot], sd->delta);
-                st->dirty_slot_mask[sd->slot >> 6] |= 1ULL << (sd->slot & 63);
-            }
-        }
+        ragel_leaf_writes(prog, pb, m_from, st, tf, is_fenced);
 
-        // 3. 1st-order Category hits & 2nd-order Bigram matrix
-        if (pb->primary_cat > 0) {
-            uint8_t cat = pb->primary_cat - 1;
-            if (cat < RAGEL_MAX_CATEGORIES) {
-                if (m_from != st->prev_cat_from || !st->has_prev_cat || cat != st->prev_cat) {
-                    if (cat_hits16[cat] < 0xffffU) {
-                        cat_hits16[cat]++;
-                    }
-                    st->dirty_cat_mask |= (uint16_t)(1U << cat);
-                    if (st->has_prev_cat) {
-                        uint32_t bidx = ((uint32_t)st->prev_cat << 4) | (uint32_t)cat;
-                        if (bigram256[bidx] < 0xffffU) {
-                            bigram256[bidx]++;
-                        }
-                        st->dirty_bigram_row |= (uint16_t)(1U << st->prev_cat);
-                    }
-                    st->prev_cat = cat;
-                    st->prev_cat_from = m_from;
-                    st->has_prev_cat = 1;
-                }
-            }
-        }
-
-        // 4. Advance active multi-step chains
+        // 3. Advance active multi-step chains
         for (uint32_t ai = pb->adv_start; ai < pb->adv_end; ai++) {
             const ragel_c_advance_edge *adv = &prog->adv_pool[ai];
             uint32_t cid = adv->chain_id;
@@ -2158,7 +2173,7 @@ static RAGEL_NOINLINE void ragel_apply_pure_binds(
             }
         }
 
-        // 5. Shared entry triggers (step 0)
+        // 4. Shared entry triggers (step 0)
         for (uint32_t ei = pb->ent_start; ei < pb->ent_end; ei++) {
             uint32_t cid = prog->entry_pool[ei];
             if (cid >= prog->num_chains) continue;
@@ -2221,11 +2236,8 @@ static RAGEL_NOINLINE void ragel_ac_commit(
 
     for (uint32_t oi = os; oi < oe; oi++) {
         const ragel_c_ac_out *ent = &prog->ac_out_flat[oi];
-        int32_t m_from = i + 1 - (int32_t)ent->lit_len;
+        int32_t m_from = ragel_ac_start(prog, ent, data, i + 1);
         if (m_from < 0) continue;
-        if (ent->case_exact && memcmp(data + m_from, prog->raw_bytes_pool + ent->raw_off, ent->lit_len) != 0) {
-            continue;
-        }
         if (ent->kind == RAGEL_AC_TRIM_SUFFIX) {
             uint8_t w = ent->suffix_bit >> 6;
             uint64_t bit = 1ULL << (ent->suffix_bit & 63);
@@ -2488,6 +2500,69 @@ static RAGEL_NOINLINE uint64_t ragel_tries_commit(
     return enter;
 }
 
+// Products admitted by the native compiler have only ordered flag,
+// slot and register writes. A selected edge does not need another
+// transition lookup in the general dispatcher.
+static RAGEL_NOINLINE void ragel_dfa_effects(
+    const ragel_c_prod *pr, const ragel_c_dfa_trans_eff *ed, ragel_c_scan_state *st,
+    uint8_t in_fence, uint64_t *flags16, uint64_t *unf_flags16, int32_t *slots128, int32_t *regs128
+) {
+    for (uint32_t ei = ed->eff_start; ei < ed->eff_end; ei++) {
+        const ragel_c_dfa_eff *eff = &pr->effects[ei];
+        switch (eff->op) {
+            case RAGEL_DFA_EFF_SET_FLAG:
+                if (eff->id < RAGEL_MAX_FLAGS) {
+                    uint16_t w = eff->id >> 6;
+                    uint64_t bit = 1ULL << (eff->id & 63);
+                    flags16[w] |= bit;
+                    if (!in_fence) unf_flags16[w] |= bit;
+                    st->dirty_flag_words |= 1U << w;
+                }
+                break;
+            case RAGEL_DFA_EFF_CLEAR_FLAG:
+                if (eff->id < RAGEL_MAX_FLAGS) {
+                    uint16_t w = eff->id >> 6;
+                    uint64_t bit = 1ULL << (eff->id & 63);
+                    flags16[w] &= ~bit;
+                    unf_flags16[w] &= ~bit;
+                }
+                break;
+            case RAGEL_DFA_EFF_ADD_SLOT:
+                if (eff->id < RAGEL_MAX_SLOTS) {
+                    ragel_add_counter(&slots128[eff->id], eff->val);
+                    st->dirty_slot_mask[eff->id >> 6] |= 1ULL << (eff->id & 63);
+                }
+                break;
+            case RAGEL_DFA_EFF_SET_SLOT_MAX:
+                if (eff->id < RAGEL_MAX_SLOTS && eff->val > slots128[eff->id]) {
+                    slots128[eff->id] = eff->val;
+                    st->dirty_slot_mask[eff->id >> 6] |= 1ULL << (eff->id & 63);
+                }
+                break;
+            case RAGEL_DFA_EFF_SET_REG:
+                if (eff->id < RAGEL_MAX_REGS) {
+                    regs128[eff->id] = eff->val;
+                    st->dirty_reg_mask[eff->id >> 6] |= 1ULL << (eff->id & 63);
+                }
+                break;
+            case RAGEL_DFA_EFF_ADD_REG:
+                if (eff->id < RAGEL_MAX_REGS) {
+                    ragel_add_counter(&regs128[eff->id], eff->val);
+                    st->dirty_reg_mask[eff->id >> 6] |= 1ULL << (eff->id & 63);
+                }
+                break;
+            case RAGEL_DFA_EFF_SET_REG_MAX:
+                if (eff->id < RAGEL_MAX_REGS && eff->val > regs128[eff->id]) {
+                    regs128[eff->id] = eff->val;
+                    st->dirty_reg_mask[eff->id >> 6] |= 1ULL << (eff->id & 63);
+                }
+                break;
+            default:
+                break;
+        }
+    }
+}
+
 /* Only pure transitions reach this loop. Apply each active product once,
  * in index order, after the byte's trie, runner, AC and fence effects. */
 static RAGEL_NOINLINE uint64_t ragel_dfa_bank_commit(
@@ -2509,60 +2584,7 @@ static RAGEL_NOINLINE uint64_t ragel_dfa_bank_commit(
         if (RAGEL_UNLIKELY(v & 0x80000000U)) {
             const ragel_c_dfa_trans_eff *ed = &pr->eff_table[v & 0x7fffffffU];
             ns = ed->next_state;
-            for (uint32_t ei = ed->eff_start; ei < ed->eff_end; ei++) {
-                const ragel_c_dfa_eff *eff = &pr->effects[ei];
-                switch (eff->op) {
-                    case RAGEL_DFA_EFF_SET_FLAG:
-                        if (eff->id < RAGEL_MAX_FLAGS) {
-                            uint16_t w = eff->id >> 6;
-                            uint64_t bit = 1ULL << (eff->id & 63);
-                            flags16[w] |= bit;
-                            if (!in_fence) unf_flags16[w] |= bit;
-                            st->dirty_flag_words |= 1U << w;
-                        }
-                        break;
-                    case RAGEL_DFA_EFF_CLEAR_FLAG:
-                        if (eff->id < RAGEL_MAX_FLAGS) {
-                            uint16_t w = eff->id >> 6;
-                            uint64_t bit = 1ULL << (eff->id & 63);
-                            flags16[w] &= ~bit;
-                            unf_flags16[w] &= ~bit;
-                        }
-                        break;
-                    case RAGEL_DFA_EFF_ADD_SLOT:
-                        if (eff->id < RAGEL_MAX_SLOTS) {
-                            ragel_add_counter(&slots128[eff->id], eff->val);
-                            st->dirty_slot_mask[eff->id >> 6] |= 1ULL << (eff->id & 63);
-                        }
-                        break;
-                    case RAGEL_DFA_EFF_SET_SLOT_MAX:
-                        if (eff->id < RAGEL_MAX_SLOTS && eff->val > slots128[eff->id]) {
-                            slots128[eff->id] = eff->val;
-                            st->dirty_slot_mask[eff->id >> 6] |= 1ULL << (eff->id & 63);
-                        }
-                        break;
-                    case RAGEL_DFA_EFF_SET_REG:
-                        if (eff->id < RAGEL_MAX_REGS) {
-                            regs128[eff->id] = eff->val;
-                            st->dirty_reg_mask[eff->id >> 6] |= 1ULL << (eff->id & 63);
-                        }
-                        break;
-                    case RAGEL_DFA_EFF_ADD_REG:
-                        if (eff->id < RAGEL_MAX_REGS) {
-                            ragel_add_counter(&regs128[eff->id], eff->val);
-                            st->dirty_reg_mask[eff->id >> 6] |= 1ULL << (eff->id & 63);
-                        }
-                        break;
-                    case RAGEL_DFA_EFF_SET_REG_MAX:
-                        if (eff->id < RAGEL_MAX_REGS && eff->val > regs128[eff->id]) {
-                            regs128[eff->id] = eff->val;
-                            st->dirty_reg_mask[eff->id >> 6] |= 1ULL << (eff->id & 63);
-                        }
-                        break;
-                    default:
-                        break;
-                }
-            }
+            ragel_dfa_effects(pr, ed, st, in_fence, flags16, unf_flags16, slots128, regs128);
         }
         states[pi] = ns;
         if (ns == pr->dead_state) active_prod &= ~(1ULL << pi);
@@ -4278,6 +4300,28 @@ static RAGEL_NOINLINE int32_t ragel_plain_runner_prefix(
     return i;
 }
 
+// The plan proves that every suffix is local. Walk the original ranges
+// once without running the chain, runner or context dispatch for each.
+static RAGEL_NOINLINE void ragel_commit_group(
+    const ragel_c_prog *p, const uint8_t *data, unsigned state,
+    ragel_c_scan_state *st, ragel_c_track_fixed *tf, int32_t end
+) {
+    const uint8_t fenced = (st->ctx & RAGEL_CTX_CODE_FENCE_MASK) != 0;
+    const uint32_t stop = p->ac_out_end[state];
+    for (uint32_t i = p->ac_out_start[state]; i < stop; ++i) {
+        const ragel_c_ac_out *out = &p->ac_out_flat[i];
+        int32_t from = ragel_ac_start(p, out, data, end);
+        if (from < 0) continue;
+        for (uint32_t j = out->bind_start; j < out->bind_end; ++j) {
+            const ragel_c_pure_bind *pb = &p->pure_binds[j];
+            if (pb->guard_start < pb->guard_end &&
+                !ragel_eval_c_guards(p, st, pb->guard_start, pb->guard_end, data, st->n,
+                                     tf->flags, tf->regs, NULL, 0, 0, 0, from, end)) continue;
+            ragel_leaf_writes(p, pb, from, st, tf, fenced);
+        }
+    }
+}
+
 static inline void ragel_commit_local(const ragel_c_prog *p, const uint8_t *data, unsigned state,
     unsigned plan, ragel_c_scan_state *st, ragel_c_track_fixed *tf, int32_t end) {
     if (plan & AC_DIRECT_FLAG) {
@@ -4291,7 +4335,7 @@ static inline void ragel_commit_local(const ragel_c_prog *p, const uint8_t *data
         return;
     }
     if (plan == AC_LOCAL_GROUP) {
-        ragel_ac_commit(p, data, end - 1, (int32_t)state, st, tf, NULL);
+        ragel_commit_group(p, data, state, st, tf, end);
         return;
     }
     // The guard reads the register at the start of this silent span.
@@ -4434,9 +4478,24 @@ static inline RAGEL_FORCEINLINE int32_t ragel_step_products(
         uint16_t next = ac16[(state * stride) + (uint8_t)(info >> BYTE_AC_SHIFT)];
         uint32_t a = (active & 1u) ? pr0->trans[((uint32_t)s0 << sh0) | pr0->alpha_map[byte]] : 0;
         uint32_t b = (active & 2u) ? pr1->trans[((uint32_t)s1 << sh1) | pr1->alpha_map[byte]] : 0;
-        if (((a | b) & 0x80000000u) ||
-            (active == 1u && a == pr0->dead_state) || ((active & 2u) && b == pr1->dead_state)) break;
+        // Resolve both successors before committing any output. A byte
+        // that hands off to the ordered loop must have no side effects.
+        const ragel_c_dfa_trans_eff *ea = NULL, *eb = NULL;
+        if (a >> 31) {
+            ea = &pr0->eff_table[a & 0x7fffffffu];
+            a = ea->next_state;
+        }
+        if (b >> 31) {
+            eb = &pr1->eff_table[b & 0x7fffffffu];
+            b = eb->next_state;
+        }
+        if ((active == 1u && a == pr0->dead_state) || ((active & 2u) && b == pr1->dead_state)) break;
         if ((next & 0x8000u) && !ragel_prefix_effects(p, data, st, tf, i + 1, 0, next)) break;
+        // AC guards see the incoming registers. Product writes then run
+        // in bank order, before the next byte can observe them.
+        uint8_t fenced = (st->ctx & RAGEL_CTX_CODE_FENCE_MASK) != 0;
+        if (ea) ragel_dfa_effects(pr0, ea, st, fenced, tf->flags, tf->unf_flags, tf->slots, tf->regs);
+        if (eb) ragel_dfa_effects(pr1, eb, st, fenced, tf->flags, tf->unf_flags, tf->slots, tf->regs);
         state = next & 0x7fffu;
         s0 = (uint16_t)a;
         s1 = (uint16_t)b;
