@@ -4626,6 +4626,8 @@ enum ragel_stream_mode {
     STREAM_LAYOUT, STREAM_STRUCTURAL, STREAM_CLEAN, STREAM_TRIAGE
 };
 
+uint32_t ragel_compute_witness16(const uint8_t *s, int32_t n);
+
 static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
     enum ragel_stream_mode mode,
     const ragel_c_prog *restrict prog,
@@ -5417,6 +5419,14 @@ maybe_fuse_dec:
             } else if (end_i == st->n && cgo->dec_fused && !cgo->sd.has_decoded) {
                 cgo->dec_fused = 0;
             }
+        }
+        if (!st->track_only && end_i == st->n && st->n > 0 && st->n <= 1024) {
+            uint32_t bw = ragel_compute_witness16(data, st->n);
+            if (st->enable_inline_decode && cgo->sd.has_decoded && norm_buf != NULL && cgo->sd.norm_out > 0) {
+                bw |= ragel_compute_witness16(norm_buf, cgo->sd.norm_out) << 16;
+            }
+            cgo->zs.witness = bw;
+            cgo->witness_done = 1;
         }
         return end_i;
     }
