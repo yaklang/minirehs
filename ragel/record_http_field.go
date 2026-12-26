@@ -1,10 +1,57 @@
 package ragel
 
+import "errors"
+
 func recordHTTPNameByte(c byte) bool {
 	return isAlphaASCII(c) || c >= '0' && c <= '9' || c == '-' || c == '_'
 }
 
 func recordHTTPSpace(c byte) bool { return c == ' ' || c >= '\t' && c <= '\r' }
+
+// WithRecoveredMedia derives a capture plan for selected non-token
+// field spellings found in logs. Matching is on the trimmed name, using
+// the same bounded key buffer as normal dispatch. Only the value's media
+// projection is enabled. The field remains invalid with ID and role zero.
+// The parent plan, continuations and strict HTTP grammar are unaffected.
+func (p *RecordHTTPPlan) WithRecoveredMedia(names []string, media *MediaPlan) (*RecordHTTPPlan, error) {
+	if p == nil || p.headers == nil || p.strict || p.recovered != nil || media == nil || media.lex.ac[1] == nil {
+		return nil, errors.New("ragel: invalid recovered field projection")
+	}
+	keys, err := CompileFieldKeyPlan(':', names)
+	if err != nil {
+		return nil, err
+	}
+	for _, name := range names {
+		nonToken := false
+		for i := 0; i < len(name); i++ {
+			c := name[i]
+			if c < ' ' || c == 127 || c == ' ' && (i == 0 || i == len(name)-1) {
+				return nil, errors.New("ragel: invalid recovered field name")
+			}
+			nonToken = nonToken || !cookieNameOctet(c)
+		}
+		if !nonToken {
+			return nil, errors.New("ragel: recovered field must have a non-token name")
+		}
+	}
+	q := *p
+	q.recovered, q.recoveredMedia = keys, media
+	return &q, nil
+}
+
+func (p *RecordHTTPPlan) recoverMedia(h *bodyHeader) *MediaPlan {
+	n := h.NameEnd - h.NameStart
+	if n <= 0 || n > len(h.name) {
+		return nil
+	}
+	var key [32]byte
+	copy(key[:], h.name[:n])
+	key[n] = ':'
+	if id, used := p.recovered.Prefix(key[:n+1]); id != 0 && used == n+1 {
+		return p.recoveredMedia
+	}
+	return nil
+}
 
 type recordHTTPFieldReader struct {
 	h                                           bodyHeader
@@ -68,13 +115,16 @@ func (v *recordHTTPFieldReader) put(r *RecordHTTPReader, out *recordTables, pos 
 		}
 		h.put(r.p.headers, pos, c, space)
 		if h.Delimiter < 0 {
-			if !r.first && !r.p.strict && !v.noStart && (r.request == nil || !r.request.p.selected) {
+			if !r.first && !r.p.strict && !v.noStart && (out.request == nil || !out.request.p.selected) {
 				v.maybeStart(r, pos, c)
 			}
 			return
 		}
 		if !v.out.Continuation {
 			v.project = r.p.fields[h.ID]
+			if h.ID == 0 && h.bad && r.p.recovered != nil {
+				v.project.Media = r.p.recoverMedia(h)
+			}
 		}
 		if pos == h.Start && r.p.pseudo != nil {
 			v.pseudo.begin(pos + 1)

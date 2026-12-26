@@ -152,6 +152,13 @@ func (x *requestRecordState) target(pos int, c byte) {
 	}
 }
 
+// A captured target can have different separators from the request
+// excerpt. Only an identical pre-query prefix has the same DFA state.
+func (x *requestRecordState) sharedPath(m *LiteralMask, start, pos int) bool {
+	return x != nil && x.mode == RequestLine && x.p.path.mask == m &&
+		x.f.Query < 0 && x.f.TargetStart == start && x.path.facts.Bytes == pos-start+1
+}
+
 func (x *requestRecordState) endTarget() {
 	x.f.Path = x.path.facts
 	if x.padded {
@@ -293,10 +300,9 @@ func (r *RequestRecordReader) Reset(p *RequestRecordPlan, base int, mode Request
 func (r *RequestRecordReader) Done() bool            { return r.reader.Done() }
 func (r *RequestRecordReader) Status() GrammarStatus { return r.reader.Status() }
 func (r *RequestRecordReader) Feed(src []byte, final bool) (int, error) {
-	r.reader.request = &r.state
-	n, err := r.reader.Feed(src, final)
-	r.reader.request = nil
-	return n, err
+	out := r.reader.out
+	out.request = &r.state
+	return r.reader.feed(src, final, &out)
 }
 func (r *RequestRecordReader) Facts() RequestRecordFacts {
 	f := r.state.f
@@ -313,8 +319,7 @@ func (p *RequestRecordPlan) Read(src []byte, mode RequestRecordMode, lines []Rec
 	var x requestRecordState
 	x.reset(p, 0, mode)
 	_ = r.Reset(p.records, 0, false, nil, nil)
-	r.request = &x
-	out := recordTables{lines, members}
+	out := recordTables{lines: lines, members: members, request: &x}
 	_, _ = r.feed(src, true, &out)
 	x.f.RecordHTTPFacts = r.f
 	x.f.Headers = min(x.f.Headers, x.f.Lines)
@@ -325,13 +330,14 @@ func (p *RequestRecordPlan) Read(src []byte, mode RequestRecordMode, lines []Rec
 // another record. It uses the same continuation and compact-name rules.
 func (p *RequestRecordPlan) Field(src []byte) RecordHTTPLine {
 	x := requestRecordState{p: p, mode: RequestFields}
-	r := RecordHTTPReader{p: p.records, request: &x, first: true}
+	r := RecordHTTPReader{p: p.records, first: true}
+	out := recordTables{request: &x}
 	r.field.begin(0)
 	for i, c := range src {
-		r.field.put(&r, &r.out, i, c)
+		r.field.put(&r, &out, i, c)
 		x.field(&r.field, i, c)
 	}
-	return r.field.finish(&r, &r.out, len(src), len(src), false)
+	return r.field.finish(&r, &out, len(src), len(src), false)
 }
 
 func (p *RequestRecordPlan) Names(key []byte) (main, extra HeaderIdentity) {

@@ -37,6 +37,8 @@ type RecordHTTPPlan struct {
 	headers, pseudo *HeaderPlan
 	head, target    *LiteralMask
 	fields          []RecordHTTPField
+	recovered       *FieldKeyPlan
+	recoveredMedia  *MediaPlan
 	strict          bool
 }
 
@@ -125,7 +127,6 @@ type RecordHTTPFacts struct {
 // separator and the first provisional LF checkpoint survive a feed.
 // The caller provides bounded metadata tables, not a message buffer.
 type RecordHTTPReader struct {
-	request                                *requestRecordState
 	p                                      *RecordHTTPPlan
 	out                                    recordTables
 	f, lf                                  RecordHTTPFacts
@@ -188,6 +189,8 @@ func (r *RecordHTTPReader) Feed(src []byte, final bool) (used int, err error) {
 // read can then lend stack tables to the incremental engine, without
 // storing them alongside references to the compiled dictionaries.
 type recordTables struct {
+	request *requestRecordState
+	capture *RecordHTTPCapture
 	lines   []RecordHTTPLine
 	members []RecordHTTPMember
 }
@@ -204,14 +207,19 @@ func (r *RecordHTTPReader) feed(src []byte, final bool, out *recordTables) (used
 		r.f.Next++
 		used++
 		if r.pending {
-			if !r.nextCR && (r.cr > 0 || r.request != nil && r.request.mode != RequestFields) && c == '\r' {
+			if !r.nextCR && (r.cr > 0 || out.request != nil && out.request.mode != RequestFields) && c == '\r' {
 				r.nextCR = true
 				continue
 			}
-			if r.request != nil && c == '\n' {
+			if out.request != nil && c == '\n' && (out.capture == nil || r.nextCR && r.cr > 0) {
 				end := r.lfPos
 				if r.cr > 0 {
 					end--
+				}
+				// Only a second CR or an empty preceding line can make
+				// the two CRLF closures disagree about this field.
+				if out.capture != nil && (r.cr > 1 || !r.first && end == r.line) {
+					r.closeCapture(out, true)
 				}
 				r.commit(out, r.lfPos, true, false)
 				if !r.nextCR {
@@ -221,13 +229,18 @@ func (r *RecordHTTPReader) feed(src []byte, final bool, out *recordTables) (used
 				r.separate(end)
 				return used, nil
 			}
-			if r.nextCR && c == '\n' {
+			if r.nextCR && r.cr > 0 && c == '\n' {
 				r.commit(out, r.lfPos-1, true, true)
 				r.separate(r.lfPos - 1)
 				return used, nil
 			}
 			lf := !r.p.strict && !r.lf.Separated && !r.nextCR && c == '\n'
 			r.commit(out, r.lfPos, true, false)
+			if out.request != nil && c == '\n' {
+				// The request owns this physical blank. Only the
+				// capture may still need a later CRLF separator.
+				r.freezeRequest(out)
+			}
 			if lf {
 				r.lf = r.f
 				r.lf.BareBreak = true
@@ -331,10 +344,10 @@ func (r *RecordHTTPReader) flushCR(out *recordTables, pos int) {
 
 func (r *RecordHTTPReader) put(out *recordTables, pos int, c byte) {
 	r.mark(c)
-	if r.first && !r.request.fieldsFirst() {
+	if r.first && !out.request.fieldsFirst() {
 		r.start.consume(c)
-		if r.request != nil {
-			r.request.start(&r.start, pos, c)
+		if out.request != nil {
+			out.request.start(&r.start, pos, c)
 		}
 		e := &r.start.event
 		if i := r.start.n - 1; e.RecordMethod != "" && i >= e.Record.Start && i < e.Record.End {
@@ -347,7 +360,15 @@ func (r *RecordHTTPReader) put(out *recordTables, pos int, c byte) {
 					r.targetState = 0
 				} else {
 					var lo, hi uint64
-					r.targetState, lo, hi = m.Step(r.targetState, c)
+					if x := out.request; u.query < 0 && x.sharedPath(m, e.Start+e.Record.Start, pos) {
+						// PathReader has already stepped this exact machine
+						// at the same offset. Keep both words of its output.
+						r.targetState = x.path.ac
+						hit := m.output[r.targetState>>m.outputShift]
+						lo, hi = hit[0], hit[1]
+					} else {
+						r.targetState, lo, hi = m.Step(r.targetState, c)
+					}
 					if u.query < 0 {
 						r.f.PathLo |= lo
 						r.f.PathHi |= hi
@@ -358,15 +379,15 @@ func (r *RecordHTTPReader) put(out *recordTables, pos int, c byte) {
 				}
 			}
 		}
-		if r.p.strict || r.response || len(out.lines) == 0 || r.request.ownsStart() {
+		if r.p.strict || r.response || len(out.lines) == 0 || out.request.ownsStart() {
 			return
 		}
 	} else if r.f.Lines >= len(out.lines) {
 		return
 	}
 	r.field.put(r, out, pos, c)
-	if r.request != nil {
-		r.request.field(&r.field, pos, c)
+	if out.request != nil {
+		out.request.field(&r.field, pos, c)
 	}
 }
 
@@ -396,7 +417,7 @@ func (r *RecordHTTPReader) commit(out *recordTables, end int, terminated, sep bo
 	r.cr = n
 	r.flushCR(out, end)
 	r.cr = held
-	if r.first && r.request.fieldsFirst() {
+	if r.first && out.request.fieldsFirst() {
 		r.f.First = StartLine{Start: r.line, End: end, Next: next, Terminated: terminated, QueryStart: -1, AuthorityStart: -1, AuthorityEnd: -1}
 		if !terminated {
 			r.f.First.Status = Partial
@@ -410,8 +431,8 @@ func (r *RecordHTTPReader) commit(out *recordTables, end int, terminated, sep bo
 		}
 		r.start.event.Terminated = terminated
 		r.start.finish()
-		if r.request != nil {
-			r.request.endStart(&r.start)
+		if out.request != nil {
+			out.request.endStart(&r.start)
 		}
 		r.f.First = r.start.event
 		e, u := &r.f.First, &r.start.uri
@@ -429,7 +450,7 @@ func (r *RecordHTTPReader) commit(out *recordTables, end int, terminated, sep bo
 			}
 		}
 		r.first = false
-		if r.p.strict || r.response || r.f.First.RecordValid || r.request.ownsStart() {
+		if r.p.strict || r.response || r.f.First.RecordValid || out.request.ownsStart() {
 			r.f.HasStart = true
 			r.f.Status |= r.f.First.Status
 			return
@@ -440,7 +461,7 @@ func (r *RecordHTTPReader) commit(out *recordTables, end int, terminated, sep bo
 		return
 	}
 	e := r.field.finish(r, out, end, next, terminated)
-	if x := r.request; x != nil && x.mode == RequestPseudo && e.PseudoExact && e.PseudoID != 0 && e.PseudoID == x.p.pseudoPath {
+	if x := out.request; x != nil && x.mode == RequestPseudo && e.PseudoExact && e.PseudoID != 0 && e.PseudoID == x.p.pseudoPath {
 		x.endTarget()
 	}
 	e.MemberEnd = r.f.Members
@@ -455,7 +476,7 @@ func (r *RecordHTTPReader) commit(out *recordTables, end int, terminated, sep bo
 func (p *RecordHTTPPlan) Read(src []byte, response bool, lines []RecordHTTPLine, members []RecordHTTPMember) RecordHTTPFacts {
 	var r RecordHTTPReader
 	_ = r.Reset(p, 0, response, nil, nil)
-	out := recordTables{lines, members}
+	out := recordTables{lines: lines, members: members}
 	_, _ = r.feed(src, true, &out)
 	return r.f
 }
