@@ -130,3 +130,38 @@ func TestLongestPrefix(t *testing.T) {
 		t.Fatalf("prefix classifier allocated %v", n)
 	}
 }
+
+func TestOpaqueHighByteColumn(t *testing.T) {
+	c, err := CompileASCIIClassifier([]string{"(?:[^@]|@[A-Za-z])*", "a..b"}, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := CompileASCIIClassifier([]string{"[a-z]*", "[^@]*"}, 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for n := 0; n < 256; n++ {
+		for _, data := range [][]byte{nil, {'a', byte(n), byte(n), 'b'}, {'@', byte(n)}, {byte(n), '@'}, {'a', '@', 'B'}} {
+			for _, other := range []byte{127, 128, 'z', '@'} {
+				x := append([]byte(nil), data...)
+				for i, b := range x {
+					if b >= 128 {
+						x[i] = other
+					}
+				}
+				for _, primary := range []*ASCIIClassifier{nil, {}, d} {
+					for _, aux := range []*ASCIIClassifier{nil, {}, c} {
+						var want uint64
+						if other < 128 {
+							want = aux.Classify(x)
+						}
+						p, q := primary.ClassifyWithOpaque(data, aux, other)
+						if p != primary.Classify(data) || q != want {
+							t.Fatalf("input %x other=%d bits=%d,%d", data, other, p, q)
+						}
+					}
+				}
+			}
+		}
+	}
+}

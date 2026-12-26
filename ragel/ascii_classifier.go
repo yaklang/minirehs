@@ -135,3 +135,32 @@ func (m *ASCIIClassifier) LongestPrefix(data []byte) (bits uint64, end int) {
 	}
 	return bits, end
 }
+
+// ClassifyWithOpaque runs an independent grammar in the same pass without
+// multiplying the two state spaces. The main result is exactly Classify.
+// The companion receives one 'other' byte per high octet. This is useful
+// for ASCII delimiters embedded in opaque data, not UTF-8 validation.
+// A missing companion or a non-ASCII replacement disables that result.
+func (m *ASCIIClassifier) ClassifyWithOpaque(data []byte, aux *ASCIIClassifier, other byte) (primary, secondary uint64) {
+	if aux == nil || len(aux.next) < 2 || other >= 128 {
+		return m.Classify(data), 0
+	}
+	a, z := uint16(1), uint16(1)
+	if m == nil || len(m.next) < 2 {
+		for _, c := range data {
+			if c >= 128 {
+				c = other
+			}
+			z = aux.next[z][c]
+		}
+		return 0, aux.output[z]
+	}
+	for _, c := range data {
+		a = m.next[a][c]
+		if c >= 128 {
+			c = other
+		}
+		z = aux.next[z][c]
+	}
+	return m.output[a], aux.output[z]
+}
