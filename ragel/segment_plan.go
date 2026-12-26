@@ -88,9 +88,9 @@ type SegmentReader struct {
 	Bits                           [2]uint64
 	Bytes, RawBytes, Items         int
 	bad                            GrammarStatus
-	width, prev, base              int
+	width                          int
 	ac                             uint16
-	word                           WordSpan
+	word                           wordRun
 	escape, high, last, lastAction byte
 	done                           bool
 }
@@ -171,18 +171,7 @@ func (s *SegmentReader) Feed(raw, dst []byte, final bool, word func(WordSpan)) G
 			s.Bits[1] |= hi
 		}
 		if w := s.words; w != nil {
-			e := w.alphabet[c]
-			if e.id != 0 {
-				s.word.Tags |= e.tags
-				v := int(e.id)
-				s.word.Hits |= w.out[s.base+v]
-				s.base = (s.prev + v) * w.stride
-				s.prev = v * w.stride
-			} else {
-				s.emit(word)
-				s.word = WordSpan{Start: s.Bytes + 1}
-				s.base, s.prev = 0, 0
-			}
+			s.word.step(w, c, s.Bytes, word)
 		}
 		s.Bytes++
 	}
@@ -199,14 +188,7 @@ func (s *SegmentReader) Feed(raw, dst []byte, final bool, word func(WordSpan)) G
 	}
 	s.Items++
 	if s.words != nil {
-		s.emit(word)
+		s.word.commit(s.Bytes, word)
 	}
 	return 0
-}
-
-func (s *SegmentReader) emit(word func(WordSpan)) {
-	if word != nil && s.word.Start < s.Bytes {
-		s.word.End = s.Bytes
-		word(s.word)
-	}
 }

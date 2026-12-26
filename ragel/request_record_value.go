@@ -48,10 +48,11 @@ func (v *RequestValue) Span(start, end int) (GrammarSpan, bool) {
 
 type requestValueState struct {
 	RequestValue
-	data      []byte
-	positions []uint16
-	digit     byte
-	pending   int
+	data        []byte
+	positions   []uint16
+	digit       byte
+	pending     int
+	omitOffsets bool // optional only for text consumers that defer no source lookups
 }
 
 func (s *requestValueState) begin(p *PercentPlan, base int, data []byte, positions []uint16) {
@@ -62,7 +63,7 @@ func (s *requestValueState) begin(p *PercentPlan, base int, data []byte, positio
 func (s *requestValueState) emit(c byte, at int, kind uint16) {
 	v := &s.view
 	n := len(v.data)
-	if n >= len(s.data) || n >= len(s.positions) || at > int(requestOffset) {
+	if n >= len(s.data) || !s.omitOffsets && (n >= len(s.positions) || at > int(requestOffset)) {
 		s.Status |= Overflow
 		return
 	}
@@ -98,7 +99,9 @@ func (s *requestValueState) emit(c byte, at int, kind uint16) {
 	}
 	v.mask[c>>6] |= 1 << (c & 63)
 	v.data = append(v.data, c)
-	s.origin = append(s.origin, uint16(at)|kind)
+	if !s.omitOffsets {
+		s.origin = append(s.origin, uint16(at)|kind)
+	}
 }
 
 func (s *requestValueState) flush(at int) {

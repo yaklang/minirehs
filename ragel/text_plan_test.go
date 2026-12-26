@@ -1,0 +1,143 @@
+package ragel
+
+import (
+	"bytes"
+	"slices"
+	"testing"
+)
+
+func TestTextPlanEveryCut(t *testing.T) {
+	terms := []Word{
+		{ID: 1, Text: "ab", Match: WordPrefix, FoldASCII: true, Class: 1},
+		{ID: 2, Text: "bc", Match: WordSuffix, Class: 2},
+		{ID: 3, Text: "bc", Match: WordBoundary, FoldASCII: true, Class: 4},
+		{ID: 4, Text: "%", Match: WordContains, Class: 8},
+		{ID: 5, Text: "abc", Match: WordExact, Class: 16},
+	}
+	dfa, err := CompileASCIIClassifier([]string{"[a-zA-Z]+", "[a-z]+[-+ ][a-z%]+"}, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	termsPlan := testGrammar(t, Schema{Words: terms})
+	p, err := CompileTextPlan(TextSpec{Words: terms, Forms: dfa})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws := WordSpec{Stride: 2, Trigrams: [][]uint64{{0, 0, 0, 2}}}
+	ws.Code['a'], ws.Code['b'], ws.Code['c'] = 1, 1, 1
+	ws.Tags['c'] = 7
+	w, err := CompileWordPlan(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	modes := []*PercentPlan{nil}
+	for i := 0; i < 4; i++ {
+		modes = append(modes, CompilePercentPlan(PercentOptions{AllowMalformed: true, PlusAsSpace: i&1 != 0, EscapedPlusAsSpace: i&2 != 0}))
+	}
+	for _, wire := range modes {
+		for _, raw := range []string{"", "abc", "a%62c", "AB%20bc", "abc+BC", "ab%2Bbc", "%a%62c%zz", "%", "%1", "%%2", "%00\x00", "%ff%7a", "ccBc,bc,abc", "ab%2B%41%20bc", "a%20%2b%00c"} {
+			src := []byte(raw)
+			var view []byte
+			if wire != nil {
+				view, _ = wire.Decode(make([]byte, 0, len(src)), src, nil)
+			} else {
+				view = src
+			}
+			var scan GrammarStream
+			scan.Reset(termsPlan, nil)
+			if err := scan.Begin(1, 0); err != nil {
+				t.Fatal(err)
+			}
+			if err := scan.Feed(view); err != nil {
+				t.Fatal(err)
+			}
+			f, err := scan.End()
+			if err != nil {
+				t.Fatal(err)
+			}
+			it := w.Words(view)
+			var spans []WordSpan
+			for v, ok := it.Next(); ok; v, ok = it.Next() {
+				spans = append(spans, v)
+			}
+			for cut := 0; cut <= len(src); cut++ {
+				var dst [64]byte
+				var origin [64]uint16
+				r := p.Start(w)
+				if wire != nil {
+					r = p.StartPercent(w, wire, dst[:], origin[:])
+				}
+				var got []WordSpan
+				add := func(span WordSpan) { got = append(got, span) }
+				if s := r.Feed(src[:cut], false, add); s&Partial == 0 {
+					t.Fatal("premature completion")
+				}
+				if _, ok := r.Span(0, 0); ok {
+					t.Fatal("committed before final")
+				}
+				if s := r.Feed(src[cut:], true, add); s != 0 && s != Invalid|Recovered {
+					t.Fatal(s)
+				}
+				if r.Words != f.Raw.Words || r.Classes != f.Raw.Classes || r.Mask != it.Mask || r.Forms != dfa.Classify(view) || r.RawBytes != len(src) || r.Bytes != len(view) || !slices.Equal(got, spans) {
+					t.Fatalf("mode=%v cut=%d raw=%q got=%v want=%v words=%b/%b", wire != nil, cut, raw, got, spans, r.Words, f.Raw.Words)
+				}
+				if wire != nil {
+					layer := r.Projection()
+					b, m, ok, known := layer.Read(wire)
+					if !ok || !known || !bytes.Equal(b, view) || m != it.Mask {
+						t.Fatalf("layer mismatch %q", raw)
+					}
+					for i := 0; i < len(view); i++ {
+						srcSpan, ok := r.Span(i, i+1)
+						if !ok {
+							t.Fatal("missing origin")
+						}
+						local, success := wire.Decode(make([]byte, 0, 3), src[srcSpan.RawStart:srcSpan.RawEnd], nil)
+						if !success || !bytes.Equal(local, view[i:i+1]) {
+							t.Fatalf("bad span %v", srcSpan)
+						}
+					}
+				}
+				if s := r.Feed(nil, true, nil); s != Invalid {
+					t.Fatal("reopened committed input")
+				}
+			}
+		}
+	}
+}
+
+func TestTextPlanBounds(t *testing.T) {
+	if _, err := CompileTextPlan(TextSpec{Forms: new(ASCIIClassifier)}); err == nil {
+		t.Fatal("accepted missing classifier")
+	}
+	if _, err := CompileTextPlan(TextSpec{Words: []Word{{ID: 0, Text: "x"}}}); err == nil {
+		t.Fatal("accepted invalid id")
+	}
+	p, _ := CompileTextPlan(TextSpec{Words: []Word{{ID: 1, Text: "c", Match: WordSuffix}}})
+	layer := CompilePercentPlan(PercentOptions{AllowMalformed: true})
+	var dst [8]byte
+	src := []byte("ab%63")
+	r := p.StartPercent(nil, layer, dst[:2], nil)
+	if s := r.Feed(src, true, nil); s&Overflow == 0 {
+		t.Fatal("accepted truncated view")
+	}
+	v := r.Projection()
+	if _, _, _, known := v.Read(layer); known {
+		t.Fatal("shared truncated view")
+	}
+	r = p.StartPercent(nil, CompilePercentPlan(PercentOptions{}), dst[:], nil)
+	if r.Feed(src, true, nil) != Invalid {
+		t.Fatal("expected invalid strict input plan")
+	}
+	if n := testing.AllocsPerRun(100, func() {
+		a := p.StartPercent(nil, layer, dst[:], nil)
+		if a.Feed(src[:3], false, nil) != Partial|Pending || a.Feed(src[3:], true, nil) != 0 || a.Words != 1 {
+			t.Fatal("missing result")
+		}
+		if _, ok := a.Span(0, 2); ok {
+			t.Fatal("invented source map")
+		}
+	}); n != 0 {
+		t.Fatal(n)
+	}
+}

@@ -162,3 +162,31 @@ func (s *WordCursor) Next() (WordSpan, bool) {
 	}
 	return WordSpan{start, s.pos, tags, hits}, true
 }
+
+// wordRun is the streaming form of WordCursor's maximal word. Its offsets
+// are relative to one output view, even if a triplet straddles input cuts.
+type wordRun struct {
+	span       WordSpan
+	prev, base int
+}
+
+func (s *wordRun) step(w *WordPlan, c byte, pos int, visit func(WordSpan)) {
+	e := w.alphabet[c]
+	if e.id == 0 {
+		s.commit(pos, visit)
+		*s = wordRun{span: WordSpan{Start: pos + 1}}
+		return
+	}
+	s.span.Tags |= e.tags
+	v := int(e.id)
+	s.span.Hits |= w.out[s.base+v]
+	s.base = (s.prev + v) * w.stride
+	s.prev = v * w.stride
+}
+
+func (s *wordRun) commit(pos int, visit func(WordSpan)) {
+	if visit != nil && s.span.Start < pos {
+		s.span.End = pos
+		visit(s.span)
+	}
+}

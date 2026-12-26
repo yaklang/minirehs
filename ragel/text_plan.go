@@ -1,0 +1,162 @@
+package ragel
+
+import "errors"
+
+// TextSpec selects whole-view forms and the same exact, prefix, suffix,
+// substring and boundary terms as Schema. A caller may also bind its
+// trigram vocabulary at field start. A rejected form never stops the
+// other independent facts or the transport projection.
+type TextSpec struct {
+	Forms *ASCIIClassifier
+	Words []Word
+}
+
+// TextPlan is immutable. It borrows a compiled DFA, never input bytes.
+type TextPlan struct {
+	forms *ASCIIClassifier
+	lex   grammarLexicon
+}
+
+func CompileTextPlan(s TextSpec) (*TextPlan, error) {
+	if s.Forms != nil && len(s.Forms.next) < 2 {
+		return nil, errors.New("ragel: uninitialized text classifier")
+	}
+	p := &TextPlan{forms: s.Forms}
+	if err := p.lex.compile(s.Words); err != nil {
+		return nil, err
+	}
+	return p, nil
+}
+
+// TextReader observes bytes as they are emitted. Words, Classes, Forms
+// and Mask are final only after a successful last Feed. Word callbacks
+// are provisional and receive offsets in the emitted view.
+type TextReader struct {
+	plan            *TextPlan
+	trigrams        *WordPlan
+	run             wordRun
+	match           wordState
+	wire            requestValueState
+	status          GrammarStatus
+	form            uint16
+	done            bool
+	RawBytes, Bytes int
+	Mask            [4]uint64
+	Words, Forms    uint64
+	Classes         Class
+}
+
+func (p *TextPlan) Start(w *WordPlan) TextReader {
+	return TextReader{plan: p, trigrams: w, form: 1}
+}
+
+// StartPercent projects one permissive, case-preserving layer and applies
+// this plan to its output. Strict readers call Projection().Read with
+// their own policy. The storage must not alias input. Pass nil for an
+// unused origin table, or supply one entry per output byte to enable Span
+// within the 16384-byte source window.
+func (p *TextPlan) StartPercent(w *WordPlan, wire *PercentPlan, dst []byte, origin []uint16) TextReader {
+	r := p.Start(w)
+	if wire == nil || wire.options != (PercentOptions{AllowMalformed: true, PlusAsSpace: wire.options.PlusAsSpace, EscapedPlusAsSpace: wire.options.EscapedPlusAsSpace}) {
+		r.status = Invalid
+		return r
+	}
+	r.wire.begin(wire, 0, dst, origin)
+	r.wire.omitOffsets = origin == nil
+	return r
+}
+
+func (s *TextReader) step(c byte, visit func(WordSpan)) {
+	p := s.plan
+	if s.form != 0 && p.forms != nil {
+		s.form = p.forms.next[s.form][c]
+	}
+	if p.lex.ids != 0 {
+		ident := grammarIdent(c)
+		if s.match.right != 0 {
+			if !ident {
+				s.Words |= s.match.right
+			}
+			s.match.right = 0
+		}
+		s.Words |= s.match.step(&p.lex, c, s.Bytes, ident, s.Words)
+	}
+	if s.trigrams != nil {
+		s.run.step(s.trigrams, c, s.Bytes, visit)
+	}
+	s.Bytes++
+}
+
+// Feed accepts arbitrary cuts. Invalid|Recovered denotes a malformed
+// spelling preserved by the permissive wire policy. Overflow invalidates
+// the projection. A caller must not admit an incomplete prefix.
+func (s *TextReader) Feed(chunk []byte, final bool, visit func(WordSpan)) GrammarStatus {
+	if s.plan == nil || s.done || s.status == Invalid {
+		return Invalid
+	}
+	s.RawBytes += len(chunk)
+	if w := &s.wire; w.view.plan != nil {
+		for _, c := range chunk {
+			w.put(c)
+			// A malformed escape releases at most two pending bytes
+			// followed by the current byte. No emitted byte is replayed.
+			for s.Bytes < len(w.view.data) {
+				s.step(w.view.data[s.Bytes], visit)
+			}
+		}
+		if final {
+			w.finish()
+			for s.Bytes < len(w.view.data) {
+				s.step(w.view.data[s.Bytes], visit)
+			}
+			s.Mask = w.view.mask
+		}
+		s.status = w.Status
+		if w.pending != 0 {
+			return s.status | Partial | Pending
+		}
+	} else {
+		for _, c := range chunk {
+			s.Mask[c>>6] |= 1 << (c & 63)
+			s.step(c, visit)
+		}
+	}
+	if !final {
+		return s.status | Partial
+	}
+	s.done = true
+	if s.status&Overflow != 0 {
+		return s.status
+	}
+	if s.trigrams != nil {
+		s.run.commit(s.Bytes, visit)
+	}
+	if s.plan.forms != nil {
+		s.Forms = s.plan.forms.output[s.form]
+	}
+	s.Words |= s.match.right | s.match.suffix
+	s.Classes = s.plan.lex.classify(s.Words)
+	return s.status
+}
+
+// Projection is empty until commit. The result borrows the caller's dst.
+func (s *TextReader) Projection() PercentProjection {
+	if !s.done || s.status&Overflow != 0 {
+		return PercentProjection{}
+	}
+	return s.wire.view
+}
+
+// Span returns the input interval of a committed output interval.
+func (s *TextReader) Span(start, end int) (GrammarSpan, bool) {
+	if !s.done || s.status&Overflow != 0 || start < 0 || end < start || end > s.Bytes {
+		return GrammarSpan{}, false
+	}
+	if s.wire.view.plan == nil {
+		return GrammarSpan{Start: start, End: end, RawStart: start, RawEnd: end}, true
+	}
+	if s.wire.omitOffsets {
+		return GrammarSpan{}, false
+	}
+	return s.wire.Span(start, end)
+}
