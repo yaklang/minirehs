@@ -123,3 +123,27 @@ func TestQueuedLeadAcrossLiteralZero(t *testing.T) {
 		}
 	}
 }
+
+// Move each fragment across the boundary between two full prefix blocks.
+// A literal can affect a later queue even if it leaves the final bytes alone.
+func TestLateDecodePrefixState(t *testing.T) {
+	x := newProductPrefixTest(t)
+	if !x.stream.hasC99Fast() {
+		t.Skip("native scanner unavailable")
+	}
+	suffix := "%41" + strings.Repeat("b", 48)
+	for _, part := range []string{"AZ", "0", "*", "0\t", "+", " +", "Ł", "雪", "🍊", "<ab", "<a>b<c", "<a+b", "<a\nb"} {
+		// The short prefix uses scalar emission. Padding adds no lead.
+		x.check(t, []byte(part+suffix), 0, x.modes[1])
+		lead := x.fast.cgo.raw.sd.q1_may_decode
+		for start := 0; start < 16; start++ {
+			prefix := strings.Repeat("m", start) + part + strings.Repeat("z", 32-start-len(part))
+			x.check(t, []byte(prefix+suffix), 0, x.modes[1])
+			got, age := &x.fast.cgo.raw.sd, x.slow.sd.s0.tagOpenAge
+			if got.forked == 0 || got.q1_may_decode != lead || int(got.s0_tag_age) != age {
+				t.Fatalf("fragment %q at %d: lead %d age %d, want lead %d age %d",
+					part, start, got.q1_may_decode, got.s0_tag_age, lead, age)
+			}
+		}
+	}
+}

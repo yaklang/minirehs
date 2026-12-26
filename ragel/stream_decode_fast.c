@@ -1961,6 +1961,70 @@ static inline int sd_changes_at(
     return probe.changed;
 }
 
+#if RAGEL_RAW_WIDTH == 16
+// Look up all lanes in the same lead table as the scalar decoder.
+// XOR places one quarter in [0,64). TBX retains the other lanes.
+static inline uint8x16_t sd_leads16(uint8x16_t b) {
+    uint8x16_t kinds = vdupq_n_u8(0);
+    for (unsigned i = 0; i < 256; i += 64) {
+        const uint8_t *t = ragel_sd_lead + i;
+        uint8x16x4_t table = {{vld1q_u8(t), vld1q_u8(t + 16), vld1q_u8(t + 32), vld1q_u8(t + 48)}};
+        kinds = vqtbx4q_u8(kinds, table, veorq_u8(b, vdupq_n_u8((uint8_t)i)));
+    }
+    return kinds;
+}
+
+// Before the first substitution each output byte owns [k,k+1), even
+// when a form plus becomes a space. The caller reserves whole blocks
+// only up to the next drain. After compaction the queue offset can
+// differ from the raw offset.
+static RAGEL_SD_NOINLINE void sd_seed_prefix(
+    ragel_c_sd_state *sd, ragel_sd_buffers q, const uint8_t *raw, int32_t start, int32_t n
+) {
+    const uint8x16_t lanes = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+    const int32x4_t offsets = {0, 1, 2, 3};
+    const uint8x16_t convert = vdupq_n_u8(sd->s0_convert_query_plus ? 255 : 0);
+    uint8x16_t upper = vdupq_n_u8(0), plus = upper, leads = upper;
+    int32_t age = sd->s0_tag_age;
+    for (int32_t k = 0; k < n; k += 16) {
+        int32_t dst = sd->q1_tail + k;
+        uint8x16_t b = vld1q_u8(raw + start + k);
+        uint8x16_t caps = vcltq_u8(vsubq_u8(b, vdupq_n_u8('A')), vdupq_n_u8(26));
+        uint8x16_t space = vandq_u8(convert, vceqq_u8(b, vdupq_n_u8('+')));
+        upper = vorrq_u8(upper, caps);
+        plus = vorrq_u8(plus, space);
+        b = vorrq_u8(b, vandq_u8(caps, vdupq_n_u8(32)));
+        b = vbslq_u8(space, vdupq_n_u8(' '), b);
+        leads = vorrq_u8(leads, sd_leads16(b));
+        vst1q_u8(q.q1_data + dst, b);
+        for (int j = 0; j < 16; j += 4) {
+            int32x4_t ix = vaddq_s32(offsets, vdupq_n_s32(start + k + j));
+            vst1q_s32(q.q1_rf + dst + j, ix);
+            vst1q_s32(q.q1_rt + dst + j, vaddq_s32(ix, vdupq_n_s32(1)));
+        }
+
+        // Only the last opener or closer changes the outgoing tag age.
+        uint8x16_t close = vorrq_u8(vceqq_u8(b, vdupq_n_u8('>')), vceqq_u8(b, vdupq_n_u8(' ')));
+        close = vorrq_u8(close, vceqq_u8(b, vdupq_n_u8('\n')));
+        int open = vmaxvq_u8(vandq_u8(lanes, vceqq_u8(b, vdupq_n_u8('<'))));
+        int stop = vmaxvq_u8(vandq_u8(lanes, close));
+        if (open > stop) age = 16 - open;
+        else if (stop) age = -1;
+        else if (age >= 0) age += 16;
+    }
+    sd->url_has_upper |= (vmaxvq_u8(upper) != 0);
+    if (vmaxvq_u8(plus)) sd->used_query_plus = sd->s0_changed = 1;
+    // Preserve the bitwise union of lead classes, including previous spans.
+    uint64x2_t halves = vreinterpretq_u64_u8(leads);
+    uint64_t bits = vgetq_lane_u64(halves, 0) | vgetq_lane_u64(halves, 1);
+    bits |= bits >> 32;
+    bits |= bits >> 16;
+    sd->q1_may_decode |= (uint8_t)(bits | (bits >> 8));
+    sd->s0_tag_age = age;
+    sd->q1_tail += n;
+}
+#endif
+
 RAGEL_SD_NOINLINE void ragel_sd_step_raw_byte(
     ragel_c_sd_state *sd,
     const uint8_t *raw,
@@ -1997,7 +2061,18 @@ RAGEL_SD_NOINLINE void ragel_sd_step_raw_byte(
             }
             sd_lazy_init_pipeline(sd);
             sd->forked = 1;
-            for (int32_t k = 0; k < i; k++) {
+            for (int32_t k = 0; k < i;) {
+#if RAGEL_RAW_WIDTH == 16
+                // Keep the tail and every drain/compaction on the scalar path.
+                int32_t room = sd->stage_cap - 4 - sd->q1_tail;
+                if (room > i - k) room = i - k;
+                if (room >= 16) {
+                    int32_t count = room & ~15;
+                    sd_seed_prefix(sd, q, raw, k, count);
+                    k += count;
+                    continue;
+                }
+#endif
                 uint8_t rk = raw[k];
                 sd->url_has_upper |= (uint8_t)((unsigned)(rk - 'A') < 26u);
                 uint8_t out_b = sd_lower(rk);
@@ -2012,6 +2087,7 @@ RAGEL_SD_NOINLINE void ragel_sd_step_raw_byte(
                 sd_q_push(sd->stage_cap, q.q1_data, q.q1_rf, q.q1_rt, &sd->q1_head, &sd->q1_tail, &sd->q1_history, out_b, k, k + 1);
                 sd->q1_may_decode |= ragel_sd_lead[out_b];
                 sd->s0_tag_age = sd_update_tag_age(sd->s0_tag_age, out_b);
+                ++k;
             }
             sd->s0_next_idx = i;
         } else {
