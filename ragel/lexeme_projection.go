@@ -27,8 +27,11 @@ func CompileLexemeProjection(words *LexemePlan, decimalDigits int) (*LexemeProje
 
 // LexemeWork is an optional cumulative work ledger. UsedBytes counts
 // transitions avoided in the consumer, excluding any already-fed prefix.
+// Each independent consumer contributes to Used*, including limit proofs.
+// BorrowedFormUnits are direct track reads outside the span buffer.
 // Overflow counts unretained spans, never a change to a parser budget.
 type LexemeWork struct {
+	FormUnits, UsedFormUnits, BorrowedFormUnits    int
 	MappedWords, LogicalOnly                       int
 	Words, Spaces, Decimals                        int
 	ProjectedBytes, IndexedBytes                   int
@@ -50,6 +53,7 @@ const (
 	spanWord byte = iota
 	spanSpaces
 	spanDecimal
+	spanForm
 )
 
 // LexemeBuffer is caller-owned storage for a bounded forward projection.
@@ -70,6 +74,7 @@ type LexemeField struct {
 	src           []byte
 	origin        []byte
 	mapping       *Scratch
+	form          []byte
 	epoch         uint64
 	base, next, n int
 	runs          RunIndex
@@ -131,6 +136,8 @@ func (f *LexemeField) put(s lexemeSpan) {
 	if w := f.work; w != nil {
 		w.ProjectedBytes += s.end - s.start
 		switch s.kind {
+		case spanForm:
+			w.FormUnits++
 		case spanWord:
 			w.Words++
 		case spanDecimal:
@@ -266,7 +273,7 @@ func (f *LexemeField) Horizontal(start int) int {
 }
 
 // HasSpans reports whether this projection has facts for a consumer.
-func (f *LexemeField) HasSpans() bool { return f.live() && f.n > 0 }
+func (f *LexemeField) HasSpans() bool { return f.live() && (f.n > 0 || f.form != nil) }
 
 // LexemeCursor is a forward-only consumer of a projection. A chunk may
 // use only facts fully visible inside its own byte and decoder budget.
@@ -286,12 +293,26 @@ func (f *LexemeField) Cursor(chunk []byte, start int) LexemeCursor {
 		source = f.origin
 	}
 	if !f.live() || f.buf == nil || start < f.base || len(chunk) == 0 || start-f.base > len(source)-len(chunk) || &chunk[0] != &source[start-f.base] {
-		if f != nil && f.work != nil {
+		if f.work != nil {
 			f.work.Rejected++
 		}
 		return LexemeCursor{}
 	}
-	return LexemeCursor{field: f, begin: start, end: start + len(chunk)}
+	// Independent consumers can enter at a later physical cut. Previously
+	// consumed spans must not be counted as skips again. The table has a
+	// fixed upper bound, including for streams of one-byte chunks.
+	first := 0
+	if start > f.base {
+		for hi := f.n; first < hi; {
+			mid := (first + hi) / 2
+			if f.buf.spans[mid].start < start {
+				first = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+	}
+	return LexemeCursor{field: f, begin: start, end: start + len(chunk), i: first}
 }
 
 func (c *LexemeCursor) take(kind byte, start, at, remaining int) *lexemeSpan {
@@ -320,6 +341,8 @@ func (c *LexemeCursor) take(kind byte, start, at, remaining int) *lexemeSpan {
 		if w := f.work; w != nil {
 			w.UsedBytes += s.end - at
 			switch kind {
+			case spanForm:
+				w.UsedFormUnits++
 			case spanWord:
 				w.UsedWords++
 			case spanDecimal:

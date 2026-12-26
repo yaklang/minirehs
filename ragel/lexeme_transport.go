@@ -1,0 +1,115 @@
+package ragel
+
+// ASCIIHexValue returns the scanner's nibble value, or -1 for a delimiter.
+func ASCIIHexValue(b byte) int {
+	h := syntaxBytes[b].hex
+	if h >= 16 {
+		return -1
+	}
+	return int(h)
+}
+
+// LexemeSymbols combines the existing symbol lookahead with a field
+// projection. A peek never publishes an event. Only consumed, one-octet
+// form escapes are reusable by a separate decoder.
+type LexemeSymbols struct {
+	cursor SymbolCursor
+	field  *LexemeField
+}
+
+// Symbols reads the same direct source as this field. Decoded input cannot
+// become a second layer of the raw projection.
+func (f *LexemeField) Symbols(p *SymbolPlan) LexemeSymbols {
+	if !f.live() || f.mapping != nil || p == nil {
+		return LexemeSymbols{}
+	}
+	return LexemeSymbols{cursor: p.Read(f.src), field: f}
+}
+
+func (s *LexemeSymbols) Peek() Symbol { return s.cursor.Peek() }
+
+func (s *LexemeSymbols) Next() Symbol {
+	v := s.cursor.Next()
+	f := s.field
+	if !f.live() || f.buf == nil {
+		return v
+	}
+	switch v.Source {
+	case SymbolPercent:
+		// A malformed high octet may have been mapped to an arbitrary
+		// replacement. A Unicode scalar is not a single transport byte.
+		if v.End-v.Start != 3 || syntaxBytes[f.src[v.Start+1]].hex >= 8 {
+			return v
+		}
+	case SymbolPlus:
+	default:
+		return v
+	}
+	f.put(lexemeSpan{start: f.base + v.Start, end: f.base + v.End, kind: spanForm, raw: uint64(v.Byte)})
+	return v
+}
+
+// BorrowForm admits only an exact, case-preserving single layer. It
+// borrows the existing track, never performs a speculative decode, and
+// does not authorize any different treatment of plus or escaped plus.
+func (f *LexemeField) BorrowForm(p *PercentPlan) bool {
+	if !f.live() || f.mapping == nil || p == nil || !p.options.PlusAsSpace || p.options.EscapedPlusAsSpace {
+		return false
+	}
+	f.form, _ = p.Borrow(f.mapping)
+	return f.form != nil
+}
+
+// FormByte returns a single literal form escape at a known introducer.
+// Width is zero for incomplete or invalid input. A consumer crossing a
+// physical cut must resume its incremental decoder instead of looking
+// ahead into the following chunk. A nil cursor has no earlier producer.
+func (c *LexemeCursor) FormByte(b []byte, at, view int) (value byte, width int) {
+	if len(b) == 0 {
+		return 0, 0
+	}
+	switch b[0] {
+	case '%':
+		width = 3
+	case '+':
+		width = 1
+	default:
+		return 0, 0
+	}
+	if len(b) < width {
+		return 0, 0
+	}
+	if c != nil && c.field.live() && at >= c.begin && at < c.end {
+		f := c.field
+		offset := at - f.base
+		if f.mapping == nil && &f.src[offset] == &b[0] {
+			if width > c.end-at {
+				return 0, 0
+			}
+			if s := c.take(spanForm, at, at, len(b)); s != nil {
+				return byte(s.raw), s.end - at
+			}
+		} else if f.mapping != nil && &f.origin[offset] == &b[0] {
+			if width > c.end-at {
+				return 0, 0
+			}
+			if uint(view) < uint(len(f.form)) {
+				from, to, ok := f.mapping.TrackRawRange(TrackDecoded, view, view+1)
+				if ok && from == offset && to == offset+width {
+					if f.work != nil {
+						f.work.BorrowedFormUnits++
+					}
+					return f.form[view], width
+				}
+			}
+		}
+	}
+	if width == 1 {
+		return ' ', 1
+	}
+	x, ok := escapeOctet(b[1:])
+	if !ok {
+		return 0, 0
+	}
+	return byte(x), 3
+}

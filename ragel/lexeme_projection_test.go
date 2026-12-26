@@ -129,3 +129,25 @@ func TestLexemeParallelDifferentPrefixes(t *testing.T) {
 		t.Fatal("merged different projections")
 	}
 }
+
+func TestLexemeCursorPhysicalCuts(t *testing.T) {
+	program, _ := CompileLexemeProjection(labelPlan(t), 4)
+	raw := bytes.Repeat([]byte("Tea:"), 100)
+	var store LexemeBuffer
+	var work LexemeWork
+	const base = 700
+	f := program.Begin(raw, base, RunIndex{}, &store, &work)
+	for at := 0; at < len(raw); at += 4 {
+		f.Word(base + at)
+	}
+	for at := 0; at < len(raw); at += 4 {
+		c := f.Cursor(raw[at:at+4], base+at)
+		var facts LexemeFacts
+		if n := c.Word(&facts, base+at, base+at, 4); n != 3 || facts.Match.Classes() != 3 {
+			t.Fatal(at)
+		}
+	}
+	if work.Skipped != 0 || work.UsedWords != 100 || work.UsedBytes != 300 {
+		t.Fatalf("earlier spans re-consumed %+v", work)
+	}
+}
