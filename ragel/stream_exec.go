@@ -2918,6 +2918,7 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 	freq := &sc.rawFreq
 	roleLUT := opts.RoleLUT
 
+	publishDecodeCounts := false
 	resumeBatch := lv.syntaxYield
 	if startI > 0 && startI < n && lv.useC99 && opts.EnableInlineDecode {
 		normOut := p.c99NormOut(sc)
@@ -2951,11 +2952,25 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 		needQuoteBracket := lv.needQB
 		useC99 := lv.useC99
 		c99SkipUntil := startI
+		lastNativeStart := n - c99MinChunk
 		// A batch may have stopped for a Go action, even at position
 		// zero. Retry only a drained queue, a decoded-track handoff
 		// or a user reducer's bounded callback batch.
 		if lv.batchStarted && !resumeBatch && (sc.rawTrack.lexer.limit == 0 || sc.rawTrack.grammar.reduce == nil) {
 			c99SkipUntil++
+			// Fold a short tail into the native decoder's EOF call. Allow
+			// exactly one start, after Go commits the yield byte. Require
+			// one native prefix block plus lookahead, and either a block
+			// of prior progress or a decoder lead at the handoff.
+			// Preserve raw EOF visibility for eager morphemes and for
+			// decoded actions that can run before the raw scan ends.
+			const prefixBlock = 8
+			if lastNativeStart < c99SkipUntil && n-c99SkipUntil > prefixBlock &&
+				opts.EnableInlineDecode && !lv.enableMorpheme && decLimit <= decLookaheadLag &&
+				(startI >= prefixBlock || (c99SkipUntil < decLimit && escapeCandLUT[data[c99SkipUntil]])) {
+				lastNativeStart = c99SkipUntil
+				publishDecodeCounts = true
+			}
 		}
 		cm := &p.machines[sc.rawTrack.curMachine]
 		// Only a line break can restart a dormant prefix on this machine.
@@ -2978,7 +2993,7 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 			collectMorph && sc.rawTrack.lexer.limit == 0 &&
 			sc.rawTrack.layout.limit == 0 && sc.content.enabled == 0
 		for i := startI; i < n; i++ {
-			if useC99 && i >= c99SkipUntil && n-i >= c99MinChunk &&
+			if useC99 && i >= c99SkipUntil && i <= lastNativeStart &&
 				sc.rawTrack.curMachine == MachineMain && len(sc.rawTrack.runners) <= c99RunnerCapacity &&
 				(sc.rawTrack.activeDFAMask&^p.cPureDFAMask) == 0 && sc.rawTrack.activeSubMask == 0 {
 				newI := p.runC99RawFast(data, i, opts, sc, lv)
@@ -3371,7 +3386,7 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 	// Drain remaining inline decoder stages & execute TrackDecoded through NormLen
 	if opts.EnableInlineDecode {
 		if lv.useC99 {
-			p.finishC99Decoder(sc, opts.EnableSketch12, &lv.decSketchCur, &lv.decSketchReady)
+			p.finishC99Decoder(sc, opts.EnableSketch12, lv, publishDecodeCounts)
 		} else {
 			sc.sd.finish(sc.normBuf, sc.normRawFrom, sc.normRawTo, &sc.Stats)
 		}

@@ -1299,9 +1299,11 @@ func (p *Program) stepC99DecoderByte(sc *Scratch, data []byte, i int, enableSk b
 	return int(sd.norm_out)
 }
 
-func (p *Program) finishC99Decoder(sc *Scratch, enableSk bool, decSketchCur *int, decSketchReady *bool) {
+func (p *Program) finishC99Decoder(sc *Scratch, enableSk bool, lv *scanLoopVars, publishCounts bool) {
 	sd := &sc.cgo.raw.sd
-	if sd.finished != 0 && sd.forked == 0 && sd.used_query_plus == 0 {
+	// Finishing a short tail in C must still publish the decoder's
+	// counters after raw callbacks, even when all counts are zero.
+	if sd.finished != 0 && sd.forked == 0 && sd.used_query_plus == 0 && !publishCounts {
 		sc.Stats.QueryPlusDecoded = false
 		sc.Stats.SingleLayerURL = false
 		sc.Stats.URLDecodedUpper = false
@@ -1312,11 +1314,15 @@ func (p *Program) finishC99Decoder(sc *Scratch, enableSk bool, decSketchCur *int
 		sc.Stats.NormValidUTF8 = true
 		return
 	}
-	if sd.finished == 0 {
+	if sd.finished == 0 && sd.forked == 0 {
+		// The matcher yielded to Go but the decoder never opened a
+		// queue. Its initialized empty output is already final.
+		sd.finished = 1
+	} else if sd.finished == 0 {
 		st := &sc.cgo.raw.st
-		st.dec_sketch_cursor = C.int32_t(*decSketchCur)
+		st.dec_sketch_cursor = C.int32_t(lv.decSketchCur)
 		// Same choice as native EOF, including a Go callback on the last byte.
-		deferNorm := *decSketchCur == 0 && sc.rawSketchKeys != nil && sc.normKeyOwner != nil
+		deferNorm := lv.decSketchCur == 0 && sc.rawSketchKeys != nil && sc.normKeyOwner != nil
 		C.ragel_sd_finish(
 			sd, st,
 			boolToU8(enableSk && !deferNorm),
@@ -1324,7 +1330,7 @@ func (p *Program) finishC99Decoder(sc *Scratch, enableSk bool, decSketchCur *int
 			(*C.int32_t)(unsafe.Pointer(&sc.normRawFrom[0])),
 			(*C.int32_t)(unsafe.Pointer(&sc.normRawTo[0])),
 		)
-		*decSketchCur = int(st.dec_sketch_cursor)
+		lv.decSketchCur = int(st.dec_sketch_cursor)
 	}
 	sc.Stats.URLEncBytes = int(sd.url_enc_bytes)
 	sc.Stats.QueryPlusDecoded = sd.used_query_plus != 0
@@ -1373,16 +1379,16 @@ func (p *Program) finishC99Decoder(sc *Scratch, enableSk bool, decSketchCur *int
 		sc.Stats.NormTrim = ta.finish(normOut)
 		// The decoder cursor can reach EOF before a deferred sketch starts.
 		if enableSk && sd.sketch.cnt == 0 {
-			*decSketchReady = false
-			*decSketchCur = 0
+			lv.decSketchReady = false
+			lv.decSketchCur = 0
 		} else if enableSk {
 			sc.decSketch.cnt = int(sd.sketch.cnt)
 			sc.decSketch.b0 = byte(sd.sketch.b0)
 			sc.decSketch.b1 = byte(sd.sketch.b1)
 			sc.decSketch.g3 = uint64(sd.sketch.g3)
 			sc.decSketch.acc = *cgoSketch(&sd.sketch.acc)
-			*decSketchCur = int(sd.sketch.cnt)
-			*decSketchReady = true
+			lv.decSketchCur = int(sd.sketch.cnt)
+			lv.decSketchReady = true
 		}
 	} else {
 		sc.Stats.HasDecoded = false

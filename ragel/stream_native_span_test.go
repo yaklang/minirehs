@@ -206,3 +206,83 @@ func TestDecoderTailAfterCallback(t *testing.T) {
 		}
 	}
 }
+
+// A batch can stop at a Go action with a short raw tail, including
+// immediately before an escape or another action. Check the observable
+// order within each lane independently of the batch's track scheduling.
+func TestRegionActionTail(t *testing.T) {
+	type event struct {
+		track                    TrackKind
+		from, to, rawFrom, rawTo int
+		eof                      bool
+	}
+	var events [8][]event
+	record := func(c *ActionCtx, eof bool) {
+		k := c.RawInput()[0] - 'A'
+		events[k] = append(events[k], event{c.Track(), c.MatchStart(), c.MatchEnd(), c.RawStart(), c.RawEnd(), eof})
+	}
+	b := NewBuilder()
+	hits := b.Slot("visits")
+	flag := b.Flag("park")
+	b.OnMatch(b.Lit("!"), func(c *ActionCtx) {
+		record(c, false)
+		c.AddSlot(hits, 1)
+	})
+	b.RuleFlag(flag, b.LitI("park"))
+	b.InMachine(MachineMain, func(m *MachineBuilder) { m.OnEOF(func(c *ActionCtx) { record(c, true) }) })
+	p, err := b.Compile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	s, err := p.NewRegionScanner()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	q := p.PureGoView()
+	ref := newContentScratch(t, q)
+	inputs := []string{
+		"A!%21Park%20West", "B-May-01!park+%21+blue", "C-Map%20!%2521Park",
+		"D!East!Park!Lake", "E-Tuesday!%20", "F-new-day!" + strings.Repeat("t", 47),
+		"G-new-day!" + strings.Repeat("u", 48), "H-New-Day!%21午后Park",
+	}
+	opts := contentOptions()
+	for _, budget := range []int{0, 9, 10, 11, 12, 13, 32, 0} {
+		opts.MaxDecodeBytes = budget
+		opts.ContentMinBytes = budget % 2
+		var seen int
+		visit := func(k int, raw []byte, got *Scratch) {
+			if k != seen {
+				t.Fatalf("visit %d, want %d", k, seen)
+			}
+			seen++
+			actual := events[k]
+			events[k] = nil
+			if _, err := q.ScanStream(raw, 0, opts, ref); err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(actual, events[k]) {
+				t.Fatalf("lane %d, budget %d, got %v, want %v", k, budget, actual, events[k])
+			}
+			events[k] = nil
+			checkNativeSpan(t, got, ref, hits, len(raw), budget)
+			for track := TrackRaw; track <= TrackBase64; track++ {
+				if got.TrackSlot(track, hits) != ref.TrackSlot(track, hits) || got.TrackHasFlag(track, flag) != ref.TrackHasFlag(track, flag) {
+					t.Fatalf("lane %d, track %d changed", k, track)
+				}
+			}
+		}
+		if err := s.Begin(0, opts, RegionLimits{}, visit); err != nil {
+			t.Fatal(err)
+		}
+		for k, v := range inputs {
+			if ok, err := s.Push(k, []byte(v)); !ok || err != nil {
+				t.Fatalf("push %d: %v", k, err)
+			}
+		}
+		if _, err := s.Finish(); err != nil || seen != len(inputs) {
+			t.Fatalf("visits %d, error %v", seen, err)
+		}
+	}
+}
