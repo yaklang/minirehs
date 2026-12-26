@@ -98,20 +98,28 @@ func escapeOctet(s []byte) (uint16, bool) {
 // seen, if non-nil, accumulates the exact byte mask of newly written data.
 // The source must be disjoint from dst, or dst must start at src[:0].
 func (p *EscapePlan) Decode(dst, src []byte, seen *[4]uint64) (out []byte, tags uint8, complete bool) {
+	out, tags, complete, _ = p.decode(dst, src, seen)
+	return
+}
+
+// Return the next input offset as well as the committed output. A
+// bounded byte reader can then resume without revisiting the prefix.
+func (p *EscapePlan) decode(dst, src []byte, seen *[4]uint64) ([]byte, uint8, bool, int) {
 	if p == nil {
-		return dst, 0, false
+		return dst, 0, false, 0
 	}
+	var tags uint8
 	n := len(dst)
 	buf := dst[:cap(dst)]
 	for i := 0; i < len(src); i++ {
 		if n == len(buf) {
-			return buf[:n], tags, false
+			return buf[:n], tags, false, i
 		}
 		c := src[i]
 		if c == '\\' {
 			if i+1 == len(src) {
 				if !p.keep {
-					return buf[:n], tags, false
+					return buf[:n], tags, false, i
 				}
 			} else {
 				next := src[i+1]
@@ -119,14 +127,14 @@ func (p *EscapePlan) Decode(dst, src []byte, seen *[4]uint64) (out []byte, tags 
 				switch x {
 				case escapeLiteral:
 					if !p.keep {
-						return buf[:n], tags, false
+						return buf[:n], tags, false, i
 					}
 				case escapePair:
 					if b, ok := escapeOctet(src[i+2:]); ok {
 						c = byte(b)
 						i += 3
 					} else if !p.keep {
-						return buf[:n], tags, false
+						return buf[:n], tags, false, i
 					}
 				case escapeUnit:
 					ok := i+6 <= len(src)
@@ -139,7 +147,7 @@ func (p *EscapePlan) Decode(dst, src []byte, seen *[4]uint64) (out []byte, tags 
 					}
 					if !ok {
 						if !p.keep {
-							return buf[:n], tags, false
+							return buf[:n], tags, false, i
 						}
 						break
 					}
@@ -152,7 +160,7 @@ func (p *EscapePlan) Decode(dst, src []byte, seen *[4]uint64) (out []byte, tags 
 					} else {
 						r := rune(unit)
 						if len(buf)-n < utf8.RuneLen(r) {
-							return buf[:n], tags, false
+							return buf[:n], tags, false, i - 5
 						}
 						size := utf8.EncodeRune(buf[n:], r)
 						if seen != nil {
@@ -176,5 +184,45 @@ func (p *EscapePlan) Decode(dst, src []byte, seen *[4]uint64) (out []byte, tags 
 			seen[c>>6] |= 1 << (c & 63)
 		}
 	}
-	return buf[:n], tags, true
+	return buf[:n], tags, true, len(src)
 }
+
+// OctetCursor materializes progressively larger byte prefixes on demand.
+// It owns no source or destination slices. The owner must use the same
+// immutable input and the same output storage for one field and plan.
+// A different input, track or layer requires its own zero-valued cursor.
+type OctetCursor struct {
+	plan                  *EscapePlan
+	length, read, written int
+	mask                  [4]uint64
+}
+
+// Prefix returns the output up to the requested limit (len(dst)). The
+// second result reports a compatible request, not full field coverage.
+// This contract is limited to byte plans that preserve unrecognized
+// units. Unicode plans cannot be shortened at arbitrary byte offsets.
+func (c *OctetCursor) Prefix(p *EscapePlan, dst, src []byte) ([]byte, bool) {
+	if p == nil || !p.byteOnly || !p.keep {
+		return nil, false
+	}
+	if c.plan == nil {
+		c.plan, c.length = p, len(src)
+	} else if c.plan != p || c.length != len(src) {
+		return nil, false
+	}
+	if c.written < len(dst) && c.read < len(src) {
+		out, _, _, consumed := p.decode(dst[:c.written:len(dst)], src[c.read:], &c.mask)
+		c.read += consumed
+		c.written = len(out)
+	}
+	n := min(len(dst), c.written)
+	return dst[:n:n], true
+}
+
+// Progress reports actual source bytes consumed and the largest committed
+// output, even if a later reader requested a shorter prefix.
+func (c *OctetCursor) Progress() (read, written int) { return c.read, c.written }
+
+// Mask describes the entire materialized window, including any bytes past
+// a narrower requested prefix. It is exact only at the reported width.
+func (c *OctetCursor) Mask() [4]uint64 { return c.mask }

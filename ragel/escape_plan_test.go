@@ -93,3 +93,40 @@ func TestEscapePlanBounded(t *testing.T) {
 		t.Fatalf("allocations: %g", n)
 	}
 }
+
+func TestOctetCursorBoundaries(t *testing.T) {
+	spec := EscapeOptions{ByteOnly: true, KeepUnknown: true, Hex8: "xX", Hex16: "uU", Codes: []EscapeCode{{'n', '\n', 0}, {'\\', '\\', 0}}}
+	p, err := CompileEscapePlan(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	strict, _ := CompileEscapePlan(EscapeOptions{Hex16: "u"})
+	other, _ := CompileEscapePlan(spec)
+	var dst [4192]byte
+	for _, pad := range []int{0, 1, 253, 509, 510, 511, 512, 513, 1023, 1024, 4089, 4095} {
+		for _, tail := range []string{"", "\\", "\\u0061", "\\X4a\\n\\n", "\\\\x41\\u00f0", "\\u8765\\U001", "\\x7\\u00feq", "\xff\\u005c\\x01"} {
+			b := append(bytes.Repeat([]byte{'~'}, pad), tail...)
+			var c OctetCursor
+			var ref [4192]byte
+			for _, limit := range []int{0, 1, 3, 510, 511, 512, 511, 513, 1024, 4096, 512, len(dst)} {
+				r0, w0 := c.Progress()
+				got, ok := c.Prefix(p, dst[:limit], b)
+				var mask [4]uint64
+				want, _, full := p.Decode(ref[:0:limit], b, &mask)
+				r, w := c.Progress()
+				if !ok || len(got) != cap(got) || !bytes.Equal(got, want) || r < r0 || w < w0 || limit <= w0 && (r != r0 || w != w0) ||
+					w == len(got) && (mask != c.Mask() || full != (r == len(b))) {
+					t.Fatalf("pad %d limit %d offsets %d/%d -> %d/%d", pad, limit, r0, w0, r, w)
+				}
+			}
+			for _, bad := range []*EscapePlan{nil, strict, other} {
+				if _, ok := c.Prefix(bad, dst[:], b); ok {
+					t.Fatal("cross-plan continuation")
+				}
+			}
+			if _, ok := c.Prefix(p, dst[:], append(b, 'a')); ok {
+				t.Fatal("different source length")
+			}
+		}
+	}
+}
