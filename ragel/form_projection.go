@@ -2,6 +2,7 @@ package ragel
 
 import (
 	"errors"
+	"fmt"
 	"math/bits"
 )
 
@@ -20,12 +21,68 @@ type AssignmentSpec struct {
 
 type AssignmentPlan struct {
 	keyMap    *[256]byte
-	head      [256]bool
-	keys      grammarLexicon
+	keys      assignmentKeys
 	tags      [256]uint16
 	fragments *LiteralMask
 	start     [256]bool
 	followed  uint64
+}
+
+// All assignment keys are anchored. For each folded symbol the row at
+// offset n contains just the word IDs that accept that symbol at n.
+// A miss is permanent for this key, even if a later suffix is itself a key.
+type assignmentKeys struct {
+	rows    [256]uint16
+	accept  []uint64
+	ids     uint64
+	size    [64]uint8
+	classes [64]Class
+}
+
+func (p *assignmentKeys) compile(words []Word) error {
+	if len(words) == 0 {
+		return nil
+	}
+	if len(words) > 64 {
+		return errors.New("ragel: more than 64 word IDs")
+	}
+	// Each row has one rejecting column after the longest word. Only
+	// still-live candidates read a column, so the offset is at most 64.
+	width := 1
+	for i, w := range words {
+		bit := idBit(uint64(w.ID))
+		if bit == 0 || len(w.Text) == 0 || len(w.Text) > 64 {
+			return fmt.Errorf("ragel: invalid word at index %d", i)
+		}
+		if p.ids&bit != 0 {
+			return fmt.Errorf("ragel: duplicate word ID %d", w.ID)
+		}
+		p.ids |= bit
+		p.size[w.ID-1] = uint8(len(w.Text))
+		p.classes[w.ID-1] = w.Class
+		width = max(width, len(w.Text)+1)
+	}
+	// Row zero rejects symbols outside the declared alphabet. Even the
+	// full byte alphabet fits a uint16 offset (at most 256 * 65).
+	size := width
+	for _, w := range words {
+		for j := 0; j < len(w.Text); j++ {
+			c := asciiLowerLUT[w.Text[j]]
+			if p.rows[c] == 0 {
+				p.rows[c] = uint16(size)
+				size += width
+			}
+		}
+	}
+	p.accept = make([]uint64, size)
+	for _, w := range words {
+		bit := idBit(uint64(w.ID))
+		for j := 0; j < len(w.Text); j++ {
+			c := asciiLowerLUT[w.Text[j]]
+			p.accept[int(p.rows[c])+j] |= bit
+		}
+	}
+	return nil
 }
 
 func CompileAssignments(s AssignmentSpec) (*AssignmentPlan, error) {
@@ -37,13 +94,6 @@ func CompileAssignments(s AssignmentSpec) (*AssignmentPlan, error) {
 	}
 	if err := p.keys.compile(s.Keys); err != nil {
 		return nil, err
-	}
-	for _, w := range s.Keys {
-		c := w.Text[0]
-		p.head[c] = true
-		if isAlphaASCII(c) {
-			p.head[c^32] = true
-		}
 	}
 	var known uint64
 	if len(s.Fragments) > 0 {
@@ -84,13 +134,15 @@ func (p *AssignmentPlan) WithKeyMap(classes [256]byte) *AssignmentPlan {
 func (p *FormPlan) WithAssignments(a *AssignmentPlan) *FormPlan {
 	clone := *p
 	clone.assignment = a
-	clone.padding = nil
-	// Bits 0..15 describe the translated value. Bits 16..31 describe
-	// the raw octet. Rebinding must keep the framing actions intact.
+	clone.padded = false
+	// Rebinding retains only the translated tags and framing actions.
+	// Key metadata and raw tags always describe the unmodified octet.
 	for i := range clone.value {
-		clone.value[i] &^= 0xffff0000 | formActionWord | formActionPadding
+		clone.value[i] &= 0xffff | formActionPlus | formActionEnd
 		if a != nil {
-			clone.value[i] |= uint64(a.tags[i]) << 16
+			folded := asciiLowerLUT[i]
+			clone.value[i] |= uint64(a.tags[i])<<16 |
+				uint64(folded)<<formKeyFoldShift | uint64(a.keys.rows[folded])<<formKeyRowShift
 			if a.start[i] {
 				clone.value[i] |= formActionWord
 			}
@@ -110,11 +162,10 @@ type Assignment struct {
 }
 
 type assignmentState struct {
-	facts     Assignment
-	keyWord   uint64
-	deferred  uint64
-	keyAC, ac uint16
-	keyActive bool
+	facts         Assignment
+	keyCandidates uint64
+	deferred      uint64
+	ac            uint16
 }
 
 // Assignment returns the last committed raw projection. It is zero
@@ -137,7 +188,10 @@ func (s *assignmentState) finishKey(p *AssignmentPlan, width int, more bool) {
 		s.facts.KeyTokens |= s.deferred
 	}
 	s.ac, s.deferred = 0, 0
-	for v := s.keyWord; v != 0; v &= v - 1 {
+	if width == 0 {
+		return
+	}
+	for v := s.keyCandidates; v != 0; v &= v - 1 {
 		k := bits.TrailingZeros64(v)
 		if int(p.keys.size[k]) == width {
 			s.facts.KeyClass |= p.keys.classes[k]

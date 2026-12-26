@@ -280,3 +280,76 @@ func TestAssignmentAlternateKeyProjection(t *testing.T) {
 		}
 	}
 }
+
+func TestAssignmentKeyCandidates(t *testing.T) {
+	long := strings.Repeat("b", 64)
+	a, err := CompileAssignments(AssignmentSpec{
+		Keys: []Word{
+			{1, "page", WordExact, 1, true}, {2, "PAGE", WordExact, 2, true},
+			{3, "pages", WordExact, 4, true}, {4, "page+size", WordExact, 8, true},
+			{63, "age", WordExact, 16, true}, {64, long, WordExact, 32, true},
+		},
+		Fragments: []LiteralBit{{0, "age"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pad [256]bool
+	pad[' '], pad['\t'] = true, true
+	p, err := newFormProjection(t).WithAssignments(a).WithAssignmentPadding(pad)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		want Class
+	}{
+		{"", 0}, {"PaGe", 3}, {"Pag", 0}, {"pAGEs", 4}, {"page+size", 8},
+		{"page size", 0}, {"pXpage", 0}, {"age", 16}, {long, 32}, {long + "b", 0},
+	} {
+		// Trailing padding at EOF restores a snapshot of the pending key.
+		// At '=' it is interior and must participate in the comparison.
+		for _, tail := range []string{"\t ", "=blue", "\t =blue"} {
+			raw := []byte("  " + tc.name + tail)
+			want := tc.want
+			if tail == "\t =blue" {
+				want = 0
+			}
+			c := p.Read(raw)
+			var pair FormPair
+			if !c.Next(&pair, nil) || c.Assignment().KeyClass != want || pair.Start != 0 || pair.End != len(raw) {
+				t.Fatalf("key %q got %+v want class %d", raw, c.Assignment(), want)
+			}
+			if tc.name == "pXpage" && c.Assignment().KeyTokens != 1 {
+				t.Fatal("key miss disabled independent fragment matching")
+			}
+			for cut := 0; cut <= len(raw); cut++ {
+				var r FormReader
+				var e FormEvent
+				if err := r.Reset(p, 9, FormComponents{}, nil); err != nil {
+					t.Fatal(err)
+				}
+				if n, ok, err := r.Next(raw[:cut], false, &e); n != cut || ok || err != nil {
+					t.Fatal("prefix", cut, err)
+				}
+				n, ok, err := r.Next(raw[cut:], true, &e)
+				if err != nil || !ok || n != len(raw)-cut || r.Assignment() != c.Assignment() || r.AssignmentEdges() != c.AssignmentEdges() || e.Start != 9 || e.End != len(raw)+9 {
+					t.Fatalf("key %q cut %d got %+v want %+v", raw, cut, r.Assignment(), c.Assignment())
+				}
+			}
+		}
+	}
+}
+
+func TestAssignmentKeyLimits(t *testing.T) {
+	key := Word{ID: 1, Text: "key", Match: WordExact, FoldASCII: true}
+	for _, keys := range [][]Word{
+		{key, key}, {{0, "key", WordExact, 1, true}}, {{65, "key", WordExact, 1, true}},
+		{{1, "", WordExact, 1, true}}, {{1, strings.Repeat("a", 65), WordExact, 1, true}},
+		make([]Word, 65),
+	} {
+		if _, err := CompileAssignments(AssignmentSpec{Keys: keys}); err == nil {
+			t.Fatal("accepted invalid key declaration")
+		}
+	}
+}

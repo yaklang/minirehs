@@ -13,27 +13,30 @@ type FormSpec struct {
 	MaxDepth, MaxPartBytes int
 }
 
-// The low lanes retain translated and wire tags. The upper bits mark
-// the few bytes that can change framing, plus positions or a literal
-// automaton at rest. Continuation always takes precedence over a skip.
+// The low lanes retain translated and wire tags. Keys and values share
+// framing, plus, fragment-start and padding actions. Only the key also
+// consumes the folded symbol and its exact-match row in the high lanes.
 const (
 	formActionPlus uint64 = 1 << (32 + iota)
 	formActionEnd
 	formActionWord
 	formActionPadding
+
+	formActionMask   = formActionPlus | formActionEnd | formActionWord | formActionPadding
+	formKeyFoldShift = 40
+	formKeyRowShift  = 48
 )
 
 // FormPlan is immutable. Only the optional index projection needs state
 // beyond a single pair. A nil FormIndex disables subscript projection.
 type FormPlan struct {
-	assignment        *AssignmentPlan
-	padding           *[256]bool
-	names             *NamePlan
-	objects           *EncodedObjectPlan
-	value             [256]uint64
-	root              byte
-	literalPlus       bool
-	maxDepth, maxPart uint8
+	assignment          *AssignmentPlan
+	names               *NamePlan
+	objects             *EncodedObjectPlan
+	value               [256]uint64
+	root                byte
+	literalPlus, padded bool
+	maxDepth, maxPart   uint8
 }
 
 func CompileFormPlan(s FormSpec) (*FormPlan, error) {

@@ -12,7 +12,7 @@ func (p *FormPlan) WithAssignmentPadding(alphabet [256]bool) (*FormPlan, error) 
 		return nil, errors.New("ragel: invalid assignment padding")
 	}
 	q := *p
-	q.padding = &alphabet
+	q.padded = true
 	for i, on := range alphabet {
 		q.value[i] &^= formActionPadding
 		if on {
