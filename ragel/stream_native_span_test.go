@@ -24,7 +24,7 @@ func checkNativeSpan(t *testing.T, got, want *Scratch, calls SlotID, n, budget i
 
 // Start or resume at each of the three look-behind offsets, including
 // a callback immediately before the first complete vector. Check the
-// packed roles and syntax window as well as the actual decoder spans.
+// role transitions and syntax window as well as the actual decoder spans.
 func TestCommittedSpanParity(t *testing.T) {
 	b := NewBuilder()
 	calls := b.Slot("callbacks")
@@ -48,6 +48,23 @@ func TestCommittedSpanParity(t *testing.T) {
 			t.Fatal(err)
 		}
 		checkNativeSpan(t, got, want, calls, len(data), opt.MaxDecodeBytes)
+	}
+	// Cross consecutive 16-bit reduction boundaries with the same role,
+	// then reuse the scratch for every role pair at each resume alignment.
+	// A change at the boundary must also preserve its preceding role.
+	const tile = 65520
+	check(bytes.Repeat([]byte{'a'}, 2*tile+33))
+	pairs := make([]byte, 0, 72)
+	for a := byte('a'); a <= 'f'; a++ {
+		for z := byte('a'); z <= 'f'; z++ {
+			pairs = append(pairs, a, z)
+		}
+	}
+	check(append(bytes.Repeat([]byte{'b'}, tile), pairs...))
+	for offset := 0; offset < 32; offset++ {
+		data := append(bytes.Repeat([]byte{'c'}, offset), '!')
+		data = append(data, pairs...)
+		check(append(data, []byte(" Café%20公园 🌳")...))
 	}
 	withCallbacks := strings.Repeat("!./Aa.中文\n\t", 100)
 	continuous := strings.Repeat("A./aBb..中文\n\t", 100)

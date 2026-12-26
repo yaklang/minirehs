@@ -1,3 +1,12 @@
+static inline void ragel_syntax_commit(ragel_c_scan_state *st, int32_t end, uint64_t window) {
+    uint64_t w = st->syntax_prev + window;
+    if (end >= 64 && (st->syntax_end == 0 || (w >> 56) > (st->syntax_best >> 56))) {
+        st->syntax_best = w;
+        st->syntax_end = end;
+    }
+    st->syntax_prev = window;
+}
+
 // Called only after the byte has committed. This is also the reference
 // for partial chunks and modes with optional counters.
 static inline RAGEL_FORCEINLINE uint32_t ragel_observe_byte(
@@ -88,12 +97,7 @@ static inline RAGEL_FORCEINLINE uint32_t ragel_observe_byte(
     if (syntax) {
         st->syntax_cur += ragel_syntax_lut[b];
         if ((i & 31) == 31) {
-            uint64_t w = st->syntax_prev + st->syntax_cur;
-            if (i >= 63 && (st->syntax_end == 0 || (w >> 56) > (st->syntax_best >> 56))) {
-                st->syntax_best = w;
-                st->syntax_end = i + 1;
-            }
-            st->syntax_prev = st->syntax_cur;
+            ragel_syntax_commit(st, i + 1, st->syntax_cur);
             st->syntax_cur = 0;
         }
     }
@@ -128,9 +132,6 @@ static RAGEL_NOINLINE int ragel_morph_utf8_common(
 }
 #endif
 
-// The previous three bytes precede d in the same bounded scratch array.
-// Ignore their padding at the start of a stream. No load crosses either
-// end of the array, including on the final full vector.
 #ifdef RAGEL_RAW_AVX2
 static inline RAW_AVX uint32_t ragel_range_mask(__m256i v, int first, int n) {
     // Subtraction modulo 256 followed by a sign bias implements an
@@ -138,14 +139,17 @@ static inline RAW_AVX uint32_t ragel_range_mask(__m256i v, int first, int n) {
     __m256i d = _mm256_sub_epi8(v, _mm256_set1_epi8((char)(first - 128)));
     return (uint32_t)_mm256_movemask_epi8(_mm256_cmpgt_epi8(_mm256_set1_epi8((char)(n - 128)), d));
 }
-RAW_AVX
 #endif
-static inline void ragel_morph_events(
+#ifdef RAGEL_RAW_NEON
+static inline RAGEL_FORCEINLINE void ragel_morph_vector(const ragel_c_prog *p, ragel_c_scan_state *st,
+    const uint8_t *d, int32_t pos, uint8x16_t b, uint8x16_t hist) {
+#else
+static inline RAW_AVX void ragel_morph_events(
     const ragel_c_prog *p, ragel_c_scan_state *st, const uint8_t *d, int32_t pos
 ) {
+#endif
     enum { width = RAGEL_RAW_WIDTH };
 #ifdef RAGEL_RAW_NEON
-    const uint8x16_t b = vld1q_u8(d);
     uint8x16_t low = vandq_u8(b, vdupq_n_u8(15));
     uint8x16_t high = vqtbl1q_u8(vld1q_u8(raw_high), vshrq_n_u8(b, 4));
     uint32_t special = raw_bits_pair(vtstq_u8(vqtbl1q_u8(vld1q_u8(p->raw_qb), low), high),
@@ -153,13 +157,12 @@ static inline void ragel_morph_events(
     uint32_t qb = (uint16_t)special;
     uint32_t high_bytes = special >> 16;
 
-    // The three prefix bytes are valid look-behind except at the
-    // start of a field. Keep adjacency masks in vector registers.
-    uint8x16_t last = vld1q_u8(d - 1);
+    // Form all three shifted views from the same two registers.
+    uint8x16_t last = vextq_u8(hist, b, 15);
     uint8x16_t repeat = vceqq_u8(b, last);
     uint8x16_t dot_slash = vceqq_u8(vorrq_u8(b, vdupq_n_u8(1)), vdupq_n_u8('/'));
-    uint8x16_t r2 = vandq_u8(vceqq_u8(b, vld1q_u8(d - 2)), dot_slash);
-    uint8x16_t r3 = vceqq_u8(b, vld1q_u8(d - 3));
+    uint8x16_t r2 = vandq_u8(vceqq_u8(b, vextq_u8(hist, b, 14)), dot_slash);
+    uint8x16_t r3 = vceqq_u8(b, vextq_u8(hist, b, 13));
     uint8x16_t folded = vorrq_u8(b, vdupq_n_u8(32));
     uint8x16_t prev = vorrq_u8(last, vdupq_n_u8(32));
     uint8x16_t alpha = vcltq_u8(vsubq_u8(folded, vdupq_n_u8('a')), vdupq_n_u8(26));
@@ -183,10 +186,10 @@ static inline void ragel_morph_events(
     if (vminvq_u8(b) > ' ') {
         if (st->first_non_ws < 0) {
             st->first_non_ws = pos;
-            st->first_byte = d[0];
+            st->first_byte = b[0];
         }
         st->last_non_ws = pos + width - 1;
-        st->last_byte = d[width - 1];
+        st->last_byte = b[width - 1];
         if (st->blanks_seen != 0 || st->nl_seen != 0) {
             st->blanks_committed += st->blanks_seen;
             st->nl_committed += st->nl_seen;
@@ -235,7 +238,7 @@ static inline void ragel_morph_events(
         ragel_morph_bracket_quote(st, ragel_morph_lut[c], c);
     }
 #ifdef RAGEL_RAW_NEON
-    uint8_t mb = ragel_morph_lut[d[width - 1]];
+    uint8_t mb = ragel_morph_lut[b[width - 1]];
     st->prev_case = mb <= 2 ? mb : 0;
 #else
     st->prev_case = (lower >> (width - 1)) | ((upper >> (width - 1)) << 1);
@@ -300,84 +303,125 @@ static inline void ragel_morph_occupancy(ragel_c_scan_state *st,
     }
 }
 
-static RAGEL_NOINLINE void ragel_morph_packed(ragel_c_scan_state *restrict st,
-    uint32_t *restrict freq, int64_t *restrict roles, const uint8_t *restrict lut,
-    const uint8_t *restrict d, int32_t pos, int32_t n, int syntax
+// The NEON event and role reducers share the same 16 committed bytes.
+// Only a resume needs up to three preceding bytes from the same field.
+static inline uint8x16_t ragel_morph_history(const uint8_t *d, int32_t pos) {
+    uint8x16_t history = vdupq_n_u8(0);
+    if (pos >= 1) history[15] = d[-1];
+    if (pos >= 2) history[14] = d[-2];
+    if (pos >= 3) history[13] = d[-3];
+    return history;
+}
+
+static inline uint8x16x4_t ragel_role_table(const uint8_t *t) {
+    return (uint8x16x4_t){{vld1q_u8(t), vld1q_u8(t + 16), vld1q_u8(t + 32), vld1q_u8(t + 48)}};
+}
+
+// TBX replaces exactly the lanes in the selected quarter of the
+// caller's LUT. The event reducer records the last high byte even
+// when the UTF-8 state is already invalid.
+static inline uint8x16_t ragel_morph_roles(const uint8_t *lut, uint8x16_t b, int high) {
+    uint8x16_t tags = vqtbl4q_u8(ragel_role_table(lut), b);
+    tags = vqtbx4q_u8(tags, ragel_role_table(lut + 64), vsubq_u8(b, vdupq_n_u8(64)));
+    if (high) {
+        tags = vqtbx4q_u8(tags, ragel_role_table(lut + 128), vsubq_u8(b, vdupq_n_u8(128)));
+        tags = vqtbx4q_u8(tags, ragel_role_table(lut + 192), vsubq_u8(b, vdupq_n_u8(192)));
+    }
+    return tags;
+}
+
+// One 16-bit position mask per role, in lanes 0..5. The two spare
+// lanes are never read as roles. Pairwise sums pack disjoint bits.
+static inline uint16x8_t ragel_role_masks(uint8x16_t tags) {
+    static const uint8_t bits[16] = {1,2,4,8,16,32,64,128,1,2,4,8,16,32,64,128};
+    uint8x16_t weights = vld1q_u8(bits);
+#define ROLE_BITS(r) vandq_u8(vceqq_u8(tags, vdupq_n_u8(r)), weights)
+    uint8x16_t x = vpaddq_u8(ROLE_BITS(0), ROLE_BITS(1));
+    uint8x16_t y = vpaddq_u8(ROLE_BITS(2), ROLE_BITS(3));
+    uint8x16_t z = vpaddq_u8(ROLE_BITS(4), ROLE_BITS(5));
+#undef ROLE_BITS
+    return vreinterpretq_u16_u8(vpaddq_u8(vpaddq_u8(x, y), vpaddq_u8(z, z)));
+}
+
+static inline uint16x8_t ragel_count_roles(uint16x8_t acc, uint16x8_t masks) {
+    return vpadalq_u8(acc, vcntq_u8(vreinterpretq_u8_u16(masks)));
+}
+
+static RAGEL_NOINLINE uint8x16_t ragel_morph_tile(
+    const ragel_c_prog *p, ragel_c_scan_state *restrict st, uint32_t *restrict freq,
+    int64_t *restrict roles, const uint8_t *restrict lut, const uint8_t *restrict d,
+    int32_t pos, int32_t n, int syntax, uint8x16_t history
 ) {
-    int pr = st->prev_role;
-    int32_t end = pos + n;
-    // Six ten-bit lanes fit in a word. For this path n < 1024,
-    // so even a constant byte cannot carry into a neighboring lane.
-    // A separate row set per unrolled lane breaks repeated-role chains.
-    uint64_t edges[4][7] = {{0}}, halves[2] = {0};
-    int adjacent = n - (pr < 0);
-    while (pos < end) {
-        int32_t limit = end;
-        if (pos < st->half && st->half < limit) limit = st->half;
-        if (syntax && limit - pos > 32 - (pos & 31)) limit = pos + (32 - (pos & 31));
-        uint64_t counts = 0;
-        unsigned side = (pos >= st->half);
-        uint64_t window = st->syntax_cur;
-        for (; limit - pos >= 4; pos += 4, d += 4) {
-            uint8_t b0 = d[0], b1 = d[1], b2 = d[2], b3 = d[3];
-            int r0 = lut[b0], r1 = lut[b1], r2 = lut[b2], r3 = lut[b3];
-            freq[b0]++;
-            freq[b1]++;
-            freq[b2]++;
-            freq[b3]++;
-            if (syntax) {
-                window += ragel_syntax_lut[b0] + ragel_syntax_lut[b1] +
-                          ragel_syntax_lut[b2] + ragel_syntax_lut[b3];
-            }
-            uint64_t u0 = UINT64_C(1) << (r0 * 10);
-            uint64_t u1 = UINT64_C(1) << (r1 * 10);
-            uint64_t u2 = UINT64_C(1) << (r2 * 10);
-            uint64_t u3 = UINT64_C(1) << (r3 * 10);
-            counts += u0 + u1 + u2 + u3;
-            edges[0][pr + 1] += u0;
-            edges[1][r0 + 1] += u1;
-            edges[2][r1 + 1] += u2;
-            edges[3][r2 + 1] += u3;
-            pr = r3;
+    static const uint16_t index[8] = {0,1,2,3,4,5,6,7};
+    uint16x8_t prior = vceqq_u16(vld1q_u16(index), vdupq_n_u16((uint16_t)st->prev_role));
+    uint16x8_t rows[6] = {0}, head = vdupq_n_u16(0), tail = head;
+    uint8x16_t tags = vdupq_n_u8(0);
+    uint64_t window = st->syntax_cur;
+    int adjacent = n - (st->prev_role < 0);
+    for (int32_t j = 0; j < n; j += 16) {
+        int32_t at = pos + j;
+        uint8x16_t b = vld1q_u8(d + j);
+        ragel_morph_vector(p, st, d + j, at, b, history);
+        history = b;
+        tags = ragel_morph_roles(lut, b, st->ascii_start > at);
+        uint16x8_t masks = ragel_role_masks(tags);
+        // Bit zero comes from the previous block's last role. A missing
+        // predecessor leaves bit zero clear in every source row.
+        uint16x8_t prev = vsliq_n_u16(vshrq_n_u16(prior, 15), masks, 1);
+        prior = masks;
+#define COUNT_ROW(r) rows[r] = ragel_count_roles(rows[r], vandq_u16(masks, vdupq_laneq_u16(prev, r)))
+        COUNT_ROW(0); COUNT_ROW(1); COUNT_ROW(2);
+        COUNT_ROW(3); COUNT_ROW(4); COUNT_ROW(5);
+#undef COUNT_ROW
+        if (at + 16 <= st->half) {
+            head = ragel_count_roles(head, masks);
+        } else if (at >= st->half) {
+            tail = ragel_count_roles(tail, masks);
+        } else {
+            uint16x8_t cut = vdupq_n_u16((1u << (st->half - at)) - 1u);
+            head = ragel_count_roles(head, vandq_u16(masks, cut));
+            tail = ragel_count_roles(tail, vbicq_u16(masks, cut));
         }
-        for (; pos < limit; ++pos) {
-            uint8_t b = *d++;
-            int role = lut[b];
-            freq[b]++;
-            uint64_t u = UINT64_C(1) << (role * 10);
-            counts += u;
-            edges[0][pr + 1] += u;
-            pr = role;
-            if (syntax) window += ragel_syntax_lut[b];
-        }
-        halves[side] += counts;
-        if (syntax) {
-            st->syntax_cur = window;
-            if (!(pos & 31)) {
-                uint64_t w = st->syntax_prev + window;
-                if (pos >= 64 && (st->syntax_end == 0 || (w >> 56) > (st->syntax_best >> 56))) {
-                    st->syntax_best = w;
-                    st->syntax_end = pos;
+
+        // A resume can put a syntax boundary inside this vector. Close
+        // that window at the exact byte, retaining the next partial sum.
+        if (syntax && (at & 31) > 16) {
+            for (int k = 0; k < 16; ++k) {
+                uint8_t c = b[k];
+                freq[c]++;
+                window += ragel_syntax_lut[c];
+                if (((at + k) & 31) == 31) {
+                    ragel_syntax_commit(st, at + k + 1, window);
+                    window = 0;
                 }
-                st->syntax_prev = window;
-                st->syntax_cur = 0;
+            }
+        } else {
+#if defined(__clang__)
+#pragma clang loop unroll(full)
+#elif defined(__GNUC__) && __GNUC__ >= 8
+#pragma GCC unroll 16
+#endif
+            for (int k = 0; k < 16; ++k) {
+                uint8_t c = b[k];
+                freq[c]++;
+                if (syntax) window += ragel_syntax_lut[c];
+            }
+            if (syntax && (at & 31) == 16) {
+                ragel_syntax_commit(st, at + 16, window);
+                window = 0;
             }
         }
     }
-
-    // Row zero receives the first byte if there is no predecessor.
-    // Every real adjacency except the diagonal is a token switch.
-    for (int r = 0; r < 6; r++) {
-        uint64_t row = edges[0][r + 1] + edges[1][r + 1] +
-                       edges[2][r + 1] + edges[3][r + 1];
-        for (int c = 0; c < 6; c++)
-            roles[12 + r * 6 + c] += (int64_t)((row >> (c * 10)) & 1023);
-        adjacent -= (int)((row >> (r * 10)) & 1023);
-        roles[r] += (int64_t)((halves[0] >> (r * 10)) & 1023);
-        roles[6 + r] += (int64_t)((halves[1] >> (r * 10)) & 1023);
+    st->syntax_cur = window;
+    for (int r = 0; r < 6; ++r) {
+        for (int c = 0; c < 6; ++c) roles[12 + r * 6 + c] += rows[r][c];
+        adjacent -= rows[r][r];
+        roles[r] += head[r];
+        roles[6 + r] += tail[r];
     }
     st->token_switches += adjacent;
-    st->prev_role = pr;
+    st->prev_role = tags[15];
+    return history;
 }
 #endif
 
@@ -389,22 +433,7 @@ static inline void ragel_morph_bins(ragel_c_scan_state *restrict st,
 ) {
     int pr = st->prev_role;
     int32_t end = pos + n;
-#ifdef RAGEL_RAW_NEON
-    // One vector is cheaper to update directly. From two vectors on,
-    // share packed counters across the entire committed span.
-    if (n >= 2 * RAGEL_RAW_WIDTH) {
-        int32_t start = pos;
-        while (n > 0) {
-            int size = n < 1024 ? n : 1008;
-            ragel_morph_packed(st, freq, roles, lut, d, pos, size, syntax);
-            n -= size;
-            pos += size;
-            d += size;
-        }
-        ragel_morph_occupancy(st, freq, start);
-        return;
-    }
-#else
+#ifndef RAGEL_RAW_NEON
     if (n >= 1024) {
         uint32_t f1[256] = {0}, f2[256] = {0}, f3[256] = {0};
         while (pos < end) {
@@ -460,12 +489,7 @@ static inline void ragel_morph_bins(ragel_c_scan_state *restrict st,
             if (syntax) {
                 st->syntax_cur = window;
                 if (!(pos & 31)) {
-                    uint64_t w = st->syntax_prev + window;
-                    if (pos >= 64 && (st->syntax_end == 0 || (w >> 56) > (st->syntax_best >> 56))) {
-                        st->syntax_best = w;
-                        st->syntax_end = pos;
-                    }
-                    st->syntax_prev = window;
+                    ragel_syntax_commit(st, pos, window);
                     st->syntax_cur = 0;
                 }
             }
@@ -561,12 +585,7 @@ static inline void ragel_morph_bins(ragel_c_scan_state *restrict st,
         if (syntax) {
             st->syntax_cur = window;
             if (!(pos & 31)) {
-                uint64_t w = st->syntax_prev + window;
-                if (pos >= 64 && (st->syntax_end == 0 || (w >> 56) > (st->syntax_best >> 56))) {
-                    st->syntax_best = w;
-                    st->syntax_end = pos;
-                }
-                st->syntax_prev = window;
+                ragel_syntax_commit(st, pos, window);
                 st->syntax_cur = 0;
             }
         }
@@ -588,7 +607,29 @@ static RAGEL_NOINLINE void ragel_morph_chunk(
     int64_t *roles, const uint8_t *lut, const uint8_t *d, int32_t pos, unsigned n, int syntax
 ) {
     unsigned full = n & ~(RAGEL_RAW_WIDTH - 1u);
+#ifdef RAGEL_RAW_NEON
+    uint8x16_t history = ragel_morph_history(d, pos);
+    if (lut && full >= 2 * RAGEL_RAW_WIDTH) {
+        // A single vector costs less to bin directly. Larger tiles use
+        // the largest whole-vector length that fits every 16-bit lane.
+        for (unsigned at = 0; at < full;) {
+            unsigned size = full - at;
+            if (size > 65520u) size = 65520u;
+            history = ragel_morph_tile(p, st, freq, roles, lut, d + at,
+                                       pos + (int32_t)at, (int32_t)size, syntax, history);
+            at += size;
+        }
+        ragel_morph_occupancy(st, freq, pos);
+    } else
+#endif
     if (full) {
+#ifdef RAGEL_RAW_NEON
+        for (unsigned at = 0; at < full; at += RAGEL_RAW_WIDTH) {
+            uint8x16_t b = vld1q_u8(d + at);
+            ragel_morph_vector(p, st, d + at, pos + (int32_t)at, b, history);
+            history = b;
+        }
+#else
         // Only the adjacency loads need a padded left boundary.
         // A callback at offset 1 or 2 still owns its previous bytes.
         unsigned at = 0;
@@ -602,6 +643,7 @@ static RAGEL_NOINLINE void ragel_morph_chunk(
         }
         for (; at < full; at += RAGEL_RAW_WIDTH)
             ragel_morph_events(p, st, d + at, pos + (int32_t)at);
+#endif
         if (lut) {
             ragel_morph_bins(st, freq, roles, lut, d, pos, (int32_t)full, syntax);
         } else {
@@ -651,13 +693,19 @@ static RAGEL_NOINLINE void ragel_morph_chunk(
         }
     }
     if (full != n) {
-        uint32_t history = 0x04020100u;
+        uint32_t prev = 0x04020100u;
+#ifdef RAGEL_RAW_NEON
+        if (pos + (int32_t)full >= 3) prev = (prev << 9) | history[13];
+        if (pos + (int32_t)full >= 2) prev = (prev << 9) | history[14];
+        if (pos + (int32_t)full >= 1) prev = (prev << 9) | history[15];
+#else
         for (int j = 3; j; --j) {
             if (pos + (int32_t)full >= j)
-                history = (history << 9) | d[(int32_t)full - j];
+                prev = (prev << 9) | d[(int32_t)full - j];
         }
+#endif
         for (unsigned j = full; j < n; ++j)
-            history = ragel_observe_byte(st, d[j], pos + (int32_t)j, history, freq, lut, roles, 1, lut != NULL, 0, syntax);
+            prev = ragel_observe_byte(st, d[j], pos + (int32_t)j, prev, freq, lut, roles, 1, lut != NULL, 0, syntax);
     }
 }
 #endif
