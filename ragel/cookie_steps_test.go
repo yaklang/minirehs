@@ -1,6 +1,7 @@
 package ragel
 
 import (
+	"math/bits"
 	"strings"
 	"testing"
 )
@@ -118,5 +119,91 @@ func TestCookieStepsWireBoundaries(t *testing.T) {
 		}
 	}); n != 0 {
 		t.Fatalf("wire cursor allocated %g times", n)
+	}
+}
+
+func TestCookieBlockBreaks(t *testing.T) {
+	// Adjacent low and high printable lanes exercise borrow and carry.
+	for _, fill := range []uint64{0x2121212121212121, 0x7e7e7e7e7e7e7e7e} {
+		for i := 0; i < 8; i++ {
+			for c := 0; c < 256; c++ {
+				word := fill&^(uint64(255)<<(8*i)) | uint64(c)<<(8*i)
+				want := 8
+				if c <= ' ' || c >= 127 || c == ';' {
+					want = i
+				}
+				if got := bits.TrailingZeros64(cookieBreaks(word)) / 8; got != want {
+					t.Fatalf("lane %d, byte %d: got %d, want %d", i, c, got, want)
+				}
+			}
+		}
+	}
+}
+
+func TestCookieBlockTransitions(t *testing.T) {
+	q, err := CompileASCIIClassifier([]string{"([0-9]{5})+", "[a-z]+", "[a-z]+[.][a-z]+", "[A-Z]{2,15}"}, 128)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := CompileCookiePlan(CookieSpec{Forms: q})
+	if err != nil || p.steps == nil {
+		t.Fatal("missing compiled steps", err)
+	}
+	var moving, fixed bool
+	for start, block := range p.steps.blocks {
+		if block.mask == [2]uint64{} {
+			continue
+		}
+		// Every member of the mask must take the same edge at every
+		// position, not merely return to the same state when repeated.
+		state := uint16(start)
+		for i := 0; i < 8; i++ {
+			var next uint16
+			for b, mask := range cookieMasks {
+				if block.mask[0]&mask[0]|block.mask[1]&mask[1] == 0 {
+					continue
+				}
+				dst := q.next[state][b]
+				if dst == 0 || next != 0 && next != dst {
+					t.Fatalf("nonuniform edge from %d at position %d", start, i)
+				}
+				next = dst
+			}
+			state = next
+		}
+		if state != block.next {
+			t.Fatalf("state %d ends at %d, got %d", start, state, block.next)
+		}
+		moving = moving || int(state) != start
+		fixed = fixed || int(state) == start
+	}
+	if !moving || !fixed {
+		t.Fatal("expected both advancing and stationary blocks")
+	}
+}
+
+func TestCookieBlockEveryCut(t *testing.T) {
+	q, err := CompileASCIIClassifier([]string{"([0-9]{5})+", "[a-z]+", "[a-z]+[.][a-z]+", "[A-Z]{2,15}"}, 128)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, _ := linePlans(t)
+	raw := []byte("id=12345678901234567890; id=abcdefgh.abcd; label=Blue%20Lake+Park; k=\"new town\"; k=; n=ABCDEFGHJKLMN   ; z=Z")
+	for _, limits := range [][2]int{{0, 0}, {7, 0}, {8, 7}, {9, 8}, {15, 9}, {16, 0}, {17, 15}, {0, 16}, {0, 17}} {
+		g, err := CompileCookieSchema(CookieSchema{Fields: CookieSpec{Forms: q, MaxValueBytes: limits[0], MaxFormBytes: limits[1]}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := 0; i <= len(raw); i++ {
+			checkCookieEquivalence(t, g, raw, [][]byte{raw[:i], nil, raw[i:]})
+		}
+		compareCookieLine(t, h, g, []byte("Cookie: "+string(raw)+"\r\nNote: next\r\n"))
+		// The first byte beyond the value limit is still wire framing.
+		if n := limits[0]; n > 0 {
+			prefix := "Cookie: id=" + strings.Repeat("a", n)
+			for _, suffix := range []string{"; k=z", "\x00more; k=z", " ", " x", "\n", "é"} {
+				compareCookieLine(t, h, g, []byte(prefix+suffix+"\r\nNote: next\r\n"))
+			}
+		}
 	}
 }
