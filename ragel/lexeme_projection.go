@@ -29,6 +29,7 @@ func CompileLexemeProjection(words *LexemePlan, decimalDigits int) (*LexemeProje
 // transitions avoided in the consumer, excluding any already-fed prefix.
 // Overflow counts unretained spans, never a change to a parser budget.
 type LexemeWork struct {
+	MappedWords, LogicalOnly                       int
 	Words, Spaces, Decimals                        int
 	ProjectedBytes, IndexedBytes                   int
 	UsedWords, UsedSpaces, UsedDecimals, UsedBytes int
@@ -67,6 +68,8 @@ type LexemeField struct {
 	buf           *LexemeBuffer
 	work          *LexemeWork
 	src           []byte
+	origin        []byte
+	mapping       *Scratch
 	epoch         uint64
 	base, next, n int
 	runs          RunIndex
@@ -98,7 +101,25 @@ func (f *LexemeField) put(s lexemeSpan) {
 	if f.buf == nil || s.start < f.next || s.end <= s.start || s.end-f.base > len(f.src) {
 		return
 	}
-	f.next = s.end
+	if f.mapping != nil {
+		if s.kind != spanWord {
+			return
+		}
+		from, to, ok := f.mapping.TrackRawRange(TrackDecoded, s.start-f.base, s.end-f.base)
+		if !ok || to-from != s.end-s.start || to > len(f.origin) || f.n > 0 && from+f.base < f.buf.spans[f.n-1].end {
+			if f.work != nil {
+				f.work.LogicalOnly++
+			}
+			return
+		}
+		f.next = s.end
+		s.start, s.end = from+f.base, to+f.base
+		if f.work != nil {
+			f.work.MappedWords++
+		}
+	} else {
+		f.next = s.end
+	}
 	if f.n == len(f.buf.spans) {
 		if f.work != nil {
 			f.work.Overflow++
@@ -154,8 +175,6 @@ func (f *LexemeField) Word(start int) (int, uint64, uint32) {
 		f.put(lexemeSpan{start: start, end: start + n})
 		return n, c, h
 	}
-	x := p.StartFacts()
-	h := uint32(2166136261)
 	indexed := 0
 	if f.runs.a != nil {
 		indexed = f.indexedEnd(at) - at
@@ -163,6 +182,11 @@ func (f *LexemeField) Word(start int) (int, uint64, uint32) {
 			f.work.IndexedBytes += indexed
 		}
 	}
+	if f.mapping != nil {
+		return f.mappedWord(at, b, indexed)
+	}
+	x := p.StartFacts()
+	h := uint32(2166136261)
 	n := 0
 	for n < len(b) && (n < indexed || p.accept[b[n]]) {
 		c := b[n]
@@ -171,7 +195,7 @@ func (f *LexemeField) Word(start int) (int, uint64, uint32) {
 		h = (h ^ uint32(c)) * 16777619
 		n++
 	}
-	f.put(lexemeSpan{start: start, end: start + n, raw: x.RawHash, fold: x.FoldHash, state: x.Match.state, shape: x.Shape, kind: spanWord})
+	f.putWord(x, start, start+n)
 	return n, x.Match.Classes(), h
 }
 
@@ -195,11 +219,11 @@ func (f *LexemeField) Decimal(start int) int {
 	}
 	b := f.src[start-f.base:]
 	n := 0
-	if f.buf != nil && f.n < len(f.buf.spans) {
+	if f.mapping == nil && f.buf != nil && f.n < len(f.buf.spans) {
 		var value uint64
 		value, n = DecimalPrefix(b, f.p.digits)
 		f.put(lexemeSpan{start: start, end: start + n, raw: value, kind: spanDecimal})
-	} else if f.work != nil {
+	} else if f.mapping == nil && f.work != nil {
 		f.work.Overflow++
 	}
 	for n < len(b) && b[n]-'0' < 10 {
@@ -254,7 +278,14 @@ type LexemeCursor struct {
 // Cursor rejects a copy, a different view and stale storage even when
 // bytes happen to compare equal. Call after the producer has finished.
 func (f *LexemeField) Cursor(chunk []byte, start int) LexemeCursor {
-	if !f.live() || f.buf == nil || start < f.base || len(chunk) == 0 || start-f.base > len(f.src)-len(chunk) || &chunk[0] != &f.src[start-f.base] {
+	if f == nil {
+		return LexemeCursor{}
+	}
+	source := f.src
+	if f.mapping != nil {
+		source = f.origin
+	}
+	if !f.live() || f.buf == nil || start < f.base || len(chunk) == 0 || start-f.base > len(source)-len(chunk) || &chunk[0] != &source[start-f.base] {
 		if f != nil && f.work != nil {
 			f.work.Rejected++
 		}
