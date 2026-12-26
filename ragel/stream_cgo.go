@@ -1912,7 +1912,7 @@ func (p *Program) prepareFusedDecC99(sc *Scratch, initCtx ContextFlag, opts *Str
 	cgo := &sc.cgo.raw
 	cgo.can_fuse_dec = 0
 	cgo.dec_fused = 0
-	if !opts.EnableInlineDecode || opts.CollectDecodedLayout || sc.Stats.BytesTotal > 131072 {
+	if !opts.EnableInlineDecode || opts.CollectDecodedLayout || sc.Stats.BytesTotal > 4096 {
 		return
 	}
 	if (p.subAutoStartMask &^ opts.SkipSubMachines &^ p.subEOFOnlyMask) != 0 {
@@ -1998,7 +1998,10 @@ func rawItemPtrs(data []byte, sc *Scratch, collectMorph, hasRoles, enableDec boo
 	return
 }
 
-const maxC99SingleCallBytes = 16384
+const (
+	maxC99SingleCallBytes     = 6144
+	maxC99StructuralCallBytes = 2048
+)
 
 func callScanRawFastChunked(
 	cProg *C.ragel_c_prog,
@@ -2016,13 +2019,17 @@ func callScanRawFastChunked(
 ) C.int32_t {
 	st := &cgoP.st
 	targetLimit := int(st.scan_limit)
-	if targetLimit-int(st.pos) <= maxC99SingleCallBytes {
+	chunkCap := maxC99SingleCallBytes
+	if tfP != nil && tfP.lexer.limit != 0 {
+		chunkCap = maxC99StructuralCallBytes
+	}
+	if targetLimit-int(st.pos) <= chunkCap {
 		return C.ragel_scan_raw_fast(cProg, rolePtr, dP, cgoP, tfP, sfP, rP, caP, nbP, nsP, dtfP, dcaP)
 	}
 	var lastEnd C.int32_t
 	for int(st.pos) < targetLimit {
 		prev := st.pos
-		step := min(targetLimit, int(prev)+maxC99SingleCallBytes)
+		step := min(targetLimit, int(prev)+chunkCap)
 		st.scan_limit = C.int32_t(step)
 		lastEnd = C.ragel_scan_raw_fast(cProg, rolePtr, dP, cgoP, tfP, sfP, rP, caP, nbP, nsP, dtfP, dcaP)
 		if st.pos < C.int32_t(step) || st.pos <= prev || cgoP.syntax_yield != 0 {
@@ -2058,11 +2065,24 @@ func (p *Program) runC99ArenaFast(bData [][]byte, bSc []*Scratch, bLV []scanLoop
 		p.runC99Batch8Fast(bData, bSc, bLV, nil, opts)
 		return
 	}
-	const maxC99ArenaBatchBytes = 8192
+	const maxC99ArenaBatchBytes = 6144
 	for off := 0; off < len(bData); {
 		end := off + 1
 		chunkBytes := len(bData[off])
-		for end < len(bData) && end-off < 24 && chunkBytes+len(bData[end]) <= maxC99ArenaBatchBytes {
+		batchCap := maxC99ArenaBatchBytes
+		if bSc[off].rawTrack.lexer.limit != 0 {
+			batchCap = maxC99StructuralCallBytes
+		}
+		for end < len(bData) && end-off < 24 {
+			if bSc[end].rawTrack.lexer.limit != 0 && batchCap > maxC99StructuralCallBytes {
+				if chunkBytes > maxC99StructuralCallBytes {
+					break
+				}
+				batchCap = maxC99StructuralCallBytes
+			}
+			if chunkBytes+len(bData[end]) > batchCap {
+				break
+			}
 			chunkBytes += len(bData[end])
 			end++
 		}
@@ -2151,7 +2171,20 @@ func (p *Program) runC99Batch8Fast(bData [][]byte, bSc []*Scratch, bLV []scanLoo
 	for off := 0; off < total; {
 		end := off + 1
 		chunkBytes := len(bData[off])
-		for end < total && end-off < 8 && chunkBytes+len(bData[end]) <= maxC99SingleCallBytes {
+		batchCap := maxC99SingleCallBytes
+		if bSc[off].rawTrack.lexer.limit != 0 {
+			batchCap = maxC99StructuralCallBytes
+		}
+		for end < total && end-off < 8 {
+			if bSc[end].rawTrack.lexer.limit != 0 && batchCap > maxC99StructuralCallBytes {
+				if chunkBytes > maxC99StructuralCallBytes {
+					break
+				}
+				batchCap = maxC99StructuralCallBytes
+			}
+			if chunkBytes+len(bData[end]) > batchCap {
+				break
+			}
 			chunkBytes += len(bData[end])
 			end++
 		}
@@ -2367,7 +2400,7 @@ func (p *Program) runC99TracksBatchFast(bSc []*Scratch, bLV []scanLoopVars, jobs
 		}
 	}
 
-	const maxC99TrackBatchBytes = 16384
+	const maxC99TrackBatchBytes = 6144
 	subCnt := 0
 	subBytes := 0
 	var usedMask uint64
