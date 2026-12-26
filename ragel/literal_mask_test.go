@@ -251,3 +251,58 @@ func TestLiteralTerminal(t *testing.T) {
 		}
 	}
 }
+
+// Exercise both AC row representations. Each suffix of the folded final
+// word produces a different group of bits, including on an odd last byte.
+func TestLiteralViewACAllOutputsEveryCut(t *testing.T) {
+	for _, wide := range []bool{false, true} {
+		var spec []LiteralBit
+		for i := 0; i < 128; i++ {
+			spec = append(spec, LiteralBit{i, "Leaf"[i%4:]})
+		}
+		if wide {
+			for i := 0; i < 256; i++ {
+				spec = append(spec, LiteralBit{i % 128, string([]byte{byte(i), 0, byte(i), '.'})})
+			}
+		}
+		m, err := CompileLiteralMask(spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if m.packed != nil || (m.rowShift != 0) != wide {
+			t.Fatalf("unexpected AC representation, wide=%t", wide)
+		}
+		for _, prefix := range []string{"", " "} {
+			data := []byte(prefix + "Garden/雪\xfd\x00\xfd. café: LeAf")
+			// Read the table directly, as consumers of the encoded cursor do.
+			want := make([]LiteralView, len(data)+1)
+			for i, c := range data {
+				v := want[i]
+				v.Mask[c>>6] |= 1 << (c & 63)
+				v.state = m.trans[int(v.state)<<m.rowShift|int(m.alpha[c])]
+				out := m.output[v.state>>m.outputShift]
+				v.Bits[0] |= out[0]
+				v.Bits[1] |= out[1]
+				want[i+1] = v
+				if a, b := m.Matches(data[:i+1]); [2]uint64{a, b} != v.Bits {
+					t.Fatalf("wide=%t byte %d: union differs", wide, i)
+				}
+			}
+			if a, b := m.Terminal(data); a != ^uint64(0) || b != ^uint64(0) {
+				t.Fatalf("wide=%t: incomplete terminal outputs", wide)
+			}
+			for cut := 0; cut <= len(data); cut++ {
+				var got LiteralView
+				m.Observe(&got, data[:cut])
+				m.Observe(&got, nil)
+				if got != want[cut] {
+					t.Fatalf("wide=%t cut %d: prefix differs", wide, cut)
+				}
+				m.Observe(&got, data[cut:])
+				if got != want[len(data)] {
+					t.Fatalf("wide=%t cut %d: resumed view differs", wide, cut)
+				}
+			}
+		}
+	}
+}

@@ -116,10 +116,12 @@ func (m *LiteralMask) buildTransitions(items []acItem, alpha [256]byte, width, n
 // in [0, 8]. Bound the shift operands to avoid variable-shift guards.
 const literalShiftMask = 15
 
-func (m *LiteralMask) next(state uint16, b byte) uint16 {
+// Keep the cursor at index width inside a scan. A uint16 loop variable
+// can require a redundant zero extension before every dependent table
+// lookup. The transition table and the externally carried state stay uint16.
+func (m *LiteralMask) next(row int, b byte) uint16 {
 	// The compact state is already a row offset. Only a wide table
 	// needs a shift on the dependency chain between transitions.
-	row := int(state)
 	if m.rowShift != 0 {
 		row <<= m.rowShift & literalShiftMask
 	}
@@ -130,6 +132,10 @@ func (m *LiteralMask) next(state uint16, b byte) uint16 {
 // chunks, and reset to zero at each field boundary. The output contains all
 // literals ending at this byte, including suffix and overlapping matches.
 func (m *LiteralMask) Step(state uint16, b byte) (uint16, uint64, uint64) {
+	return m.step(int(state), b)
+}
+
+func (m *LiteralMask) step(state int, b byte) (uint16, uint64, uint64) {
 	x := m.next(state, b)
 	v := &m.output[x>>(m.outputShift&literalShiftMask)]
 	return x, v[0], v[1]
@@ -171,7 +177,7 @@ func (m *LiteralMask) Matches(data []byte) (lo, hi uint64) {
 		}
 		return p.outputs(seen)
 	}
-	var state uint16
+	var state int
 	if m.single >= 0 {
 		// Only the root can skip a span. A suffix may start in the
 		// middle of an earlier match, so follow failure transitions first.
@@ -186,8 +192,8 @@ func (m *LiteralMask) Matches(data []byte) (lo, hi uint64) {
 				}
 				data = data[i:]
 			}
-			var a, b uint64
-			state, a, b = m.Step(state, data[0])
+			next, a, b := m.step(state, data[0])
+			state = int(next)
 			lo |= a
 			hi |= b
 			data = data[1:]
@@ -195,8 +201,8 @@ func (m *LiteralMask) Matches(data []byte) (lo, hi uint64) {
 		return
 	}
 	for _, c := range data {
-		var a, b uint64
-		state, a, b = m.Step(state, c)
+		next, a, b := m.step(state, c)
+		state = int(next)
 		lo |= a
 		hi |= b
 	}
@@ -269,16 +275,38 @@ type LiteralView struct {
 // cross physical chunk boundaries. A delimiter has no special meaning
 // unless the caller ends this view and starts another.
 func (m *LiteralMask) Observe(a *LiteralView, chunk []byte) {
-	state := a.state
+	state := int(a.state)
 	lo, hi := a.Bits[0], a.Bits[1]
+	// Adjacent bytes often set bits in the same mask word. Split the
+	// independent presence updates across two accumulators, but carry the
+	// AC state in byte order and keep both outputs. For short chunks avoid
+	// the four-word merge and use the same loop as the odd trailing byte.
+	if len(chunk) >= 8 {
+		var second [4]uint64
+		for len(chunk) >= 2 {
+			c, d := chunk[0], chunk[1]
+			a.Mask[c>>6] |= 1 << (c & 63)
+			second[d>>6] |= 1 << (d & 63)
+			next, lo1, hi1 := m.step(state, c)
+			last, lo2, hi2 := m.step(int(next), d)
+			state = int(last)
+			lo |= lo1 | lo2
+			hi |= hi1 | hi2
+			chunk = chunk[2:]
+		}
+		a.Mask[0] |= second[0]
+		a.Mask[1] |= second[1]
+		a.Mask[2] |= second[2]
+		a.Mask[3] |= second[3]
+	}
 	for _, c := range chunk {
 		a.Mask[c>>6] |= 1 << (c & 63)
-		var x, y uint64
-		state, x, y = m.Step(state, c)
+		next, x, y := m.step(state, c)
+		state = int(next)
 		lo |= x
 		hi |= y
 	}
-	a.Bits, a.state = [2]uint64{lo, hi}, state
+	a.Bits, a.state = [2]uint64{lo, hi}, uint16(state)
 }
 
 // Terminal returns only literals that end at the field boundary. No
@@ -291,9 +319,9 @@ func (m *LiteralMask) Terminal(data []byte) (lo, hi uint64) {
 	if len(data) > m.maxLen {
 		data = data[len(data)-m.maxLen:]
 	}
-	var state uint16
+	var state int
 	for _, b := range data {
-		state = m.next(state, b)
+		state = int(m.next(state, b))
 	}
 	v := &m.output[state>>(m.outputShift&literalShiftMask)]
 	return v[0], v[1]
