@@ -97,3 +97,41 @@ func TestQuotedPlanInvalid(t *testing.T) {
 		}
 	}
 }
+
+// A root transition may start a one-byte word, an overlapping suffix,
+// or a spelling spanning a delimiter. Counts see raw escaped bytes too.
+func TestQuotedRootTransitions(t *testing.T) {
+	spec := exampleQuotedSpec()
+	spec.Literals = []string{"a", "Ab", "bc", "ABC", "aa", "q", `","`, `\"`, "[", "  "}
+	spec.Tags['a'], spec.Tags['['], spec.Tags['Z'] = 0x80, 4, 8
+	p, err := CompileQuotedPlan(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for pad := 0; pad < 8; pad++ {
+		data := []byte(`["` + strings.Repeat("x", pad) + `AbCaaaaQ[\Z\"","Z"  ]`)
+		for limit := 0; limit <= len(data); limit++ {
+			a, b := p.QuotesPrefix(data, limit), p.QuotesPrefix(data, limit)
+			var counts QuoteCounts
+			for j := 0; ; j++ {
+				got, ok := a.Next(&counts)
+				want, more := b.Next(nil)
+				if got != want || ok != more || ok && (j == 0 && got.Tags != 0x84 || j == 1 && got.Tags != 8) {
+					t.Fatalf("pad=%d limit=%d span=%+v plain=%+v", pad, limit, got, want)
+				}
+				if !ok {
+					break
+				}
+			}
+			prefix := bytes.ToLower(data[:limit])
+			if counts.OpenBytes != bytes.Count(prefix, []byte("[")) || a.Peak != b.Peak || a.Bad != b.Bad {
+				t.Fatalf("pad=%d limit=%d shape or open count", pad, limit)
+			}
+			for i, lit := range spec.Literals {
+				if want := bytes.Count(prefix, []byte(strings.ToLower(lit))); int(counts.Count[i]) != want {
+					t.Fatalf("pad=%d limit=%d literal=%q got=%d want=%d", pad, limit, lit, counts.Count[i], want)
+				}
+			}
+		}
+	}
+}

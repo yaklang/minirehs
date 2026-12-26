@@ -371,15 +371,22 @@ func (r *JSONContainerReader) top() *jsonFrame {
 
 func (r *JSONContainerReader) begin(c byte) {
 	e := &r.event
-	*e = JSONEvent{First: c, Start: r.pos, Scope: -1, Depth: r.summary.Depth, Member: r.member, Name: r.member, RecordBreak: r.split}
-	r.split = false
+	// Initialize the pending event in place. The enclosing frame supplies
+	// its own scope and route, even for a one-byte delimiter.
+	e.Start, e.End, e.Depth = r.pos, 0, r.summary.Depth
+	e.Member, e.Name = r.member, r.member
+	e.Kind, e.First, e.Status = 0, c, 0
+	e.RecordBreak, r.split = r.split, false
 	if f := r.top(); f != nil {
 		e.Scope, e.Array, e.Path = f.at, f.open == '[', f.path
 		if e.Array && e.Member.Start == 0 {
 			e.Name = f.arrayName
 		}
-	} else if e.Depth == 0 && r.p.spec.Paths {
-		e.Path = r.root
+	} else {
+		e.Scope, e.Array, e.Path = -1, false, 0
+		if e.Depth == 0 && r.p.spec.Paths {
+			e.Path = r.root
+		}
 	}
 }
 

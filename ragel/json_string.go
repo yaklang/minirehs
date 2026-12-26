@@ -6,6 +6,44 @@ import (
 	"math/bits"
 )
 
+// Bits 0..15 carry raw tags and bits 16..23 carry ASCII spelling tags.
+const jsonTextStop uint32 = 1 << 24
+
+// rawPrefix reduces tags up to the first byte requiring the decoder.
+// A block containing an action commits its exact prefix, leaving the
+// action byte and all later bytes to the caller.
+func (p *JSONStringPlan) rawPrefix(raw []byte) (int, uint32) {
+	var tags uint32
+	i := 0
+	for len(raw)-i >= 4 {
+		x := raw[i : i+4]
+		a, b, c, d := p.raw[x[0]], p.raw[x[1]], p.raw[x[2]], p.raw[x[3]]
+		set := a | b | c | d
+		if set&jsonTextStop != 0 {
+			if a&jsonTextStop != 0 {
+				return i, tags
+			}
+			if b&jsonTextStop != 0 {
+				return i + 1, tags | a
+			}
+			if c&jsonTextStop != 0 {
+				return i + 2, tags | a | b
+			}
+			return i + 3, tags | a | b | c
+		}
+		tags |= set
+		i += 4
+	}
+	for ; i < len(raw); i++ {
+		op := p.raw[raw[i]]
+		if op&jsonTextStop != 0 {
+			break
+		}
+		tags |= op
+	}
+	return i, tags
+}
+
 // JSONStringSpec describes facts to produce while locating a closing
 // double quote. Names operates on the decoded spelling. RawTags are
 // collected on unescaped source bytes. MatchUnit is sampled at compile
@@ -25,6 +63,7 @@ type JSONStringPlan struct {
 	units        *[1024]uint64
 	before, mask uint64
 	width        int
+	asciiTags    bool
 }
 
 func CompileJSONStrings(s JSONStringSpec) (*JSONStringPlan, error) {
@@ -34,6 +73,11 @@ func CompileJSONStrings(s JSONStringSpec) (*JSONStringPlan, error) {
 	p := &JSONStringPlan{names: s.Names, width: len(s.BeforeEscapedQuote)}
 	for i, v := range s.RawTags {
 		p.raw[i] = uint32(v)
+		if i < 32 || i >= 128 || i == '"' || i == '\\' {
+			p.raw[i] |= jsonTextStop
+		} else if v != 0 {
+			p.asciiTags = true
+		}
 	}
 	if s.Spelling != nil {
 		if err := p.compileSpelling(*s.Spelling); err != nil {
@@ -248,10 +292,11 @@ func (p *JSONStringPlan) namePrefix(b []byte, x *asciiNamePrefix, hash bool) int
 	i := 0
 	for ; i < len(b); i++ {
 		c := b[i]
-		if c-' ' >= 128-' ' || c == '"' || c == '\\' {
+		op := p.raw[c]
+		if op&jsonTextStop != 0 {
 			break
 		}
-		tags |= p.raw[c]
+		tags |= op
 		sym := &n.key[c]
 		shape += sym.shape
 		state = (state<<1&^n.anchored | starts) & sym.positions
@@ -365,6 +410,26 @@ func (r *JSONStringReader) valueRun(b, dst []byte) int {
 	f := &r.facts
 	tags, history := uint32(f.Tags), r.history
 	i := 0
+	// Reuse the same action table after an escape or a chunk boundary.
+	// A pending UTF-8 sequence must consume its very next byte itself.
+	if len(b) >= 8 && r.decoder.remaining == 0 && b[0] < 128 {
+		if r.plan.asciiTags {
+			var prefix uint32
+			i, prefix = r.plan.rawPrefix(b)
+			tags |= prefix
+		} else {
+			i = JSONASCIIEnd(b)
+		}
+		if r.plan.width != 0 {
+			if i >= 8 {
+				history = binary.BigEndian.Uint64(b[i-8 : i])
+			} else if i != 0 {
+				// Only the committed high bytes of this word enter history.
+				shift := uint(i * 8)
+				history = history<<shift | binary.BigEndian.Uint64(b)>>(64-shift)
+			}
+		}
+	}
 	for ; i < len(b); i++ {
 		c := b[i]
 		if c < ' ' || c == '"' || c == '\\' {
@@ -561,15 +626,16 @@ func (p *JSONStringPlan) read(b []byte, dst []byte, boundaries bool, spelling *J
 	n := p.names
 	i := 0
 	if n == nil {
-		if boundaries {
+		if boundaries || !p.asciiTags {
 			i = JSONASCIIEnd(b)
-		}
-		for ; i < len(b); i++ {
-			c := b[i]
-			if c < 32 || c >= 128 || c == '"' || c == '\\' {
-				break
+			for ; i < len(b); i++ {
+				c := b[i]
+				if c-' ' >= 128-' ' || c == '"' || c == '\\' {
+					break
+				}
 			}
-			tags |= p.raw[c]
+		} else {
+			i, tags = p.rawPrefix(b)
 		}
 	} else {
 		x := asciiNamePrefix{starts: n.starts | n.anchored}

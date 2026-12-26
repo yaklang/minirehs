@@ -561,3 +561,41 @@ func TestJSONContainerNameProjection(t *testing.T) {
 		}
 	}
 }
+
+// Reusing event storage must not carry the previous array or route into
+// an unretained frame or the following top-level record.
+func TestJSONContainerEventScopeReset(t *testing.T) {
+	p := jsonTestPlan(t, JSONContainerSpec{Records: JSONLines, Paths: true, Limits: GrammarLimits{Depth: 1}})
+	const parent = 73
+	raw := []byte("[[\"inner\"],\"outer\"]\n\"root\"")
+	c := p.Read(raw, parent)
+	var e JSONEvent
+	var route uint64
+	var values int
+	for c.Next(&e) {
+		if e.Start == 0 {
+			route = e.Path
+		}
+		if e.Kind != JSONStringValue {
+			continue
+		}
+		values++
+		switch values {
+		case 1:
+			if e.Depth != 2 || e.Scope != -1 || e.Array || e.Path != 0 || e.RecordBreak {
+				t.Fatalf("unretained frame %+v", e)
+			}
+		case 2:
+			if e.Depth != 1 || e.Scope != 0 || !e.Array || e.Path != route || e.RecordBreak {
+				t.Fatalf("outer frame %+v", e)
+			}
+		case 3:
+			if e.Depth != 0 || e.Scope != -1 || e.Array || e.Path != parent || !e.RecordBreak {
+				t.Fatalf("following record %+v", e)
+			}
+		}
+	}
+	if s := c.Summary(); values != 3 || s.Status&Overflow == 0 || !s.Broken {
+		t.Fatalf("values=%d summary=%+v", values, s)
+	}
+}

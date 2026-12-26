@@ -37,6 +37,14 @@ const (
 	quotedEscape
 )
 
+// Low bits carry the public tags. The high bits tell a quoted run
+// whether the same byte requires a boundary or a raw count transition.
+const (
+	quoteTextMark uint16 = 1 << (8 + iota)
+	quoteTextEscape
+	quoteTextCount
+)
+
 // CompileQuotedPlan rejects ambiguous structural bytes. Literals are
 // optional and their counters are indexed in declaration order.
 func CompileQuotedPlan(spec QuotedSpec) (*QuotedPlan, error) {
@@ -47,8 +55,8 @@ func CompileQuotedPlan(spec QuotedSpec) (*QuotedPlan, error) {
 	for b, tag := range spec.Tags {
 		p.text[b] = uint16(tag)
 	}
-	p.text[spec.Quote] = 256
-	p.text[spec.Escape] = 512
+	p.text[spec.Quote] = quoteTextMark
+	p.text[spec.Escape] = quoteTextEscape
 	for j, alphabet := range []string{spec.Outside, spec.Open, spec.Close, spec.Space} {
 		for i := 0; i < len(alphabet); i++ {
 			c := alphabet[i]
@@ -70,6 +78,19 @@ func CompileQuotedPlan(spec QuotedSpec) (*QuotedPlan, error) {
 		p.literals, err = CompileLiteralMask(decl)
 		if err != nil {
 			return nil, err
+		}
+	}
+	// At the root, a byte with no outgoing edge cannot start a literal.
+	// Derive this fact from the compiled alphabet so folding and even
+	// one-byte literals have exactly the same meaning as Step.
+	for i, class := range p.class {
+		live := class == quotedOpen
+		if m := p.literals; m != nil {
+			next, _, _ := m.Step(0, byte(i))
+			live = live || next != 0
+		}
+		if live {
+			p.text[i] |= quoteTextCount
 		}
 	}
 	p.jsonSpaces = spec.Quote == '"' && spec.Escape == '\\'
@@ -190,35 +211,50 @@ func (c *QuotedCursor) next(counts *QuoteCounts, record *JSONRecordIndex) (Quote
 	for i < c.limit {
 		ch := b[i]
 		i++
-		if counts != nil {
+		if counts != nil && (c.state != 0 || p.text[ch]&quoteTextCount != 0) {
 			c.count(counts, ch, i)
 		}
 		what := p.class[ch]
 		if what == quotedMark {
 			q := QuotedSpan{Start: i}
+			stop := quoteTextMark | quoteTextEscape
+			if counts != nil {
+				stop |= quoteTextCount
+			}
+			var tags uint16
 			for i < len(b) {
-				if counts == nil {
-					tags := uint16(q.Tags)
-					for i < len(b) {
-						k := p.text[b[i]]
-						if k >= 256 {
-							break
+				var op uint16
+				// An active literal consumes every raw byte. At the root
+				// merge pairs until a lane requires its own transition.
+				if counts == nil || c.state == 0 {
+					for len(b)-i >= 2 {
+						first, second := p.text[b[i]], p.text[b[i+1]]
+						if (first|second)&stop == 0 {
+							tags |= first | second
+							i += 2
+							continue
 						}
-						tags |= k
-						i++
+						op = first
+						if first&stop == 0 {
+							tags |= first
+							i++
+							op = second
+						}
+						break
 					}
-					q.Tags = byte(tags)
 					if i == len(b) {
 						break
 					}
 				}
-				x := b[i]
-				i++
-				if counts != nil {
-					c.count(counts, x, i)
+				if op == 0 { // Active transition or last unpaired byte.
+					op = p.text[b[i]]
 				}
-				t := p.class[x]
-				if t == quotedMark {
+				if counts != nil {
+					c.count(counts, b[i], i+1)
+				}
+				i++
+				if op&quoteTextMark != 0 {
+					q.Tags = byte(tags)
 					q.End = i - 1
 					q.Closed = true
 					for i < len(b) && p.class[b[i]] == quotedSpace {
@@ -231,7 +267,7 @@ func (c *QuotedCursor) next(counts *QuoteCounts, record *JSONRecordIndex) (Quote
 					c.pos = i
 					return q, true
 				}
-				if t == quotedEscape {
+				if op&quoteTextEscape != 0 {
 					q.Escaped = true
 					if i < len(b) {
 						code := b[i]
@@ -250,7 +286,7 @@ func (c *QuotedCursor) next(counts *QuoteCounts, record *JSONRecordIndex) (Quote
 									break
 								}
 								unit = unit<<4 | uint16(d)
-								q.Tags |= byte(p.text[b[i]])
+								tags |= p.text[b[i]]
 								if counts != nil {
 									c.count(counts, b[i], i+1)
 								}
@@ -262,9 +298,10 @@ func (c *QuotedCursor) next(counts *QuoteCounts, record *JSONRecordIndex) (Quote
 						}
 					}
 				} else {
-					q.Tags |= byte(p.text[x])
+					tags |= op
 				}
 			}
+			q.Tags = byte(tags)
 			q.End, q.Next, c.pos = i, i, i
 			return q, true
 		}

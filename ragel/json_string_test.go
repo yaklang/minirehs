@@ -175,3 +175,48 @@ func FuzzJSONStringChunks(f *testing.F) {
 		checkJSONString(t, p, b, int(cut)%(len(b)+1))
 	})
 }
+
+// The action byte and its lookahead can belong to another field. Neither
+// may contribute tags to the preceding run. The full eight-byte quote
+// context must also survive a split at any point in that run.
+func TestJSONStringRunBoundaries(t *testing.T) {
+	spec := JSONStringSpec{BeforeEscapedQuote: "12345678"}
+	spec.RawTags['a'], spec.RawTags['8'], spec.RawTags['\\'] = 0x8000, 1, 2
+	spec.RawTags['Z'], spec.RawTags['"'], spec.RawTags['n'] = 4, 8, 16
+	p, err := CompileJSONStrings(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for pad := 1; pad <= 12; pad++ {
+		a := strings.Repeat("a", pad)
+		raw := []byte(a + `\n12345678\"` + a + `"ZZZ`)
+		want := []byte(a + "\n12345678\"" + a)
+		for _, size := range []int{0, pad, len(want)} {
+			dst := make([]byte, size)
+			f := p.Read(raw, dst)
+			if !f.Closed || !f.BeforeQuote || f.Bytes != len(want) || f.End != len(raw)-4 ||
+				f.Tags != 0x8003 || (f.Status&Overflow != 0) != (size < len(want)) || !bytes.Equal(dst, want[:size]) {
+				t.Fatalf("pad=%d size=%d facts=%+v output=%q", pad, size, f, dst)
+			}
+			for cut := 0; cut <= len(raw); cut++ {
+				var r JSONStringReader
+				clear(dst)
+				if err := r.Reset(p, 17, dst); err != nil {
+					t.Fatal(err)
+				}
+				var got JSONString
+				n, done, err := r.Next(raw[:cut], false, &got)
+				if err == nil && !done {
+					var m int
+					m, done, err = r.Next(raw[n:], true, &got)
+					n += m
+				}
+				got.Start -= 17
+				got.End -= 17
+				if err != nil || !done || n != f.End+1 || got != f || !bytes.Equal(dst, want[:size]) {
+					t.Fatalf("pad=%d size=%d cut=%d used=%d facts=%+v err=%v", pad, size, cut, n, got, err)
+				}
+			}
+		}
+	}
+}
