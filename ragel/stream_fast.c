@@ -2683,6 +2683,22 @@ static inline double ragel_win24_finish(double sum) {
     return h < 0.0 ? 0.0 : h;
 }
 
+// All consumers see the windows in input order, including the first
+// and last quantized values when content statistics are requested.
+static inline void ragel_win24_commit(ragel_c_scan_state *st, ragel_c_content *content, double h) {
+    if (content) {
+        uint32_t q = (uint32_t)(h * 4096 + 0.5);
+        if (!content->windows) content->first_window = q;
+        content->windows++;
+        content->last_window = q;
+        content->window_sum += q;
+        content->window_squares += (uint64_t)q * q;
+    }
+    if (h < st->min_win_entropy) st->min_win_entropy = h;
+    if (h > st->max_win_entropy) st->max_win_entropy = h;
+    st->has_win_entropy = 1;
+}
+
 static inline double ragel_win24_reduce(const uint8_t *counts, uint32_t repeated) {
     double sum = 0.0;
     for (repeated &= ~1u; repeated; repeated &= repeated - 1) {
@@ -2863,7 +2879,7 @@ static RAGEL_NOINLINE void ragel_morph_bracket_quote(ragel_c_scan_state *st, uin
 // Retain that half's bytes, frequencies and preceding occurrence tags
 // in registers. Each new half supplies just 12 bytes, including at EOF.
 static RAGEL_NOINLINE void ragel_win24_run(
-    const uint8_t *data, ragel_c_scan_state *st, unsigned windows
+    const uint8_t *data, ragel_c_scan_state *st, unsigned windows, ragel_c_content *content
 ) {
     // Zero means unseen. A run in a field of at most 512 bytes has at
     // most 42 halves, so one-based half numbers fit without wrapping.
@@ -2904,15 +2920,12 @@ static RAGEL_NOINLINE void ragel_win24_run(
             double sum = 0;
             for (; mask; mask &= mask - 1)
                 sum += ragel_win24_clog2c[freq[__builtin_ctz(mask)]];
-            double h = ragel_win24_finish(sum);
-            if (h < st->min_win_entropy) st->min_win_entropy = h;
-            if (h > st->max_win_entropy) st->max_win_entropy = h;
+            ragel_win24_commit(st, content, ragel_win24_finish(sum));
         }
         left = right;
         left_freq = right_freq;
         left_prev = right_prev;
     }
-    st->has_win_entropy = 1;
 }
 #endif
 
@@ -2942,7 +2955,9 @@ static inline RAGEL_FORCEINLINE void ragel_win24_band(
 
 // Up to four windows at stride twelve cover sixty bytes. Slot 63
 // is the empty suffix, also used when a reduction finishes early.
-static RAGEL_NOINLINE void ragel_win24_overlap(const uint8_t *data, ragel_c_scan_state *st, int four) {
+static RAGEL_NOINLINE void ragel_win24_overlap(
+    const uint8_t *data, ragel_c_scan_state *st, int four, ragel_c_content *content
+) {
     uint8_t next[256];
     uint32_t counts[64];
     uint64_t a = 0, b = 0, c = 0, d = 0;
@@ -2975,18 +2990,15 @@ static RAGEL_NOINLINE void ragel_win24_overlap(const uint8_t *data, ragel_c_scan
     }
     const double h[4] = {ragel_win24_finish(sa), ragel_win24_finish(sb),
                          ragel_win24_finish(sc), ragel_win24_finish(sd)};
-    for (unsigned j = 0; j < 3u + four; ++j) {
-        if (h[j] < st->min_win_entropy) st->min_win_entropy = h[j];
-        if (h[j] > st->max_win_entropy) st->max_win_entropy = h[j];
-    }
-    st->has_win_entropy = 1;
+    for (unsigned j = 0; j < 3u + four; ++j)
+        ragel_win24_commit(st, content, h[j]);
 }
 
 // Advance two independent histograms in the same loop. Both windows
 // must already be committed, even when they overlap. The slot numbers
 // and floating-point additions stay local to each window.
 static RAGEL_NOINLINE void ragel_win24_pair(const uint8_t *a, const uint8_t *b, uint8_t *f,
-                                           ragel_c_scan_state *st) {
+                                           ragel_c_scan_state *st, ragel_c_content *content) {
     uint8_t g[256] = {0}, left[32] = {0}, right[32] = {0};
     uint32_t ma = 0, mb = 0;
 #if defined(__clang__)
@@ -3018,13 +3030,8 @@ static RAGEL_NOINLINE void ragel_win24_pair(const uint8_t *a, const uint8_t *b, 
         ma &= ma - 1;
         mb &= mb - 1;
     }
-    double ha = ragel_win24_finish(sa);
-    double hb = ragel_win24_finish(sb);
-    if (ha < st->min_win_entropy) st->min_win_entropy = ha;
-    if (ha > st->max_win_entropy) st->max_win_entropy = ha;
-    if (hb < st->min_win_entropy) st->min_win_entropy = hb;
-    if (hb > st->max_win_entropy) st->max_win_entropy = hb;
-    st->has_win_entropy = 1;
+    ragel_win24_commit(st, content, ragel_win24_finish(sa));
+    ragel_win24_commit(st, content, ragel_win24_finish(sb));
 }
 #endif
 
@@ -5194,18 +5201,7 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
             // Window 24-byte entropy
             if (RAGEL_UNLIKELY(i == st->next_win_end)) {
                 double h = ragel_win24_entropy(data + (i - 23), win24_freq256);
-                if (content) {
-                    ragel_c_content *a = &sf->content;
-                    uint32_t q = (uint32_t)(h * 4096 + 0.5);
-                    if (!a->windows) a->first_window = q;
-                    a->windows++;
-                    a->last_window = q;
-                    a->window_sum += q;
-                    a->window_squares += (uint64_t)q * q;
-                }
-                if (h < st->min_win_entropy) st->min_win_entropy = h;
-                if (h > st->max_win_entropy) st->max_win_entropy = h;
-                st->has_win_entropy = 1;
+                ragel_win24_commit(st, content ? &sf->content : NULL, h);
                 st->next_win_end = st->win_step <= INT32_MAX - i ? i + st->win_step : -1;
             }
 
@@ -5288,50 +5284,42 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
                 layout_push(&tf->layout, lk, data[lk]);
             }
         }
-        if (content) {
-            ragel_c_content *ca = &sf->content;
+        ragel_c_content *ca = content ? &sf->content : NULL;
+        if (ca) {
             for (int32_t ck = commit_start; ck < i; ++ck) {
                 content_push(ca, data[ck]);
             }
         }
+        // Content statistics consume the very same entropy samples.
+        // Share complete windows only up to this commit boundary: the next
+        // window may still straddle a callback or an unfinished chunk.
         while (st->next_win_end >= commit_start && st->next_win_end < i) {
             int32_t wi = st->next_win_end;
-            if (!content && st->win_step < i - wi) {
+            if (st->win_step < i - wi) {
                 if (st->win_step == 12 && i - wi > 24) {
 #ifdef RAGEL_RAW_NEON
                     // Share halves across groups only when more than four
                     // complete windows fit before this commit boundary.
                     if (n <= 512 && i - wi > 48) {
                         int32_t windows = 1 + (i - 1 - wi) / 12;
-                        ragel_win24_run(data + (wi - 23), st, (unsigned)windows);
+                        ragel_win24_run(data + (wi - 23), st, (unsigned)windows, ca);
                         st->next_win_end = wi + 12 * windows;
                         break;
                     }
 #endif
                     int four = i - wi > 36;
                     int32_t advance = four ? 48 : 36;
-                    ragel_win24_overlap(data + (wi - 23), st, four);
+                    ragel_win24_overlap(data + (wi - 23), st, four, ca);
                     st->next_win_end = wi <= INT32_MAX - advance ? wi + advance : -1;
                     continue;
                 }
                 int32_t next = wi + st->win_step;
-                ragel_win24_pair(data + (wi - 23), data + (next - 23), win24_freq256, st);
+                ragel_win24_pair(data + (wi - 23), data + (next - 23), win24_freq256, st, ca);
                 st->next_win_end = st->win_step <= INT32_MAX - next ? next + st->win_step : -1;
                 continue;
             }
             double h = ragel_win24_entropy(data + (wi - 23), win24_freq256);
-            if (content) {
-                ragel_c_content *a = &sf->content;
-                uint32_t q = (uint32_t)(h * 4096 + 0.5);
-                if (!a->windows) a->first_window = q;
-                a->windows++;
-                a->last_window = q;
-                a->window_sum += q;
-                a->window_squares += (uint64_t)q * q;
-            }
-            if (h < st->min_win_entropy) st->min_win_entropy = h;
-            if (h > st->max_win_entropy) st->max_win_entropy = h;
-            st->has_win_entropy = 1;
+            ragel_win24_commit(st, ca, h);
             st->next_win_end = st->win_step <= INT32_MAX - wi ? wi + st->win_step : -1;
         }
         // Keep histogram, role and syntax accumulation on one contiguous
