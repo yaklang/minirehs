@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"math/bits"
+	"strings"
 )
 
 // LiteralBit assigns a fact to an ASCII-case-insensitive literal. Multiple
@@ -16,6 +17,9 @@ type LiteralBit struct {
 // LiteralMask is a read-only projection of the stream compiler's AC machine.
 // It can be shared by lexers. Only the state belongs to the current field.
 type LiteralMask struct {
+	// Keep the bounded vocabulary, not the caller's slice or its backing
+	// strings. A stream compiler can bind these same symbols to its AC.
+	terms                 []LiteralBit
 	packed                *literalPositions
 	alpha                 [256]uint8
 	rowShift, outputShift uint8
@@ -36,7 +40,7 @@ func CompileLiteralMask(spec []LiteralBit) (*LiteralMask, error) {
 		return nil, errors.New("ragel: invalid literal mask declaration count")
 	}
 	left := 16384
-	m := &LiteralMask{single: -1, minLen: left}
+	m := &LiteralMask{single: -1, minLen: left, terms: make([]LiteralBit, len(spec))}
 	items := make([]acItem, 0, len(spec))
 	seen := make(map[[4]uint64]bool)
 	for i, lit := range spec {
@@ -45,6 +49,7 @@ func CompileLiteralMask(spec []LiteralBit) (*LiteralMask, error) {
 			return nil, errors.New("ragel: invalid literal mask bit, empty literal or excessive source length")
 		}
 		left -= n
+		m.terms[i] = LiteralBit{lit.Bit, strings.Clone(lit.Text)}
 		m.minLen = min(m.minLen, n)
 		m.maxLen = max(m.maxLen, n)
 		b := lit.Text[0]

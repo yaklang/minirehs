@@ -67,3 +67,104 @@ func TestPassiveStreamLiterals(t *testing.T) {
 		}
 	}
 }
+
+func TestStreamMaskBindings(t *testing.T) {
+	compile := func(spec []LiteralBit) *LiteralMask {
+		m, err := CompileLiteralMask(spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+	sb := []LiteralBit{{0, "blue"}, {5, "sky"}, {63, "sky"}, {64, "e sky"}, {78, "é"}, {127, "green"}, {4, " \x00 "}}
+	small := compile([]LiteralBit{{5, ".."}, {0, "sky"}, {0, "sky"}, {4, "light"}})
+	foreign := compile(sb)
+	large := compile(sb)
+	sb[0] = LiteralBit{12, "changed"}
+	for _, base := range []bool{false, true} {
+		b := NewBuilder()
+		b.ObserveMask(large)
+		b.ObserveMask(large)
+		real := b.Flag("real")
+		b.RuleFlag(real, b.LitI("ordinary"))
+		if real != 128 {
+			t.Fatalf("repeated binding consumed flag slots: %d", real)
+		}
+		if base {
+			b.ObserveLiterals(LiteralBit{63, "light"})
+		}
+		b.ObserveMask(small)
+		if base {
+			b.ObserveLiterals(LiteralBit{1, "blue"})
+		}
+		p, err := b.Compile()
+		if err != nil {
+			t.Fatal(err)
+		}
+		decisions := p.DecisionFlags(BuildFlagMask(0, 64, 127, real, 192, 256))
+		expected := BuildFlagMask(real)
+		if !base {
+			expected = BuildFlagMask(real, 256)
+		}
+		if decisions != expected {
+			t.Fatal("decision mask lost ordinary flags or exposed passive flags")
+		}
+		for _, pr := range []*Program{p, p.PureGoView()} {
+			sc, err := pr.NewScratch()
+			if err != nil {
+				t.Fatal(err)
+			}
+			opts := StreamOptions{EnableInlineDecode: true, EnableBase64Peek: true, CollectMorphology: true}
+			visit := func(s string) {
+				raw := []byte(s)
+				if _, err = pr.ScanStream(raw, 0, opts, sc); err != nil {
+					t.Fatal(err)
+				}
+				ordinary := false
+				for i, view := range [][]byte{raw, sc.NormBytes(), sc.B64Bytes()} {
+					tr := TrackKind(i)
+					if _, ok := sc.ObservedMask(tr, foreign); ok {
+						t.Fatal("unbound dictionary reported")
+					}
+					for _, m := range []*LiteralMask{small, large} {
+						got, ok := sc.ObservedMask(tr, m)
+						lo, hi := m.Matches(view)
+						if ok != (i == 0 || len(view) > 0) || got != [2]uint64{lo, hi} {
+							t.Fatalf("track %d bits %x != %x %x known %v", i, got, lo, hi, ok)
+						}
+					}
+					low := strings.ToLower(string(view))
+					var want uint64
+					if base && strings.Contains(low, "light") {
+						want |= 1 << 63
+					}
+					if base && strings.Contains(low, "blue") {
+						want |= 2
+					}
+					if v, ok := sc.LiteralFacts(tr); v != want || ok != (base && (i == 0 || len(view) > 0)) {
+						t.Fatalf("track %d default bank %#x known %v", i, v, ok)
+					}
+					ordinary = ordinary || strings.Contains(low, "ordinary")
+				}
+				if sc.ZeroDecisionEffects() == ordinary {
+					t.Fatal("decision changed by passive observations")
+				}
+			}
+			for _, s := range []string{"Ordinary blue Sky", "Green..Blue%20Sky", "LIGHT", "%67Reen ..light", "grey", "blue sky", "light ordinary", "space \x00 and café", "blue%20sKy", strings.Repeat("blue sky.", 300), "Ymx1ZSBza3kgYW5kIGdyZWVuIGxpZ2h0IGF0IGRhd24=", "a"} {
+				visit(s)
+			}
+			if _, ok := sc.ObservedMask(TrackKind(33), large); ok {
+				t.Fatal("invalid track")
+			}
+			if _, ok := sc.ObservedMask(TrackRaw, nil); ok {
+				t.Fatal("nil dictionary")
+			}
+			sc.Stats.ZeroSignalCertified = true
+			if _, ok := sc.ObservedMask(TrackRaw, large); ok {
+				t.Fatal("deferred result")
+			}
+			sc.Close()
+		}
+		p.Close()
+	}
+}

@@ -58,7 +58,8 @@ type Program struct {
 	maxGlushkov   int
 	numFlags      int
 	factWord      uint32
-	factIndex     uint8
+	factIndex     uint8 // one-based word for ObserveLiterals
+	observedMasks []literalBinding
 	numSlots      int
 	numRegs       int
 	numPatterns   int
