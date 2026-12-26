@@ -58,19 +58,17 @@ type ActivationSpec struct {
 // A field uses constant stack space, one token of lookahead and at most 32
 // first-occurrence witnesses. The projection buffer is optional.
 type ActivationPlan struct {
-	next                                [64][32]uint8
-	emit                                [64]uint32
-	byteClass                           [256]uint8
-	wordClass                           [64]uint8
-	word, space, number, shift          uint8
-	attributes                          uint64
-	heads                               uint32
-	calls                               uint64
-	qualified, doubleDot, wide, initial byte
-	depthLimit                          int
-	effects                             ActivationEffects
-	pairs                               [256]*[256]uint32
-	source                              *LexemeProjection
+	activationDFA
+	byteClass                  [256]uint8
+	wordClass                  [64]uint8
+	word, space, number, shift uint8
+	attributes                 uint64
+	heads                      uint32
+	wide, initial              byte
+	depthLimit                 int
+	effects                    ActivationEffects
+	pairs                      activationPairs
+	source                     *LexemeProjection
 }
 
 func (p *LexemeProjection) CompileActivation(s ActivationSpec) (*ActivationPlan, error) {
@@ -95,10 +93,9 @@ func (p *LexemeProjection) CompileActivation(s ActivationSpec) (*ActivationPlan,
 			}
 		}
 	}
-	a := &ActivationPlan{source: p, next: s.Next, emit: s.Emit, byteClass: s.ByteClass,
+	a := &ActivationPlan{source: p, byteClass: s.ByteClass,
 		word: s.Word, space: s.Space, number: s.Number, shift: s.WordShift,
-		attributes: s.AttributeWords, heads: s.HeadClasses, calls: s.CallStates,
-		qualified: s.QualifiedState, doubleDot: s.DoubleDotState, wide: s.WideTag,
+		attributes: s.AttributeWords, heads: s.HeadClasses, wide: s.WideTag,
 		initial: s.SlashInitial, depthLimit: s.DepthLimit, effects: s.Effects}
 	for i := range a.wordClass {
 		a.wordClass[i] = s.Word
@@ -109,12 +106,8 @@ func (p *LexemeProjection) CompileActivation(s ActivationSpec) (*ActivationPlan,
 		}
 		a.wordClass[i] = c
 	}
-	for _, pair := range s.Pairs {
-		if a.pairs[pair.First] == nil {
-			a.pairs[pair.First] = new([256]uint32)
-		}
-		a.pairs[pair.First][pair.Second] |= pair.Emit
-	}
+	a.activationDFA = compileActivationDFA(&s)
+	a.pairs = compileActivationPairs(s.Pairs)
 	return a, nil
 }
 

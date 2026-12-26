@@ -61,9 +61,10 @@ func (words *LexemeField) activate(p *ActivationPlan, decoder *SymbolPlan, hitsO
 	}
 
 	step := func(ec uint8, wStart, wEnd int, logicalEx string) {
-		state = p.next[state][ec]
-		if em := p.emit[state]; em != 0 {
-			recordEmit(em, wStart, wEnd, logicalEx)
+		edge := p.next[state][ec]
+		state = uint8(edge)
+		if edge >= 256 {
+			recordEmit(p.emit[edge>>8], wStart, wEnd, logicalEx)
 		}
 	}
 
@@ -298,8 +299,8 @@ func (words *LexemeField) activate(p *ActivationPlan, decoder *SymbolPlan, hitsO
 			}
 		}
 
-		if row := p.pairs[prevLB]; row != nil {
-			if em := row[lb]; em != 0 {
+		if row := p.pairs.base[prevLB]; row != 0 {
+			if em := p.pairs.masks[row+uint32(p.pairs.col[lb])]; em != 0 {
 				var ex string
 				if hitsOut != nil {
 					ex = string([]byte{prevLB, lb})
