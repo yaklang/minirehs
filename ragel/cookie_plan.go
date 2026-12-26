@@ -174,66 +174,15 @@ func (c *CookieCursor) next(out *CookiePair, names *CookieNames, g *CookieGramma
 		return false
 	}
 	a := i
-	var shape uint32
-	var state uint64
-	var seen uint64
-	var invalid uint8
-	h := uint32(2166136261)
-	colon := -1
-	var compact *cookieWords
-	var words, wordState, wordStarts, term uint64
-	var nameEnd int
-	header, headerEnd := uint16(1), uint16(1)
-	if g != nil && g.compact != nil {
-		compact = g.compact
-		wordStarts = compact.starts
-	}
-	matcher := p.names
-	starts := matcher.starts | matcher.anchored
-	for i < len(raw) {
-		b := raw[i]
-		if b == '=' || b == ';' {
-			break
-		}
-		sym := &matcher.key[b]
-		shape += sym.shape
-		invalid |= sym.invalid
-		state = (state<<1&^matcher.anchored | starts) & sym.positions
-		seen |= state
-		starts = matcher.starts
-		h = (h ^ uint32(b)) * 16777619
-		space := cookieSpace(b)
-		if compact != nil {
-			wordState = (wordState<<1&^compact.starts | wordStarts) & compact.accept[b]
-			wordStarts = compact.repeat
-			words |= wordState
-			if !space {
-				term = wordState | (words & compact.everywhere)
-			}
-		}
-		if !space {
-			nameEnd = i + 1
-		}
-		if colon < 0 && p.orphans != nil && !first {
-			if b == ':' {
-				colon = i
-			} else if header != 0 {
-				header = p.orphans.next[header][b]
-				if !space {
-					headerEnd = header
-				}
-			} else if !space {
-				headerEnd = 0
-			}
-		}
-		i++
-	}
 	*out = CookiePair{Start: a, Equal: -1, First: first}
+	var h uint32
+	if g != nil && g.compact != nil {
+		i, h = g.compact.read(raw, a, p.names, out, event)
+	} else {
+		i, h = p.readName(raw, a, out)
+	}
 	if i < len(raw) && raw[i] == '=' {
 		out.Equal = i
-		out.NameShape = shape
-		out.NameMatch = seen&matcher.hit != 0 || state&matcher.exact != 0
-		out.BadName = invalid != 0 || a == i
 		if a < i && names != nil {
 			out.Duplicate, out.DuplicateUnknown = names.observe(raw[a:i], h)
 		}
@@ -272,7 +221,7 @@ func (c *CookieCursor) next(out *CookiePair, names *CookieNames, g *CookieGramma
 		c.pos++
 	}
 	if out.Equal < 0 {
-		i = nameEnd
+		i = out.End
 	} else {
 		for i > a && cookieSpace(raw[i-1]) {
 			out.Value = CookieValue{}
@@ -282,11 +231,7 @@ func (c *CookieCursor) next(out *CookiePair, names *CookieNames, g *CookieGramma
 	out.End = i
 	if out.Equal < 0 {
 		out.BadName = true
-		if colon > a && i > colon+1 {
-			out.OrphanHeader = p.orphans.output[headerEnd] != 0
-		}
-		if compact != nil {
-			event.FragmentWords, _ = compact.outputs(term)
+		if g != nil && g.compact != nil {
 			event.commitFragment(g.fragment, 0)
 		}
 	} else if j := out.Equal + 1; j < i {
@@ -298,6 +243,63 @@ func (c *CookieCursor) next(out *CookiePair, names *CookieNames, g *CookieGramma
 		event.setStatus()
 	}
 	return true
+}
+
+// Legacy cursors only request the original key and orphan facts.
+func (p *CookiePlan) readName(raw []byte, a int, out *CookiePair) (i int, h uint32) {
+	i, first := a, out.First
+	var shape uint32
+	var state uint64
+	var seen uint64
+	var invalid uint8
+	h = 2166136261
+	colon := -1
+	var nameEnd int
+	header, headerEnd := uint16(1), uint16(1)
+	matcher := p.names
+	starts := matcher.starts | matcher.anchored
+	for i < len(raw) {
+		b := raw[i]
+		if b == '=' || b == ';' {
+			break
+		}
+		sym := &matcher.key[b]
+		shape += sym.shape
+		invalid |= sym.invalid
+		state = (state<<1&^matcher.anchored | starts) & sym.positions
+		seen |= state
+		starts = matcher.starts
+		h = (h ^ uint32(b)) * 16777619
+		space := cookieSpace(b)
+		if !space {
+			nameEnd = i + 1
+		}
+		if colon < 0 && p.orphans != nil && !first {
+			if b == ':' {
+				colon = i
+			} else if header != 0 {
+				header = p.orphans.next[header][b]
+				if !space {
+					headerEnd = header
+				}
+			} else if !space {
+				headerEnd = 0
+			}
+		}
+		i++
+	}
+
+	if i < len(raw) && raw[i] == '=' {
+		out.NameShape = shape
+		out.NameMatch = seen&matcher.hit != 0 || state&matcher.exact != 0
+		out.BadName = invalid != 0 || a == i
+	} else {
+		out.End = nameEnd
+		if colon > a && nameEnd > colon+1 {
+			out.OrphanHeader = p.orphans.output[headerEnd] != 0
+		}
+	}
+	return
 }
 
 // CookieValue contains exact observations of the unquoted or quoted wire

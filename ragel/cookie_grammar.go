@@ -20,7 +20,7 @@ const (
 
 type CookieGrammar struct {
 	fields     *CookiePlan
-	compact    *cookieWords
+	compact    *cookieHeadPlan
 	fragment   *GrammarPlan
 	extra      *ASCIIClassifier
 	extraLimit int
@@ -47,7 +47,7 @@ func CompileCookieSchema(spec CookieSchema) (*CookieGrammar, error) {
 			return nil, errors.New("ragel: Cookie fragment cannot export or activate another view")
 		}
 		g.fragment = f
-		g.compact = compileCookieWords(f, spec.Fragment.Words)
+		g.compact = compileCookieHead(p, f, spec.Fragment.Words)
 	}
 	return g, nil
 }

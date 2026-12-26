@@ -292,3 +292,43 @@ func benchCookiePlans(b *testing.B, g *CookieGrammar) {
 		}
 	})
 }
+
+func TestCookieHeadComposition(t *testing.T) {
+	s := cookieTestSchema(t)
+	s.ExtraForms = nil
+	s.Fragment = Schema{Words: []Word{
+		{ID: 1, Text: "first", Match: WordExact},
+		{ID: 2, Text: "Fi", Match: WordPrefix, FoldASCII: true},
+		{ID: 3, Text: " ", Match: WordContains},
+		{ID: 4, Text: "st ", Match: WordSuffix},
+		{ID: 5, Text: "st", Match: WordSuffix},
+		{ID: 6, Text: "fi", Match: WordContains},
+		{ID: 64, Text: "\t", Match: WordContains},
+	}}
+	g, err := CompileCookieSchema(s)
+	if err != nil || g.compact == nil {
+		t.Fatalf("compact head: %v", err)
+	}
+	// Only a real '=' selects key facts. Pending whitespace may be
+	// trimmed, or become interior to a name or unassigned fragment.
+	for _, value := range []string{
+		"first \t ;first =ok;first; first x; fir\tst;first ;x=first",
+		"Field: val;FIELD \t: key;Field \t :; field X: value; Field::value",
+		"key=x;Key=x; Key=y;birdie=1;first \t=x; FIRST;fIrst=;fi;rst",
+		"; \t=1;fi \x00rst;fi\xffrst;ab\tC=x;end; first \t  ",
+	} {
+		data := []byte(value)
+		for cut := 0; cut <= len(data); cut++ {
+			checkCookieEquivalence(t, g, data, [][]byte{data[:cut], nil, data[cut:]})
+		}
+	}
+	// A product larger than a byte-sized state ID must keep the same
+	// semantics and never truncate or wrap the transition table.
+	s.Fields.OrphanHeaders = []string{strings.Repeat("a", 120), strings.Repeat("b", 120), strings.Repeat("c", 120)}
+	g, err = CompileCookieSchema(s)
+	if err != nil || g.compact != nil {
+		t.Fatalf("general head: %v", err)
+	}
+	data := []byte("first; " + s.Fields.OrphanHeaders[2] + ": value;Key=x;Key=y")
+	checkCookieEquivalence(t, g, data, [][]byte{data[:10], data[10:114], data[114:]})
+}
