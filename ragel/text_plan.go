@@ -59,6 +59,10 @@ type TextReader struct {
 	wire                             requestValueState
 	status                           GrammarStatus
 	form                             uint16
+	wireForm                         uint16
+	wireForms                        *ASCIIClassifier
+	WireForms                        uint64
+	folded                           []byte
 	done                             bool
 	RawBytes, Bytes                  int
 	Mask                             [4]uint64
@@ -84,6 +88,52 @@ func (p *TextPlan) StartPercent(w *WordPlan, wire *PercentPlan, dst []byte, orig
 	r.wire.begin(wire, 0, dst, origin)
 	r.wire.omitOffsets = origin == nil
 	return r
+}
+
+// ObserveSpelling optionally recognizes forms on the source and writes
+// a second ASCII-folded output while StartPercent emits the original
+// case. Call before the first Feed. Both outputs have the same coordinates.
+// Buffers must be disjoint. A nil output disables folding. A short buffer
+// returns Overflow from Feed. Only committed fields may use WireForms.
+func (s *TextReader) ObserveSpelling(forms *ASCIIClassifier, folded []byte) error {
+	if s.wire.view.plan == nil || s.RawBytes != 0 || s.done || s.status != 0 || forms != nil && len(forms.next) < 2 {
+		return errGrammarLifecycle
+	}
+	s.wireForms, s.wireForm, s.folded = forms, 1, folded
+	return nil
+}
+
+// WordSource maps a word already issued to the current callback. Until
+// final commit, this span and all word facts are provisional. A subsequent
+// incomplete or invalid field cannot certify the prefix.
+func (s *TextReader) WordSource(word WordSpan) (GrammarSpan, bool) {
+	a, b := word.Start, word.End
+	if s.plan == nil || s.status&Overflow != 0 || a < 0 || b <= a || b > s.Bytes {
+		return GrammarSpan{}, false
+	}
+	if s.wire.view.plan == nil {
+		return GrammarSpan{Start: a, End: b, RawStart: a, RawEnd: b}, true
+	}
+	o := s.wire.origin
+	if b > len(o) {
+		return GrammarSpan{}, false
+	}
+	end := int(o[b-1]&requestOffset) + 1
+	if o[b-1]&requestEscape != 0 {
+		end += 2
+	}
+	return GrammarSpan{Start: a, End: b, RawStart: int(o[a] & requestOffset), RawEnd: end}, true
+}
+
+func (s *TextReader) emitSpelling(c byte, visit func(WordSpan)) {
+	if s.folded != nil {
+		if s.Bytes >= len(s.folded) {
+			s.wire.Status |= Overflow
+		} else {
+			s.folded[s.Bytes] = asciiLowerLUT[c]
+		}
+	}
+	s.step(c, visit)
 }
 
 func (s *TextReader) step(c byte, visit func(WordSpan)) {
@@ -135,17 +185,20 @@ func (s *TextReader) Feed(chunk []byte, final bool, visit func(WordSpan)) Gramma
 	s.RawBytes += len(chunk)
 	if w := &s.wire; w.view.plan != nil {
 		for _, c := range chunk {
+			if s.wireForm != 0 && s.wireForms != nil {
+				s.wireForm = s.wireForms.next[s.wireForm][c]
+			}
 			w.put(c)
 			// A malformed escape releases at most two pending bytes
 			// followed by the current byte. No emitted byte is replayed.
 			for s.Bytes < len(w.view.data) {
-				s.step(w.view.data[s.Bytes], visit)
+				s.emitSpelling(w.view.data[s.Bytes], visit)
 			}
 		}
 		if final {
 			w.finish()
 			for s.Bytes < len(w.view.data) {
-				s.step(w.view.data[s.Bytes], visit)
+				s.emitSpelling(w.view.data[s.Bytes], visit)
 			}
 			s.Mask = w.view.mask
 		}
@@ -171,6 +224,9 @@ func (s *TextReader) Feed(chunk []byte, final bool, visit func(WordSpan)) Gramma
 	}
 	if s.plan.forms != nil {
 		s.Forms = s.plan.forms.output[s.form]
+	}
+	if s.wireForms != nil {
+		s.WireForms = s.wireForms.output[s.wireForm]
 	}
 	s.Words |= s.match.right | s.match.suffix
 	s.Classes = s.plan.lex.classify(s.Words)

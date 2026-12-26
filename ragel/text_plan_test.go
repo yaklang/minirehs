@@ -175,3 +175,82 @@ func TestTextLexicalDepthAndWordStatistics(t *testing.T) {
 		}
 	}
 }
+
+func TestTextReaderSpellingCuts(t *testing.T) {
+	spec := WordSpec{Stride: 2}
+	for _, b := range []byte("AaBbcCZ") {
+		spec.Code[b] = 1
+	}
+	words, err := CompileWordPlan(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	forms, err := CompileASCIIClassifier([]string{"[A-Za-z,]+", "(?:[A-Za-z]|%[0-9A-Fa-f]{2})+"}, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := CompileTextPlan(TextSpec{Forms: forms})
+	if err != nil {
+		t.Fatal(err)
+	}
+	layer := CompilePercentPlan(PercentOptions{AllowMalformed: true})
+	for _, item := range []struct {
+		raw    string
+		status GrammarStatus
+	}{
+		{"Aa%2Cb%43%2cZ", 0}, {"%41%41,b", 0}, {"b%2", Invalid | Recovered}, {"%Zc", Invalid | Recovered},
+	} {
+		raw := []byte(item.raw)
+		for cut := 0; cut <= len(raw); cut++ {
+			var data, folded [20]byte
+			var origins [20]uint16
+			r := p.StartPercent(words, layer, data[:], origins[:])
+			if r.ObserveSpelling(forms, folded[:]) != nil {
+				t.Fatal("configuration")
+			}
+			var got []GrammarSpan
+			collect := func(w WordSpan) {
+				span, ok := r.WordSource(w)
+				if !ok {
+					t.Fatal("missing source")
+				}
+				got = append(got, span)
+			}
+			r.Feed(raw[:cut], false, collect)
+			if r.WireForms != 0 {
+				t.Fatal("prefix published")
+			}
+			if status := r.Feed(raw[cut:], true, collect); status != item.status {
+				t.Fatalf("status %d", status)
+			}
+			view, _ := layer.Decode(make([]byte, 0, len(raw)), raw, nil)
+			if r.WireForms != forms.Classify(raw) || r.Forms != forms.Classify(view) || !bytes.Equal(data[:r.Bytes], view) || !bytes.Equal(folded[:r.Bytes], bytes.ToLower(view)) {
+				t.Errorf("cut %d spelling mismatch", cut)
+			}
+			if len(got) == 0 {
+				t.Fatal("no words")
+			}
+			for _, span := range got {
+				ref, ok := r.Span(span.Start, span.End)
+				if !ok || ref != span {
+					t.Fatalf("cut %d bad source %+v want %+v", cut, span, ref)
+				}
+				part, _ := layer.Decode(make([]byte, 0, len(raw)), raw[span.RawStart:span.RawEnd], nil)
+				if !bytes.Equal(view[span.Start:span.End], part) {
+					t.Error("projected word mismatch")
+				}
+			}
+		}
+	}
+	r := p.Start(words)
+	if r.ObserveSpelling(forms, nil) == nil {
+		t.Fatal("accepted raw without layer")
+	}
+	r = p.StartPercent(words, layer, make([]byte, 5), nil)
+	if r.ObserveSpelling(forms, make([]byte, 1)) != nil || r.Feed([]byte("Aa"), true, nil)&Overflow == 0 || r.WireForms != 0 {
+		t.Fatal("output budget")
+	}
+	if _, ok := r.WordSource(WordSpan{End: 1}); ok {
+		t.Fatal("uncommitted projection")
+	}
+}
