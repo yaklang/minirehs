@@ -462,3 +462,58 @@ func TestBase64WordPreview(t *testing.T) {
 		}
 	}
 }
+
+// A block may contain ordinary leads before the first substitution. The
+// suffix proving a lead literal can extend past the block, and a substitution
+// can create a new neighbor for that same byte in the following queue.
+func TestDecodeQueueLiteralPrefixParity(t *testing.T) {
+	b := NewBuilder()
+	calls := b.Slot("calls")
+	type event struct {
+		track                TrackKind
+		start, end, from, to int
+	}
+	var events []event
+	b.OnMatch(b.Lit("!"), func(c *ActionCtx) {
+		c.AddSlot(calls, 1)
+		events = append(events, event{c.Track(), c.MatchStart(), c.MatchEnd(), c.RawStart(), c.RawEnd()})
+	})
+	p, err := b.Compile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	q := p.PureGoView()
+	got, want := newContentScratch(t, p), newContentScratch(t, q)
+	opts := StreamOptions{EnableInlineDecode: true, EnableSketch12: true, CollectMorphology: true, EnableWindowEntropy: true}
+	for lane := 0; lane < 16; lane++ {
+		for _, n := range []int{0, 1072, decodeStageBufCap - 16} {
+			prefix := "%41" + strings.Repeat("b", n+lane+15)
+			for _, fragment := range []string{
+				"%26%2561mp;!%2521", " & note\tline%252520item!",
+				"<note>雪!%26amp;", "café\nnext & day!%2521",
+			} {
+				raw := []byte(prefix + fragment + strings.Repeat("page & part%20two! ", 72))
+				// End inside a lead, at a callback boundary, or after live drains.
+				for _, budget := range []int{len(prefix) + 2, len(prefix) + len(fragment), len(raw)} {
+					opts.MaxDecodeBytes = budget
+					events = nil
+					ctx, err := p.ScanStream(raw, 0, opts, got)
+					if err != nil {
+						t.Fatal(err)
+					}
+					native := events
+					events = nil
+					ref, err := q.ScanStream(raw, 0, opts, want)
+					if err != nil {
+						t.Fatal(err)
+					}
+					checkNativeSpan(t, got, want, calls, len(raw), budget)
+					if ctx != ref || !reflect.DeepEqual(native, events) {
+						t.Fatalf("context or callbacks differ at lane %d, length %d, budget %d", lane, len(raw), budget)
+					}
+				}
+			}
+		}
+	}
+}

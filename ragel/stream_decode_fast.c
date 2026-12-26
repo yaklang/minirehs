@@ -1280,7 +1280,7 @@ static inline RAGEL_FORCEINLINE int sd_queued_literal(const uint8_t *data, int32
 
 #if RAGEL_RAW_WIDTH == 16
 // One byte of lookahead is available after this block.
-static inline int sd_literal16(const uint8_t *data, int ascii_only) {
+static inline int sd_literal_prefix16(const uint8_t *data, int32_t n, int ascii_only) {
     // Below 64, encode an unconditional stop in the high bit or
     // require the next byte after OR with 32. The latter can only
     // add false positives (e.g. control bytes folding to symbols).
@@ -1313,7 +1313,23 @@ static inline int sd_literal16(const uint8_t *data, int ascii_only) {
         x = vbicq_u8(vcgtq_u8(special, vdupq_n_u8(0)), plain);
     }
     hit = vorrq_u8(hit, vorrq_u8(x, need));
-    return !(vmaxvq_u8(hit) & 128);
+    // Keep one nibble per byte in input order (little-endian NEON).
+    // A set lane is only a candidate. Resolve it against this queue's
+    // actual suffix, which may extend well beyond the vector.
+    uint8x16_t stops = vcltq_s8(vreinterpretq_s8_u8(hit), vdupq_n_s8(0));
+    uint64_t mask = vget_lane_u64(vreinterpret_u64_u8(
+        vshrn_n_u16(vreinterpretq_u16_u8(stops), 4)), 0);
+    while (mask) {
+        unsigned i = (unsigned)__builtin_ctzll(mask) >> 2;
+        // Leave tag changes, percent escapes and non-ASCII histogram
+        // updates to their own handlers. A later layer checks its own
+        // neighbors; a literal here need not be a literal there.
+        uint8_t b = data[i];
+        if (b == '<' || b == '%' || (ascii_only && b >= 128) ||
+            !sd_queued_lead(data, (int32_t)i, n)) return (int)i;
+        mask &= ~(UINT64_C(15) << (4 * i));
+    }
+    return 16;
 }
 #endif
 
@@ -1382,8 +1398,18 @@ static inline int32_t sd_emit_ascii(ragel_c_sd_state *sd, ragel_sd_buffers q,
     sd_ascii_run r = {0};
 #if RAGEL_RAW_WIDTH == 16
     while (end - j >= 16 && sd->q2_tail - j >= 17 &&
-           !sd_is_trim_ws(q.q2_data[j + 15]) && sd_literal16(q.q2_data + j, 1)) {
-        sd_copy_ascii(&r, q.q2_data + j, dst + (j - pos), 16);
+           !sd_is_trim_ws(q.q2_data[j + 15])) {
+        const uint8_t *src = q.q2_data + j;
+        int take = sd_literal_prefix16(src, sd->q2_tail - j, 1);
+        if (take < 16) {
+            if (take && !sd_is_trim_ws(src[take - 1])) {
+                sd_copy_ascii(&r, src, dst + (j - pos), (unsigned)take);
+                j += take;
+                end = j; // Do not probe across the known stop below.
+            }
+            break;
+        }
+        sd_copy_ascii(&r, src, dst + (j - pos), 16);
         j += 16;
     }
 #endif
@@ -1674,7 +1700,11 @@ static inline int32_t sd_stable_prefix(const uint8_t *data, int32_t n) {
     int32_t tag = n;
     int32_t i = 0;
 #if RAGEL_RAW_WIDTH == 16
-    while (n - i >= 17 && sd_literal16(data + i, 0)) i += 16;
+    while (n - i >= 17) {
+        int take = sd_literal_prefix16(data + i, n - i, 0);
+        i += take;
+        if (take < 16) break;
+    }
 #endif
     for (; i < n; ++i) {
         uint8_t b = data[i];
@@ -1777,17 +1807,25 @@ static void sd_drain_q1(
             const uint8_t *src = q.q1_data + h;
 #if RAGEL_RAW_WIDTH == 16
             if (sd->q1_tail - min_keep - h >= 16 && sd->q1_tail - h >= 17 &&
-                sd->stage_cap - 4 - sd->q2_tail >= 16 && sd_literal16(src, 0)) {
-                int32_t dst = sd->q2_tail;
-                vst1q_u8(q.q2_data + dst, vld1q_u8(src));
-                memcpy(q.q2_rf + dst, q.q1_rf + h, 16 * sizeof(int32_t));
-                memcpy(q.q2_rt + dst, q.q1_rt + h, 16 * sizeof(int32_t));
-                sd->s1_tag_age = sd_literal_age(sd->s1_tag_age, src, 16);
-                sd->q1_head = h + 16;
-                sd->q2_tail = dst + 16;
-                sd->s1_css_hex_run = 0;
-                continue;
-            }
+                sd->stage_cap - 4 - sd->q2_tail >= 16) {
+                int take = sd_literal_prefix16(src, sd->q1_tail - h, 0);
+                if (take == 16) {
+                    int32_t dst = sd->q2_tail;
+                    vst1q_u8(q.q2_data + dst, vld1q_u8(src));
+                    memcpy(q.q2_rf + dst, q.q1_rf + h, 16 * sizeof(int32_t));
+                    memcpy(q.q2_rt + dst, q.q1_rt + h, 16 * sizeof(int32_t));
+                    sd->s1_tag_age = sd_literal_age(sd->s1_tag_age, src, 16);
+                    sd->q1_head = h + 16;
+                    sd->q2_tail = dst + 16;
+                    sd->s1_css_hex_run = 0;
+                    continue;
+                }
+                // Forward exactly the proven prefix with its source
+                // intervals. Resume at the stop without probing it again
+                // as the first byte of a new block.
+                for (int k = 0; k < take; ++k) sd_forward_plain(sd, q);
+                h += take;
+            } else
 #endif
             if (!(ragel_sd_lead[src[0]] | ragel_sd_lead[src[1]] | ragel_sd_lead[src[2]] | ragel_sd_lead[src[3]])) {
                 int32_t dst = sd->q2_tail;
