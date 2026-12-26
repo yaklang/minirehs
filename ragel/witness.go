@@ -299,6 +299,21 @@ func makeFastTrimStats(total, firstNonWS, lastNonWS, trimSpaces int, firstByte, 
 	}
 }
 
+// SetZeroSignalRejectFlags copies the program-wide flags which prevent
+// Stage-0 certification. A nil mask clears the defaults. Configure this
+// before concurrent scanning. Each scan can add flags via StreamOptions.
+func (p *Program) SetZeroSignalRejectFlags(reject *[FlagWords]uint64) {
+	if p == nil {
+		return
+	}
+	p.zeroSignalReject = nil
+	if reject != nil {
+		mask := *reject
+		p.zeroSignalReject = &mask
+	}
+	p.setC99ZeroSignalRejectFlags(p.zeroSignalReject)
+}
+
 func (p *Program) canPrescanZeroSignal(initCtx ContextFlag, opts *StreamOptions, sc *Scratch, n int) bool {
 	if !opts.EnableZeroSignalFast || p == nil || len(p.machines) == 0 || initCtx != 0 ||
 		n <= 0 || n > maxZeroSignalFastBytes || sc == nil || sc.rawTrack.lexer.limit != 0 {

@@ -77,6 +77,7 @@ type Scratch struct {
 	statsDirtyNormSketch bool
 	statsDirtyB64Sketch  bool
 	morphemeDirty        bool
+	regionLaneIndex      uint8 // Physical index within the owning RegionScanner.
 	witnessReady         bool
 	cgoWitnessValid      bool
 	cgoWitnessVal        uint32

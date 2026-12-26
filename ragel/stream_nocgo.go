@@ -49,8 +49,7 @@ func (p *Program) rawPrefix(data []byte, sc *Scratch, lv *scanLoopVars) int { re
 
 func (p *Program) ensureMorphemeC99(_ *Scratch, _ []byte) {}
 
-// SetZeroSignalRejectFlags is a no-op without CGO; Go Stage-0 reads StreamOptions.ZeroSignalRejectFlags.
-func (p *Program) SetZeroSignalRejectFlags(_ *[FlagWords]uint64) {}
+func (p *Program) setC99ZeroSignalRejectFlags(_ *[FlagWords]uint64) {}
 
 func computeWitness16C99(s []byte) uint32 { return computeWitness16(s) }
 

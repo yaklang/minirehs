@@ -2955,12 +2955,32 @@ static inline void sketch_byte(ragel_c_sketch *s, uint8_t b) {
     s->cnt++;
 }
 
+#if defined(RAGEL_RAW_NEON) && defined(__aarch64__) && defined(__AARCH64EL__)
+// Keep the 3-gram and 4-gram updates in independent accumulators.
+// Both lanes still contribute exact integer quarters to the same 12 bins.
+static inline void sketch_lane_pair(int32_t *q3, int32_t *q4, uint32_t g4) {
+    uint64_t h = sketch_hash3(g4 >> 8);
+    q3[h % 12] += (h & 32) ? -4 : 4;
+    uint64_t h4 = sketch_hash4(g4);
+    q4[h4 % 12] += (h4 & 64) ? -3 : 3;
+}
+
+static inline RAGEL_FORCEINLINE uint64_t sketch_group4(int32_t q[4][12], uint64_t prev, uint32_t next) {
+    uint64_t g = (prev << 32) | next;
+    sketch_lane_pair(q[0], q[1], (uint32_t)(g >> 24));
+    sketch_lane_pair(q[2], q[3], (uint32_t)(g >> 16));
+    sketch_lane_pair(q[0], q[1], (uint32_t)(g >> 8));
+    sketch_lane_pair(q[2], q[3], (uint32_t)g);
+    return g;
+}
+#else
 static inline void sketch_lane(int32_t *q, uint32_t g4) {
     uint64_t h = sketch_hash3(g4 >> 8);
     q[h % 12] += (h & 32) ? -4 : 4;
     uint64_t h4 = sketch_hash4(g4);
     q[h4 % 12] += (h4 & 64) ? -3 : 3;
 }
+#endif
 
 // A byte contributes at most 7 quarters. Through 2^24 quarters all
 // intermediate sums are exactly representable in float32, even if both
@@ -3320,6 +3340,25 @@ RAGEL_NOINLINE void ragel_sketch_block(ragel_c_sketch *s, const uint8_t *src, un
         int32_t q[4][12] = {{0}};
         uint64_t g = s->g3;
         s->cnt += (int32_t)(len & ~3u);
+#if defined(RAGEL_RAW_NEON) && defined(__aarch64__) && defined(__AARCH64EL__)
+        // ASCII case folding only. vrev32 preserves the rolling key byte order.
+        for (; len >= 16; src += 16, len -= 16) {
+            uint8x16_t vec = vld1q_u8(src);
+            uint8x16_t upper = vcltq_u8(vsubq_u8(vec, vdupq_n_u8('A')), vdupq_n_u8(26));
+            vec = vorrq_u8(vec, vandq_u8(upper, vdupq_n_u8(32)));
+            uint32x4_t groups = vreinterpretq_u32_u8(vrev32q_u8(vec));
+            g = sketch_group4(q, g, vgetq_lane_u32(groups, 0));
+            g = sketch_group4(q, g, vgetq_lane_u32(groups, 1));
+            g = sketch_group4(q, g, vgetq_lane_u32(groups, 2));
+            g = sketch_group4(q, g, vgetq_lane_u32(groups, 3));
+        }
+        for (; len >= 4; src += 4, len -= 4) {
+            uint32_t next = (uint32_t)ragel_lower_lut[src[0]] << 24 |
+                (uint32_t)ragel_lower_lut[src[1]] << 16 |
+                (uint32_t)ragel_lower_lut[src[2]] << 8 | ragel_lower_lut[src[3]];
+            g = sketch_group4(q, g, next);
+        }
+#else
         for (; len >= 4; src += 4, len -= 4) {
             g = (g << 32) | (uint64_t)ragel_lower_lut[src[0]] << 24 |
                 (uint64_t)ragel_lower_lut[src[1]] << 16 |
@@ -3329,6 +3368,7 @@ RAGEL_NOINLINE void ragel_sketch_block(ragel_c_sketch *s, const uint8_t *src, un
             sketch_lane(q[2], (uint32_t)(g >> 8));
             sketch_lane(q[3], (uint32_t)g);
         }
+#endif
         s->g3 = g & 0xffffff;
         for (int j = 0; j < 12; j++)
             s->acc[j] += (float)(q[0][j] + q[1][j] + q[2][j] + q[3][j]) * 0.25f;
@@ -5312,7 +5352,8 @@ int32_t ragel_scan_raw_fast(
             cgo->zs.enable_b64 = st->enable_b64;
             ragel_prescan_zerosig_one(
                 prog,
-                prog->has_zerosig_reject ? prog->zerosig_reject_flags : NULL,
+                cgo->use_local_reject ? cgo->local_reject_flags :
+                    (prog->has_zerosig_reject ? prog->zerosig_reject_flags : NULL),
                 prog->auto_dfa_mask,
                 prog->eof_prod_mask,
                 prog->eof_dfa_mask,

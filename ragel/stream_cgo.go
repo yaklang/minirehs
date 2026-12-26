@@ -1178,9 +1178,7 @@ func (p *Program) initC99Fast() {
 	runtime.SetFinalizer(p, (*Program).freeC99Fast)
 }
 
-// SetZeroSignalRejectFlags installs the default C99 Stage-0 reject flag mask on p.
-// Call once during engine initialization before concurrent scanning.
-func (p *Program) SetZeroSignalRejectFlags(reject *[FlagWords]uint64) {
+func (p *Program) setC99ZeroSignalRejectFlags(reject *[FlagWords]uint64) {
 	if !p.hasC99Fast() {
 		return
 	}
@@ -2527,6 +2525,15 @@ func (p *Program) armC99ZeroSigLane(sc *Scratch, opts *StreamOptions, mode regio
 	if (p.subAutoStartMask&^opts.SkipSubMachines&^p.subEOFOnlyMask) != 0 ||
 		(p.standaloneAutoMask&^p.cPureDFAMask) != 0 {
 		return
+	}
+	// The native program is immutable during scans. Keep a message-specific
+	// mask in the lane, without passing any Go pointer into native storage.
+	cgo.use_local_reject = 0
+	if mask := opts.ZeroSignalRejectFlags; mask != nil && mask != p.zeroSignalReject {
+		cgo.use_local_reject = 1
+		for i, word := range mask {
+			cgo.local_reject_flags[i] = C.uint64_t(word)
+		}
 	}
 	cgo.try_zerosig = 1
 	cgo.zerosig_dec_mode = C.uint8_t(mode & regionDecodeModeMask)

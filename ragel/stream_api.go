@@ -1282,8 +1282,8 @@ type StreamOptions struct {
 	// dual-track histogram/role/entropy/Sketch12 synthesis is bypassed unless
 	// RegionScanner.MaterializeCurrent is called.
 	EnableZeroSignalFast bool
-	// ZeroSignalRejectFlags optionally specifies FlagID bits that disqualify a
-	// region from Stage-0 ZeroSignalCertified bypass when matched by a pure AC rule.
+	// ZeroSignalRejectFlags adds to the program's disqualifying FlagID bits
+	// for this message. Begin copies this mask. A match requires a full scan.
 	ZeroSignalRejectFlags *[FlagWords]uint64
 }
 
@@ -1421,7 +1421,10 @@ type StreamStats struct {
 	// ZeroSignalCertified is true when Stage-0 EnableZeroSignalFast certified
 	// zero threat track effects and bypassed full histogram/role/entropy/Sketch12 synthesis.
 	ZeroSignalCertified bool
-	// BehaviorWitness packs 16 lexical witness bits on TrackRaw in [0..15]
+	// BehaviorWitness is lazy. Call Scratch.EnsureBehaviorWitness with the
+	// current raw region before reading it. A zero value before that call
+	// does not establish the absence of a witness.
+	// It packs 16 lexical witness bits on TrackRaw in [0..15]
 	// and the same 16 bits on TrackDecoded (when HasDecoded && NormLen > 0) in [16..31].
 	BehaviorWitness uint32
 }

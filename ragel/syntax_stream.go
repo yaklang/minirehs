@@ -1,6 +1,9 @@
 package ragel
 
-import "unsafe"
+import (
+	"math/bits"
+	"unsafe"
+)
 
 // SetSyntax enables optional structural summaries on streaming scans. It
 // does not change the compiled program, lane ordering or lexical results.
@@ -176,39 +179,18 @@ func (s *RegionScanner) SetSyntax(opts SyntaxOptions, selector func(int) bool) e
 		return err
 	}
 	if o.Languages == 0 {
-		if s.syntax.active() {
-			if s.syntax.perSlot {
-				dirty := s.syntaxDirtyMask
-				s.syntaxDirtyMask = 0
-				for i := 0; dirty != 0 && i < len(s.lanes); i++ {
-					if dirty&(uint64(1)<<i) != 0 && s.lanes[i] != nil {
-						s.lanes[i].configureSyntax(o, nil)
-					}
-					dirty &^= uint64(1) << i
-				}
-				if dirty != 0 && s.arena != nil {
-					for i := len(s.lanes); dirty != 0 && i < len(s.arena.lanes); i++ {
-						if dirty&(uint64(1)<<i) != 0 && s.arena.lanes[i] != nil {
-							s.arena.lanes[i].configureSyntax(o, nil)
-						}
-						dirty &^= uint64(1) << i
-					}
-				}
+		// A plan can be replaced between batches, including a switch
+		// between unconditional and per-slot selection. Release each
+		// physical lane that still holds an observer or a reducer.
+		for dirty := s.syntaxDirtyMask; dirty != 0; dirty &= dirty - 1 {
+			i := bits.TrailingZeros64(dirty)
+			if i < len(s.lanes) {
+				s.lanes[i].configureSyntax(o, nil)
 			} else {
-				for _, sc := range s.lanes {
-					if sc != nil {
-						sc.configureSyntax(o, nil)
-					}
-				}
-				if s.arena != nil {
-					for i := len(s.lanes); i < len(s.arena.lanes); i++ {
-						if sc := s.arena.lanes[i]; sc != nil {
-							sc.configureSyntax(o, nil)
-						}
-					}
-				}
+				s.arena.lanes[i].configureSyntax(o, nil)
 			}
 		}
+		s.syntaxDirtyMask = 0
 		s.syntax = regionSyntax{}
 		return nil
 	}
@@ -271,23 +253,6 @@ func (s *RegionScanner) SetLocalFieldTokenPlan(plan func(index int) (SyntaxOptio
 	}
 	s.syntax.localTokens = plan != nil
 	return nil
-}
-
-func (s *RegionScanner) markSyntaxLaneDirty(sc *Scratch) {
-	for idx, lane := range s.lanes {
-		if lane == sc {
-			s.syntaxDirtyMask |= uint64(1) << idx
-			return
-		}
-	}
-	if s.arena != nil {
-		for idx := len(s.lanes); idx < len(s.arena.lanes); idx++ {
-			if s.arena.lanes[idx] == sc {
-				s.syntaxDirtyMask |= uint64(1) << idx
-				return
-			}
-		}
-	}
 }
 
 func (s *RegionScanner) selectSyntax(lanes []*Scratch) error {
@@ -358,14 +323,15 @@ func (s *RegionScanner) selectSyntaxItems(lanes []*Scratch, ids []int, data [][]
 		fieldOnly := s.syntax.fieldOnly || o.LocalField
 		localTok := (s.syntax.localTokens || o.LocalField) && reduce != nil && o.Languages != 0 &&
 			!o.FieldProfile && len(data[i]) <= maxLocalFieldBytes
+		// Input order may differ from scratch order after long-lane placement.
+		bit := uint64(1) << sc.regionLaneIndex
 		if o.Languages == 0 {
-			if sc.rawTrack.grammar == nil || sc.rawTrack.grammar.opts.Languages == 0 {
+			if s.syntaxDirtyMask&bit == 0 {
 				continue
 			}
+			s.syntaxDirtyMask &^= bit
 		} else {
-			if perSlot {
-				s.markSyntaxLaneDirty(sc)
-			}
+			s.syntaxDirtyMask |= bit
 			if st := sc.rawTrack.grammar; st != nil && st.opts == o && st.fieldOnly == fieldOnly &&
 				*(*uintptr)(unsafe.Pointer(&reduce)) == *(*uintptr)(unsafe.Pointer(&st.reduce)) {
 				sc.rawTrack.localTokens = localTok

@@ -921,7 +921,9 @@ typedef struct {
     uint8_t  try_zerosig;
     uint8_t  zerosig_dec_mode;
     uint8_t  witness_done;
+    uint8_t  use_local_reject;
     ragel_c_zerosig_item zs;
+    uint64_t local_reject_flags[RAGEL_FLAG_WORDS];
     uint8_t field_bytes[RAGEL_FIELD_BATCH];
 } ragel_c_cgo_scratch;
 

@@ -59,6 +59,7 @@ type RegionScanner struct {
 	arenaOn         bool
 	syntax          regionSyntax
 	shared          regionSharing
+	rejectFlags     [FlagWords]uint64
 }
 
 func (s *RegionScanner) ensureExecWS() *arenaExecWorkspace {
@@ -111,15 +112,31 @@ func (s *RegionScanner) Begin(ctx ContextFlag, opts StreamOptions, limits Region
 	if limits.MaxRegions < 0 || limits.MaxBytes < 0 || visit == nil {
 		return errRegionConfig
 	}
+	// Resolve the mask once, without mutating the program or caller's options.
+	if opts.EnableZeroSignalFast {
+		base, extra := s.program.zeroSignalReject, opts.ZeroSignalRejectFlags
+		switch {
+		case extra == nil || (base != nil && *extra == *base):
+			opts.ZeroSignalRejectFlags = base
+		default:
+			s.rejectFlags = *extra
+			if base != nil {
+				for i, word := range base {
+					s.rejectFlags[i] |= word
+				}
+			}
+			opts.ZeroSignalRejectFlags = &s.rejectFlags
+		}
+	}
 	s.ctx, s.opts, s.limits, s.visit = ctx, opts, limits, visit
 	s.arenaOn = false
 	s.stats = RegionStats{}
 	return nil
 }
 
-// EnableArena coalesces up to 24 independent regions per Flush into a single
-// whole-request Arena scan (at most 1 CGO call per 24 regions), while
-// preserving logical 8-lane batch accounting in RegionStats.Batches.
+// EnableArena coalesces up to 24 independent regions per Flush. Large inputs
+// can require multiple kernel calls. RegionStats.Batches continues to count
+// logical groups of up to eight regions.
 // Call immediately after Begin; incompatible with region sharing.
 func (s *RegionScanner) EnableArena() bool {
 	if s.visit == nil || s.stats.Seen != 0 || s.shared.enabled {
@@ -276,6 +293,7 @@ func (s *RegionScanner) Flush() error {
 				s.abort()
 				return err
 			}
+			sc.regionLaneIndex = uint8(i)
 			s.lanes[i] = sc
 		}
 	}
@@ -344,6 +362,7 @@ func (s *RegionScanner) flushArena() error {
 					s.abort()
 					return err
 				}
+				sc.regionLaneIndex = uint8(i)
 				s.lanes[i] = sc
 			}
 			a.lanes[i] = s.lanes[i]
@@ -353,6 +372,7 @@ func (s *RegionScanner) flushArena() error {
 				s.abort()
 				return err
 			}
+			sc.regionLaneIndex = uint8(i)
 			a.lanes[i] = sc
 		}
 	}
@@ -367,6 +387,7 @@ func (s *RegionScanner) flushArena() error {
 							s.abort()
 							return err
 						}
+						sc.regionLaneIndex = uint8(k)
 						s.lanes[k] = sc
 					}
 				}
@@ -402,7 +423,8 @@ func (s *RegionScanner) flushArena() error {
 
 // placeLongLanesArena assigns up to eight >regionDecodeMin inputs in an arena
 // batch to primary s.lanes[0..7] (sorted descending by length) so secondary
-// arena scratches a.lanes[8..23] stay compact and never grow large decode buffers.
+// arena scratches a.lanes[8..23] stay compact unless more than eight inputs
+// need larger decode buffers.
 func (s *RegionScanner) placeLongLanesArena(a *regionArena, first, n int) {
 	clear(a.ordered[:n])
 	var topIdx [8]int
