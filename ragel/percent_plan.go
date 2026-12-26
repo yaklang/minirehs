@@ -336,3 +336,36 @@ func (v *PercentProjection) ExpandNUL(storage []byte) PercentProjection {
 	out.expanded = true
 	return out
 }
+
+// ReadInto extends Read with caller-owned scratch for a derived spelling.
+// A consumer that folds both literal and escaped pluses to spaces can
+// start with any committed layer. No inverse mapping is inferred. The
+// destination must be disjoint from the original spelling and projection.
+// As with Read, an unknown result requires an independent view.
+func (v *PercentProjection) ReadInto(p *PercentPlan, dst []byte) (data []byte, mask [4]uint64, ok, known bool) {
+	if data, mask, ok, known = v.Read(p); known || v == nil || p == nil || !v.ok ||
+		!p.options.PlusAsSpace || !p.options.EscapedPlusAsSpace ||
+		v.mask[0]&(1<<'+') == 0 {
+		return
+	}
+	// Recheck acceptance for the transformed mask, including constraints
+	// on escaped NULs, malformed spelling, UTF-8 and the new space byte.
+	mapped := *v
+	mapped.trace.literalPlus, mapped.trace.escapedPlus = false, false
+	mapped.mask[0] = mapped.mask[0]&^(1<<'+') | 1<<' '
+	_, mask, ok, known = mapped.Read(p)
+	if !ok {
+		return
+	}
+	if len(v.data) > cap(dst) {
+		return nil, [4]uint64{}, false, false
+	}
+	data = dst[:len(v.data):len(v.data)]
+	for i, b := range v.data {
+		if b == '+' {
+			b = ' '
+		}
+		data[i] = b
+	}
+	return
+}
