@@ -37,7 +37,6 @@ type regionSharing struct {
 	modes   [8]regionMode
 	enabled bool
 	dirty   bool
-	misses  uint8
 }
 
 func regionBucket(d []byte) uint8 {
@@ -60,8 +59,6 @@ func (s *RegionScanner) scanShared(out []*Scratch) error {
 			// configured by selectSyntax. Any saved lane may be replaced.
 			if m.dirty {
 				*m = regionSharing{enabled: true}
-			} else {
-				m.misses = 0
 			}
 			return s.program.scanStreamBatchWS(data, s.ctx, s.opts, out, s.decoding, s.ensureExecWS())
 		}
@@ -70,8 +67,11 @@ func (s *RegionScanner) scanShared(out []*Scratch) error {
 	// Reserve all live matches before assigning misses. A later field
 	// might still need lane zero even if the first field is new.
 	// References 1..8 denote existing lanes, 9..16 denote an earlier
-	// input of this batch. Zero means the input needs a new scan.
+	// input of this batch. A larger number carries the bucket of a
+	// new scan, so assigning its lane never has to hash the input again.
+	const miss = 17
 	var ref [8]uint8
+	duplicate := false
 	free := uint8(0xff)
 	for i, d := range data {
 		mode := s.decoding.at(i)
@@ -81,15 +81,29 @@ func (s *RegionScanner) scanShared(out []*Scratch) error {
 			j := int(id) - 9
 			if mode == s.decoding.at(j) && bytes.Equal(d, data[j]) {
 				ref[i] = id
+				duplicate = true
 				continue
 			}
 		} else if id != 0 && mode == m.modes[id-1] && bytes.Equal(d, m.data[id-1]) {
 			ref[i] = id
+			duplicate = true
 			free &^= 1 << (id - 1)
 			continue
 		}
+		ref[i] = miss + key
 		m.buckets[key] = uint8(i + 9)
 		m.dirty = true
+	}
+
+	// Keep the submitted batch in place when it contains no repeats.
+	// A run of distinct values says nothing about later collections.
+	// Only the current eight unobserved lanes remain eligible.
+	if !duplicate {
+		for i, d := range data {
+			m.data[i], m.modes[i] = d, s.decoding.at(i)
+			m.buckets[ref[i]-miss] = uint8(i + 1)
+		}
+		return s.program.scanStreamBatchWS(data, s.ctx, s.opts, out, s.decoding, s.ensureExecWS())
 	}
 
 	var inputs [8][]byte
@@ -98,12 +112,12 @@ func (s *RegionScanner) scanShared(out []*Scratch) error {
 	n := 0
 	for i, d := range data {
 		switch id := ref[i]; {
-		case id == 0:
+		case id >= miss:
 			k := bits.TrailingZeros8(free)
 			free &= free - 1
 			mode := s.decoding.at(i)
 			m.data[k], m.modes[k] = d, mode
-			m.buckets[regionBucket(d)] = uint8(k + 1)
+			m.buckets[id-miss] = uint8(k + 1)
 			m.dirty = true
 			out[i] = s.lanes[k]
 			inputs[n], lanes[n] = d, out[i]
@@ -114,15 +128,6 @@ func (s *RegionScanner) scanShared(out []*Scratch) error {
 		default:
 			out[i] = out[id-9]
 		}
-	}
-	// Stop paying for lookups on high-cardinality input.
-	if n == len(data) {
-		m.misses++
-		if m.misses == 3 {
-			*m = regionSharing{}
-		}
-	} else {
-		m.misses = 0
 	}
 	if n == 0 {
 		return nil

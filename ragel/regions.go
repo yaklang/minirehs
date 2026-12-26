@@ -504,7 +504,6 @@ func (s *RegionScanner) abort() {
 		s.shared = regionSharing{}
 	} else {
 		s.shared.enabled = false
-		s.shared.misses = 0
 	}
 	clear(s.data[:s.pending])
 	s.decoding = 0
