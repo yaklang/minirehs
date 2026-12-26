@@ -1709,6 +1709,9 @@ func appendDecodedB64TokenInto(seg []byte, dst *[512]byte, writePos int, require
 	return writePos
 }
 
+// Base64WordPunctuation tags the two URL-safe punctuation symbols.
+const Base64WordPunctuation = b64Punct
+
 // Base64WordTags supplies the low three tag bits of a WordSpec or
 // RecordSpec for unpadded URL-alphabet tokens. Other bits remain free.
 func Base64WordTags() (out [256]byte) {
