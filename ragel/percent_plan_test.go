@@ -99,3 +99,65 @@ func TestBorrowPercentView(t *testing.T) {
 		}
 	}
 }
+
+func TestPercentProjectionContracts(t *testing.T) {
+	var plans []*PercentPlan
+	for bits := 0; bits < 32; bits++ {
+		o := PercentOptions{PlusAsSpace: bits&1 != 0, PreserveEscapedNUL: bits&2 != 0, RequireUTF8: bits&4 != 0, AllowMalformed: bits&8 != 0}
+		if bits&16 != 0 {
+			o.Reject[0] = 1
+		}
+		plans = append(plans, CompilePercentPlan(o))
+	}
+	r := rand.New(rand.NewSource(223))
+	input := [][]byte{nil, []byte("%00"), []byte("a%2b+B%000"), []byte("a%FF+%00"), []byte("a%"), []byte("%a6%Z0%25"), []byte("%7E%41%5a%4F")}
+	for i := 0; i < 120; i++ {
+		b := make([]byte, r.Intn(80))
+		const abc = "Az0+%1b%2%F\x00\xaf\xfc"
+		for j := range b {
+			b[j] = abc[r.Intn(len(abc))]
+		}
+		input = append(input, b)
+	}
+	var a, b [128]byte
+	for _, raw := range input {
+		for _, primary := range plans {
+			v := primary.Project(a[:0], raw, nil)
+			for _, q := range plans {
+				out, m, ok, known := v.Read(q)
+				if !known {
+					if primary == q {
+						t.Fatal("own view missing")
+					}
+					continue
+				}
+				var wantMask [4]uint64
+				want, accepted := q.Decode(b[:0], raw, &wantMask)
+				if accepted != ok || ok && (!bytes.Equal(out, want) || m != wantMask || cap(out) != len(out)) || !ok && (out != nil || m != ([4]uint64{})) {
+					t.Fatalf("mismatched projection for %q: %#v -> %#v", raw, primary.options, q.options)
+				}
+			}
+		}
+	}
+	short := plans[0].Project(nil, []byte("a"), nil)
+	if _, _, _, known := short.Read(plans[0]); known {
+		t.Fatal("insufficient storage should not reject a view")
+	}
+}
+func TestPercentProjectionFieldReuse(t *testing.T) {
+	p := CompilePercentPlan(PercentOptions{PreserveEscapedNUL: true, Reject: [4]uint64{1}})
+	text := CompilePercentPlan(PercentOptions{RequireUTF8: true, Reject: [4]uint64{1}})
+	var b [40]byte
+	raw := []byte("B%2b%7A")
+	if allocs := testing.AllocsPerRun(100, func() {
+		v := p.Project(b[:], raw, nil)
+		for _, q := range []*PercentPlan{p, text} {
+			d, _, ok, known := v.Read(q)
+			if !ok || !known || string(d) != "B+z" {
+				t.Fatal("lost original case")
+			}
+		}
+	}); allocs != 0 {
+		t.Fatalf("allocs = %v", allocs)
+	}
+}

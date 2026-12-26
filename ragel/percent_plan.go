@@ -61,6 +61,10 @@ func CompilePercentPlan(o PercentOptions) *PercentPlan {
 // the existing prefix. On failure the partial result must not be used.
 // The buffers must be disjoint or dst must be src[:0].
 func (p *PercentPlan) Decode(dst, src []byte, seen *[4]uint64) ([]byte, bool) {
+	return p.decode(dst, src, seen, nil)
+}
+
+func (p *PercentPlan) decode(dst, src []byte, seen *[4]uint64, kept *bool) ([]byte, bool) {
 	if p == nil {
 		return nil, false
 	}
@@ -82,6 +86,9 @@ func (p *PercentPlan) Decode(dst, src []byte, seen *[4]uint64) ([]byte, bool) {
 		if x >= percentReject {
 			if x != percentKeep || len(out)-n < 3 {
 				return out[:n], false
+			}
+			if kept != nil {
+				*kept = true
 			}
 			out[n], out[n+1], out[n+2] = '%', '0', '0'
 			if seen != nil {
@@ -130,4 +137,65 @@ func (p *PercentPlan) Borrow(sc *Scratch) ([]byte, bool) {
 		}
 	}
 	return sc.NormBytes(), true
+}
+
+// PercentProjection records one immutable, case-preserving layer of one
+// field. It borrows either the completed stream or the caller's storage.
+// Discard it before reusing either buffer, including on a failed decode.
+type PercentProjection struct {
+	plan            *PercentPlan
+	data            []byte
+	mask            [4]uint64
+	ok, kept, valid bool
+}
+
+// Project decodes once for several consumers with different acceptance
+// criteria. sc, if present, must be the completed scan of the entire src.
+// storage must be disjoint from src and have capacity for len(src) bytes.
+func (p *PercentPlan) Project(storage, src []byte, sc *Scratch) PercentProjection {
+	if p == nil || cap(storage) < len(src) {
+		return PercentProjection{}
+	}
+	v := PercentProjection{plan: p}
+	if sc != nil && sc.Stats.BytesTotal == len(src) {
+		if b, ok := p.Borrow(sc); ok {
+			v.data, v.mask, v.ok, v.valid = b, sc.Stats.NormByteMask, true, true
+			return v
+		}
+	}
+	v.data, v.ok = p.decode(storage[:0], src, &v.mask, &v.kept)
+	v.valid = v.ok && (p.options.RequireUTF8 || v.mask[2]|v.mask[3] == 0 || utf8.Valid(v.data))
+	return v
+}
+
+// Read returns a read-only view, its exact mask, acceptance, and whether
+// the result is conclusive. A conclusive rejection can be shared as well.
+// A different spelling or a less restrictive consumer may require a new
+// projection. In particular, preserving %00 must never expose a NUL to
+// a consumer that rejects it.
+func (v *PercentProjection) Read(p *PercentPlan) (data []byte, mask [4]uint64, ok, known bool) {
+	if v == nil || v.plan == nil || p == nil {
+		return
+	}
+	a, b := v.plan.options, p.options
+	if v.plan != p {
+		if a.PlusAsSpace != b.PlusAsSpace || a.EscapedPlusAsSpace != b.EscapedPlusAsSpace ||
+			a.AllowMalformed != b.AllowMalformed || a.Reject != b.Reject || a.RequireUTF8 && !b.RequireUTF8 {
+			return
+		}
+		if a.PreserveEscapedNUL != b.PreserveEscapedNUL {
+			if !a.PreserveEscapedNUL || b.Reject[0]&1 == 0 || a.Reject[0]&(1<<'%'|1<<'0') != 0 {
+				return
+			}
+			if v.kept {
+				known = true
+				return
+			}
+		}
+	}
+	known = true
+	if !v.ok || b.RequireUTF8 && !v.valid {
+		return
+	}
+	return v.data[:len(v.data):len(v.data)], v.mask, true, true
 }
