@@ -102,6 +102,32 @@ static inline RAGEL_FORCEINLINE uint32_t ragel_observe_byte(
 
 #ifdef RAGEL_BLOCK_STATS
 
+#ifdef RAGEL_RAW_NEON
+static RAGEL_NOINLINE int ragel_morph_utf8_common(
+    ragel_c_scan_state *st, uint8x16_t b, uint32_t high_bytes
+) {
+    // Ordinary two- and three-byte leads demand exactly the next
+    // one or two continuation lanes. Restricted second bytes,
+    // four-byte scalars and illegal leads use the original DFA.
+    uint8x16_t rare = vorrq_u8(vceqq_u8(vorrq_u8(b, vdupq_n_u8(1)), vdupq_n_u8(0xc1)),
+                                vcgeq_u8(b, vdupq_n_u8(0xf0)));
+    rare = vorrq_u8(rare, vorrq_u8(vceqq_u8(b, vdupq_n_u8(0xe0)),
+                                    vceqq_u8(b, vdupq_n_u8(0xed))));
+    if (st->utf8_state <= 36 && !vmaxvq_u8(rare)) {
+        uint32_t leads = raw_bits_pair(vcgeq_u8(b, vdupq_n_u8(0xc0)),
+                                       vcgeq_u8(b, vdupq_n_u8(0xe0)));
+        uint32_t starts = leads & UINT16_MAX;
+        uint32_t carry = st->utf8_state == 36 ? 3 : st->utf8_state != 0;
+        uint32_t need = (starts << 1) | ((leads >> 16) << 2) | carry;
+        uint32_t left = need >> 16;
+        st->utf8_state = (uint16_t)need != (high_bytes ^ starts) ? 12 :
+                         (left == 3 ? 36 : left ? 24 : 0);
+        return 1;
+    }
+    return 0;
+}
+#endif
+
 // The previous three bytes precede d in the same bounded scratch array.
 // Ignore their padding at the start of a stream. No load crosses either
 // end of the array, including on the final full vector.
@@ -235,6 +261,9 @@ static inline void ragel_morph_events(
     }
     // An ASCII byte can invalidate a multibyte sequence from the last block.
     if (st->utf8_state != 12 && (high_bytes || st->utf8_state != 0)) {
+#ifdef RAGEL_RAW_NEON
+        if (ragel_morph_utf8_common(st, b, high_bytes)) return;
+#endif
         for (int j = 0; j < width; ++j) {
             st->utf8_state = ragel_utf8_trans[st->utf8_state + ragel_utf8_class[d[j]]];
             if (st->utf8_state == 12) break;
@@ -250,6 +279,25 @@ static inline uint16x8_t ragel_present8(const uint32_t *freq) {
     uint32x4_t a = vcgtq_u32(vld1q_u32(freq), zero);
     uint32x4_t b = vcgtq_u32(vld1q_u32(freq + 4), zero);
     return vuzp1q_u16(vreinterpretq_u16_u32(a), vreinterpretq_u16_u32(b));
+}
+
+// The frequency table is cumulative across native tiles and callbacks.
+// Build the occupancy mask once after all packed increments. The event
+// reducer leaves ascii_start just after the last non-ASCII byte, even
+// for malformed UTF-8. Earlier occupied words are already in the mask.
+static inline void ragel_morph_occupancy(ragel_c_scan_state *st,
+                                          const uint32_t *freq, int32_t start) {
+    int words = st->ascii_start > start ? 4 : 2;
+    for (int w = 0; w < words; w++) {
+        uint64_t bits = 0;
+        for (int j = 0; j < 64; j += 16) {
+            const uint32_t *t = freq + w * 64 + j;
+            uint8x16_t a = vreinterpretq_u8_u16(ragel_present8(t));
+            uint8x16_t b = vreinterpretq_u8_u16(ragel_present8(t + 8));
+            bits |= (uint64_t)raw_bits(vuzp1q_u8(a, b)) << j;
+        }
+        st->raw_byte_mask[w] |= bits;
+    }
 }
 
 static RAGEL_NOINLINE void ragel_morph_packed(ragel_c_scan_state *restrict st,
@@ -317,18 +365,6 @@ static RAGEL_NOINLINE void ragel_morph_packed(ragel_c_scan_state *restrict st,
         }
     }
 
-    // The running histogram also covers bytes seen before this block.
-    // Recover occupancy without another indexed OR for every raw byte.
-    for (int w = 0; w < 4; w++) {
-        uint64_t bits = 0;
-        for (int j = 0; j < 64; j += 16) {
-            const uint32_t *t = freq + w * 64 + j;
-            uint8x16_t a = vreinterpretq_u8_u16(ragel_present8(t));
-            uint8x16_t b = vreinterpretq_u8_u16(ragel_present8(t + 8));
-            bits |= (uint64_t)raw_bits(vuzp1q_u8(a, b)) << j;
-        }
-        st->raw_byte_mask[w] |= bits;
-    }
     // Row zero receives the first byte if there is no predecessor.
     // Every real adjacency except the diagonal is a token switch.
     for (int r = 0; r < 6; r++) {
@@ -354,9 +390,10 @@ static inline void ragel_morph_bins(ragel_c_scan_state *restrict st,
     int pr = st->prev_role;
     int32_t end = pos + n;
 #ifdef RAGEL_RAW_NEON
-    // The fixed unpacking cost is worthwhile for longer spans. The
-    // largest whole NEON block below 1024 bytes is 63 * 16 = 1008.
-    if (n >= 96) {
+    // One vector is cheaper to update directly. From two vectors on,
+    // share packed counters across the entire committed span.
+    if (n >= 2 * RAGEL_RAW_WIDTH) {
+        int32_t start = pos;
         while (n > 0) {
             int size = n < 1024 ? n : 1008;
             ragel_morph_packed(st, freq, roles, lut, d, pos, size, syntax);
@@ -364,6 +401,7 @@ static inline void ragel_morph_bins(ragel_c_scan_state *restrict st,
             pos += size;
             d += size;
         }
+        ragel_morph_occupancy(st, freq, start);
         return;
     }
 #else
@@ -551,8 +589,19 @@ static RAGEL_NOINLINE void ragel_morph_chunk(
 ) {
     unsigned full = n & ~(RAGEL_RAW_WIDTH - 1u);
     if (full) {
-        for (unsigned j = 0; j < full; j += RAGEL_RAW_WIDTH)
-            ragel_morph_events(p, st, d + j, pos + (int32_t)j);
+        // Only the adjacency loads need a padded left boundary.
+        // A callback at offset 1 or 2 still owns its previous bytes.
+        unsigned at = 0;
+        if (pos < 3) {
+            uint8_t first[3 + RAGEL_RAW_WIDTH] = {0};
+            if (pos >= 1) first[2] = d[-1];
+            if (pos >= 2) first[1] = d[-2];
+            memcpy(first + 3, d, RAGEL_RAW_WIDTH);
+            ragel_morph_events(p, st, first + 3, pos);
+            at = RAGEL_RAW_WIDTH;
+        }
+        for (; at < full; at += RAGEL_RAW_WIDTH)
+            ragel_morph_events(p, st, d + at, pos + (int32_t)at);
         if (lut) {
             ragel_morph_bins(st, freq, roles, lut, d, pos, (int32_t)full, syntax);
         } else {

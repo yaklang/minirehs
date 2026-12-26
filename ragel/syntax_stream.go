@@ -1,5 +1,10 @@
 package ragel
 
+import (
+	"math/bits"
+	"unsafe"
+)
+
 // SetSyntax enables optional structural summaries on streaming scans. It
 // does not change the compiled program, lane ordering or lexical results.
 // A zero configuration disables observation. Storage is local to this
@@ -147,6 +152,14 @@ type regionSyntax struct {
 	tokenPlan    func(index int) (SyntaxOptions, TokenReducer)
 	fieldOnly    bool
 	localTokens  bool
+	perSlot      bool
+}
+
+// SetPerSlotSyntax restricts the active syntax/token plan to regions explicitly
+// flagged with SetNextNeedSyntax before Push*. Unflagged regions skip plan
+// callbacks and grammar binding completely.
+func (s *RegionScanner) SetPerSlotSyntax(on bool) {
+	s.syntax.perSlot = on
 }
 
 func (r *regionSyntax) active() bool {
@@ -166,13 +179,18 @@ func (s *RegionScanner) SetSyntax(opts SyntaxOptions, selector func(int) bool) e
 		return err
 	}
 	if o.Languages == 0 {
-		if s.syntax.active() {
-			for _, sc := range s.lanes {
-				if sc != nil {
-					sc.configureSyntax(o, nil)
-				}
+		// A plan can be replaced between batches, including a switch
+		// between unconditional and per-slot selection. Release each
+		// physical lane that still holds an observer or a reducer.
+		for dirty := s.syntaxDirtyMask; dirty != 0; dirty &= dirty - 1 {
+			i := bits.TrailingZeros64(dirty)
+			if i < len(s.lanes) {
+				s.lanes[i].configureSyntax(o, nil)
+			} else {
+				s.arena.lanes[i].configureSyntax(o, nil)
 			}
 		}
+		s.syntaxDirtyMask = 0
 		s.syntax = regionSyntax{}
 		return nil
 	}
@@ -238,39 +256,92 @@ func (s *RegionScanner) SetLocalFieldTokenPlan(plan func(index int) (SyntaxOptio
 }
 
 func (s *RegionScanner) selectSyntax(lanes []*Scratch) error {
+	return s.selectSyntaxItems(lanes, s.ids[:len(lanes)], s.data[:len(lanes)], s.decoding, nil)
+}
+
+func (s *RegionScanner) selectSyntaxItemsArena(lanes []*Scratch, ids []int, data [][]byte, modes []regionMode) error {
+	return s.selectSyntaxItems(lanes, ids, data, 0, modes)
+}
+
+func (s *RegionScanner) selectSyntaxItems(lanes []*Scratch, ids []int, data [][]byte, packedModes regionModes, sliceModes []regionMode) error {
+	perSlot := s.syntax.perSlot
+	if perSlot && s.syntaxDirtyMask == 0 {
+		anyNeed := false
+		if sliceModes != nil {
+			for i := range lanes {
+				if sliceModes[i]&regionNeedSyntax != 0 {
+					anyNeed = true
+					break
+				}
+			}
+		} else {
+			const allNeedBits = (regionModes(regionNeedSyntax) << 0) |
+				(regionModes(regionNeedSyntax) << 8) |
+				(regionModes(regionNeedSyntax) << 16) |
+				(regionModes(regionNeedSyntax) << 24) |
+				(regionModes(regionNeedSyntax) << 32) |
+				(regionModes(regionNeedSyntax) << 40) |
+				(regionModes(regionNeedSyntax) << 48) |
+				(regionModes(regionNeedSyntax) << 56)
+			anyNeed = (packedModes & allNeedBits) != 0
+		}
+		if !anyNeed {
+			return nil
+		}
+	}
 	for i, sc := range lanes {
-		o := s.syntax.opts
+		var o SyntaxOptions
 		var reduce TokenReducer
-		if s.syntax.plan != nil || s.syntax.tokenPlan != nil {
-			if s.syntax.tokenPlan != nil {
-				o, reduce = s.syntax.tokenPlan(s.ids[i])
+		slotNeeds := true
+		if perSlot {
+			if sliceModes != nil {
+				slotNeeds = (sliceModes[i] & regionNeedSyntax) != 0
 			} else {
-				o = s.syntax.plan(s.ids[i])
+				slotNeeds = (packedModes.at(i) & regionNeedSyntax) != 0
 			}
-			var err error
-			o, err = o.limits()
-			if err != nil {
-				return err
+		}
+		if slotNeeds {
+			o = s.syntax.opts
+			if s.syntax.plan != nil || s.syntax.tokenPlan != nil {
+				if s.syntax.tokenPlan != nil {
+					o, reduce = s.syntax.tokenPlan(ids[i])
+				} else {
+					o = s.syntax.plan(ids[i])
+				}
+				var err error
+				o, err = o.limits()
+				if err != nil {
+					return err
+				}
+				if (s.syntax.fieldOnly || o.LocalField) && (o.IncludeBase64 || o.FieldAlternatives != 0) {
+					return errSyntaxLimits
+				}
+			} else if selectRegion := s.syntax.selectRegion; selectRegion != nil && !selectRegion(ids[i]) {
+				o.Languages = 0
 			}
-			if (s.syntax.fieldOnly || o.LocalField) && (o.IncludeBase64 || o.FieldAlternatives != 0) {
-				return errSyntaxLimits
-			}
-		} else if selectRegion := s.syntax.selectRegion; selectRegion != nil && !selectRegion(s.ids[i]) {
-			o.Languages = 0
 		}
 		fieldOnly := s.syntax.fieldOnly || o.LocalField
+		localTok := (s.syntax.localTokens || o.LocalField) && reduce != nil && o.Languages != 0 &&
+			!o.FieldProfile && len(data[i]) <= maxLocalFieldBytes
+		// Input order may differ from scratch order after long-lane placement.
+		bit := uint64(1) << sc.regionLaneIndex
 		if o.Languages == 0 {
-			if sc.rawTrack.grammar == nil || sc.rawTrack.grammar.opts.Languages == 0 {
+			if s.syntaxDirtyMask&bit == 0 {
 				continue
 			}
-		} else if st := sc.rawTrack.grammar; st != nil && st.opts == o && st.fieldOnly == fieldOnly && reduce == nil && st.reduce == nil {
-			continue
+			s.syntaxDirtyMask &^= bit
+		} else {
+			s.syntaxDirtyMask |= bit
+			if st := sc.rawTrack.grammar; st != nil && st.opts == o && st.fieldOnly == fieldOnly &&
+				*(*uintptr)(unsafe.Pointer(&reduce)) == *(*uintptr)(unsafe.Pointer(&st.reduce)) {
+				sc.rawTrack.localTokens = localTok
+				continue
+			}
 		}
 		sc.configurePlan(o, reduce, fieldOnly)
 		// Keep the synchronous lexer for large fields and observers that
 		// need the profile queue. This choice belongs to this input only.
-		sc.rawTrack.localTokens = (s.syntax.localTokens || o.LocalField) && reduce != nil && o.Languages != 0 &&
-			!o.FieldProfile && len(s.data[i]) <= maxLocalFieldBytes
+		sc.rawTrack.localTokens = localTok
 	}
 	return nil
 }

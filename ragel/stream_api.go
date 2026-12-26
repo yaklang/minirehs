@@ -1274,6 +1274,44 @@ type StreamOptions struct {
 	// MinC99Bytes optionally raises the minimum input / arena byte floor required
 	// before crossing CGO into the C99 kernel (0 uses package default).
 	MinC99Bytes int
+	// EnableZeroSignalFast enables Stage-0 C99/Go inline zero-signal pre-scanning
+	// inside RegionScanner / ScanStreamBatch for bounded printable ASCII regions
+	// (raw or single-layer URL-encoded) that produce zero reject flags, zero slots,
+	// zero chains, zero registers, and zero Base64 extractions.
+	// When certified, Scratch.Stats.ZeroSignalCertified is set to true and heavy
+	// dual-track histogram/role/entropy/Sketch12 synthesis is bypassed unless
+	// RegionScanner.MaterializeCurrent is called.
+	EnableZeroSignalFast bool
+	// ZeroSignalRejectFlags adds to the program's disqualifying FlagID bits
+	// for this message. Begin copies this mask. A match requires a full scan.
+	ZeroSignalRejectFlags *[FlagWords]uint64
+}
+
+// Lexical BehaviorWitness bit definitions packed in StreamStats.BehaviorWitness.
+// Bits [0..15] summarize TrackRaw; bits [16..31] summarize TrackDecoded (when HasDecoded && NormLen > 0).
+const (
+	WitnessDotDot          uint32 = 1 << 0  // ".."
+	WitnessSlashPair       uint32 = 1 << 1  // "//", ":/", "/.", "./"
+	WitnessSemiOrBackslash uint32 = 1 << 2  // ";.", ";/", "\\"
+	WitnessSpaceFlag       uint32 = 1 << 3  // " -", "\t-", " /", "\t/", or leading '-' with space/'='
+	WitnessTailExt         uint32 = 1 << 4  // '.' in last 8 trimmed bytes or trailing '.'/' '/'\t'
+	WitnessColonToken      uint32 = 1 << 5  // ':' preceded by [A-Za-z0-9_-]
+	WitnessProtoToken      uint32 = 1 << 6  // "__", "proto", "const", "class", or '['+']'
+	WitnessMagicLead       uint32 = 1 << 7  // eyJ, rO0A, gASV, aced, PK\x03\x04, http, data, phar, +ADw, %2bA, 0x
+	WitnessCallOrMacro     uint32 = 1 << 8  // "${", "$(", "{{", "{%", "<%", "<!", "</", "<alpha", or '('
+	WitnessQuoteOrComment  uint32 = 1 << 9  // '\'', '"', '`', "/*", "--", "&#"
+	WitnessMultiAssign     uint32 = 1 << 10 // '=' with '&', ';', ',', ' ', or multiple non-pad '='
+	WitnessControlOrHigh   uint32 = 1 << 11 // byte < 0x20 or >= 0x7f
+	WitnessB64OrHexRun     uint32 = 1 << 12 // 8..384B pure B64/pct token or >=16B mixed B64 candidate
+	WitnessLeadSlashOrCmd  uint32 = 1 << 13 // leading '/', '\\', '~', or "mv "/"cp "/"dd "/"id "/"sh "/"nc "/"rm "/"ls "/"exec"
+
+	WitnessNormShift = 16
+	WitnessRawAll    = uint32(0xffff)
+)
+
+// WitnessAny expands a raw Witness* mask to test either TrackRaw [0..15] or TrackDecoded [16..31].
+func WitnessAny(mask uint32) uint32 {
+	return mask | (mask << WitnessNormShift)
 }
 
 // StreamStats holds zero-allocation morphology, lexical balance, UTF-8 validity,
@@ -1379,6 +1417,16 @@ type StreamStats struct {
 
 	RawByteMask  [4]uint64
 	NormByteMask [4]uint64
+
+	// ZeroSignalCertified is true when Stage-0 EnableZeroSignalFast certified
+	// zero threat track effects and bypassed full histogram/role/entropy/Sketch12 synthesis.
+	ZeroSignalCertified bool
+	// BehaviorWitness is lazy. Call Scratch.EnsureBehaviorWitness with the
+	// current raw region before reading it. A zero value before that call
+	// does not establish the absence of a witness.
+	// It packs 16 lexical witness bits on TrackRaw in [0..15]
+	// and the same 16 bits on TrackDecoded (when HasDecoded && NormLen > 0) in [16..31].
+	BehaviorWitness uint32
 }
 
 // TrackTrimStats records whitespace-trimmed slice boundaries and interior counts in a single forward pass.
@@ -2180,12 +2228,12 @@ func (sc *Scratch) TrackActiveChainWords(tr TrackKind) [DirtyChainWords]uint64 {
 	return t.dirtyChainMask
 }
 
-func (t *trackRuntime) hasAnyDirtyEffect() bool {
+func (t *trackRuntime) hasDirtyEffectExcept(ignore uint32) bool {
 	if len(t.chainHits) > DirtyChainWords*64 {
 		return true
 	}
 	return (t.dirtyChainMask[0] | t.dirtyChainMask[1] | t.dirtyChainMask[2] | t.dirtyChainMask[3] |
-		uint64(t.dirtyFlagWords) |
+		uint64(t.dirtyFlagWords&^ignore) |
 		t.dirtySlotMask[0] | t.dirtySlotMask[1] |
 		t.dirtyRegMask[0] | t.dirtyRegMask[1]) != 0
 }
@@ -2193,14 +2241,15 @@ func (t *trackRuntime) hasAnyDirtyEffect() bool {
 // ZeroTrackEffects reports in O(1) whether TrackRaw, any active TrackDecoded,
 // and any active TrackBase64 completed with zero chain progressions/hits,
 // zero flags, zero nonzero slots, and zero nonzero registers.
-func (sc *Scratch) ZeroTrackEffects() bool {
-	if sc == nil || sc.rawTrack.hasAnyDirtyEffect() {
+func (sc *Scratch) ZeroTrackEffects() bool { return sc.zeroTrackEffectsExcept(0) }
+func (sc *Scratch) zeroTrackEffectsExcept(ignore uint32) bool {
+	if sc == nil || sc.rawTrack.hasDirtyEffectExcept(ignore) {
 		return false
 	}
-	if sc.Stats.HasDecoded && sc.decTrack.trackRuntime != nil && sc.decTrack.hasAnyDirtyEffect() {
+	if sc.Stats.HasDecoded && sc.decTrack.trackRuntime != nil && sc.decTrack.hasDirtyEffectExcept(ignore) {
 		return false
 	}
-	if sc.Stats.B64Len > 0 && sc.b64Track.trackRuntime != nil && sc.b64Track.hasAnyDirtyEffect() {
+	if sc.Stats.B64Len > 0 && sc.b64Track.trackRuntime != nil && sc.b64Track.hasDirtyEffectExcept(ignore) {
 		return false
 	}
 	return true

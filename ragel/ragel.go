@@ -128,6 +128,8 @@ type Builder struct {
 	gates           []gateSpec
 	machines        []machineSpec
 	numFlags        int
+	factWord        uint32
+	factIndex       uint8
 	flagNames       []string
 	numSlots        int
 	slotNames       []string

@@ -41,21 +41,9 @@ func (b *Builder) asciiDFA(name string, autoStart bool, expr string, maxStates i
 	if len(b.parallelDFAs) >= MaxParallelDFAs {
 		return 0, errors.New("ragel: too many parallel DFAs")
 	}
-	re, err := syntax.Parse(expr, syntax.Perl)
+	p, err := parseASCIIExpression(expr)
 	if err != nil {
 		return 0, err
-	}
-	p, err := syntax.Compile(re.Simplify())
-	if err != nil {
-		return 0, err
-	}
-	if len(p.Inst) > 2048 {
-		return 0, errors.New("ragel: ASCII DFA instruction budget exceeded")
-	}
-	for i := range p.Inst {
-		if p.Inst[i].Op == syntax.InstEmptyWidth {
-			return 0, errors.New("ragel: unsupported zero-width assertion in ASCII DFA")
-		}
 	}
 	states, err := asciiSubsets(p, maxStates, prefix)
 	if err != nil {
@@ -96,7 +84,28 @@ func (mb *MachineBuilder) DefineASCIIPrefixDFA(name string, autoStart bool, expr
 	return mb.b.DefineASCIIPrefixDFA(name, autoStart, expr, maxStates, effects...)
 }
 
+func parseASCIIExpression(expr string) (*syntax.Prog, error) {
+	re, err := syntax.Parse(expr, syntax.Perl)
+	if err != nil {
+		return nil, err
+	}
+	p, err := syntax.Compile(re.Simplify())
+	if err != nil {
+		return nil, err
+	}
+	if len(p.Inst) > 2048 {
+		return nil, errors.New("ragel: ASCII DFA instruction budget exceeded")
+	}
+	for i := range p.Inst {
+		if p.Inst[i].Op == syntax.InstEmptyWidth {
+			return nil, errors.New("ragel: unsupported zero-width assertion in ASCII DFA")
+		}
+	}
+	return p, nil
+}
+
 type asciiSubset struct {
+	output uint64
 	live   []uint32
 	next   [128]DFAState
 	accept bool
@@ -119,6 +128,7 @@ func asciiSubsets(p *syntax.Prog, limit int, prefix bool) ([]*asciiSubset, error
 		clear(seen)
 		clear(key)
 		active = active[:0]
+		var output uint64
 		accept := false
 		for len(pending) != 0 {
 			j := len(pending) - 1
@@ -136,6 +146,7 @@ func asciiSubsets(p *syntax.Prog, limit int, prefix bool) ([]*asciiSubset, error
 				pending = append(pending, op.Out, op.Arg)
 			case syntax.InstFail:
 			case syntax.InstMatch:
+				output |= 1 << op.Arg
 				accept = true
 				key[pc>>3] |= 1 << (pc & 7)
 			case syntax.InstRune, syntax.InstRune1, syntax.InstRuneAny, syntax.InstRuneAnyNotNL:
@@ -156,7 +167,7 @@ func asciiSubsets(p *syntax.Prog, limit int, prefix bool) ([]*asciiSubset, error
 		}
 		id := DFAState(len(states))
 		index[string(key)] = id
-		states = append(states, &asciiSubset{live: append([]uint32(nil), active...), accept: accept})
+		states = append(states, &asciiSubset{live: append([]uint32(nil), active...), accept: accept, output: output})
 		acceptAny = acceptAny || accept
 		return id, nil
 	}

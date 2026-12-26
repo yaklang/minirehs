@@ -1,0 +1,238 @@
+package ragel
+
+import (
+	"bytes"
+	"errors"
+	"math/bits"
+)
+
+// LiteralBit assigns a fact to an ASCII-case-insensitive literal. Multiple
+// literals may set the same bit and a literal may have multiple outputs.
+type LiteralBit struct {
+	Bit  int
+	Text string
+}
+
+// LiteralMask is a read-only projection of the stream compiler's AC machine.
+// It can be shared by lexers. Only the state belongs to the current field.
+type LiteralMask struct {
+	packed                *literalPositions
+	alpha                 [256]uint8
+	rowShift, outputShift uint8
+	trans                 []uint16
+	output                [][2]uint64
+	single                int
+	minLen                int
+	required              [4]uint64
+	needs                 [][4]uint64
+}
+
+// CompileLiteralMask compiles a nonempty set of at most 4096 declarations
+// and 16384 literal bytes into a single matcher. Bits 0..63 are in the
+// first result word and bits 64..127 in the second. Only ASCII letters
+// fold. NUL and non-ASCII bytes are ordinary, distinct symbols.
+func CompileLiteralMask(spec []LiteralBit) (*LiteralMask, error) {
+	if len(spec) == 0 || len(spec) > 4096 {
+		return nil, errors.New("ragel: invalid literal mask declaration count")
+	}
+	left := 16384
+	m := &LiteralMask{single: -1, minLen: left}
+	items := make([]acItem, 0, len(spec))
+	seen := make(map[[4]uint64]bool)
+	for i, lit := range spec {
+		n := len(lit.Text)
+		if n == 0 || n > left || uint(lit.Bit) > 127 {
+			return nil, errors.New("ragel: invalid literal mask bit, empty literal or excessive source length")
+		}
+		left -= n
+		m.minLen = min(m.minLen, n)
+		b := lit.Text[0]
+		if i == 0 {
+			m.single = int(b)
+		}
+		if int(b) != m.single || (b|32) >= 'a' && (b|32) <= 'z' {
+			m.single = -1
+		}
+		key := []byte(lit.Text)
+		var need [4]uint64
+		for _, c := range key {
+			c = asciiLowerLUT[c]
+			need[c>>6] |= uint64(1) << (c & 63)
+		}
+		if i == 0 {
+			m.required = need
+		} else {
+			for j := range need {
+				m.required[j] &= need[j]
+			}
+		}
+		if !seen[need] {
+			m.needs = append(m.needs, need)
+			seen[need] = true
+		}
+		items = append(items, acItem{keyBytes: key, entry: acOutEntry{targetIdx: uint16(lit.Bit)}})
+	}
+	if 16384-left <= 64 && m.single < 0 {
+		m.packed = compileLiteralPositions(spec)
+	}
+	alpha, width, n := acAlphabet(items)
+	nodes := acBuildTrie(items, &alpha, n+1)
+	m.alpha = alpha
+	shift := uint8(bits.Len(uint(width - 1)))
+	width = 1 << shift
+	m.trans = make([]uint16, len(nodes)*width)
+	m.output = make([][2]uint64, len(nodes))
+	acFillRowsWithOutput(nodes, m.trans, width, 0, func(id, node, fail int) bool {
+		out := m.output[fail]
+		for _, o := range nodes[node].outs {
+			out[o.targetIdx>>6] |= uint64(1) << (o.targetIdx & 63)
+		}
+		m.output[id] = out
+		return false // Every state has a (possibly empty) pair of outputs.
+	})
+	// Narrow tables carry their pre-shifted row offset between bytes.
+	// The dependent transition then only needs the alphabet lookup and
+	// an OR. A larger table must carry a state ID instead. Neither
+	// representation steals the high bit for a terminal marker.
+	if len(m.trans) <= 1<<16 {
+		m.outputShift = shift
+		for i, x := range m.trans {
+			m.trans[i] = x << shift
+		}
+	} else {
+		m.rowShift = shift
+	}
+	return m, nil
+}
+
+// Step consumes one byte. Start with zero, carry the returned state across
+// chunks, and reset to zero at each field boundary. The output contains all
+// literals ending at this byte, including suffix and overlapping matches.
+func (m *LiteralMask) Step(state uint16, b byte) (uint16, uint64, uint64) {
+	x := m.trans[int(state)<<m.rowShift|int(m.alpha[b])]
+	v := m.output[x>>m.outputShift]
+	return x, v[0], v[1]
+}
+
+func coversLiteral(have, need *[4]uint64) bool {
+	return (need[0]&^have[0])|(need[1]&^have[1])|(need[2]&^have[2])|(need[3]&^have[3]) == 0
+}
+
+// Possible is a necessary, not sufficient, check on a byte-presence
+// mask from the same view or a superset. A nil mask never rejects.
+func (m *LiteralMask) Possible(mask *[4]uint64) bool {
+	if mask == nil {
+		return true
+	}
+	have := *mask
+	have[1] |= (have[1] & 0x07fffffe) << 32
+	if !coversLiteral(&have, &m.required) {
+		return false
+	}
+	for i := range m.needs {
+		if coversLiteral(&have, &m.needs[i]) {
+			return true
+		}
+	}
+	return false
+}
+
+// Matches returns the union of all outputs on this independent field.
+func (m *LiteralMask) Matches(data []byte) (lo, hi uint64) {
+	if len(data) < m.minLen {
+		return 0, 0
+	}
+	if p := m.packed; p != nil {
+		var state, seen uint64
+		for _, c := range data {
+			state = (state<<1 | p.starts) & p.accept[c]
+			seen |= state
+		}
+		return p.outputs(seen)
+	}
+	var state uint16
+	if m.single >= 0 {
+		// Only the root can skip a span. A suffix may start in the
+		// middle of an earlier match, so follow failure transitions first.
+		for len(data) > 0 {
+			if state == 0 {
+				if len(data) < m.minLen {
+					break
+				}
+				i := bytes.IndexByte(data, byte(m.single))
+				if i < 0 {
+					break
+				}
+				data = data[i:]
+			}
+			var a, b uint64
+			state, a, b = m.Step(state, data[0])
+			lo |= a
+			hi |= b
+			data = data[1:]
+		}
+		return
+	}
+	if m.rowShift == 0 {
+		for _, c := range data {
+			state = m.trans[state|uint16(m.alpha[c])]
+			v := m.output[state>>m.outputShift]
+			lo |= v[0]
+			hi |= v[1]
+		}
+		return
+	}
+	for _, c := range data {
+		var a, b uint64
+		state, a, b = m.Step(state, c)
+		lo |= a
+		hi |= b
+	}
+	return
+}
+
+// MatchesMasked accepts either an exact or ASCII-folded presence mask.
+func (m *LiteralMask) MatchesMasked(data []byte, mask *[4]uint64) (uint64, uint64) {
+	if len(data) < m.minLen || !m.Possible(mask) {
+		return 0, 0
+	}
+	return m.Matches(data)
+}
+
+// literalPositions is the Shift-And form of a small literal set. One bit
+// represents one byte position. Each word's first position is seeded every
+// step, independent of the last position of the preceding word. The public
+// Step cursor continues to use the AC state, including across chunk splits.
+type literalPositions struct {
+	accept       [256]uint64
+	starts, ends uint64
+	result       [64]uint8
+}
+
+func compileLiteralPositions(spec []LiteralBit) *literalPositions {
+	p := new(literalPositions)
+	k := 0
+	for _, word := range spec {
+		p.starts |= uint64(1) << k
+		for i := 0; i < len(word.Text); i++ {
+			c := asciiLowerLUT[word.Text[i]]
+			p.accept[c] |= uint64(1) << k
+			if c >= 'a' && c <= 'z' {
+				p.accept[c-32] |= uint64(1) << k
+			}
+			k++
+		}
+		p.ends |= uint64(1) << (k - 1)
+		p.result[k-1] = uint8(word.Bit)
+	}
+	return p
+}
+
+func (p *literalPositions) outputs(seen uint64) (uint64, uint64) {
+	var out [2]uint64
+	for hit := seen & p.ends; hit != 0; hit &= hit - 1 {
+		i := p.result[bits.TrailingZeros64(hit)]
+		out[i>>6] |= uint64(1) << (i & 63)
+	}
+	return out[0], out[1]
+}

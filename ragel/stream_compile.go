@@ -2068,6 +2068,12 @@ func acBuildTrie(items []acItem, classes *[256]byte, estimate int) []acBuildNode
 // overrides in the parent's inherited row. All states at smaller depths
 // already have their complete output lists, including suffix matches.
 func acFillRows[T uint16 | uint32](nodes []acBuildNode, table []T, width int, emit T) []int {
+	return acFillRowsWithOutput(nodes, table, width, emit, nil)
+}
+
+// A mask-only consumer can merge outputs directly in BFS order. This
+// avoids materializing a list of matching suffixes at every trie node.
+func acFillRowsWithOutput[T uint16 | uint32](nodes []acBuildNode, table []T, width int, emit T, merge func(id, node, failure int) bool) []int {
 	order := make([]int, len(nodes))
 	failure := make([]int, len(nodes))
 	next := 1
@@ -2085,15 +2091,48 @@ func acFillRows[T uint16 | uint32](nodes []acBuildNode, table []T, width int, em
 			c := nodes[v].class
 			f := int(row[c] &^ emit)
 			order[next], failure[next] = v, f
-			nodes[v].outs = append(nodes[v].outs, nodes[order[f]].outs...)
+			var hasOutput bool
+			if merge == nil {
+				nodes[v].outs = append(nodes[v].outs, nodes[order[f]].outs...)
+				hasOutput = len(nodes[v].outs) > 0
+			} else {
+				hasOutput = merge(next, v, f)
+			}
 			row[c] = T(next)
-			if len(nodes[v].outs) > 0 {
+			if hasOutput {
 				row[c] |= emit
 			}
 			next++
 		}
 	}
 	return order
+}
+
+func acAlphabet(items []acItem) (alphaMap [256]uint8, numClasses, totalKeyBytes int) {
+	// Build alphabet compression table folding 'A'..'Z' onto 'a'..'z'
+	var used [256]bool
+
+	for _, it := range items {
+		totalKeyBytes += len(it.keyBytes)
+		for _, b := range it.keyBytes {
+			used[asciiLowerLUT[b]] = true
+		}
+	}
+	numClasses = 1 // 0 reserved for unused/catch-all
+	for b := 0; b < 256; b++ {
+		lb := asciiLowerLUT[b]
+		if lb != byte(b) {
+			continue // folded onto lowercase below
+		}
+		if used[b] {
+			alphaMap[b] = uint8(numClasses)
+			numClasses++
+		}
+	}
+	for b := 'A'; b <= 'Z'; b++ {
+		alphaMap[b] = alphaMap[asciiLowerLUT[b]]
+	}
+	return
 }
 
 func buildACDFA(items []acItem, contiguous bool) acDFA {
@@ -2108,29 +2147,8 @@ func buildACDFA(items []acItem, contiguous bool) acDFA {
 		return dfa
 	}
 
-	// Build alphabet compression table folding 'A'..'Z' onto 'a'..'z'
-	var used [256]bool
-	totalKeyBytes := 0
-	for _, it := range items {
-		totalKeyBytes += len(it.keyBytes)
-		for _, b := range it.keyBytes {
-			used[asciiLowerLUT[b]] = true
-		}
-	}
-	numClasses := 1 // 0 reserved for unused/catch-all
-	for b := 0; b < 256; b++ {
-		lb := asciiLowerLUT[b]
-		if lb != byte(b) {
-			continue // folded onto lowercase below
-		}
-		if used[b] {
-			dfa.alphaMap[b] = uint8(numClasses)
-			numClasses++
-		}
-	}
-	for b := 'A'; b <= 'Z'; b++ {
-		dfa.alphaMap[b] = dfa.alphaMap[asciiLowerLUT[b]]
-	}
+	alpha, numClasses, totalKeyBytes := acAlphabet(items)
+	dfa.alphaMap = alpha
 	// AC rows use the exact alphabet width, including the fallback
 	// column. Both dispatchers use the same packed row layout.
 	dfa.stride = numClasses
@@ -3804,6 +3822,8 @@ func (b *Builder) compileStreaming(opts ...minirehs.Option) (*Program, error) {
 		machines:           machines,
 		maxGlushkov:        maxGlushkov,
 		numFlags:           b.numFlags,
+		factWord:           b.factWord,
+		factIndex:          b.factIndex,
 		numSlots:           b.numSlots,
 		numRegs:            b.numRegs,
 		numPatterns:        numPats,

@@ -2037,6 +2037,7 @@ func (p *Program) TryScanPureASCIIStats(
 	if !ok {
 		return nil, false
 	}
+	fs.Stats.BehaviorWitness = 0
 	*outStats = fs.Stats
 	*outEntropy = fs.Entropy
 	*outFlags = fs.RawFlags
@@ -2110,6 +2111,7 @@ func (p *Program) TryScanHTTPFieldASCIIWithScratch(
 		if !rawOK {
 			return nil, nil, 0, false
 		}
+		fs.Stats.BehaviorWitness = 0
 		var pkBytes uint16
 		if len(keys) > 0 {
 			pkBytes = uint16(n)
@@ -2269,6 +2271,7 @@ func (p *Program) TryScanHTTPFieldASCIIWithScratch(
 		normSa.pushSlice(norm)
 		normSa.finish(&outStats.NormSketch12)
 	}
+	outStats.BehaviorWitness = 0
 	return norm, usedKeys, pkBytes, true
 }
 

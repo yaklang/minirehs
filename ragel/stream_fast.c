@@ -206,12 +206,16 @@ void ragel_c_prog_free(ragel_c_prog *p) {
         free(p->prods[i].trans2);
         free(p->prods[i].eff_table);
         free(p->prods[i].effects);
+        free(p->prods[i].eof_start);
+        free(p->prods[i].eof_end);
     }
     for (int i = 0; i < RAGEL_MAX_PRODS; i++) {
         free(p->s_dfas[i].trans);
         free(p->s_dfas[i].trans2);
         free(p->s_dfas[i].eff_table);
         free(p->s_dfas[i].effects);
+        free(p->s_dfas[i].eof_start);
+        free(p->s_dfas[i].eof_end);
     }
     free(p->ac_class_pair_col);
     free(p->plain_pairs);
@@ -930,7 +934,10 @@ void ragel_c_prog_finalize(ragel_c_prog *p) {
         uint64_t follow = ragel_trim_ws_lut[b] ? UINT64_MAX : 0;
         for (unsigned k = 0; k < 3; ++k) {
             const ragel_c_trie *t = prefixes[k];
-            if (!t->trans) continue;
+            // Match resetCore: an after-break-only strict trie starts
+            // dead on every track. Its first-byte outputs must not keep
+            // unrelated SOI tries alive. CR/LF still restart it normally.
+            if (!t->trans || (t == &p->sol_strict && !t->soi_track_mask)) continue;
             uint32_t first = t->trans[t->alpha_map[b]];
             if (first & 0x80000000u) {
                 follow = UINT64_MAX;
@@ -2951,12 +2958,32 @@ static inline void sketch_byte(ragel_c_sketch *s, uint8_t b) {
     s->cnt++;
 }
 
+#if defined(RAGEL_RAW_NEON) && defined(__aarch64__) && defined(__AARCH64EL__)
+// Keep the 3-gram and 4-gram updates in independent accumulators.
+// Both lanes still contribute exact integer quarters to the same 12 bins.
+static inline void sketch_lane_pair(int32_t *q3, int32_t *q4, uint32_t g4) {
+    uint64_t h = sketch_hash3(g4 >> 8);
+    q3[h % 12] += (h & 32) ? -4 : 4;
+    uint64_t h4 = sketch_hash4(g4);
+    q4[h4 % 12] += (h4 & 64) ? -3 : 3;
+}
+
+static inline RAGEL_FORCEINLINE uint64_t sketch_group4(int32_t q[4][12], uint64_t prev, uint32_t next) {
+    uint64_t g = (prev << 32) | next;
+    sketch_lane_pair(q[0], q[1], (uint32_t)(g >> 24));
+    sketch_lane_pair(q[2], q[3], (uint32_t)(g >> 16));
+    sketch_lane_pair(q[0], q[1], (uint32_t)(g >> 8));
+    sketch_lane_pair(q[2], q[3], (uint32_t)g);
+    return g;
+}
+#else
 static inline void sketch_lane(int32_t *q, uint32_t g4) {
     uint64_t h = sketch_hash3(g4 >> 8);
     q[h % 12] += (h & 32) ? -4 : 4;
     uint64_t h4 = sketch_hash4(g4);
     q[h4 % 12] += (h4 & 64) ? -3 : 3;
 }
+#endif
 
 // A byte contributes at most 7 quarters. Through 2^24 quarters all
 // intermediate sums are exactly representable in float32, even if both
@@ -3316,6 +3343,25 @@ RAGEL_NOINLINE void ragel_sketch_block(ragel_c_sketch *s, const uint8_t *src, un
         int32_t q[4][12] = {{0}};
         uint64_t g = s->g3;
         s->cnt += (int32_t)(len & ~3u);
+#if defined(RAGEL_RAW_NEON) && defined(__aarch64__) && defined(__AARCH64EL__)
+        // ASCII case folding only. vrev32 preserves the rolling key byte order.
+        for (; len >= 16; src += 16, len -= 16) {
+            uint8x16_t vec = vld1q_u8(src);
+            uint8x16_t upper = vcltq_u8(vsubq_u8(vec, vdupq_n_u8('A')), vdupq_n_u8(26));
+            vec = vorrq_u8(vec, vandq_u8(upper, vdupq_n_u8(32)));
+            uint32x4_t groups = vreinterpretq_u32_u8(vrev32q_u8(vec));
+            g = sketch_group4(q, g, vgetq_lane_u32(groups, 0));
+            g = sketch_group4(q, g, vgetq_lane_u32(groups, 1));
+            g = sketch_group4(q, g, vgetq_lane_u32(groups, 2));
+            g = sketch_group4(q, g, vgetq_lane_u32(groups, 3));
+        }
+        for (; len >= 4; src += 4, len -= 4) {
+            uint32_t next = (uint32_t)ragel_lower_lut[src[0]] << 24 |
+                (uint32_t)ragel_lower_lut[src[1]] << 16 |
+                (uint32_t)ragel_lower_lut[src[2]] << 8 | ragel_lower_lut[src[3]];
+            g = sketch_group4(q, g, next);
+        }
+#else
         for (; len >= 4; src += 4, len -= 4) {
             g = (g << 32) | (uint64_t)ragel_lower_lut[src[0]] << 24 |
                 (uint64_t)ragel_lower_lut[src[1]] << 16 |
@@ -3325,6 +3371,7 @@ RAGEL_NOINLINE void ragel_sketch_block(ragel_c_sketch *s, const uint8_t *src, un
             sketch_lane(q[2], (uint32_t)(g >> 8));
             sketch_lane(q[3], (uint32_t)g);
         }
+#endif
         s->g3 = g & 0xffffff;
         for (int j = 0; j < 12; j++)
             s->acc[j] += (float)(q[0][j] + q[1][j] + q[2][j] + q[3][j]) * 0.25f;
@@ -3780,6 +3827,17 @@ static inline void syntax_field_push(ragel_c_track_fixed *tf, uint8_t b, uint32_
     syntax_field_byte(l, b, out);
 }
 
+// Negative proof only. A live subset at the end of a visible
+// decoder span, or at the shortest individual probe limit, must
+// leave the byte unconsumed for ordered starter dispatch.
+static inline int ragel_starter_possible(const ragel_c_prog *p, const uint8_t *d, int32_t n) {
+    unsigned s = p->starter_union[d[0]];
+    int32_t limit = n - 1 < p->starter_depth ? n - 1 : p->starter_depth;
+    for (int32_t j = 1; s >= 2 && j <= limit; ++j)
+        s = p->starter_probe[((p->starter_base + s - 2) << 8) | d[j]];
+    return s != 0;
+}
+
 #ifdef RAGEL_BLOCK_STATS
 static inline int ragel_plain_can_ignore_fork(const uint8_t *data, int32_t i, int32_t dec_limit, uint8_t b) {
     switch (b) {
@@ -4185,17 +4243,6 @@ static inline int ragel_prefix_effect(const ragel_c_prog *p, uint16_t next,
     return 0;
 }
 
-// Negative proof only. A live subset at the end of a visible
-// decoder span, or at the shortest individual probe limit, must
-// leave the byte unconsumed for ordered starter dispatch.
-static inline int ragel_starter_possible(const ragel_c_prog *p, const uint8_t *d, int32_t n) {
-    unsigned s = p->starter_union[d[0]];
-    int32_t limit = n - 1 < p->starter_depth ? n - 1 : p->starter_depth;
-    for (int32_t j = 1; s >= 2 && j <= limit; ++j)
-        s = p->starter_probe[((p->starter_base + s - 2) << 8) | d[j]];
-    return s != 0;
-}
-
 static inline uint16_t ragel_product_pair(const ragel_c_prod *pr, uint16_t state, unsigned col) {
     if (pr->pair_index)
         return pr->trans2[((uint32_t)state << 8) | pr->pair_index[col]];
@@ -4476,6 +4523,25 @@ static RAGEL_NOINLINE int32_t ragel_plain_prefix(
     return i;
 }
 
+// After a fork the raw decoder must also handle continuation bytes.
+// A lone delimiter that cannot start its corresponding substitution
+// is literal on this pass. Keep the lead hint for later layers, whose
+// neighbors can change. Leave all contextual actions in the decoder.
+static inline int ragel_fork_literal(const ragel_c_sd_state *sd,
+                                     const uint8_t *src, int32_t n) {
+    switch (src[0]) {
+        case '0': return n < 8 || (src[1] | 32) != 'x';
+        case '/': return n < 4 || src[1] != '*';
+        case '*': return n < 2 || src[1] != '/';
+        case '$': return n < 5 || src[1] != '{';
+        case '<': return n < 3 || src[2] != '>';
+        case '"':
+        case 0x27: return !sd->s0_strip_shell_empty_q || n < 2 || src[1] != src[0];
+        case '+': return !sd->s0_convert_query_plus;
+        default: return 0;
+    }
+}
+
 // After the first substitution the decoder must consume every ordinary
 // byte too. Advance raw automata for every byte, including both
 // digits already consumed by an ordinary percent escape. Leave the byte
@@ -4548,10 +4614,8 @@ static RAGEL_NOINLINE int32_t ragel_fork_prefix(
         uint8_t lower = (uint8_t)cell;
         int size = 1;
         if (cell >= 256) {
-            if (b == '0' && (data[i + 1] | 32) != 'x') {
-                // A later substitution can still supply an 'x'.
-                // Keep earlier producer hints in this queue.
-                sd->q1_may_decode |= ragel_sd_lead['0'];
+            if (ragel_fork_literal(sd, data + i, st->dec_limit - i)) {
+                sd->q1_may_decode |= ragel_sd_lead[b];
             } else {
                 uint8_t escaped = b == '%' ? ragel_sd_percent_byte(data + i, st->dec_limit - i) : 0;
                 if (escaped) {
@@ -4693,8 +4757,7 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
     // Amortize histogram reductions and exact quarter-unit merges
     // over longer runs without changing any event boundaries.
     enum { chunk_size = 256 };
-    uint8_t committed[3 + chunk_size];
-    uint8_t *sketch_bytes = committed + 3;
+    uint8_t sketch_bytes[chunk_size];
     unsigned buffered = 0;
 #ifdef RAGEL_BLOCK_STATS
     const int block_stats = mode == STREAM_PAYLOAD || mode == STREAM_FULL || mode == STREAM_CONTENT ||
@@ -5109,23 +5172,10 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
             st->has_win_entropy = 1;
             st->next_win_end = st->win_step <= INT32_MAX - wi ? wi + st->win_step : -1;
         }
-        // L1-tiled zero-copy morphology + raw Sketch12 over [commit_start .. i)
-        int32_t m_cur = commit_start;
-        if (m_cur < 3) {
-            unsigned rem_n = (unsigned)(i - m_cur);
-            unsigned head_n = rem_n <= (unsigned)RAGEL_RAW_WIDTH ? rem_n : (unsigned)RAGEL_RAW_WIDTH;
-            for (int j = 1; j <= 3; ++j) {
-                sketch_bytes[-j] = m_cur >= j ? data[m_cur - j] : 0;
-            }
-            memcpy(sketch_bytes, data + m_cur, head_n);
-            ragel_morph_chunk(prog, st, freq256, roles48, triage ? NULL : role_lut,
-                              sketch_bytes, m_cur, head_n, syntax);
-            m_cur += (int32_t)head_n;
-        }
-        if (m_cur < i) {
-            ragel_morph_chunk(prog, st, freq256, roles48, triage ? NULL : role_lut,
-                              data + m_cur, m_cur, (unsigned)(i - m_cur), syntax);
-        }
+        // Keep histogram, role and syntax accumulation on one contiguous
+        // committed span, including the first vector after a restart.
+        ragel_morph_chunk(prog, st, freq256, roles48, triage ? NULL : role_lut,
+                          data + commit_start, commit_start, (unsigned)(i - commit_start), syntax);
         if (b64_deferred && b64_cursor < i && b64_cursor < dec_limit &&
             !(b64_cursor == 0 && i >= dec_limit && ragel_b64_whole(st, dec_limit, b64_fence))) {
             int32_t b64_end = i < dec_limit ? i : dec_limit;
@@ -5224,6 +5274,61 @@ static inline void ragel_init_fused_dec_state(const ragel_c_cgo_scratch *cgo, ra
     }
 }
 
+static void ragel_prescan_zerosig_one(
+    const ragel_c_prog *prog,
+    const uint64_t *reject_flags,
+    uint64_t auto_dfa_mask,
+    uint64_t eof_prod_mask,
+    uint64_t eof_dfa_mask,
+    ragel_c_zerosig_item *it,
+    const uint8_t *data,
+    uint8_t *norm_buf
+);
+
+int ragel_c_prog_set_prod_eof(
+    ragel_c_prog *p,
+    uint8_t is_standalone,
+    uint32_t idx,
+    const uint32_t *eof_start,
+    const uint32_t *eof_end,
+    uint32_t eof_len
+) {
+    if (!p || idx >= RAGEL_MAX_PRODS) return -1;
+    ragel_c_prod *pr = is_standalone ? &p->s_dfas[idx] : &p->prods[idx];
+    free(pr->eof_start);
+    free(pr->eof_end);
+    pr->eof_start = NULL;
+    pr->eof_end = NULL;
+    pr->eof_len = 0;
+    if (eof_len > 0 && eof_start && eof_end) {
+        pr->eof_start = (uint32_t *)ragel_dup_buf(eof_start, (size_t)eof_len * sizeof(uint32_t));
+        pr->eof_end = (uint32_t *)ragel_dup_buf(eof_end, (size_t)eof_len * sizeof(uint32_t));
+        if (!pr->eof_start || !pr->eof_end) return -1;
+        pr->eof_len = eof_len;
+    }
+    return 0;
+}
+
+void ragel_c_prog_set_zerosig_config(
+    ragel_c_prog *p,
+    const uint64_t *reject_flags,
+    uint64_t auto_dfa_mask,
+    uint64_t eof_prod_mask,
+    uint64_t eof_dfa_mask
+) {
+    if (!p) return;
+    p->auto_dfa_mask = auto_dfa_mask;
+    p->eof_prod_mask = eof_prod_mask;
+    p->eof_dfa_mask = eof_dfa_mask;
+    if (reject_flags) {
+        p->has_zerosig_reject = 1;
+        memcpy(p->zerosig_reject_flags, reject_flags, sizeof(p->zerosig_reject_flags));
+    } else {
+        p->has_zerosig_reject = 0;
+        memset(p->zerosig_reject_flags, 0, sizeof(p->zerosig_reject_flags));
+    }
+}
+
 int32_t ragel_scan_raw_fast(
     const ragel_c_prog *restrict prog,
     const uint8_t *restrict role_lut,
@@ -5239,6 +5344,44 @@ int32_t ragel_scan_raw_fast(
     int32_t *restrict dec_ca
 ) {
     ragel_c_scan_state *restrict st = &cgo->st;
+    cgo->zs.certified = 0;
+    cgo->witness_done = 0;
+    if (cgo->try_zerosig) {
+        cgo->try_zerosig = 0;
+        if (!st->track_only && st->pos == 0 && st->n > 0 && st->n <= 4096 &&
+            st->scan_limit == st->n && st->ctx == 0 &&
+            (!st->enable_inline_decode || st->dec_limit >= st->n) &&
+            tf->layout.limit == 0 && (!sf || !sf->content.enabled)) {
+            cgo->zs.len = st->n;
+            cgo->zs.dec_mode = cgo->zerosig_dec_mode;
+            cgo->zs.enable_dec = st->enable_inline_decode;
+            cgo->zs.enable_b64 = st->enable_b64;
+            ragel_prescan_zerosig_one(
+                prog,
+                cgo->use_local_reject ? cgo->local_reject_flags :
+                    (prog->has_zerosig_reject ? prog->zerosig_reject_flags : NULL),
+                prog->auto_dfa_mask,
+                prog->eof_prod_mask,
+                prog->eof_dfa_mask,
+                &cgo->zs,
+                data,
+                norm_buf
+            );
+            if (cgo->zs.certified) {
+                uint32_t dr = cgo->zs.dirty_raw_flags;
+                if (dr) {
+                    for (uint32_t m = dr; m != 0; m &= m - 1) {
+                        unsigned w = (unsigned)__builtin_ctz(m);
+                        tf->flags[w] = cgo->zs.raw_flags[w];
+                        tf->unf_flags[w] = cgo->zs.raw_flags[w];
+                    }
+                    st->dirty_flag_words = dr;
+                }
+                st->pos = st->n;
+                return st->n;
+            }
+        }
+    }
     int32_t end_i;
 #define SCAN(mode) scan_##mode(SCAN_ARGS)
     for (;;) {
@@ -5265,8 +5408,10 @@ int32_t ragel_scan_raw_fast(
             }
             if (st->collect_morph && !tf->layout.limit && !sf->content.enabled && !st->enable_syntax) {
                 if (st->has_role_lut && role_lut && st->enable_sketch12 &&
-                    !st->enable_b64 && !st->enable_inline_decode)
-                    return SCAN(STREAM_CLEAN);
+                    !st->enable_b64 && !st->enable_inline_decode) {
+                    end_i = SCAN(STREAM_CLEAN);
+                    goto maybe_fuse_dec;
+                }
                 if (!st->has_role_lut && st->enable_inline_decode && norm_buf) {
                     end_i = SCAN(STREAM_TRIAGE);
                     goto maybe_fuse_dec;
@@ -5282,7 +5427,7 @@ int32_t ragel_scan_raw_fast(
 maybe_fuse_dec:
         if (!st->track_only && cgo->can_fuse_dec && dec_tf != NULL && dec_tf->lexer.limit == 0 &&
             st->enable_inline_decode && norm_buf != NULL) {
-            if (end_i < st->scan_limit &&
+            if (end_i < st->scan_limit && cgo->sd.has_decoded &&
                 (tf->lexer.limit == 0 || st->lexer_mode == RAGEL_LEXER_LOCAL ||
                  tf->field_lex.profile == RAGEL_FIELD_ALTERNATIVES) &&
                 (cgo->dec_fused || st->dec_track_cursor == 0) &&
@@ -5436,4 +5581,814 @@ int32_t ragel_raw_prefix(const ragel_c_prog *p, const uint8_t *data, int32_t n, 
 #else
     return 0;
 #endif
+}
+
+enum {
+    RAGEL_WITNESS_DOT_DOT           = 1u << 0,
+    RAGEL_WITNESS_SLASH_PAIR        = 1u << 1,
+    RAGEL_WITNESS_SEMI_OR_BACKSLASH = 1u << 2,
+    RAGEL_WITNESS_SPACE_FLAG        = 1u << 3,
+    RAGEL_WITNESS_TAIL_EXT          = 1u << 4,
+    RAGEL_WITNESS_COLON_TOKEN       = 1u << 5,
+    RAGEL_WITNESS_PROTO_TOKEN       = 1u << 6,
+    RAGEL_WITNESS_MAGIC_LEAD        = 1u << 7,
+    RAGEL_WITNESS_CALL_OR_MACRO     = 1u << 8,
+    RAGEL_WITNESS_QUOTE_OR_COMMENT  = 1u << 9,
+    RAGEL_WITNESS_MULTI_ASSIGN      = 1u << 10,
+    RAGEL_WITNESS_CONTROL_OR_HIGH   = 1u << 11,
+    RAGEL_WITNESS_B64_OR_HEX_RUN    = 1u << 12,
+    RAGEL_WITNESS_LEAD_SLASH_OR_CMD = 1u << 13,
+    RAGEL_WITNESS_NORM_SHIFT        = 16,
+    RAGEL_WITNESS_RAW_ALL           = 0xffffu
+};
+
+static inline uint8_t ragel_witness_lower(uint8_t b) {
+    return (b >= 'A' && b <= 'Z') ? (uint8_t)(b | 0x20u) : b;
+}
+
+uint32_t ragel_compute_witness16(const uint8_t *s, int32_t n) {
+    if (n <= 0 || !s) return 0;
+    if (n > 1024) return RAGEL_WITNESS_RAW_ALL;
+
+    uint32_t w = 0;
+    int32_t first_non_ws = -1;
+    int32_t last_non_ws = -1;
+    int32_t last_dot = -1;
+    int32_t eq_count = 0;
+    int32_t non_pad_eq = 0;
+    int has_amp_semi_comma_space = 0;
+    int has_open_sq = 0;
+    int has_close_sq = 0;
+    int pure_enc = (n >= 8 && n <= 384);
+    int32_t b64_run = 0;
+    int b64_upper = 0;
+    int b64_other = 0;
+    int b64_punct = 0;
+    uint64_t roll5 = 0;
+
+    for (int32_t i = 0; i < n; ++i) {
+        uint8_t b = s[i];
+        uint8_t next = (i + 1 < n) ? s[i + 1] : 0;
+        uint8_t prev = (i > 0) ? s[i - 1] : 0;
+
+        if (b < 0x20u || b >= 0x7fu) {
+            w |= RAGEL_WITNESS_CONTROL_OR_HIGH;
+            pure_enc = 0;
+        }
+        if (b != ' ' && b != '\t' && b != '\n' && b != '\r' && b != '\v' && b != '\f') {
+            if (first_non_ws < 0) first_non_ws = i;
+            last_non_ws = i;
+        }
+        uint8_t lb = ragel_witness_lower(b);
+        roll5 = ((roll5 << 8) | (uint64_t)lb) & UINT64_C(0xffffffffff);
+        if (i >= 4 && (roll5 == UINT64_C(0x70726f746f) ||
+                       roll5 == UINT64_C(0x636f6e7374) ||
+                       roll5 == UINT64_C(0x636c617373))) {
+            w |= RAGEL_WITNESS_PROTO_TOKEN;
+        }
+
+        switch (b) {
+            case '.':
+                last_dot = i;
+                if (next == '.') w |= RAGEL_WITNESS_DOT_DOT;
+                else if (next == '/') w |= RAGEL_WITNESS_SLASH_PAIR;
+                break;
+            case '/':
+                if (next == '/' || next == '.') w |= RAGEL_WITNESS_SLASH_PAIR;
+                else if (next == '*') w |= RAGEL_WITNESS_QUOTE_OR_COMMENT;
+                break;
+            case ':':
+                if (next == '/') w |= RAGEL_WITNESS_SLASH_PAIR;
+                if (i > 0 && ((prev >= 'a' && prev <= 'z') || (prev >= 'A' && prev <= 'Z') ||
+                              (prev >= '0' && prev <= '9') || prev == '-' || prev == '_')) {
+                    w |= RAGEL_WITNESS_COLON_TOKEN;
+                }
+                break;
+            case ';':
+                has_amp_semi_comma_space = 1;
+                if (next == '.' || next == '/') w |= RAGEL_WITNESS_SEMI_OR_BACKSLASH;
+                break;
+            case '\\':
+                w |= RAGEL_WITNESS_SEMI_OR_BACKSLASH;
+                break;
+            case ' ':
+            case '\t':
+                if (b == ' ') has_amp_semi_comma_space = 1;
+                if (next == '-' || next == '/') w |= RAGEL_WITNESS_SPACE_FLAG;
+                break;
+            case '_':
+                if (next == '_') w |= RAGEL_WITNESS_PROTO_TOKEN;
+                break;
+            case '[':
+                has_open_sq = 1;
+                break;
+            case ']':
+                has_close_sq = 1;
+                break;
+            case '(':
+                w |= RAGEL_WITNESS_CALL_OR_MACRO;
+                break;
+            case '$':
+                if (next == '{' || next == '(') w |= RAGEL_WITNESS_CALL_OR_MACRO;
+                break;
+            case '{':
+                if (next == '{' || next == '%') w |= RAGEL_WITNESS_CALL_OR_MACRO;
+                break;
+            case '<':
+                if (next == '%' || next == '!' || next == '/' ||
+                    (next >= 'a' && next <= 'z') || (next >= 'A' && next <= 'Z')) {
+                    w |= RAGEL_WITNESS_CALL_OR_MACRO;
+                }
+                break;
+            case '\'':
+            case '"':
+            case '`':
+                w |= RAGEL_WITNESS_QUOTE_OR_COMMENT;
+                break;
+            case '-':
+                if (next == '-') w |= RAGEL_WITNESS_QUOTE_OR_COMMENT;
+                break;
+            case '&':
+                has_amp_semi_comma_space = 1;
+                if (next == '#') w |= RAGEL_WITNESS_QUOTE_OR_COMMENT;
+                break;
+            case ',':
+                has_amp_semi_comma_space = 1;
+                break;
+            case '=':
+                eq_count++;
+                if (i + 2 < n || (i + 1 < n && s[i + 1] != '=')) {
+                    non_pad_eq++;
+                }
+                break;
+            default:
+                break;
+        }
+
+        int is_b64_body = ((b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') ||
+                           (b >= '0' && b <= '9') || b == '+' || b == '/' || b == '-' || b == '_');
+        if (!is_b64_body && b != '=' && b != '%') {
+            pure_enc = 0;
+        }
+        if (is_b64_body || (b == '=' && b64_run > 0)) {
+            b64_run++;
+            if (b >= 'A' && b <= 'Z') b64_upper = 1;
+            else b64_other = 1;
+            if (b == '+' || b == '/' || b == '-' || b == '_' || b == '=') b64_punct = 1;
+            if (b64_run >= 16 && b64_upper && b64_other && (b64_punct || b64_run >= 24)) {
+                w |= RAGEL_WITNESS_B64_OR_HEX_RUN;
+            }
+        } else {
+            b64_run = 0;
+            b64_upper = 0;
+            b64_other = 0;
+            b64_punct = 0;
+        }
+    }
+
+    if (has_open_sq && has_close_sq) w |= RAGEL_WITNESS_PROTO_TOKEN;
+    if (eq_count > 0 && (has_amp_semi_comma_space || non_pad_eq >= 2 || (eq_count >= 2 && non_pad_eq >= 1))) {
+        w |= RAGEL_WITNESS_MULTI_ASSIGN;
+    }
+    if (pure_enc) w |= RAGEL_WITNESS_B64_OR_HEX_RUN;
+    if (s[n - 1] == '.' || s[n - 1] == ' ' || s[n - 1] == '\t' ||
+        (last_dot >= 0 && last_non_ws >= last_dot && last_non_ws - last_dot <= 8)) {
+        w |= RAGEL_WITNESS_TAIL_EXT;
+    }
+    if (s[0] == '-' && (has_amp_semi_comma_space || eq_count > 0 || (n > 1 && (s[1] == ' ' || s[1] == '\t')))) {
+        w |= RAGEL_WITNESS_SPACE_FLAG;
+    }
+    if (s[0] == '/' || s[0] == '\\' || s[0] == '~') {
+        w |= RAGEL_WITNESS_LEAD_SLASH_OR_CMD;
+    }
+    if (n >= 3 && (s[2] == ' ' || s[2] == '\t')) {
+        uint8_t c0 = ragel_witness_lower(s[0]);
+        uint8_t c1 = ragel_witness_lower(s[1]);
+        if ((c0 == 'm' && c1 == 'v') || (c0 == 'c' && c1 == 'p') || (c0 == 'd' && c1 == 'd') ||
+            (c0 == 'i' && c1 == 'd') || (c0 == 's' && c1 == 'h') || (c0 == 'n' && c1 == 'c') ||
+            (c0 == 'r' && c1 == 'm') || (c0 == 'l' && c1 == 's')) {
+            w |= RAGEL_WITNESS_LEAD_SLASH_OR_CMD;
+        }
+    }
+    if (n >= 4 && ragel_witness_lower(s[0]) == 'e' && ragel_witness_lower(s[1]) == 'x' &&
+        ragel_witness_lower(s[2]) == 'e' && ragel_witness_lower(s[3]) == 'c') {
+        w |= RAGEL_WITNESS_LEAD_SLASH_OR_CMD;
+    }
+    if (n >= 2 && s[0] == '0' && ragel_witness_lower(s[1]) == 'x') w |= RAGEL_WITNESS_MAGIC_LEAD;
+    if (n >= 2 && s[0] == '+' && (s[1] == 'A' || s[1] == 'a')) w |= RAGEL_WITNESS_MAGIC_LEAD;
+    if (n >= 3 && ragel_witness_lower(s[0]) == 'e' && ragel_witness_lower(s[1]) == 'y' && ragel_witness_lower(s[2]) == 'j') {
+        w |= RAGEL_WITNESS_MAGIC_LEAD;
+    }
+    if (n >= 3 && s[0] == '%' && s[1] == '2' && ragel_witness_lower(s[2]) == 'b') {
+        w |= RAGEL_WITNESS_MAGIC_LEAD;
+    }
+    if (n >= 4) {
+        uint32_t p4 = ((uint32_t)ragel_witness_lower(s[0]) << 24) |
+                      ((uint32_t)ragel_witness_lower(s[1]) << 16) |
+                      ((uint32_t)ragel_witness_lower(s[2]) << 8)  |
+                      (uint32_t)ragel_witness_lower(s[3]);
+        if (p4 == 0x726f3061u || p4 == 0x67617376u || p4 == 0x61636564u ||
+            p4 == 0x68747470u || p4 == 0x64617461u || p4 == 0x70686172u ||
+            (s[0] == 'P' && s[1] == 'K' && s[2] == 3 && s[3] == 4)) {
+            w |= RAGEL_WITNESS_MAGIC_LEAD;
+        }
+    }
+    return w;
+}
+
+static int ragel_verify_clean_ascii_track(
+    const ragel_c_prog *prog,
+    const uint8_t *buf,
+    int32_t n,
+    uint8_t track_mask,
+    const uint64_t *reject_flags,
+    uint64_t auto_dfa_mask,
+    uint64_t eof_prod_mask,
+    uint64_t eof_dfa_mask,
+    uint64_t *out_flags,
+    uint32_t *out_dirty_flags
+) {
+    if (!prog || prog->ac_use32 || !prog->ac_trans16 || prog->has_on_any_byte) return 0;
+
+    uint16_t raw_soi = (prog->raw_soi.enabled && (prog->raw_soi.track_mask & track_mask) && prog->raw_soi.trans)
+        ? 0u : RAGEL_DEAD_DFA_STATE;
+    uint16_t trim_soi = (prog->trim_soi.enabled && (prog->trim_soi.track_mask & track_mask) && prog->trim_soi.trans)
+        ? 0u : RAGEL_DEAD_DFA_STATE;
+    uint8_t in_lead_trim = (trim_soi != RAGEL_DEAD_DFA_STATE) ? 1u : 0u;
+    uint16_t sol_strict = (prog->sol_strict.enabled && (prog->sol_strict.soi_track_mask & track_mask) && prog->sol_strict.trans)
+        ? 0u : RAGEL_DEAD_DFA_STATE;
+    uint16_t sol_indent = (prog->sol_indent.enabled && (prog->sol_indent.track_mask & track_mask) && prog->sol_indent.trans)
+        ? 0u : RAGEL_DEAD_DFA_STATE;
+    uint8_t in_line_indent = (sol_indent != RAGEL_DEAD_DFA_STATE) ? 1u : 0u;
+
+    uint64_t active_prod = (prog->num_prods == 64) ? UINT64_MAX :
+                           (prog->num_prods > 0 ? ((UINT64_C(1) << prog->num_prods) - 1u) : 0u);
+    uint16_t prod_states[RAGEL_MAX_PRODS];
+    for (uint8_t pi = 0; pi < prog->num_prods; ++pi) prod_states[pi] = 0;
+
+    uint64_t active_dfa = auto_dfa_mask;
+    if (active_dfa & ~prog->pure_dfa_mask) return 0;
+    uint16_t dfa_states[RAGEL_MAX_PRODS];
+    for (uint64_t m = active_dfa; m != 0; m &= m - 1) {
+        dfa_states[__builtin_ctzll(m)] = 0;
+    }
+
+    int32_t ac_state = 0;
+    const uint16_t *ac_t16 = prog->ac_trans16;
+    const uint32_t ac_stride = prog->ac_stride;
+    const uint16_t *ac_plan = prog->ac_plan;
+    const uint32_t *props = prog->byte_props;
+
+    uint32_t dirty_flags = 0;
+    uint64_t flags_buf[RAGEL_MAX_FLAGS >> 6];
+    memset(flags_buf, 0, sizeof(flags_buf));
+    int32_t zero_regs[RAGEL_MAX_REGS];
+    memset(zero_regs, 0, sizeof(zero_regs));
+    ragel_c_scan_state dummy_st;
+    memset(&dummy_st, 0, sizeof(dummy_st));
+    dummy_st.track_kind = (track_mask == 2u) ? 1u : 0u;
+    ragel_c_runner runners[8];
+    uint8_t num_runners = 0;
+    ragel_c_starter_evt starter_evts[RAGEL_MAX_STARTER_EVENTS];
+    ragel_runner_step_res rres;
+
+    for (int32_t i = 0; i < n; ++i) {
+        uint8_t b = buf[i];
+        uint32_t info = props[b];
+
+        if (RAGEL_UNLIKELY((uint16_t)(raw_soi & trim_soi & sol_strict & sol_indent) != RAGEL_DEAD_DFA_STATE)) {
+            if (raw_soi != RAGEL_DEAD_DFA_STATE) {
+                uint32_t v = prog->raw_soi.trans[((uint32_t)raw_soi << prog->raw_soi.alpha_shift) | prog->raw_soi.alpha_map[b]];
+                if (v & 0x80000000u) return 0;
+                raw_soi = (uint16_t)v;
+            }
+            if (trim_soi != RAGEL_DEAD_DFA_STATE) {
+                if (in_lead_trim && b == ' ') {
+                    // stays at state 0
+                } else {
+                    in_lead_trim = 0;
+                    uint32_t v = prog->trim_soi.trans[((uint32_t)trim_soi << prog->trim_soi.alpha_shift) | prog->trim_soi.alpha_map[b]];
+                    if (v & 0x80000000u) return 0;
+                    trim_soi = (uint16_t)v;
+                }
+            }
+            if (sol_strict != RAGEL_DEAD_DFA_STATE) {
+                uint32_t v = prog->sol_strict.trans[((uint32_t)sol_strict << prog->sol_strict.alpha_shift) | prog->sol_strict.alpha_map[b]];
+                if (v & 0x80000000u) return 0;
+                sol_strict = (uint16_t)v;
+            }
+            if (sol_indent != RAGEL_DEAD_DFA_STATE) {
+                if (in_line_indent && b == ' ') {
+                    // stays at state 0
+                } else {
+                    in_line_indent = 0;
+                    uint32_t v = prog->sol_indent.trans[((uint32_t)sol_indent << prog->sol_indent.alpha_shift) | prog->sol_indent.alpha_map[b]];
+                    if (v & 0x80000000u) return 0;
+                    sol_indent = (uint16_t)v;
+                }
+            }
+        }
+
+        int starter_hit = 0;
+        if (RAGEL_UNLIKELY(i == 0 && prog->soi_starters[b])) {
+            starter_hit = 1;
+        } else if (RAGEL_LIKELY(i + 1 < n)) {
+            if (RAGEL_UNLIKELY((info & prog->starter_second[buf[i + 1]]) != 0)) {
+                starter_hit = ragel_starter_possible(prog, buf + i, n - i);
+            }
+        } else {
+            starter_hit = (int)((prog->starter_accept1_mask[b >> 6] >> (b & 63)) & 1u);
+        }
+
+        uint8_t starter_evt_cnt = 0;
+        if (RAGEL_UNLIKELY(starter_hit)) {
+            if (ragel_starters_precheck(prog, buf, i, n, b, starter_evts, &starter_evt_cnt)) return 0;
+            if (num_runners + starter_evt_cnt > 8) return 0;
+            for (uint8_t ei = 0; ei < starter_evt_cnt; ++ei) {
+                if (starter_evts[ei].is_accept) return 0;
+            }
+        }
+
+        uint16_t nxt = ac_t16[((uint32_t)ac_state * ac_stride) + (uint8_t)(info >> BYTE_AC_SHIFT)];
+        int32_t next_ac = (int32_t)(nxt & 0x7fffu);
+        int ac_has_out = (nxt >= 0x8000u);
+
+        if (RAGEL_UNLIKELY(num_runners != 0)) {
+            if (ragel_advance_runners(prog, buf, i, n, b, runners, num_runners, &rres)) return 0;
+            if (rres.acc_count != 0) return 0;
+            num_runners = rres.next_count;
+        }
+
+        if (RAGEL_UNLIKELY(starter_evt_cnt != 0)) {
+            for (uint8_t ei = 0; ei < starter_evt_cnt; ++ei) {
+                const ragel_c_starter_evt *ev = &starter_evts[ei];
+                ragel_spawn_runner(runners, &num_runners, ev->g_idx, ev->nword, i, ev->init);
+            }
+        }
+
+        ac_state = next_ac;
+        if (RAGEL_UNLIKELY(ac_has_out)) {
+            if (!ac_plan) return 0;
+            uint16_t plan = ac_plan[next_ac];
+            if (plan & AC_DIRECT_FLAG) {
+                if ((unsigned)(i + 1) >= ((plan & ~AC_DIRECT_FLAG) >> AC_FLAG_BITS)) {
+                    unsigned flag = plan & AC_FLAG_MASK;
+                    unsigned w = flag >> 6;
+                    uint64_t bit = UINT64_C(1) << (flag & 63u);
+                    if (reject_flags && (reject_flags[w] & bit)) return 0;
+                    flags_buf[w] |= bit;
+                    out_flags[w] = flags_buf[w];
+                    dirty_flags |= 1u << w;
+                }
+            } else if ((plan & AC_PREFIX_RANGE) && i + 1 < n &&
+                       (unsigned)buf[i + 1] - ((plan & ~AC_PREFIX_RANGE) >> AC_RANGE_BITS) > (plan & AC_RANGE_MASK)) {
+                // Single-word AC Glushkov runner dies immediately on next byte.
+            } else if (prog->ac_out_start && prog->ac_out_end && prog->ac_out_flat) {
+                uint32_t os = prog->ac_out_start[next_ac];
+                uint32_t oe = prog->ac_out_end[next_ac];
+                for (uint32_t oi = os; oi < oe; ++oi) {
+                    const ragel_c_ac_out *ent = &prog->ac_out_flat[oi];
+                    int32_t m_from = i + 1 - (int32_t)ent->lit_len;
+                    if (m_from < 0) continue;
+                    if (ent->case_exact && memcmp(buf + m_from, prog->raw_bytes_pool + ent->raw_off, ent->lit_len) != 0) {
+                        continue;
+                    }
+                    if (ent->kind == RAGEL_AC_PURE_LEAF || ent->kind == RAGEL_AC_YIELD) {
+                        if (ent->kind == RAGEL_AC_YIELD && ent->bind_start >= ent->bind_end) return 0;
+                        for (uint32_t bi = ent->bind_start; bi < ent->bind_end; ++bi) {
+                            const ragel_c_pure_bind *pb = &prog->pure_binds[bi];
+                            if (pb->guard_start < pb->guard_end &&
+                                !ragel_eval_c_guards(prog, &dummy_st, pb->guard_start, pb->guard_end,
+                                                     buf, n, flags_buf, zero_regs, NULL, 0, 0, 0, m_from, i + 1)) {
+                                continue;
+                            }
+                            if (pb->has_action || pb->capture_end || pb->restart_dfa || pb->mutates_fence ||
+                                pb->g_op || pb->primary_cat || pb->slot_start != pb->slot_end ||
+                                pb->ent_start != pb->ent_end || pb->adv_start != pb->adv_end) {
+                                return 0;
+                            }
+                            for (uint32_t fi = pb->flag_start; fi < pb->flag_end; ++fi) {
+                                unsigned flag = prog->flag_pool[fi];
+                                unsigned w = flag >> 6;
+                                uint64_t bit = UINT64_C(1) << (flag & 63u);
+                                if (reject_flags && (reject_flags[w] & bit)) return 0;
+                                flags_buf[w] |= bit;
+                                out_flags[w] = flags_buf[w];
+                                dirty_flags |= 1u << w;
+                            }
+                        }
+                    } else if (ent->kind == RAGEL_AC_TRIM_SUFFIX) {
+                        if (i + 1 < n && buf[i + 1] != ' ') continue;
+                        return 0;
+                    } else if (ent->kind == RAGEL_AC_GLUSHKOV) {
+                        if (ent->has_pre_class) {
+                            int pw = ragel_prefix_width(prog, ent, buf, m_from);
+                            if (!pw) continue;
+                            m_from -= pw;
+                        }
+                        if (ent->lead_zw) {
+                            uint8_t m_zw = ragel_compute_zw_flags(buf, n, m_from);
+                            if ((m_zw & ent->lead_zw) != ent->lead_zw) continue;
+                        }
+                        if (ent->instant_accept || ent->has_cond_accept) return 0;
+                        if (ent->can_continue) {
+                            if (num_runners >= 8 || !prog->glushkovs || ent->g_idx >= prog->glushkovs_len ||
+                                !prog->glushkovs[ent->g_idx].pure_ok) {
+                                return 0;
+                            }
+                            ragel_spawn_runner(runners, &num_runners, ent->g_idx, ent->nword, m_from,
+                                               prog->init_words_pool + ent->init_words_off);
+                        }
+                    } else {
+                        return 0;
+                    }
+                }
+            } else {
+                return 0;
+            }
+        }
+
+        if (RAGEL_LIKELY(active_prod != 0)) {
+            if (prog->num_prods == 2 && active_prod == 3u) {
+                const ragel_c_prod *p0 = &prog->prods[0];
+                const ragel_c_prod *p1 = &prog->prods[1];
+                uint32_t v0 = p0->trans[((uint32_t)prod_states[0] << p0->alpha_shift) | p0->alpha_map[b]];
+                uint32_t v1 = p1->trans[((uint32_t)prod_states[1] << p1->alpha_shift) | p1->alpha_map[b]];
+                if (RAGEL_LIKELY(((v0 | v1) & 0x80000000u) == 0)) {
+                    prod_states[0] = (uint16_t)v0;
+                    prod_states[1] = (uint16_t)v1;
+                    if (prod_states[0] == p0->dead_state) active_prod &= ~UINT64_C(1);
+                    if (prod_states[1] == p1->dead_state) active_prod &= ~UINT64_C(2);
+                } else {
+                    const ragel_c_prod *ps2[2] = {p0, p1};
+                    uint32_t vs2[2] = {v0, v1};
+                    for (unsigned pi = 0; pi < 2; ++pi) {
+                        uint32_t v = vs2[pi];
+                        const ragel_c_prod *pr = ps2[pi];
+                        if (v & 0x80000000u) {
+                            uint32_t ei = v & 0x7fffffffu;
+                            if (!pr->eff_table || ei >= pr->eff_table_len) return 0;
+                            const ragel_c_dfa_trans_eff *ed = &pr->eff_table[ei];
+                            for (uint32_t k = ed->eff_start; k < ed->eff_end; ++k) {
+                                const ragel_c_dfa_eff *ef = &pr->effects[k];
+                                if (ef->op == RAGEL_DFA_EFF_NONE) continue;
+                                if (ef->op != RAGEL_DFA_EFF_SET_FLAG || ef->id >= RAGEL_MAX_FLAGS) return 0;
+                                unsigned w = ef->id >> 6;
+                                uint64_t bit = UINT64_C(1) << (ef->id & 63u);
+                                if (reject_flags && (reject_flags[w] & bit)) return 0;
+                                flags_buf[w] |= bit;
+                                out_flags[w] = flags_buf[w];
+                                dirty_flags |= 1u << w;
+                            }
+                            prod_states[pi] = ed->next_state;
+                        } else {
+                            prod_states[pi] = (uint16_t)v;
+                        }
+                        if (prod_states[pi] == pr->dead_state) active_prod &= ~(UINT64_C(1) << pi);
+                    }
+                }
+            } else {
+                for (uint64_t pm = active_prod; pm != 0; pm &= pm - 1) {
+                    unsigned pi = (unsigned)__builtin_ctzll(pm);
+                    const ragel_c_prod *pr = &prog->prods[pi];
+                    uint32_t v = pr->trans[((uint32_t)prod_states[pi] << pr->alpha_shift) | pr->alpha_map[b]];
+                    if (RAGEL_UNLIKELY(v & 0x80000000u)) {
+                        uint32_t ei = v & 0x7fffffffu;
+                        if (!pr->eff_table || ei >= pr->eff_table_len) return 0;
+                        const ragel_c_dfa_trans_eff *ed = &pr->eff_table[ei];
+                        for (uint32_t k = ed->eff_start; k < ed->eff_end; ++k) {
+                            const ragel_c_dfa_eff *ef = &pr->effects[k];
+                            if (ef->op == RAGEL_DFA_EFF_NONE) continue;
+                            if (ef->op != RAGEL_DFA_EFF_SET_FLAG || ef->id >= RAGEL_MAX_FLAGS) return 0;
+                            unsigned w = ef->id >> 6;
+                            uint64_t bit = UINT64_C(1) << (ef->id & 63u);
+                            if (reject_flags && (reject_flags[w] & bit)) return 0;
+                            flags_buf[w] |= bit;
+                            out_flags[w] = flags_buf[w];
+                            dirty_flags |= 1u << w;
+                        }
+                        prod_states[pi] = ed->next_state;
+                    } else {
+                        prod_states[pi] = (uint16_t)v;
+                    }
+                    if (prod_states[pi] == pr->dead_state) active_prod &= ~(UINT64_C(1) << pi);
+                }
+            }
+        }
+
+        if (RAGEL_UNLIKELY(active_dfa != 0)) {
+            for (uint64_t dm = active_dfa; dm != 0; dm &= dm - 1) {
+                unsigned di = (unsigned)__builtin_ctzll(dm);
+                const ragel_c_prod *sd = &prog->s_dfas[di];
+                uint32_t v = sd->trans[((uint32_t)dfa_states[di] << sd->alpha_shift) | sd->alpha_map[b]];
+                if (RAGEL_UNLIKELY(v & 0x80000000u)) {
+                    uint32_t ei = v & 0x7fffffffu;
+                    if (!sd->eff_table || ei >= sd->eff_table_len) return 0;
+                    const ragel_c_dfa_trans_eff *ed = &sd->eff_table[ei];
+                    for (uint32_t k = ed->eff_start; k < ed->eff_end; ++k) {
+                        const ragel_c_dfa_eff *ef = &sd->effects[k];
+                        if (ef->op == RAGEL_DFA_EFF_NONE) continue;
+                        if (ef->op != RAGEL_DFA_EFF_SET_FLAG || ef->id >= RAGEL_MAX_FLAGS) return 0;
+                        unsigned w = ef->id >> 6;
+                        uint64_t bit = UINT64_C(1) << (ef->id & 63u);
+                        if (reject_flags && (reject_flags[w] & bit)) return 0;
+                        flags_buf[w] |= bit;
+                        out_flags[w] = flags_buf[w];
+                        dirty_flags |= 1u << w;
+                    }
+                    dfa_states[di] = ed->next_state;
+                } else {
+                    dfa_states[di] = (uint16_t)v;
+                }
+                if (dfa_states[di] == RAGEL_DEAD_DFA_STATE) active_dfa &= ~(UINT64_C(1) << di);
+            }
+        }
+    }
+
+    for (uint64_t pm = active_prod & eof_prod_mask; pm != 0; pm &= pm - 1) {
+        unsigned pi = (unsigned)__builtin_ctzll(pm);
+        const ragel_c_prod *pr = &prog->prods[pi];
+        uint16_t ps = prod_states[pi];
+        if (!pr->eof_start || ps >= pr->eof_len) return 0;
+        uint32_t es = pr->eof_start[ps];
+        uint32_t ee = pr->eof_end[ps];
+        for (uint32_t k = es; k < ee; ++k) {
+            const ragel_c_dfa_eff *ef = &pr->effects[k];
+            if (ef->op == RAGEL_DFA_EFF_NONE) continue;
+            if (ef->op != RAGEL_DFA_EFF_SET_FLAG || ef->id >= RAGEL_MAX_FLAGS) return 0;
+            unsigned w = ef->id >> 6;
+            uint64_t bit = UINT64_C(1) << (ef->id & 63u);
+            if (reject_flags && (reject_flags[w] & bit)) return 0;
+            flags_buf[w] |= bit;
+            out_flags[w] = flags_buf[w];
+            dirty_flags |= 1u << w;
+        }
+    }
+    for (uint64_t dm = active_dfa & eof_dfa_mask; dm != 0; dm &= dm - 1) {
+        unsigned di = (unsigned)__builtin_ctzll(dm);
+        const ragel_c_prod *sd = &prog->s_dfas[di];
+        uint16_t ps = dfa_states[di];
+        if (!sd->eof_start || ps >= sd->eof_len) return 0;
+        uint32_t es = sd->eof_start[ps];
+        uint32_t ee = sd->eof_end[ps];
+        for (uint32_t k = es; k < ee; ++k) {
+            const ragel_c_dfa_eff *ef = &sd->effects[k];
+            if (ef->op == RAGEL_DFA_EFF_NONE) continue;
+            if (ef->op != RAGEL_DFA_EFF_SET_FLAG || ef->id >= RAGEL_MAX_FLAGS) return 0;
+            unsigned w = ef->id >> 6;
+            uint64_t bit = UINT64_C(1) << (ef->id & 63u);
+            if (reject_flags && (reject_flags[w] & bit)) return 0;
+            flags_buf[w] |= bit;
+            out_flags[w] = flags_buf[w];
+            dirty_flags |= 1u << w;
+        }
+    }
+    *out_dirty_flags = dirty_flags;
+    return 1;
+}
+
+static void ragel_prescan_zerosig_one(
+    const ragel_c_prog *prog,
+    const uint64_t *reject_flags,
+    uint64_t auto_dfa_mask,
+    uint64_t eof_prod_mask,
+    uint64_t eof_dfa_mask,
+    ragel_c_zerosig_item *it,
+    const uint8_t *data,
+    uint8_t *norm_buf
+) {
+    it->certified = 0;
+    int32_t n = it->len;
+    if (!data || n <= 0 || n > 4096) return;
+
+    uint64_t m0 = 0, m1 = 0;
+    int32_t digits = 0, uppers = 0, lowers = 0, slashes = 0, spaces = 0;
+    int32_t pct_count = 0, plus_count = 0;
+    int32_t quotes_single = 0, quotes_double = 0;
+    int32_t round_depth = 0, sq_depth = 0, curly_depth = 0, bracket_imb = 0, max_nest = 0;
+    int32_t first_non_ws = -1, last_non_ws = -1;
+    uint8_t first_byte = 0, last_byte = 0;
+    int32_t blanks_seen = 0, blanks_commit = 0;
+    int32_t b64_run = 0;
+    int b64_upper = 0, b64_other = 0, b64_punct = 0;
+
+    for (int32_t i = 0; i < n; ++i) {
+        uint8_t b = data[i];
+        if (b < 0x20u || b >= 0x7fu || b == '\\' || b == '`') return;
+        if (b == '~' && i + 2 < n && data[i + 1] == '~' && data[i + 2] == '~') return;
+
+        if (it->enable_dec) {
+            if (b == '%') {
+                if (i + 2 >= n) return;
+                int hi = sd_unhex(data[i + 1]);
+                int lo = sd_unhex(data[i + 2]);
+                if (hi < 2 || lo < 0) return;
+                uint8_t dec_b = (uint8_t)((hi << 4) | lo);
+                if (dec_b < 0x20u || dec_b >= 0x7fu || dec_b == '%' || dec_b == '\\' || dec_b == '`') return;
+                pct_count++;
+            } else if (b == '+') {
+                plus_count++;
+            } else if (b == '&' && i + 1 < n && data[i + 1] == '#') {
+                return;
+            } else if (b == '/' && i + 1 < n && data[i + 1] == '*') {
+                return;
+            } else if ((b == '\'' || b == '"') && i + 1 < n && data[i + 1] == b) {
+                return;
+            } else if (b == '0' && i + 7 < n && (data[i + 1] | 0x20u) == 'x') {
+                return;
+            }
+        }
+
+        if (it->enable_b64) {
+            if (b == 'e' && i + 2 < n && data[i + 1] == 'y' && data[i + 2] == 'J') return;
+            int is_b64_body = ragel_b64_body_lut[b] != 0;
+            if (is_b64_body || (b == '=' && b64_run > 0)) {
+                b64_run++;
+                if (b >= 'A' && b <= 'Z') b64_upper = 1;
+                else b64_other = 1;
+                if (b == '+' || b == '/' || b == '-' || b == '_' || b == '=') b64_punct = 1;
+                if (b64_run >= 16 && b64_upper && b64_other && (b64_punct || b64_run >= 24)) return;
+            } else {
+                b64_run = 0;
+                b64_upper = 0;
+                b64_other = 0;
+                b64_punct = 0;
+            }
+        }
+
+        if (b < 64u) m0 |= UINT64_C(1) << b;
+        else m1 |= UINT64_C(1) << (b - 64u);
+
+        if (b == ' ') {
+            spaces++;
+            if (first_non_ws >= 0) blanks_seen++;
+        } else {
+            if (first_non_ws < 0) {
+                first_non_ws = i;
+                first_byte = b;
+            }
+            last_non_ws = i;
+            last_byte = b;
+            blanks_commit = blanks_seen;
+
+            if (b >= '0' && b <= '9') digits++;
+            else if (b >= 'A' && b <= 'Z') uppers++;
+            else if (b >= 'a' && b <= 'z') lowers++;
+            else {
+                switch (b) {
+                    case '/': slashes++; break;
+                    case '\'': quotes_single++; break;
+                    case '"': quotes_double++; break;
+                    case '(':
+                        round_depth++;
+                        if (round_depth > max_nest) max_nest = round_depth;
+                        break;
+                    case ')':
+                        if (round_depth > 0) round_depth--;
+                        else bracket_imb++;
+                        break;
+                    case '[':
+                        sq_depth++;
+                        if (sq_depth > max_nest) max_nest = sq_depth;
+                        break;
+                    case ']':
+                        if (sq_depth > 0) sq_depth--;
+                        else bracket_imb++;
+                        break;
+                    case '{':
+                        curly_depth++;
+                        if (curly_depth > max_nest) max_nest = curly_depth;
+                        break;
+                    case '}':
+                        if (curly_depth > 0) curly_depth--;
+                        else bracket_imb++;
+                        break;
+                    default:
+                        break;
+                }
+            }
+        }
+    }
+
+    uint32_t dirty_raw = 0;
+    if (!ragel_verify_clean_ascii_track(prog, data, n, 1u, reject_flags, auto_dfa_mask,
+                                        eof_prod_mask, eof_dfa_mask, it->raw_flags, &dirty_raw)) {
+        return;
+    }
+
+    uint8_t has_decoded = 0;
+    uint8_t query_plus = 0;
+    uint8_t url_upper = 0;
+    int32_t norm_len = 0;
+    uint64_t norm_m0 = 0, norm_m1 = 0;
+    int32_t norm_digits = 0, norm_alphas = 0, norm_slashes = 0, norm_spaces = 0;
+    int32_t nt_first = -1, nt_last = -1, nt_blanks_seen = 0, nt_blanks_commit = 0;
+    uint8_t nt_first_b = 0, nt_last_b = 0;
+    uint32_t dirty_dec = 0;
+
+    if (it->enable_dec && pct_count > 0) {
+        if (!norm_buf) return;
+        int convert_plus = (it->dec_mode == 0 && spaces == 0 && plus_count > 0);
+        for (int32_t i = 0; i < n;) {
+            uint8_t b = data[i];
+            uint8_t out_b;
+            if (b == '%') {
+                int hi = sd_unhex(data[i + 1]);
+                int lo = sd_unhex(data[i + 2]);
+                uint8_t dec_b = (uint8_t)((hi << 4) | lo);
+                if (dec_b >= 'A' && dec_b <= 'Z') {
+                    url_upper = 1;
+                    out_b = (uint8_t)(dec_b | 0x20u);
+                } else {
+                    out_b = dec_b;
+                }
+                i += 3;
+            } else {
+                if (b >= 'A' && b <= 'Z') {
+                    url_upper = 1;
+                    out_b = (uint8_t)(b | 0x20u);
+                } else if (convert_plus && b == '+') {
+                    query_plus = 1;
+                    out_b = ' ';
+                } else {
+                    out_b = b;
+                }
+                i++;
+            }
+            if (norm_len > 0) {
+                uint8_t prev = norm_buf[norm_len - 1];
+                if ((prev == '&' && out_b == '#') || (prev == '/' && out_b == '*') ||
+                    ((prev == '\'' || prev == '"') && out_b == prev) ||
+                    (prev == '~' && out_b == '~')) {
+                    return;
+                }
+            }
+            norm_buf[norm_len++] = out_b;
+            if (out_b < 64u) norm_m0 |= UINT64_C(1) << out_b;
+            else norm_m1 |= UINT64_C(1) << (out_b - 64u);
+
+            if (out_b == ' ') {
+                norm_spaces++;
+                if (nt_first >= 0) nt_blanks_seen++;
+            } else {
+                if (nt_first < 0) {
+                    nt_first = norm_len - 1;
+                    nt_first_b = out_b;
+                }
+                nt_last = norm_len - 1;
+                nt_last_b = out_b;
+                nt_blanks_commit = nt_blanks_seen;
+                if (out_b >= '0' && out_b <= '9') norm_digits++;
+                else if (out_b >= 'a' && out_b <= 'z') norm_alphas++;
+                else if (out_b == '/') norm_slashes++;
+            }
+        }
+        if ((norm_m0 & (UINT64_C(1) << '0')) && (norm_m1 & (UINT64_C(1) << ('x' - 64)))) {
+            for (int32_t k = 0; k + 7 < norm_len; ++k) {
+                if (norm_buf[k] == '0' && norm_buf[k + 1] == 'x') return;
+            }
+        }
+        if (!ragel_verify_clean_ascii_track(prog, norm_buf, norm_len, 2u, reject_flags, auto_dfa_mask,
+                                            eof_prod_mask, eof_dfa_mask, it->dec_flags, &dirty_dec)) {
+            return;
+        }
+        has_decoded = 1;
+    }
+
+    it->certified = 1;
+    it->witness = 0;
+    it->dirty_raw_flags = dirty_raw;
+    it->dirty_dec_flags = dirty_dec;
+    it->raw_byte_mask[0] = m0;
+    it->raw_byte_mask[1] = m1;
+    it->norm_byte_mask[0] = norm_m0;
+    it->norm_byte_mask[1] = norm_m1;
+    it->raw_digits = digits;
+    it->raw_uppers = uppers;
+    it->raw_lowers = lowers;
+    it->raw_slashes = slashes;
+    it->raw_spaces = spaces;
+    it->raw_quotes_single = quotes_single;
+    it->raw_quotes_double = quotes_double;
+    it->raw_max_nest = max_nest;
+    it->raw_bracket_imb = bracket_imb + round_depth + sq_depth + curly_depth;
+    it->pct_count = (uint16_t)pct_count;
+    it->has_decoded = has_decoded;
+    it->query_plus_decoded = query_plus;
+    it->url_decoded_upper = url_upper;
+    it->rt_first_non_ws = first_non_ws;
+    it->rt_last_non_ws = last_non_ws;
+    it->rt_trim_spaces = blanks_commit;
+    it->rt_first_byte = first_byte;
+    it->rt_last_byte = last_byte;
+    it->norm_len = norm_len;
+    it->norm_digits = norm_digits;
+    it->norm_alphas = norm_alphas;
+    it->norm_slashes = norm_slashes;
+    it->norm_spaces = norm_spaces;
+    it->nt_first_non_ws = nt_first;
+    it->nt_last_non_ws = nt_last;
+    it->nt_trim_spaces = nt_blanks_commit;
+    it->nt_first_byte = nt_first_b;
+    it->nt_last_byte = nt_last_b;
 }

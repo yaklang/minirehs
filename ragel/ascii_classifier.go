@@ -1,0 +1,137 @@
+package ragel
+
+import (
+	"errors"
+	"fmt"
+	"regexp/syntax"
+)
+
+// ASCIIClassifier is an immutable, anchored multi-pattern recognizer. It
+// shares the ASCII DFA compiler with Builder.DefineASCIIDFA. It is intended
+// for framing or choosing a scan plan before allocating a full Scratch.
+type ASCIIClassifier struct {
+	// State zero absorbs all input. High bytes always transition to zero.
+	next   [][256]uint16
+	output []uint64
+}
+
+// CompileASCIIClassifier builds one DFA for 1 to 64 whole-field expressions.
+// Bit i of Classify's result identifies expression i. Overlapping expressions
+// all contribute, in either order. maxStates bounds the combined number of
+// reachable non-dead states (1..1024). The set shares a budget of 8192 bytes
+// of source and 2048 instructions. The syntax is that of DefineASCIIDFA.
+func CompileASCIIClassifier(exprs []string, maxStates int) (*ASCIIClassifier, error) {
+	if len(exprs) == 0 || len(exprs) > 64 || maxStates < 1 || maxStates > 1024 {
+		return nil, errors.New("ragel: invalid ASCII classifier size or state budget")
+	}
+	var prog syntax.Prog
+	left := 8192
+	for i, expr := range exprs {
+		if len(expr) > left {
+			return nil, errors.New("ragel: ASCII classifier source budget exceeded")
+		}
+		left -= len(expr)
+		sub, err := parseASCIIExpression(expr)
+		if err != nil {
+			return nil, fmt.Errorf("ragel: ASCII classifier expression %d: %w", i, err)
+		}
+		offset := uint32(len(prog.Inst))
+		for _, op := range sub.Inst {
+			switch op.Op {
+			case syntax.InstAlt, syntax.InstAltMatch:
+				op.Out += offset
+				op.Arg += offset
+			case syntax.InstMatch:
+				// Preserve each accepting instruction in the closure even when
+				// two expressions share a suffix or match the empty word.
+				op.Arg = uint32(i)
+			case syntax.InstFail:
+			default:
+				op.Out += offset
+			}
+			prog.Inst = append(prog.Inst, op)
+		}
+		start := sub.Start + int(offset)
+		if i == 0 {
+			prog.Start = start
+		} else {
+			alt := syntax.Inst{Op: syntax.InstAlt, Out: uint32(prog.Start), Arg: uint32(start)}
+			prog.Start = len(prog.Inst)
+			prog.Inst = append(prog.Inst, alt)
+		}
+		if len(prog.Inst) > 2048 {
+			return nil, errors.New("ragel: ASCII classifier instruction budget exceeded")
+		}
+	}
+	states, err := asciiSubsets(&prog, maxStates, false)
+	if err != nil {
+		return nil, err
+	}
+	m := &ASCIIClassifier{next: make([][256]uint16, len(states)+1), output: make([]uint64, len(states)+1)}
+	for i, s := range states {
+		m.output[i+1] = s.output
+		row := &m.next[i+1]
+		for c, dst := range s.next {
+			if dst != DeadDFAState {
+				row[c] = uint16(dst) + 1
+			}
+		}
+	}
+	return m, nil
+}
+
+// Classify scans a complete byte string. A high byte or dead transition
+// rejects the entire field. Classify never retains data or allocates.
+func (m *ASCIIClassifier) Classify(data []byte) uint64 {
+	if m == nil || len(m.next) < 2 {
+		return 0
+	}
+	state := uint16(1)
+	for _, c := range data {
+		state = m.next[state][c]
+		if state == 0 {
+			return 0
+		}
+	}
+	return m.output[state]
+}
+
+// ClassifyWithMask returns the same result and the exact byte presence mask
+// for the full input, including bytes beyond an early DFA rejection.
+func (m *ASCIIClassifier) ClassifyWithMask(data []byte) (uint64, [4]uint64) {
+	var mask [4]uint64
+	if m == nil || len(m.next) < 2 {
+		for _, c := range data {
+			mask[c>>6] |= uint64(1) << (c & 63)
+		}
+		return 0, mask
+	}
+	state := uint16(1)
+	for _, c := range data {
+		state = m.next[state][c]
+		mask[c>>6] |= uint64(1) << (c & 63)
+	}
+	return m.output[state], mask
+}
+
+// LongestPrefix reports the outputs at the longest accepted prefix and
+// its end offset. A dead transition (including a high byte) stops the
+// search. A successful empty match has a nonzero output and end 0.
+// No byte following a dead transition is visited.
+func (m *ASCIIClassifier) LongestPrefix(data []byte) (bits uint64, end int) {
+	if m == nil || len(m.next) < 2 {
+		return 0, 0
+	}
+	state := uint16(1)
+	bits = m.output[state]
+	for i, c := range data {
+		state = m.next[state][c]
+		if state == 0 {
+			break
+		}
+		if accepted := m.output[state]; accepted != 0 {
+			bits, end = accepted, i+1
+		}
+	}
+	return bits, end
+}
