@@ -37,6 +37,7 @@ type Word struct {
 // Schema owns the declarations used to build one immutable GrammarPlan.
 // A plan can be shared by independent streams. No input buffers are retained.
 type Schema struct {
+	Media   *MediaPlan // optional message-level content selector
 	Words   []Word
 	Grammar Grammar
 	Limits  GrammarLimits
@@ -98,6 +99,7 @@ const (
 	condRole
 	condRef
 	condPrior
+	condMedia
 	condWord
 	condClass
 	condDerivedWord
@@ -110,10 +112,15 @@ const (
 func operand(op conditionOp, arg uint64) Condition {
 	return Condition{&conditionExpr{op: op, arg: arg}}
 }
-func Always() Condition                     { return operand(condTrue, 0) }
-func InRole(r Role) Condition               { return operand(condRole, uint64(r)) }
-func Ref(id FactID) Condition               { return operand(condRef, uint64(id)) }
-func Prior(id FactID) Condition             { return operand(condPrior, uint64(id)) }
+func Always() Condition         { return operand(condTrue, 0) }
+func InRole(r Role) Condition   { return operand(condRole, uint64(r)) }
+func Ref(id FactID) Condition   { return operand(condRef, uint64(id)) }
+func Prior(id FactID) Condition { return operand(condPrior, uint64(id)) }
+
+// HasMedia is evaluated against a committed control field, before any
+// body bytes. An absent field is a non-match. Repeated or malformed
+// declarations make the answer unknown and cannot activate a decoder.
+func HasMedia(c Class) Condition            { return operand(condMedia, uint64(c)) }
 func HasWord(id WordID) Condition           { return operand(condWord, uint64(id)) }
 func HasClass(c Class) Condition            { return operand(condClass, uint64(c)) }
 func DecodedWord(id WordID) Condition       { return operand(condDerivedWord, uint64(id)) }
@@ -174,6 +181,7 @@ type grammarActivation struct {
 // GrammarPlan is immutable. Each distinct condition is evaluated at most
 // once per field and only one branch of a choice is visited.
 type GrammarPlan struct {
+	media    *MediaPlan
 	lex      grammarLexicon
 	limits   GrammarLimits
 	nodes    []grammarOp
@@ -265,7 +273,7 @@ type grammarCompiler struct {
 // CompileSchema validates forward references, rejects cycles and shares
 // common subexpressions. No callback or decoder is run at compile time.
 func CompileSchema(s Schema) (*GrammarPlan, error) {
-	p := &GrammarPlan{limits: s.Limits}
+	p := &GrammarPlan{limits: s.Limits, media: s.Media}
 	if p.limits.Depth < 0 || p.limits.Depth > maxGrammarDepth || p.limits.DerivedBytes < 0 || p.limits.Events < 0 {
 		return nil, errors.New("ragel: invalid grammar limits")
 	}
@@ -378,6 +386,11 @@ func (c *grammarCompiler) emit(test Condition, depth int) (uint8, error) {
 		op.arg = idBit(x.arg)
 		if p.exports&op.arg == 0 {
 			return 0, fmt.Errorf("ragel: fact %d is not exported", x.arg)
+		}
+		early = true
+	case condMedia:
+		if p.media == nil || x.arg == 0 || Class(x.arg)&^p.media.lex.classSet != 0 {
+			return 0, fmt.Errorf("ragel: undeclared media class %d", x.arg)
 		}
 		early = true
 	case condTrue, condRole:

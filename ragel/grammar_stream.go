@@ -155,6 +155,7 @@ type GrammarStream struct {
 }
 
 type grammarEval struct {
+	media            MediaReference
 	plan             *GrammarPlan
 	field            FieldFacts
 	prior, uncertain uint64
@@ -399,6 +400,10 @@ func (s *grammarEval) eval(id uint8) grammarTruth {
 	case condPrior:
 		if s.uncertain&x.arg == 0 {
 			t = grammarBool(s.prior&x.arg != 0)
+		}
+	case condMedia:
+		if s.media.Status == 0 {
+			t = grammarBool(s.media.Classes&Class(x.arg) != 0)
 		}
 	case condWord:
 		t = grammarBool(f.Raw.Words&x.arg != 0)
