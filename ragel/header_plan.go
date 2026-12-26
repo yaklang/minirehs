@@ -108,6 +108,10 @@ func (p *HeaderPlan) Name(id uint16) string {
 	return p.fields[id].name
 }
 
+// Identify resolves a complete unpadded name without the colon, e.g.
+// a member of a Trailer declaration. A prefix match is not enough.
+func (p *HeaderPlan) Identify(name []byte) HeaderIdentity { return p.identify(name) }
+
 // The incremental and recovered paths commit a bounded token. Never
 // submit an unbounded prefix or accept a truncated name.
 func (p *HeaderPlan) identify(b []byte) HeaderIdentity {
