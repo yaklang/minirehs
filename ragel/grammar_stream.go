@@ -247,15 +247,21 @@ func (s *GrammarStream) Feed(chunk []byte) error {
 		return errGrammarOffset
 	}
 	for _, b := range chunk {
-		pos := s.field.RawEnd
-		s.field.RawEnd++
-		s.raw.consume(s, &s.field.Raw, b, pos, pos+1)
-		if s.field.Derived.View != RawView && !s.derived.stopped {
-			s.decode(b, pos)
-		}
+		s.acceptByte(b)
 	}
 	s.stats.RawBytes += len(chunk)
 	return nil
+}
+
+// acceptByte is shared by framed streams that have already validated
+// offsets. They charge raw bytes at commit or at chunk boundaries.
+func (s *GrammarStream) acceptByte(b byte) {
+	pos := s.field.RawEnd
+	s.field.RawEnd++
+	s.raw.consume(s, &s.field.Raw, b, pos, pos+1)
+	if s.field.Derived.View != RawView && !s.derived.stopped {
+		s.decode(b, pos)
+	}
 }
 
 func (s *GrammarStream) derive(b byte, start, end int) {

@@ -1,9 +1,6 @@
 package ragel
 
-import (
-	"bytes"
-	"errors"
-)
+import "errors"
 
 // FormSpec defines application/x-www-form-urlencoded projections. The
 // caller supplies action bits for each byte after form '+' translation.
@@ -23,6 +20,7 @@ type FormPlan struct {
 	objects           *EncodedObjectPlan
 	value             [256]uint16
 	root              byte
+	literalPlus       bool
 	maxDepth, maxPart uint8
 }
 
@@ -40,6 +38,18 @@ func CompileFormPlan(s FormSpec) (*FormPlan, error) {
 	return p, nil
 }
 
+// CompileQueryPlan keeps literal pluses in the raw name, projected value
+// and Copy. Use CompileFormPlan when the query has form semantics.
+func CompileQueryPlan(spec FormSpec) (*FormPlan, error) {
+	p, err := CompileFormPlan(spec)
+	if err != nil {
+		return nil, err
+	}
+	p.literalPlus = true
+	p.value['+'] = spec.ValueFlags['+']
+	return p, nil
+}
+
 // FormPair holds offsets in the original input. End excludes '&'. Equal
 // is -1 for a keyless fragment. A bare or empty fragment is observable.
 // ValueFlags excludes a leading Root; it is valid only if Observed.
@@ -53,155 +63,72 @@ type FormPair struct {
 	Plus, Observed, Rooted, RawBase64Alphabet bool
 }
 
-// FormCursor borrows a single field collection. No reference outlives
-// the cursor. It saves the first few '+' positions while finding spans.
+// FormDetails distinguishes source spelling from the exact region being
+// projected. PaddingOnly describes one or two trailing equals signs after
+// a name, without deciding whether the whole fragment is encoded data.
+// Introduced records a leading question mark in the raw name.
+type FormDetails struct {
+	KeyPlus, ValuePlus, PaddingOnly, Introduced bool
+}
+
+// FormCursor borrows a single collection. A compact cursor never owns a
+// lexer or an expression stack when no component grammar was requested.
 type FormCursor struct {
-	p          *FormPlan
-	data       []byte
-	pos        int
-	plus       [8]int
-	count      int
-	start, end int
-	overflow   bool
+	p    *FormPlan
+	data []byte
+	formScan
 }
 
 func (p *FormPlan) Read(raw []byte) FormCursor {
 	return FormCursor{p: p, data: raw}
 }
 
-func (c *FormCursor) notePlus(i int) {
-	if c.count < len(c.plus) {
-		c.plus[c.count] = i
-		c.count++
-	} else {
-		c.overflow = true
-	}
-}
+// Details is valid after a successful Next, until the next successful Next.
+func (c *FormCursor) Details() FormDetails { return c.details }
 
-// Copy copies [start,end) from the current pair, replacing only raw plus
-// bytes with spaces. It supports subspans (such as a value without the key).
-// dst must not overlap the input. No copy is performed on invalid bounds.
-// A long list of pluses resumes substitution at the first unsaved run.
+// Copy materializes a span of the last pair. The destination must not
+// overlap the input. Invalid bounds leave dst untouched. When the inline
+// ledger fills, translate the remaining bytes while copying them, without
+// a second scan of the destination.
 func (c *FormCursor) Copy(dst []byte, start, end int) (changed, ok bool) {
 	if start < c.start || end < start || end > c.end || end-start > len(dst) {
 		return false, false
 	}
-	copy(dst, c.data[start:end])
+	if c.p == nil || c.p.literalPlus || c.count == 0 {
+		copy(dst, c.data[start:end])
+		return false, true
+	}
+	split := end
+	if c.extraAt != 0 && c.extraAt < end {
+		split = max(start, c.extraAt)
+	}
+	copy(dst, c.data[start:split])
 	for _, pos := range c.plus[:c.count] {
 		if pos >= start && pos < end {
 			dst[pos-start] = ' '
 			changed = true
 		}
 	}
-	if c.overflow {
-		i := start
-		if c.count > 0 && c.plus[c.count-1] >= start {
-			i = c.plus[c.count-1] + 1
-		}
-		for i < end {
-			off := bytes.IndexByte(dst[i-start:end-start], '+')
-			if off < 0 {
-				break
-			}
-			i += off
-			dst[i-start] = ' '
+	for i := split; i < end; i++ {
+		ch := c.data[i]
+		if ch == '+' {
+			ch = ' '
 			changed = true
-			i++
 		}
+		dst[i-start] = ch
 	}
 	return changed, true
 }
 
 // Next emits empty interior fragments but no extra field after a trailing
-// delimiter. A raw '=' or '&' cannot be introduced by decoding. Index
-// overflow invalidates that projection without losing any raw fields.
+// delimiter. Only raw delimiters affect framing. An invalid index cannot
+// invalidate the original field or a later projection.
 func (c *FormCursor) Next(out *FormPair, index *FormIndex) bool {
-	p, raw := c.p, c.data
-	i := c.pos
-	if i >= len(raw) {
+	if c.pos >= len(c.data) {
 		return false
 	}
-	c.count, c.overflow = 0, false
-	c.start = i
-	*out = FormPair{Start: i, Equal: -1}
-	track := index != nil && p.maxDepth != 0
-	if index != nil {
-		index.reset(!track)
-	}
-	names := p.names
-	starts, state := names.starts|names.anchored, uint64(0)
-	var classes byte
-	for i < len(raw) {
-		ch := raw[i]
-		if ch == '&' || ch == '=' {
-			break
-		}
-		classes |= names.key[ch].alphabet
-		if ch == '+' {
-			c.notePlus(i)
-			ch = ' '
-		}
-		sym := &names.key[ch]
-		if track && (ch == '[' || ch == '-' || index.open || index.afterJoin) {
-			index.observe(ch, p, out.Name.Shape)
-		}
-		out.Name.Shape += sym.shape
-		state = (state<<1&^names.anchored | starts) & sym.positions
-		starts = names.starts
-		if bits := state & names.hit; bits != 0 && out.Name.first == 0 {
-			out.Name.first = bits
-			out.Name.FirstShape = out.Name.Shape
-		}
-		i++
-	}
-	out.RawBase64Alphabet = classes == 7
-	out.Name.Exact = state&names.exact != 0
-	out.Name.Contains = out.Name.first != 0
-	if !out.Name.Contains {
-		out.Name.FirstShape = out.Name.Shape
-	}
-	if track && (index.open && !index.closed || index.afterJoin || i-out.Start > 255) {
-		index.Invalid = true
-	}
-	if i < len(raw) && raw[i] == '=' {
-		out.Equal = i
-		i++
-		n := -1
-		if p.objects != nil && i < len(raw) && raw[i] == '%' {
-			var extra bool
-			n, extra, out.AssignmentDepth = p.objects.fieldEnd(raw[i:], '&')
-			c.overflow = c.overflow || extra
-		}
-		if n >= 0 {
-			i += n
-		} else {
-			out.Observed = true
-			if p.root != 0 && i < len(raw) && raw[i] == p.root {
-				out.Rooted = true
-				i++
-			}
-			var flags uint16
-			for i < len(raw) {
-				ch := raw[i]
-				if ch == '&' {
-					break
-				}
-				if ch == '+' {
-					c.notePlus(i)
-				}
-				flags |= p.value[ch]
-				i++
-			}
-			out.ValueFlags = flags
-		}
-	}
-	out.Plus = c.count > 0 || c.overflow
-	out.End, c.end = i, i
-	if i < len(raw) {
-		i++
-	}
-	c.pos = i
-	return true
+	c.begin(c.p, out, index)
+	return c.read(c.p, c.data[c.pos:], true, out, index, nil)
 }
 
 // FormIndex holds a bounded sequence of bracketed members, decimal
