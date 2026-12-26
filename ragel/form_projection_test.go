@@ -353,3 +353,76 @@ func TestAssignmentKeyLimits(t *testing.T) {
 		}
 	}
 }
+
+func TestFormValueBlocksAndPlusLedger(t *testing.T) {
+	var spec FormSpec
+	spec.Root, spec.MaxDepth, spec.MaxPartBytes = '/', 4, 12
+	var a AssignmentSpec
+	for i := range spec.ValueFlags {
+		spec.ValueFlags[i] = 1 << (i & 15)
+		a.Tags[i] = 1 << ((i >> 4) & 15)
+	}
+	a.Fragments = []LiteralBit{{0, "+x"}, {1, "%2"}, {2, "%20"}, {3, "xy"}}
+	a.Followed = 1 << 1
+	assignment, err := CompileAssignments(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pad [256]bool
+	pad[' '] = true
+	for _, compile := range []func(FormSpec) (*FormPlan, error){CompileFormPlan, CompileQueryPlan} {
+		base, err := compile(spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		plan, err := base.WithAssignments(assignment).WithAssignmentPadding(pad)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, p := range []*FormPlan{plan, plan.WithAssignments(nil)} {
+			for n := 0; n < 4; n++ {
+				// Vary the alignment of the delimiter, pending match and
+				// padding. Overflow the ledger in both the key and value.
+				raw := []byte("?book-item[1]=/" + strings.Repeat("z", n) +
+					"=a?b[xy]%2&+++++++++=a+b&k=++++++++++x%20xy%2  ")
+				cur := p.Read(raw)
+				var reader FormReader
+				if err := reader.Reset(p, 0, FormComponents{}, nil); err != nil {
+					t.Fatal(err)
+				}
+				var pair FormPair
+				var index FormIndex
+				for pos := range raw {
+					// A one-byte feed cannot use a four-byte action group.
+					var e FormEvent
+					used, ok, err := reader.Next(raw[pos:pos+1], pos+1 == len(raw), &e)
+					if err != nil || used != 1 {
+						t.Fatal("scalar feed", pos, err)
+					}
+					if !ok {
+						continue
+					}
+					if !cur.Next(&pair, &index) || pair != e.FormPair || cur.Details() != e.FormDetails ||
+						cur.Assignment() != reader.Assignment() || cur.AssignmentEdges() != reader.AssignmentEdges() ||
+						index != *reader.Index() {
+						t.Fatalf("projection mismatch at %d, alignment %d", pos, n)
+					}
+					for _, start := range []int{pair.Start, pair.Equal + 1, pair.End - 2} {
+						want := raw[start:pair.End]
+						dst := make([]byte, len(want))
+						changed, valid := cur.Copy(dst, start, pair.End)
+						if !p.literalPlus {
+							want = bytes.ReplaceAll(want, []byte("+"), []byte(" "))
+						}
+						if !valid || !bytes.Equal(dst, want) || changed != !bytes.Equal(want, raw[start:pair.End]) {
+							t.Fatalf("copy mismatch at %d, start %d", pos, start)
+						}
+					}
+				}
+				if cur.Next(&pair, &index) {
+					t.Fatal("extra field")
+				}
+			}
+		}
+	}
+}

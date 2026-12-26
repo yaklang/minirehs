@@ -212,7 +212,8 @@ func (c *formScan) read(p *FormPlan, raw []byte, final bool, out *FormPair, inde
 		}
 		for i < len(raw) {
 			ch := raw[i]
-			if ch == '&' || ch == '=' {
+			op := p.value[ch]
+			if op&formKeyBoundary != 0 {
 				break
 			}
 			if lex != nil {
@@ -220,7 +221,6 @@ func (c *formScan) read(p *FormPlan, raw []byte, final bool, out *FormPair, inde
 			}
 			if a != nil {
 				at := base + i
-				op := p.value[ch]
 				padding := op&formActionPadding != 0
 				if padding && at == c.origin+c.edge.Leading {
 					c.edge.Leading++
@@ -245,22 +245,24 @@ func (c *formScan) read(p *FormPlan, raw []byte, final bool, out *FormPair, inde
 					}
 				}
 			}
-			if ch == '?' && base+i == c.start {
-				c.details.Introduced = true
-			}
 			sym := &names.key[ch]
 			classes |= sym.alphabet
-			if ch == '+' {
-				c.details.KeyPlus = true
-				c.notePlus(base + i)
-				if !p.literalPlus {
-					ch = ' '
-					sym = &names.key[' ']
+			if op&formKeyEvents != 0 || indexed {
+				if op&formKeyQuestion != 0 && base+i == c.start {
+					c.details.Introduced = true
 				}
-			}
-			if track && (indexed || ch == '[' || ch == '-') {
-				index.observe(ch, p, shape)
-				indexed = (index.open || index.afterJoin) && !index.Invalid
+				if op&formActionPlus != 0 {
+					c.details.KeyPlus = true
+					c.notePlus(base + i)
+					if !p.literalPlus {
+						ch = ' '
+						sym = &names.key[' ']
+					}
+				}
+				if track && (indexed || op&formKeyIndex != 0) {
+					index.observe(ch, p, shape)
+					indexed = (index.open || index.afterJoin) && !index.Invalid
+				}
 			}
 			shape += sym.shape
 			state = (state<<1&^names.anchored | starts) & sym.positions
@@ -372,27 +374,58 @@ func (c *formScan) read(p *FormPlan, raw []byte, final bool, out *FormPair, inde
 	tags:
 		{
 			live := c.assignment.ac != 0 || c.assignment.deferred != 0
+			// Beyond the plus ledger, Copy translates the remaining suffix.
+			// Only position tracking retires. Tags, padding and fragments
+			// still see every plus, including one that starts a word.
+			mask := formActionMask
+			if c.extraAt != 0 && c.details.ValuePlus {
+				mask &^= formActionPlus
+			}
+			// The low two lanes are OR reductions. A live fragment or a
+			// deferred match requires ordered input. Otherwise a single
+			// test can commit four bytes when no action is pending.
+			var ops [4]uint64
 			for i < len(raw) {
-				ch := raw[i]
-				op := p.value[ch]
-				if live || op&formActionMask != 0 {
-					if op&formActionEnd != 0 {
-						break
+				count := 1
+				if !live && len(raw)-i >= len(ops) {
+					r := raw[i : i+len(ops)]
+					q0, q1, q2, q3 := p.value[r[0]], p.value[r[1]], p.value[r[2]], p.value[r[3]]
+					group := q0 | q1 | q2 | q3
+					if group&mask == 0 {
+						flags |= uint32(group)
+						i += len(ops)
+						continue
 					}
-					if op&formActionPadding != 0 {
-						c.notePadding(base+i, uint16(flags>>16))
-					}
-					if live || op&formActionWord != 0 {
-						c.assignment.facts.ValueTokens |= c.assignment.fragment(p.assignment, ch)
-						live = c.assignment.ac != 0 || c.assignment.deferred != 0
-					}
-					if op&formActionPlus != 0 {
-						c.details.ValuePlus = true
-						c.notePlus(base + i)
-					}
+					// Consume these same actions in order. Nothing beyond
+					// the first delimiter may affect this field.
+					ops = [len(ops)]uint64{q0, q1, q2, q3}
+					count = len(ops)
+				} else {
+					ops[0] = p.value[raw[i]]
 				}
-				flags |= uint32(op)
-				i++
+				for _, op := range ops[:count] {
+					if live || op&mask != 0 {
+						if op&formActionEnd != 0 {
+							goto valueEnd
+						}
+						if op&formActionPadding != 0 {
+							c.notePadding(base+i, uint16(flags>>16))
+						}
+						if live || op&formActionWord != 0 {
+							c.assignment.facts.ValueTokens |= c.assignment.fragment(p.assignment, raw[i])
+							live = c.assignment.ac != 0 || c.assignment.deferred != 0
+						}
+						if op&mask&formActionPlus != 0 {
+							c.details.ValuePlus = true
+							c.notePlus(base + i)
+							if c.extraAt != 0 {
+								mask &^= formActionPlus
+							}
+						}
+					}
+					flags |= uint32(op)
+					i++
+				}
 			}
 		}
 	valueEnd:

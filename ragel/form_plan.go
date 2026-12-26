@@ -14,13 +14,20 @@ type FormSpec struct {
 }
 
 // The low lanes retain translated and wire tags. Keys and values share
-// framing, plus, fragment-start and padding actions. Only the key also
-// consumes the folded symbol and its exact-match row in the high lanes.
+// framing, plus, fragment-start and padding actions. Key-only actions
+// sit below the folded symbol and exact-match row. They never interrupt
+// a run of value tags.
 const (
 	formActionPlus uint64 = 1 << (32 + iota)
 	formActionEnd
 	formActionWord
 	formActionPadding
+	formKeyEqual
+	formKeyQuestion
+	formKeyIndex
+
+	formKeyBoundary = formActionEnd | formKeyEqual
+	formKeyEvents   = formActionPlus | formKeyQuestion | formKeyIndex
 
 	formActionMask   = formActionPlus | formActionEnd | formActionWord | formActionPadding
 	formKeyFoldShift = 40
@@ -54,6 +61,10 @@ func CompileFormPlan(s FormSpec) (*FormPlan, error) {
 	}
 	p.value['+'] = p.value[' '] | formActionPlus
 	p.value['&'] |= formActionEnd
+	p.value['='] |= formKeyEqual
+	p.value['?'] |= formKeyQuestion
+	p.value['-'] |= formKeyIndex
+	p.value['['] |= formKeyIndex
 	return p, nil
 }
 

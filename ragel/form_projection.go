@@ -138,7 +138,7 @@ func (p *FormPlan) WithAssignments(a *AssignmentPlan) *FormPlan {
 	// Rebinding retains only the translated tags and framing actions.
 	// Key metadata and raw tags always describe the unmodified octet.
 	for i := range clone.value {
-		clone.value[i] &= 0xffff | formActionPlus | formActionEnd
+		clone.value[i] &= 0xffff | formKeyBoundary | formKeyEvents
 		if a != nil {
 			folded := asciiLowerLUT[i]
 			clone.value[i] |= uint64(a.tags[i])<<16 |
