@@ -29,6 +29,8 @@ type RecordSpec struct {
 
 // RecordPlan is immutable. Field-local state belongs to RecordReader.
 type RecordPlan struct {
+	all                                                                uint64
+	choices                                                            *recordChoices
 	flags                                                              [256]uint16
 	keys, prefixes                                                     *LiteralMask
 	prefixLen                                                          int
@@ -45,9 +47,32 @@ const (
 	recElement
 	recInfix
 	recAlnum
+	recDistinct
 )
 
+// RecordProfile is a complete alternative key and root-infix grammar.
+// Value syntax, budgets, prefixes and string projections are common to
+// the plan. Exclusions invalidate only the profiles that declare them.
+type RecordProfile struct {
+	KeyInitial, KeyBytes, RootInfix string
+	KeyNames, KeyParts              []string
+}
+
+type recordChoices struct {
+	initial, key, infix [256]uint64
+}
+
 func CompileRecordPlan(s RecordSpec) (*RecordPlan, error) {
+	return CompileRecordProfiles(s)
+}
+
+// CompileRecordProfiles builds one key automaton and one structural
+// reader. Bit zero represents s. Each additional profile replaces only
+// its key rules and root infix. Final bits are read with AcceptedProfiles.
+func CompileRecordProfiles(s RecordSpec, additional ...RecordProfile) (*RecordPlan, error) {
+	if len(additional) >= 64 {
+		return nil, errors.New("ragel: too many record profiles")
+	}
 	if s.MaxBytes < 2 || s.MaxBytes > 65535 || s.KeyLimit < 1 || s.KeyLimit > 255 ||
 		s.MaxKeys < 1 || s.MaxKeys > 64 || s.ObjectDepth < 1 || s.ObjectDepth > 15 ||
 		s.ArrayObjectDepth < 0 || s.ArrayObjectDepth > s.ObjectDepth ||
@@ -69,34 +94,67 @@ func CompileRecordPlan(s RecordSpec) (*RecordPlan, error) {
 			p.flags[i] |= recAlnum
 		}
 	}
-	for j, alphabet := range []string{s.KeyInitial, s.KeyBytes, s.MemberBytes, s.ElementBytes, s.RootInfix} {
-		for i := 0; i < len(alphabet); i++ {
-			c := alphabet[i]
-			if c < ' ' || c >= 127 || c == '"' || c == '\\' || (j == 4 && p.flags[c]&recElement != 0) {
-				return nil, errors.New("ragel: invalid record alphabet")
-			}
-			p.flags[c] |= 1 << j
-		}
-	}
-	for _, f := range p.flags {
-		if f&recInitial != 0 && f&recKey == 0 {
-			return nil, errors.New("ragel: key alphabet omits initial byte")
-		}
-	}
-	// NUL is impossible within accepted strings. Feed it as a boundary
-	// into the same automaton as unanchored terms, without copying keys.
+	// NUL marks the two boundaries of a key. All exclusions use one
+	// automaton with a per-profile output, including shared suffixes.
 	var decl []LiteralBit
-	for _, name := range s.KeyNames {
-		if name == "" || strings.IndexByte(name, 0) >= 0 {
-			return nil, errors.New("ragel: invalid record key")
-		}
-		decl = append(decl, LiteralBit{Text: "\x00" + name + "\x00"})
+	p.all = (uint64(1) << (len(additional) + 1)) - 1
+	if len(additional) != 0 {
+		p.choices = new(recordChoices)
 	}
-	for _, part := range s.KeyParts {
-		if part == "" || strings.IndexByte(part, 0) >= 0 {
-			return nil, errors.New("ragel: invalid record key fragment")
+	v := RecordProfile{s.KeyInitial, s.KeyBytes, s.RootInfix, s.KeyNames, s.KeyParts}
+	for bit := 0; bit <= len(additional); bit++ {
+		if bit > 0 {
+			v = additional[bit-1]
 		}
-		decl = append(decl, LiteralBit{Text: part})
+		if v.KeyInitial == "" || v.KeyBytes == "" {
+			return nil, errors.New("ragel: empty record key alphabet")
+		}
+		var flags [256]uint16
+		for j, alphabet := range []string{v.KeyInitial, v.KeyBytes, s.MemberBytes, s.ElementBytes, v.RootInfix} {
+			for i := 0; i < len(alphabet); i++ {
+				c := alphabet[i]
+				if c < ' ' || c >= 127 || c == '"' || c == '\\' || (j == 4 && flags[c]&recElement != 0) {
+					return nil, errors.New("ragel: invalid record alphabet")
+				}
+				flags[c] |= 1 << j
+			}
+		}
+		for i, f := range flags {
+			if f&recInitial != 0 && f&recKey == 0 {
+				return nil, errors.New("ragel: key alphabet omits initial byte")
+			}
+			p.flags[i] |= f
+			if c := p.choices; c != nil {
+				if f&recInitial != 0 {
+					c.initial[i] |= 1 << bit
+				}
+				if f&recKey != 0 {
+					c.key[i] |= 1 << bit
+				}
+				if f&recInfix != 0 {
+					c.infix[i] |= 1 << bit
+				}
+			}
+		}
+		for _, name := range v.KeyNames {
+			if name == "" || strings.IndexByte(name, 0) >= 0 {
+				return nil, errors.New("ragel: invalid record key")
+			}
+			decl = append(decl, LiteralBit{Bit: bit, Text: "\x00" + name + "\x00"})
+		}
+		for _, part := range v.KeyParts {
+			if part == "" || strings.IndexByte(part, 0) >= 0 {
+				return nil, errors.New("ragel: invalid record key fragment")
+			}
+			decl = append(decl, LiteralBit{Bit: bit, Text: part})
+		}
+	}
+	if c := p.choices; c != nil {
+		for i, f := range p.flags {
+			if f&recKey != 0 && c.key[i] != p.all {
+				p.flags[i] |= recDistinct
+			}
+		}
 	}
 	var err error
 	if len(decl) > 0 {
@@ -144,6 +202,7 @@ type recordFrame struct {
 // RecordReader advances strictly forward, with bounded stack space.
 // It borrows the input for one view. Do not share a reader across fields.
 type RecordReader struct {
+	live                 uint64
 	plan                 *RecordPlan
 	data                 []byte
 	pos, level           int
@@ -156,7 +215,7 @@ type RecordReader struct {
 }
 
 func (p *RecordPlan) Read(data []byte) RecordReader {
-	r := RecordReader{plan: p, data: data}
+	r := RecordReader{plan: p, data: data, live: p.all}
 	n := len(data)
 	if n < 2 || n > p.maxBytes {
 		return r
@@ -187,6 +246,16 @@ func (r *RecordReader) HasRootScalar() bool { return r.rootScalar }
 
 func (r *RecordReader) Accepted() bool { return r.accepted }
 
+// AcceptedProfiles is zero until the entire record commits. A single
+// profile plan returns one on success. A rejected key anywhere, including
+// inside a nested scope, removes that profile for the whole record.
+func (r *RecordReader) AcceptedProfiles() uint64 {
+	if !r.accepted {
+		return 0
+	}
+	return r.live
+}
+
 func (r *RecordReader) spaces() {
 	if r.plan.spaces {
 		for r.pos < len(r.data) && r.data[r.pos] == ' ' {
@@ -202,6 +271,12 @@ func (r *RecordReader) key(first uint8) bool {
 		int(r.total) >= p.keysLim || int(r.nkeys) >= len(r.keys) {
 		return false
 	}
+	if p.choices != nil {
+		r.live &= p.choices.initial[b[start]]
+		if r.live == 0 {
+			return false
+		}
+	}
 	i := start
 	var state uint16
 	if p.keys != nil {
@@ -210,6 +285,12 @@ func (r *RecordReader) key(first uint8) bool {
 	hash := uint32(2166136261)
 	for i < len(b) && p.flags[b[i]]&recKey != 0 {
 		c := b[i]
+		if p.flags[c]&recDistinct != 0 {
+			r.live &= p.choices.key[c]
+			if r.live == 0 {
+				return false
+			}
+		}
 		if c >= 'A' && c <= 'Z' {
 			c |= 32
 		}
@@ -217,7 +298,8 @@ func (r *RecordReader) key(first uint8) bool {
 		if p.keys != nil {
 			var matches uint64
 			state, matches, _ = p.keys.Step(state, c)
-			if matches != 0 {
+			r.live &^= matches
+			if r.live == 0 {
 				return false
 			}
 		}
@@ -227,7 +309,9 @@ func (r *RecordReader) key(first uint8) bool {
 		return false
 	}
 	if p.keys != nil {
-		if _, matches, _ := p.keys.Step(state, 0); matches != 0 {
+		_, matches, _ := p.keys.Step(state, 0)
+		r.live &^= matches
+		if r.live == 0 {
 			return false
 		}
 	}
@@ -328,8 +412,16 @@ func (r *RecordReader) text(out *RecordString, array bool) bool {
 			return true
 		}
 		f := p.flags[c]
-		if f&allow == 0 && !(array && r.level == 1 && f&recInfix != 0 && p.flags[prev]&recAlnum != 0 && i+1 < len(b) && p.flags[b[i+1]]&recAlnum != 0) {
-			return false
+		if f&allow == 0 {
+			if !array || r.level != 1 || f&recInfix == 0 || p.flags[prev]&recAlnum == 0 || i+1 == len(b) || p.flags[b[i+1]]&recAlnum == 0 {
+				return false
+			}
+			if p.choices != nil {
+				r.live &= p.choices.infix[c]
+				if r.live == 0 {
+					return false
+				}
+			}
 		}
 		out.Mask[c>>6] |= 1 << (c & 63)
 		tag := byte(f >> 8)

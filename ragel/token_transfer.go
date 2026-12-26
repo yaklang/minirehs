@@ -375,6 +375,23 @@ func (p Base64Label) Decode(src, dst []byte) TransferFacts {
 	return f
 }
 
+// DecodeFormLabel accepts a terminal run of percent-encoded '=' bytes
+// outside the raw label, followed inwards by any configured literal
+// padding. It does not decode interior percent escapes. The second result
+// is the length of the unpadded spelling in the source, not the output.
+func (p Base64Label) DecodeFormLabel(src, dst []byte) (TransferFacts, int) {
+	n := len(src)
+	for n >= 3 && src[n-3] == '%' && src[n-2] == '3' && src[n-1]|32 == 'd' {
+		n -= 3
+	}
+	src = src[:n]
+	if p.TrimPadding {
+		src = bytes.TrimRight(src, "=")
+		p.TrimPadding = false
+	}
+	return p.Decode(src, dst), len(src)
+}
+
 // Base64Frame matches a decoded envelope and optionally projects a
 // second, isolated spelling after its prefix. MinSize includes the prefix.
 // The caller owns the field boundary, layer policies and output budget.

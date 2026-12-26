@@ -62,3 +62,19 @@ func TestBase64Frame(t *testing.T) {
 		}
 	}
 }
+
+func TestBase64FormLabel(t *testing.T) {
+	p := Base64Label{TrimPadding: true}
+	var dst [64]byte
+	for _, tail := range []string{"", "=", "==", "%3D%3d", "=%3D", "==%3d%3D"} {
+		f, n := p.DecodeFormLabel([]byte("Zg"+tail), dst[:])
+		if n != 2 || f.Status != 0 || f.Written != 1 || dst[0] != 'f' || f.Mask['f'>>6] != 1<<('f'&63) {
+			t.Errorf("%s body=%d %+v", tail, n, f)
+		}
+	}
+	for _, s := range []string{"Zg%3D=", "Z%67", "Zg%3", "Zh%3D%3D", "Zg%2f"} {
+		if f, _ := p.DecodeFormLabel([]byte(s), dst[:]); f.Status == 0 {
+			t.Errorf("%q should not commit", s)
+		}
+	}
+}
