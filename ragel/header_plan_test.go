@@ -9,7 +9,7 @@ import (
 
 func testHeaderPlan(t testing.TB) *HeaderPlan {
 	t.Helper()
-	spec := HeaderSpec{[]HeaderKey{{"Title", 1, 2}, {"tag", 3, 5}, {"X-Extra", 3, 1}, {strings.Repeat("z", 31), 4, 8}}, "h:"}
+	spec := HeaderSpec{Keys: []HeaderKey{{"Title", 1, 2}, {"tag", 3, 5}, {"X-Extra", 3, 1}, {strings.Repeat("z", 31), 4, 8}}, HashPrefix: "h:", Marks: []HeaderMark{{[]Role{1, 3}, "ABC%\x00", 1}, {[]Role{3}, "C/", 2}}}
 	p, err := CompileHeaderPlan(spec)
 	if err != nil {
 		t.Fatal(err)
@@ -59,6 +59,12 @@ func checkHeaderBlock(t testing.TB, p *HeaderPlan, b []byte, cut int) {
 			first := base + committed
 			committed = len(b) - len(tail)
 			line, rest, low := p.Split(src, scratch[:], true, &f)
+			if f.ID != 0 && f.Valid {
+				if low != nil {
+					t.Fatal("copied a declared field")
+				}
+				low = []byte(p.Name(f.ID))
+			}
 			name := p.tokens.Header(raw, ref[:], true)
 			nul := bytes.IndexByte(raw, 0) >= 0
 			if !bytes.Equal(line, raw) || !bytes.Equal(rest, tail) || (rest != nil) != term ||
@@ -92,7 +98,16 @@ func checkHeaderBlock(t testing.TB, p *HeaderPlan, b []byte, cut int) {
 			if len(raw) != 0 && (nul || !name.Valid) {
 				want.Status |= Invalid | Recovered
 			}
-			if f.HeaderIdentity != want.HeaderIdentity || e != want {
+			for _, c := range raw[want.ValueStart-first : want.ValueEnd-first] {
+				if strings.IndexByte("ABC%\x00", c) >= 0 {
+					want.ValueTags |= 1
+				}
+				if strings.IndexByte("C/", c) >= 0 {
+					want.ValueTags |= 2
+				}
+			}
+			want.ValueTags &= want.ValueMask
+			if f.ValueTags != want.ValueTags || f.HeaderIdentity != want.HeaderIdentity || e != want {
 				t.Fatalf("cut %d first %d %q got %+v %+v want %+v", cut, first, raw, f, e, want)
 			}
 			status |= e.Status
@@ -117,7 +132,7 @@ func TestHeaderPlanBlock(t *testing.T) {
 	for _, block := range []string{
 		"", "\r\n", "\r\r\nbody\x00", "\nTitle: second", "TaG: value\r\nTitle: blue\x00x\n\r\nbody",
 		"missing\nX-extra: ok\n", ":no-name\r\n bad\x00key:\r\n Title\t:  book  \r\n\r\n",
-		"tag: v  \r\n\x00bad\nx: x\nTitle:ok", "long" + strings.Repeat("Ä", 70) + ": 文字\nX-extra:\t \r\r\n\r\n",
+		"tag: v  \r\n\x00bad\nx: x\nTitle:ok", "Tag: C\r\nTitle: A\r\r\n\n", "Tag: A/B then \x00 data\nTitle: B trailing \r\n\n", "Title: %%\r\n\x00x\n\n", "Tag: C", "long" + strings.Repeat("Ä", 70) + ": 文字\nX-extra:\t \r\r\n\r\n",
 		"title: \t\r\n   :\n: \t\n  \nBAD\r\r", strings.Repeat("Z", 31) + ": yes\n" + strings.Repeat("Z", 32) + ":no\n\n",
 	} {
 		b := []byte(block)
@@ -143,6 +158,13 @@ func TestHeaderPlanBlock(t *testing.T) {
 }
 
 func TestHeaderReaderBounds(t *testing.T) {
+	m := HeaderMark{[]Role{1}, "x", 1}
+	for _, marks := range [][]HeaderMark{{{}}, {m, m}, {{[]Role{1}, "\t", 1}}, {{[]Role{2}, "x", 1}}} {
+		if _, err := CompileHeaderPlan(HeaderSpec{Keys: []HeaderKey{{"x", 1, 0}}, Marks: marks}); err == nil {
+			t.Fatal("bad mark", marks)
+		}
+	}
+
 	for _, keys := range [][]HeaderKey{nil, {{"", 0, 0}}, {{"a:b", 0, 0}}, {{"a\n", 1, 0}}, {{"x", 1, 0}, {"X", 2, 0}}, {{strings.Repeat("a", 32), 1, 0}}} {
 		if _, err := CompileHeaderPlan(HeaderSpec{Keys: keys}); err == nil {
 			t.Fatal("invalid declaration", keys)

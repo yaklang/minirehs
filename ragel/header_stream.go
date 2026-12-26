@@ -6,6 +6,7 @@ package ragel
 // The ID and role refer to the trimmed name even on a malformed line.
 type HeaderEvent struct {
 	HeaderIdentity
+	ValueTags                     uint16
 	Start, End, Next              int
 	NameStart, NameEnd, Delimiter int
 	ValueStart, ValueEnd          int
@@ -100,6 +101,7 @@ func (r *HeaderReader) Next(chunk []byte, final bool, out *HeaderEvent) (used in
 				e.NameEnd = r.pos
 			}
 		} else if !cookieSpace(b) {
+			e.ValueTags |= uint16(r.plan.value[b]) & e.ValueMask
 			e.ValueEnd = r.pos
 		} else if pos == e.ValueStart {
 			e.ValueStart, e.ValueEnd = r.pos, r.pos

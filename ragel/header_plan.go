@@ -13,7 +13,17 @@ type HeaderKey struct {
 	Class Class
 }
 
+// HeaderMark describes the presence of any of a set of wire octets.
+// Marks are active only for their declared roles. Masks are disjoint,
+// and space, tab and line delimiters are reserved for framing.
+type HeaderMark struct {
+	Roles []Role
+	Bytes string
+	Mask  uint16
+}
+
 type HeaderSpec struct {
+	Marks      []HeaderMark
 	Keys       []HeaderKey
 	HashPrefix string
 }
@@ -26,6 +36,7 @@ type HeaderPlan struct {
 	tokens *FoldedTokenPlan
 	lines  *ColumnLinePlan
 	fields []headerEntry
+	value  [256]uint32
 }
 
 type headerEntry struct {
@@ -38,9 +49,10 @@ type headerEntry struct {
 // outer whitespace. ID is one-based, zero for an unknown spelling. Check
 // Valid on the enclosing event before treating a field as well-formed.
 type HeaderIdentity struct {
-	ID    uint16
-	Role  Role
-	Class Class
+	ID        uint16
+	Role      Role
+	ValueMask uint16
+	Class     Class
 }
 
 func CompileHeaderPlan(s HeaderSpec) (*HeaderPlan, error) {
@@ -72,7 +84,10 @@ func CompileHeaderPlan(s HeaderSpec) (*HeaderPlan, error) {
 			h = (h ^ uint64(b)) * 0x100000001b3
 		}
 		names[i] = strings.ToLower(key.Name)
-		p.fields[i+1] = headerEntry{HeaderIdentity{uint16(i + 1), key.Role, key.Class}, names[i], h}
+		p.fields[i+1] = headerEntry{HeaderIdentity{ID: uint16(i + 1), Role: key.Role, Class: key.Class}, names[i], h}
+	}
+	if err := p.compileMarks(s.Marks); err != nil {
+		return nil, err
 	}
 	var err error
 	p.keys, err = CompileFieldKeyPlan(':', names)
@@ -117,6 +132,7 @@ type HeaderLine struct {
 	ValueStart, ValueEnd          int
 	Hash                          uint64
 	Valid, HasNUL                 bool
+	ValueTags                     uint16
 }
 
 func (f *HeaderLine) Raw(line []byte) []byte   { return line[f.NameStart:f.NameEnd] }
@@ -124,26 +140,23 @@ func (f *HeaderLine) Value(line []byte) []byte { return line[f.ValueStart:f.Valu
 
 // Split reads one line. An empty line ends the block. A nil suffix
 // means that no LF was present. The line excludes LF and trailing CRs.
-// Lower is returned separately because it borrows scratch for short
-// names, while callers may keep the wire offsets. Scratch must not
-// overlap the input. A dispatch miss resumes with the bounded token
-// recognizer and cannot consume a delimiter from a later field.
+// A valid declared name returns nil lower. Look it up with Name(out.ID)
+// to avoid a copy. Unknown or malformed names return their folded bytes,
+// borrowing scratch for short names. Scratch must not overlap the input.
+// A dispatch miss cannot consume a delimiter from a later field.
 func (p *HeaderPlan) Split(data, scratch []byte, hash bool, out *HeaderLine) (line, rest, lower []byte) {
 	id, n := p.keys.Prefix(data)
-	var stop headerBreak
+	var keyNUL bool
 	if id != 0 {
 		entry := &p.fields[id]
-		if len(scratch) < len(entry.name) {
-			scratch = make([]byte, len(entry.name))
-		}
-		lower = scratch[:len(entry.name)]
-		copy(lower, entry.name)
-		*out = HeaderLine{HeaderIdentity: entry.HeaderIdentity, Delimiter: n - 1, NameEnd: n - 1, Valid: true}
+		out.HeaderIdentity = entry.HeaderIdentity
+		out.Delimiter, out.NameStart, out.NameEnd = n-1, 0, n-1
+		out.Valid, out.Hash = true, 0
 		if hash {
 			out.Hash = entry.hash
 		}
 	} else {
-		stop.end = len(data)
+		stop := headerBreak{end: len(data)}
 		name := p.tokens.header(data, scratch, hash, &stop)
 		if name.Delimiter < 0 {
 			if stop.end < len(data) {
@@ -156,15 +169,25 @@ func (p *HeaderPlan) Split(data, scratch []byte, hash bool, out *HeaderLine) (li
 			*out = HeaderLine{Delimiter: -1, ValueStart: i, ValueEnd: i, HasNUL: stop.nul}
 			return data[:i], rest, nil
 		}
-		*out = HeaderLine{Delimiter: name.Delimiter, NameStart: stop.start, NameEnd: stop.start + len(name.Raw), Hash: name.Hash, Valid: name.Valid}
+		out.HeaderIdentity = HeaderIdentity{}
+		out.Delimiter, out.NameStart, out.NameEnd = name.Delimiter, stop.start, stop.start+len(name.Raw)
+		out.Hash, out.Valid = name.Hash, name.Valid
+		keyNUL = stop.nul
 		lower = name.Lower
 		if !name.Valid {
 			out.HeaderIdentity = p.identify(name.Raw)
 		}
 		n = name.Delimiter + 1
 	}
-	value, rest, nul := p.lines.Marked(data[n:])
-	out.HasNUL = stop.nul || nul
+	var value []byte
+	var nul bool
+	if out.ValueMask == 0 {
+		value, rest, nul = p.lines.Marked(data[n:])
+		out.ValueTags = 0
+	} else {
+		value, rest, nul, out.ValueTags = p.markValue(data[n:], out.ValueMask)
+	}
+	out.HasNUL = keyNUL || nul
 	line = data[:n+len(value)]
 	start, end := 0, len(value)
 	for start < end && cookieSpace(value[start]) {
@@ -175,4 +198,71 @@ func (p *HeaderPlan) Split(data, scratch []byte, hash bool, out *HeaderLine) (li
 	}
 	out.ValueStart, out.ValueEnd = n+start, n+end
 	return line, rest, lower
+}
+
+const (
+	headerNUL = 1 << 16
+	headerLF  = 1 << 17
+)
+
+func (p *HeaderPlan) compileMarks(marks []HeaderMark) error {
+	p.value[0] = headerNUL
+	p.value['\n'] = headerLF
+	var used uint16
+	for _, m := range marks {
+		if m.Mask == 0 || used&m.Mask != 0 || len(m.Bytes) == 0 || len(m.Roles) == 0 {
+			return errors.New("ragel: invalid header value mark")
+		}
+		used |= m.Mask
+		for i := 0; i < len(m.Bytes); i++ {
+			c := m.Bytes[i]
+			if cookieSpace(c) {
+				return errors.New("ragel: reserved whitespace in header mark")
+			}
+			p.value[c] |= uint32(m.Mask)
+		}
+		for _, role := range m.Roles {
+			found := false
+			for i := 1; i < len(p.fields); i++ {
+				if p.fields[i].Role == role {
+					found = true
+					p.fields[i].ValueMask |= m.Mask
+				}
+			}
+			if !found {
+				return errors.New("ragel: header mark refers to unknown role")
+			}
+		}
+	}
+	return nil
+}
+
+// markValue advances the line cursor, NUL observation and active sets
+// together. A byte in the following physical line never contributes.
+func (p *HeaderPlan) markValue(b []byte, mask uint16) (line, rest []byte, nul bool, tags uint16) {
+	var seen uint32
+	watch := uint32(mask) | headerLF
+	i := 0
+	for ; i < len(b); i++ {
+		sym := p.value[b[i]]
+		seen |= sym
+		if sym&watch == 0 {
+			continue
+		}
+		if sym&headerLF != 0 {
+			rest = b[i+1:]
+			break
+		}
+		watch &^= sym
+		if watch == headerLF {
+			// Every requested mark has fired. The last committed byte
+			// cannot be padding. Continue with just LF and NUL enabled.
+			tail, rest, nul := p.lines.Marked(b[i+1:])
+			return b[:i+1+len(tail)], rest, nul || seen&headerNUL != 0, mask
+		}
+	}
+	for i > 0 && b[i-1] == '\r' {
+		i--
+	}
+	return b[:i], rest, seen&headerNUL != 0, uint16(seen) & mask
 }
