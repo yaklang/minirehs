@@ -107,3 +107,60 @@ func TestLiteralMaskValidation(t *testing.T) {
 		t.Fatalf("allocated %v", n)
 	}
 }
+
+// At stride 256, 256 rows use all 16 offset bits. Just one more row
+// needs state IDs. Exercise the last row (including the high bit), a
+// terminal failure link, and chunked input on both sides of the limit.
+func TestLiteralMaskRowEncoding(t *testing.T) {
+	for _, n := range []int{2, 25, 160, 255, 256, 401} {
+		raw := make([]byte, n)
+		for i := range raw {
+			raw[i] = byte(i)
+		}
+		spec := []LiteralBit{{0, string(raw)}, {127, string(raw[n-2:])}}
+		if n == 255 || n == 256 {
+			// This suffix uses existing nodes at the root, giving n+1 states.
+			raw[n-1] = raw[0]
+			spec = []LiteralBit{{0, string(raw)}, {127, string(raw[:1])}}
+		}
+		mask, err := CompileLiteralMask(spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wide := len(mask.trans) > 1<<16
+		if (n >= 256) != wide || (mask.rowShift != 0) != wide || n == 255 && len(mask.trans) != 1<<16 {
+			t.Fatalf("size %d entries %d shift %d", n, len(mask.trans), mask.rowShift)
+		}
+		if lo, hi := mask.Matches(raw); lo != 1 || hi != 1<<63 {
+			t.Fatalf("size %d whole %x/%x", n, lo, hi)
+		}
+		var state uint16
+		for i, c := range raw {
+			next, lo, hi := mask.Step(state, c)
+			if i == n-1 && (lo != 1 || hi != 1<<63) || i < n-1 && lo != 0 {
+				t.Fatalf("size %d byte %d outputs %x/%x", n, i, lo, hi)
+			}
+			state = next
+		}
+	}
+}
+
+func BenchmarkLiteralMaskProjection(b *testing.B) {
+	m, err := CompileLiteralMask([]LiteralBit{{0, "item"}, {3, "inventory"}, {12, "article"}, {64, "number"}, {126, "revision"}, {127, "catalog"}})
+	if err != nil {
+		b.Fatal(err)
+	}
+	for _, tc := range []struct{ name, block string }{
+		{"empty", "books-products-goods-reference-413015-"},
+		{"hits", "catalog-books-item-number-51-posters-"},
+	} {
+		raw := []byte(strings.Repeat(tc.block, 32))
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			b.SetBytes(int64(len(raw)))
+			for i := 0; i < b.N; i++ {
+				m.Matches(raw)
+			}
+		})
+	}
+}

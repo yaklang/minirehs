@@ -16,14 +16,14 @@ type LiteralBit struct {
 // LiteralMask is a read-only projection of the stream compiler's AC machine.
 // It can be shared by lexers. Only the state belongs to the current field.
 type LiteralMask struct {
-	alpha    [256]uint8
-	shift    uint8
-	trans    []uint16
-	output   [][2]uint64
-	single   int
-	minLen   int
-	required [4]uint64
-	needs    [][4]uint64
+	alpha                 [256]uint8
+	rowShift, outputShift uint8
+	trans                 []uint16
+	output                [][2]uint64
+	single                int
+	minLen                int
+	required              [4]uint64
+	needs                 [][4]uint64
 }
 
 // CompileLiteralMask compiles a nonempty set of at most 4096 declarations
@@ -74,18 +74,30 @@ func CompileLiteralMask(spec []LiteralBit) (*LiteralMask, error) {
 	alpha, width, n := acAlphabet(items)
 	nodes := acBuildTrie(items, &alpha, n+1)
 	m.alpha = alpha
-	m.shift = uint8(bits.Len(uint(width - 1)))
-	width = 1 << m.shift
+	shift := uint8(bits.Len(uint(width - 1)))
+	width = 1 << shift
 	m.trans = make([]uint16, len(nodes)*width)
 	m.output = make([][2]uint64, len(nodes))
-	acFillRowsWithOutput(nodes, m.trans, width, 0x8000, func(id, node, fail int) bool {
+	acFillRowsWithOutput(nodes, m.trans, width, 0, func(id, node, fail int) bool {
 		out := m.output[fail]
 		for _, o := range nodes[node].outs {
 			out[o.targetIdx>>6] |= uint64(1) << (o.targetIdx & 63)
 		}
 		m.output[id] = out
-		return out[0]|out[1] != 0
+		return false // Every state has a (possibly empty) pair of outputs.
 	})
+	// Narrow tables carry their pre-shifted row offset between bytes.
+	// The dependent transition then only needs the alphabet lookup and
+	// an OR. A larger table must carry a state ID instead. Neither
+	// representation steals the high bit for a terminal marker.
+	if len(m.trans) <= 1<<16 {
+		m.outputShift = shift
+		for i, x := range m.trans {
+			m.trans[i] = x << shift
+		}
+	} else {
+		m.rowShift = shift
+	}
 	return m, nil
 }
 
@@ -93,12 +105,8 @@ func CompileLiteralMask(spec []LiteralBit) (*LiteralMask, error) {
 // chunks, and reset to zero at each field boundary. The output contains all
 // literals ending at this byte, including suffix and overlapping matches.
 func (m *LiteralMask) Step(state uint16, b byte) (uint16, uint64, uint64) {
-	x := m.trans[int(state)<<m.shift|int(m.alpha[b])]
-	if x < 0x8000 {
-		return x, 0, 0
-	}
-	x &= 0x7fff
-	v := m.output[x]
+	x := m.trans[int(state)<<m.rowShift|int(m.alpha[b])]
+	v := m.output[x>>m.outputShift]
 	return x, v[0], v[1]
 }
 
@@ -150,6 +158,15 @@ func (m *LiteralMask) Matches(data []byte) (lo, hi uint64) {
 			lo |= a
 			hi |= b
 			data = data[1:]
+		}
+		return
+	}
+	if m.rowShift == 0 {
+		for _, c := range data {
+			state = m.trans[state|uint16(m.alpha[c])]
+			v := m.output[state>>m.outputShift]
+			lo |= v[0]
+			hi |= v[1]
 		}
 		return
 	}
