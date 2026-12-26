@@ -68,7 +68,7 @@ func (v *recordHTTPFieldReader) put(r *RecordHTTPReader, out *recordTables, pos 
 		}
 		h.put(r.p.headers, pos, c, space)
 		if h.Delimiter < 0 {
-			if !r.first && !r.p.strict && !v.noStart {
+			if !r.first && !r.p.strict && !v.noStart && (r.request == nil || !r.request.p.selected) {
 				v.maybeStart(r, pos, c)
 			}
 			return
@@ -151,6 +151,7 @@ func (v *recordHTTPFieldReader) finish(r *RecordHTTPReader, out *recordTables, e
 		e.Status |= Partial
 	}
 	if e.Delimiter < 0 {
+		e.CompactName = false
 		if v.nested {
 			r.start.finish()
 			e.StartValid = r.start.event.RecordValid
@@ -158,6 +159,8 @@ func (v *recordHTTPFieldReader) finish(r *RecordHTTPReader, out *recordTables, e
 		return *e
 	}
 	e.SimpleName = !v.badName && e.NameEnd > e.NameStart
+	e.CompactName = e.CompactName && e.SimpleName && e.NameEnd == e.Delimiter
+	e.EssenceEnd = e.ValueStart
 	e.Numeric = v.project.DecimalLimit > 0 && e.ValueEnd > e.ValueStart && !v.badNumber
 	if v.project.Media != nil && e.ValueEnd > e.ValueStart {
 		if v.padded {
@@ -166,6 +169,7 @@ func (v *recordHTTPFieldReader) finish(r *RecordHTTPReader, out *recordTables, e
 		var facts MediaFacts
 		v.media.finish(&facts)
 		e.ValueClass = facts.Classes
+		e.EssenceEnd = facts.EssenceEnd
 	}
 	if v.project.Parameter != nil {
 		e.Parameter = v.param.finish(e.ValueEnd)

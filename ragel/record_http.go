@@ -79,6 +79,13 @@ func CompileRecordHTTPPlan(s RecordHTTPSpec) (*RecordHTTPPlan, error) {
 // TokenStart:TokenEnd is the first selected suffix token, zero if absent.
 type RecordHTTPLine struct {
 	HeaderEvent
+	// EssenceEnd is the trimmed end before the first media parameter.
+	// Request projections additionally expose the pseudo-value start
+	// (zero for a missing second colon), extra vocabulary and fold facts.
+	EssenceEnd, PseudoStart                                int
+	FoldFirst                                              byte // first non-space byte of a continuation
+	ExtraID                                                uint16
+	CompactName, PseudoExact, FoldHit, FoldContent         bool
 	Parameter                                              RecordHTTPParameter
 	ValueClass, MemberClasses                              Class
 	Decimal, MemberEnd                                     int
@@ -118,6 +125,7 @@ type RecordHTTPFacts struct {
 // separator and the first provisional LF checkpoint survive a feed.
 // The caller provides bounded metadata tables, not a message buffer.
 type RecordHTTPReader struct {
+	request                                *requestRecordState
 	p                                      *RecordHTTPPlan
 	out                                    recordTables
 	f, lf                                  RecordHTTPFacts
@@ -196,9 +204,22 @@ func (r *RecordHTTPReader) feed(src []byte, final bool, out *recordTables) (used
 		r.f.Next++
 		used++
 		if r.pending {
-			if !r.nextCR && r.cr > 0 && c == '\r' {
+			if !r.nextCR && (r.cr > 0 || r.request != nil && r.request.mode != RequestFields) && c == '\r' {
 				r.nextCR = true
 				continue
+			}
+			if r.request != nil && c == '\n' {
+				end := r.lfPos
+				if r.cr > 0 {
+					end--
+				}
+				r.commit(out, r.lfPos, true, false)
+				if !r.nextCR {
+					r.f.BareBreak = true
+					r.f.Status |= Invalid | Recovered
+				}
+				r.separate(end)
+				return used, nil
 			}
 			if r.nextCR && c == '\n' {
 				r.commit(out, r.lfPos-1, true, true)
@@ -310,8 +331,11 @@ func (r *RecordHTTPReader) flushCR(out *recordTables, pos int) {
 
 func (r *RecordHTTPReader) put(out *recordTables, pos int, c byte) {
 	r.mark(c)
-	if r.first {
+	if r.first && !r.request.fieldsFirst() {
 		r.start.consume(c)
+		if r.request != nil {
+			r.request.start(&r.start, pos, c)
+		}
 		e := &r.start.event
 		if i := r.start.n - 1; e.RecordMethod != "" && i >= e.Record.Start && i < e.Record.End {
 			u := &r.start.uri
@@ -334,13 +358,16 @@ func (r *RecordHTTPReader) put(out *recordTables, pos int, c byte) {
 				}
 			}
 		}
-		if r.p.strict || r.response || len(out.lines) == 0 {
+		if r.p.strict || r.response || len(out.lines) == 0 || r.request.ownsStart() {
 			return
 		}
 	} else if r.f.Lines >= len(out.lines) {
 		return
 	}
 	r.field.put(r, out, pos, c)
+	if r.request != nil {
+		r.request.field(&r.field, pos, c)
+	}
 }
 
 func (r *RecordHTTPReader) commit(out *recordTables, end int, terminated, sep bool) {
@@ -369,6 +396,13 @@ func (r *RecordHTTPReader) commit(out *recordTables, end int, terminated, sep bo
 	r.cr = n
 	r.flushCR(out, end)
 	r.cr = held
+	if r.first && r.request.fieldsFirst() {
+		r.f.First = StartLine{Start: r.line, End: end, Next: next, Terminated: terminated, QueryStart: -1, AuthorityStart: -1, AuthorityEnd: -1}
+		if !terminated {
+			r.f.First.Status = Partial
+		}
+		r.first = false
+	}
 	if r.first {
 		r.start.cr = next - end
 		if terminated {
@@ -376,6 +410,9 @@ func (r *RecordHTTPReader) commit(out *recordTables, end int, terminated, sep bo
 		}
 		r.start.event.Terminated = terminated
 		r.start.finish()
+		if r.request != nil {
+			r.request.endStart(&r.start)
+		}
 		r.f.First = r.start.event
 		e, u := &r.f.First, &r.start.uri
 		if e.RecordValid && !e.Unusual && u.http && (u.phase == 3 || u.phase == 5) {
@@ -392,7 +429,7 @@ func (r *RecordHTTPReader) commit(out *recordTables, end int, terminated, sep bo
 			}
 		}
 		r.first = false
-		if r.p.strict || r.response || r.f.First.RecordValid {
+		if r.p.strict || r.response || r.f.First.RecordValid || r.request.ownsStart() {
 			r.f.HasStart = true
 			r.f.Status |= r.f.First.Status
 			return
@@ -403,6 +440,9 @@ func (r *RecordHTTPReader) commit(out *recordTables, end int, terminated, sep bo
 		return
 	}
 	e := r.field.finish(r, out, end, next, terminated)
+	if x := r.request; x != nil && x.mode == RequestPseudo && e.PseudoExact && e.PseudoID != 0 && e.PseudoID == x.p.pseudoPath {
+		x.endTarget()
+	}
 	e.MemberEnd = r.f.Members
 	out.lines[r.f.Lines] = e
 	r.f.Lines++
