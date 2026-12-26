@@ -20,10 +20,11 @@ type QuotedSpec struct {
 
 // QuotedPlan is immutable. Each cursor owns the state for one view.
 type QuotedPlan struct {
-	class    [256]byte
-	text     [256]uint16
-	literals *LiteralMask
-	lens     [16]int
+	class      [256]byte
+	text       [256]uint16
+	literals   *LiteralMask
+	lens       [16]int
+	jsonSpaces bool
 }
 
 const (
@@ -69,6 +70,13 @@ func CompileQuotedPlan(spec QuotedSpec) (*QuotedPlan, error) {
 		p.literals, err = CompileLiteralMask(decl)
 		if err != nil {
 			return nil, err
+		}
+	}
+	p.jsonSpaces = spec.Quote == '"' && spec.Escape == '\\'
+	for i, class := range p.class {
+		if (class == quotedSpace) != jsonSpace(byte(i)) {
+			p.jsonSpaces = false
+			break
 		}
 	}
 	return p, nil
@@ -144,6 +152,32 @@ func (c *QuotedCursor) count(q *QuoteCounts, b byte, end int) {
 // or the same QuoteCounts throughout this view. Call until false to finish
 // the shape and literal observations after the last quoted region.
 func (c *QuotedCursor) Next(counts *QuoteCounts) (QuotedSpan, bool) {
+	return c.next(counts, nil)
+}
+
+// NextRecord also reduces the same unquoted bytes and committed strings
+// into a field-local, bounded JSONRecordIndex. Reset the index before use.
+// Always drain this cursor even after a malformed record. Its lexical
+// spans and counts remain available independently of record validity.
+func (c *QuotedCursor) NextRecord(counts *QuoteCounts, record *JSONRecordIndex) (QuotedSpan, bool) {
+	if record == nil || record.done {
+		return c.next(counts, nil)
+	}
+	if c.plan == nil || !c.plan.jsonSpaces || c.limit != len(c.data) || record.size != len(c.data) {
+		record.status |= Invalid
+		return c.next(counts, nil)
+	}
+	record.units = JSONTextMarks{}
+	q, ok := c.next(counts, record)
+	if ok {
+		record.quote(q.Start-1, q.End+1, q.Escaped, q.Closed)
+	} else {
+		record.Finish()
+	}
+	return q, ok
+}
+
+func (c *QuotedCursor) next(counts *QuoteCounts, record *JSONRecordIndex) (QuotedSpan, bool) {
 	p := c.plan
 	b := c.data
 	i := c.pos
@@ -200,10 +234,32 @@ func (c *QuotedCursor) Next(counts *QuoteCounts) (QuotedSpan, bool) {
 				if t == quotedEscape {
 					q.Escaped = true
 					if i < len(b) {
+						code := b[i]
 						if counts != nil {
-							c.count(counts, b[i], i+1)
+							c.count(counts, code, i+1)
 						}
 						i++
+						if record != nil && code == 'u' {
+							// Consume only the confirmed hex prefix. An invalid
+							// byte still belongs to the surrounding quote.
+							var unit uint16
+							start := i
+							for i < len(b) && i-start < 4 {
+								d := unhexByte(b[i])
+								if d < 0 {
+									break
+								}
+								unit = unit<<4 | uint16(d)
+								q.Tags |= byte(p.text[b[i]])
+								if counts != nil {
+									c.count(counts, b[i], i+1)
+								}
+								i++
+							}
+							if i-start == 4 {
+								record.units.unit(unit)
+							}
+						}
 					}
 				} else {
 					q.Tags |= byte(p.text[x])
@@ -211,6 +267,9 @@ func (c *QuotedCursor) Next(counts *QuoteCounts) (QuotedSpan, bool) {
 			}
 			q.End, q.Next, c.pos = i, i, i
 			return q, true
+		}
+		if record != nil {
+			record.outside(ch, i-1)
 		}
 		if c.Bad < 0 {
 			switch what {

@@ -168,16 +168,20 @@ func (s *jsonStringState) simple(code byte) {
 	}
 }
 
+func (m *JSONTextMarks) unit(u uint16) {
+	switch {
+	case u < 32:
+		m.EscapedC0 |= uint32(1) << u
+	case u == 0x2028:
+		m.EscapedLine = true
+	case u == 0x2029:
+		m.EscapedParagraph = true
+	}
+}
+
 func (s *jsonStringState) unicode(u uint16) {
 	if s.wantMarks {
-		switch {
-		case u < 32:
-			s.marks.EscapedC0 |= uint32(1) << u
-		case u == 0x2028:
-			s.marks.EscapedLine = true
-		case u == 0x2029:
-			s.marks.EscapedParagraph = true
-		}
+		s.marks.unit(u)
 	}
 	f := &s.facts
 	f.UnicodeUnits++

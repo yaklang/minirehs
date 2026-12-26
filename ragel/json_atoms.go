@@ -45,30 +45,63 @@ func InspectJSONNumberForm(raw []byte) (f JSONNumberForm) {
 			return f
 		}
 	}
-	for i := 1; i+1 < len(raw); i++ {
-		if raw[i]|32 != 'e' {
-			continue
+	var e jsonExplicitPower
+	for _, c := range raw[1:] {
+		e.step(c)
+	}
+	return e.apply(f)
+}
+
+// jsonExplicitPower observes the first explicit exponent without retaining
+// the coefficient. A malformed suffix has no projected numeric form.
+type jsonExplicitPower struct {
+	magnitude          int
+	phase              byte
+	negative, overflow bool
+}
+
+const (
+	exponentNone byte = iota
+	exponentStart
+	exponentSign
+	exponentDigits
+	exponentInvalid
+)
+
+func (e *jsonExplicitPower) step(c byte) {
+	switch e.phase {
+	case exponentNone:
+		if c|32 == 'e' {
+			e.phase = exponentStart
 		}
-		raw = raw[i+1:]
-		if raw[0] == '-' || raw[0] == '+' {
-			f.NegativeExponent = raw[0] == '-'
-			raw = raw[1:]
+		return
+	case exponentInvalid:
+		return
+	case exponentStart:
+		if c == '+' || c == '-' {
+			e.phase, e.negative = exponentSign, c == '-'
+			return
 		}
-		if len(raw) == 0 {
-			return JSONNumberForm{}
-		}
-		for _, c := range raw {
-			if c-'0' > 9 {
-				return JSONNumberForm{}
-			}
-			d := int(c - '0')
-			if f.Exponent > (int(^uint(0)>>1)-d)/10 {
-				f.ExponentOverflow = true
-			} else if !f.ExponentOverflow {
-				f.Exponent = f.Exponent*10 + d
-			}
-		}
-		break
+	}
+	d := int(c - '0')
+	if d > 9 {
+		e.phase = exponentInvalid
+		return
+	}
+	e.phase = exponentDigits
+	if e.magnitude > (int(^uint(0)>>1)-d)/10 {
+		e.overflow = true
+	} else if !e.overflow {
+		e.magnitude = e.magnitude*10 + d
+	}
+}
+
+func (e *jsonExplicitPower) apply(f JSONNumberForm) JSONNumberForm {
+	switch e.phase {
+	case exponentInvalid, exponentSign:
+		return JSONNumberForm{}
+	case exponentDigits:
+		f.Exponent, f.NegativeExponent, f.ExponentOverflow = e.magnitude, e.negative, e.overflow
 	}
 	return f
 }

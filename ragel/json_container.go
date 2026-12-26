@@ -551,8 +551,20 @@ type JSONCursor struct {
 
 func (p *JSONContainerPlan) Read(data []byte, parent uint64) JSONCursor {
 	var c JSONCursor
+	p.ReadInto(data, parent, &c)
+	return c
+}
+
+// ReadInto starts the same contiguous view as Read in caller-owned
+// scratch. Reusing a cursor drops prior input and all pending state.
+// The large inline buffers never need a second return-value slot.
+func (p *JSONContainerPlan) ReadInto(data []byte, parent uint64, c *JSONCursor) {
+	if c == nil {
+		return
+	}
 	if p == nil {
-		return c
+		*c = JSONCursor{}
+		return
 	}
 	var scratch *GrammarStream
 	if p.components.Plan != nil {
@@ -560,7 +572,7 @@ func (p *JSONContainerPlan) Read(data []byte, parent uint64) JSONCursor {
 	}
 	_ = c.ResetFields(p, 0, scratch, nil)
 	c.root, c.data = parent, data
-	return c
+	c.ProbeNext, c.ProbeContainers, c.probing = false, false, false
 }
 
 // Next returns a pending JSONPrefix only when requested. If the consumer
