@@ -47,6 +47,7 @@ func (r *FormReader) Reset(p *FormPlan, start int, x FormComponents, observer fu
 		return errGrammarOffset
 	}
 	r.p = p
+	r.assignment = assignmentState{}
 	r.pos = start
 	r.active, r.done, r.status = false, false, 0
 	r.components.stream.Reset(x.Plan, observer)
@@ -137,6 +138,7 @@ func (r *FormReader) Next(chunk []byte, final bool, out *FormEvent) (used int, o
 }
 
 type formScan struct {
+	assignment      assignmentState
 	start, end, pos int
 	plus            [8]int
 	count, extraAt  int
@@ -149,6 +151,9 @@ type formScan struct {
 func (c *formScan) begin(p *FormPlan, out *FormPair, index *FormIndex) {
 	c.count, c.extraAt = 0, 0
 	c.details = FormDetails{}
+	if p.assignment != nil {
+		c.assignment = assignmentState{facts: Assignment{KeyHash: 2166136261}}
+	}
 	c.start = c.pos
 	*out = FormPair{Start: c.pos, Equal: -1}
 	if index != nil {
@@ -199,6 +204,22 @@ func (c *formScan) read(p *FormPlan, raw []byte, final bool, out *FormPair, inde
 			if lex != nil {
 				lex.stream.acceptByte(ch)
 			}
+			if a := p.assignment; a != nil {
+				// Activate the exact-name DFA only for a possible first
+				// byte. Once excluded, suffixes cannot revive this key.
+				x := &c.assignment
+				if base+i == c.start {
+					x.keyActive = a.head[ch]
+				}
+				x.facts.KeyHash = (x.facts.KeyHash ^ uint32(asciiLowerLUT[ch])) * 16777619
+				x.facts.KeyTags |= a.tags[ch]
+				if x.keyActive {
+					x.keyAC, x.keyWord, _ = a.keys.ac[1].Step(x.keyAC, ch)
+				}
+				if x.ac != 0 || x.deferred != 0 || a.start[ch] {
+					x.facts.KeyTokens |= x.fragment(a, ch)
+				}
+			}
 			if ch == '?' && base+i == c.start {
 				c.details.Introduced = true
 			}
@@ -230,6 +251,9 @@ func (c *formScan) read(p *FormPlan, raw []byte, final bool, out *FormPair, inde
 			c.pos = base + i
 			return false
 		}
+		if p.assignment != nil {
+			c.assignment.finishKey(p.assignment, base+i-c.start, i < len(raw))
+		}
 		out.RawBase64Alphabet = classes == 7
 		out.Name.Exact = state&names.exact != 0
 		out.Name.Contains = out.Name.first != 0
@@ -254,8 +278,8 @@ func (c *formScan) read(p *FormPlan, raw []byte, final bool, out *FormPair, inde
 
 	if out.Equal >= 0 {
 		first := out.Equal + 1
-		flags, last := out.ValueFlags, c.last
-		if lex == nil && final && base+i == first {
+		flags, last := uint32(out.ValueFlags)|uint32(c.assignment.facts.ValueTags)<<16, c.last
+		if lex == nil && final && base+i == first && p.assignment == nil {
 			if i < len(raw) {
 				// The finite prefix either selects a compiled object
 				// continuation or excludes it for this entire value.
@@ -292,6 +316,9 @@ func (c *formScan) read(p *FormPlan, raw []byte, final bool, out *FormPair, inde
 			if lex != nil {
 				lex.stream.acceptByte(ch)
 			}
+			if a := p.assignment; a != nil && (c.assignment.ac != 0 || c.assignment.deferred != 0 || a.start[ch]) {
+				c.assignment.facts.ValueTokens |= c.assignment.fragment(a, ch)
+			}
 			at := base + i
 			if ch == '+' {
 				c.details.ValuePlus = true
@@ -304,6 +331,7 @@ func (c *formScan) read(p *FormPlan, raw []byte, final bool, out *FormPair, inde
 				c.object.step(p.objects, ch, at-first)
 			}
 			if at == first && ch == p.root && p.root != 0 {
+				flags |= p.value[ch] & 0xffff0000
 				out.Rooted = true
 			} else {
 				flags |= p.value[ch]
@@ -317,6 +345,9 @@ func (c *formScan) read(p *FormPlan, raw []byte, final bool, out *FormPair, inde
 			if ch == '&' {
 				break
 			}
+			if a := p.assignment; a != nil && (c.assignment.ac != 0 || c.assignment.deferred != 0 || a.start[ch]) {
+				c.assignment.facts.ValueTokens |= c.assignment.fragment(a, ch)
+			}
 			if ch == '+' {
 				c.details.ValuePlus = true
 				c.notePlus(base + i)
@@ -325,11 +356,15 @@ func (c *formScan) read(p *FormPlan, raw []byte, final bool, out *FormPair, inde
 			i++
 		}
 	valueEnd:
-		out.ValueFlags = flags
+		out.ValueFlags = uint16(flags)
+		c.assignment.facts.ValueTags = uint16(flags >> 16)
 		if i == len(raw) && !final {
 			c.last = last
 			c.pos = base + i
 			return false
+		}
+		if p.assignment != nil && i < len(raw) {
+			c.assignment.facts.ValueTokens |= c.assignment.deferred
 		}
 		n := base + i - first
 		c.details.PaddingOnly = n == 0 || n == 1 && last == '='

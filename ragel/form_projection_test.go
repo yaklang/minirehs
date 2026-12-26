@@ -1,0 +1,166 @@
+package ragel
+
+import (
+	"bytes"
+	"hash/fnv"
+	"strings"
+	"testing"
+)
+
+func assignmentExample(t testing.TB) *FormPlan {
+	t.Helper()
+	s := AssignmentSpec{Keys: []Word{
+		{1, "page", WordExact, 1, true},
+		{2, "sort", WordExact, 2, true},
+		{3, "age", WordExact, 4, true},
+	}, Fragments: []LiteralBit{{0, "%2"}, {1, "%2f"}, {2, "On"}, {3, "rr"}}, Followed: 1}
+	s.Tags['+'] = 1
+	s.Tags['%'] = 2
+	s.Tags['='] = 4
+	s.Tags['/'] = 8
+	p, err := CompileAssignments(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return newFormProjection(t).WithAssignments(p)
+}
+
+func refAssignment(b []byte, more bool) Assignment {
+	low := bytes.Clone(b)
+	for i, c := range low {
+		if c >= 'A' && c <= 'Z' {
+			low[i] = c + 32
+		}
+	}
+	k, v, _ := bytes.Cut(low, []byte("="))
+	var a Assignment
+	h := fnv.New32a()
+	h.Write(k)
+	a.KeyHash = h.Sum32()
+	switch string(k) {
+	case "page":
+		a.KeyClass = 1
+	case "sort":
+		a.KeyClass = 2
+	case "age":
+		a.KeyClass = 4
+	}
+	for i, part := range [][]byte{k, v} {
+		var tags uint16
+		for j, c := range []byte("+%=/") {
+			if bytes.IndexByte(part, c) >= 0 {
+				tags |= 1 << j
+			}
+		}
+		var mask uint64
+		for j, q := range []string{"%2", "%2f", "on", "rr"} {
+			if pos := strings.Index(string(part), q); pos >= 0 && (j != 0 || pos+2 < len(part) || more || i == 0 && len(k) < len(low)) {
+				mask |= 1 << j
+			}
+		}
+		if i == 0 {
+			a.KeyTags, a.KeyTokens = tags, mask
+		} else {
+			a.ValueTags, a.ValueTokens = tags, mask
+		}
+	}
+	return a
+}
+
+func checkAssignmentProjection(t testing.TB, p *FormPlan, b []byte, cut int) {
+	t.Helper()
+	ref := p.WithAssignments(nil).Read(b)
+	cur := p.Read(b)
+	var streaming FormReader
+	if streaming.Reset(p, 11, FormComponents{}, nil) != nil {
+		t.Fatal("reset")
+	}
+	for i, block := range [][]byte{b[:cut], b[cut:]} {
+		for {
+			var event FormEvent
+			n, ok, err := streaming.Next(block, i == 1, &event)
+			if err != nil || n > len(block) || n == 0 && len(block) != 0 {
+				t.Fatal("read", err)
+			}
+			block = block[n:]
+			if !ok {
+				if len(block) > 0 {
+					t.Fatal("dropped tail")
+				}
+				break
+			}
+			var got, want FormPair
+			if !ref.Next(&want, nil) || !cur.Next(&got, nil) || got != want || cur.Details() != ref.Details() {
+				t.Fatalf("framing changed %+v/%+v", got, want)
+			}
+			expected := refAssignment(b[got.Start:got.End], got.End < len(b))
+			if cur.Assignment() != expected || streaming.Assignment() != expected {
+				t.Fatalf("split %d field %q one=%+v streamed=%+v want=%+v", cut, b[got.Start:got.End], cur.Assignment(), streaming.Assignment(), expected)
+			}
+			if len(block) == 0 {
+				break
+			}
+		}
+	}
+	if cur.Next(new(FormPair), nil) || ref.Next(new(FormPair), nil) {
+		t.Fatal("uncommitted input")
+	}
+}
+func TestFormAssignmentProjection(t *testing.T) {
+	p := assignmentExample(t)
+	for _, s := range []string{"", "PAGE=/a+b&sort=down&Age=23", "Page=rrra+rR&On=one", "a=%2f&b=%2", "%2=F&term=x%2&x=%2", "none&&keyonly&b==c&", "%22tAg%3D=x&k=%22tag%3dq%22", "age==&aGe=/%2F", "A+%2R=Y&o=n&z=R&r=+"} {
+		for i := 0; i <= len(s); i++ {
+			checkAssignmentProjection(t, p, []byte(s), i)
+		}
+	}
+	for _, decl := range []AssignmentSpec{{Keys: []Word{{ID: 1, Text: "nn"}}}, {Followed: 1}, {Fragments: []LiteralBit{{67, "key"}}}} {
+		if _, err := CompileAssignments(decl); err == nil {
+			t.Fatal("invalid assignment program")
+		}
+	}
+	raw := []byte("PAGE=/a+b&sort=down&Age=23")
+	if n := testing.AllocsPerRun(200, func() {
+		c := p.Read(raw)
+		var f FormPair
+		for c.Next(&f, nil) {
+			if c.Assignment().KeyClass == 0 {
+				panic("missing class")
+			}
+		}
+	}); n != 0 {
+		t.Fatalf("allocs %.2f", n)
+	}
+}
+func FuzzFormAssignmentProjection(f *testing.F) {
+	p := assignmentExample(f)
+	for _, s := range []string{"page=one&age=%2F", "&&a==&", "o=n&%2=R&k=%2", "a=%22tag%3dON%22", "sort=a+b&b=RR"} {
+		f.Add([]byte(s), uint16(2))
+	}
+	f.Fuzz(func(t *testing.T, b []byte, cut uint16) {
+		if len(b) > 2048 {
+			t.Skip()
+		}
+		checkAssignmentProjection(t, p, b, int(cut)%(len(b)+1))
+	})
+}
+
+func TestFormProjectionResetAndIsolation(t *testing.T) {
+	p := assignmentExample(t)
+	var r FormReader
+	var e FormEvent
+	for i, plan := range []*FormPlan{p, p.WithAssignments(nil), p} {
+		if err := r.Reset(plan, 0, FormComponents{}, nil); err != nil {
+			t.Fatal(err)
+		}
+		b := []byte("PAGE=/%2F+rr")
+		if _, ok, err := r.Next(b, true, &e); !ok || err != nil {
+			t.Fatal(err)
+		}
+		if (r.Assignment() == (Assignment{})) != (i == 1) {
+			t.Fatal("previous field survived reset")
+		}
+		if e.ValueFlags != 5 || !e.Rooted {
+			t.Fatalf("wrong translated tags: %+v", e)
+		}
+	}
+}

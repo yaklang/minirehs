@@ -1,0 +1,132 @@
+package ragel
+
+import (
+	"errors"
+	"math/bits"
+)
+
+// AssignmentSpec attaches optional wire facts to a form grammar. Terms
+// are folded exact names, with Class distinguishing caller-defined
+// roles. Tags and Fragments describe raw component bytes, before plus
+// translation. A fragment may not cross '=' from key to value or '&'.
+// Followed defers the indicated fragment bits until another byte arrives
+// (the structural separator counts, but not the next component's bytes).
+type AssignmentSpec struct {
+	Keys      []Word
+	Tags      [256]uint16
+	Fragments []LiteralBit
+	Followed  uint64
+}
+
+type AssignmentPlan struct {
+	head      [256]bool
+	keys      grammarLexicon
+	tags      [256]uint16
+	fragments *LiteralMask
+	start     [256]bool
+	followed  uint64
+}
+
+func CompileAssignments(s AssignmentSpec) (*AssignmentPlan, error) {
+	p := &AssignmentPlan{tags: s.Tags, followed: s.Followed}
+	for _, w := range s.Keys {
+		if !w.FoldASCII || w.Match != WordExact {
+			return nil, errors.New("ragel: assignment keys require folded exact words")
+		}
+	}
+	if err := p.keys.compile(s.Keys); err != nil {
+		return nil, err
+	}
+	for _, w := range s.Keys {
+		c := w.Text[0]
+		p.head[c] = true
+		if isAlphaASCII(c) {
+			p.head[c^32] = true
+		}
+	}
+	var known uint64
+	if len(s.Fragments) > 0 {
+		m, err := CompileLiteralMask(s.Fragments)
+		if err != nil {
+			return nil, err
+		}
+		p.fragments = m
+		for _, w := range s.Fragments {
+			if w.Bit > 63 {
+				return nil, errors.New("ragel: assignment fragment exceeds 64 bits")
+			}
+			known |= 1 << w.Bit
+			c := w.Text[0]
+			p.start[c] = true
+			if isAlphaASCII(c) {
+				p.start[c^32] = true
+			}
+		}
+	}
+	if p.followed&^known != 0 {
+		return nil, errors.New("ragel: undeclared deferred assignment fragment")
+	}
+	return p, nil
+}
+
+// WithAssignments returns an independent immutable form plan sharing
+// its grammar with p. Passing nil removes the optional projection.
+func (p *FormPlan) WithAssignments(a *AssignmentPlan) *FormPlan {
+	clone := *p
+	clone.assignment = a
+	// The low half is the translated value view. Wire tags in the
+	// upper half describe the same octet before any form translation.
+	for i := range clone.value {
+		clone.value[i] &= 65535
+		if a != nil {
+			clone.value[i] |= uint32(a.tags[i]) << 16
+		}
+	}
+	return &clone
+}
+
+// Assignment describes one raw field. KeyHash is ASCII-folded FNV-1a,
+// suitable only for a conservative duplicate hint. A hash match cannot
+// establish identity. No key, value or decoded text is retained.
+type Assignment struct {
+	KeyTokens, ValueTokens uint64
+	KeyClass               Class
+	KeyHash                uint32
+	KeyTags, ValueTags     uint16
+}
+
+type assignmentState struct {
+	facts     Assignment
+	keyWord   uint64
+	deferred  uint64
+	keyAC, ac uint16
+	keyActive bool
+}
+
+// Assignment returns the last committed raw projection. It is zero
+// when the plan omitted this operation.
+func (c *FormCursor) Assignment() Assignment { return c.assignment.facts }
+
+// Assignment is valid immediately after a successful Next.
+func (r *FormReader) Assignment() Assignment { return r.assignment.facts }
+
+func (s *assignmentState) fragment(p *AssignmentPlan, c byte) uint64 {
+	out := s.deferred
+	var hits uint64
+	s.ac, hits, _ = p.fragments.Step(s.ac, c)
+	s.deferred = hits & p.followed
+	return out | hits&^p.followed
+}
+
+func (s *assignmentState) finishKey(p *AssignmentPlan, width int, more bool) {
+	if more {
+		s.facts.KeyTokens |= s.deferred
+	}
+	s.ac, s.deferred = 0, 0
+	for v := s.keyWord; v != 0; v &= v - 1 {
+		k := bits.TrailingZeros64(v)
+		if int(p.keys.size[k]) == width {
+			s.facts.KeyClass |= p.keys.classes[k]
+		}
+	}
+}

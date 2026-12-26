@@ -16,9 +16,10 @@ type FormSpec struct {
 // FormPlan is immutable. Only the optional index projection needs state
 // beyond a single pair. A nil FormIndex disables subscript projection.
 type FormPlan struct {
+	assignment        *AssignmentPlan
 	names             *NamePlan
 	objects           *EncodedObjectPlan
-	value             [256]uint16
+	value             [256]uint32
 	root              byte
 	literalPlus       bool
 	maxDepth, maxPart uint8
@@ -32,8 +33,11 @@ func CompileFormPlan(s FormSpec) (*FormPlan, error) {
 	if s.Names == nil {
 		s.Names, _ = CompileNamePlan(NameSpec{})
 	}
-	p := &FormPlan{names: s.Names, objects: s.Objects, value: s.ValueFlags, root: s.Root,
+	p := &FormPlan{names: s.Names, objects: s.Objects, root: s.Root,
 		maxDepth: uint8(s.MaxDepth), maxPart: uint8(s.MaxPartBytes)}
+	for c, v := range s.ValueFlags {
+		p.value[c] = uint32(v)
+	}
 	p.value['+'] = p.value[' ']
 	return p, nil
 }
@@ -46,7 +50,7 @@ func CompileQueryPlan(spec FormSpec) (*FormPlan, error) {
 		return nil, err
 	}
 	p.literalPlus = true
-	p.value['+'] = spec.ValueFlags['+']
+	p.value['+'] = uint32(spec.ValueFlags['+'])
 	return p, nil
 }
 
