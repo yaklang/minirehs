@@ -242,3 +242,28 @@ func (p *literalPositions) outputs(seen uint64) (uint64, uint64) {
 	}
 	return out[0], out[1]
 }
+
+// LiteralView accumulates the exact alphabet and folded dictionary facts
+// of a single view. The zero value starts a new field. Use the same plan
+// for all chunks of a field. No source bytes or output buffers are retained.
+type LiteralView struct {
+	Bits  [2]uint64
+	Mask  [4]uint64
+	state uint16
+}
+
+// Observe advances only over the supplied chunk. Substring matches may
+// cross physical chunk boundaries. A delimiter has no special meaning
+// unless the caller ends this view and starts another.
+func (m *LiteralMask) Observe(a *LiteralView, chunk []byte) {
+	state := a.state
+	lo, hi := a.Bits[0], a.Bits[1]
+	for _, c := range chunk {
+		a.Mask[c>>6] |= 1 << (c & 63)
+		var x, y uint64
+		state, x, y = m.Step(state, c)
+		lo |= x
+		hi |= y
+	}
+	a.Bits, a.state = [2]uint64{lo, hi}, state
+}

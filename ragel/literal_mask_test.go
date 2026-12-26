@@ -197,3 +197,31 @@ func TestLiteralMaskPackedBoundary(t *testing.T) {
 		}
 	}
 }
+
+func TestLiteralViewEveryCut(t *testing.T) {
+	p, err := CompileLiteralMask([]LiteralBit{{0, "sample"}, {2, "PLE"}, {70, "am"}, {126, "AM"}, {127, "\x00x"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range []string{"", "ample", "xSaMpLE!", "\x00X\xff", "xxampl", "aMsample"} {
+		b := []byte(s)
+		x, y := p.Matches(b)
+		var mask [4]uint64
+		for _, c := range b {
+			mask[c>>6] |= 1 << (c & 63)
+		}
+		for i := 0; i <= len(b); i++ {
+			var got LiteralView
+			p.Observe(&got, b[:i])
+			p.Observe(&got, nil)
+			p.Observe(&got, b[i:])
+			if got.Bits != [2]uint64{x, y} || got.Mask != mask {
+				t.Fatalf("%q cut=%d %+v", s, i, got)
+			}
+		}
+	}
+	b := []byte("example")
+	if n := testing.AllocsPerRun(100, func() { var v LiteralView; p.Observe(&v, b) }); n != 0 {
+		t.Fatal(n)
+	}
+}
