@@ -26,18 +26,11 @@ type CookieSpec struct {
 
 // CookiePlan is immutable. Read creates an independent cursor per field.
 type CookiePlan struct {
-	key                          [256]cookieKeyByte
-	starts, anchored, hit, exact uint64
-	orphans                      *ASCIIClassifier
-	objects                      *EncodedObjectPlan
-	forms                        *ASCIIClassifier
-	limit, formLimit             int
-}
-
-type cookieKeyByte struct {
-	positions uint64
-	shape     uint32
-	invalid   uint8
+	names            *NamePlan
+	orphans          *ASCIIClassifier
+	objects          *EncodedObjectPlan
+	forms            *ASCIIClassifier
+	limit, formLimit int
 }
 
 // CompileCookiePlan packs anchored and unanchored name expressions into
@@ -47,69 +40,20 @@ func CompileCookiePlan(spec CookieSpec) (*CookiePlan, error) {
 		return nil, errors.New("ragel: invalid cookie value projection")
 	}
 	p := &CookiePlan{objects: spec.Objects, forms: spec.Forms, limit: spec.MaxValueBytes, formLimit: spec.MaxFormBytes}
-	for i := range p.key {
-		c := byte(i)
-		switch {
-		case c >= 'A' && c <= 'Z':
-			p.key[i].shape = 1
-		case c == '.':
-			p.key[i].shape = 1 << 8
-		case c >= 'a' && c <= 'z':
-			p.key[i].shape = 1 << 16
-		case c >= '0' && c <= '9' || c == '_':
-			p.key[i].shape = 1 << 24
-		default:
-			if !cookieNameOctet(c) {
-				p.key[i].invalid = 1
-			}
-		}
-	}
-	n := 0
-	for group, words := range [][]string{spec.NameContains, spec.NameExact} {
-		for _, w := range words {
-			if len(w) == 0 || len(w) > 64-n {
-				return nil, errors.New("ragel: empty or oversized cookie name pattern")
-			}
-			if group == 0 {
-				p.starts |= 1 << n
-			} else {
-				p.anchored |= 1 << n
-			}
-			for i := 0; i < len(w); i++ {
-				c := w[i]
-				if c >= 128 || c == ';' || c == '=' {
-					return nil, errors.New("ragel: invalid cookie name pattern")
+	for _, group := range [][]string{spec.NameContains, spec.NameExact} {
+		for _, pattern := range group {
+			for i := 0; i < len(pattern); i++ {
+				if pattern[i] == ';' || pattern[i] == '=' {
+					return nil, errors.New("ragel: delimiter in cookie name pattern")
 				}
-				p.key[c].positions |= 1 << n
-				if group == 0 && isAlphaASCII(c) {
-					p.key[c^32].positions |= 1 << n
-				}
-				n++
-			}
-			if group == 0 {
-				p.hit |= 1 << (n - 1)
-			} else {
-				p.exact |= 1 << (n - 1)
 			}
 		}
 	}
-	if spec.NameSpecial != "" {
-		if n >= 64 {
-			return nil, errors.New("ragel: cookie name matcher exceeds 64 positions")
-		}
-		p.starts |= 1 << n
-		p.hit |= 1 << n
-		for i := 0; i < len(spec.NameSpecial); i++ {
-			c := spec.NameSpecial[i]
-			if c >= 128 {
-				return nil, errors.New("ragel: non-ASCII special name character")
-			}
-			p.key[c].positions |= 1 << n
-			if isAlphaASCII(c) {
-				p.key[c^32].positions |= 1 << n
-			}
-		}
+	names, err := CompileNamePlan(NameSpec{Contains: spec.NameContains, Exact: spec.NameExact, Special: spec.NameSpecial})
+	if err != nil {
+		return nil, err
 	}
+	p.names = names
 	if len(spec.OrphanHeaders) > 0 {
 		exprs := make([]string, len(spec.OrphanHeaders))
 		for i, v := range spec.OrphanHeaders {
@@ -232,18 +176,19 @@ func (c *CookieCursor) Next(out *CookiePair, names *CookieNames) bool {
 	var invalid uint8
 	h := uint32(2166136261)
 	colon := -1
-	starts := p.starts | p.anchored
+	matcher := p.names
+	starts := matcher.starts | matcher.anchored
 	for i < len(raw) {
 		b := raw[i]
 		if b == '=' || b == ';' {
 			break
 		}
-		sym := &p.key[b]
+		sym := &matcher.key[b]
 		shape += sym.shape
 		invalid |= sym.invalid
-		state = (state<<1&^p.anchored | starts) & sym.positions
+		state = (state<<1&^matcher.anchored | starts) & sym.positions
 		seen |= state
-		starts = p.starts
+		starts = matcher.starts
 		h = (h ^ uint32(b)) * 16777619
 		if b == ':' && colon < 0 {
 			colon = i
@@ -254,7 +199,7 @@ func (c *CookieCursor) Next(out *CookiePair, names *CookieNames) bool {
 	if i < len(raw) && raw[i] == '=' {
 		out.Equal = i
 		out.NameShape = shape
-		out.NameMatch = seen&p.hit != 0 || state&p.exact != 0
+		out.NameMatch = seen&matcher.hit != 0 || state&matcher.exact != 0
 		out.BadName = invalid != 0 || a == i
 		if a < i && names != nil {
 			out.Duplicate, out.DuplicateUnknown = names.observe(raw[a:i], h)
@@ -263,7 +208,7 @@ func (c *CookieCursor) Next(out *CookiePair, names *CookieNames) bool {
 		b := raw[i:]
 		end := -1
 		if p.objects != nil && len(b) > 0 && b[0] == '%' {
-			end, out.AssignmentDepth = p.objects.cookieEnd(b)
+			end, _, out.AssignmentDepth = p.objects.fieldEnd(b, ';')
 		}
 		if end < 0 {
 			if p.forms != nil && !out.NameMatch && out.Equal > a {

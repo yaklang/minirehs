@@ -47,22 +47,22 @@ func CompileEncodedObjectPlan(s EncodedObjectSpec) (*EncodedObjectPlan, error) {
 	return p, nil
 }
 
-func (p *EncodedObjectPlan) cookieEnd(b []byte) (int, uint8) {
+func (p *EncodedObjectPlan) fieldEnd(b []byte, sep byte) (int, bool, uint8) {
 	if hasPrefixFoldBytes(b, "%7b%22") {
-		n, _, ok := p.Scan(b, ';', false)
+		n, plus, ok := p.Scan(b, sep, false)
 		if n >= p.minSingle && ok {
-			return n, 1
+			return n, plus, 1
 		}
-		return n, 0
+		return n, plus, 0
 	}
 	if hasPrefixFoldBytes(b, "%257b%2522") {
-		n, _, ok := p.Scan(b, ';', true)
+		n, plus, ok := p.Scan(b, sep, true)
 		if n >= p.minRepeated && ok {
-			return n, 2
+			return n, plus, 2
 		}
-		return n, 0
+		return n, plus, 0
 	}
-	return -1, 0
+	return -1, false, 0
 }
 
 // Scan finds the raw end, a literal plus, and an assignment hint in
