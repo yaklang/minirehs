@@ -374,3 +374,30 @@ func (p Base64Label) Decode(src, dst []byte) TransferFacts {
 	_, f := r.Feed(src, dst, true)
 	return f
 }
+
+// Base64Frame matches a decoded envelope and optionally projects a
+// second, isolated spelling after its prefix. MinSize includes the prefix.
+// The caller owns the field boundary, layer policies and output budget.
+type Base64Frame struct {
+	Outer   Base64Label
+	Prefix  string
+	MinSize int
+	Inner   *Base64Label
+}
+
+// Project returns facts about the final layer. The two layers share dst
+// because the raw decoder emits fewer bytes than it has consumed. No
+// partially decoded inner value is eligible if the envelope failed.
+func (p Base64Frame) Project(src, dst []byte) TransferFacts {
+	f := p.Outer.Decode(src, dst)
+	if f.Status != 0 {
+		return f
+	}
+	if f.Written < p.MinSize || !bytes.HasPrefix(dst[:f.Written], []byte(p.Prefix)) {
+		return TransferFacts{Status: Invalid}
+	}
+	if p.Inner != nil {
+		return p.Inner.Decode(dst[len(p.Prefix):f.Written], dst)
+	}
+	return f
+}

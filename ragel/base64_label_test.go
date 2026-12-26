@@ -39,3 +39,26 @@ func TestBase64Label(t *testing.T) {
 		t.Fatal("short destination reported complete")
 	}
 }
+
+func TestBase64Frame(t *testing.T) {
+	label := Base64Label{TrimPadding: true}
+	p := Base64Frame{Outer: label, Prefix: "id/", MinSize: 5, Inner: &label}
+	enc := base64.StdEncoding.EncodeToString
+	var dst [150]byte
+	for i := 1; i <= 108; i++ {
+		data := bytes.Repeat([]byte{byte(i)}, i)
+		env := []byte(enc([]byte("id/" + enc(data))))
+		f := p.Project(env, dst[:])
+		if f.Status != 0 || !bytes.Equal(dst[:f.Written], data) {
+			t.Fatalf("nested label %d: %+v", i, f)
+		}
+		if p.Project(env, dst[:2]).Status&Overflow == 0 {
+			t.Fatal("short output reported complete")
+		}
+	}
+	for _, b := range []string{"", "id/", "no/AAAA", "id/!%", "id/+-_a"} {
+		if p.Project([]byte(enc([]byte(b))), dst[:]).Status&Invalid == 0 {
+			t.Errorf("accepted invalid layer %q", b)
+		}
+	}
+}
