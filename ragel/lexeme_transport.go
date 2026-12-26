@@ -70,6 +70,21 @@ func (f *LexemeField) BorrowForm(p *PercentPlan) bool {
 	return f.form != nil
 }
 
+// BindFormUnits lets a form consumer reuse individual committed
+// transitions even if the complete normalized spelling has lost case.
+// This does not authorize borrowing the whole view. FormByte checks
+// each span against the original input and restores the case of a
+// percent-escaped ASCII letter from its source class.
+func (f *LexemeField) BindFormUnits() bool {
+	if !f.live() || f.mapping == nil || !lexemeForm.foldAligned(f.mapping) {
+		return false
+	}
+	f.form = f.src
+	return true
+}
+
+var lexemeForm = CompilePercentPlan(PercentOptions{PlusAsSpace: true})
+
 // WithForm binds a complete, immutable, single-field input. Incremental
 // chunks cannot assume the same origins or decoder output coordinates.
 // Returning the cursor by value keeps its borrowed input local to the caller.
@@ -124,7 +139,13 @@ func (c *LexemeCursor) FormByte(b []byte, at, view int) (value byte, width int) 
 					if f.work != nil {
 						f.work.BorrowedFormUnits++
 					}
-					return f.form[view], width
+					v := f.form[view]
+					// For ASCII letters only, the original high nibble
+					// distinguishes upper (4,5) from lower (6,7).
+					if width == 3 && v-'a' < 26 && b[1]-'4' <= 1 {
+						v -= 'a' - 'A'
+					}
+					return v, width
 				}
 			}
 		}

@@ -16,14 +16,12 @@ func (p *IdentifierPlan) BeginField(raw []byte, base int, runs ragel.RunIndex, b
 	return IdentifierField{field: p.projection.Begin(raw, base, runs, buf, work)}
 }
 
-var identifierForm = ragel.CompilePercentPlan(ragel.PercentOptions{PlusAsSpace: true})
-
 // BeginNormalized binds an existing normalized track without treating its
 // logical spelling as the original. Consumers still see original offsets.
 func (p *IdentifierPlan) BeginNormalized(raw []byte, sc *ragel.Scratch, buf *ragel.LexemeBuffer, work *ragel.LexemeWork) (IdentifierField, bool) {
 	field, ok := p.projection.BeginNormalized(raw, 0, sc, buf, work)
 	if ok {
-		field.BorrowForm(identifierForm)
+		field.BindFormUnits()
 	}
 	return IdentifierField{field: field}, ok
 }

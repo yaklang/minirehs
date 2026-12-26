@@ -75,3 +75,66 @@ func TestLexemeHexAlphabet(t *testing.T) {
 		}
 	}
 }
+
+func TestLexemeAlignedFormUnits(t *testing.T) {
+	program := buildMorphemeParityProgram(t, false)
+	words, _ := CompileLexemeProjection(labelPlan(t), 14)
+	const hex = "0123456789ABCDEF"
+	const base = 93
+	for _, prog := range []*Program{program, program.PureGoView()} {
+		sc, err := prog.NewScratch()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var buf LexemeBuffer
+		opts := StreamOptions{EnableInlineDecode: true, CollectMorphology: true}
+		var upper, lower, other int
+		for n := 0; n < 128; n++ {
+			raw := []byte("MixedCaseExample/%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20")
+			at := len(raw)
+			raw = append(raw, '%', hex[n>>4], hex[n&15])
+			raw = append(raw, "LongTextAtEnd"...)
+			if _, err := prog.ScanStream(raw, 0, opts, sc); err != nil {
+				t.Fatal(err)
+			}
+			var stats LexemeWork
+			f, ok := words.BeginNormalized(raw, base, sc, &buf, &stats)
+			if !ok || !f.BindFormUnits() {
+				continue
+			}
+			if _, ok := lexemeForm.Borrow(sc); ok {
+				t.Fatal("folded field borrowed as a whole")
+			}
+			ix := at - 2*16
+			c := f.Cursor(raw, base)
+			b, width := c.FormByte(raw[at:], base+at, ix)
+			if b != byte(n) || width != 3 || stats.BorrowedFormUnits != 1 {
+				t.Fatalf("octet %d yielded %d/%d, borrowed %d", n, b, width, stats.BorrowedFormUnits)
+			}
+			switch {
+			case b >= 'A' && b <= 'Z':
+				upper++
+			case b >= 'a' && b <= 'z':
+				lower++
+			default:
+				other++
+			}
+			if c2 := f.Cursor(raw[at:at+2], base+at); c2.field != nil {
+				if _, n := c2.FormByte(raw[at:], base+at, ix); n != 0 {
+					t.Fatal("crossed chunk")
+				}
+			}
+			b, width = c.FormByte(raw[at:], base+at, ix-1)
+			if b != byte(n) || width != 3 || stats.BorrowedFormUnits != 1 {
+				t.Fatal("borrowed incorrect position")
+			}
+			words.Begin(raw, 0, RunIndex{}, &buf, nil)
+			if b, n2 := c.FormByte(raw[at:], base+at, ix); b != byte(n) || n2 != 3 || stats.BorrowedFormUnits != 1 {
+				t.Fatal("stale cursor")
+			}
+		}
+		if upper != 26 || lower != 26 || other == 0 {
+			t.Fatalf("insufficient eligible units: %d %d %d", upper, lower, other)
+		}
+	}
+}
