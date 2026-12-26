@@ -118,7 +118,7 @@ func CompileHTTPPlan(s HTTPSpec) (*HTTPPlan, error) {
 		p.chunks, _ = CompileChunkPlan(ChunkSpec{Trailers: p.headers})
 	}
 	if len(s.BodyRules) > 0 {
-		body, err := CompileSchema(Schema{Media: p.media, Grammar: Grammar{Rules: s.BodyRules}})
+		body, err := compileSchemaGraph(Schema{Media: p.media, Grammar: Grammar{Rules: s.BodyRules}})
 		if err != nil {
 			return nil, err
 		}
@@ -129,6 +129,7 @@ func CompileHTTPPlan(s HTTPSpec) (*HTTPPlan, error) {
 				return nil, errors.New("ragel: body selector depends on unavailable field")
 			}
 		}
+		body.specialize()
 		p.body = body
 		p.plainBody = p.evaluateBody(MediaReference{})
 	}

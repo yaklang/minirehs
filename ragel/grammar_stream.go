@@ -188,7 +188,7 @@ func (s *GrammarStream) Begin(role Role, rawStart int) error {
 	}
 	s.active = true
 	s.truncated = false
-	s.field = FieldFacts{Role: role, RawStart: rawStart, RawEnd: rawStart}
+	s.field = FieldFacts{Role: role, RawStart: rawStart, RawEnd: rawStart, Active: s.plan.start.forRole(role)}
 	s.raw.begin()
 	s.escape = grammarEscape{}
 	s.json = jsonDecoder{}

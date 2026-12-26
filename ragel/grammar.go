@@ -187,6 +187,7 @@ type GrammarPlan struct {
 	nodes    []grammarOp
 	rules    []grammarResult
 	triggers []grammarActivation
+	start    grammarStart
 	exports  uint64
 }
 
@@ -287,6 +288,17 @@ type grammarCompiler struct {
 // CompileSchema validates forward references, rejects cycles and shares
 // common subexpressions. No callback or decoder is run at compile time.
 func CompileSchema(s Schema) (*GrammarPlan, error) {
+	p, err := compileSchemaGraph(s)
+	if err != nil {
+		return nil, err
+	}
+	p.specialize()
+	return p, nil
+}
+
+// Validate the entire declaration before folding unreachable expressions.
+// Protocol compilers can also enforce their view restrictions on this graph.
+func compileSchemaGraph(s Schema) (*GrammarPlan, error) {
 	p := &GrammarPlan{limits: s.Limits, media: s.Media}
 	if p.limits.Depth < 0 || p.limits.Depth > maxGrammarDepth || p.limits.DerivedBytes < 0 || p.limits.Events < 0 {
 		return nil, errors.New("ragel: invalid grammar limits")

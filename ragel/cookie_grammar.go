@@ -43,7 +43,7 @@ func CompileCookieSchema(spec CookieSchema) (*CookieGrammar, error) {
 		if err != nil {
 			return nil, err
 		}
-		if f.exports != 0 || len(f.triggers) != 0 {
+		if f.exports != 0 || len(spec.Fragment.Grammar.Triggers) != 0 {
 			return nil, errors.New("ragel: Cookie fragment cannot export or activate another view")
 		}
 		g.fragment = f
