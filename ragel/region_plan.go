@@ -13,6 +13,7 @@ type RegionPlan struct {
 // any mutable lane. Decoder fork, local grammar, EOF and callback state
 // remain dynamic even for a native-only batch.
 type regionKernel struct {
+	start                                   *nativeRegionStart
 	arenaMin                                int
 	decodeCap                               int
 	autoSubs, liveSubs                      uint64
@@ -65,7 +66,14 @@ func (p *Program) CompileRegionPlan(o StreamOptions) (*RegionPlan, error) {
 	} else {
 		o.ZeroSignalRejectFlags = nil
 	}
-	return &RegionPlan{program: p, opts: o, kernel: p.regionKernel(&o)}, nil
+	k := p.regionKernel(&o)
+	// Reset always starts on MachineMain. The initial active set can
+	// enter C immediately unless it has a Go observer or a non-native
+	// DFA. ContentMinBytes can change morphology on a per-field basis.
+	if k.native && k.liveSubs == 0 && p.standaloneAutoMask&^p.cPureDFAMask == 0 && o.ContentMinBytes == 0 {
+		k.start = p.compileNativeStart(&o, &k)
+	}
+	return &RegionPlan{program: p, opts: o, kernel: k}, nil
 }
 
 func (p *Program) mergeReject(extra, dst *[FlagWords]uint64) *[FlagWords]uint64 {

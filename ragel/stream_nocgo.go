@@ -48,3 +48,10 @@ func (p *Program) runC99TracksBatchFast(_ []*Scratch, _ []scanLoopVars, _ []c99T
 func (p *Program) rawPrefix(data []byte, sc *Scratch, lv *scanLoopVars) int { return 0 }
 
 func (p *Program) ensureMorphemeC99(_ *Scratch, _ []byte) {}
+
+type nativeRegionStart struct{}
+
+func (p *Program) compileNativeStart(_ *StreamOptions, _ *regionKernel) *nativeRegionStart {
+	return nil
+}
+func (*nativeRegionStart) launch(_ *Scratch, _ *scanLoopVars) c99AutoMasks { return c99AutoMasks{} }

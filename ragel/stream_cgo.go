@@ -1425,13 +1425,18 @@ func marshalInitialAutomaton(st *C.ragel_c_scan_state, tr *trackRuntime) c99Auto
 	st.sol_indent_state = C.uint16_t(tr.solIndentState)
 	st.in_line_indent = boolToU8(tr.inLineIndent)
 	st.active_prod_mask = C.uint64_t(tr.activeProdMask)
-	st.active_dfa_mask = C.uint64_t(tr.activeDFAMask)
-	clear(st.prod_states[:len(tr.prodStates)])
+	masks := c99AutoMasks{prod: tr.activeProdMask, dfa: tr.activeDFAMask}
+	resetInitialSets(st, len(tr.prodStates), masks.dfa)
+	return masks
+}
+
+func resetInitialSets(st *C.ragel_c_scan_state, products int, dfa uint64) {
+	clear(st.prod_states[:products])
+	st.active_dfa_mask = C.uint64_t(dfa)
 	st.new_dfa_mask = 0
-	if tr.activeDFAMask != 0 {
+	if dfa != 0 {
 		clear(st.dfa_states[:])
 	}
-	return c99AutoMasks{prod: tr.activeProdMask, dfa: tr.activeDFAMask}
 }
 
 func marshalTrackAutomatonIn(st *C.ragel_c_scan_state, tr *trackRuntime) c99AutoMasks {
@@ -1640,17 +1645,36 @@ func (p *Program) runC99TrackFast(trackBuf []byte, cur, limit int, sc *Scratch, 
 
 const is64BitInt = unsafe.Sizeof(int(0)) == 8
 
-func (p *Program) marshalC99RawIn(sc *Scratch, startI int, opts *StreamOptions, lv *scanLoopVars, initial bool) c99AutoMasks {
-	tr := &sc.rawTrack
-	st := &sc.cgo.raw.st
-	// Only the first native span of a newly prepared batch lane starts
-	// with empty accumulators. A resumed lane can still be at offset zero.
-	fresh := initial && is64BitInt
-	if fresh {
-		// The pointer-free prefix ends before the variable live sets.
-		clear(unsafe.Slice((*byte)(unsafe.Pointer(st)), unsafe.Offsetof(st.prod_states)))
+// A native launch snapshots only the pointer-free fixed prefix. The
+// variable product/runner sets stay on the lane. No input, lexer, key
+// receiver or decoder storage ever belongs to the compiled plan.
+type rawStartPrefix [unsafe.Offsetof(C.ragel_c_scan_state{}.prod_states)]byte
+type nativeRegionStart struct {
+	prefix rawStartPrefix
+	masks  c99AutoMasks
+}
+
+func (p *Program) compileNativeStart(o *StreamOptions, k *regionKernel) *nativeRegionStart {
+	if !is64BitInt {
+		return nil
 	}
-	st.pos = C.int32_t(startI)
+	// Use the ordinary initial marshaller once, without constructing
+	// per-track arenas, starting observers, or invoking any user code.
+	var sc Scratch
+	sc.rawTrack.trackKind = TrackRaw
+	sc.rawTrack.resetCore(0, 0, 0, p)
+	if o.EnableBase64Peek {
+		sc.b64State.reset()
+	}
+	lv := scanLoopVars{prevRole: -1, nextWinEnd: -1, winStep: 12, collectMorph: o.CollectMorphology, needQB: o.CollectMorphology || k.needQB}
+	lv.rawTrimAcc.reset()
+	seed := new(nativeRegionStart)
+	seed.masks = p.marshalC99RawIn(&sc, 0, o, &lv, true)
+	seed.prefix = *(*rawStartPrefix)(unsafe.Pointer(&sc.cgo.raw.st))
+	return seed
+}
+
+func setRawLimits(st *C.ragel_c_scan_state, tr *trackRuntime, startI int, lv *scanLoopVars) {
 	st.scan_limit = C.int32_t(lv.n)
 	// Preserve callback interleaving across tracks for user reducers.
 	// The former field queue yielded after 125 committed raw bytes.
@@ -1664,6 +1688,46 @@ func (p *Program) marshalC99RawIn(sc *Scratch, startI int, opts *StreamOptions, 
 	st.dec_limit = C.int32_t(lv.decLimit)
 	st.win_step = C.int32_t(lv.winStep)
 	st.next_win_end = C.int32_t(lv.nextWinEnd)
+}
+
+func setRawSketchMode(st *C.ragel_c_scan_state, sc *Scratch) {
+	st.prefer_norm_sketch = boolToU8(sc.preferNormSketch)
+	st.defer_raw_sketch = boolToU8(sc.rawSketchKeys != nil)
+	if sc.packedRawKeys {
+		st.defer_raw_sketch = 2
+	}
+	st.defer_norm_sketch = boolToU8(sc.rawSketchKeys != nil && sc.normKeyOwner != nil)
+}
+
+// launch is only for a fresh lane. A reducer can yield at offset
+// zero, so a resumed scan must always use the full marshaller.
+func (seed *nativeRegionStart) launch(sc *Scratch, lv *scanLoopVars) c99AutoMasks {
+	st, tr := &sc.cgo.raw.st, &sc.rawTrack
+	*(*rawStartPrefix)(unsafe.Pointer(st)) = seed.prefix
+	setRawLimits(st, tr, 0, lv)
+	setC99Track(st, tr)
+	st.ctx = C.uint16_t(tr.ctx)
+	st.min_win_entropy = C.double(sc.Stats.MinWinEntropy)
+	st.enable_morpheme = boolToU8(lv.enableMorpheme)
+	if sc.rawSketchKeys != nil || sc.preferNormSketch {
+		setRawSketchMode(st, sc)
+	}
+	resetInitialSets(st, len(tr.prodStates), seed.masks.dfa)
+	return seed.masks
+}
+
+func (p *Program) marshalC99RawIn(sc *Scratch, startI int, opts *StreamOptions, lv *scanLoopVars, initial bool) c99AutoMasks {
+	tr := &sc.rawTrack
+	st := &sc.cgo.raw.st
+	// Only the first native span of a newly prepared batch lane starts
+	// with empty accumulators. A resumed lane can still be at offset zero.
+	fresh := initial && is64BitInt
+	if fresh {
+		// The pointer-free prefix ends before the variable live sets.
+		clear(unsafe.Slice((*byte)(unsafe.Pointer(st)), unsafe.Offsetof(st.prod_states)))
+	}
+	st.pos = C.int32_t(startI)
+	setRawLimits(st, tr, startI, lv)
 	st.enable_syntax = boolToU8(opts.EnableSyntaxWindow)
 	st.track_only = 0
 	st.collect_morph = boolToU8(lv.collectMorph)
@@ -1680,12 +1744,7 @@ func (p *Program) marshalC99RawIn(sc *Scratch, startI int, opts *StreamOptions, 
 	st.max_win_entropy = C.double(sc.Stats.MaxWinEntropy)
 
 	if opts.EnableSketch12 {
-		st.prefer_norm_sketch = boolToU8(sc.preferNormSketch)
-		st.defer_raw_sketch = boolToU8(sc.rawSketchKeys != nil)
-		if sc.packedRawKeys {
-			st.defer_raw_sketch = 2
-		}
-		st.defer_norm_sketch = boolToU8(sc.rawSketchKeys != nil && sc.normKeyOwner != nil)
+		setRawSketchMode(st, sc)
 	}
 	if fresh {
 		st.first_non_ws = C.int32_t(lv.rawTrimAcc.firstNonWS)

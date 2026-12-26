@@ -2898,19 +2898,27 @@ func (p *Program) prepareLane(data []byte, initCtx ContextFlag, opts *StreamOpti
 		sc.Stats.MaxWinEntropy = 0.0
 	}
 
-	*lv = scanLoopVars{
-		n:              n,
-		half:           n / 2,
-		decLimit:       decLimit,
-		winStep:        winStep,
-		nextWinEnd:     nextWinEnd,
-		prevRole:       -1,
-		collectMorph:   collectMorph,
-		needQB:         collectMorph || k.needQB,
-		useC99:         useC99,
-		enableMorpheme: k.eagerMorph && (mode&regionNoMorpheme) == 0,
+	lv.n, lv.half, lv.decLimit, lv.winStep, lv.nextWinEnd = n, n/2, decLimit, winStep, nextWinEnd
+	lv.collectMorph, lv.needQB, lv.useC99 = collectMorph, collectMorph || k.needQB, useC99
+	lv.enableMorpheme = k.eagerMorph && mode&regionNoMorpheme == 0
+	lv.batchStarted, lv.syntaxYield = false, false
+	lv.decSketchCur, lv.decTrackCur, lv.b64TrackCur = 0, 0, 0
+	lv.decTrackReady, lv.decSketchReady = false, false
+	// On an initial native span, unmarshalC99RawOut supplies every raw
+	// accumulator on progress. Defer Go initialization to a zero-byte
+	// return, keeping the syntax yield and the field-local limits.
+	if k.start == nil || !forceC99 {
+		lv.resetRaw()
 	}
+}
+
+func (lv *scanLoopVars) resetRaw() {
+	lv.prevRole, lv.prevCase, lv.utf8State = -1, 0, 0
+	lv.asciiStart, lv.longestASCII = 0, 0
+	lv.roundDepth, lv.sqDepth, lv.curlyDepth, lv.bracketImb, lv.rawMaxNest = 0, 0, 0, 0, 0
+	lv.repeatAdj, lv.periodicAdj, lv.tokenSwitches, lv.caseFlips, lv.alphaAdj = 0, 0, 0, 0, 0
 	lv.rawTrimAcc.reset()
+	lv.syntax = syntaxWindowAccum{}
 }
 
 func (st *StreamStats) observeWindowEntropy(h float64) {
@@ -3792,6 +3800,9 @@ func (p *Program) scanStreamArenaWS(inputs [][]byte, initCtx ContextFlag, opts S
 			sc := ws.bSc[k]
 			lv := &ws.bLV[k]
 			newI := p.unmarshalC99RawOut(ws.bData[k], sc, 0, &opts, lv, ws.bProdM[k])
+			if newI == 0 {
+				lv.resetRaw()
+			}
 			lv.batchStarted = true
 			p.finishRawAndDecodeStage(ws.bData[k], newI, initCtx, &opts, sc, lv)
 			if opts.EnableInlineDecode && sc.Stats.HasDecoded && sc.Stats.NormLen-lv.decTrackCur >= 64 &&
@@ -3841,13 +3852,17 @@ func (p *Program) scanStreamArenaWS(inputs [][]byte, initCtx ContextFlag, opts S
 			flushArenaChunk()
 		}
 		p.prepareLane(data, initCtx, &opts, sc, &ws.bLV[bCount], true, m, &k)
-		if sc.rawTrack.curMachine != MachineMain || (sc.rawTrack.activeDFAMask&^p.cPureDFAMask) != 0 || sc.rawTrack.activeSubMask != 0 {
+		if k.start == nil && (sc.rawTrack.curMachine != MachineMain || (sc.rawTrack.activeDFAMask&^p.cPureDFAMask) != 0 || sc.rawTrack.activeSubMask != 0) {
 			p.finishAndTailScanStream(data, 0, initCtx, &opts, sc, &ws.bLV[bCount])
 			continue
 		}
 		ws.bData[bCount] = data
 		ws.bSc[bCount] = sc
-		ws.bProdM[bCount] = p.marshalC99RawIn(sc, 0, &opts, &ws.bLV[bCount], true)
+		if k.start != nil {
+			ws.bProdM[bCount] = k.start.launch(sc, &ws.bLV[bCount])
+		} else {
+			ws.bProdM[bCount] = p.marshalC99RawIn(sc, 0, &opts, &ws.bLV[bCount], true)
+		}
 		p.prepareFusedDecC99(sc, initCtx, &opts, k.fuseDecoded)
 		bBytes += len(data)
 		bCount++
