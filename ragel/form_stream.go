@@ -98,8 +98,8 @@ func (r *FormReader) Next(chunk []byte, final bool, out *FormEvent) (used int, o
 	if r.components.stream.plan != nil {
 		lex = &r.components
 	}
+	resume := r.active
 	if !r.active {
-		r.begin(r.p, &r.pending, &r.index)
 		if lex != nil {
 			lex.key, lex.value = FieldFacts{}, FieldFacts{}
 			lex.stream.prior, lex.stream.uncertain = 0, 0
@@ -110,16 +110,16 @@ func (r *FormReader) Next(chunk []byte, final bool, out *FormEvent) (used int, o
 		}
 		r.active = true
 	}
-	ok = r.read(r.p, chunk, final, &r.pending, &r.index, lex)
+	ok = r.read(r.p, chunk, final, &r.pending, &r.index, lex, resume)
 	used = r.pos - base
 	if lex != nil {
 		n := used
 		if ok && r.pos > r.end {
-			n--
-		} // delimiter
+			n-- // delimiter
+		}
 		if r.pending.Equal >= base {
-			n--
-		} // first raw '=' in this chunk
+			n-- // first raw '=' in this chunk
+		}
 		lex.stream.stats.RawBytes += n
 	}
 	if !ok {
@@ -154,9 +154,7 @@ func (c *formScan) begin(p *FormPlan, out *FormPair, index *FormIndex) {
 	if index != nil {
 		index.reset(p.maxDepth == 0)
 	}
-	c.state, c.starts = 0, p.names.starts|p.names.anchored
-	c.classes, c.last = 0, 0
-	c.object = objectStream{}
+	c.object.candidate, c.object.depth = 0, 0
 }
 
 func (c *formScan) notePlus(i int) {
@@ -168,14 +166,31 @@ func (c *formScan) notePlus(i int) {
 	}
 }
 
+// Keep the component snapshot off the compact framing stack.
+func (c *formComponents) commit(dest *FieldFacts) { *dest, _ = c.stream.End() }
+
 // read is the shared transition engine for contiguous and fragmented input.
 // Byte positions in c are absolute. Only the input slice is chunk-local.
-func (c *formScan) read(p *FormPlan, raw []byte, final bool, out *FormPair, index *FormIndex, lex *formComponents) bool {
+func (c *formScan) read(p *FormPlan, raw []byte, final bool, out *FormPair, index *FormIndex, lex *formComponents, resume bool) bool {
+	if !resume {
+		if len(raw) == 0 {
+			return false
+		}
+		c.begin(p, out, index)
+	}
 	base, i := c.pos, 0
 	if out.Equal < 0 {
 		names := p.names
-		starts, state, classes := c.starts, c.state, c.classes
+		starts, state, classes := names.starts|names.anchored, uint64(0), byte(0)
+		if resume {
+			starts, state, classes = c.starts, c.state, c.classes
+		}
 		track := index != nil && p.maxDepth != 0
+		shape := out.Name.Shape
+		var indexed bool
+		if track && resume {
+			indexed = index.open || index.afterJoin
+		}
 		for i < len(raw) {
 			ch := raw[i]
 			if ch == '&' || ch == '=' {
@@ -196,18 +211,20 @@ func (c *formScan) read(p *FormPlan, raw []byte, final bool, out *FormPair, inde
 				}
 			}
 			sym := &names.key[ch]
-			if track && (ch == '[' || ch == '-' || index.open || index.afterJoin) {
-				index.observe(ch, p, out.Name.Shape)
+			if track && (indexed || ch == '[' || ch == '-') {
+				index.observe(ch, p, shape)
+				indexed = (index.open || index.afterJoin) && !index.Invalid
 			}
-			out.Name.Shape += sym.shape
+			shape += sym.shape
 			state = (state<<1&^names.anchored | starts) & sym.positions
 			starts = names.starts
 			if bits := state & names.hit; bits != 0 && out.Name.first == 0 {
 				out.Name.first = bits
-				out.Name.FirstShape = out.Name.Shape
+				out.Name.FirstShape = shape
 			}
 			i++
 		}
+		out.Name.Shape = shape
 		if i == len(raw) && !final {
 			c.starts, c.state, c.classes = starts, state, classes
 			c.pos = base + i
@@ -223,7 +240,7 @@ func (c *formScan) read(p *FormPlan, raw []byte, final bool, out *FormPair, inde
 			index.Invalid = true
 		}
 		if lex != nil {
-			lex.key, _ = lex.stream.End()
+			lex.commit(&lex.key)
 		}
 		if i < len(raw) && raw[i] == '=' {
 			out.Equal = base + i
@@ -238,10 +255,39 @@ func (c *formScan) read(p *FormPlan, raw []byte, final bool, out *FormPair, inde
 	if out.Equal >= 0 {
 		first := out.Equal + 1
 		flags, last := out.ValueFlags, c.last
-		for i < len(raw) {
+		if lex == nil && final && base+i == first {
+			if i < len(raw) {
+				// The finite prefix either selects a compiled object
+				// continuation or excludes it for this entire value.
+				last = raw[i]
+				if last == '%' && p.objects != nil {
+					if n, plus, depth := p.objects.fieldEnd(raw[i:], '&'); n >= 0 {
+						out.AssignmentDepth = depth
+						out.Observed = false
+						if plus {
+							c.details.ValuePlus = true
+							if c.extraAt == 0 {
+								c.extraAt = first
+							}
+						}
+						i += n
+						goto complete
+					}
+				}
+				if last == p.root && p.root != 0 {
+					out.Rooted = true
+					i++
+				}
+			}
+			goto tags
+		}
+		// Once the first byte rules out an object and no component
+		// grammar is active, only delimiter, plus and tag facts remain.
+		// Continue from the precise offset of the last transition.
+		for i < len(raw) && (lex != nil || c.object.candidate != 0 || base+i == first) {
 			ch := raw[i]
 			if ch == '&' {
-				break
+				goto valueEnd
 			}
 			if lex != nil {
 				lex.stream.acceptByte(ch)
@@ -252,6 +298,9 @@ func (c *formScan) read(p *FormPlan, raw []byte, final bool, out *FormPair, inde
 				c.notePlus(at)
 			}
 			if p.objects != nil && (c.object.candidate != 0 || at == first && ch == '%') {
+				if at == first {
+					c.object = objectStream{}
+				}
 				c.object.step(p.objects, ch, at-first)
 			}
 			if at == first && ch == p.root && p.root != 0 {
@@ -262,6 +311,20 @@ func (c *formScan) read(p *FormPlan, raw []byte, final bool, out *FormPair, inde
 			last = ch
 			i++
 		}
+	tags:
+		for i < len(raw) {
+			ch := raw[i]
+			if ch == '&' {
+				break
+			}
+			if ch == '+' {
+				c.details.ValuePlus = true
+				c.notePlus(base + i)
+			}
+			flags |= p.value[ch]
+			i++
+		}
+	valueEnd:
 		out.ValueFlags = flags
 		if i == len(raw) && !final {
 			c.last = last
@@ -277,10 +340,11 @@ func (c *formScan) read(p *FormPlan, raw []byte, final bool, out *FormPair, inde
 			out.AssignmentDepth = c.object.finish(p.objects, n)
 		}
 		if lex != nil {
-			lex.value, _ = lex.stream.End()
+			lex.commit(&lex.value)
 		}
 	}
-	out.Plus = c.count != 0
+complete:
+	out.Plus = c.count != 0 || c.extraAt != 0
 	out.End, c.end = base+i, base+i
 	if i < len(raw) {
 		i++

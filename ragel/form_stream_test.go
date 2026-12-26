@@ -256,3 +256,113 @@ func TestFormReaderNoAlloc(t *testing.T) {
 		t.Fatalf("allocations %g", n)
 	}
 }
+
+func TestCompiledObjectContinuation(t *testing.T) {
+	rng := rand.New(rand.NewSource(417))
+	for _, limit := range []int{1, 6, 9, 11, 21, 128} {
+		for _, veto := range []string{"", "7", "%", "\"", "{", "=", "("} {
+			p, err := CompileEncodedObjectPlan(EncodedObjectSpec{Prefix: "tag", Limit: limit, SingleVeto: veto, RepeatedVeto: veto})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, prefix := range []string{"%7B%22", "%257b%2522"} {
+				for j := 0; j < 160; j++ {
+					const alphabet = "1x%32d5D+TAg&;\" "
+					buf := []byte(prefix + []string{"tag=", "item", "%22tagExtra%3d", "item%253d", ""}[j%5])
+					for n := rng.Intn(40); n > 0; n-- {
+						buf = append(buf, alphabet[rng.Intn(len(alphabet))])
+					}
+					for _, sep := range []byte{'&', ';'} {
+						repeated := len(prefix) == 10
+						end, plus, hint := p.Scan(buf, sep, repeated)
+						n, more, depth := p.fieldEnd(buf, sep)
+						if end != n || more != plus || hint != (depth != 0) || depth != 0 && repeated != (depth == 2) {
+							t.Fatalf("limit %d veto %q input %q compact=%d,%v,%d reference=%d,%v,%v", limit, veto, buf, n, more, depth, end, plus, hint)
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestSplitFormIndexAndSpelling(t *testing.T) {
+	p := newFormProjection(t)
+	raw := []byte("a-b[2][field][]=x&invalid[0a]=ok&?k[x]=foo&abc[][7]=z")
+	var r FormReader
+	if err := r.Reset(p, 73, FormComponents{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	c := p.Read(raw)
+	var f FormPair
+	var idx FormIndex
+	var out FormEvent
+	for i := range raw {
+		n, ok, err := r.Next(raw[i:i+1], i+1 == len(raw), &out)
+		if err != nil || n != 1 {
+			t.Fatal("progress")
+		}
+		if !ok {
+			continue
+		}
+		if !c.Next(&f, &idx) {
+			t.Fatal("extra event")
+		}
+		seen := r.Index()
+		if idx.Invalid != seen.Invalid || idx.Depth != seen.Depth || idx.Bytes != seen.Bytes || idx.Joins != seen.Joins || !reflect.DeepEqual(seen.Parts[:seen.Depth], idx.Parts[:idx.Depth]) || out.Start != f.Start+73 || out.End != f.End+73 {
+			t.Fatalf("index %d %+v vs %+v", i, *seen, idx)
+		}
+	}
+	if c.Next(&f, nil) {
+		t.Fatal("missing pair")
+	}
+}
+
+func BenchmarkFormPlanContinuation(b *testing.B) {
+	p := newFormProjection(b)
+	for _, tc := range []struct{ name, query string }{
+		{"small", "name=red+shirt&qty=1&color=blue&section=front&page=4"},
+		{"long", "msg=" + strings.Repeat("ordinary", 128)},
+		{"plus", "text=" + strings.Repeat("blue+sky+", 96)},
+		{"object", "a=%7b%22tag=one&b=%257b%2522tag%253dtwo"},
+	} {
+		raw := []byte(tc.query)
+		b.Run(tc.name, func(b *testing.B) {
+			buf := make([]byte, len(raw))
+			var idx FormIndex
+			var e FormPair
+			b.SetBytes(int64(len(raw)))
+			b.ReportAllocs()
+			b.ResetTimer()
+			for n := 0; n < b.N; n++ {
+				c := p.Read(raw)
+				for c.Next(&e, &idx) {
+					if e.Plus {
+						c.Copy(buf, e.Equal+1, e.End)
+					}
+				}
+			}
+		})
+	}
+	b.Run("keyTriggered", func(b *testing.B) {
+		raw := []byte("page=3&query=book%28red+fox%29&x=y")
+		x := testFormComponents(b)
+		var reader FormReader
+		var e FormEvent
+		b.SetBytes(int64(len(raw)))
+		b.ReportAllocs()
+		b.ResetTimer()
+		for n := 0; n < b.N; n++ {
+			if err := reader.Reset(p, 0, x, nil); err != nil {
+				b.Fatal(err)
+			}
+			for buf := raw; len(buf) > 0; {
+				k, ok, err := reader.Next(buf, true, &e)
+				if err != nil || !ok {
+					b.Fatal("failed to consume a pair")
+				}
+				buf = buf[k:]
+			}
+		}
+	})
+}

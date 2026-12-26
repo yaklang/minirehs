@@ -94,7 +94,7 @@ func (c *FormCursor) Copy(dst []byte, start, end int) (changed, ok bool) {
 	if start < c.start || end < start || end > c.end || end-start > len(dst) {
 		return false, false
 	}
-	if c.p == nil || c.p.literalPlus || c.count == 0 {
+	if c.p == nil || c.p.literalPlus || c.count == 0 && c.extraAt == 0 {
 		copy(dst, c.data[start:end])
 		return false, true
 	}
@@ -124,11 +124,7 @@ func (c *FormCursor) Copy(dst []byte, start, end int) (changed, ok bool) {
 // delimiter. Only raw delimiters affect framing. An invalid index cannot
 // invalidate the original field or a later projection.
 func (c *FormCursor) Next(out *FormPair, index *FormIndex) bool {
-	if c.pos >= len(c.data) {
-		return false
-	}
-	c.begin(c.p, out, index)
-	return c.read(c.p, c.data[c.pos:], true, out, index, nil)
+	return c.read(c.p, c.data[c.pos:], true, out, index, nil, false)
 }
 
 // FormIndex holds a bounded sequence of bracketed members, decimal
