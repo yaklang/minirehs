@@ -22,7 +22,7 @@ type LiteralMask struct {
 	trans                 []uint16
 	output                [][2]uint64
 	single                int
-	minLen                int
+	minLen, maxLen        int
 	required              [4]uint64
 	needs                 [][4]uint64
 }
@@ -46,6 +46,7 @@ func CompileLiteralMask(spec []LiteralBit) (*LiteralMask, error) {
 		}
 		left -= n
 		m.minLen = min(m.minLen, n)
+		m.maxLen = max(m.maxLen, n)
 		b := lit.Text[0]
 		if i == 0 {
 			m.single = int(b)
