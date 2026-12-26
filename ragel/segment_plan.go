@@ -137,43 +137,9 @@ func (s *SegmentReader) Feed(raw, dst []byte, final bool, word func(WordSpan)) G
 				continue
 			}
 		}
-		if a == 0 {
-			s.bad = Invalid
+		if !s.commit(c, a, dst, word) {
 			return s.bad
 		}
-		if a == segmentBreak {
-			if s.width == 0 || s.lastAction&segmentNoEnd != 0 || s.Items+1 >= p.max {
-				s.bad = Invalid
-				return s.bad
-			}
-			s.Items++
-			s.width = 0
-		} else {
-			if s.width >= p.width || s.width == 0 && a&segmentNoStart != 0 || s.width > 0 && a&segmentNoDouble != 0 && c == s.last {
-				s.bad = Invalid
-				return s.bad
-			}
-			s.width++
-		}
-		if dst != nil {
-			if s.Bytes >= len(dst) {
-				s.bad = Overflow
-				return s.bad
-			}
-			dst[s.Bytes] = c
-		}
-		s.last, s.lastAction = c, a
-		s.Mask[c>>6] |= uint64(1) << (c & 63)
-		if p.literals != nil {
-			state, lo, hi := p.literals.Step(s.ac, c)
-			s.ac = state
-			s.Bits[0] |= lo
-			s.Bits[1] |= hi
-		}
-		if w := s.words; w != nil {
-			s.word.step(w, c, s.Bytes, word)
-		}
-		s.Bytes++
 	}
 	if !final {
 		if s.escape != 0 {
@@ -181,6 +147,55 @@ func (s *SegmentReader) Feed(raw, dst []byte, final bool, word func(WordSpan)) G
 		}
 		return Partial
 	}
+	return s.finish(word)
+}
+
+// commit applies only the segment production. A wire cursor can keep
+// producing its independent view after this production has failed.
+func (s *SegmentReader) commit(c, a byte, dst []byte, word func(WordSpan)) bool {
+	p := s.plan
+	if a == 0 {
+		s.bad = Invalid
+		return false
+	}
+	if a == segmentBreak {
+		if s.width == 0 || s.lastAction&segmentNoEnd != 0 || s.Items+1 >= p.max {
+			s.bad = Invalid
+			return false
+		}
+		s.Items++
+		s.width = 0
+	} else {
+		if s.width >= p.width || s.width == 0 && a&segmentNoStart != 0 || s.width > 0 && a&segmentNoDouble != 0 && c == s.last {
+			s.bad = Invalid
+			return false
+		}
+		s.width++
+	}
+	if dst != nil {
+		if s.Bytes >= len(dst) {
+			s.bad = Overflow
+			return false
+		}
+		dst[s.Bytes] = c
+	}
+	s.last, s.lastAction = c, a
+	s.Mask[c>>6] |= uint64(1) << (c & 63)
+	if p.literals != nil {
+		state, lo, hi := p.literals.Step(s.ac, c)
+		s.ac = state
+		s.Bits[0] |= lo
+		s.Bits[1] |= hi
+	}
+	if w := s.words; w != nil {
+		s.word.step(w, c, s.Bytes, word)
+	}
+	s.Bytes++
+	return true
+}
+
+func (s *SegmentReader) finish(word func(WordSpan)) GrammarStatus {
+	p := s.plan
 	s.done = true
 	if s.escape != 0 || s.width == 0 || s.lastAction&segmentNoEnd != 0 || s.Items+1 < p.min {
 		s.bad = Invalid
