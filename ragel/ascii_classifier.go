@@ -13,6 +13,7 @@ type ASCIIClassifier struct {
 	// State zero absorbs all input. High bytes always transition to zero.
 	next   [][256]uint16
 	output []uint64
+	blocks *classifierBlocks
 }
 
 // CompileASCIIClassifier builds one DFA for 1 to 64 whole-field expressions.
@@ -21,6 +22,14 @@ type ASCIIClassifier struct {
 // reachable non-dead states (1..1024). The set shares a budget of 8192 bytes
 // of source and 2048 instructions. The syntax is that of DefineASCIIDFA.
 func CompileASCIIClassifier(exprs []string, maxStates int) (*ASCIIClassifier, error) {
+	states, err := classifierSubsets(exprs, maxStates)
+	if err != nil {
+		return nil, err
+	}
+	return compileClassifier(states), nil
+}
+
+func classifierSubsets(exprs []string, maxStates int) ([]*asciiSubset, error) {
 	if len(exprs) == 0 || len(exprs) > 64 || maxStates < 1 || maxStates > 1024 {
 		return nil, errors.New("ragel: invalid ASCII classifier size or state budget")
 	}
@@ -63,21 +72,7 @@ func CompileASCIIClassifier(exprs []string, maxStates int) (*ASCIIClassifier, er
 			return nil, errors.New("ragel: ASCII classifier instruction budget exceeded")
 		}
 	}
-	states, err := asciiSubsets(&prog, maxStates, false)
-	if err != nil {
-		return nil, err
-	}
-	m := &ASCIIClassifier{next: make([][256]uint16, len(states)+1), output: make([]uint64, len(states)+1)}
-	for i, s := range states {
-		m.output[i+1] = s.output
-		row := &m.next[i+1]
-		for c, dst := range s.next {
-			if dst != DeadDFAState {
-				row[c] = uint16(dst) + 1
-			}
-		}
-	}
-	return m, nil
+	return asciiSubsets(&prog, maxStates, false)
 }
 
 // Classify scans a complete byte string. A high byte or dead transition
@@ -86,12 +81,22 @@ func (m *ASCIIClassifier) Classify(data []byte) uint64 {
 	if m == nil || len(m.next) < 2 {
 		return 0
 	}
+	// Keep short fields on the byte path. For longer fields, consume
+	// one to four bytes first to reject impossible prefixes cheaply
+	// and leave complete blocks, without padding or replay.
+	start := len(data)
+	if start >= 16 && m.blocks != nil {
+		start = 1 + (start-1)%4
+	}
 	state := uint16(1)
-	for _, c := range data {
+	for _, c := range data[:start] {
 		state = m.next[state][c]
 		if state == 0 {
 			return 0
 		}
+	}
+	if start < len(data) {
+		state = m.blocks.advance(state, data[start:])
 	}
 	return m.output[state]
 }
