@@ -20,12 +20,14 @@ const (
 	formActionPlus uint64 = 1 << (32 + iota)
 	formActionEnd
 	formActionWord
+	formActionPadding
 )
 
 // FormPlan is immutable. Only the optional index projection needs state
 // beyond a single pair. A nil FormIndex disables subscript projection.
 type FormPlan struct {
 	assignment        *AssignmentPlan
+	padding           *[256]bool
 	names             *NamePlan
 	objects           *EncodedObjectPlan
 	value             [256]uint64

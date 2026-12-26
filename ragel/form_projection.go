@@ -84,10 +84,11 @@ func (p *AssignmentPlan) WithKeyMap(classes [256]byte) *AssignmentPlan {
 func (p *FormPlan) WithAssignments(a *AssignmentPlan) *FormPlan {
 	clone := *p
 	clone.assignment = a
+	clone.padding = nil
 	// Bits 0..15 describe the translated value. Bits 16..31 describe
 	// the raw octet. Rebinding must keep the framing actions intact.
 	for i := range clone.value {
-		clone.value[i] &^= 0xffff0000 | formActionWord
+		clone.value[i] &^= 0xffff0000 | formActionWord | formActionPadding
 		if a != nil {
 			clone.value[i] |= uint64(a.tags[i]) << 16
 			if a.start[i] {
@@ -98,7 +99,7 @@ func (p *FormPlan) WithAssignments(a *AssignmentPlan) *FormPlan {
 	return &clone
 }
 
-// Assignment describes one raw field. KeyHash is ASCII-folded FNV-1a,
+// Assignment describes one raw field, excluding declared outer padding. KeyHash is ASCII-folded FNV-1a,
 // suitable only for a conservative duplicate hint. A hash match cannot
 // establish identity. No key, value or decoded text is retained.
 type Assignment struct {

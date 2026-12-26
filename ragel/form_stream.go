@@ -49,6 +49,8 @@ func (r *FormReader) Reset(p *FormPlan, start int, x FormComponents, observer fu
 	r.p = p
 	r.assignment = assignmentState{}
 	r.pos = start
+	r.origin = start
+	r.edge = assignmentEdgeState{}
 	r.active, r.done, r.status = false, false, 0
 	r.components.stream.Reset(x.Plan, observer)
 	r.components.keyRole, r.components.valueRole = x.Key, x.Value
@@ -138,6 +140,8 @@ func (r *FormReader) Next(chunk []byte, final bool, out *FormEvent) (used int, o
 }
 
 type formScan struct {
+	edge            assignmentEdgeState
+	origin          int
 	assignment      assignmentState
 	start, end, pos int
 	plus            [8]int
@@ -151,6 +155,10 @@ type formScan struct {
 func (c *formScan) begin(p *FormPlan, out *FormPair, index *FormIndex) {
 	c.count, c.extraAt = 0, 0
 	c.details = FormDetails{}
+	if p.padding != nil {
+		c.edge.AssignmentEdges = AssignmentEdges{}
+		c.edge.hi = 0
+	}
 	if p.assignment != nil {
 		c.assignment = assignmentState{facts: Assignment{KeyHash: 2166136261}}
 		if p.assignment.keyMap != nil {
@@ -208,22 +216,31 @@ func (c *formScan) read(p *FormPlan, raw []byte, final bool, out *FormPair, inde
 				lex.stream.acceptByte(ch)
 			}
 			if a := p.assignment; a != nil {
-				// Activate the exact-name DFA only for a possible first
-				// byte. Once excluded, suffixes cannot revive this key.
-				x := &c.assignment
-				if base+i == c.start {
-					x.keyActive = a.head[ch]
-				}
-				x.facts.KeyHash = (x.facts.KeyHash ^ uint32(asciiLowerLUT[ch])) * 16777619
-				if a.keyMap != nil {
-					x.facts.MappedHash = (x.facts.MappedHash ^ uint32(a.keyMap[ch])) * 16777619
-				}
-				x.facts.KeyTags |= a.tags[ch]
-				if x.keyActive {
-					x.keyAC, x.keyWord, _ = a.keys.ac[1].Step(x.keyAC, ch)
-				}
-				if x.ac != 0 || x.deferred != 0 || a.start[ch] {
-					x.facts.KeyTokens |= x.fragment(a, ch)
+				at := base + i
+				padding := p.padding != nil && p.padding[ch]
+				if padding && at == c.origin+c.edge.Leading {
+					c.edge.Leading++
+					c.edge.Tags |= a.tags[ch]
+				} else {
+					if padding {
+						c.notePadding(at, 0)
+					}
+					x := &c.assignment
+					if base+i == c.start+c.edge.Leading {
+						x.keyActive = a.head[ch]
+					}
+					x.facts.KeyHash = (x.facts.KeyHash ^ uint32(asciiLowerLUT[ch])) * 16777619
+					if a.keyMap != nil {
+						x.facts.MappedHash = (x.facts.MappedHash ^ uint32(a.keyMap[ch])) * 16777619
+					}
+					x.facts.KeyTags |= a.tags[ch]
+					if x.keyActive {
+						x.keyAC, x.keyWord, _ = a.keys.ac[1].Step(x.keyAC, ch)
+					}
+					if x.ac != 0 || x.deferred != 0 || a.start[ch] {
+						x.facts.KeyTokens |= x.fragment(a, ch)
+					}
+
 				}
 			}
 			if ch == '?' && base+i == c.start {
@@ -258,7 +275,7 @@ func (c *formScan) read(p *FormPlan, raw []byte, final bool, out *FormPair, inde
 			return false
 		}
 		if p.assignment != nil {
-			c.assignment.finishKey(p.assignment, base+i-c.start, i < len(raw))
+			c.assignment.finishKey(p.assignment, base+i-c.start-c.edge.Leading, i < len(raw))
 		}
 		out.RawBase64Alphabet = classes == 7
 		out.Name.Exact = state&names.exact != 0
@@ -322,6 +339,9 @@ func (c *formScan) read(p *FormPlan, raw []byte, final bool, out *FormPair, inde
 			if lex != nil {
 				lex.stream.acceptByte(ch)
 			}
+			if p.value[ch]&formActionPadding != 0 {
+				c.notePadding(base+i, uint16(flags>>16))
+			}
 			if a := p.assignment; a != nil && (c.assignment.ac != 0 || c.assignment.deferred != 0 || a.start[ch]) {
 				c.assignment.facts.ValueTokens |= c.assignment.fragment(a, ch)
 			}
@@ -354,6 +374,9 @@ func (c *formScan) read(p *FormPlan, raw []byte, final bool, out *FormPair, inde
 				if live || op>>32 != 0 {
 					if op&formActionEnd != 0 {
 						break
+					}
+					if op&formActionPadding != 0 {
+						c.notePadding(base+i, uint16(flags>>16))
 					}
 					if live || op&formActionWord != 0 {
 						c.assignment.facts.ValueTokens |= c.assignment.fragment(p.assignment, ch)
@@ -394,6 +417,9 @@ func (c *formScan) read(p *FormPlan, raw []byte, final bool, out *FormPair, inde
 complete:
 	out.Plus = c.count != 0 || c.extraAt != 0
 	out.End, c.end = base+i, base+i
+	if p.padding != nil && final && i == len(raw) {
+		c.finishPadding(p.assignment, out)
+	}
 	if i < len(raw) {
 		i++
 	}
