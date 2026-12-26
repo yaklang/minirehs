@@ -125,7 +125,10 @@ func (s *TextReader) WordSource(word WordSpan) (GrammarSpan, bool) {
 	return GrammarSpan{Start: a, End: b, RawStart: int(o[a] & requestOffset), RawEnd: end}, true
 }
 
-func (s *TextReader) emitSpelling(c byte, visit func(WordSpan)) {
+// Publish the optional folded spelling before any word callback.
+// The lexical projections always consume the original case.
+func (s *TextReader) projectedByte() byte {
+	c := s.wire.view.data[s.Bytes]
 	if s.folded != nil {
 		if s.Bytes >= len(s.folded) {
 			s.wire.Status |= Overflow
@@ -133,7 +136,7 @@ func (s *TextReader) emitSpelling(c byte, visit func(WordSpan)) {
 			s.folded[s.Bytes] = asciiLowerLUT[c]
 		}
 	}
-	s.step(c, visit)
+	return c
 }
 
 func (s *TextReader) step(c byte, visit func(WordSpan)) {
@@ -163,14 +166,17 @@ func (s *TextReader) step(c byte, visit func(WordSpan)) {
 		}
 	}
 	if w := s.trigrams; w != nil {
+		e := w.alphabet[c]
 		if p.wordStats {
-			s.Count += int(w.alphabet[c].count)
+			s.Count += e.count()
 			if s.prevPair != 0 {
 				s.Pairs |= w.second[s.prevPair-1][c]
 			}
-			s.prevPair = w.first[c]
+			s.prevPair = e.row()
 		}
-		s.run.step(w, c, s.Bytes, visit)
+		if !s.run.extend(w, e) {
+			s.run.delimit(s.Bytes, visit)
+		}
 	}
 	s.Bytes++
 }
@@ -192,13 +198,13 @@ func (s *TextReader) Feed(chunk []byte, final bool, visit func(WordSpan)) Gramma
 			// A malformed escape releases at most two pending bytes
 			// followed by the current byte. No emitted byte is replayed.
 			for s.Bytes < len(w.view.data) {
-				s.emitSpelling(w.view.data[s.Bytes], visit)
+				s.step(s.projectedByte(), visit)
 			}
 		}
 		if final {
 			w.finish()
 			for s.Bytes < len(w.view.data) {
-				s.emitSpelling(w.view.data[s.Bytes], visit)
+				s.step(s.projectedByte(), visit)
 			}
 			s.Mask = w.view.mask
 		}

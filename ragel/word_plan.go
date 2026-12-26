@@ -22,9 +22,14 @@ type BytePair struct {
 	First, Second, Bits byte
 }
 
-type wordEntry struct {
-	id, tags, count byte
-}
+// One byte selects all of the word, class, count and adjacency facts.
+// The high half holds a one-based row (0..256), including delimiters.
+type wordEntry uint32
+
+func (e wordEntry) id() byte    { return byte(e) & 63 }
+func (e wordEntry) count() int  { return int(e >> 6 & 1) }
+func (e wordEntry) tags() byte  { return byte(e >> 8) }
+func (e wordEntry) row() uint16 { return uint16(e >> 16) }
 
 // WordPlan is an immutable compiled word projection. The table fuses
 // overlapping trigram declarations into one lookup per input symbol.
@@ -32,7 +37,6 @@ type WordPlan struct {
 	alphabet [256]wordEntry
 	stride   int
 	out      []byte
-	first    [256]uint16
 	second   [][256]byte
 }
 
@@ -48,9 +52,16 @@ func CompileWordPlan(spec WordSpec) (*WordPlan, error) {
 		if int(c) >= n {
 			return nil, errors.New("ragel: word code outside alphabet")
 		}
-		p.alphabet[i] = wordEntry{c, spec.Tags[i], uint8(spec.Count[i>>6]>>(i&63)) & 1}
+		count := spec.Count[i>>6] >> (i & 63) & 1
+		p.alphabet[i] = wordEntry(c) | wordEntry(count)<<6 | wordEntry(spec.Tags[i])<<8
 	}
-	p.out = make([]byte, n*n*n)
+	if len(spec.Trigrams) == 0 {
+		// A zero stride always addresses the same empty row.
+		p.stride = 0
+		p.out = make([]byte, n)
+	} else {
+		p.out = make([]byte, n*n*n)
+	}
 	for k, rows := range spec.Trigrams {
 		if len(rows) != n*n {
 			return nil, errors.New("ragel: word trigram table has wrong dimensions")
@@ -66,12 +77,15 @@ func CompileWordPlan(spec WordSpec) (*WordPlan, error) {
 			}
 		}
 	}
+	// A zero row means this byte cannot start a declared pair.
+	// Preserve all 256 possible starts, including delimiters.
 	for _, pair := range spec.Pairs {
-		row := p.first[pair.First]
+		e := &p.alphabet[pair.First]
+		row := e.row()
 		if row == 0 {
 			p.second = append(p.second, [256]byte{})
 			row = uint16(len(p.second))
-			p.first[pair.First] = row
+			*e |= wordEntry(row) << 16
 		}
 		p.second[row-1][pair.Second] |= pair.Bits
 	}
@@ -88,11 +102,11 @@ func (p *WordPlan) MatchWord(data []byte) (tags, hits byte, ok bool) {
 	prev, base := 0, 0
 	for _, b := range data {
 		e := p.alphabet[b]
-		if e.id == 0 {
+		if e.id() == 0 {
 			return 0, 0, false
 		}
-		tags |= e.tags
-		v := int(e.id)
+		tags |= e.tags()
+		v := int(e.id())
 		hits |= p.out[base+v]
 		base = (prev + v) * n
 		prev = v * n
@@ -133,30 +147,31 @@ func (s *WordCursor) Next() (WordSpan, bool) {
 	start, prev, base := s.pos, 0, 0
 	n := p.stride
 	var tags, hits byte
+	count := s.Count
 	for i := s.pos; i < len(s.data); i++ {
 		b := s.data[i]
 		e := p.alphabet[b]
 		s.Mask[b>>6] |= uint64(1) << (b & 63)
-		s.Count += int(e.count)
+		count += e.count()
 		if s.prev != 0 {
 			s.Pairs |= p.second[s.prev-1][b]
 		}
-		s.prev = p.first[b]
-		if e.id == 0 {
+		s.prev = e.row()
+		if e.id() == 0 {
 			if start < i {
-				s.pos = i + 1
+				s.pos, s.Count = i+1, count
 				return WordSpan{start, i, tags, hits}, true
 			}
 			start = i + 1
 			continue
 		}
-		tags |= e.tags
-		v := int(e.id)
+		tags |= e.tags()
+		v := int(e.id())
 		hits |= p.out[base+v]
 		base = (prev + v) * n
 		prev = v * n
 	}
-	s.pos = len(s.data)
+	s.pos, s.Count = len(s.data), count
 	if start == s.pos {
 		return WordSpan{}, false
 	}
@@ -171,17 +186,27 @@ type wordRun struct {
 }
 
 func (s *wordRun) step(w *WordPlan, c byte, pos int, visit func(WordSpan)) {
-	e := w.alphabet[c]
-	if e.id == 0 {
-		s.commit(pos, visit)
-		*s = wordRun{span: WordSpan{Start: pos + 1}}
-		return
+	if !s.extend(w, w.alphabet[c]) {
+		s.delimit(pos, visit)
 	}
-	s.span.Tags |= e.tags
-	v := int(e.id)
+}
+
+// Keep callback dispatch off the path for bytes within a word.
+func (s *wordRun) extend(w *WordPlan, e wordEntry) bool {
+	if e.id() == 0 {
+		return false
+	}
+	s.span.Tags |= e.tags()
+	v := int(e.id())
 	s.span.Hits |= w.out[s.base+v]
 	s.base = (s.prev + v) * w.stride
 	s.prev = v * w.stride
+	return true
+}
+
+func (s *wordRun) delimit(pos int, visit func(WordSpan)) {
+	s.commit(pos, visit)
+	*s = wordRun{span: WordSpan{Start: pos + 1}}
 }
 
 func (s *wordRun) commit(pos int, visit func(WordSpan)) {

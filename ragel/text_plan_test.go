@@ -254,3 +254,62 @@ func TestTextReaderSpellingCuts(t *testing.T) {
 		t.Fatal("uncommitted projection")
 	}
 }
+
+func TestTextWordCallbackOrder(t *testing.T) {
+	spec := WordSpec{
+		Stride: 2, Trigrams: [][]uint64{{0, 0, 0, 2}},
+		Pairs: []BytePair{{'C', '+', 1}, {'+', 'X', 2}, {'Y', ' ', 4}, {' ', 'a', 8}},
+	}
+	for _, c := range []byte("AbCXYac") {
+		spec.Code[c] = 1
+	}
+	for _, c := range []byte("+ a") {
+		spec.Count[c>>6] |= 1 << (c & 63)
+	}
+	w, err := CompileWordPlan(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := CompileTextPlan(TextSpec{WordStats: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wire := CompilePercentPlan(PercentOptions{AllowMalformed: true, PlusAsSpace: true})
+	src := []byte("A%62C%2BXY+a%62c")
+	want := []struct {
+		word   WordSpan
+		lo, hi int
+		pairs  byte
+		folded string
+	}{
+		{WordSpan{0, 3, 0, 1}, 0, 5, 1, "abc+"},
+		{WordSpan{4, 6, 0, 0}, 8, 10, 7, "abc+xy "},
+		{WordSpan{7, 10, 0, 1}, 11, 16, 15, "abc+xy abc"},
+	}
+	for cut := 0; cut <= len(src); cut++ {
+		var dst, folded [16]byte
+		var offsets [16]uint16
+		r := p.StartPercent(w, wire, dst[:], offsets[:])
+		if err := r.ObserveSpelling(nil, folded[:]); err != nil {
+			t.Fatal(err)
+		}
+		n := 0
+		visit := func(word WordSpan) {
+			if n >= len(want) {
+				t.Fatalf("cut %d: extra event", cut)
+			}
+			expect := want[n]
+			span, ok := r.WordSource(word)
+			if !ok || word != expect.word || span.RawStart != expect.lo || span.RawEnd != expect.hi ||
+				r.Bytes != word.End || r.Pairs != expect.pairs || r.Count != n+1 ||
+				string(folded[:len(expect.folded)]) != expect.folded {
+				t.Fatalf("cut %d: event %d", cut, n)
+			}
+			n++
+		}
+		r.Feed(src[:cut], false, visit)
+		if status := r.Feed(src[cut:], true, visit); status != 0 || n != len(want) {
+			t.Fatalf("cut %d: status %d, events %d", cut, status, n)
+		}
+	}
+}

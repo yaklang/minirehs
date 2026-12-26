@@ -126,3 +126,35 @@ func TestWordPlanOwnership(t *testing.T) {
 		}
 	}
 }
+
+func TestWordPlanFullPairRowsWithoutTrigrams(t *testing.T) {
+	// The last row, the highest code and both flag bytes must coexist.
+	spec := WordSpec{Stride: 64}
+	spec.Code[255], spec.Tags[255] = 63, 255
+	spec.Count[3] = 1 << 63
+	for i := 0; i < 256; i++ {
+		spec.Pairs = append(spec.Pairs, BytePair{byte(i), 0, 1})
+	}
+	spec.Pairs = append(spec.Pairs, BytePair{255, 0, 128}, BytePair{0, 255, 2})
+	p, err := CompileWordPlan(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p.out) > spec.Stride {
+		t.Fatal("allocated a trigram cube for an empty vocabulary")
+	}
+	input := []byte{255, 255, 255, 0, 255}
+	if tags, hits, ok := p.MatchWord(input[:3]); !ok || tags != 255 || hits != 0 {
+		t.Fatal("incorrect empty projection")
+	}
+	it := p.Words(input)
+	if span, ok := it.Next(); !ok || span != (WordSpan{0, 3, 255, 0}) || it.Pairs != 129 || it.Count != 3 {
+		t.Fatal("lost final pair row or delimiter")
+	}
+	if span, ok := it.Next(); !ok || span != (WordSpan{4, 5, 255, 0}) || it.Pairs != 131 || it.Count != 4 {
+		t.Fatal("lost pair across cursor returns")
+	}
+	if _, ok := it.Next(); ok || it.Pairs != 131 || it.Count != 4 {
+		t.Fatal("terminal cursor changed its statistics")
+	}
+}
