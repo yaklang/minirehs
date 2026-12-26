@@ -2,6 +2,7 @@ package ragel
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"regexp"
 )
@@ -30,6 +31,7 @@ type CookiePlan struct {
 	orphans          *ASCIIClassifier
 	objects          *EncodedObjectPlan
 	forms            *ASCIIClassifier
+	steps            *cookieSteps
 	limit, formLimit int
 }
 
@@ -72,6 +74,10 @@ func CompileCookiePlan(spec CookieSpec) (*CookiePlan, error) {
 		if err != nil {
 			return nil, err
 		}
+	}
+	// Zero limits mean unlimited. A one-byte projection never takes two steps.
+	if p.forms != nil && p.limit != 1 && p.formLimit != 1 {
+		p.steps = compileCookieSteps(p.forms)
 	}
 	return p, nil
 }
@@ -357,53 +363,50 @@ func (p *CookiePlan) projectValue(b []byte, out *CookieValue, wire *cookieWire) 
 	state := uint16(1)
 	var lo, hi uint64
 	end := 0
-	for end < formEnd && state != 0 {
-		c := b[end]
-		// Printable bytes can go straight into the projection. Fold
-		// control, high-byte and delimiter dispatch into one guard.
-		if c-'!' >= 128-'!' || c == ';' {
-			if c == ';' {
+	if s := p.steps; s != nil {
+		// Only commit complete pairs. The scalar continuation starts at
+		// the first uncommitted byte, even if a delimiter is second.
+		tail := b[:formEnd]
+		for len(tail) >= 2 {
+			ab := binary.LittleEndian.Uint16(tail)
+			if ab&0x8080 != 0 {
 				break
 			}
-			if c >= 128 {
-				return end + cookieStop(b[end:], wire)
+			x, y := byte(ab)&127, byte(ab>>8)&127
+			code := s.code[x][y]
+			if code == 0 {
+				break
 			}
-			if wire != nil {
-				if c == 0 {
-					wire.nul = true
-				}
-				if cookieSpace(c) {
-					return wire.spaced(b, end, state, lo, hi, p, out)
-				}
+			if state != 0 {
+				state = s.next[state][code&127]
 			}
+			lo |= cookieMasks[x][0] | cookieMasks[y][0]
+			hi |= cookieMasks[x][1] | cookieMasks[y][1]
+			tail = tail[2:]
 		}
-		state = q.next[state][c]
-		lo |= uint64(1) << c
-		hi |= uint64(1) << (c - 64)
-		end++
+		end = formEnd - len(tail)
 	}
 	for end < stop {
 		c := b[end]
-		// Printable bytes can go straight into the projection. Fold
-		// control, high-byte and delimiter dispatch into one guard.
-		if c-'!' >= 128-'!' || c == ';' {
-			if c == ';' {
-				break
+		if c == ';' {
+			goto known
+		}
+		if c >= 128 {
+			return end + 1 + cookieStop(b[end+1:], wire)
+		}
+		if wire != nil && c <= ' ' {
+			if c == 0 {
+				wire.nul = true
 			}
-			if c >= 128 {
-				return end + cookieStop(b[end:], wire)
-			}
-			if wire != nil {
-				if c == 0 {
-					wire.nul = true
-				}
-				if cookieSpace(c) {
-					return wire.spaced(b, end, state, lo, hi, p, out)
-				}
+			if cookieSpace(c) {
+				return wire.spaced(b, end, state, lo, hi, p, out)
 			}
 		}
-		lo |= uint64(1) << c
-		hi |= uint64(1) << (c - 64)
+		if state != 0 && end < formEnd {
+			state = q.next[state][c]
+		}
+		lo |= cookieMasks[c][0]
+		hi |= cookieMasks[c][1]
 		end++
 	}
 	if wire != nil && end < len(b) && cookieSpace(b[end]) {
@@ -412,6 +415,7 @@ func (p *CookiePlan) projectValue(b []byte, out *CookieValue, wire *cookieWire) 
 	if end < len(b) && b[end] != ';' {
 		return end + cookieStop(b[end:], wire)
 	}
+known:
 	out.Known = true
 	out.Mask = [2]uint64{lo, hi}
 	if state == 0 || end <= formEnd {
