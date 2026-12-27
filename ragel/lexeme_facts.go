@@ -26,7 +26,7 @@ func (m *LexemeMatch) Advance(c rune) {
 	if m.state == 0 {
 		return
 	}
-	if uint32(c) >= 128 || !m.plan.accept[c] {
+	if uint32(c) >= 128 || !m.plan.Accepts(byte(c)) {
 		m.state = 0
 		return
 	}
@@ -61,35 +61,25 @@ func (p *LexemePlan) StartFacts() LexemeFacts {
 }
 
 // Accepts reports membership in the plan's compiled alphabet.
-func (p *LexemePlan) Accepts(c byte) bool { return p.accept[c] }
+func (p *LexemePlan) Accepts(c byte) bool { return p.spell[c]&lexemeAccepted != 0 }
 
 // PushASCII consumes one byte accepted by the caller's token grammar.
 // A byte outside the plan's alphabet invalidates only the classifier.
 // The returned byte is the ASCII fold for a parallel comparison spelling.
 func (f *LexemeFacts) PushASCII(c byte) byte {
 	f.Match.Advance(rune(c))
-	return f.project(c)
+	return f.project(c, lexemeSpelling[c])
 }
 
-func (f *LexemeFacts) project(c byte) byte {
-	info := &syntaxBytes[c]
-	switch info.kind {
-	case byteLetter:
-		if info.fold == c {
-			f.Shape |= LexemeLower
-		} else {
-			f.Shape |= LexemeUpper
-		}
-	case byteDigit:
-		f.Shape |= LexemeDigit
-	case byteName:
-		if c == '_' {
-			f.Shape |= LexemeUnderscore
-		}
-	}
-	f.RawHash = (f.RawHash ^ uint64(c)) * lexemePrime64
-	f.FoldHash = (f.FoldHash ^ uint64(info.fold)) * lexemePrime64
-	return info.fold
+func (f *LexemeFacts) project(c byte, info lexemeByte) byte {
+	f.RawHash, f.FoldHash, f.Shape = info.appendByte(c, f.RawHash, f.FoldHash, f.Shape)
+	return byte(info)
+}
+
+func (info lexemeByte) appendByte(c byte, raw, fold uint64, shape LexemeShape) (uint64, uint64, LexemeShape) {
+	raw = (raw ^ uint64(c)) * lexemePrime64
+	fold = (fold ^ uint64(byte(info))) * lexemePrime64
+	return raw, fold, shape | LexemeShape((info&^lexemeAccepted)>>8)
 }
 
 // Extend consumes only the next run in the plan's alphabet. It can be
@@ -97,14 +87,25 @@ func (f *LexemeFacts) project(c byte) byte {
 // with the enclosing grammar.
 func (f *LexemeFacts) Extend(b []byte) int {
 	p := f.Match.plan
-	for i, c := range b {
-		if !p.accept[c] {
-			return i
-		}
-		f.Match.state = p.class.next[f.Match.state][c]
-		f.project(c)
+	if len(b) == 0 || p.class == nil {
+		return 0
 	}
-	return len(b)
+	state, raw, fold, shape := f.Match.state, f.RawHash, f.FoldHash, f.Shape
+	table := p.class.next
+	i := 0
+	for ; i < len(b); i++ {
+		c := b[i]
+		info := p.spell[c]
+		if info&lexemeAccepted == 0 {
+			break
+		}
+		if state != 0 {
+			state = table[state][c]
+		}
+		raw, fold, shape = info.appendByte(c, raw, fold, shape)
+	}
+	f.Match.state, f.RawHash, f.FoldHash, f.Shape = state, raw, fold, shape
+	return i
 }
 
 // ExtendParallel feeds an already aligned stretch to continuations which
@@ -114,17 +115,18 @@ func (f *LexemeFacts) Extend(b []byte) int {
 func (f *LexemeFacts) ExtendParallel(b []byte, other *LexemeFacts, alt, otherAlt *LexemeMatch) int {
 	p := f.Match.plan
 	for i, c := range b {
-		if !p.accept[c] || other != nil && other.Match.plan != p && !other.Match.plan.accept[c] {
+		info := p.spell[c]
+		if info&lexemeAccepted == 0 || other != nil && other.Match.plan != p && !other.Match.plan.Accepts(c) {
 			return i
 		}
 		f.Match.state = p.class.next[f.Match.state][c]
-		fold := f.project(c)
+		fold := f.project(c, info)
 		if alt != nil {
 			alt.Advance(rune(fold))
 		}
 		if other != nil {
 			other.Match.state = other.Match.plan.class.next[other.Match.state][c]
-			other.project(c)
+			other.project(c, info)
 			if otherAlt != nil {
 				otherAlt.Advance(rune(fold))
 			}

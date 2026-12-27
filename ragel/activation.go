@@ -80,7 +80,7 @@ func (p *LexemeProjection) CompileActivation(s ActivationSpec) (*ActivationPlan,
 		return nil, errors.New("ragel: invalid activation roles")
 	}
 	for v, c := range s.ByteClass {
-		if c >= 32 || c == s.Word && !p.words.accept[v] ||
+		if c >= 32 || c == s.Word && !p.words.Accepts(byte(v)) ||
 			c == s.Space && v != ' ' && v != '\t' ||
 			c == s.Number && (v < '0' || v > '9') {
 			return nil, errors.New("ragel: invalid activation byte class")

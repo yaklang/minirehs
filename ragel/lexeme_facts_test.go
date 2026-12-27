@@ -74,3 +74,61 @@ func TestLexemeFactsIndependentSpelling(t *testing.T) {
 		t.Fatal("a comparison modified the original")
 	}
 }
+
+// Exercise all byte values, including a valid NUL and rejected letters.
+// Derive the expected spelling without using the plan's classification table.
+func TestLexemeSpellingAlphabet(t *testing.T) {
+	const alphabet = "\x00Tea_12Z!a"
+	p, err := CompileLexemePlan(alphabet, labelPlan(t).class)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q, err := CompileLexemeProjection(p, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var storage LexemeBuffer
+	for i := 0; i < 256; i++ {
+		c, fold := byte(i), byte(i)
+		var shape LexemeShape
+		switch {
+		case 'A' <= c && c <= 'Z':
+			shape, fold = LexemeUpper, c+32
+		case 'a' <= c && c <= 'z':
+			shape = LexemeLower
+		case '0' <= c && c <= '9':
+			shape = LexemeDigit
+		case c == '_':
+			shape = LexemeUnderscore
+		}
+		accepted := strings.IndexByte(alphabet, c) >= 0
+		x := p.StartFacts()
+		if p.Accepts(c) != accepted || x.PushASCII(c) != fold || x.Shape != shape ||
+			x.RawHash != (lexemeOffset64^uint64(c))*lexemePrime64 ||
+			x.FoldHash != (lexemeOffset64^uint64(fold))*lexemePrime64 {
+			t.Fatalf("incorrect byte facts at %d", i)
+		}
+		src := []byte{c, 'T', 'e', 'a', '_', '1', '2', ' '}
+		x = p.StartFacts()
+		n := x.Extend(src)
+		field := q.Begin(src, 37, RunIndex{}, &storage, nil)
+		size, classes, h := field.Word(37)
+		if !accepted {
+			if size != 0 || n != 0 || x != p.StartFacts() || field.HasSpans() {
+				t.Fatalf("crossed separator %d", i)
+			}
+			continue
+		}
+		cur := field.Cursor(src, 37)
+		var y LexemeFacts
+		raw, folded, fingerprint := fnv.New64a(), fnv.New64a(), fnv.New32a()
+		raw.Write(src[:7])
+		folded.Write([]byte{fold, 't', 'e', 'a', '_', '1', '2'})
+		fingerprint.Write(src[:7])
+		if n != 7 || size != 7 || cur.Word(&y, 37, 37, 7) != 7 || x != y ||
+			classes != p.class.Classify(src[:7]) || y.Match.Classes() != classes ||
+			raw.Sum64() != y.RawHash || folded.Sum64() != y.FoldHash || h != fingerprint.Sum32() {
+			t.Fatalf("incorrect continuation at %d", i)
+		}
+	}
+}

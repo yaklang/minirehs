@@ -17,7 +17,7 @@ func CompileLexemeProjection(words *LexemePlan, decimalDigits int) (*LexemeProje
 	}
 	p := &LexemeProjection{words: words, digits: decimalDigits, alphanumeric: true}
 	for i := 0; i < 128; i++ {
-		if (syntaxBytes[i].kind == byteLetter || syntaxBytes[i].kind == byteDigit) && !words.accept[i] {
+		if (syntaxBytes[i].kind == byteLetter || syntaxBytes[i].kind == byteDigit) && !words.Accepts(byte(i)) {
 			p.alphanumeric = false
 			break
 		}
@@ -158,7 +158,7 @@ func (f *LexemeField) indexedEnd(at int) int {
 		if !ok || end < at {
 			continue
 		}
-		if end == len(f.src) || !f.p.words.accept[f.src[end]] {
+		if end == len(f.src) || !f.p.words.Accepts(f.src[end]) {
 			return end
 		}
 	}
@@ -194,21 +194,28 @@ func (f *LexemeField) word(start int, keys *JSONKeyReader) (int, uint64, uint32)
 	if f.mapping != nil {
 		return f.mappedWord(at, b, indexed, keys)
 	}
-	x := p.StartFacts()
-	h := uint32(2166136261)
+	// Keep both consumers' reductions local until the boundary. A dead
+	// DFA stops reading transitions, but all three hashes still advance.
+	raw, fold, shape := lexemeOffset64, lexemeOffset64, LexemeShape(0)
+	table := p.class.next
+	s := p.Start()
 	n := 0
-	for n < len(b) && (n < indexed || p.accept[b[n]]) {
+	for n < len(b) {
 		c := b[n]
+		info := p.spell[c]
+		if info&lexemeAccepted == 0 && n >= indexed {
+			break
+		}
 		if keys != nil {
 			keys.push(c)
 		}
-		x.Match.state = p.class.next[x.Match.state][c]
-		x.project(c)
-		h = (h ^ uint32(c)) * 16777619
+		s = s.advance(table, c)
+		raw, fold, shape = info.appendByte(c, raw, fold, shape)
 		n++
 	}
-	f.putWord(x, start, start+n)
-	return n, x.Match.Classes(), h
+	f.put(lexemeSpan{start: start, end: start + n, kind: spanWord, raw: raw, fold: fold, state: s.state, shape: shape})
+	classes, hash := p.Result(s)
+	return n, classes, hash
 }
 
 // DecimalPrefix returns the value and length of at most limit leading

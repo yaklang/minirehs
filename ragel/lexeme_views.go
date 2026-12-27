@@ -40,26 +40,27 @@ func (f *LexemeField) mappedWord(at int, b []byte, indexed int, keys *JSONKeyRea
 	}
 	x := p.StartFacts()
 	logical := p.Start()
+	table := p.class.next
 	n := 0
-	for n < len(b) && (n < indexed || p.accept[b[n]]) {
+	for n < len(b) && (n < indexed || p.Accepts(b[n])) {
 		c := b[n]
 		if keys != nil {
 			keys.push(c)
 		}
 		prev := logical.state
-		logical.state = p.class.next[prev][c]
-		logical.hash = (logical.hash ^ uint32(c)) * 16777619
+		logical = logical.advance(table, c)
 		if ok && from+n < len(f.origin) {
 			r := f.origin[from+n]
-			if !p.accept[r] || (r != c && syntaxBytes[r].fold != c) {
+			info := p.spell[r]
+			if info&lexemeAccepted == 0 || (r != c && byte(info) != c) {
 				ok = false
 			} else {
 				if r == c && x.Match.state == prev {
 					x.Match.state = logical.state
-				} else {
-					x.Match.state = p.class.next[x.Match.state][r]
+				} else if x.Match.state != 0 {
+					x.Match.state = table[x.Match.state][r]
 				}
-				x.project(r)
+				x.project(r, info)
 			}
 		} else {
 			ok = false
@@ -110,7 +111,7 @@ func (w *SymbolWord) Step(s Symbol) bool {
 		if s.Source != SymbolRaw || s.Start != i || s.End != i+1 || i >= len(f.src) || s.Byte != f.src[i] {
 			w.exact = false
 		} else {
-			w.facts.project(s.Byte)
+			w.facts.project(s.Byte, lexemeSpelling[s.Byte])
 			w.next++
 		}
 	}
