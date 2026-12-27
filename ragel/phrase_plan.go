@@ -42,11 +42,13 @@ type PhraseRule struct {
 }
 
 type PhraseTail struct {
+	Calls    *CallPlan
 	Endpoint *EndpointSpec
 	Output   uint64
 }
 
 type phraseTail struct {
+	calls    *CallPlan
 	endpoint EndpointSpec
 	output   uint64
 }
@@ -94,14 +96,31 @@ func CompilePhrase(s PhraseSpec) (*PhrasePlan, error) {
 	}
 	type tableKey [64]string
 	tables := make(map[tableKey]*ASCIIClassifier)
+	seenCalls := make(map[*CallPlan]bool)
 	for i, st := range s.States {
 		r := &p.rows[i]
 		r.skip = st.SkipSeparators
 		if t := st.Tail; t != nil {
-			if t.Output == 0 || t.Endpoint == nil || !t.Endpoint.valid() {
+			if t.Output == 0 || (t.Calls == nil) == (t.Endpoint == nil) {
 				return nil, errors.New("ragel: invalid phrase tail")
 			}
-			r.end = &phraseTail{endpoint: *t.Endpoint, output: t.Output}
+			r.end = &phraseTail{output: t.Output, calls: t.Calls}
+			if t.Endpoint != nil {
+				if !t.Endpoint.valid() {
+					return nil, errors.New("ragel: invalid phrase endpoint")
+				}
+				r.end.endpoint = *t.Endpoint
+			}
+			if m := t.Calls; m != nil && !seenCalls[m] {
+				if m.heads == nil {
+					return nil, errors.New("ragel: uncompiled call tail")
+				}
+				seenCalls[m] = true
+				p.size += m.rows
+				if p.size > 16384 {
+					return nil, errors.New("ragel: phrase graph exceeds table budget")
+				}
+			}
 			continue
 		}
 		r.actions = make([]phraseAction, len(st.Rules))
@@ -167,7 +186,7 @@ type phraseCursor struct {
 	row, q, n, width uint16
 	tail, over       bool
 	lastSep          byte
-	endpoint         endpointCursor
+	call             callCursor
 }
 
 func (a *phraseAction) enabled(s *phraseCursor) bool {
@@ -193,7 +212,14 @@ func (s *phraseCursor) advance(p *PhrasePlan, b byte) {
 	}
 	if row.end != nil {
 		s.width++
-		s.endpoint.put(row.end.endpoint, b)
+		if plan := row.end.calls; plan != nil {
+			if s.width == 1 {
+				s.call.before = s.lastSep
+			}
+			s.call.advance(plan, b)
+		} else {
+			s.call.pair.put(row.end.endpoint, b)
+		}
 		return
 	}
 	if p.separator[b] {
@@ -226,7 +252,15 @@ func (s *phraseCursor) facts(p *PhrasePlan) PhraseFacts {
 	}
 	r := &p.rows[s.row]
 	if r.end != nil {
-		if s.endpoint.accepted(r.end.endpoint) {
+		if r.end.calls != nil {
+			v := s.call.facts()
+			if v.Status&Overflow != 0 {
+				return PhraseFacts{Status: Overflow}
+			}
+			if v.Matched {
+				f.Output = r.end.output
+			}
+		} else if s.call.pair.accepted(r.end.endpoint) {
 			f.Output = r.end.output
 		}
 		return f
