@@ -95,6 +95,9 @@ func (r *FlowCursor) open(part FlowPart, parent, at int) {
 	r.f.id.Input = r.kind
 	if r.kind == FlowRequest || r.kind == FlowResponse {
 		r.f.id.Header = r.http.key
+		if part == FlowHeaderValue && r.http.dir.Values != nil {
+			r.f.raw.exact = r.http.dir.Values.byID[r.http.key.ID]
+		}
 	}
 }
 

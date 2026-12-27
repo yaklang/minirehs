@@ -19,6 +19,25 @@ type ExactWords struct {
 // end. Empty vocabularies are valid, empty spellings are not. The source
 // and transition budgets bound build memory even for binary alphabets.
 func CompileExactWords(words []string) (*ExactWords, error) {
+	return compileExactWords(words, nil)
+}
+
+// CompileExactIDs lets disjoint dictionaries share a result namespace.
+// The first declaration wins for a duplicate spelling. Zero denotes a
+// miss and cannot be assigned to a dictionary entry.
+func CompileExactIDs(words []string, ids []uint16) (*ExactWords, error) {
+	if len(ids) != len(words) {
+		return nil, errors.New("ragel: mismatched dictionary IDs")
+	}
+	for _, id := range ids {
+		if id == 0 {
+			return nil, errors.New("ragel: zero dictionary ID")
+		}
+	}
+	return compileExactWords(words, ids)
+}
+
+func compileExactWords(words []string, ids []uint16) (*ExactWords, error) {
 	const maxEdges = 1 << 22
 	if len(words) > 65535 {
 		return nil, errors.New("ragel: too many exact words")
@@ -59,6 +78,9 @@ func CompileExactWords(words []string) (*ExactWords, error) {
 		}
 		if p.out[q] == 0 {
 			p.out[q] = uint16(i + 1)
+			if ids != nil {
+				p.out[q] = ids[i]
+			}
 		}
 	}
 	return p, nil

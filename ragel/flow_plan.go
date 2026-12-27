@@ -52,6 +52,7 @@ type FlowBinding struct {
 	Role      Role
 	Forms     *ASCIIClassifier
 	WholeWord *WordPlan
+	Exact     *ExactWords
 	Rollup    *RollupPlan
 	// Distribution supersedes Rollup on wider columns. Declaring both
 	// would compute overlapping statistics for the same view.
@@ -72,6 +73,7 @@ type flowRoute struct {
 	role         Role
 	forms        *ASCIIClassifier
 	word         *WordPlan
+	exact        *ExactWords
 }
 
 // FlowPlan is immutable. Dispatch does not search for a registration at
@@ -108,11 +110,14 @@ func CompileFlow(spec FlowSchema) (*FlowPlan, error) {
 	p.grammar = g
 	var seen [flowParts]bool
 	for _, b := range spec.Bindings {
+		if b.Exact != nil && (len(b.Exact.out) < 2 || b.Part == FlowHeaderValue && (spec.Request.Values != nil || spec.Response.Values != nil)) {
+			return nil, errors.New("ragel: invalid or ambiguous field dictionary")
+		}
 		if b.Distribution != nil && (b.Rollup != nil || b.Distribution.limit == 0) || b.Rollup != nil && b.Rollup.limit == 0 || b.Part >= flowParts || seen[b.Part] || b.Forms != nil && len(b.Forms.next) < 2 || b.WholeWord != nil && len(b.WholeWord.out) == 0 {
 			return nil, errors.New("ragel: invalid flow binding")
 		}
 		seen[b.Part] = true
-		p.fields[b.Part] = flowRoute{role: b.Role, forms: b.Forms, word: b.WholeWord, rollup: b.Rollup, distribution: b.Distribution}
+		p.fields[b.Part] = flowRoute{role: b.Role, forms: b.Forms, word: b.WholeWord, exact: b.Exact, rollup: b.Rollup, distribution: b.Distribution}
 	}
 	return p, nil
 }
@@ -236,6 +241,8 @@ func (o FlowOutput) Rollup(view GrammarView) (Rollup, bool) {
 }
 
 type flowFold struct {
+	exact *ExactWords
+	node  uint16
 	roll  *rollupState
 	dist  *DistributionReader
 	word  *WordPlan
@@ -260,12 +267,16 @@ func (r *flowFold) reset(p *flowRoute, roll *rollupState, dist *DistributionRead
 }
 func (r *flowFold) resetProjection(p *flowRoute) {
 	r.word = p.word
+	r.exact, r.node = p.exact, 1
 	r.run = wordRun{}
 	r.whole = p.word != nil
 	r.forms = p.forms
 	r.state = 1
 }
 func (r *flowFold) put(b byte) {
+	if p := r.exact; p != nil && r.node != 0 {
+		r.node = p.next[int(r.node)*p.width+int(p.class[b])]
+	}
 	if r.roll != nil && r.roll.plan != nil {
 		r.roll.put(b)
 	}
@@ -278,4 +289,15 @@ func (r *flowFold) put(b byte) {
 	if r.forms != nil && r.state != 0 {
 		r.state = r.forms.next[r.state][b]
 	}
+}
+
+// Exact returns an anchored spelling ID for a committed field view.
+// A miss in an active dictionary (zero, true) is distinct from absence.
+// As with Forms, a truncated interval is not proof about a complete field.
+func (o FlowOutput) Exact(view GrammarView) (uint16, bool) {
+	v := o.track(view)
+	if v == nil || v.exact == nil {
+		return 0, false
+	}
+	return v.exact.out[v.node], true
 }
