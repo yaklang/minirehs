@@ -132,6 +132,7 @@ type Builder struct {
 	factIndex       uint8 // one-based word for ObserveLiterals
 	observedMasks   []literalBinding
 	following       []followingBinding
+	contexts        []contextBinding
 	anchors         []anchorBinding
 	classifiers     []trackBinding
 	windows         []windowBinding

@@ -521,6 +521,7 @@ func (s *RegionScanner) abort() {
 		s.outputs.resolve = nil
 		s.outputs.commit = nil
 		s.outputs.all = false
+		s.outputs.short = shortDelivery{}
 		s.outputs.next = outputBinding{}
 	}
 	s.opts = StreamOptions{}

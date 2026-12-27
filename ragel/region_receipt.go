@@ -26,6 +26,7 @@ func (f FieldOrigin) Owns(b []byte) bool {
 // DecodedControl is the union of C0 and DEL bits. A track can be active
 // even when it produced no output. Width is the committed raw extent.
 type RegionHealth struct {
+	NormValid                                             bool
 	Width, URLBytes                                       int
 	DecodedControl                                        uint64
 	Percent, Decoded, InvalidRaw, InvalidDecoded, Control bool
@@ -37,6 +38,7 @@ func (o RegionOutput) Health() (h RegionHealth, ok bool) {
 		return
 	}
 	s := &o.lane.Stats
+	h.NormValid = s.NormValidUTF8
 	h.Width, h.URLBytes = s.BytesTotal, s.URLEncBytes
 	h.Percent, h.Decoded = s.Freq['%'] != 0, s.HasDecoded
 	h.InvalidRaw, h.Control = !s.ValidUTF8, s.NullBytes != 0 || s.Ctrls != 0
