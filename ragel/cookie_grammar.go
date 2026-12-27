@@ -230,7 +230,7 @@ func (r *CookieReader) next(chunk []byte, final, extra bool, out *CookieEvent, r
 			r.started = true
 			m := g.fields.names
 			*s = cookieScan{event: CookieEvent{CookiePair: CookiePair{Start: at, Equal: -1, First: !r.afterSeparator}},
-				starts: m.starts | m.anchored, hash: 2166136261, colon: -1, head: r.headStart,
+				starts: m.starts | m.anchored, hash: 2166136261, colon: -1, head: r.headStart, formState: 1,
 				extra: extra && g.extra != nil}
 		}
 		item := &s.event
@@ -267,6 +267,10 @@ func (s *cookieScan) name(g *CookieGrammar, b byte, at int, space bool) {
 	s.hash = (s.hash ^ uint32(b)) * 16777619
 	if d := g.compact; d != nil {
 		s.head = d.step(s.head, d.symbol[b])
+		// The same register is reinitialized at '=' for the value.
+		if d.nameSide != nil && s.formState != 0 {
+			s.formState = d.nameSide.next[s.formState][b]
+		}
 		s.actions |= s.head
 		out := &d.out[s.head&headRow]
 		if s.tail != 0 {
@@ -332,6 +336,9 @@ func (s *cookieScan) equal(g *CookieGrammar, at int, raw []byte, names *CookieNa
 		last := &d.out[s.head&headRow]
 		e.NameKnown = d.names
 		e.NameClasses, e.NameForms = s.pendingClasses|last.nameEnd, last.forms
+		if d.nameSide != nil {
+			e.NameForms = d.nameSide.output[s.formState]
+		}
 		e.NameMatch = s.actions&headContains != 0 || last.exact
 		e.BadName = s.actions&headInvalid != 0 || e.Start == at
 	} else {

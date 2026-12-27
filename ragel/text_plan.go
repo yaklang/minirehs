@@ -27,6 +27,17 @@ type TextPlan struct {
 	fields      *[2]fieldPositions
 }
 
+// WithForms specializes the whole-view classifier without compiling the
+// lexicon again. The original plan is unchanged.
+func (p *TextPlan) WithForms(forms *ASCIIClassifier) (*TextPlan, error) {
+	if p == nil || forms == nil || len(forms.next) < 2 {
+		return nil, errors.New("ragel: expected a plan and an initialized text classifier")
+	}
+	q := *p
+	q.forms = forms
+	return &q, nil
+}
+
 func CompileTextPlan(s TextSpec) (*TextPlan, error) {
 	if s.Forms != nil && len(s.Forms.next) < 2 {
 		return nil, errors.New("ragel: uninitialized text classifier")

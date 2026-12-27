@@ -15,7 +15,7 @@ type cookieHeadPlan struct {
 	next                   []uint16
 	out                    []cookieHeadOutput
 	sticky                 uint64
-	detail                 *ASCIIClassifier
+	detail, nameSide       *ASCIIClassifier
 	tail                   cookieTail
 	exclude                *cookiePrefixFilter
 	span                   *cookiePrefixLimit
@@ -48,6 +48,8 @@ const (
 // additional facts. Anchors refer to the complete raw name, including
 // any whitespace immediately before '='. A plan must fit 128 word
 // positions, without word-boundary lookahead, and 1024 product states.
+// Independent name forms can use their own bounded state register when
+// the Cartesian product would not fit. Both advance on the same edge.
 func CompileCookieNames(spec CookieSchema, names *TextPlan) (*CookieGrammar, error) {
 	return compileCookieNames(spec, names, cookieFragments{})
 }
@@ -158,6 +160,23 @@ func compileCookieNames(spec CookieSchema, names *TextPlan, projection cookieFra
 }
 
 func compileCookieHead(p *CookiePlan, f *GrammarPlan, words []Word, projection *TextPlan, fragmentForms cookieFragments) *cookieHeadPlan {
+	head := compileCookieProduct(p, f, words, projection, fragmentForms)
+	if head != nil || projection == nil || projection.forms == nil {
+		return head
+	}
+	// The name classifier does not feed framing, role selection or
+	// fragment actions. Factor just this dimension, retaining the
+	// smaller single-table representation for plans that fit.
+	keys := *projection
+	keys.forms = nil
+	head = compileCookieProduct(p, f, words, &keys, fragmentForms)
+	if head != nil {
+		head.nameSide = projection.forms
+	}
+	return head
+}
+
+func compileCookieProduct(p *CookiePlan, f *GrammarPlan, words []Word, projection *TextPlan, fragmentForms cookieFragments) *cookieHeadPlan {
 	bare := fragmentForms.Forms
 	var cut [256]bool
 	for i := 0; i < len(fragmentForms.ContinueAfter); i++ {
@@ -418,6 +437,7 @@ func (p *cookieHeadPlan) read(raw []byte, a int, out *CookiePair, e *CookieEvent
 	}
 	h = 2166136261
 	var state, seen, trimmed uint16
+	form := uint16(1)
 	var tail cookieContinuation
 	var prior cookieMark
 	var prefixes uint64
@@ -432,6 +452,9 @@ func (p *cookieHeadPlan) read(raw []byte, a int, out *CookiePair, e *CookieEvent
 			break
 		}
 		state = p.step(state, sym)
+		if p.nameSide != nil && form != 0 {
+			form = p.nameSide.next[form][b]
+		}
 		seen |= state
 		shape += uint32(sym)
 		h = (h ^ uint32(b)) * 16777619
@@ -469,6 +492,9 @@ func (p *cookieHeadPlan) read(raw []byte, a int, out *CookiePair, e *CookieEvent
 		e.FragmentSpan = CookieSpan{}
 		e.NameKnown = p.names
 		e.NameClasses, e.NameForms = classes|last.nameEnd, last.forms
+		if p.nameSide != nil {
+			e.NameForms = p.nameSide.output[form]
+		}
 		out.NameShape = shape
 		out.NameMatch = seen&headContains != 0 || last.exact
 		out.BadName = seen&headInvalid != 0 || i == a
