@@ -209,3 +209,45 @@ func TestFlowReuseNoAllocations(t *testing.T) {
 		t.Fatal("allocations", n)
 	}
 }
+
+func TestFlowWordFacts(t *testing.T) {
+	var spec WordSpec
+	spec.Stride = 3
+	spec.Code['x'], spec.Code['y'] = 1, 2
+	spec.Tags['y'] = 4
+	row := make([]uint64, 9)
+	row[5] = 1 << 1
+	spec.Trigrams = [][]uint64{row}
+	word, err := CompileWordPlan(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := CompileFlow(FlowSchema{Grammar: Schema{Grammar: Grammar{Triggers: []Trigger{{Always(), ProjectPercent}}}},
+		Bindings: []FlowBinding{{Part: FlowContent, WholeWord: word}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range []string{"%78yx", "xy%78", "xyx", "xxx", "y", "xyxy/", "", "x=1", "xyz"} {
+		var r FlowCursor
+		var w flowWords
+		if err := r.Reset(p, FlowPayload, 0, &w); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.Feed([]byte(s), true); err != nil {
+			t.Fatal(err)
+		}
+		for k, v := range [2]string{s, strings.ReplaceAll(s, "%78", "x")} {
+			a, b, c := word.MatchWord([]byte(v))
+			if w[k] != (FlowWord{a, b, c}) {
+				t.Fatalf("track %d, word %q differs", k, v)
+			}
+		}
+	}
+}
+
+type flowWords [2]FlowWord
+
+func (w *flowWords) CommitField(f FlowOutput) {
+	w[0], _ = f.Word(RawView)
+	w[1], _ = f.Word(PercentView)
+}

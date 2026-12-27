@@ -33,9 +33,10 @@ const (
 // An omitted projection is unknown, including when its result would be
 // zero. Forms run on the same bytes as the baseline lexer.
 type FlowBinding struct {
-	Part  FlowPart
-	Role  Role
-	Forms *ASCIIClassifier
+	Part      FlowPart
+	Role      Role
+	Forms     *ASCIIClassifier
+	WholeWord *WordPlan
 }
 
 type FlowSchema struct {
@@ -47,6 +48,7 @@ type FlowSchema struct {
 type flowRoute struct {
 	role  Role
 	forms *ASCIIClassifier
+	word  *WordPlan
 }
 
 // FlowPlan is immutable. Dispatch does not search for a registration at
@@ -72,11 +74,11 @@ func CompileFlow(spec FlowSchema) (*FlowPlan, error) {
 	p.grammar = g
 	var seen [flowParts]bool
 	for _, b := range spec.Bindings {
-		if b.Part >= flowParts || seen[b.Part] || b.Forms != nil && len(b.Forms.next) < 2 {
+		if b.Part >= flowParts || seen[b.Part] || b.Forms != nil && len(b.Forms.next) < 2 || b.WholeWord != nil && len(b.WholeWord.out) == 0 {
 			return nil, errors.New("ragel: invalid flow binding")
 		}
 		seen[b.Part] = true
-		p.fields[b.Part] = flowRoute{role: b.Role, forms: b.Forms}
+		p.fields[b.Part] = flowRoute{role: b.Role, forms: b.Forms, word: b.WholeWord}
 	}
 	return p, nil
 }
@@ -160,16 +162,43 @@ type FlowStats struct {
 	DerivedStarts, Events, Dropped, Recoveries               int
 }
 
+// FlowWord records a whole-alphabet projection. A delimiter produces
+// a known non-word. It cannot leave prefix tags on a subsequent field.
+type FlowWord struct {
+	Tags, Hits byte
+	Whole      bool
+}
+
+func (o FlowOutput) Word(view GrammarView) (FlowWord, bool) {
+	f := o.track(view)
+	if f == nil || f.word == nil {
+		return FlowWord{}, false
+	}
+	if !f.whole || o.field.stream.field.Raw.Bytes == 0 || view != RawView && o.field.stream.field.Derived.Bytes == 0 {
+		return FlowWord{}, true
+	}
+	return FlowWord{Tags: f.run.span.Tags, Hits: f.run.span.Hits, Whole: true}, true
+}
+
 type flowFold struct {
+	word  *WordPlan
+	run   wordRun
+	whole bool
 	forms *ASCIIClassifier
 	state uint16
 }
 
 func (r *flowFold) reset(p *flowRoute) {
+	r.word = p.word
+	r.run = wordRun{}
+	r.whole = p.word != nil
 	r.forms = p.forms
 	r.state = 1
 }
 func (r *flowFold) put(b byte) {
+	if r.whole {
+		r.whole = r.run.extend(r.word, r.word.alphabet[b])
+	}
 	if r.forms != nil && r.state != 0 {
 		r.state = r.forms.next[r.state][b]
 	}
