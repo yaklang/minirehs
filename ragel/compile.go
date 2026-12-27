@@ -62,6 +62,7 @@ type Program struct {
 	observedMasks []literalBinding
 	following     []followingBinding
 	lexical       []lexicalBinding
+	bounds        []*LiteralBoundsPlan
 	octets        *OctetSelection
 	numSlots      int
 	numRegs       int

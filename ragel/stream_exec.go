@@ -160,6 +160,7 @@ type trackRuntime struct {
 
 	octets          *octetDelivery
 	octetsCommitted bool
+	bounds          []LiteralBounds // empty until the first observed edge on this track
 }
 
 func (tr *trackRuntime) dfaStateOf(id DFAID) DFAState {
@@ -249,6 +250,9 @@ func (tr *derivedTrack) start(p *Program, kind TrackKind, ctx ContextFlag, opts 
 func (tr *trackRuntime) init(nc, ns int, p *Program, subs laneSubs) {
 	tr.subs = subs.states
 	tr.reuseResetMask = subs.reuseResetMask
+	if p != nil && len(p.bounds) != 0 {
+		tr.bounds = make([]LiteralBounds, 0, len(p.bounds))
+	}
 	tr.prog = p
 	nHist := ns * stepHistSlots
 	i32Words := 3*nHist + 4*nc
@@ -325,6 +329,9 @@ func (tr *trackRuntime) activateSubs(autoSubs, live uint64) {
 }
 
 func (tr *trackRuntime) resetCore(nc, ns int, initCtx ContextFlag, p *Program) {
+	if len(tr.bounds) != 0 {
+		tr.bounds = tr.bounds[:0]
+	}
 	if tr.octetsCommitted {
 		tr.octetsCommitted = false
 		if tr.octets != nil {

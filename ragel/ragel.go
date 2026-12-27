@@ -133,6 +133,7 @@ type Builder struct {
 	observedMasks   []literalBinding
 	following       []followingBinding
 	lexical         []lexicalBinding
+	bounds          []*LiteralBoundsPlan
 	octets          *OctetSelection
 	flagNames       []string
 	numSlots        int
