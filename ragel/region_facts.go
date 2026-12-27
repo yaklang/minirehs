@@ -92,19 +92,8 @@ func (o RegionOutput) CategoryOverlap(a, b TrackKind) (both, either int, ok bool
 }
 
 func (sc *Scratch) categoryOverlap(a, b TrackKind) (both, either int, ok bool) {
-	p, q := sc.TrackCatHits(a), sc.TrackCatHits(b)
-	if p == nil || q == nil {
-		return
-	}
-	for i, x := range p {
-		if x != 0 || q[i] != 0 {
-			either++
-		}
-		if x != 0 && q[i] != 0 {
-			both++
-		}
-	}
-	return both, either, true
+	both, lost, gained, ok := compareCategories(sc.TrackCatHits(a), sc.TrackCatHits(b))
+	return both, both + lost + gained, ok
 }
 
 // RegionSource describes the identity of an immutable projection in the

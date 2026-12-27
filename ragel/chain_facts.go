@@ -65,6 +65,33 @@ func (a *ActionFacts) CategoryTotal(t TrackKind, n int) (sum int) {
 	return
 }
 
+// CategoryDelta reports occupied category counts, not occurrence totals.
+// A missing view is different from a committed view with no categories.
+func (a *ActionFacts) CategoryDelta(from, to TrackKind) (common, lost, gained int, ok bool) {
+	x, y := a.track(from), a.track(to)
+	if x == nil || y == nil {
+		return
+	}
+	return compareCategories(&x.catHits, &y.catHits)
+}
+
+func compareCategories(x, y *[MaxCategories]uint16) (common, lost, gained int, ok bool) {
+	if x == nil || y == nil {
+		return
+	}
+	for i, n := range x {
+		switch {
+		case n != 0 && y[i] != 0:
+			common++
+		case n != 0:
+			lost++
+		case y[i] != 0:
+			gained++
+		}
+	}
+	return common, lost, gained, true
+}
+
 // CategoryPairs writes a caller-owned matrix. Only dirty rows can
 // contribute to the optional element-wise maximum of the two views.
 func (a *ActionFacts) CategoryPairs(dst *[MaxCategories][MaxCategories]uint16, decoded bool) {

@@ -92,8 +92,11 @@ func TestRegionChainFacts(t *testing.T) {
 	r.unfFlags[0] = 8
 	r.catHits[1] = 15
 	r.catHits[2] = 19
+	r.catHits[3] = 7
 	r.bigram[0][1] = 8
 	sc.decTrack.trackRuntime = new(trackRuntime)
+	sc.decTrack.catHits[1] = 9
+	sc.decTrack.catHits[4] = 1
 	sc.decTrack.bigram[0][1] = 6
 	sc.decTrack.bigram[0][2] = 5
 	sc.decTrack.dirtyBigramRow = 1
@@ -107,6 +110,18 @@ func TestRegionChainFacts(t *testing.T) {
 	}
 	if l, h := a.UnfencedSpan(TrackBase64, 0); l != -1 || h != -1 {
 		t.Fatal("invented span")
+	}
+	if both, lost, gained, ok := a.CategoryDelta(TrackRaw, TrackDecoded); !ok || both != 1 || lost != 2 || gained != 1 {
+		t.Fatal("category delta")
+	}
+	if both, lost, gained, ok := a.CategoryDelta(TrackDecoded, TrackRaw); !ok || both != 1 || lost != 1 || gained != 2 {
+		t.Fatal("reversed category delta")
+	}
+	if _, _, _, ok := a.CategoryDelta(TrackRaw, TrackBase64); ok {
+		t.Fatal("unavailable categories")
+	}
+	if both, either, ok := o.CategoryOverlap(TrackRaw, TrackDecoded); !ok || both != 1 || either != 4 {
+		t.Fatal("category overlap")
 	}
 	var dst [MaxCategories][MaxCategories]uint16
 	a.CategoryPairs(&dst, true)
