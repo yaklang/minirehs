@@ -3,6 +3,8 @@ package ragel
 // ColumnFacts has the same spelling semantics as TerminalFacts. Its
 // wider counters are detached from both input and reader lifetime.
 type ColumnFacts struct {
+	// Exact is the optional dictionary ID of the complete source spelling.
+	Exact        uint16
 	Forms        uint64
 	Word         FlowWord
 	Distribution Distribution
@@ -43,6 +45,9 @@ func (f *flowFold) column() (ColumnFacts, bool) {
 		return ColumnFacts{}, false
 	}
 	v := ColumnFacts{Forms: f.forms.output[f.state], Distribution: f.dist.Finish()}
+	if f.exact != nil && v.Distribution.Complete {
+		v.Exact = f.exact.out[f.node]
+	}
 	if f.whole && v.Distribution.Width != 0 {
 		v.Word = FlowWord{Tags: f.run.span.Tags, Hits: f.run.span.Hits, Whole: true}
 	}

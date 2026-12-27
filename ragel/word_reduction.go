@@ -10,6 +10,7 @@ import "errors"
 // OmitFieldStats disables field-wide masks, pair tracking and counts.
 // No input is retained by a compiled plan or by any event.
 type WordReductionSpec struct {
+	Sections *WordSections
 	// Separators labels gaps between maximal words in TextReader.
 	// Zero is reserved for the absence of a known delimiter.
 	Separators                          [256]uint8
@@ -35,7 +36,7 @@ type wordStart struct {
 // CompileWordReduction snapshots the selection of immutable recognizers.
 // State zero is absorbing in each one. Only live transitions advance.
 func CompileWordReduction(s WordReductionSpec) (*WordReduction, error) {
-	if s.Exact != nil && len(s.Exact.out) < 2 ||
+	if s.Sections != nil && s.Sections.forms == nil || s.Exact != nil && len(s.Exact.out) < 2 ||
 		s.Whole != nil && len(s.Whole.next) < 2 ||
 		s.Prefix != nil && len(s.Prefix.next) < 2 {
 		return nil, errors.New("ragel: uncompiled word classifier")
@@ -74,6 +75,8 @@ func CompileWordReduction(s WordReductionSpec) (*WordReduction, error) {
 // digit, independently of the rest of the word.
 type WordFacts struct {
 	WordSpan
+	// Section is a one-based offset within this word, or zero for no match.
+	Section                                   int
 	Whole, Prefix                             uint64
 	Exact                                     uint16
 	Decimal                                   uint16
@@ -99,6 +102,7 @@ type WordReader struct {
 // wordProjection runs on a word boundary stream. The owner supplies
 // transitions and offsets, so attachment never creates a second lexer.
 type wordProjection struct {
+	section       sectionCursor
 	state         wordStart
 	prefix        uint64
 	decimal       uint16
@@ -267,12 +271,15 @@ func (s *wordProjection) advance(p *WordReduction, c byte, n int, preview bool) 
 	if q := s.state.prefix; q != 0 {
 		s.prefix |= p.spec.Prefix.output[q]
 	}
+	if t := p.spec.Sections; t != nil {
+		s.section.advance(t, c, n)
+	}
 	if s.previewActive && n < wordPreviewLimit {
 		s.preview.step(p.first[c], n)
 	}
 }
 func (s *wordProjection) result(p *WordReduction, span WordSpan, end int, final bool) WordFacts {
-	x := WordFacts{WordSpan: span, Prefix: s.prefix, Final: final, LeadingZero: s.zero, SmallDecimal: s.small}
+	x := WordFacts{WordSpan: span, Section: s.section.hit, Prefix: s.prefix, Final: final, LeadingZero: s.zero, SmallDecimal: s.small}
 	x.End = end
 	if s.small {
 		x.Decimal = s.decimal
