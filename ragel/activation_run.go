@@ -2,6 +2,8 @@ package ragel
 
 import "strconv"
 
+const activationPrefixSize = 24
+
 // Activate runs one DFA over the projection's own field. A nil decoder
 // selects an existing byte track (raw or normalized). The logical path
 // changes tokenization only, retaining physical offsets and literal
@@ -24,7 +26,7 @@ func (words *LexemeField) activate(p *ActivationPlan, decoder *SymbolPlan, hitsO
 	e := &p.effects
 	var lit uint32
 	state := uint8(0)
-	var wordBuf [24]byte
+	var wordBuf [activationPrefixSize]byte
 	var prevLB byte
 	openTagDepth := 0
 	bareCallDepth := -1
@@ -408,43 +410,15 @@ func (words *LexemeField) activate(p *ActivationPlan, decoder *SymbolPlan, hitsO
 					sub = raw[tokStart:min(i, tokStart+len(wordBuf))]
 				}
 			} else {
-				// Only diagnostics need the spelling; the machine observes
-				// the last byte of the same bounded prefix as before.
-				lastPrefix = lb
+				var prefix *[activationPrefixSize]byte
 				if hitsOut != nil {
-					wordBuf[0] = lb
+					prefix = &wordBuf
 				}
-				word := words.StartSymbolWord(words.base + tokStart)
-				word.Step(cur)
-				wLen := 1
-				sawConfusable := false
-				for i < n {
-					peek := symbols.Peek()
-					uk2, lb2 := peek.Class, peek.Byte
-					if uk2 == ActivationElide {
-						i = symbols.Next().End
-						continue
-					}
-					if uk2 == ActivationAlternate {
-						sawConfusable = true
-						wLen++
-						i = symbols.Next().End
-						continue
-					}
-					if uk2 != ActivationASCII || !word.Step(peek) {
-						break
-					}
-					if wLen < len(wordBuf) {
-						lastPrefix = lb2
-						if hitsOut != nil {
-							wordBuf[wLen] = lb2
-						}
-					}
-					wLen++
-					lastTrimLB = lb2
-					i = symbols.Next().End
-				}
-				if sawConfusable {
+				var wLen int
+				var mixed bool
+				classes, wHash, wLen, lastPrefix, lastTrimLB, mixed = symbols.activationWord(cur, prefix, lastTrimLB)
+				i = symbols.cursor.pos
+				if mixed {
 					recordEmit(e.Mixed, tokStart, i, "<mixed-script-homoglyph>")
 					step(p.word, tokStart, i, "<HomoglyphWord>")
 					prevLB = 'a'
@@ -453,7 +427,6 @@ func (words *LexemeField) activate(p *ActivationPlan, decoder *SymbolPlan, hitsO
 					continue
 				}
 				sub = wordBuf[:min(wLen, len(wordBuf))]
-				classes, wHash = word.Finish(words.base + i)
 			}
 			wec, event := p.WordClass(classes)
 			if event && i < n {
@@ -518,4 +491,74 @@ func (words *LexemeField) activate(p *ActivationPlan, decoder *SymbolPlan, hitsO
 		recordEmit(e.Depth, 0, n, ex)
 	}
 	return lit, true
+}
+
+// activationWord continues a consumed word initial. Only an identity
+// dispatch can advance the lexer and symbol cursor together. A transform
+// still owns its wire span, form projection and any pending lookahead.
+func (s *LexemeSymbols) activationWord(first Symbol, prefix *[activationPrefixSize]byte, lastTrim byte) (classes uint64, hash uint32, length int, tail, last byte, mixed bool) {
+	f, cur := s.field, &s.cursor
+	w := f.StartSymbolWord(f.base + first.Start)
+	w.Step(first)
+	last, tail, length = lastTrim, first.Byte, 1
+	if prefix != nil {
+		prefix[0] = tail
+	}
+	p, data := f.p.words, cur.data
+	table := p.class.next
+	pos := cur.pos
+	for pos < len(data) {
+		c := data[pos]
+		if cur.plan.action[c] == symByte {
+			info := p.spell[c]
+			if info&lexemeAccepted == 0 {
+				// The separator belongs to the next transition. Do not
+				// publish its key or token effects until it is consumed.
+				cur.look = Symbol{Start: pos, End: pos + 1, SymbolValue: SymbolValue{Byte: c}}
+				break
+			}
+			if s.keys != nil {
+				s.keys.push(c)
+			}
+			w.state = w.state.advance(table, c)
+			if w.exact {
+				w.facts.project(c, info)
+				w.next++
+			}
+			pos++
+		} else {
+			// The initial (and every preceding symbol) has already been
+			// consumed. Cache this decode for Next or the enclosing DFA.
+			next := cur.plan.decode(data, pos)
+			cur.look = next
+			if next.Class == ActivationElide || next.Class == ActivationAlternate {
+				w.exact = false
+				if next.Class == ActivationAlternate {
+					mixed = true
+					length++
+				}
+				pos = s.Next().End
+				continue
+			}
+			if next.Class != ActivationASCII || !w.Step(next) {
+				break
+			}
+			c, pos = next.Byte, s.Next().End
+		}
+		// The trigger uses the last byte of a bounded logical prefix.
+		// The trailing field predicate uses the full word instead.
+		if length < activationPrefixSize {
+			tail = c
+			if prefix != nil {
+				prefix[length] = c
+			}
+		}
+		length++
+		last = c
+	}
+	cur.pos = pos
+	if !mixed {
+		classes, hash = w.Finish(f.base + pos)
+	}
+	return
 }

@@ -112,3 +112,69 @@ func TestActivationRejectsInvalidBindings(t *testing.T) {
 		}
 	}
 }
+
+func TestActivationSymbolWordBoundaries(t *testing.T) {
+	p, err := CompileLexemeProjection(labelPlan(t), 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec := teaActivation()
+	spec.Pairs = append(spec.Pairs, ActivationPair{'a', ':', 32}, ActivationPair{'b', ':', 64})
+	plan, err := p.CompileActivation(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	classes, err := CompileSymbolMap(SymbolValue{Class: ActivationNatural}, SymbolValue{Class: ActivationInvalid},
+		[]SymbolRange{{First: 'μ', Last: 'μ', Class: ActivationElide}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoder, err := CompileSymbolPlan(classes, SymbolOptions{PercentUTF8: true, Names: []SymbolName{{"e!", 'e'}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const base = 37
+	var buf LexemeBuffer
+	for _, tc := range []struct {
+		word string
+		raw  int
+	}{
+		{"Tea", 3}, // The name introducer is literal when its suffix is absent.
+		{"Te!a", 0},
+		{"Te%61", 0},
+		{"Tμea", 0},
+		{"Teaμ", 0},
+	} {
+		src := []byte(tc.word + "%3dBook")
+		f := p.Begin(src, base, RunIndex{}, &buf, nil)
+		var hits []ActivationHit
+		got, ok := f.Activate(plan, decoder, &hits)
+		end := len(tc.word)
+		if !ok || got != 11 || len(hits) != 3 ||
+			hits[0] != (ActivationHit{Bits: 8, Start: 0, End: end + 3, Logical: "Tea="}) ||
+			hits[1] != (ActivationHit{Bits: 1, Start: 0, End: end, Logical: "Tea"}) ||
+			hits[2] != (ActivationHit{Bits: 2, Start: end + 3, End: len(src), Logical: "Book"}) {
+			t.Fatal(tc.word, got, hits)
+		}
+		c := f.Cursor(src, base)
+		var facts LexemeFacts
+		if c.Word(&facts, base, base, end) != tc.raw || c.Word(&facts, base+end+3, base+end+3, 4) != 4 || facts.Match.Classes() != 8 {
+			t.Fatal("incorrect physical word projection", tc.word)
+		}
+	}
+	// The pair trigger uses the 24th logical byte. Its evidence still
+	// ends at the physical separator, after the 25th byte.
+	src := []byte("ABCDEFGHIJKLMNOPQRSTUVW%61b:")
+	for _, diag := range []bool{false, true} {
+		f := p.Begin(src, base, RunIndex{}, &buf, nil)
+		var hits []ActivationHit
+		var dst *[]ActivationHit
+		if diag {
+			dst = &hits
+		}
+		got, ok := f.Activate(plan, decoder, dst)
+		if !ok || got != 32 || diag && (len(hits) != 1 || hits[0] != (ActivationHit{Bits: 32, Start: len(src) - 2, End: len(src), Logical: "a:"})) {
+			t.Fatal(got, hits)
+		}
+	}
+}
