@@ -145,8 +145,9 @@ type grammarEscape struct {
 // exports and all message budgets. Use one stream per concurrent message.
 type GrammarStream struct {
 	grammarEval
-	observe func(GrammarEvent)
-	stats   GrammarStats
+	observe   func(GrammarEvent)
+	listeners *flowFold
+	stats     GrammarStats
 
 	raw, derived grammarLane
 	escape       grammarEscape
@@ -290,6 +291,9 @@ func (s *GrammarStream) derive(b byte, start, end int) {
 		return
 	}
 	s.stats.DerivedBytes++
+	if s.listeners != nil {
+		s.listeners.put(b)
+	}
 	s.derived.consume(s, v, b, start, end)
 }
 
@@ -345,12 +349,19 @@ func (s *GrammarStream) flushEscape() {
 // End commits the field. Message facts cannot be read until the next
 // Begin. A truncated derived lane cannot confirm a suffix or a right edge.
 func (s *GrammarStream) End() (FieldFacts, error) {
+	return s.endView(RawView)
+}
+
+func (s *GrammarStream) endView(alias GrammarView) (FieldFacts, error) {
 	if !s.active {
 		return FieldFacts{}, errGrammarLifecycle
 	}
 	f := &s.field
 	s.raw.finish(s, &f.Raw, f.RawEnd)
-	if f.Derived.View != RawView {
+	if alias != RawView {
+		f.Derived = f.Raw
+		f.Derived.View = alias
+	} else if f.Derived.View != RawView {
 		if f.Derived.View == JSONView {
 			if !s.derived.stopped {
 				s.json.close(jsonSink{stream: s}, f.RawEnd)

@@ -1,0 +1,88 @@
+package ragel
+
+type flowField struct {
+	id                  FlowIdentity
+	raw, decoded        flowFold
+	stream              GrammarStream
+	alias               GrammarView
+	forkAt, sharedLimit int
+}
+
+func (f *flowField) reset(plan *GrammarPlan) {
+	s := &f.stream
+	s.Reset(plan, nil)
+	s.listeners = &f.decoded
+}
+
+// The unmodified prefix has one physical lexer. Save only the live state
+// at the first transform. No earlier input chunk needs to be available.
+func (f *flowField) open(p *FlowPlan, part FlowPart, ordinal, parent, start int) {
+	f.id = FlowIdentity{Part: part, Ordinal: ordinal, Parent: parent}
+	rec := &p.fields[part]
+	s := &f.stream
+	_ = s.Begin(rec.role, start)
+	f.raw.reset(rec)
+	f.forkAt = -1
+	f.sharedLimit = s.plan.limits.DerivedBytes - s.stats.DerivedBytes
+	f.alias = s.field.Derived.View
+	switch f.alias {
+	case PercentView, FormView:
+		s.field.Derived.View = RawView
+	case JSONView:
+		// JSON has a distinct source alphabet and invalid-byte recovery.
+		f.alias = RawView
+		f.forkAt = 0
+		f.decoded.reset(rec)
+	}
+}
+
+func (f *flowField) fork() {
+	s := &f.stream
+	left, right := &s.raw, &s.derived
+	right.wordState = left.wordState
+	right.last, right.lastKind = left.last, left.lastKind
+	right.haveIdent, right.identStart, right.identRaw = left.haveIdent, left.identStart, left.identRaw
+	right.depth, right.quote, right.escape = left.depth, left.quote, left.escape
+	if left.depth != 0 {
+		copy(right.groups[:left.depth], left.groups[:left.depth])
+	}
+	if s.plan.lex.ids != 0 && s.observe != nil {
+		n := min(s.field.Raw.Bytes, len(left.rawStarts))
+		copy(right.rawStarts[:n], left.rawStarts[:n])
+	}
+	f.forkAt = s.field.Raw.Bytes
+	s.stats.DerivedBytes += f.forkAt
+	s.field.Derived = s.field.Raw
+	s.field.Derived.View = f.alias
+	f.alias = RawView
+	f.decoded = f.raw
+}
+
+func (f *flowField) put(c byte, pos int) {
+	if f.alias != RawView && (c == '%' || c == '+' && f.alias == FormView || f.stream.field.Raw.Bytes >= f.sharedLimit) {
+		f.fork()
+	}
+	s := &f.stream
+	s.field.RawEnd = pos
+	f.raw.put(c)
+	s.acceptByte(c)
+}
+
+func (f *flowField) close(sink FlowSink, a *FlowStats) GrammarStatus {
+	s := &f.stream
+	facts, _ := s.endView(f.alias)
+	a.Fields++
+	a.FieldBytes += facts.Raw.Bytes
+	if f.alias != RawView {
+		a.SharedBytes += facts.Raw.Bytes
+		s.stats.DerivedBytes += facts.Raw.Bytes
+	} else if f.forkAt >= 0 {
+		a.DerivedStarts++
+		a.SharedBytes += f.forkAt
+		a.DerivedBytes += facts.Derived.Bytes - f.forkAt
+	}
+	if sink != nil {
+		sink.CommitField(FlowOutput{field: f})
+	}
+	return facts.Status
+}
