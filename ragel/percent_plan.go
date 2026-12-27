@@ -240,7 +240,13 @@ func (p *PercentPlan) ProjectLexical(storage, src []byte, sc *Scratch, plan *Lex
 // field reducer. Release the projection before reusing the input, storage
 // or Scratch. Project is sufficient for standalone decoding.
 func (p *PercentPlan) ProjectField(storage, src []byte, sc *Scratch) PercentProjection {
-	v := p.Project(storage, src, sc)
+	return p.ProjectFieldLexical(storage, src, sc, nil, nil)
+}
+
+// ProjectFieldLexical retains identity for form consumers in addition to
+// emitting lexical facts. It borrows src under the same rules as ProjectField.
+func (p *PercentPlan) ProjectFieldLexical(storage, src []byte, sc *Scratch, plan *LexicalPlan, x *LexicalCursor) PercentProjection {
+	v := p.ProjectLexical(storage, src, sc, plan, x)
 	if v.ok {
 		v.source = src
 	}
@@ -330,8 +336,20 @@ func (v *PercentProjection) Read(p *PercentPlan) (data []byte, mask [4]uint64, o
 // decoded layer. Raw NULs must not be confused with escaped ones. The
 // input remains read-only. Storage must not overlap the projection.
 func (v *PercentProjection) ExpandNUL(storage []byte) PercentProjection {
+	return v.ExpandNULWithLexicon(storage, nil, nil)
+}
+
+// ExpandNULWithLexicon produces the new spelling and its requested facts
+// together. Neither facts nor offsets of the shorter parent are valid.
+func (v *PercentProjection) ExpandNULWithLexicon(storage []byte, p *LexicalPlan, x *LexicalCursor) PercentProjection {
+	if (p == nil) != (x == nil) || x != nil && v != nil && v.words == x {
+		return PercentProjection{}
+	}
 	if v == nil || !v.ok || v.trace.rawNUL || !v.trace.escapedNUL || v.plan.options.PreserveEscapedNUL {
 		return PercentProjection{}
+	}
+	if x != nil {
+		x.Reset(p)
 	}
 	dst := storage[:cap(storage)]
 	n := 0
@@ -341,12 +359,20 @@ func (v *PercentProjection) ExpandNUL(storage []byte) PercentProjection {
 				return PercentProjection{}
 			}
 			dst[n], dst[n+1], dst[n+2] = '%', '0', '0'
+			if x != nil {
+				x.Push('%')
+				x.Push('0')
+				x.Push('0')
+			}
 			n += 3
 		} else {
 			if n == len(dst) {
 				return PercentProjection{}
 			}
 			dst[n] = c
+			if x != nil {
+				x.Push(c)
+			}
 			n++
 		}
 	}
@@ -354,7 +380,7 @@ func (v *PercentProjection) ExpandNUL(storage []byte) PercentProjection {
 	out.data = dst[:n:n]
 	out.mask[0] = out.mask[0]&^1 | 1<<'%' | 1<<'0'
 	out.expanded = true
-	out.words = nil
+	out.words = x
 	return out
 }
 

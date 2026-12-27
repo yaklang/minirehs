@@ -112,3 +112,54 @@ func TestPercentLexicalPolicy(t *testing.T) {
 		}
 	}
 }
+
+func TestPercentLexicalLayers(t *testing.T) {
+	p, err := CompileLexicalPlan([]Word{{ID: 1, Match: WordContains, Text: "red", FoldASCII: true}, {ID: 2, Match: WordContains, Text: "%00", FoldASCII: true}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wire := CompilePercentPlan(PercentOptions{})
+	sel := (OctetGate{Required: "\\", Min: 2, Max: 64}).Compile(sampleOctets(t))
+	for _, tc := range []struct {
+		src     string
+		depth   uint8
+		mask    uint64
+		clipped bool
+	}{
+		{" red%20", 0, 0, false},
+		{"%20b%5Cx4cue%20", 1, 1, false},
+		{"b%5C%5Cx4cue", 2, 1, false},
+		{"abc%5C%5Cx44eforest", 2, 4, true},
+	} {
+		var x LexicalCursor
+		raw := []byte(tc.src)
+		outer := wire.ProjectFieldLexical(make([]byte, 80), raw, nil, p, &x)
+		if !outer.ok {
+			t.Fatal("outer spelling missing")
+		}
+		var buf [16]byte
+		f, ok := outer.ProjectLayer(p, outer.data, sel, buf[:])
+		if !ok || f.Layers != tc.depth || f.Octets.Bits[0] != tc.mask || f.Octets.Clipped != tc.clipped || f.End-f.Start != len(bytes.TrimSpace(outer.data)) {
+			t.Fatalf("depth %d %+v", tc.depth, f)
+		}
+		if _, ok := outer.ProjectLayer(p, outer.data, sel, buf[:8]); ok != (tc.depth == 0) {
+			t.Fatal("budget")
+		}
+		if _, ok := outer.ProjectLayer(p, bytes.Clone(outer.data), sel, buf[:]); ok {
+			t.Fatal("source mismatch")
+		}
+	}
+	var first, alt LexicalCursor
+	raw := []byte("r%65d%00")
+	a := wire.ProjectFieldLexical(make([]byte, 32), raw, nil, p, &first)
+	if a.ExpandNULWithLexicon(make([]byte, 16), p, &first).ok {
+		t.Fatal("overlapping owner")
+	}
+	b := a.ExpandNULWithLexicon(make([]byte, 16), p, &alt)
+	for i, v := range []PercentProjection{a, b} {
+		f, ok := v.ProjectLayer(p, v.data, nil, nil)
+		if !ok || f.Lexical.Words != 1+uint64(i*2) {
+			t.Fatalf("layer %d %+v", i, f)
+		}
+	}
+}

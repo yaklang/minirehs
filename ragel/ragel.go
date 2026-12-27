@@ -132,7 +132,7 @@ type Builder struct {
 	factIndex       uint8 // one-based word for ObserveLiterals
 	observedMasks   []literalBinding
 	lexical         []lexicalBinding
-	octets          *octetBinding
+	octets          *OctetSelection
 	flagNames       []string
 	numSlots        int
 	slotNames       []string

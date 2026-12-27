@@ -202,7 +202,12 @@ func (p *PercentPlan) FoldedProjection(sc *Scratch, width int) LiteralProjection
 	if p == nil || sc == nil || !p.foldAligned(sc) {
 		return LiteralProjection{}
 	}
-	v := sc.ProjectLiterals(TrackDecoded, width)
+	return sc.ProjectLiterals(TrackDecoded, width).FoldedOnly()
+}
+
+// FoldedOnly restricts reuse to ASCII-case-independent observations. It
+// cannot grant new coverage. Callers must prove alignment separately.
+func (v LiteralProjection) FoldedOnly() LiteralProjection {
 	v.foldedOnly = true
 	return v
 }

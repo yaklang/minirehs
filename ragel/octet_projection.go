@@ -104,7 +104,7 @@ func (c *OctetCursor) Facts(p *OctetPlan) (OctetFacts, bool) {
 	return f, true
 }
 
-// OctetGate controls a trimmed, region-only projection. All characters
+// OctetGate controls a trimmed projection. All characters
 // in Required and one complete Alternative (when present) must occur in
 // the submitted alphabet. ASCII case is folded only for these tests,
 // never for the decoder. Empty alternatives select the required set alone.
@@ -114,7 +114,10 @@ type OctetGate struct {
 	Alternatives []string
 	ExcludeFirst string
 }
-type octetBinding struct {
+
+// OctetSelection binds a decoder and its activation conditions. It can be
+// shared by the main stream and independent transport spellings.
+type OctetSelection struct {
 	plan              *OctetPlan
 	min, max          int
 	required, exclude [4]uint64
@@ -133,17 +136,31 @@ func foldedOctetSet(s string) (m [4]uint64) {
 // and normalized tracks before region delivery. A single plan per builder
 // keeps decoder ownership unambiguous. Multiple terms share that decoder.
 func (b *Builder) ObserveOctets(p *OctetPlan, g OctetGate) {
-	if p == nil || b.octets != nil || g.Min < 0 || g.Max < g.Min || g.Max == 0 {
-		panic("ragel: invalid octet observation")
-	}
-	a := &octetBinding{plan: p, min: g.Min, max: g.Max, required: foldedOctetSet(g.Required), exclude: BuildByteSetMask(g.ExcludeFirst)}
-	for _, v := range g.Alternatives {
-		a.any = append(a.any, foldedOctetSet(v))
+	b.ObserveOctetSelection(g.Compile(p))
+}
+
+// ObserveOctetSelection installs a shared immutable selection.
+func (b *Builder) ObserveOctetSelection(a *OctetSelection) {
+	if a == nil || a.plan == nil || b.octets != nil && b.octets != a {
+		panic("ragel: invalid or competing octet plans")
 	}
 	b.octets = a
 }
 
-func (a *octetBinding) enabled(t TrackTrimStats, mask [4]uint64) bool {
+// Compile resolves the activation alphabet once. Invalid declarations
+// are programming errors, as with Builder.ObserveOctets.
+func (g OctetGate) Compile(p *OctetPlan) *OctetSelection {
+	if p == nil || g.Min < 0 || g.Max < g.Min || g.Max == 0 {
+		panic("ragel: invalid octet observation")
+	}
+	a := &OctetSelection{plan: p, min: g.Min, max: g.Max, required: foldedOctetSet(g.Required), exclude: BuildByteSetMask(g.ExcludeFirst)}
+	for _, v := range g.Alternatives {
+		a.any = append(a.any, foldedOctetSet(v))
+	}
+	return a
+}
+
+func (a *OctetSelection) enabled(t TrackTrimStats, mask [4]uint64) bool {
 	if t.TrimLen < a.min || t.TrimLen > a.max || a.exclude[t.FirstByte>>6]&(1<<(t.FirstByte&63)) != 0 {
 		return false
 	}
@@ -179,7 +196,7 @@ func (d *octetDelivery) release() {
 	d.layers = 0
 }
 
-func (a *octetBinding) commit(output *regionDelivery, t *trackRuntime, src []byte, trim TrackTrimStats, mask *[4]uint64) {
+func (a *OctetSelection) commit(output *regionDelivery, t *trackRuntime, src []byte, trim TrackTrimStats, mask *[4]uint64) {
 	if t == nil || len(src) == 0 || t.octetsCommitted || trim.LeadWS+trim.TrimLen+trim.TrailWS != len(src) {
 		return
 	}
@@ -213,7 +230,7 @@ func (a *octetBinding) commit(output *regionDelivery, t *trackRuntime, src []byt
 	}
 }
 
-func (a *octetBinding) prepare(output *regionDelivery, sc *Scratch, raw []byte) {
+func (a *OctetSelection) prepare(output *regionDelivery, sc *Scratch, raw []byte) {
 	if sc.Stats.ZeroSignalCertified || len(raw) == 0 {
 		return
 	}

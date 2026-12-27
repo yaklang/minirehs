@@ -33,10 +33,63 @@ func (s *SegmentField) ObserveLexicon(p *LexicalPlan, x *LexicalCursor) error {
 // reader. A private copy, a borrowed normalized lane, expanded NULs or
 // a narrower prefix must each obtain evidence from their own producer.
 func (v *PercentProjection) Lexical(p *LexicalPlan, data []byte) (LexicalFacts, int, int, bool) {
-	if v == nil || !v.ok || p == nil || v.words == nil || v.words.plan != p || len(data) == 0 ||
-		len(data) != len(v.data) || len(data) != v.words.width || &data[0] != &v.data[0] {
+	if !v.CoversLexicon(p, data) {
 		return LexicalFacts{}, 0, 0, false
 	}
 	f, a, b := v.words.Facts()
 	return f, a, b, true
+}
+
+// LayerFacts belongs to one nonempty committed spelling. Its ranges
+// are view-relative. It carries no access to the parent text.
+type LayerFacts struct {
+	Lexical    LexicalFacts
+	Start, End int
+	Octets     OctetFacts
+	Layers     uint8
+}
+
+// ProjectLayer consumes the facts emitted by the transport decoder. A
+// conditional inner transform is bounded to two windows. storage must
+// be independent of data and have space for both windows when activated.
+// The caller can keep LayerFacts after reusing storage.
+func (v *PercentProjection) ProjectLayer(p *LexicalPlan, data []byte, s *OctetSelection, storage []byte) (LayerFacts, bool) {
+	f, a, b, ok := v.Lexical(p, data)
+	if !ok {
+		return LayerFacts{}, false
+	}
+	out := LayerFacts{Lexical: f, Start: a, End: b}
+	if s == nil || a == b || !s.enabled(TrackTrimStats{TrimLen: b - a, FirstByte: v.data[a]}, v.mask) {
+		return out, true
+	}
+	if s.plan == nil || len(storage) < 2*s.plan.window {
+		return LayerFacts{}, false
+	}
+	w := s.plan.window
+	var first, second OctetCursor
+	first.Subscribe(s.plan)
+	x, ok := first.Prefix(s.plan.decoder, storage[:w], v.data[a:b])
+	if !ok {
+		return LayerFacts{}, false
+	}
+	out.Octets, ok = first.Facts(s.plan)
+	out.Layers = 1
+	if !ok || !out.Octets.Repeat {
+		return out, ok
+	}
+	clipped := out.Octets.Clipped
+	second.Subscribe(s.plan)
+	if _, ok = second.Prefix(s.plan.decoder, storage[w:2*w], x); !ok {
+		return LayerFacts{}, false
+	}
+	out.Octets, ok = second.Facts(s.plan)
+	out.Octets.Clipped = out.Octets.Clipped || clipped
+	out.Layers = 2
+	return out, ok
+}
+
+// CoversLexicon tests identity without touching the spelling or computing
+// a derived transform. It is useful for consumers with several URI policies.
+func (v *PercentProjection) CoversLexicon(p *LexicalPlan, data []byte) bool {
+	return v != nil && v.ok && p != nil && v.words != nil && v.words.plan == p && len(data) > 0 && len(data) == len(v.data) && len(data) == v.words.width && &data[0] == &v.data[0]
 }
