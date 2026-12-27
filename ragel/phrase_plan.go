@@ -1,0 +1,218 @@
+package ragel
+
+import (
+	"errors"
+	"math/bits"
+)
+
+// A PhraseSpec is a deterministic graph of anchored ASCII productions.
+// The first state is the entry. Every transition consumes at least one
+// content byte and one separator, including self references. Whole tails
+// and the first word of each production share a single classifier.
+type PhraseSpec struct {
+	States     []PhraseState
+	Separators string
+	MaxBytes   int
+}
+
+type PhraseState struct {
+	Name           string
+	SkipSeparators bool
+	Rules          []PhraseRule
+}
+
+// At the first separator the first applicable Next wins. If no edge
+// matches, the same DFA continues as a whole-tail recognizer. Outputs
+// are ORed only at EOF. Entered persists across transitions, including
+// failed tails. It identifies the committed production, not a match.
+// Min and Max bound the width of this production, excluding skipped
+// separators. Zero Max uses the plan limit.
+type PhraseRule struct {
+	Pattern         string
+	Next            string
+	Entered, Output uint64
+	Min, Max        int
+}
+
+type PhrasePlan struct {
+	rows      []phraseRow
+	separator [256]bool
+	limit     uint16
+	size      int
+}
+type phraseRow struct {
+	forms       *ASCIIClassifier
+	actions     []phraseAction
+	edges, ends uint64
+	skip        bool
+}
+type phraseAction struct {
+	entered, output uint64
+	next, min, max  uint16
+}
+
+func CompilePhrase(s PhraseSpec) (*PhrasePlan, error) {
+	if len(s.States) < 1 || len(s.States) > 256 || s.MaxBytes < 1 || s.MaxBytes > 65535 {
+		return nil, errors.New("ragel: invalid phrase budget")
+	}
+	p := &PhrasePlan{rows: make([]phraseRow, len(s.States)), limit: uint16(s.MaxBytes)}
+	for i := 0; i < len(s.Separators); i++ {
+		b := s.Separators[i]
+		if b >= 128 {
+			return nil, errors.New("ragel: expected an ASCII phrase separator")
+		}
+		p.separator[b] = true
+	}
+	ids := make(map[string]uint16, len(p.rows))
+	for i, r := range s.States {
+		if _, ok := ids[r.Name]; ok || r.Name == "" || len(r.Rules) == 0 || len(r.Rules) > 64 {
+			return nil, errors.New("ragel: invalid phrase state")
+		}
+		ids[r.Name] = uint16(i)
+	}
+	type tableKey [64]string
+	tables := make(map[tableKey]*ASCIIClassifier)
+	for i, st := range s.States {
+		r := &p.rows[i]
+		r.skip = st.SkipSeparators
+		r.actions = make([]phraseAction, len(st.Rules))
+		var key tableKey
+		for j, v := range st.Rules {
+			to, ok := ids[v.Next]
+			if v.Next != "" && (!ok || len(s.Separators) == 0) || v.Next == "" && (v.Entered != 0 || v.Output == 0) || v.Pattern == "" {
+				return nil, errors.New("ragel: invalid phrase action or reference")
+			}
+			hi := v.Max
+			if hi == 0 {
+				hi = s.MaxBytes
+			}
+			if v.Min < 0 || hi < 1 || hi > s.MaxBytes || v.Min > hi {
+				return nil, errors.New("ragel: invalid phrase width")
+			}
+			r.actions[j] = phraseAction{entered: v.Entered, output: v.Output, next: to, min: uint16(v.Min), max: uint16(hi)}
+			if v.Next != "" {
+				r.edges |= 1 << j
+			}
+			if v.Output != 0 {
+				r.ends |= 1 << j
+			}
+			key[j] = v.Pattern
+		}
+		m := tables[key]
+		if m == nil {
+			var err error
+			m, err = CompileASCIIClassifier(key[:len(st.Rules)], 1024)
+			if err != nil {
+				return nil, err
+			}
+			tables[key] = m
+			p.size += len(m.next)
+			if p.size > 16384 {
+				return nil, errors.New("ragel: phrase graph exceeds table budget")
+			}
+		}
+		r.forms = m
+	}
+	return p, nil
+}
+
+// States reports the total number of classifier rows, counting a shared
+// table once. The runtime visits one active row per byte at most.
+func (p *PhrasePlan) States() int { return p.size }
+
+// PhraseFacts contains no source capability. With status zero, Output
+// describes a complete match (zero for a miss). Entered survives a miss
+// but is never in itself acceptance. Overflow invalidates all outputs.
+type PhraseFacts struct {
+	Entered, Output uint64
+	Status          GrammarStatus
+}
+
+// A machine can be checkpointed by value at a grammar-owned endpoint.
+// It holds no chunks, token list, execution callbacks or string keys.
+type phraseCursor struct {
+	entered          uint64
+	row, q, n, width uint16
+	tail, over       bool
+}
+
+func (s *phraseCursor) advance(p *PhrasePlan, b byte) {
+	if s.n == p.limit {
+		s.over = true
+		return
+	}
+	if s.n == 0 {
+		s.q = 1
+	}
+	s.n++
+	if s.q == 0 {
+		return
+	}
+	row := &p.rows[s.row]
+	if p.separator[b] {
+		if s.width == 0 && row.skip {
+			return
+		}
+		if !s.tail && s.width > 0 {
+			for edges := row.forms.output[s.q] & row.edges; edges != 0; edges &= edges - 1 {
+				a := &row.actions[bits.TrailingZeros64(edges)]
+				if s.width < a.min || s.width > a.max {
+					continue
+				}
+				s.entered |= a.entered
+				s.row, s.q, s.width = a.next, 1, 0
+				return
+			}
+		}
+		s.tail = true
+	}
+	s.width++
+	s.q = row.forms.next[s.q][b]
+}
+
+func (s *phraseCursor) facts(p *PhrasePlan) PhraseFacts {
+	if s.over {
+		return PhraseFacts{Status: Overflow}
+	}
+	f := PhraseFacts{Entered: s.entered}
+	q := s.q
+	if s.n == 0 {
+		q = 1
+	}
+	r := &p.rows[s.row]
+	for hits := r.forms.output[q] & r.ends; hits != 0; hits &= hits - 1 {
+		a := &r.actions[bits.TrailingZeros64(hits)]
+		if s.width >= a.min && s.width <= a.max {
+			f.Output |= a.output
+		}
+	}
+	return f
+}
+
+type PhraseReader struct {
+	plan   *PhrasePlan
+	cursor phraseCursor
+	done   bool
+}
+
+func (p *PhrasePlan) Start() PhraseReader { return PhraseReader{plan: p} }
+
+// Feed accepts arbitrary chunk boundaries. An overflow never exposes an
+// accepted prefix. On a miss, the cursor remains responsible for the
+// complete width even when the DFA is already dead.
+func (r *PhraseReader) Feed(data []byte, final bool) PhraseFacts {
+	if r.done || r.plan == nil || len(r.plan.rows) == 0 {
+		return PhraseFacts{Status: Invalid}
+	}
+	for _, b := range data {
+		r.cursor.advance(r.plan, b)
+	}
+	r.done = final
+	if r.cursor.over {
+		return PhraseFacts{Status: Overflow}
+	}
+	if !final {
+		return PhraseFacts{Status: Partial | Pending}
+	}
+	return r.cursor.facts(r.plan)
+}
