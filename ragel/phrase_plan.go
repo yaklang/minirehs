@@ -16,6 +16,7 @@ type PhraseSpec struct {
 }
 
 type PhraseState struct {
+	Windows        []PhraseWindow
 	Name           string
 	SkipSeparators bool
 	Rules          []PhraseRule
@@ -32,6 +33,8 @@ type PhraseState struct {
 // Min and Max bound the width of this production, excluding skipped
 // separators. Zero Max uses the plan limit.
 type PhraseRule struct {
+	// Windows requires each selected bounded subrange of the current token.
+	Windows         uint8
 	Pattern         string
 	Next            string
 	Entered, Output uint64
@@ -63,6 +66,7 @@ type PhrasePlan struct {
 	size      int
 }
 type phraseRow struct {
+	windows     []phraseWindow
 	words       *phraseWords
 	end         *phraseTail
 	forms       *ASCIIClassifier
@@ -71,6 +75,7 @@ type phraseRow struct {
 	skip        bool
 }
 type phraseAction struct {
+	windows                           uint8
 	quoting                           PhraseQuoting
 	entered, output, require, exclude uint64
 	next, min, max                    uint16
@@ -107,6 +112,9 @@ func CompilePhrase(s PhraseSpec) (*PhrasePlan, error) {
 	for i, st := range s.States {
 		r := &p.rows[i]
 		r.skip = st.SkipSeparators
+		if len(st.Windows) > phraseWindows || len(st.Windows) != 0 && st.Tail != nil {
+			return nil, errors.New("ragel: invalid phrase windows")
+		}
 		if spec := st.Words; spec != nil {
 			if st.Tail != nil {
 				return nil, errors.New("ragel: word row with tail")
@@ -152,6 +160,9 @@ func CompilePhrase(s PhraseSpec) (*PhrasePlan, error) {
 			if v.Quoting != 0 && (st.Words == nil || v.Quoting&^(WordBare|WordQuoted) != 0) {
 				return nil, errors.New("ragel: invalid quoting reference")
 			}
+			if v.Windows>>len(st.Windows) != 0 {
+				return nil, errors.New("ragel: unbound phrase window")
+			}
 			to, ok := ids[v.Next]
 			if v.Next != "" && (!ok || len(s.Separators) == 0) || v.Next == "" && (v.Entered != 0 || v.Output == 0) || v.Pattern == "" {
 				return nil, errors.New("ragel: invalid phrase action or reference")
@@ -163,7 +174,7 @@ func CompilePhrase(s PhraseSpec) (*PhrasePlan, error) {
 			if v.Min < 0 || hi < 1 || hi > s.MaxBytes || v.Min > hi {
 				return nil, errors.New("ragel: invalid phrase width")
 			}
-			r.actions[j] = phraseAction{quoting: v.Quoting, entered: v.Entered, output: v.Output, require: v.Require, exclude: v.Exclude, next: to, min: uint16(v.Min), max: uint16(hi)}
+			r.actions[j] = phraseAction{windows: v.Windows, quoting: v.Quoting, entered: v.Entered, output: v.Output, require: v.Require, exclude: v.Exclude, next: to, min: uint16(v.Min), max: uint16(hi)}
 			if v.Next != "" {
 				r.edges |= 1 << j
 			}
@@ -172,10 +183,49 @@ func CompilePhrase(s PhraseSpec) (*PhrasePlan, error) {
 			}
 			key[j] = v.Pattern
 		}
+		size := len(st.Rules)
+		if len(st.Windows) != 0 {
+			r.windows = make([]phraseWindow, len(st.Windows))
+			for j, v := range st.Windows {
+				w := &r.windows[j]
+				if err := w.configure(v, s.MaxBytes); err != nil {
+					return nil, err
+				}
+				if v.After != "" {
+					k := 0
+					for k < size && key[k] != v.After {
+						k++
+					}
+					if k >= len(key) {
+						return nil, errors.New("ragel: too many window triggers")
+					}
+					if k == size {
+						key[k] = v.After
+						size++
+					}
+					w.start = 1 << k
+				}
+				if v.Pattern != "" {
+					own := tableKey{v.Pattern}
+					if tables[own] == nil {
+						m, err := CompileASCIIClassifier(own[:1], 1024)
+						if err != nil {
+							return nil, err
+						}
+						tables[own] = m
+						p.size += len(m.next)
+						if p.size > 16384 {
+							return nil, errors.New("ragel: phrase graph exceeds table budget")
+						}
+					}
+					w.m = tables[own]
+				}
+			}
+		}
 		m := tables[key]
 		if m == nil {
 			var err error
-			m, err = CompileASCIIClassifier(key[:len(st.Rules)], 1024)
+			m, err = CompileASCIIClassifier(key[:size], 1024)
 			if err != nil {
 				return nil, err
 			}
@@ -183,6 +233,11 @@ func CompilePhrase(s PhraseSpec) (*PhrasePlan, error) {
 			p.size += len(m.next)
 			if p.size > 16384 {
 				return nil, errors.New("ragel: phrase graph exceeds table budget")
+			}
+		}
+		for _, w := range r.windows {
+			if w.start&m.output[1] != 0 {
+				return nil, errors.New("ragel: ambiguous empty window trigger")
 			}
 		}
 		r.forms = m
@@ -205,6 +260,7 @@ type PhraseFacts struct {
 // A machine can be checkpointed by value at a grammar-owned endpoint.
 // It holds no chunks, token list, execution callbacks or string keys.
 type phraseCursor struct {
+	marks            [phraseWindows]windowMark
 	word             phraseWord
 	entered          uint64
 	row, q, n, width uint16
@@ -213,8 +269,8 @@ type phraseCursor struct {
 	call             callCursor
 }
 
-func (a *phraseAction) enabled(s *phraseCursor) bool {
-	return (a.quoting == 0 || s.word.quoting&a.quoting != 0) && s.width >= a.min && s.width <= a.max && s.entered&(a.require|a.exclude) == a.require
+func (a *phraseAction) enabled(s *phraseCursor, row *phraseRow) bool {
+	return (a.quoting == 0 || s.word.quoting&a.quoting != 0) && s.width >= a.min && s.width <= a.max && s.entered&(a.require|a.exclude) == a.require && (a.windows == 0 || s.selected(row, a.windows))
 }
 
 func (s *phraseCursor) advance(p *PhrasePlan, b byte) {
@@ -256,18 +312,20 @@ func (s *phraseCursor) advance(p *PhrasePlan, b byte) {
 		}
 		s.tail = true
 	}
-	s.width++
-	s.q = row.forms.next[s.q][b]
+	s.putLexical(row, b)
 }
 
 func (s *phraseCursor) cross(row *phraseRow, b byte) bool {
 	for edges := row.forms.output[s.q] & row.edges; edges != 0; edges &= edges - 1 {
 		a := &row.actions[bits.TrailingZeros64(edges)]
-		if !a.enabled(s) {
+		if !a.enabled(s, row) {
 			continue
 		}
 		s.lastSep = b
 		s.entered |= a.entered
+		if len(row.windows) != 0 {
+			clear(s.marks[:len(row.windows)])
+		}
 		s.row, s.q, s.width = a.next, 1, 0
 		if row.words != nil {
 			s.word = phraseWord{count: s.word.count}
@@ -306,7 +364,7 @@ func (s *phraseCursor) facts(p *PhrasePlan) PhraseFacts {
 	}
 	for hits := r.forms.output[q] & r.ends; hits != 0; hits &= hits - 1 {
 		a := &r.actions[bits.TrailingZeros64(hits)]
-		if a.enabled(s) {
+		if a.enabled(s, r) {
 			f.Output |= a.output
 		}
 	}

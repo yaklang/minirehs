@@ -12,6 +12,12 @@ func referenceAddress(p *HostPlan, data []byte) AddressShape {
 	var facts AddressShape
 	if h.Qualified && !h.Rooted && h.Colon < 0 && len(data) >= 3 && len(data) <= 253 {
 		facts |= AddressQualified
+		for _, b := range data {
+			if isAlphaASCII(b) {
+				facts |= AddressLetters
+				break
+			}
+		}
 		if isAlphaASCII(data[len(data)-1]) {
 			facts |= AddressAlphaEnd
 		}

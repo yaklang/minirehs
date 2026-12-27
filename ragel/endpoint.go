@@ -25,7 +25,7 @@ const (
 )
 
 func (s EndpointSpec) valid() bool {
-	const known = AddressQualified | AddressAlphaEnd | AddressIPv4 | AddressIPv6 | AddressUnspecified
+	const known = AddressQualified | AddressAlphaEnd | AddressIPv4 | AddressIPv6 | AddressUnspecified | AddressLetters
 	return s.Form <= EndpointTuple && s.Hosts.Any&^s.Hosts.Exclude != 0 && (s.Hosts.Any|s.Hosts.Exclude)&^known == 0
 }
 

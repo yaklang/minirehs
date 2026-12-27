@@ -106,6 +106,5 @@ func (s *phraseCursor) advanceWord(row *phraseRow, b byte, sep bool) {
 		}
 	}
 	w.prev = b
-	s.width++
-	s.q = row.forms.next[s.q][b]
+	s.putLexical(row, b)
 }

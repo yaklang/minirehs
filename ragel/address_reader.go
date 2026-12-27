@@ -12,18 +12,41 @@ const (
 	AddressIPv4
 	AddressIPv6
 	AddressUnspecified
+	AddressLetters // qualified with at least one ASCII letter
 )
 
 // AddressReader can be embedded in a delimiter machine and checkpointed
 // by value. The zero value starts one token. No part of the token needs
 // to be retained, including the ambiguous prefix of an IPv4 tail in IPv6.
 type AddressReader struct {
-	n                                           uint16
-	value                                       uint16
-	label, digits, dots, groups                 byte
-	last                                        byte
-	hasDot, nameBad, ipBad, notDecimal, nonzero bool
-	colon, compressed, double                   bool
+	labelShape
+	n, value                                              uint16
+	digits, dots, groups                                  byte
+	ipBad, notDecimal, nonzero, colon, compressed, double bool
+}
+
+type labelShape struct {
+	label, last              byte
+	hasDot, nameBad, letters bool
+}
+
+func (s *labelShape) push(b byte) {
+	if !s.nameBad {
+		if b == '.' {
+			s.nameBad = s.label == 0 || s.last == '-'
+			s.hasDot = true
+			s.label = 0
+		} else {
+			s.letters = s.letters || isAlphaASCII(b)
+			s.nameBad = s.label == 63 || ((b < '0' || b > '9') && !isAlphaASCII(b) && (b != '-' || s.label == 0))
+			s.label++
+		}
+	}
+	s.last = b
+}
+
+func (s *labelShape) qualified(width uint16) bool {
+	return width >= 3 && width <= 253 && !s.nameBad && s.hasDot && s.label != 0 && s.last != '-'
 }
 
 func (r *AddressReader) Feed(data []byte) {
@@ -39,18 +62,8 @@ func (r *AddressReader) put(b byte) {
 	i := r.n
 	r.n++
 	prev := r.last
-	r.last = b
+	r.labelShape.push(b)
 	digit := b >= '0' && b <= '9'
-	if !r.nameBad {
-		if b == '.' {
-			r.nameBad = r.label == 0 || prev == '-'
-			r.hasDot = true
-			r.label = 0
-		} else {
-			r.nameBad = r.label == 63 || (!digit && !isAlphaASCII(b) && (b != '-' || r.label == 0))
-			r.label++
-		}
-	}
 	if r.ipBad {
 		return
 	}
@@ -112,8 +125,11 @@ func (r *AddressReader) Facts() AddressShape {
 		return 0
 	}
 	var result AddressShape
-	if !r.nameBad && r.hasDot && r.label != 0 && r.last != '-' {
+	if r.labelShape.qualified(r.n) {
 		result = AddressQualified
+		if r.letters {
+			result |= AddressLetters
+		}
 		if isAlphaASCII(r.last) {
 			result |= AddressAlphaEnd
 		}
