@@ -109,3 +109,42 @@ func TestScriptProjectionStopsLocally(t *testing.T) {
 		t.Fatalf("steady-state allocations: %g", n)
 	}
 }
+
+// Raw names and structural tokens share identifier bytes, including when
+// a name immediately follows digits. Inside a quote only the raw observer
+// may accept a word. A rejected prefix stays rejected until the delimiter.
+func TestScriptWordAndTokenBoundaries(t *testing.T) {
+	words, err := CompileASCIIClassifier([]string{"(?i:tea)", "TEA", "Tea[0-9]+", "Book"}, 48)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := CompileScriptPlan(ScriptSpec{Words: words, Depth: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		text string
+		bits uint64
+	}{
+		{"9TEA", 3}, {"Tea3", 4}, {"tea", 1}, {"Tea_", 0},
+		{"unrelatedTEA", 0}, {"$Book", 0}, {"1Tea2_3", 0},
+		{"name='Book'", 8}, {"item /* TEA */", 3}, {"_TEA + Book2", 0},
+	} {
+		var out [12]ScriptToken
+		r := p.Start(out[:])
+		for i := 0; i < len(tc.text); i++ {
+			if r.Feed([]byte(tc.text[i:i+1]), false).Status&Partial == 0 {
+				t.Fatalf("early commit at byte %d", i)
+			}
+		}
+		got := r.Feed(nil, true)
+		if got.Status != 0 || got.Words != tc.bits || r.Consumed() != len(tc.text) {
+			t.Fatalf("input %q facts %+v", tc.text, got)
+		}
+		if tc.text == "9TEA" && (got.Count != 2 ||
+			out[0] != (ScriptToken{Kind: ScriptNumberToken, End: 1}) ||
+			out[1] != (ScriptToken{Kind: ScriptIdentifierToken, Start: 1, End: 4})) {
+			t.Fatalf("numeric prefix changed spans: %+v", out[:got.Count])
+		}
+	}
+}

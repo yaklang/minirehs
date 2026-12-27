@@ -31,7 +31,23 @@ type ScriptSpec struct {
 	Component bool // allow a slash in a closing or self-closing tag
 }
 
+// The raw name observer and the token grammar agree on these runs.
+// A digit continues a name but does not start one.
+var scriptRuns = func() (runs [256]byte) {
+	for i := range runs {
+		c := byte(i)
+		switch {
+		case (c|32)-'a' < 26 || c == '_' || c == '$':
+			runs[i] = scriptIdentRun
+		case c-'0' < 10:
+			runs[i] = scriptDigits
+		}
+	}
+	return
+}()
+
 type ScriptPlan struct {
+	first     [256]uint16
 	words     *ASCIIClassifier
 	surface   [256]Class
 	depth     int
@@ -42,7 +58,19 @@ func CompileScriptPlan(s ScriptSpec) (*ScriptPlan, error) {
 	if s.Depth < 1 || s.Depth > 32 || s.Words != nil && len(s.Words.next) < 2 {
 		return nil, errors.New("ragel: invalid script plan")
 	}
-	return &ScriptPlan{words: s.Words, surface: s.Surface, depth: s.Depth, component: s.Component}, nil
+	p := &ScriptPlan{words: s.Words, surface: s.Surface, depth: s.Depth, component: s.Component}
+	if p.words != nil {
+		for c, run := range scriptRuns {
+			if run == scriptIdentRun {
+				state := p.words.next[1][c]
+				if state == 0 {
+					state = deadScriptName
+				}
+				p.first[c] = state
+			}
+		}
+	}
+	return p, nil
 }
 
 // ScriptFacts separates unsupported lexical input from unmatched
@@ -89,38 +117,11 @@ func (p *ScriptPlan) Start(out []ScriptToken) ScriptReader {
 	return ScriptReader{plan: p, out: out[:min(256, len(out))]}
 }
 
-func scriptLead(c byte) bool { return (c|32)-'a' < 26 || c == '_' || c == '$' }
-
 // Consumed reports the committed input cursor, including any byte that
 // terminated this local grammar. The enclosing field owns the suffix.
 func (r *ScriptReader) Consumed() int { return r.at }
 
 const deadScriptName = ^uint16(0)
-
-func (r *ScriptReader) mark(c byte) {
-	w := r.plan.words
-	if w == nil {
-		return
-	}
-	if r.word == 0 {
-		if !scriptLead(c) {
-			return
-		}
-		r.word = w.next[1][c]
-		if r.word == 0 {
-			r.word = deadScriptName
-		}
-	} else if scriptLead(c) || c-'0' < 10 {
-		if r.word != deadScriptName {
-			r.word = w.next[r.word][c]
-			if r.word == 0 {
-				r.word = deadScriptName
-			}
-		}
-	} else {
-		r.endWord()
-	}
-}
 
 func (r *ScriptReader) endWord() {
 	if r.word != 0 && r.word != deadScriptName {
@@ -179,18 +180,13 @@ func (r *ScriptReader) broken() {
 	r.facts.Status |= Invalid
 }
 
-func (r *ScriptReader) step(c byte) {
+// step sees a pending identifier or number only at its boundary.
+func (r *ScriptReader) step(c, run byte) {
 	i := r.at
 	switch r.state {
 	case scriptIdentRun:
-		if scriptLead(c) || c-'0' < 10 {
-			return
-		}
 		r.emit(ScriptIdentifierToken, i)
 	case scriptDigits:
-		if c-'0' < 10 {
-			return
-		}
 		r.emit(ScriptNumberToken, i)
 	case scriptQuoteRun:
 		if r.escaped {
@@ -261,10 +257,8 @@ func (r *ScriptReader) step(c byte) {
 	r.start = i
 	switch {
 	case c == ' ' || c-'\t' <= 4:
-	case scriptLead(c):
-		r.state = scriptIdentRun
-	case c-'0' < 10:
-		r.state = scriptDigits
+	case run != 0:
+		r.state = run
 	case c == '/':
 		r.state = scriptSlash
 		r.tag = r.prev == '<'
@@ -300,10 +294,27 @@ func (r *ScriptReader) Feed(chunk []byte, final bool) ScriptFacts {
 		if r.facts.BrokenLiteral || r.StopUnsupported && r.facts.Unsupported {
 			break
 		}
-		if r.plan.words != nil {
-			r.mark(c)
+		run := scriptRuns[c]
+		if run != 0 {
+			// Raw names also occur inside quotes and comments. Once the
+			// DFA rejects a prefix, wait for the next physical boundary.
+			if r.word == 0 {
+				r.word = r.plan.first[c]
+			} else if r.word != deadScriptName {
+				r.word = r.plan.words.next[r.word][c]
+				if r.word == 0 {
+					r.word = deadScriptName
+				}
+			}
+			if r.state == scriptIdentRun || r.state == scriptDigits && run == scriptDigits {
+				r.prev = c
+				r.at++
+				continue
+			}
+		} else if r.word != 0 {
+			r.endWord()
 		}
-		r.step(c)
+		r.step(c, run)
 		r.prev = c
 		r.at++
 	}
