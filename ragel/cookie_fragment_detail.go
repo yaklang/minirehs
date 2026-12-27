@@ -5,6 +5,33 @@ package ragel
 // the source classifier nor its block tables are modified or reused with
 // renumbered states. The head and continuation only need byte transitions.
 func selectCookieOutputs(src *ASCIIClassifier, anyOf uint64) *ASCIIClassifier {
+	ids := cookiePredecessors(src, anyOf)
+	if ids == nil {
+		return nil
+	}
+	n := 1
+	for i, id := range ids {
+		if id != 0 {
+			ids[i] = uint16(n)
+			n++
+		}
+	}
+	out := &ASCIIClassifier{next: make([][256]uint16, n), output: make([]uint64, n)}
+	for q, i := range ids {
+		if i == 0 {
+			continue
+		}
+		if src.output[q]&anyOf != 0 {
+			out.output[i] = src.output[q]
+		}
+		for b, v := range src.next[q][:128] {
+			out.next[i][b] = ids[v]
+		}
+	}
+	return out
+}
+
+func cookiePredecessors(src *ASCIIClassifier, anyOf uint64) []uint16 {
 	var found uint64
 	back := make([][]uint16, len(src.next))
 	seen := make([]uint16, len(src.next))
@@ -34,24 +61,5 @@ func selectCookieOutputs(src *ASCIIClassifier, anyOf uint64) *ASCIIClassifier {
 			}
 		}
 	}
-	n := 1 + len(live)
-	out := &ASCIIClassifier{next: make([][256]uint16, n), output: make([]uint64, n)}
-	// In particular, the live start state's new ID is still one.
-	count := uint16(0)
-	for i, id := range ids {
-		if id != 0 {
-			count++
-			ids[i] = count
-		}
-	}
-	for _, q := range live {
-		i := ids[q]
-		if src.output[q]&anyOf != 0 {
-			out.output[i] = src.output[q]
-		}
-		for b, v := range src.next[q][:128] {
-			out.next[i][b] = ids[v]
-		}
-	}
-	return out
+	return ids
 }

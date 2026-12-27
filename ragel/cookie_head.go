@@ -17,6 +17,8 @@ type cookieHeadPlan struct {
 	sticky                 uint64
 	tail, detail           *ASCIIClassifier
 	exclude                *cookiePrefixFilter
+	span                   *cookiePrefixLimit
+	cuts                   [4]uint64
 	prefixFacts            uint64
 	factShift, detailShift uint8
 }
@@ -190,6 +192,11 @@ func compileCookieHead(p *CookiePlan, f *GrammarPlan, words []Word, projection *
 	}
 	m := p.names
 	d := &cookieHeadPlan{names: projection != nil}
+	for b, v := range cut {
+		if v {
+			d.cuts[b>>6] |= 1 << uint(b&63)
+		}
+	}
 	d.sticky, _ = dict.outputs(dict.everywhere)
 	start := step{first: true}
 	if forms != nil {
@@ -349,13 +356,13 @@ func (p *cookieHeadPlan) step(state uint16, sym uint64) uint16 {
 type cookieContinuation uint32
 
 func resumeCookie(base, detail uint16) cookieContinuation {
-	return cookieContinuation(base+1) | cookieContinuation(detail)<<16
+	return cookieContinuation(base+1) | cookieContinuation(detail)<<cookieLaneBits
 }
 
 func (p *cookieHeadPlan) advanceTail(e *CookieEvent, seen *uint64, tail cookieContinuation, b byte, space bool, hash uint32) cookieContinuation {
-	q := p.tail.next[uint16(tail)-1][b]
+	q := p.tail.next[tail.base()][b]
 	outputs := p.tail.output[q] << p.factShift
-	r := uint16(tail >> 16)
+	r := uint16(tail >> cookieLaneBits & cookieLaneMask)
 	if r != 0 {
 		r = p.detail.next[r][b]
 		outputs |= p.detail.output[r] << p.detailShift
@@ -370,7 +377,11 @@ func (p *cookieHeadPlan) advanceTail(e *CookieEvent, seen *uint64, tail cookieCo
 			return 0
 		}
 	}
-	return resumeCookie(q, r)
+	next := resumeCookie(q, r)
+	if count := tail >> cookieSpanShift; count != 0 {
+		next |= p.span.advance(e, count, b)
+	}
+	return next
 }
 
 // Only the assignment delimiter selects name facts. A bare fragment
@@ -408,6 +419,9 @@ func (p *cookieHeadPlan) read(raw []byte, a int, out *CookiePair, e *CookieEvent
 				if row.resume != 0 {
 					tail, prefixes = row.resume, row.fragmentFacts&p.prefixFacts
 					p.observePrefix(e, h, prefixes)
+					if tail>>cookieSpanShift != 0 {
+						tail = p.span.start(e, tail, i-a, b)
+					}
 				}
 				classes |= row.nameHit
 				sticky |= row.fragment & p.sticky
@@ -426,7 +440,7 @@ func (p *cookieHeadPlan) read(raw []byte, a int, out *CookiePair, e *CookieEvent
 	}
 	if i < len(raw) && raw[i] == '=' {
 		last := &p.out[state&headRow]
-		e.FragmentFacts, e.PrefixExcluded = 0, false
+		e.FragmentFacts, e.PrefixExcluded, e.PrefixWithinLimit = 0, false, false
 		e.NameKnown = p.names
 		e.NameClasses, e.NameForms = classes|last.nameEnd, last.forms
 		out.NameShape = shape
@@ -438,9 +452,7 @@ func (p *cookieHeadPlan) read(raw []byte, a int, out *CookiePair, e *CookieEvent
 		last := &p.out[trimmed&headRow]
 		e.FragmentWords = committed | last.fragment
 		e.FragmentFacts |= last.fragmentFacts
-		if e.PrefixExcluded && e.FragmentFacts&p.exclude.trigger == 0 {
-			e.PrefixExcluded = false
-		}
+		p.finishPrefix(e)
 	}
 	return
 }
