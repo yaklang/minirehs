@@ -19,6 +19,7 @@ type PhraseState struct {
 	Name           string
 	SkipSeparators bool
 	Rules          []PhraseRule
+	Words          *PhraseWords
 	// A specialized tail owns the rest of a phrase. It is mutually
 	// exclusive with token edges and emits only on complete acceptance.
 	Tail *PhraseTail
@@ -38,6 +39,7 @@ type PhraseRule struct {
 	// Reusing a lexical row after a qualified prefix therefore needs no
 	// second DFA and does not reclassify any part of the prefix.
 	Require, Exclude uint64
+	Quoting          PhraseQuoting
 	Min, Max         int
 }
 
@@ -54,12 +56,14 @@ type phraseTail struct {
 }
 
 type PhrasePlan struct {
+	entries   map[string]uint16
 	rows      []phraseRow
 	separator [256]bool
 	limit     uint16
 	size      int
 }
 type phraseRow struct {
+	words       *phraseWords
 	end         *phraseTail
 	forms       *ASCIIClassifier
 	actions     []phraseAction
@@ -67,6 +71,7 @@ type phraseRow struct {
 	skip        bool
 }
 type phraseAction struct {
+	quoting                           PhraseQuoting
 	entered, output, require, exclude uint64
 	next, min, max                    uint16
 }
@@ -94,12 +99,27 @@ func CompilePhrase(s PhraseSpec) (*PhrasePlan, error) {
 			produced |= a.Entered
 		}
 	}
+	p.entries = ids
 	type tableKey [64]string
 	tables := make(map[tableKey]*ASCIIClassifier)
+	lexicons := make(map[PhraseWords]*phraseWords)
 	seenCalls := make(map[*CallPlan]bool)
 	for i, st := range s.States {
 		r := &p.rows[i]
 		r.skip = st.SkipSeparators
+		if spec := st.Words; spec != nil {
+			if st.Tail != nil {
+				return nil, errors.New("ragel: word row with tail")
+			}
+			if lexicons[*spec] == nil {
+				lex, err := compilePhraseWords(*spec, &p.separator)
+				if err != nil {
+					return nil, err
+				}
+				lexicons[*spec] = lex
+			}
+			r.words = lexicons[*spec]
+		}
 		if t := st.Tail; t != nil {
 			if t.Output == 0 || (t.Calls == nil) == (t.Endpoint == nil) {
 				return nil, errors.New("ragel: invalid phrase tail")
@@ -129,6 +149,9 @@ func CompilePhrase(s PhraseSpec) (*PhrasePlan, error) {
 			if v.Require&v.Exclude != 0 || v.Require&^produced != 0 {
 				return nil, errors.New("ragel: unsatisfiable phrase reference")
 			}
+			if v.Quoting != 0 && (st.Words == nil || v.Quoting&^(WordBare|WordQuoted) != 0) {
+				return nil, errors.New("ragel: invalid quoting reference")
+			}
 			to, ok := ids[v.Next]
 			if v.Next != "" && (!ok || len(s.Separators) == 0) || v.Next == "" && (v.Entered != 0 || v.Output == 0) || v.Pattern == "" {
 				return nil, errors.New("ragel: invalid phrase action or reference")
@@ -140,7 +163,7 @@ func CompilePhrase(s PhraseSpec) (*PhrasePlan, error) {
 			if v.Min < 0 || hi < 1 || hi > s.MaxBytes || v.Min > hi {
 				return nil, errors.New("ragel: invalid phrase width")
 			}
-			r.actions[j] = phraseAction{entered: v.Entered, output: v.Output, require: v.Require, exclude: v.Exclude, next: to, min: uint16(v.Min), max: uint16(hi)}
+			r.actions[j] = phraseAction{quoting: v.Quoting, entered: v.Entered, output: v.Output, require: v.Require, exclude: v.Exclude, next: to, min: uint16(v.Min), max: uint16(hi)}
 			if v.Next != "" {
 				r.edges |= 1 << j
 			}
@@ -182,6 +205,7 @@ type PhraseFacts struct {
 // A machine can be checkpointed by value at a grammar-owned endpoint.
 // It holds no chunks, token list, execution callbacks or string keys.
 type phraseCursor struct {
+	word             phraseWord
 	entered          uint64
 	row, q, n, width uint16
 	tail, over       bool
@@ -190,7 +214,7 @@ type phraseCursor struct {
 }
 
 func (a *phraseAction) enabled(s *phraseCursor) bool {
-	return s.width >= a.min && s.width <= a.max && s.entered&(a.require|a.exclude) == a.require
+	return (a.quoting == 0 || s.word.quoting&a.quoting != 0) && s.width >= a.min && s.width <= a.max && s.entered&(a.require|a.exclude) == a.require
 }
 
 func (s *phraseCursor) advance(p *PhrasePlan, b byte) {
@@ -206,7 +230,7 @@ func (s *phraseCursor) advance(p *PhrasePlan, b byte) {
 		return
 	}
 	row := &p.rows[s.row]
-	if s.width == 0 && row.skip && p.separator[b] {
+	if s.width == 0 && row.skip && p.separator[b] && s.word.quoting == 0 {
 		s.lastSep = b
 		return
 	}
@@ -222,23 +246,35 @@ func (s *phraseCursor) advance(p *PhrasePlan, b byte) {
 		}
 		return
 	}
+	if row.words != nil {
+		s.advanceWord(row, b, p.separator[b])
+		return
+	}
 	if p.separator[b] {
-		if !s.tail && s.width > 0 {
-			for edges := row.forms.output[s.q] & row.edges; edges != 0; edges &= edges - 1 {
-				a := &row.actions[bits.TrailingZeros64(edges)]
-				if !a.enabled(s) {
-					continue
-				}
-				s.lastSep = b
-				s.entered |= a.entered
-				s.row, s.q, s.width = a.next, 1, 0
-				return
-			}
+		if !s.tail && s.width > 0 && s.cross(row, b) {
+			return
 		}
 		s.tail = true
 	}
 	s.width++
 	s.q = row.forms.next[s.q][b]
+}
+
+func (s *phraseCursor) cross(row *phraseRow, b byte) bool {
+	for edges := row.forms.output[s.q] & row.edges; edges != 0; edges &= edges - 1 {
+		a := &row.actions[bits.TrailingZeros64(edges)]
+		if !a.enabled(s) {
+			continue
+		}
+		s.lastSep = b
+		s.entered |= a.entered
+		s.row, s.q, s.width = a.next, 1, 0
+		if row.words != nil {
+			s.word = phraseWord{count: s.word.count}
+		}
+		return true
+	}
+	return false
 }
 
 func (s *phraseCursor) facts(p *PhrasePlan) PhraseFacts {
@@ -251,6 +287,9 @@ func (s *phraseCursor) facts(p *PhrasePlan) PhraseFacts {
 		q = 1
 	}
 	r := &p.rows[s.row]
+	if r.words != nil && (s.width == 0 || s.word.quote != 0) {
+		return f
+	}
 	if r.end != nil {
 		if r.end.calls != nil {
 			v := s.call.facts()
@@ -280,7 +319,51 @@ type PhraseReader struct {
 	done   bool
 }
 
+// PhraseEntry is a pre-resolved grammar position. It contains no request
+// state. Compile entry references once for callers whose head token has
+// already been classified. Only the unread suffix is passed to the reader.
+type PhraseEntry struct {
+	plan *PhrasePlan
+	row  uint16
+}
+
+func (p *PhrasePlan) Entry(name string) (PhraseEntry, bool) {
+	if p == nil {
+		return PhraseEntry{}, false
+	}
+	row, ok := p.entries[name]
+	if !ok {
+		return PhraseEntry{}, false
+	}
+	return PhraseEntry{plan: p, row: row}, true
+}
+
+func (e PhraseEntry) Start() PhraseReader {
+	return PhraseReader{plan: e.plan, cursor: phraseCursor{row: e.row}}
+}
+
 func (p *PhrasePlan) Start() PhraseReader { return PhraseReader{plan: p} }
+
+func (r *PhraseReader) Active() bool { return r.plan != nil && len(r.plan.rows) > 0 && !r.done }
+
+// Put advances an already owned cursor. False means no extension can
+// match. Continuing is permitted to account for width and overflow.
+func (r *PhraseReader) Put(b byte) bool {
+	if !r.Active() {
+		return false
+	}
+	r.cursor.advance(r.plan, b)
+	return !r.cursor.over && r.cursor.q != 0 && !r.cursor.call.bad && !r.cursor.call.over
+}
+
+// Facts commits no source buffers. It may be used on a grammar-owned
+// checkpoint without sealing the live reader.
+func (r *PhraseReader) Facts() PhraseFacts {
+	if !r.Active() {
+		return PhraseFacts{Status: Invalid}
+	}
+	return r.cursor.facts(r.plan)
+}
 
 // Feed accepts arbitrary chunk boundaries. An overflow never exposes an
 // accepted prefix. On a miss, the cursor remains responsible for the
