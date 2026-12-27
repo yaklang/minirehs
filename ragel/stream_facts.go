@@ -153,8 +153,9 @@ func (b *Builder) bindExistingMask(m *LiteralMask) bool {
 // expires on the next scan of the lane or when its region callback returns.
 // Its zero value means unknown, never an empty set of matches.
 type LiteralProjection struct {
-	track    *trackRuntime
-	alphabet *[4]uint64
+	track      *trackRuntime
+	alphabet   *[4]uint64
+	foldedOnly bool
 }
 
 // ProjectLiterals selects the entire track. A private spelling, a shorter
@@ -191,7 +192,7 @@ func (sc *Scratch) ProjectLiterals(kind TrackKind, width int) LiteralProjection 
 	if t == nil || t.prog == nil {
 		return LiteralProjection{}
 	}
-	return LiteralProjection{t, alphabet}
+	return LiteralProjection{track: t, alphabet: alphabet}
 }
 
 // FoldedProjection is for a successful first-layer decode of the same
@@ -201,7 +202,9 @@ func (p *PercentPlan) FoldedProjection(sc *Scratch, width int) LiteralProjection
 	if p == nil || sc == nil || !p.foldAligned(sc) {
 		return LiteralProjection{}
 	}
-	return sc.ProjectLiterals(TrackDecoded, width)
+	v := sc.ProjectLiterals(TrackDecoded, width)
+	v.foldedOnly = true
+	return v
 }
 
 // HasFoldedByte queries the complete track alphabet. ASCII letters of

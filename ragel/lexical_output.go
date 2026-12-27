@@ -1,0 +1,237 @@
+package ragel
+
+import (
+	"errors"
+	"slices"
+)
+
+// LexicalPlan binds a declaration to the existing stream's AC and
+// prefix/suffix machines. A standalone field uses the same WordIDs and
+// grammar states. The envelope excludes outer ASCII whitespace. Terms
+// must start and end with a non-whitespace byte, so trimming cannot
+// introduce or lose interior matches.
+type LexicalPlan struct {
+	words         []Word
+	lex           grammarLexicon
+	runs          []WordRun
+	caseSensitive bool
+}
+
+// WordRun extends the first matching prefix or substring over a byte
+// alphabet. The first nonmember terminates it (and is not included).
+// No run bytes are kept. An empty alphabet captures just the head.
+// Up to two independent runs can be retained per plan.
+type WordRun struct {
+	Head     WordID
+	Alphabet [4]uint64
+}
+
+// WordRange includes the head. Positions are relative to the submitted
+// track, including its leading whitespace. Stopped distinguishes a
+// delimiter from EOF. The zero range means the head was not seen.
+type WordRange struct {
+	Start, End int
+	Stopped    bool
+}
+
+type LexicalFacts struct {
+	Words   uint64
+	Classes Class
+	Runs    [2]WordRange
+}
+
+func (f LexicalFacts) Has(id WordID) bool { return f.Words&idBit(uint64(id)) != 0 }
+
+func CompileLexicalPlan(words []Word, runs ...WordRun) (*LexicalPlan, error) {
+	p := new(LexicalPlan)
+	if len(words) == 0 || len(runs) > len(LexicalFacts{}.Runs) {
+		return nil, errors.New("ragel: invalid lexical plan size")
+	}
+	if err := p.lex.compile(words); err != nil {
+		return nil, err
+	}
+	for _, w := range words {
+		p.caseSensitive = p.caseSensitive || !w.FoldASCII
+		if trimWSLUT[w.Text[0]] || trimWSLUT[w.Text[len(w.Text)-1]] {
+			return nil, errors.New("ragel: lexical anchor includes outer space")
+		}
+	}
+	for _, r := range runs {
+		const letters = uint64(0x3ffffff) << 1
+		if (r.Alphabet[1]^(r.Alphabet[1]>>32))&letters != 0 {
+			p.caseSensitive = true
+		}
+		if idBit(uint64(r.Head))&(p.lex.modes[WordContains]|p.lex.modes[WordPrefix]) == 0 {
+			return nil, errors.New("ragel: run requires a prefix or substring head")
+		}
+	}
+	p.words = slices.Clone(words)
+	p.runs = slices.Clone(runs)
+	return p, nil
+}
+
+type lexicalBinding struct {
+	plan *LexicalPlan
+	bank uint8
+	ids  [2]SubMachineID
+}
+
+// ObserveLexicon adds passive outputs. Only a matching head wakes
+// the bounded continuation. It starts on the next byte and parks on
+// the first delimiter. It cannot change rule flags or enter a parser.
+func (b *Builder) ObserveLexicon(p *LexicalPlan) {
+	if p == nil || len(p.words) == 0 {
+		panic("ragel: missing lexical plan")
+	}
+	for _, v := range b.lexical {
+		if v.plan == p {
+			return
+		}
+		if slices.Equal(v.plan.words, p.words) && slices.Equal(v.plan.runs, p.runs) {
+			v.plan = p
+			b.lexical = append(b.lexical, v)
+			return
+		}
+	}
+	v := lexicalBinding{plan: p, bank: b.reserveFacts(1)}
+	var delim [4]uint64
+	for i := 0; i < 256; i++ {
+		if !grammarIdent(byte(i)) {
+			delim[i>>6] |= 1 << (i & 63)
+		}
+	}
+	for _, w := range p.words {
+		flag := FlagID(int(v.bank)*64 + int(w.ID) - 1)
+		var e Expr
+		switch w.Match {
+		case WordPrefix:
+			b.PrefixFlag(PrefixTrimSOI, w.FoldASCII, flag, w.Text)
+		case WordSuffix:
+			b.TrimSuffixFlag(w.FoldASCII, flag, w.Text)
+		case WordExact:
+			b.ExactTrimFlag(w.FoldASCII, flag, w.Text)
+		case WordContains, WordBoundary:
+			if w.FoldASCII {
+				e = b.LitI(w.Text)
+			} else {
+				e = b.Lit(w.Text)
+			}
+			if w.Match == WordBoundary {
+				e = b.GuardPrevBoundary(delim, b.GuardNextBoundary(delim, e))
+			}
+			b.RuleFlag(flag, e)
+		}
+		for j, r := range p.runs {
+			if r.Head != w.ID {
+				continue
+			}
+			id := b.RegisterTrackState("lexical extent", false, func() TrackState { return &wordExtent{alphabet: r.Alphabet} })
+			v.ids[j] = id
+			start := func(c *ActionCtx) {
+				if c.tr.subEnteredMask&(1<<id) != 0 {
+					return
+				}
+				c.EnterSubMachine(id)
+				s := c.tr.subs[id].(*wordExtent)
+				s.r = WordRange{Start: c.MatchStart(), End: c.MatchEnd()}
+			}
+			if w.Match == WordPrefix {
+				b.OnPrefix(PrefixTrimSOI, w.FoldASCII, start, w.Text)
+			} else {
+				b.OnMatch(e, start)
+			}
+		}
+	}
+	b.lexical = append(b.lexical, v)
+}
+
+type wordExtent struct {
+	alphabet [4]uint64
+	r        WordRange
+}
+
+func (s *wordExtent) Reset() { s.r = WordRange{} }
+func (s *wordExtent) Step(ctx *ActionCtx, b byte) bool {
+	if ctx.MatchStart() < s.r.End {
+		return true
+	}
+	return s.r.advance(&s.alphabet, b)
+}
+func (s *wordExtent) OnEOF(*ActionCtx) {}
+func (r *WordRange) advance(a *[4]uint64, b byte) bool {
+	if a[b>>6]&(uint64(1)<<(b&63)) == 0 {
+		r.Stopped = true
+		return false
+	}
+	r.End++
+	return true
+}
+
+// Lexical reads already committed outputs. Never infer a negative result
+// on a different plan, a deferred lane or a missing view.
+func (v LiteralProjection) Lexical(p *LexicalPlan) (f LexicalFacts, known bool) {
+	t := v.track
+	if p == nil || t == nil || t.prog == nil || v.foldedOnly && p.caseSensitive {
+		return
+	}
+	for _, b := range t.prog.lexical {
+		if b.plan != p {
+			continue
+		}
+		if t.dirtyFlagWords&(1<<b.bank) != 0 {
+			f.Words = t.flags[b.bank]
+			f.Classes = p.lex.classify(f.Words)
+			for j := range p.runs {
+				id := b.ids[j]
+				if t.subEnteredMask&(1<<id) != 0 {
+					f.Runs[j] = t.subs[id].(*wordExtent).r
+				}
+			}
+		}
+		return f, true
+	}
+	return
+}
+
+// Read projects one independent span with no existing stream. Track
+// positions are kept even for a trimmed field. Runs include trailing
+// whitespace only if it belongs to the continuation alphabet.
+func (p *LexicalPlan) Read(src []byte) (f LexicalFacts) {
+	var state wordState
+	first := -1
+	var tail uint64
+	for i, c := range src {
+		if first < 0 {
+			if trimWSLUT[c] {
+				continue
+			}
+			first = i
+		}
+		for j := range p.runs {
+			x := &f.Runs[j]
+			if x.End > 0 && !x.Stopped {
+				x.advance(&p.runs[j].Alphabet, c)
+			}
+		}
+		id := grammarIdent(c)
+		if !id {
+			f.Words |= state.right
+		}
+		state.right = 0
+		direct := state.step(&p.lex, c, i-first, id, f.Words)
+		if direct != 0 {
+			f.Words |= direct
+			for j, s := range p.runs {
+				if direct&idBit(uint64(s.Head)) != 0 {
+					f.Runs[j] = WordRange{Start: i + 1 - int(p.lex.size[s.Head-1]), End: i + 1}
+				}
+			}
+		}
+		if !trimWSLUT[c] {
+			tail = state.suffix
+		}
+	}
+	f.Words |= tail | state.right
+	f.Classes = p.lex.classify(f.Words)
+	return
+}

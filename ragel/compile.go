@@ -60,6 +60,7 @@ type Program struct {
 	factWord      uint32
 	factIndex     uint8 // one-based word for ObserveLiterals
 	observedMasks []literalBinding
+	lexical       []lexicalBinding
 	numSlots      int
 	numRegs       int
 	numPatterns   int
