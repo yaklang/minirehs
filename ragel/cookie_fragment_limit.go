@@ -36,7 +36,7 @@ type cookiePrefixLimit struct {
 // bytes and their width is simply the offset of that edge.
 func (g *CookieGrammar) WithFragmentPrefixLimit(s CookiePrefixLimit) (*CookieGrammar, error) {
 	bit := idBit(uint64(s.On))
-	if g == nil || g.compact == nil || g.compact.span != nil || g.compact.tail == nil ||
+	if g == nil || g.compact == nil || g.compact.span != nil || g.compact.tail.primary == 0 || g.compact.tail.ops != nil ||
 		bit == 0 || bit&g.compact.prefixFacts != 0 || s.MaxBytes < 1 || s.MaxBytes > cookieSpanMax-3 ||
 		s.Separator == '=' || s.Separator == ';' || cookieSpace(s.Separator) {
 		return nil, errors.New("ragel: invalid Cookie prefix limit")
@@ -54,7 +54,7 @@ func (g *CookieGrammar) WithFragmentPrefixLimit(s CookiePrefixLimit) (*CookieGra
 		}
 		w.trim[b] = true
 	}
-	live := cookiePredecessors(h.tail, bit>>h.factShift)
+	live := cookiePredecessors(&ASCIIClassifier{next: h.tail.next, output: h.tail.output}, bit>>h.factShift)
 	if bit>>h.factShift == 0 || live == nil {
 		return nil, errors.New("ragel: expected whole Cookie form")
 	}

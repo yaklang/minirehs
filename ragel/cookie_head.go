@@ -15,7 +15,8 @@ type cookieHeadPlan struct {
 	next                   []uint16
 	out                    []cookieHeadOutput
 	sticky                 uint64
-	tail, detail           *ASCIIClassifier
+	detail                 *ASCIIClassifier
+	tail                   cookieTail
 	exclude                *cookiePrefixFilter
 	span                   *cookiePrefixLimit
 	cuts                   [4]uint64
@@ -231,7 +232,7 @@ func compileCookieHead(p *CookiePlan, f *GrammarPlan, words []Word, projection *
 			if s.resume {
 				// This row has consumed the cut byte. Its successors
 				// carry only key/word state; the suffix owns the form.
-				d.tail = bare
+				d.tail = cookieTail{next: bare.next, output: bare.output, primary: uint16(len(bare.next))}
 				out.resume = resumeCookie(s.bare, s.detail)
 				out.enter |= headWord
 			}
@@ -360,8 +361,31 @@ func resumeCookie(base, detail uint16) cookieContinuation {
 }
 
 func (p *cookieHeadPlan) advanceTail(e *CookieEvent, seen *uint64, tail cookieContinuation, b byte, space bool, hash uint32) cookieContinuation {
-	q := p.tail.next[tail.base()][b]
+	prev := tail.base()
+	q := p.tail.next[prev][b]
 	outputs := p.tail.output[q] << p.factShift
+	count := tail >> cookieSpanShift
+	if q >= p.tail.primary {
+		if prev < p.tail.primary {
+			count = 0
+		}
+		op := p.tail.ops[q-p.tail.primary]
+		if op.reset {
+			count = 0
+		}
+		if op.add && count <= op.max {
+			count++
+		}
+		if count > op.max {
+			outputs = 0
+		}
+	} else if count != 0 {
+		if prev >= p.tail.primary {
+			count = 0
+		} else {
+			count = p.span.advance(e, count, b) >> cookieSpanShift
+		}
+	}
 	r := uint16(tail >> cookieLaneBits & cookieLaneMask)
 	if r != 0 {
 		r = p.detail.next[r][b]
@@ -377,11 +401,7 @@ func (p *cookieHeadPlan) advanceTail(e *CookieEvent, seen *uint64, tail cookieCo
 			return 0
 		}
 	}
-	next := resumeCookie(q, r)
-	if count := tail >> cookieSpanShift; count != 0 {
-		next |= p.span.advance(e, count, b)
-	}
-	return next
+	return resumeCookie(q, r) | count<<cookieSpanShift
 }
 
 // Only the assignment delimiter selects name facts. A bare fragment
