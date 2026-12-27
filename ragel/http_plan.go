@@ -179,7 +179,7 @@ func (p *HTTPPlan) SplitStart(data []byte, out *StartLine) (line, rest []byte) {
 // limit. Always provide distinct field and control destinations.
 func (p *HTTPPlan) SplitHeader(data, scratch []byte, hash bool, lengthLimit int, out *HeaderLine, control *HTTPControl) (line, rest, lower []byte) {
 	*control = HTTPControl{}
-	return p.headers.split(data, scratch, hash, out, p, lengthLimit, control, nil)
+	return p.headers.split(data, scratch, hash, out, p, lengthLimit, control, nil, nil)
 }
 
 type httpValueState struct {
@@ -248,6 +248,12 @@ func (v *httpValue) put(c *HTTPControl, b byte, pos int) {
 			}
 			return
 		}
+	}
+	if c.Kind == HTTPPlain {
+		if !padding {
+			v.end = pos + 1
+		}
+		return
 	}
 	if c.Kind == HTTPSetCookie {
 		v.cookiePart(&c.SetCookie, b, pos, padding)
@@ -360,7 +366,7 @@ func (v *httpValue) finish(c *HTTPControl, lineEnd int) (start, end int) {
 // controlLine is reached only for the roles with additional work.
 // Header grammar, presence masks, length and lexical observations share
 // a single cursor. CR padding never requires a backwards scan.
-func (p *HTTPPlan) controlLine(data []byte, n, limit int, f *HeaderLine, c *HTTPControl) (line, rest []byte) {
+func (p *HTTPPlan) controlLine(data []byte, n, limit int, f *HeaderLine, c *HTTPControl, columns *HeaderColumns) (line, rest []byte) {
 	var v httpValue
 	v.begin(p, f.ID, n, limit, c)
 	end := n
@@ -376,6 +382,9 @@ func (p *HTTPPlan) controlLine(data []byte, n, limit int, f *HeaderLine, c *HTTP
 		}
 		seen |= p.headers.value[b]
 		v.put(c, b, i)
+		if columns != nil && columns.action != nil {
+			columns.step(b)
+		}
 	}
 	f.HasNUL = f.HasNUL || seen&headerNUL != 0
 	f.ValueTags = uint16(seen) & f.ValueMask

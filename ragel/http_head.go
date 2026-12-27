@@ -26,6 +26,7 @@ const (
 // an absent or malformed length. The counters and per-field projections
 // remain available when a framing or media reference is ambiguous.
 type HTTPHead struct {
+	columns                                          *HeaderColumns
 	plan                                             *HTTPPlan
 	maxLength                                        int
 	Start, Next                                      int
@@ -73,9 +74,7 @@ func (h *HTTPHead) SplitStart(p *HTTPPlan, data []byte, out *StartLine) (line, r
 // folding grammar may consume additional continuation lines in between.
 // It must not skip fields with independent control identities.
 func (h *HTTPHead) SplitHeader(data, scratch []byte, hash bool, out *HeaderLine, c *HTTPControl) (line, rest, lower []byte) {
-	line, rest, lower = h.plan.SplitHeader(data, scratch, hash, h.maxLength, out, c)
-	h.commitHeader(data, line, rest, out, c)
-	return
+	return h.OpenHeader(data, scratch, hash, out, c, nil)
 }
 
 func (h *HTTPHead) commitHeader(data, line, rest []byte, out *HeaderLine, c *HTTPControl) {

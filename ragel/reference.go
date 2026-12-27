@@ -218,24 +218,7 @@ func (s *ReferenceReader) Feed(chunk []byte, final bool) GrammarStatus {
 			break
 		}
 		c := chunk[j]
-		i := s.n
-		s.n++
-		if s.phase >= referenceSeparator {
-			if s.leading != 0 {
-				s.network(c, i)
-			}
-			if s.f.Direct >= 0 && i >= s.f.Direct {
-				s.direct(c, i)
-			}
-		}
-		switch s.phase {
-		case referenceBegin, referenceScheme:
-			s.prefix(c, i)
-		case referenceSeparator:
-			s.separator(c, i)
-		case referenceAuthority, referenceTail:
-			s.body(c, i)
-		}
+		s.advance(c)
 	}
 	if !final {
 		st := s.f.Status | Partial
@@ -265,6 +248,35 @@ func (s *ReferenceReader) Feed(chunk []byte, final bool) GrammarStatus {
 	}
 	f.Host = s.host.Finish()
 	return f.Status
+}
+
+// advance is shared by the standalone reader and enclosing grammars.
+// It consumes the byte already fetched by the outer cursor.
+func (s *ReferenceReader) advance(c byte) {
+	if s.phase >= referenceQuery {
+		if s.phase == referenceQuery {
+			s.feedQuery([]byte{c})
+		}
+		return
+	}
+	i := s.n
+	s.n++
+	if s.phase >= referenceSeparator {
+		if s.leading != 0 {
+			s.network(c, i)
+		}
+		if s.f.Direct >= 0 && i >= s.f.Direct {
+			s.direct(c, i)
+		}
+	}
+	switch s.phase {
+	case referenceBegin, referenceScheme:
+		s.prefix(c, i)
+	case referenceSeparator:
+		s.separator(c, i)
+	case referenceAuthority, referenceTail:
+		s.body(c, i)
+	}
 }
 
 func (s *ReferenceReader) prefix(c byte, i int) {

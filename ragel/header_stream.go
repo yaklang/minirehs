@@ -75,6 +75,11 @@ func (r *HeaderReader) next(chunk []byte, final bool, out *HeaderEvent, http *HT
 		pos := r.pos
 		r.pos++
 		used++
+		if http != nil && http.columns != nil && b != '\n' {
+			if e.Delimiter >= 0 && http.columns.action != nil {
+				http.columns.step(b)
+			}
+		}
 		if http != nil && http.baseline {
 			http.raw.put(b)
 		}
@@ -90,6 +95,9 @@ func (r *HeaderReader) next(chunk []byte, final bool, out *HeaderEvent, http *HT
 				http.value.put(&http.control, b, pos)
 			} else {
 				r.field.put(r.plan, pos, b, cookieSpace(b))
+				if http != nil && e.Delimiter == pos && http.columns != nil {
+					http.columns.begin(http.plan, e.ID)
+				}
 				if http != nil && e.Delimiter == pos && http.plan.observesValue(e.ID) {
 					http.value.begin(http.plan, e.ID, r.pos, http.limit, &http.control)
 				}
@@ -147,6 +155,7 @@ func (r *HeaderReader) next(chunk []byte, final bool, out *HeaderEvent, http *HT
 // HTTPHeaderReader commits a field and its control projection together.
 // A partial event does not become a declaration for a later field.
 type HTTPHeaderReader struct {
+	columns  *HeaderColumns
 	baseline bool
 	raw      httpAtoms
 	plan     *HTTPPlan
@@ -164,6 +173,7 @@ func (r *HTTPHeaderReader) Reset(p *HTTPPlan, offset, lengthLimit int) error {
 		return err
 	}
 	r.plan, r.limit, r.control = p, lengthLimit, HTTPControl{}
+	r.columns = nil
 	r.baseline, r.raw = false, httpAtoms{}
 	return nil
 }
@@ -179,7 +189,13 @@ func (r *HTTPHeaderReader) next(chunk []byte, final bool, out *HeaderEvent, cont
 	if control == nil {
 		return 0, false, errGrammarLifecycle
 	}
+	if r.columns != nil && r.line.pos == r.line.field.Start {
+		r.columns.clear()
+	}
 	used, ok, err = r.line.next(chunk, final, out, r, feed)
+	if ok && r.columns != nil && r.columns.action != nil {
+		r.columns.finish(out.ValueStart, out.ValueEnd, out.Status)
+	}
 	if ok {
 		*control, r.control = r.control, HTTPControl{}
 	}

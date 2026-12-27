@@ -149,10 +149,10 @@ func (f *HeaderLine) Value(line []byte) []byte { return line[f.ValueStart:f.Valu
 // borrowing scratch for short names. Scratch must not overlap the input.
 // A dispatch miss cannot consume a delimiter from a later field.
 func (p *HeaderPlan) Split(data, scratch []byte, hash bool, out *HeaderLine) (line, rest, lower []byte) {
-	return p.split(data, scratch, hash, out, nil, 0, nil, nil)
+	return p.split(data, scratch, hash, out, nil, 0, nil, nil, nil)
 }
 
-func (p *HeaderPlan) split(data, scratch []byte, hash bool, out *HeaderLine, http *HTTPPlan, limit int, control *HTTPControl, cookies *CookieBatch) (line, rest, lower []byte) {
+func (p *HeaderPlan) split(data, scratch []byte, hash bool, out *HeaderLine, http *HTTPPlan, limit int, control *HTTPControl, cookies *CookieBatch, columns *HeaderColumns) (line, rest, lower []byte) {
 	id, n := p.keys.Prefix(data)
 	var keyNUL bool
 	if id != 0 {
@@ -192,9 +192,10 @@ func (p *HeaderPlan) split(data, scratch []byte, hash bool, out *HeaderLine, htt
 		out.ValueStart, out.ValueEnd = n, n
 		return nil, nil, lower
 	}
-	if http != nil && http.observesValue(out.ID) {
+	selected := columns != nil && columns.begin(http, out.ID)
+	if http != nil && (selected || http.observesValue(out.ID)) {
 		out.HasNUL = keyNUL
-		line, rest = http.controlLine(data, n, limit, out, control)
+		line, rest = http.controlLine(data, n, limit, out, control, columns)
 		return line, rest, lower
 	}
 	var value []byte

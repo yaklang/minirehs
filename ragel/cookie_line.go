@@ -26,10 +26,17 @@ func (b *CookieBatch) startLine(raw []byte) bool {
 // reports true. Drain Next and call CloseCookie with the original input.
 // Physical LF, NUL, the name grammar and the pair boundary share a cursor.
 func (h *HTTPHead) OpenHeader(data, scratch []byte, hash bool, out *HeaderLine, control *HTTPControl, cookies *CookieBatch) (line, rest, lower []byte) {
+	columns := h.columns
+	if columns != nil {
+		columns.clear()
+	}
 	*control = HTTPControl{}
-	line, rest, lower = h.plan.headers.split(data, scratch, hash, out, h.plan, h.maxLength, control, cookies)
+	line, rest, lower = h.plan.headers.split(data, scratch, hash, out, h.plan, h.maxLength, control, cookies, columns)
 	if cookies == nil || !cookies.InHeader() {
 		h.commitHeader(data, line, rest, out, control)
+		if columns != nil && columns.action != nil {
+			columns.commitLine(h.maxLength-len(data), out, rest != nil)
+		}
 	}
 	return
 }

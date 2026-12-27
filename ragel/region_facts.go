@@ -132,3 +132,12 @@ func (s *RegionScanner) ResolveFields(fn RegionResolver) error {
 	s.outputs.all = true
 	return nil
 }
+
+// Window is the syntax window committed for the original region. A
+// caller needing only a rank statistic never borrows a live scan lane.
+func (o RegionOutput) Window() (SyntaxWindow, bool) {
+	if o.lane == nil || o.lane.Stats.BytesTotal != o.width {
+		return SyntaxWindow{}, false
+	}
+	return o.lane.Stats.SyntaxWindow, true
+}
