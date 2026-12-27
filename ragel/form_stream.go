@@ -389,9 +389,25 @@ func (c *formScan) read(p *FormPlan, raw []byte, final bool, out *FormPair, inde
 				count := 1
 				if !live && len(raw)-i >= len(ops) {
 					r := raw[i : i+len(ops)]
-					q0, q1, q2, q3 := p.value[r[0]], p.value[r[1]], p.value[r[2]], p.value[r[3]]
+					q0, q1, q2 := p.value[r[0]], p.value[r[1]], p.value[r[2]]
+					// At the root a common trigger and two following symbols
+					// form a compiled transition. Padding and boundaries
+					// stay in the ordered path, even inside a triple.
+					if q0&formActionWord != 0 && (q0|q1|q2)&(formActionMask&^formActionWord) == 0 && p.assignment.triples != nil {
+						live = c.assignment.acceptTriple(p.assignment, r[1], r[2])
+						flags |= uint32(q0 | q1 | q2)
+						i += 3
+						continue
+					}
+					q3 := p.value[r[3]]
 					group := q0 | q1 | q2 | q3
 					if group&mask == 0 {
+						flags |= uint32(group)
+						i += len(ops)
+						continue
+					}
+					if q1&formActionWord != 0 && q0&formActionWord == 0 && group&(formActionMask&^formActionWord) == 0 && p.assignment.triples != nil {
+						live = c.assignment.acceptTriple(p.assignment, r[2], r[3])
 						flags |= uint32(group)
 						i += len(ops)
 						continue

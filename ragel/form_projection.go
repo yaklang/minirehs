@@ -24,6 +24,7 @@ type AssignmentPlan struct {
 	keys      assignmentKeys
 	tags      [256]uint16
 	fragments *LiteralMask
+	triples   *assignmentTriples
 	start     [256]bool
 	followed  uint64
 }
@@ -102,6 +103,7 @@ func CompileAssignments(s AssignmentSpec) (*AssignmentPlan, error) {
 			return nil, err
 		}
 		p.fragments = m
+		p.triples = p.compileTriples()
 		for _, w := range s.Fragments {
 			if w.Bit > 63 {
 				return nil, errors.New("ragel: assignment fragment exceeds 64 bits")
@@ -197,4 +199,63 @@ func (s *assignmentState) finishKey(p *AssignmentPlan, width int, more bool) {
 			s.facts.KeyClass |= p.keys.classes[k]
 		}
 	}
+}
+
+// An assignment DFA with a single start symbol and a small alphabet
+// can consume the marker and two more wire symbols as one transition.
+// Keep pending and emitted bits separate, including suffix outputs.
+type assignmentTriple struct {
+	emitted, pending uint64
+	next             uint16
+}
+
+type assignmentTriples struct {
+	index   [256]byte
+	results []assignmentTriple
+}
+
+func (p *AssignmentPlan) compileTriples() *assignmentTriples {
+	m := p.fragments
+	if m.single < 0 || m.maxLen < 3 {
+		return nil
+	}
+	var rep [16]byte
+	for b, cl := range m.alpha {
+		if cl >= 16 {
+			return nil
+		}
+		rep[cl] = byte(b)
+	}
+	// Each ordered class pair selects one of at most 256 distinct
+	// results. All three symbols are matched, including repeated starts.
+	t := new(assignmentTriples)
+	ids := make(map[assignmentTriple]byte)
+	var initial assignmentState
+	trigger := initial.fragment(p, byte(m.single))
+	for i, b := range rep {
+		second := initial
+		two := trigger | second.fragment(p, b)
+		for j, c := range rep {
+			last := second
+			emitted := two | last.fragment(p, c)
+			r := assignmentTriple{emitted, last.deferred, last.ac}
+			id, ok := ids[r]
+			if !ok {
+				id = byte(len(t.results))
+				ids[r] = id
+				t.results = append(t.results, r)
+			}
+			t.index[i<<4|j] = id
+		}
+	}
+	return t
+}
+
+func (s *assignmentState) acceptTriple(p *AssignmentPlan, b, c byte) bool {
+	t := p.triples
+	m := p.fragments
+	step := &t.results[t.index[m.alpha[b]<<4|m.alpha[c]]]
+	s.facts.ValueTokens |= step.emitted
+	s.ac, s.deferred = step.next, step.pending
+	return step.next != 0 || step.pending != 0
 }
