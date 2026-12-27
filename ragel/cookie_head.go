@@ -16,6 +16,7 @@ type cookieHeadPlan struct {
 	out         []cookieHeadOutput
 	sticky      uint64
 	tail        *ASCIIClassifier
+	exclude     *cookiePrefixFilter
 	prefixFacts uint64
 	factShift   uint8
 }
@@ -283,10 +284,13 @@ func (p *cookieHeadPlan) step(state uint16, sym uint64) uint16 {
 // A nonzero continuation stores 1 + the classifier state. Even the
 // absorbing state has to survive pending spaces: trailing spaces vanish,
 // but if another byte follows they belong to the fragment.
-func (p *cookieHeadPlan) advanceTail(e *CookieEvent, seen *uint64, tail uint16, b byte, space bool) uint16 {
+func (p *cookieHeadPlan) advanceTail(e *CookieEvent, seen *uint64, tail uint16, b byte, space bool, hash uint32) uint16 {
 	q := p.tail.next[tail-1][b]
 	outputs := p.tail.output[q] << p.factShift
-	*seen |= outputs & p.prefixFacts
+	if extra := outputs & p.prefixFacts &^ *seen; extra != 0 {
+		p.observePrefix(e, hash, extra)
+		*seen |= extra
+	}
 	if !space {
 		e.FragmentFacts = outputs | *seen
 		if q == 0 {
@@ -322,13 +326,14 @@ func (p *cookieHeadPlan) read(raw []byte, a int, out *CookiePair, e *CookieEvent
 		shape += uint32(sym)
 		h = (h ^ uint32(b)) * 16777619
 		if tail != 0 {
-			tail = p.advanceTail(e, &prefixes, tail, b, state&headSpace != 0)
+			tail = p.advanceTail(e, &prefixes, tail, b, state&headSpace != 0, h)
 		}
 		if state&(headWord|headSpace|headColon) != 0 {
 			if state&headWord != 0 {
 				row := &p.out[state&headRow]
 				if row.resume != 0 {
 					tail, prefixes = row.resume, row.fragmentFacts&p.prefixFacts
+					p.observePrefix(e, h, prefixes)
 				}
 				classes |= row.nameHit
 				sticky |= row.fragment & p.sticky
@@ -347,7 +352,7 @@ func (p *cookieHeadPlan) read(raw []byte, a int, out *CookiePair, e *CookieEvent
 	}
 	if i < len(raw) && raw[i] == '=' {
 		last := &p.out[state&headRow]
-		e.FragmentFacts = 0
+		e.FragmentFacts, e.PrefixExcluded = 0, false
 		e.NameKnown = p.names
 		e.NameClasses, e.NameForms = classes|last.nameEnd, last.forms
 		out.NameShape = shape
@@ -359,6 +364,9 @@ func (p *cookieHeadPlan) read(raw []byte, a int, out *CookiePair, e *CookieEvent
 		last := &p.out[trimmed&headRow]
 		e.FragmentWords = committed | last.fragment
 		e.FragmentFacts |= last.fragmentFacts
+		if e.PrefixExcluded && e.FragmentFacts&p.exclude.trigger == 0 {
+			e.PrefixExcluded = false
+		}
 	}
 	return
 }

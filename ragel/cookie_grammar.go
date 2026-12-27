@@ -77,6 +77,9 @@ type CookieEvent struct {
 	ExtraForms                   uint64
 	ExtraKnown                   bool
 	Status                       GrammarStatus
+	// PrefixExcluded is a negative proof for the declared first prefix.
+	// False includes unknown, inactive and hash-colliding spellings.
+	PrefixExcluded bool
 }
 
 func (c *CookieEvent) Has(id FactID) bool { return c.FragmentFacts&idBit(uint64(id)) != 0 }
@@ -253,9 +256,10 @@ func (s *cookieScan) name(g *CookieGrammar, b byte, at int, space bool) {
 		s.actions |= s.head
 		out := &d.out[s.head&headRow]
 		if s.tail != 0 {
-			s.tail = d.advanceTail(&s.event, &s.seen, s.tail, b, space)
+			s.tail = d.advanceTail(&s.event, &s.seen, s.tail, b, space, s.hash)
 		} else if out.resume != 0 {
 			s.tail, s.seen = out.resume, out.fragmentFacts&d.prefixFacts
+			d.observePrefix(&s.event, s.hash, s.seen)
 		}
 		s.pendingClasses |= out.nameHit
 		s.fragWords |= out.fragment & d.sticky
@@ -317,7 +321,7 @@ func (s *cookieScan) equal(g *CookieGrammar, at int, raw []byte, names *CookieNa
 		e.NameMatch = s.seen&m.hit != 0 || s.nameState&m.exact != 0
 		e.BadName = s.invalid != 0 || e.Start == at
 	}
-	e.FragmentWords, e.FragmentFacts = 0, 0
+	e.FragmentWords, e.FragmentFacts, e.PrefixExcluded = 0, 0, false
 	if at > e.Start {
 		if names != nil {
 			e.Duplicate, e.DuplicateUnknown = names.observe(raw[e.Start:at], s.hash)
@@ -395,6 +399,9 @@ func (r *CookieReader) complete(end int, out *CookieEvent) {
 		}
 		if d := g.compact; d != nil {
 			e.FragmentFacts |= d.out[s.lastHead&headRow].fragmentFacts
+			if e.PrefixExcluded && e.FragmentFacts&d.exclude.trigger == 0 {
+				e.PrefixExcluded = false
+			}
 		}
 		if f := g.fragment; f != nil {
 			e.commitFragment(f, s.trimBounds)
