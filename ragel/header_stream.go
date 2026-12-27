@@ -84,13 +84,13 @@ func (r *HeaderReader) next(chunk []byte, final bool, out *HeaderEvent, http *HT
 			if b != '\r' {
 				e.End = r.pos
 			}
-			if http != nil && e.Delimiter >= 0 && http.control.Kind != HTTPPlain {
+			if http != nil && e.Delimiter >= 0 && (http.control.Kind != HTTPPlain || http.control.ExactKnown) {
 				e.HasNUL = e.HasNUL || b == 0
 				e.ValueTags |= uint16(r.plan.value[b]) & e.ValueMask
 				http.value.put(&http.control, b, pos)
 			} else {
 				r.field.put(r.plan, pos, b, cookieSpace(b))
-				if http != nil && e.Delimiter == pos && http.plan.actions[e.ID].kind != HTTPPlain {
+				if http != nil && e.Delimiter == pos && http.plan.observesValue(e.ID) {
 					http.value.begin(http.plan, e.ID, r.pos, http.limit, &http.control)
 				}
 			}
@@ -115,7 +115,7 @@ func (r *HeaderReader) next(chunk []byte, final bool, out *HeaderEvent, http *HT
 		}
 		e.Status |= Partial
 	}
-	if http != nil && http.control.Kind != HTTPPlain {
+	if http != nil && (http.control.Kind != HTTPPlain || http.control.ExactKnown) {
 		e.ValueStart, e.ValueEnd = http.value.finish(&http.control, e.End)
 		r.status |= http.control.Status
 	}

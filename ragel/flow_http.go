@@ -7,7 +7,6 @@ import "errors"
 // frame options do not accept a second value callback.
 type FlowHTTP struct {
 	Plan                     *HTTPPlan
-	Values                   *HeaderValues
 	Form                     FactID
 	MaxHeaders, MaxBodyBytes int
 	CaptureBody              bool
@@ -23,9 +22,6 @@ func (d FlowHTTP) validate(response bool) error {
 	if d.Plan.start == nil || d.Plan.headers == nil || d.Plan.response != response ||
 		d.MaxHeaders < 0 || d.MaxBodyBytes < 0 || d.CaptureBody && response {
 		return errors.New("ragel: invalid HTTP flow direction")
-	}
-	if d.Values != nil && d.Values.parent != d.Plan.headers {
-		return errors.New("ragel: dictionary bound to another header plan")
 	}
 	if d.Form != 0 {
 		if p := d.Plan.body; p != nil {
@@ -229,7 +225,7 @@ func (r *FlowCursor) headerByte(pos int, c byte, e *HeaderEvent) {
 	r.fieldByte(FlowHeaderValue, h.header, pos, c)
 }
 
-func (r *FlowCursor) endHeader(e *HeaderEvent, status GrammarStatus) {
+func (r *FlowCursor) endHeader(e *HeaderEvent, control *HTTPControl, status GrammarStatus) {
 	h := &r.http
 	switch {
 	case h.cookies:
@@ -237,6 +233,9 @@ func (r *FlowCursor) endHeader(e *HeaderEvent, status GrammarStatus) {
 	case h.colon:
 		if !h.value {
 			r.open(FlowHeaderValue, h.header, e.ValueEnd)
+		}
+		if control.ExactKnown {
+			r.f.raw.committed, r.f.raw.hasCommitted = control.ExactID, true
 		}
 		if r.pair.uncertain {
 			status |= Overflow | Recovered
@@ -324,9 +323,9 @@ func (r *FlowCursor) feedHTTP(src []byte, final bool) (int, error) {
 				h.first = event.Start
 				r.f.stream.prior, r.f.stream.uncertain = 0, 0
 			case HTTPHeader:
-				r.endHeader(&event.Header, event.Status)
+				r.endHeader(&event.Header, &event.Control, event.Status)
 			case HTTPHeadersEnd:
-				r.endHeader(&event.Header, event.Status)
+				r.endHeader(&event.Header, &event.Control, event.Status)
 				r.selectBody()
 			case HTTPEntity, HTTPOpaque:
 				d := event.Data
@@ -349,27 +348,4 @@ func (r *FlowCursor) feedHTTP(src []byte, final bool) (int, error) {
 		}
 	}
 	return i, nil
-}
-
-// HeaderValues binds anchored value dictionaries to the committed
-// header identity. Request and response bindings are independent.
-// No name comparison is needed while consuming a field.
-type HeaderValues struct {
-	parent *HeaderPlan
-	byID   []*ExactWords
-}
-
-func (p *HeaderPlan) CompileValues(keys map[string]*ExactWords) (*HeaderValues, error) {
-	if p == nil || len(p.fields) == 0 {
-		return nil, errors.New("ragel: missing header plan")
-	}
-	v := &HeaderValues{parent: p, byID: make([]*ExactWords, len(p.fields))}
-	for name, words := range keys {
-		id := p.Identify([]byte(name)).ID
-		if id == 0 || words == nil || len(words.out) < 2 || v.byID[id] != nil {
-			return nil, errors.New("ragel: unknown, invalid or duplicate header dictionary")
-		}
-		v.byID[id] = words
-	}
-	return v, nil
 }

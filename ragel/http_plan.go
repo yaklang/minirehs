@@ -31,6 +31,7 @@ type HTTPSpec struct {
 // HTTPPlan dispatches at the colon. A plan is immutable and never
 // retains a cursor or a source buffer.
 type HTTPPlan struct {
+	values     *HeaderValues
 	start      *StartPlan
 	headers    *HeaderPlan
 	response   bool
@@ -150,6 +151,10 @@ var httpTransferWords = func() *LiteralMask {
 // above the supplied limit. TooLarge and InvalidLength are independent.
 // Media offsets have the same origin as the enclosing field.
 type HTTPControl struct {
+	// ExactID is scoped to the value dictionary selected at the colon.
+	// ExactKnown distinguishes a miss from a field without a subscription.
+	ExactID                                 uint16
+	ExactKnown                              bool
 	Kind                                    HTTPFieldKind
 	Status                                  GrammarStatus
 	Length                                  int
@@ -186,6 +191,8 @@ type httpValueState struct {
 // The saved state excludes the current run of optional whitespace.
 // It is a constant-size checkpoint, not a buffer of delayed input.
 type httpValue struct {
+	exact                     *ExactWords
+	node                      uint16
 	action                    httpAction
 	live, saved               httpValueState
 	set                       SetCookieReader
@@ -196,6 +203,11 @@ type httpValue struct {
 func (v *httpValue) begin(p *HTTPPlan, id uint16, first, limit int, c *HTTPControl) {
 	*v = httpValue{action: p.actions[id], first: first, start: first, end: first, limit: limit}
 	c.Kind = v.action.kind
+	if p.values != nil {
+		v.exact = p.values.byID[id]
+		v.node = 1
+		c.ExactKnown = v.exact != nil
+	}
 	if c.Kind == HTTPMedia {
 		v.live.media.plan = p.media
 	} else if c.Kind == HTTPSetCookie {
@@ -220,6 +232,22 @@ func (v *httpValue) put(c *HTTPControl, b byte, pos int) {
 	if padding && v.start == pos {
 		v.start, v.end = pos+1, pos+1
 		return
+	}
+	// Keep the ID at the last non-padding boundary. A following byte
+	// consumes intervening whitespace through the same automaton.
+	if m := v.exact; m != nil {
+		if v.node != 0 {
+			v.node = m.next[int(v.node)*m.width+int(m.class[b])]
+		}
+		if !padding {
+			c.ExactID = m.out[v.node]
+		}
+		if c.Kind == HTTPPlain {
+			if !padding {
+				v.end = pos + 1
+			}
+			return
+		}
 	}
 	if c.Kind == HTTPSetCookie {
 		v.cookiePart(&c.SetCookie, b, pos, padding)
@@ -399,4 +427,52 @@ func (v *httpValue) cookiePart(f *SetCookieFacts, b byte, pos int, padding bool)
 	} else {
 		r.put(b, pos)
 	}
+}
+
+// HeaderValues binds anchored value dictionaries to the committed
+// header identity. Request and response bindings are independent.
+// No name comparison is needed while consuming a field.
+type HeaderValues struct {
+	parent *HeaderPlan
+	byID   []*ExactWords
+}
+
+func (p *HeaderPlan) CompileValues(keys map[string]*ExactWords) (*HeaderValues, error) {
+	if p == nil || len(p.fields) == 0 {
+		return nil, errors.New("ragel: missing header plan")
+	}
+	v := &HeaderValues{parent: p, byID: make([]*ExactWords, len(p.fields))}
+	for name, words := range keys {
+		id := p.Identify([]byte(name)).ID
+		if id == 0 || words == nil || len(words.out) < 2 || v.byID[id] != nil {
+			return nil, errors.New("ragel: unknown, invalid or duplicate header dictionary")
+		}
+		v.byID[id] = words
+	}
+	return v, nil
+}
+
+// WithValues binds exact projections to the existing parsing order. The
+// receiver and its direction-independent header table stay immutable.
+// Cookie controls have their own grammar and cannot use a whole value.
+func (p *HTTPPlan) WithValues(values *HeaderValues) (*HTTPPlan, error) {
+	if p == nil || p.headers == nil || values == nil || values.parent != p.headers || p.values != nil {
+		return nil, errors.New("ragel: invalid HTTP value binding")
+	}
+	for id, table := range values.byID {
+		if table == nil {
+			continue
+		}
+		if p.cookie != 0 && p.headers.fields[id].Role == p.cookie || p.actions[id].kind == HTTPSetCookie {
+			return nil, errors.New("ragel: Cookie fields use pair bindings")
+		}
+	}
+	q := *p
+	q.values = values
+	return &q, nil
+}
+
+func (p *HTTPPlan) hasValues() bool { return p != nil && p.values != nil }
+func (p *HTTPPlan) observesValue(id uint16) bool {
+	return p.actions[id].kind != HTTPPlain || p.values != nil && p.values.byID[id] != nil
 }

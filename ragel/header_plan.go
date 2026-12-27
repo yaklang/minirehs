@@ -192,7 +192,7 @@ func (p *HeaderPlan) split(data, scratch []byte, hash bool, out *HeaderLine, htt
 		out.ValueStart, out.ValueEnd = n, n
 		return nil, nil, lower
 	}
-	if http != nil && http.actions[out.ID].kind != HTTPPlain {
+	if http != nil && http.observesValue(out.ID) {
 		out.HasNUL = keyNUL
 		line, rest = http.controlLine(data, n, limit, out, control)
 		return line, rest, lower
