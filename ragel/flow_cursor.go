@@ -3,6 +3,7 @@ package ragel
 // FlowCursor belongs to one message at a time. It never retains a source
 // slice. Call Reset for the next request, response or standalone field.
 type FlowCursor struct {
+	http          flowHTTPStream
 	plan          *FlowPlan
 	sink          FlowSink
 	kind          FlowKind
@@ -19,6 +20,9 @@ func (r *FlowCursor) Reset(p *FlowPlan, kind FlowKind, base int, sink FlowSink) 
 	if r.feeding || p == nil || p.grammar == nil || kind >= flowKinds {
 		return errGrammarLifecycle
 	}
+	if (kind == FlowRequest && p.request.Plan == nil) || (kind == FlowResponse && p.response.Plan == nil) {
+		return errGrammarLifecycle
+	}
 	if base < 0 {
 		return errGrammarOffset
 	}
@@ -28,6 +32,8 @@ func (r *FlowCursor) Reset(p *FlowPlan, kind FlowKind, base int, sink FlowSink) 
 	r.pair = flowPair{}
 	r.unbound = httpAtoms{}
 	switch kind {
+	case FlowRequest, FlowResponse:
+		return r.resetHTTP(base)
 	case FlowPayload:
 		r.open(FlowContent, 0, base)
 	case FlowCookie:
@@ -59,6 +65,9 @@ func (r *FlowCursor) Stats() FlowStats {
 
 func (r *FlowCursor) Status() GrammarStatus {
 	state := r.status
+	if r.kind == FlowRequest || r.kind == FlowResponse {
+		state |= r.http.reader.Status()
+	}
 	if !r.done {
 		state |= Partial
 		if r.f.stream.active {
@@ -74,10 +83,13 @@ func (r *FlowCursor) Status() GrammarStatus {
 func (r *FlowCursor) open(part FlowPart, parent, at int) {
 	if r.stats.Fields >= r.plan.maxFields {
 		r.status |= Overflow
-		r.unbound = httpAtoms{}
 		return
 	}
 	r.f.open(r.plan, part, r.stats.Fields, parent, at)
+	r.f.id.Input = r.kind
+	if r.kind == FlowRequest || r.kind == FlowResponse {
+		r.f.id.Header = r.http.key
+	}
 }
 
 func (r *FlowCursor) close(status GrammarStatus) {
@@ -97,6 +109,11 @@ func (r *FlowCursor) Feed(src []byte, final bool) (int, error) {
 		return 0, errGrammarOffset
 	}
 	r.feeding = true
+	if r.kind == FlowRequest || r.kind == FlowResponse {
+		n, err := r.feedHTTP(src, final)
+		r.feeding = false
+		return n, err
+	}
 	pos := r.pos
 	if r.kind == FlowPayload {
 		for i, c := range src {
@@ -144,7 +161,6 @@ func (p *flowPair) reset(key, value FlowPart, separator byte, trim bool) {
 func (p *flowPair) space(r *FlowCursor, b byte, pos int) {
 	if p.pending != 0 && p.spaces[p.pending-1] == b {
 		p.runs[p.pending-1]++
-
 		return
 	}
 	if p.pending == len(p.runs) {
@@ -156,7 +172,6 @@ func (p *flowPair) space(r *FlowCursor, b byte, pos int) {
 	}
 	p.spaces[p.pending], p.runs[p.pending] = b, 1
 	p.pending++
-
 }
 
 func (p *flowPair) flush(r *FlowCursor) {
@@ -215,7 +230,14 @@ func (p *flowPair) end(r *FlowCursor) {
 		status = Overflow | Recovered
 	}
 	r.f.id.Bare = !p.inValue
+	if p.key == FlowSetCookieName {
+		p.key, p.value = FlowAttributeName, FlowAttributeValue
+	}
 	r.close(status)
 	p.active, p.inValue, p.uncertain = false, false, false
 	p.pending = 0
 }
+
+// Done is true at the current transport boundary. A caller may reset
+// the reader and pass the unconsumed suffix to the next message.
+func (r *FlowCursor) Done() bool { return r.done }

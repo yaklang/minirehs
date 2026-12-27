@@ -11,6 +11,8 @@ const (
 	FlowCookie
 	FlowQuery
 	FlowForm
+	FlowRequest
+	FlowResponse
 	flowKinds
 )
 
@@ -26,6 +28,19 @@ const (
 	FlowQueryValue
 	FlowFormName
 	FlowFormValue
+	FlowMethod
+	FlowTarget
+	FlowProtocol
+	FlowStatusCode
+	FlowReason
+	FlowHeaderName
+	FlowHeaderValue
+	FlowSetCookieName
+	FlowSetCookieValue
+	FlowAttributeName
+	FlowAttributeValue
+	FlowBody
+	FlowOpaque
 	flowParts
 )
 
@@ -40,9 +55,10 @@ type FlowBinding struct {
 }
 
 type FlowSchema struct {
-	Grammar   Schema
-	Bindings  []FlowBinding
-	MaxFields int
+	Request, Response FlowHTTP
+	Grammar           Schema
+	Bindings          []FlowBinding
+	MaxFields         int
 }
 
 type flowRoute struct {
@@ -54,16 +70,23 @@ type flowRoute struct {
 // FlowPlan is immutable. Dispatch does not search for a registration at
 // run time. Multiple physical parts can share a single role and its DFA.
 type FlowPlan struct {
-	fields    [flowParts]flowRoute
-	grammar   *GrammarPlan
-	maxFields int
+	request, response FlowHTTP
+	fields            [flowParts]flowRoute
+	grammar           *GrammarPlan
+	maxFields         int
 }
 
 func CompileFlow(spec FlowSchema) (*FlowPlan, error) {
 	if spec.MaxFields < 0 {
 		return nil, errors.New("ragel: negative field budget")
 	}
-	p := &FlowPlan{maxFields: spec.MaxFields}
+	if err := spec.Request.validate(false); err != nil {
+		return nil, err
+	}
+	if err := spec.Response.validate(true); err != nil {
+		return nil, err
+	}
+	p := &FlowPlan{maxFields: spec.MaxFields, request: spec.Request, response: spec.Response}
 	if p.maxFields == 0 {
 		p.maxFields = 1024
 	}
@@ -86,6 +109,9 @@ func CompileFlow(spec FlowSchema) (*FlowPlan, error) {
 // FlowIdentity belongs to a single physical field. Parent distinguishes
 // adjacent pairs even if a name or value is empty. Ordinals are zero based.
 type FlowIdentity struct {
+	Input           FlowKind
+	Header          HeaderIdentity
+	Discontinuous   bool
 	Part            FlowPart
 	Ordinal, Parent int
 	Bare            bool

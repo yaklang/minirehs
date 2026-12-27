@@ -135,9 +135,9 @@ type grammarLane struct {
 }
 
 type grammarEscape struct {
-	start int
-	first byte
-	n     byte
+	start, firstAt int
+	first          byte
+	n              byte
 }
 
 // GrammarStream belongs to one message. No method retains input chunks.
@@ -304,7 +304,7 @@ func (s *GrammarStream) decode(b byte, pos int) {
 	if e.n != 0 {
 		if h := unhexByte(b); h >= 0 {
 			if e.n == 1 {
-				e.first = b
+				e.first, e.firstAt = b, pos
 				e.n = 2
 				return
 			}
@@ -342,7 +342,7 @@ func (s *GrammarStream) flushEscape() {
 	s.stats.Recoveries++
 	s.derive('%', e.start, e.start+1)
 	if n == 2 {
-		s.derive(e.first, e.start+1, e.start+2)
+		s.derive(e.first, e.firstAt, e.firstAt+1)
 	}
 }
 

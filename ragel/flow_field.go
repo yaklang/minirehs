@@ -63,6 +63,9 @@ func (f *flowField) put(c byte, pos int) {
 		f.fork()
 	}
 	s := &f.stream
+	if s.field.RawEnd != pos {
+		f.id.Discontinuous = true
+	}
 	s.field.RawEnd = pos
 	f.raw.put(c)
 	s.acceptByte(c)

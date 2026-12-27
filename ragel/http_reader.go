@@ -205,7 +205,11 @@ func (r *HTTPReader) Next(src []byte, final bool, out *HTTPEvent) (used int, ok 
 	*out = HTTPEvent{}
 	switch r.step {
 	case httpStart:
-		used, ok, err = r.start.next(src, final, &out.Start, &r.syntax, r.feed.sink)
+		syntax := &r.syntax
+		if r.feed.fields {
+			syntax = nil
+		}
+		used, ok, err = r.start.next(src, final, &out.Start, syntax, r.feed.sink)
 		r.pos += used
 		if ok {
 			e := &out.Start
@@ -218,7 +222,7 @@ func (r *HTTPReader) Next(src []byte, final bool, out *HTTPEvent) (used int, ok 
 			}
 			r.step = httpHeaders
 			_ = r.fields.Reset(r.plan, r.pos, -1)
-			r.fields.baseline = true
+			r.fields.baseline = !r.feed.fields
 		}
 	case httpHeaders:
 		base := r.pos
@@ -284,8 +288,12 @@ func (r *HTTPReader) Next(src []byte, final bool, out *HTTPEvent) (used int, ok 
 		}
 		if r.step == httpUnknown {
 			before := r.opaque.raw.Bytes
-			for _, b := range src[:used] {
-				r.opaque.put(b)
+			if r.feed.fields {
+				r.opaque.raw.Bytes += used
+			} else {
+				for _, b := range src[:used] {
+					r.opaque.put(b)
+				}
 			}
 			n := min(used, max(0, r.options.MaxBodyBytes-before))
 			if n < used {

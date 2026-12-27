@@ -18,8 +18,9 @@ type httpFeed interface {
 // the cursor's own &field directly to an interface there would heap-escape
 // even ordinary, unsubscribed stack readers.
 type httpFeedBinding struct {
-	sink  httpFeed
-	event *HeaderEvent
+	fields bool // field consumers already own the baseline vocabulary
+	sink   httpFeed
+	event  *HeaderEvent
 }
 
 // bindFeed is called after a successful Reset and before the first Next.
