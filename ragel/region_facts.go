@@ -88,7 +88,11 @@ func (o RegionOutput) CategoryOverlap(a, b TrackKind) (both, either int, ok bool
 	if o.Length(a) == 0 || o.Length(b) == 0 {
 		return
 	}
-	p, q := o.lane.TrackCatHits(a), o.lane.TrackCatHits(b)
+	return o.lane.categoryOverlap(a, b)
+}
+
+func (sc *Scratch) categoryOverlap(a, b TrackKind) (both, either int, ok bool) {
+	p, q := sc.TrackCatHits(a), sc.TrackCatHits(b)
 	if p == nil || q == nil {
 		return
 	}
