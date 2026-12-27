@@ -72,8 +72,20 @@ func (b *Builder) ObserveClassifier(p *TrackClassifier) error {
 // Classes observes a complete track. A different projection may require
 // a distinct plan even when its bytes have the same length.
 func (v LiteralProjection) Classes(p *TrackClassifier) (uint64, bool) {
-	t := v.track
-	if p == nil || t == nil || t.prog == nil || v.foldedOnly || p.tracks&(1<<t.trackKind) == 0 {
+	if v.foldedOnly {
+		return 0, false
+	}
+	return trackClasses(v.track, p)
+}
+
+// Classes returns prefix and terminal outcomes on the specified
+// complete track. A missing subscription or view is not a negative.
+func (a *ActionFacts) Classes(k TrackKind, p *TrackClassifier) (uint64, bool) {
+	return trackClasses(a.track(k), p)
+}
+
+func trackClasses(t *trackRuntime, p *TrackClassifier) (uint64, bool) {
+	if p == nil || t == nil || t.prog == nil || p.tracks&(1<<t.trackKind) == 0 {
 		return 0, false
 	}
 	for _, a := range t.prog.classifiers {

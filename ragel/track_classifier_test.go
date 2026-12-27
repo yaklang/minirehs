@@ -54,6 +54,10 @@ func TestTrackClassifierPrefixAndEOF(t *testing.T) {
 						t.Fatal("borrowed case")
 					}
 					got, ok := facts.Classes(eq)
+					actions := lane.Actions()
+					if bits, committed := actions.Classes(tr, plan); bits != got || committed != ok {
+						t.Fatalf("action differs for track %d: %x/%v vs %x/%v", tr, bits, committed, got, ok)
+					}
 					if mask&(1<<i) == 0 {
 						if ok {
 							t.Fatal("inactive track published")
