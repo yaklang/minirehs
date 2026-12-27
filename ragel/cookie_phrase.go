@@ -16,25 +16,35 @@ func (g *CookieGrammar) WithFragmentPhrases(plan *PhrasePlan) (*CookieGrammar, e
 	return &c, nil
 }
 
-// Checkpoints contain only the active DFA position and committed edge
-// mask. The end of an optional interval may refer to the prior mark,
-// not the latest byte. No source data or token tape is needed.
+// Only whole and span may advance. The trim point and the two possible
+// subspan ends are immutable terminal facts, never a second DFA state.
+type cookiePhraseEnd struct {
+	facts PhraseFacts
+	width uint16
+}
 type cookiePhrases struct {
-	whole, beforeSpace       phraseCursor
-	span, previous, selected phraseCursor
-	pendingSpace             bool
+	whole, span        phraseCursor
+	previous, selected cookiePhraseEnd
+	beforeSpace        PhraseFacts
+	pendingSpace       bool
 }
 
-func (s *cookiePhrases) outer(p *PhrasePlan, b byte, space bool) {
+// A dead DFA may still have a pending shorter endpoint during trailing
+// OWS. Commit that endpoint only if the separator ends the fragment.
+// Once a non-space byte invalidates it the enclosing grammar may stop
+// dispatching the whole phrase. The independent inner span stays live.
+func (s *cookiePhrases) outer(p *PhrasePlan, b byte, space bool) bool {
 	r := &s.whole
-	if r.n != 0 && r.q == 0 && r.entered == 0 {
-		return
+	if r.n != 0 && r.q == 0 {
+		s.pendingSpace = s.pendingSpace && space
+		return s.pendingSpace
 	}
 	if space && !s.pendingSpace {
-		s.beforeSpace = *r
+		s.beforeSpace = r.facts(p)
 	}
 	s.pendingSpace = space
 	r.advance(p, b)
+	return space || r.q != 0
 }
 
 func (s *cookiePhrases) inner(p *PhrasePlan, b byte, at int, x CookieSpan, priorEnd uint16, marked bool) {
@@ -42,15 +52,18 @@ func (s *cookiePhrases) inner(p *PhrasePlan, b byte, at int, x CookieSpan, prior
 		return
 	}
 	s.span.advance(p, b)
-	if x.End != priorEnd {
-		if int(x.End) == at+1 {
-			s.selected = s.span
-		} else {
-			s.selected = s.previous
-		}
+	current := x.End != priorEnd && int(x.End) == at+1
+	if x.End != priorEnd && !current {
+		s.selected = s.previous
 	}
-	if marked {
-		s.previous = s.span
+	if current || marked {
+		end := cookiePhraseEnd{facts: s.span.facts(p), width: s.span.n}
+		if current {
+			s.selected = end
+		}
+		if marked {
+			s.previous = end
+		}
 	}
 }
 
@@ -59,11 +72,10 @@ func (s *cookiePhrases) finish(p *PhrasePlan, e *CookieEvent) {
 		return
 	}
 	r := &s.whole
-	if s.pendingSpace {
-		r = &s.beforeSpace
-	}
 	if e.End-e.Start > int(p.limit) {
 		e.FragmentPhrase.Status = Overflow
+	} else if s.pendingSpace {
+		e.FragmentPhrase = s.beforeSpace
 	} else if r.n != 0 {
 		e.FragmentPhrase = r.facts(p)
 	}
@@ -72,10 +84,10 @@ func (s *cookiePhrases) finish(p *PhrasePlan, e *CookieEvent) {
 		switch {
 		case w > p.limit:
 			e.SpanPhrase.Status = Overflow
-		case s.selected.n != w:
+		case s.selected.width != w:
 			e.SpanPhrase.Status = Invalid
 		default:
-			e.SpanPhrase = s.selected.facts(p)
+			e.SpanPhrase = s.selected.facts
 		}
 	}
 }

@@ -63,3 +63,34 @@ func TestCookiePhrasesAndMarkedTails(t *testing.T) {
 		t.Fatal("allocations", a)
 	}
 }
+
+func TestCookiePhraseDeadAfterSpace(t *testing.T) {
+	p, err := CompilePhrase(PhraseSpec{MaxBytes: 12, Separators: " ", States: []PhraseState{
+		{Name: "colour", Rules: []PhraseRule{{Pattern: "blue", Output: 1}}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, _ := cookieCompareFixture(t)
+	g, err = g.WithFragmentPhrases(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := []byte("paper label;blue   ;blue  note;blue x  ;blue with notes;blue=x;blue")
+	r := g.Read(raw)
+	var expected []CookieEvent
+	var e CookieEvent
+	for r.Next(&e, nil, false) {
+		if !e.First && e.Equal < 0 {
+			f := p.Start()
+			if v := f.Feed(raw[e.Start:e.End], true); v != e.FragmentPhrase {
+				t.Fatalf("item %d: got %+v, want %+v", len(expected), e.FragmentPhrase, v)
+			}
+		}
+		expected = append(expected, e)
+	}
+	if len(expected) != 7 || expected[1].FragmentPhrase.Output != 1 || expected[4].FragmentPhrase.Status != Overflow {
+		t.Fatal("bad fixture")
+	}
+	checkCookieDetailCuts(t, g, raw, expected)
+}
