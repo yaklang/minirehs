@@ -99,6 +99,9 @@ func (s *requestValueState) emit(c byte, at int, kind uint16) {
 	}
 	v.mask[c>>6] |= 1 << (c & 63)
 	v.data = append(v.data, c)
+	if v.words != nil {
+		v.words.Push(c)
+	}
 	if !s.omitOffsets {
 		s.origin = append(s.origin, uint16(at)|kind)
 	}

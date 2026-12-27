@@ -61,14 +61,14 @@ func CompilePercentPlan(o PercentOptions) *PercentPlan {
 // the existing prefix. On failure the partial result must not be used.
 // The buffers must be disjoint or dst must be src[:0].
 func (p *PercentPlan) Decode(dst, src []byte, seen *[4]uint64) ([]byte, bool) {
-	return p.decode(dst, src, seen, nil)
+	return p.decode(dst, src, seen, nil, nil)
 }
 
 type percentTrace struct {
 	literalPlus, escapedPlus, malformed, rawNUL, escapedNUL bool
 }
 
-func (p *PercentPlan) decode(dst, src []byte, seen *[4]uint64, trace *percentTrace) ([]byte, bool) {
+func (p *PercentPlan) decode(dst, src []byte, seen *[4]uint64, trace *percentTrace, observer *LexicalCursor) ([]byte, bool) {
 	if p == nil {
 		return nil, false
 	}
@@ -113,6 +113,11 @@ func (p *PercentPlan) decode(dst, src []byte, seen *[4]uint64, trace *percentTra
 			}
 
 			out[n], out[n+1], out[n+2] = '%', '0', '0'
+			if observer != nil {
+				observer.Push('%')
+				observer.Push('0')
+				observer.Push('0')
+			}
 			if seen != nil {
 				seen[0] |= 1<<'%' | 1<<'0'
 			}
@@ -124,6 +129,9 @@ func (p *PercentPlan) decode(dst, src []byte, seen *[4]uint64, trace *percentTra
 		}
 		c := byte(x)
 		out[n] = c
+		if observer != nil {
+			observer.Push(c)
+		}
 		high |= c
 		n++
 		if seen != nil {
@@ -182,6 +190,7 @@ func (p *PercentPlan) foldAligned(sc *Scratch) bool {
 // field. It borrows either the completed stream or the caller's storage.
 // Discard it before reusing either buffer, including on a failed decode.
 type PercentProjection struct {
+	words               *LexicalCursor
 	plan                *PercentPlan
 	data                []byte
 	mask                [4]uint64
@@ -194,6 +203,16 @@ type PercentProjection struct {
 // criteria. sc, if present, must be the completed scan of the entire src.
 // storage must be disjoint from src and have capacity for len(src) bytes.
 func (p *PercentPlan) Project(storage, src []byte, sc *Scratch) PercentProjection {
+	return p.ProjectLexical(storage, src, sc, nil, nil)
+}
+
+// ProjectLexical subscribes a caller-owned cursor to actual decoding.
+// A compatible completed lane can satisfy both jobs without additional
+// decoding. The subscriber is borrowed for the projection lifetime.
+func (p *PercentPlan) ProjectLexical(storage, src []byte, sc *Scratch, plan *LexicalPlan, x *LexicalCursor) PercentProjection {
+	if (plan == nil) != (x == nil) {
+		return PercentProjection{}
+	}
 	if p == nil || cap(storage) < len(src) {
 		return PercentProjection{}
 	}
@@ -208,7 +227,11 @@ func (p *PercentPlan) Project(storage, src []byte, sc *Scratch) PercentProjectio
 			return v
 		}
 	}
-	v.data, v.ok = p.decode(storage[:0], src, &v.mask, &v.trace)
+	if x != nil {
+		x.Reset(plan)
+		v.words = x
+	}
+	v.data, v.ok = p.decode(storage[:0], src, &v.mask, &v.trace, x)
 	v.valid = v.ok && (p.options.RequireUTF8 || v.mask[2]|v.mask[3] == 0 || utf8.Valid(v.data))
 	return v
 }
@@ -331,6 +354,7 @@ func (v *PercentProjection) ExpandNUL(storage []byte) PercentProjection {
 	out.data = dst[:n:n]
 	out.mask[0] = out.mask[0]&^1 | 1<<'%' | 1<<'0'
 	out.expanded = true
+	out.words = nil
 	return out
 }
 

@@ -229,6 +229,9 @@ func (s *TextReader) Feed(chunk []byte, final bool, visit func(WordSpan)) Gramma
 				s.folded == nil && s.Bytes < len(w.data) && w.Status&Overflow == 0 {
 				w.RawEnd++
 				w.data[s.Bytes] = c
+				if w.view.words != nil {
+					w.view.words.Push(c)
+				}
 				w.view.data = w.data[:s.Bytes+1]
 				w.view.mask[c>>6] |= uint64(1) << (c & 63)
 				s.step(c, visit)

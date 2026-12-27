@@ -2,6 +2,7 @@ package ragel
 
 import (
 	"errors"
+	"math/bits"
 	"slices"
 )
 
@@ -196,42 +197,120 @@ func (v LiteralProjection) Lexical(p *LexicalPlan) (f LexicalFacts, known bool) 
 // Read projects one independent span with no existing stream. Track
 // positions are kept even for a trimmed field. Runs include trailing
 // whitespace only if it belongs to the continuation alphabet.
-func (p *LexicalPlan) Read(src []byte) (f LexicalFacts) {
-	var state wordState
-	first := -1
-	var tail uint64
-	for i, c := range src {
-		if first < 0 {
-			if trimWSLUT[c] {
-				continue
-			}
-			first = i
+func (p *LexicalPlan) Read(src []byte) LexicalFacts {
+	return p.ReadWithMask(src, nil)
+}
+
+// ReadWithMask is the standalone reader with an optional complete
+// alphabet, accumulated only when the caller does not already have it.
+func (p *LexicalPlan) ReadWithMask(src []byte, mask *[4]uint64) LexicalFacts {
+	var x LexicalCursor
+	x.Reset(p)
+	if mask != nil {
+		*mask = [4]uint64{}
+	}
+	for _, c := range src {
+		if mask != nil {
+			mask[c>>6] |= 1 << (c & 63)
 		}
-		for j := range p.runs {
-			x := &f.Runs[j]
-			if x.End > 0 && !x.Stopped {
-				x.advance(&p.runs[j].Alphabet, c)
-			}
+		x.Push(c)
+	}
+	result, _, _ := x.Facts()
+	return result
+}
+
+// LexicalCursor subscribes to a single spelling, regardless of physical
+// cuts or decoder buffering. It retains no source bytes or mutable plan
+// state. Reset before binding to a new field.
+type LexicalCursor struct {
+	plan             *LexicalPlan
+	state            wordState
+	result           LexicalFacts
+	lastSuffix       uint64
+	active           uint8
+	width, lead, end int
+}
+
+func (x *LexicalCursor) Reset(p *LexicalPlan) { *x = LexicalCursor{plan: p} }
+
+// Push consumes one committed symbol. Whitespace following a potential
+// terminal match is provisional until another non-blank symbol arrives.
+func (x *LexicalCursor) Push(c byte) {
+	if x.plan == nil {
+		return
+	}
+	i := x.width
+	x.width++
+	if x.active != 0 {
+		x.extend(c)
+	}
+	if trimWSLUT[c] {
+		if i == x.lead {
+			x.lead++
+			return
 		}
-		id := grammarIdent(c)
-		if !id {
-			f.Words |= state.right
-		}
-		state.right = 0
-		direct := state.step(&p.lex, c, i-first, id, f.Words)
-		if direct != 0 {
-			f.Words |= direct
-			for j, s := range p.runs {
-				if direct&idBit(uint64(s.Head)) != 0 {
-					f.Runs[j] = WordRange{Start: i + 1 - int(p.lex.size[s.Head-1]), End: i + 1}
-				}
-			}
-		}
+	} else {
+		x.end = i + 1
+	}
+	p := x.plan
+	if p.lex.ac[0] == nil && p.lex.modes[WordBoundary]|p.lex.modes[WordExact] == 0 {
+		next, hit, _ := p.lex.ac[1].step(int(x.state.ac[1]), c)
+		x.state.ac[1] = next
+		hit &^= x.result.Words
 		if !trimWSLUT[c] {
-			tail = state.suffix
+			x.lastSuffix = hit & p.lex.modes[WordSuffix]
+		}
+		if hit == 0 {
+			return
+		}
+		direct := hit & p.lex.modes[WordContains]
+		for prefix := hit & p.lex.modes[WordPrefix]; prefix != 0; prefix &= prefix - 1 {
+			k := bits.TrailingZeros64(prefix)
+			if i+1-x.lead == int(p.lex.size[k]) {
+				direct |= 1 << k
+			}
+		}
+		if direct != 0 {
+			x.accept(direct)
+		}
+		return
+	}
+	direct := x.state.textStep(&p.lex, c, i-x.lead, x.result.Words)
+	if !trimWSLUT[c] {
+		x.lastSuffix = x.state.suffix
+	}
+	if direct != 0 {
+		x.accept(direct)
+	}
+}
+
+func (x *LexicalCursor) extend(c byte) {
+	for a := x.active; a != 0; a &= a - 1 {
+		j := bits.TrailingZeros8(a)
+		if !x.result.Runs[j].advance(&x.plan.runs[j].Alphabet, c) {
+			x.active &^= 1 << j
 		}
 	}
-	f.Words |= tail | state.right
-	f.Classes = p.lex.classify(f.Words)
-	return
+}
+func (x *LexicalCursor) accept(direct uint64) {
+	x.result.Words |= direct
+	for i, r := range x.plan.runs {
+		if direct&idBit(uint64(r.Head)) == 0 {
+			continue
+		}
+		x.result.Runs[i] = WordRange{Start: x.width - int(x.plan.lex.size[r.Head-1]), End: x.width}
+		x.active |= 1 << i
+	}
+}
+
+// Facts closes the current prefix without modifying the cursor.
+// The two offsets delimit the trimmed field, in view coordinates.
+func (x *LexicalCursor) Facts() (LexicalFacts, int, int) {
+	if x == nil || x.plan == nil {
+		return LexicalFacts{}, 0, 0
+	}
+	f := x.result
+	f.Words |= x.state.right | x.lastSuffix
+	f.Classes = x.plan.lex.classify(f.Words)
+	return f, x.lead, max(x.lead, x.end)
 }

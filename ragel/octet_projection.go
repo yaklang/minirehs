@@ -143,22 +143,19 @@ func (b *Builder) ObserveOctets(p *OctetPlan, g OctetGate) {
 	b.octets = a
 }
 
-func includesOctets(m, need *[4]uint64) bool {
-	return need[0]&^m[0]|need[1]&^m[1]|need[2]&^m[2]|need[3]&^m[3] == 0
-}
 func (a *octetBinding) enabled(t TrackTrimStats, mask [4]uint64) bool {
 	if t.TrimLen < a.min || t.TrimLen > a.max || a.exclude[t.FirstByte>>6]&(1<<(t.FirstByte&63)) != 0 {
 		return false
 	}
 	mask[1] |= (mask[1] & 0x07fffffe) << 32
-	if !includesOctets(&mask, &a.required) {
+	if !coversLiteral(&mask, &a.required) {
 		return false
 	}
 	if len(a.any) == 0 {
 		return true
 	}
 	for i := range a.any {
-		if includesOctets(&mask, &a.any[i]) {
+		if coversLiteral(&mask, &a.any[i]) {
 			return true
 		}
 	}
