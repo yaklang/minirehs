@@ -14,11 +14,16 @@ type RegionIdentity struct {
 // A zero output or a missing track never establishes absence.
 type RegionOutput struct {
 	source RegionSource
+	origin FieldOrigin
 	index  int
 	field  RegionIdentity
 	width  int
 	lane   *Scratch
 }
+
+// Origin binds the exact submitted interval. Shared scan results do not
+// merge distinct submitted intervals, even when all bytes are equal.
+func (o RegionOutput) Origin() FieldOrigin { return o.origin }
 
 func (o RegionOutput) Index() int { return o.index }
 func (o RegionOutput) Role() Role { return o.field.Role }
@@ -161,7 +166,7 @@ func (s *RegionScanner) deliver(slot, index int, data []byte, sc *Scratch) {
 			if a := s.program.octets; a != nil && (b.active || s.visit == nil) {
 				a.prepare(d, sc, data)
 			}
-			out := RegionOutput{index: index, field: b.field, width: len(data), lane: sc}
+			out := RegionOutput{index: index, field: b.field, width: len(data), lane: sc, origin: IdentifyField(data)}
 			if s.shared.dirty {
 				k := sc.regionLaneIndex
 				out.source = RegionSource{slot: k + 1, serial: s.shared.epochs[k]}

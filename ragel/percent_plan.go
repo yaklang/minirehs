@@ -196,7 +196,7 @@ type PercentProjection struct {
 	mask                [4]uint64
 	ok, valid, expanded bool
 	trace               percentTrace
-	source              []byte
+	source              FieldOrigin
 }
 
 // Project decodes once for several consumers with different acceptance
@@ -243,12 +243,23 @@ func (p *PercentPlan) ProjectField(storage, src []byte, sc *Scratch) PercentProj
 	return p.ProjectFieldLexical(storage, src, sc, nil, nil)
 }
 
+// ProjectBound shares a committed layer only with the source interval
+// supplied by the framer. A subspan or an independent input does not borrow
+// its provenance, even if it has the same width and spelling.
+func (p *PercentPlan) ProjectBound(storage, src []byte, sc *Scratch, id FieldOrigin) PercentProjection {
+	v := p.Project(storage, src, sc)
+	if v.ok && id.Owns(src) {
+		v.source = id
+	}
+	return v
+}
+
 // ProjectFieldLexical retains identity for form consumers in addition to
 // emitting lexical facts. It borrows src under the same rules as ProjectField.
 func (p *PercentPlan) ProjectFieldLexical(storage, src []byte, sc *Scratch, plan *LexicalPlan, x *LexicalCursor) PercentProjection {
 	v := p.ProjectLexical(storage, src, sc, plan, x)
 	if v.ok {
-		v.source = src
+		v.source = IdentifyField(src)
 	}
 	return v
 }
@@ -262,7 +273,7 @@ type FormSpelling struct{ source, value []byte }
 // and its independent error, transform and output-budget accounting.
 func (v *PercentProjection) FormSpelling(src []byte) FormSpelling {
 	if v == nil || v.plan == nil || !v.ok || v.expanded || len(src) == 0 ||
-		len(src) != len(v.source) || &src[0] != &v.source[0] ||
+		!v.source.Owns(src) ||
 		v.trace.malformed || v.trace.escapedNUL || v.trace.rawNUL ||
 		v.mask[0]&0xffffffff != 0 || v.mask[1]>>63 != 0 || v.mask[2]|v.mask[3] != 0 {
 		return FormSpelling{}
