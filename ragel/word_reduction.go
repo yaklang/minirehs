@@ -10,6 +10,9 @@ import "errors"
 // OmitFieldStats disables field-wide masks, pair tracking and counts.
 // No input is retained by a compiled plan or by any event.
 type WordReductionSpec struct {
+	// Separators labels gaps between maximal words in TextReader.
+	// Zero is reserved for the absence of a known delimiter.
+	Separators                          [256]uint8
 	Exact                               *ExactWords
 	Whole, Prefix                       *ASCIIClassifier
 	Decimal, URLPreview, OmitFieldStats bool
@@ -81,15 +84,21 @@ type WordFacts struct {
 // Mask, Count and Pairs have the same scope as WordCursor. A false callback
 // terminates immediately at the committed word boundary and sets Stopped.
 type WordReader struct {
-	reduction     *WordReduction
-	plan          *WordPlan
-	Read, Count   int
-	Mask          [4]uint64
-	Pairs         byte
-	Stopped       bool
-	prev          uint16
-	done          bool
-	run           wordRun
+	reduction   *WordReduction
+	plan        *WordPlan
+	Read, Count int
+	Mask        [4]uint64
+	Pairs       byte
+	Stopped     bool
+	prev        uint16
+	done        bool
+	run         wordRun
+	wordProjection
+}
+
+// wordProjection runs on a word boundary stream. The owner supplies
+// transitions and offsets, so attachment never creates a second lexer.
+type wordProjection struct {
 	state         wordStart
 	prefix        uint64
 	decimal       uint16
@@ -135,45 +144,7 @@ func (s *WordReader) Feed(chunk []byte, final bool, visit func(WordFacts) bool) 
 			continue
 		}
 		n := pos - s.run.span.Start
-		if n == 0 {
-			s.state = p.first[c]
-			s.prefix = p.emptyPrefix
-			if p.spec.Decimal {
-				s.zero = c == '0'
-				s.small = c-'0' <= 9
-				s.decimal = uint16(c - '0')
-			}
-			// A known short suffix cannot reach the preview minimum.
-			// Earlier chunks cannot make this assumption.
-			s.previewActive = p.spec.URLPreview && (!final || len(chunk)-i >= wordPreviewMin)
-			if s.previewActive {
-				s.preview = wordPreview{}
-			}
-		} else if s.state.exact|s.state.whole|s.state.prefix != 0 || s.small {
-			if q := s.state.exact; q != 0 {
-				d := p.spec.Exact
-				s.state.exact = d.next[int(q)*d.width+int(d.class[c])]
-			}
-			if q := s.state.whole; q != 0 {
-				s.state.whole = p.spec.Whole.next[q][c]
-			}
-			if q := s.state.prefix; q != 0 {
-				s.state.prefix = p.spec.Prefix.next[q][c]
-			}
-			if s.small {
-				if n < 3 && c-'0' <= 9 {
-					s.decimal = s.decimal*10 + uint16(c-'0')
-				} else {
-					s.small = false
-				}
-			}
-		}
-		if q := s.state.prefix; q != 0 {
-			s.prefix |= p.spec.Prefix.output[q]
-		}
-		if s.previewActive && n < wordPreviewLimit {
-			s.preview.step(p.first[c], n)
-		}
+		s.wordProjection.advance(p, c, n, !final || len(chunk)-i >= wordPreviewMin)
 	}
 	if !final {
 		if s.Read > s.run.span.Start {
@@ -192,21 +163,7 @@ func (s *WordReader) closeWord(end int, final bool, visit func(WordFacts) bool) 
 	if end == s.run.span.Start || visit == nil {
 		return true
 	}
-	x := WordFacts{WordSpan: s.run.span, Prefix: s.prefix, Final: final, LeadingZero: s.zero, SmallDecimal: s.small}
-	x.End = end
-	if s.small {
-		x.Decimal = s.decimal
-	}
-	p := s.reduction
-	if q := s.state.exact; q != 0 {
-		x.Exact = p.spec.Exact.out[q]
-	}
-	if q := s.state.whole; q != 0 {
-		x.Whole = p.spec.Whole.output[q]
-	}
-	if s.previewActive {
-		x.Preview = s.preview.accept(end - x.Start)
-	}
+	x := s.wordProjection.result(s.reduction, s.run.span, end, final)
 	if visit(x) {
 		return true
 	}
@@ -271,4 +228,64 @@ func (s *wordPreview) accept(n int) bool {
 		return ratio >= 0.72
 	}
 	return s.counts>>16 != 0 && ratio >= 0.88
+}
+
+func (s *wordProjection) advance(p *WordReduction, c byte, n int, preview bool) {
+	if n == 0 {
+		s.state = p.first[c]
+		s.prefix = p.emptyPrefix
+		if p.spec.Decimal {
+			s.zero = c == '0'
+			s.small = c-'0' <= 9
+			s.decimal = uint16(c - '0')
+		}
+		// A known short suffix cannot reach the preview minimum.
+		// Earlier chunks cannot make this assumption.
+		s.previewActive = p.spec.URLPreview && preview
+		if s.previewActive {
+			s.preview = wordPreview{}
+		}
+	} else if s.state.exact|s.state.whole|s.state.prefix != 0 || s.small {
+		if q := s.state.exact; q != 0 {
+			d := p.spec.Exact
+			s.state.exact = d.next[int(q)*d.width+int(d.class[c])]
+		}
+		if q := s.state.whole; q != 0 {
+			s.state.whole = p.spec.Whole.next[q][c]
+		}
+		if q := s.state.prefix; q != 0 {
+			s.state.prefix = p.spec.Prefix.next[q][c]
+		}
+		if s.small {
+			if n < 3 && c-'0' <= 9 {
+				s.decimal = s.decimal*10 + uint16(c-'0')
+			} else {
+				s.small = false
+			}
+		}
+	}
+	if q := s.state.prefix; q != 0 {
+		s.prefix |= p.spec.Prefix.output[q]
+	}
+	if s.previewActive && n < wordPreviewLimit {
+		s.preview.step(p.first[c], n)
+	}
+}
+func (s *wordProjection) result(p *WordReduction, span WordSpan, end int, final bool) WordFacts {
+	x := WordFacts{WordSpan: span, Prefix: s.prefix, Final: final, LeadingZero: s.zero, SmallDecimal: s.small}
+	x.End = end
+	if s.small {
+		x.Decimal = s.decimal
+	}
+	if q := s.state.exact; q != 0 {
+		x.Exact = p.spec.Exact.out[q]
+	}
+	if q := s.state.whole; q != 0 {
+		x.Whole = p.spec.Whole.output[q]
+	}
+	if s.previewActive {
+		x.Preview = s.preview.accept(end - x.Start)
+	}
+
+	return x
 }

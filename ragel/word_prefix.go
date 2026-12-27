@@ -65,7 +65,7 @@ func (s *TextReader) FeedWordPrefixes(chunk []byte, final bool, forms *ASCIIClas
 	if s.trigrams == nil {
 		return false, s.Feed(chunk, final, nil)
 	}
-	if !s.run.bind(forms, s.RawBytes) {
+	if s.reduction.plan != nil || !s.run.bind(forms, s.RawBytes) {
 		return s.run.stopped, Invalid
 	}
 	status = s.Feed(chunk, final, s.run.observer(&s.done, visit))

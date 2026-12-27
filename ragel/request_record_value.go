@@ -48,11 +48,16 @@ func (v *RequestValue) Span(start, end int) (GrammarSpan, bool) {
 
 type requestValueState struct {
 	RequestValue
-	data        []byte
-	positions   []uint16
-	digit       byte
-	pending     int
-	omitOffsets bool // optional only for text consumers that defer no source lookups
+	data      []byte
+	positions []uint16
+	digit     byte
+	pending   int
+	transient bool
+	// A malformed escape can emit a pending pair and one current byte.
+	// This queue is drained after every transition, including EOF.
+	emitCount, escapedWidth uint8
+	emission                [3]byte
+	omitOffsets             bool // optional only for text consumers that defer no source lookups
 }
 
 func (s *requestValueState) begin(p *PercentPlan, base int, data []byte, positions []uint16) {
@@ -63,7 +68,7 @@ func (s *requestValueState) begin(p *PercentPlan, base int, data []byte, positio
 func (s *requestValueState) emit(c byte, at int, kind uint16) {
 	v := &s.view
 	n := len(v.data)
-	if n >= len(s.data) || !s.omitOffsets && (n >= len(s.positions) || at > int(requestOffset)) {
+	if !s.transient && (n >= len(s.data) || !s.omitOffsets && (n >= len(s.positions) || at > int(requestOffset))) {
 		s.Status |= Overflow
 		return
 	}
@@ -86,6 +91,22 @@ func (s *requestValueState) emit(c byte, at int, kind uint16) {
 		if c != '%' {
 			c = byte(v.plan.literal[c])
 		}
+	}
+	if s.transient {
+		if s.emitCount >= 3 {
+			s.Status |= Overflow
+			return
+		}
+		if kind == requestEscape {
+			s.escapedWidth |= 1 << s.emitCount
+		}
+		s.emission[s.emitCount] = c
+		s.emitCount++
+		v.mask[c>>6] |= 1 << (c & 63)
+		if v.words != nil {
+			v.words.Push(c)
+		}
+		return
 	}
 	if s.Equal < 0 {
 		switch {

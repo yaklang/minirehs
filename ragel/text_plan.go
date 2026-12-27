@@ -81,6 +81,7 @@ func CompileTextPlan(s TextSpec) (*TextPlan, error) {
 // and Mask are final only after a successful last Feed. Word callbacks
 // are provisional and receive offsets in the emitted view.
 type TextReader struct {
+	reduction textReduction
 	// Depth is signed. MinDepth exposes a premature close even if a
 	// later opening would make the final net balance appear valid.
 	Depth, MinDepth, MaxDepth, Opens int
@@ -133,7 +134,7 @@ func (p *TextPlan) StartPercent(w *WordPlan, wire *PercentPlan, dst []byte, orig
 // Buffers must be disjoint. A nil output disables folding. A short buffer
 // returns Overflow from Feed. Only committed fields may use WireForms.
 func (s *TextReader) ObserveSpelling(forms *ASCIIClassifier, folded []byte) error {
-	if s.wire.view.plan == nil || s.RawBytes != 0 || s.done || s.status != 0 || forms != nil && len(forms.next) < 2 {
+	if s.wire.transient && folded != nil || s.wire.view.plan == nil || s.RawBytes != 0 || s.done || s.status != 0 || forms != nil && len(forms.next) < 2 {
 		return errGrammarLifecycle
 	}
 	s.wireForms, s.wireForm, s.folded = forms, 1, folded
@@ -216,9 +217,26 @@ func (s *TextReader) step(c byte, visit func(WordSpan)) {
 			s.prevPair = e.row()
 		}
 		if !s.run.extend(w, e) {
+			if x := &s.reduction; x.plan != nil {
+				x.after = x.plan.spec.Separators[c]
+			}
 			s.run.delimit(s.Bytes, visit)
+			if x := &s.reduction; x.plan != nil {
+				x.before = x.after
+			}
 		} else {
 			s.run.advance(c)
+			if x := &s.reduction; x.plan != nil {
+				pos := s.Bytes - s.run.span.Start
+				if pos == 0 {
+					x.start = x.source
+				}
+				x.word.advance(x.plan, c, pos, true)
+			}
+		}
+		if x := &s.reduction; x.plan != nil {
+			x.source += 1 + int(x.extra)
+			x.extra = 0
 		}
 	}
 	s.Bytes++
@@ -230,6 +248,11 @@ func (s *TextReader) step(c byte, visit func(WordSpan)) {
 func (s *TextReader) Feed(chunk []byte, final bool, visit func(WordSpan)) GrammarStatus {
 	if s.plan == nil || s.done || s.status == Invalid {
 		return Invalid
+	}
+	if len(chunk) > int(^uint(0)>>1)-s.RawBytes {
+		s.status |= Overflow
+		s.done = true
+		return s.status
 	}
 	s.RawBytes += len(chunk)
 	if w := &s.wire; w.view.plan != nil {
@@ -258,6 +281,10 @@ func (s *TextReader) Feed(chunk []byte, final bool, visit func(WordSpan)) Gramma
 				continue
 			}
 			w.put(c)
+			if w.transient {
+				s.drainWordBytes(visit)
+				continue
+			}
 			// A malformed escape releases at most two pending bytes
 			// followed by the current byte. No emitted byte is replayed.
 			for s.Bytes < len(w.view.data) {
@@ -265,7 +292,12 @@ func (s *TextReader) Feed(chunk []byte, final bool, visit func(WordSpan)) Gramma
 			}
 		}
 		if final {
-			w.finish()
+			if w.transient {
+				w.flush(w.RawEnd - w.RawStart)
+				s.drainWordBytes(visit)
+			} else {
+				w.finish()
+			}
 			for s.Bytes < len(w.view.data) {
 				s.step(s.projectedByte(), visit)
 			}
@@ -292,6 +324,9 @@ func (s *TextReader) Feed(chunk []byte, final bool, visit func(WordSpan)) Gramma
 		return s.status
 	}
 	if s.trigrams != nil {
+		if s.reduction.plan != nil {
+			s.reduction.after = 0
+		}
 		s.run.commit(s.Bytes, visit)
 	}
 	if s.plan.forms != nil {
@@ -311,7 +346,7 @@ func (s *TextReader) Feed(chunk []byte, final bool, visit func(WordSpan)) Gramma
 
 // Projection is empty until commit. The result borrows the caller's dst.
 func (s *TextReader) Projection() PercentProjection {
-	if !s.done || s.status&Overflow != 0 {
+	if s.wire.transient || !s.done || s.status&Overflow != 0 {
 		return PercentProjection{}
 	}
 	return s.wire.view
