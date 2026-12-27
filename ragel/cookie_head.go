@@ -504,7 +504,7 @@ func (p *cookieHeadPlan) read(raw []byte, a int, out *CookiePair, e *CookieEvent
 		last := &p.out[trimmed&headRow]
 		e.FragmentWords = committed | last.fragment
 		e.FragmentFacts |= last.fragmentFacts
-		p.finishPrefix(e)
+		p.finishPrefix(e, prior, raw)
 	}
 	return
 }

@@ -21,12 +21,17 @@ type CookieSpan struct {
 	Forms      uint16
 }
 
-type cookieMark struct{ end, forms uint16 }
+// The last endpoint carries either the spelling classes or its paired start.
+type cookieMark struct{ end, value uint16 }
 
 // Capture only the DFA result and endpoint. The register previously
 // used for a prefix limit is now the residual classifier state. No byte
 // is retained or replayed when a later mark replaces the current one.
 func (op cookieTailOp) observe(x *CookieSpan, m *ASCIIClassifier, q cookieContinuation, offset int, b byte, space bool, prior *cookieMark) cookieContinuation {
+	if op.left || op.right {
+		op.markComparison(prior, x, offset)
+		return 0
+	}
 	if offset >= 65535 {
 		return 0
 	}
@@ -43,7 +48,7 @@ func (op cookieTailOp) observe(x *CookieSpan, m *ASCIIClassifier, q cookieContin
 	// A run of wire whitespace belongs to the span only if followed
 	// by another content byte. EOF never commits a speculative mark.
 	if !op.prior && !space && prior.end != 0 {
-		x.End, x.Forms = prior.end, prior.forms
+		x.End, x.Forms = prior.end, prior.value
 		*prior = cookieMark{}
 	}
 	if op.mark {
@@ -55,7 +60,7 @@ func (op cookieTailOp) observe(x *CookieSpan, m *ASCIIClassifier, q cookieContin
 		if op.prior {
 			*prior, mark = mark, *prior
 		}
-		x.End, x.Forms = mark.end, mark.forms
+		x.End, x.Forms = mark.end, mark.value
 	}
 	return q
 }

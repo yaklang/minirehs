@@ -217,7 +217,7 @@ func (r *CookieReader) next(chunk []byte, final, extra bool, out *CookieEvent, r
 		if b == ';' {
 			r.afterSeparator = true
 			if r.started {
-				r.complete(at, out)
+				r.complete(at, out, raw)
 				return used, true
 			}
 			continue
@@ -253,7 +253,7 @@ func (r *CookieReader) next(chunk []byte, final, extra bool, out *CookieEvent, r
 	if final {
 		r.done = true
 		if r.started {
-			r.complete(r.pos, out)
+			r.complete(r.pos, out, raw)
 			return used, true
 		}
 	}
@@ -408,7 +408,7 @@ func (s *cookieScan) value(g *CookieGrammar, b byte, i int, space bool) {
 	}
 }
 
-func (r *CookieReader) complete(end int, out *CookieEvent) {
+func (r *CookieReader) complete(end int, out *CookieEvent, raw []byte) {
 	s := &r.pair
 	g := r.grammar
 	e := &s.event
@@ -424,7 +424,7 @@ func (r *CookieReader) complete(end int, out *CookieEvent) {
 		}
 		if d := g.compact; d != nil {
 			e.FragmentFacts |= d.out[s.lastHead&headRow].fragmentFacts
-			d.finishPrefix(e)
+			d.finishPrefix(e, s.prior, raw)
 		}
 		if f := g.fragment; f != nil {
 			e.commitFragment(f, s.trimBounds)

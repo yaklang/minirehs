@@ -17,6 +17,7 @@ type CookieFragmentSuffix struct {
 }
 
 type cookieTail struct {
+	comparison  cookieComparison
 	next        [][256]uint16
 	output      []uint64
 	primary     uint16
@@ -29,6 +30,7 @@ type cookieTailOp struct {
 	max                         cookieContinuation
 	add, reset                  bool
 	capture, begin, mark, prior bool
+	left, right                 bool
 }
 
 // WithFragmentSuffixes replaces dead transitions of disjoint terminal
@@ -36,6 +38,10 @@ type cookieTailOp struct {
 // register and reuse the width register only once the primary form is
 // finished. No dispatch or extra per-byte observer runs on ordinary keys.
 func (g *CookieGrammar) WithFragmentSuffixes(specs ...CookieFragmentSuffix) (*CookieGrammar, error) {
+	return g.compileCookieSuffixes(specs, 0)
+}
+
+func (g *CookieGrammar) compileCookieSuffixes(specs []CookieFragmentSuffix, compareLimit int) (*CookieGrammar, error) {
 	if g == nil || g.compact == nil || g.compact.tail.primary == 0 || g.compact.tail.ops != nil || len(specs) == 0 {
 		return nil, errors.New("ragel: invalid Cookie suffix plan")
 	}
@@ -68,7 +74,7 @@ func (g *CookieGrammar) WithFragmentSuffixes(specs ...CookieFragmentSuffix) (*Co
 	d.next = append(make([][256]uint16, 0, size), d.next...)
 	d.output = append(make([]uint64, 0, size), d.output...)
 	d.ops = make([]cookieTailOp, 0, size-int(d.primary))
-	for _, s := range specs {
+	for index, s := range specs {
 		p := s.Plan
 		live, err := p.outputs()
 		if err != nil {
@@ -104,7 +110,11 @@ func (g *CookieGrammar) WithFragmentSuffixes(specs ...CookieFragmentSuffix) (*Co
 		if trigger&g.compact.prefixFacts == 0 {
 			return nil, errors.New("ragel: missing Cookie suffix prefix")
 		}
-		if err := d.attach(s, trigger>>h.factShift, shift-h.factShift); err != nil {
+		compare := compareLimit != 0 && index == len(specs)-1
+		if compare {
+			d.comparison = cookieComparison{unknown: 1 << shift, max: compareLimit}
+		}
+		if err := d.attach(s, trigger>>h.factShift, shift-h.factShift, compare); err != nil {
 			return nil, err
 		}
 		h.prefixFacts |= p.Prefixes << shift
@@ -113,7 +123,7 @@ func (g *CookieGrammar) WithFragmentSuffixes(specs ...CookieFragmentSuffix) (*Co
 	return &c, nil
 }
 
-func (d *cookieTail) attach(s CookieFragmentSuffix, trigger uint64, shift uint8) error {
+func (d *cookieTail) attach(s CookieFragmentSuffix, trigger uint64, shift uint8, compare bool) error {
 	m := s.Plan.Forms
 	offset := uint16(len(d.next) - 1)
 	for i := 1; i < len(m.next); i++ {
@@ -123,6 +133,9 @@ func (d *cookieTail) attach(s CookieFragmentSuffix, trigger uint64, shift uint8)
 				q = m.next[i][s.Opaque]
 			}
 			if q != 0 {
+				if compare && cookieSpace(byte(b)) && m.output[q]&6 != 0 {
+					return errors.New("ragel: Cookie comparison cannot mark pending whitespace")
+				}
 				if s.Span.Previous && cookieSpace(byte(b)) && m.output[q]&s.Span.Mark != 0 {
 					return errors.New("ragel: previous Cookie mark requires a non-space boundary")
 				}
@@ -131,6 +144,11 @@ func (d *cookieTail) attach(s CookieFragmentSuffix, trigger uint64, shift uint8)
 		}
 		o := m.output[i]
 		d.next = append(d.next, row)
+		if compare {
+			d.output = append(d.output, (o&1)<<shift)
+			d.ops = append(d.ops, cookieTailOp{capture: o&6 != 0, left: o&2 != 0, right: o&4 != 0})
+			continue
+		}
 		d.output = append(d.output, (o&^(s.Count|s.Reset|s.Span.Begin|s.Span.Mark))<<shift)
 		d.ops = append(d.ops, cookieTailOp{max: cookieContinuation(s.MaxBytes), add: o&s.Count != 0, reset: o&s.Reset != 0,
 			capture: s.Span.Forms != nil, begin: o&s.Span.Begin != 0, mark: o&s.Span.Mark != 0, prior: s.Span.Previous})

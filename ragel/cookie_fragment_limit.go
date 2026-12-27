@@ -100,7 +100,10 @@ func (w *cookiePrefixLimit) advance(e *CookieEvent, n cookieContinuation, b byte
 	return n
 }
 
-func (p *cookieHeadPlan) finishPrefix(e *CookieEvent) {
+func (p *cookieHeadPlan) finishPrefix(e *CookieEvent, left cookieMark, raw []byte) {
+	if c := p.tail.comparison; e.FragmentFacts&c.unknown != 0 {
+		c.finish(e, left, raw)
+	}
 	if x := e.FragmentSpan; x.Start != 0 && (e.FragmentFacts&p.tail.spanOutputs == 0 || x.End <= x.Start || int(x.End) > e.End-e.Start || e.End-e.Start > 65535) {
 		e.FragmentSpan = CookieSpan{}
 	}
