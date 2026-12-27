@@ -31,10 +31,10 @@ type CookieGrammar struct {
 // unambiguous only at the separator. Do not schedule a late decoder or
 // leak provisional key facts into a later fragment.
 func CompileCookieSchema(spec CookieSchema) (*CookieGrammar, error) {
-	return compileCookieSchema(spec, nil)
+	return compileCookieSchema(spec, nil, nil, 0)
 }
 
-func compileCookieSchema(spec CookieSchema, names *TextPlan) (*CookieGrammar, error) {
+func compileCookieSchema(spec CookieSchema, names *TextPlan, forms *ASCIIClassifier, first FactID) (*CookieGrammar, error) {
 	p, err := CompileCookiePlan(spec.Fields)
 	if err != nil {
 		return nil, err
@@ -54,7 +54,7 @@ func compileCookieSchema(spec CookieSchema, names *TextPlan) (*CookieGrammar, er
 		g.fragment = f
 	}
 	if g.fragment != nil || names != nil {
-		g.compact = compileCookieHead(p, g.fragment, spec.Fragment.Words, names)
+		g.compact = compileCookieHead(p, g.fragment, spec.Fragment.Words, names, forms, first)
 		if names != nil && g.compact == nil {
 			return nil, errors.New("ragel: Cookie head exceeds projection budget")
 		}
@@ -378,6 +378,9 @@ func (r *CookieReader) complete(end int, out *CookieEvent) {
 				e.OrphanHeader = p.output[s.headerEnd] != 0
 			}
 		}
+		if d := g.compact; d != nil {
+			e.FragmentFacts = d.out[s.lastHead&headRow].fragmentFacts
+		}
 		if f := g.fragment; f != nil {
 			e.commitFragment(f, s.trimBounds)
 		}
@@ -474,7 +477,7 @@ func (e *CookieEvent) commitFragment(f *GrammarPlan, bounds uint32) {
 	action := grammarEval{plan: f, field: FieldFacts{Role: role, Raw: ViewFacts{
 		Words: e.FragmentWords, Classes: f.lex.classify(e.FragmentWords), Boundaries: bounds | MorphBoundEOF}}}
 	action.commit()
-	e.FragmentFacts = action.field.Facts
+	e.FragmentFacts |= action.field.Facts
 }
 
 // extraEnd updates the complete-value DFA in the delimiter loop, saving
