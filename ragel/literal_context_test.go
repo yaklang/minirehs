@@ -63,3 +63,61 @@ func TestLiteralContext(t *testing.T) {
 		r.Close()
 	}
 }
+
+func TestLiteralContextPartialEvaluation(t *testing.T) {
+	class := func(i int, chars string) RelativeClass {
+		return RelativeClass{Offset: i, Mask: BuildByteSetMask(chars)}
+	}
+	p, err := CompileLiteralContext(LiteralContext{Triggers: []string{"abc", "abd", "afg", "ahl"}, FoldASCII: true,
+		Required: []RelativeClass{class(1, "bBfhH")},
+		Except:   [][]RelativeClass{{class(2, "Dd"), class(-1, "=")}, {class(2, "lL")}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct {
+		s          string
+		yes, fixed bool
+	}{{"abc", true, true}, {"abd", false, false}, {"afg", false, false}, {"ahl", false, true}} {
+		if v, ok := p.fixedContext(tt.s); v != tt.yes || ok != tt.fixed {
+			t.Errorf("fixed %q = %t, %t", tt.s, v, ok)
+		}
+	}
+	b := NewBuilder()
+	if err := b.ObserveContext(p, TrackMaskRaw); err != nil {
+		t.Fatal(err)
+	}
+	a, err := b.Compile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	for _, engine := range []*Program{a, a.PureGoView()} {
+		r, err := engine.NewRegionScanner()
+		if err != nil {
+			t.Fatal(err)
+		}
+		cases := []struct {
+			s  string
+			ok bool
+		}{{"AbC", true}, {"=AbD", false}, {"=AbD ABC", true}, {"abD", true}, {"aFg", false}, {"afg", true}, {"ahl", false}, {"%61bc", false}}
+		seen := 0
+		if err := r.Begin(0, StreamOptions{EnableInlineDecode: true}, RegionLimits{}, func(i int, v []byte, sc *Scratch) {
+			ok, known := sc.ProjectLiterals(TrackRaw, len(v)).Context(p)
+			if !known || ok != cases[i].ok || !sc.ZeroDecisionEffects() {
+				t.Errorf("case %d = %t known %t", i, ok, known)
+			}
+			seen++
+		}); err != nil {
+			t.Fatal(err)
+		}
+		for i, tt := range cases {
+			if _, err := r.Push(i, []byte(tt.s)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := r.Finish(); err != nil || seen != len(cases) {
+			t.Fatal(err, seen)
+		}
+		r.Close()
+	}
+}

@@ -112,6 +112,47 @@ func (p *ContextPlan) accepts(data []byte, start, end int) bool {
 	return live == 1
 }
 
+// fixedContext reduces the predicate against the literal itself. A bit in
+// must survives every spelling, a bit in may survives at least one possible
+// spelling. Context outside the literal is unknown, including at field edges.
+// An unconditional outcome needs no execution-time predicate or native stop.
+func (p *ContextPlan) fixedContext(lit string) (value, fixed bool) {
+	if p.fold {
+		for i := 0; i < len(lit); i++ {
+			if lit[i] >= 128 {
+				return false, false
+			}
+		}
+	}
+	must, may := p.states, p.states
+	for i := range p.steps {
+		step := &p.steps[i]
+		if uint(step.offset) >= uint(len(lit)) {
+			// No outside position may be assumed to satisfy a condition.
+			for _, bits := range step.clear {
+				must &^= bits
+			}
+			continue
+		}
+		c := lit[step.offset]
+		any, all := step.clear[c], step.clear[c]
+		if p.fold && (c|32) >= 'a' && (c|32) <= 'z' {
+			alt := step.clear[c^32]
+			all &= alt
+			any |= alt
+		}
+		must &^= any
+		may &^= all
+	}
+	if may&1 == 0 || must&^1 != 0 {
+		return false, true
+	}
+	if must&1 != 0 && may == 1 {
+		return true, true
+	}
+	return false, false
+}
+
 // ObserveContext attaches a passive result to shared literal matches.
 // Decoded and transfer streams may be incomplete at a literal callback.
 // Look-ahead on those streams therefore requires a different subscription.
@@ -137,6 +178,12 @@ func (b *Builder) ObserveContext(p *ContextPlan, tracks TrackMask) error {
 		e := b.Lit(trigger)
 		if p.fold {
 			e = b.LitI(trigger)
+		}
+		if value, fixed := p.fixedContext(trigger); fixed {
+			if value {
+				b.RuleFlag(flag, b.GuardTrack(tracks, e))
+			}
+			continue
 		}
 		b.RuleFlagIf(flag, b.GuardFlagClear(flag, b.GuardTrack(tracks, e)), p.accepts)
 	}
