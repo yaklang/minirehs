@@ -31,7 +31,11 @@ type PhraseRule struct {
 	Pattern         string
 	Next            string
 	Entered, Output uint64
-	Min, Max        int
+	// Require and Exclude inspect committed transitions before this rule.
+	// Reusing a lexical row after a qualified prefix therefore needs no
+	// second DFA and does not reclassify any part of the prefix.
+	Require, Exclude uint64
+	Min, Max         int
 }
 
 type PhrasePlan struct {
@@ -47,8 +51,8 @@ type phraseRow struct {
 	skip        bool
 }
 type phraseAction struct {
-	entered, output uint64
-	next, min, max  uint16
+	entered, output, require, exclude uint64
+	next, min, max                    uint16
 }
 
 func CompilePhrase(s PhraseSpec) (*PhrasePlan, error) {
@@ -63,12 +67,16 @@ func CompilePhrase(s PhraseSpec) (*PhrasePlan, error) {
 		}
 		p.separator[b] = true
 	}
+	var produced uint64
 	ids := make(map[string]uint16, len(p.rows))
 	for i, r := range s.States {
 		if _, ok := ids[r.Name]; ok || r.Name == "" || len(r.Rules) == 0 || len(r.Rules) > 64 {
 			return nil, errors.New("ragel: invalid phrase state")
 		}
 		ids[r.Name] = uint16(i)
+		for _, a := range r.Rules {
+			produced |= a.Entered
+		}
 	}
 	type tableKey [64]string
 	tables := make(map[tableKey]*ASCIIClassifier)
@@ -78,6 +86,9 @@ func CompilePhrase(s PhraseSpec) (*PhrasePlan, error) {
 		r.actions = make([]phraseAction, len(st.Rules))
 		var key tableKey
 		for j, v := range st.Rules {
+			if v.Require&v.Exclude != 0 || v.Require&^produced != 0 {
+				return nil, errors.New("ragel: unsatisfiable phrase reference")
+			}
 			to, ok := ids[v.Next]
 			if v.Next != "" && (!ok || len(s.Separators) == 0) || v.Next == "" && (v.Entered != 0 || v.Output == 0) || v.Pattern == "" {
 				return nil, errors.New("ragel: invalid phrase action or reference")
@@ -89,7 +100,7 @@ func CompilePhrase(s PhraseSpec) (*PhrasePlan, error) {
 			if v.Min < 0 || hi < 1 || hi > s.MaxBytes || v.Min > hi {
 				return nil, errors.New("ragel: invalid phrase width")
 			}
-			r.actions[j] = phraseAction{entered: v.Entered, output: v.Output, next: to, min: uint16(v.Min), max: uint16(hi)}
+			r.actions[j] = phraseAction{entered: v.Entered, output: v.Output, require: v.Require, exclude: v.Exclude, next: to, min: uint16(v.Min), max: uint16(hi)}
 			if v.Next != "" {
 				r.edges |= 1 << j
 			}
@@ -136,6 +147,10 @@ type phraseCursor struct {
 	tail, over       bool
 }
 
+func (a *phraseAction) enabled(s *phraseCursor) bool {
+	return s.width >= a.min && s.width <= a.max && s.entered&(a.require|a.exclude) == a.require
+}
+
 func (s *phraseCursor) advance(p *PhrasePlan, b byte) {
 	if s.n == p.limit {
 		s.over = true
@@ -156,7 +171,7 @@ func (s *phraseCursor) advance(p *PhrasePlan, b byte) {
 		if !s.tail && s.width > 0 {
 			for edges := row.forms.output[s.q] & row.edges; edges != 0; edges &= edges - 1 {
 				a := &row.actions[bits.TrailingZeros64(edges)]
-				if s.width < a.min || s.width > a.max {
+				if !a.enabled(s) {
 					continue
 				}
 				s.entered |= a.entered
@@ -182,7 +197,7 @@ func (s *phraseCursor) facts(p *PhrasePlan) PhraseFacts {
 	r := &p.rows[s.row]
 	for hits := r.forms.output[q] & r.ends; hits != 0; hits &= hits - 1 {
 		a := &r.actions[bits.TrailingZeros64(hits)]
-		if s.width >= a.min && s.width <= a.max {
+		if a.enabled(s) {
 			f.Output |= a.output
 		}
 	}

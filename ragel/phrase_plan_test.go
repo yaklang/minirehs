@@ -92,3 +92,46 @@ func TestPhraseRejectInvalid(t *testing.T) {
 		}
 	}
 }
+
+func TestPhraseQualifiedReferences(t *testing.T) {
+	// Same production, two meanings. A guard is tested on the state
+	// before an edge, never on bits added by that edge.
+	rules := []PhraseRule{
+		{Pattern: "album", Next: "shared", Exclude: 1, Entered: 1},
+		{Pattern: "page", Next: "shared", Require: 1, Exclude: 2, Entered: 2, Output: 4},
+		{Pattern: "page", Next: "shared", Exclude: 1, Entered: 4, Output: 8},
+		{Pattern: "oak", Require: 3, Output: 16},
+		{Pattern: "oak", Require: 4, Exclude: 1, Output: 32},
+	}
+	spec := PhraseSpec{Separators: " ", MaxBytes: 60, States: []PhraseState{
+		{Name: "begin", Rules: rules}, {Name: "shared", Rules: rules, SkipSeparators: true},
+	}}
+	p, err := CompilePhrase(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.rows[0].forms != p.rows[1].forms {
+		t.Fatal("guard duplicated the lexical table")
+	}
+	for _, tc := range []struct {
+		input        string
+		entered, out uint64
+	}{
+		{"album page oak", 3, 16}, {"page oak", 4, 32}, {"album page", 1, 4}, {"page", 0, 8},
+		{"album album page oak", 1, 0}, {"album page page oak", 3, 0}, {"oak", 0, 0},
+	} {
+		for i := 0; i <= len(tc.input); i++ {
+			r := p.Start()
+			r.Feed([]byte(tc.input[:i]), false)
+			if got := r.Feed([]byte(tc.input[i:]), true); got != (PhraseFacts{Entered: tc.entered, Output: tc.out}) {
+				t.Fatalf("%q split %d: %+v", tc.input, i, got)
+			}
+		}
+	}
+	for _, mask := range []uint64{1, 8} {
+		rules[0].Require = mask
+		if _, err := CompilePhrase(spec); err == nil {
+			t.Fatal("invalid guard compiled")
+		}
+	}
+}
