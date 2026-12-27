@@ -1,6 +1,7 @@
 package ragel
 
 type flowField struct {
+	rolls               [2]rollupState
 	id                  FlowIdentity
 	raw, decoded        flowFold
 	stream              GrammarStream
@@ -21,7 +22,7 @@ func (f *flowField) open(p *FlowPlan, part FlowPart, ordinal, parent, start int)
 	rec := &p.fields[part]
 	s := &f.stream
 	_ = s.Begin(rec.role, start)
-	f.raw.reset(rec)
+	f.raw.reset(rec, &f.rolls[0])
 	f.forkAt = -1
 	f.sharedLimit = s.plan.limits.DerivedBytes - s.stats.DerivedBytes
 	f.alias = s.field.Derived.View
@@ -32,7 +33,7 @@ func (f *flowField) open(p *FlowPlan, part FlowPart, ordinal, parent, start int)
 		// JSON has a distinct source alphabet and invalid-byte recovery.
 		f.alias = RawView
 		f.forkAt = 0
-		f.decoded.reset(rec)
+		f.decoded.reset(rec, &f.rolls[1])
 	}
 }
 
@@ -56,6 +57,14 @@ func (f *flowField) fork() {
 	s.field.Derived.View = f.alias
 	f.alias = RawView
 	f.decoded = f.raw
+	if roll := f.raw.roll; roll != nil {
+		f.decoded.roll = &f.rolls[1]
+		if roll.plan != nil {
+			f.rolls[1] = *roll
+		} else {
+			f.rolls[1].plan = nil
+		}
+	}
 }
 
 func (f *flowField) put(c byte, pos int) {

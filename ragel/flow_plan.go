@@ -52,6 +52,7 @@ type FlowBinding struct {
 	Role      Role
 	Forms     *ASCIIClassifier
 	WholeWord *WordPlan
+	Rollup    *RollupPlan
 }
 
 type FlowSchema struct {
@@ -62,9 +63,10 @@ type FlowSchema struct {
 }
 
 type flowRoute struct {
-	role  Role
-	forms *ASCIIClassifier
-	word  *WordPlan
+	rollup *RollupPlan
+	role   Role
+	forms  *ASCIIClassifier
+	word   *WordPlan
 }
 
 // FlowPlan is immutable. Dispatch does not search for a registration at
@@ -97,11 +99,11 @@ func CompileFlow(spec FlowSchema) (*FlowPlan, error) {
 	p.grammar = g
 	var seen [flowParts]bool
 	for _, b := range spec.Bindings {
-		if b.Part >= flowParts || seen[b.Part] || b.Forms != nil && len(b.Forms.next) < 2 || b.WholeWord != nil && len(b.WholeWord.out) == 0 {
+		if b.Rollup != nil && b.Rollup.limit == 0 || b.Part >= flowParts || seen[b.Part] || b.Forms != nil && len(b.Forms.next) < 2 || b.WholeWord != nil && len(b.WholeWord.out) == 0 {
 			return nil, errors.New("ragel: invalid flow binding")
 		}
 		seen[b.Part] = true
-		p.fields[b.Part] = flowRoute{role: b.Role, forms: b.Forms, word: b.WholeWord}
+		p.fields[b.Part] = flowRoute{role: b.Role, forms: b.Forms, word: b.WholeWord, rollup: b.Rollup}
 	}
 	return p, nil
 }
@@ -206,7 +208,26 @@ func (o FlowOutput) Word(view GrammarView) (FlowWord, bool) {
 	return FlowWord{Tags: f.run.span.Tags, Hits: f.run.span.Hits, Whole: true}, true
 }
 
+// Rollup returns a detached summary only if the route subscribed to it.
+// Incomplete summaries contain the observed width, with no partial counts.
+// A stopped derived lane has no committed statistics.
+func (o FlowOutput) Rollup(view GrammarView) (Rollup, bool) {
+	l := o.track(view)
+	if l == nil || l.roll == nil {
+		return Rollup{}, false
+	}
+	if l.roll.plan == nil {
+		width := o.field.stream.field.Raw.Bytes
+		if view != RawView {
+			width = o.field.stream.field.Derived.Bytes
+		}
+		return Rollup{Width: width}, true
+	}
+	return l.roll.finish(), true
+}
+
 type flowFold struct {
+	roll  *rollupState
 	word  *WordPlan
 	run   wordRun
 	whole bool
@@ -214,7 +235,12 @@ type flowFold struct {
 	state uint16
 }
 
-func (r *flowFold) reset(p *flowRoute) {
+func (r *flowFold) reset(p *flowRoute, roll *rollupState) {
+	r.roll = nil
+	if p.rollup != nil {
+		r.roll = roll
+		roll.reset(p.rollup)
+	}
 	r.word = p.word
 	r.run = wordRun{}
 	r.whole = p.word != nil
@@ -222,6 +248,9 @@ func (r *flowFold) reset(p *flowRoute) {
 	r.state = 1
 }
 func (r *flowFold) put(b byte) {
+	if r.roll != nil && r.roll.plan != nil {
+		r.roll.put(b)
+	}
 	if r.whole {
 		r.whole = r.run.extend(r.word, r.word.alphabet[b])
 	}
