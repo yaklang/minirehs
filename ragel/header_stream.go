@@ -60,10 +60,10 @@ func (r *HeaderReader) Status() GrammarStatus {
 // A final unterminated line is observable as Partial. A final block
 // without a blank line remains Partial even with a complete last field.
 func (r *HeaderReader) Next(chunk []byte, final bool, out *HeaderEvent) (used int, ok bool, err error) {
-	return r.next(chunk, final, out, nil)
+	return r.next(chunk, final, out, nil, httpFeedBinding{})
 }
 
-func (r *HeaderReader) next(chunk []byte, final bool, out *HeaderEvent, http *HTTPHeaderReader) (used int, ok bool, err error) {
+func (r *HeaderReader) next(chunk []byte, final bool, out *HeaderEvent, http *HTTPHeaderReader, feed httpFeedBinding) (used int, ok bool, err error) {
 	if r.plan == nil || r.done || out == nil {
 		return 0, false, errGrammarLifecycle
 	}
@@ -80,28 +80,29 @@ func (r *HeaderReader) next(chunk []byte, final bool, out *HeaderEvent, http *HT
 		}
 		if b == '\n' {
 			e.Terminated = true
-			break
-		}
-		if b != '\r' {
-			e.End = r.pos
-		}
-		if http != nil {
-			if e.Delimiter < 0 {
-				r.field.put(r.plan, pos, b, cookieSpace(b))
-				if e.Delimiter >= 0 && http.plan.actions[e.ID].kind != HTTPPlain {
-					http.value.begin(http.plan, e.ID, r.pos, http.limit, &http.control)
-				}
-				continue
+		} else {
+			if b != '\r' {
+				e.End = r.pos
 			}
-			if http.control.Kind != HTTPPlain {
+			if http != nil && e.Delimiter >= 0 && http.control.Kind != HTTPPlain {
 				e.HasNUL = e.HasNUL || b == 0
 				e.ValueTags |= uint16(r.plan.value[b]) & e.ValueMask
 				http.value.put(&http.control, b, pos)
-				continue
+			} else {
+				r.field.put(r.plan, pos, b, cookieSpace(b))
+				if http != nil && e.Delimiter == pos && http.plan.actions[e.ID].kind != HTTPPlain {
+					http.value.begin(http.plan, e.ID, r.pos, http.limit, &http.control)
+				}
 			}
 		}
-		r.field.put(r.plan, pos, b, cookieSpace(b))
-
+		// One delivery point for names, dispatched values and line ends.
+		// The first colon has already committed the name's identity.
+		if feed.sink != nil {
+			feed.sink.headerByte(pos, b, feed.event)
+		}
+		if e.Terminated {
+			break
+		}
 	}
 	if !e.Terminated {
 		if !final {
@@ -171,10 +172,14 @@ func (r *HTTPHeaderReader) Status() GrammarStatus { return r.line.Status() }
 func (r *HTTPHeaderReader) Done() bool            { return r.line.done }
 
 func (r *HTTPHeaderReader) Next(chunk []byte, final bool, out *HeaderEvent, control *HTTPControl) (used int, ok bool, err error) {
+	return r.next(chunk, final, out, control, httpFeedBinding{})
+}
+
+func (r *HTTPHeaderReader) next(chunk []byte, final bool, out *HeaderEvent, control *HTTPControl, feed httpFeedBinding) (used int, ok bool, err error) {
 	if control == nil {
 		return 0, false, errGrammarLifecycle
 	}
-	used, ok, err = r.line.next(chunk, final, out, r)
+	used, ok, err = r.line.next(chunk, final, out, r, feed)
 	if ok {
 		*control, r.control = r.control, HTTPControl{}
 	}

@@ -133,18 +133,21 @@ func (r *StartReader) Status() GrammarStatus {
 // Next consumes through the first LF. A CR run is held as a length until
 // the next octet distinguishes embedded data from a line terminator.
 func (r *StartReader) Next(b []byte, final bool, out *StartLine) (used int, ok bool, err error) {
-	return r.next(b, final, out, nil)
+	return r.next(b, final, out, nil, nil)
 }
 
-func (r *StartReader) next(b []byte, final bool, out *StartLine, raw *httpAtoms) (used int, ok bool, err error) {
+func (r *StartReader) next(b []byte, final bool, out *StartLine, raw *httpAtoms, feed httpFeed) (used int, ok bool, err error) {
 	if r.plan == nil || out == nil || r.done {
 		return 0, false, errGrammarLifecycle
 	}
 	if len(b) > startUnset-r.event.Start-r.n-r.cr {
 		return 0, false, errGrammarOffset
 	}
+	// Deferred CRs have already crossed the wire cursor. Their later
+	// syntactic reduction must not emit them again.
+	base := r.event.Start + r.n + r.cr
 	for used < len(b) {
-		if raw == nil && r.cr == 0 && len(b)-used >= 8 && r.canSkip() {
+		if raw == nil && feed == nil && r.cr == 0 && len(b)-used >= 8 && r.canSkip() {
 			// Once URI shape and literal projections are settled, word-at-a-time
 			// scanning still observes both separators, CR and LF.
 			x := binary.LittleEndian.Uint64(b[used:])
@@ -156,6 +159,9 @@ func (r *StartReader) next(b []byte, final bool, out *StartLine, raw *httpAtoms)
 			}
 		}
 		c := b[used]
+		if feed != nil {
+			feed.startByte(base+used, c)
+		}
 		if raw != nil {
 			raw.put(c)
 		}

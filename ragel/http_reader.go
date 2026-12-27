@@ -76,6 +76,7 @@ const (
 // undecidable boundary is never used to start a guessed second message.
 // In that case only an explicit final terminates the remaining raw view.
 type HTTPReader struct {
+	feed                                        httpFeedBinding
 	plan                                        *HTTPPlan
 	options                                     HTTPReadOptions
 	head                                        HTTPHead
@@ -204,7 +205,7 @@ func (r *HTTPReader) Next(src []byte, final bool, out *HTTPEvent) (used int, ok 
 	*out = HTTPEvent{}
 	switch r.step {
 	case httpStart:
-		used, ok, err = r.start.next(src, final, &out.Start, &r.syntax)
+		used, ok, err = r.start.next(src, final, &out.Start, &r.syntax, r.feed.sink)
 		r.pos += used
 		if ok {
 			e := &out.Start
@@ -221,7 +222,7 @@ func (r *HTTPReader) Next(src []byte, final bool, out *HTTPEvent) (used int, ok 
 		}
 	case httpHeaders:
 		base := r.pos
-		used, ok, err = r.fields.Next(src, final, &out.Header, &out.Control)
+		used, ok, err = r.fields.next(src, final, &out.Header, &out.Control, r.feed)
 		r.pos += used
 		if ok {
 			e := &out.Header
