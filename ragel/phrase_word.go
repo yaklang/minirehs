@@ -10,6 +10,8 @@ import "errors"
 // through to a whole-tail regex.
 type PhraseWords struct {
 	Quotes, EmbeddedAfter, Reject string
+	// RejectQuoted excludes characters even inside an outer or embedded quote.
+	RejectQuoted string
 	// Max bounds the number of word rows in the current production.
 	// It is a grammatical arity constraint, not a storage budget.
 	Max int
@@ -25,8 +27,9 @@ const (
 )
 
 type phraseWords struct {
-	kind [256]uint8
-	max  uint16
+	kind   [256]uint8
+	inside [256]bool
+	max    uint16
 }
 
 const (
@@ -52,6 +55,13 @@ func compilePhraseWords(s PhraseWords, sep *[256]bool) (*phraseWords, error) {
 			m.kind[b] |= set.flag
 		}
 	}
+	for i := 0; i < len(s.RejectQuoted); i++ {
+		b := s.RejectQuoted[i]
+		if b >= 128 || m.kind[b]&pwQuote != 0 {
+			return nil, errors.New("ragel: invalid quoted punctuation")
+		}
+		m.inside[b] = true
+	}
 	return m, nil
 }
 
@@ -65,6 +75,10 @@ type phraseWord struct {
 func (s *phraseCursor) advanceWord(row *phraseRow, b byte, sep bool) {
 	w := &s.word
 	if w.quote != 0 {
+		if row.words.inside[b] {
+			s.q = 0
+			return
+		}
 		if b == w.quote {
 			w.quote, w.closed = 0, true
 			if w.quoting != WordBare {
@@ -72,8 +86,13 @@ func (s *phraseCursor) advanceWord(row *phraseRow, b byte, sep bool) {
 			}
 		}
 	} else {
+		edges := row.edges
+		if row.boundaries != nil && b < 128 && row.boundaries[b] != 0 {
+			edges = row.boundaries[b]
+			sep = true
+		}
 		if sep {
-			if s.width == 0 || !s.cross(row, b, row.edges) {
+			if s.width == 0 || !s.cross(row, b, edges) {
 				s.q = 0
 			}
 			return
@@ -104,6 +123,10 @@ func (s *phraseCursor) advanceWord(row *phraseRow, b byte, sep bool) {
 			}
 			w.quote = b
 		}
+	}
+	if row.reference != noPhraseReference && !s.register.put(row.reference, s.width, b) {
+		s.q = 0
+		return
 	}
 	w.prev = b
 	s.putLexical(row, b)
