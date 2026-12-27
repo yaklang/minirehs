@@ -107,6 +107,9 @@ func (p *cookieHeadPlan) finishPrefix(e *CookieEvent, left *cookieCheckpoint, ra
 	if x := e.FragmentSpan; x.Start != 0 && (e.FragmentFacts&p.tail.spanOutputs == 0 || x.End <= x.Start || int(x.End) > e.End-e.Start || e.End-e.Start > 65535) {
 		e.FragmentSpan = CookieSpan{}
 	}
+	if p.phrase != nil {
+		left.phrases.finish(p.phrase, e)
+	}
 	if e.PrefixExcluded && e.FragmentFacts&p.exclude.trigger == 0 {
 		e.PrefixExcluded = false
 	}

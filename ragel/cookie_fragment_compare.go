@@ -72,6 +72,7 @@ func (g *CookieGrammar) WithStreamingFragmentComparison(c CookieFragmentComparis
 const cookieReferenceLimit = 256
 
 type cookieCheckpoint struct {
+	phrases   cookiePhrases
 	mark      cookieMark
 	reference [cookieReferenceLimit]byte
 	used      uint16
@@ -85,6 +86,9 @@ func (v *cookieCheckpoint) release() {
 	}
 	v.mismatch = false
 	v.mark = cookieMark{}
+	if v.phrases.whole.n != 0 {
+		v.phrases = cookiePhrases{}
+	}
 }
 
 // Marks are validated separately. A malformed capture stays unknown

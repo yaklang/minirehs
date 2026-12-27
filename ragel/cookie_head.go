@@ -9,6 +9,7 @@ import (
 // together. The low bits select a row in the compact alphabet. The high
 // bits request only the actions produced by this edge.
 type cookieHeadPlan struct {
+	phrase                 *PhrasePlan
 	names                  bool
 	symbol                 [256]uint64
 	shift                  uint8
@@ -396,7 +397,11 @@ func (p *cookieHeadPlan) advanceTail(e *CookieEvent, seen *uint64, tail cookieCo
 			}
 			count = 0
 		} else if op.capture {
+			end := e.FragmentSpan.End
 			count = op.observe(&e.FragmentSpan, p.tail.span, count, at-e.Start, b, space, &prior.mark)
+			if p.phrase != nil && !e.First {
+				prior.phrases.inner(p.phrase, b, at-e.Start, e.FragmentSpan, end, op.mark)
+			}
 		} else {
 			if op.reset {
 				count = 0
@@ -458,6 +463,9 @@ func (p *cookieHeadPlan) read(raw []byte, a int, out *CookiePair, e *CookieEvent
 			break
 		}
 		state = p.step(state, sym)
+		if p.phrase != nil && !out.First {
+			prior.phrases.outer(p.phrase, b, state&headSpace != 0)
+		}
 		if p.nameSide != nil && form != 0 {
 			form = p.nameSide.next[form][b]
 		}

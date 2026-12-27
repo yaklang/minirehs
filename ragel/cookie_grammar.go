@@ -67,6 +67,9 @@ func compileCookieSchema(spec CookieSchema, names *TextPlan, projection cookieFr
 // offsets are relative to the field, irrespective of chunk boundaries.
 // ExtraKnown distinguishes a zero classification from an inactive path.
 type CookieEvent struct {
+	// FragmentPhrase and SpanPhrase are scoped separately. Only an
+	// opted-in, later, unassigned fragment may publish these outputs.
+	FragmentPhrase, SpanPhrase PhraseFacts
 	// ValueID is the exact dictionary result. ValueIndexed distinguishes a
 	// miss from an inactive or structurally inapplicable name/value pair.
 	ValueID      uint16
@@ -282,6 +285,9 @@ func (s *cookieScan) name(g *CookieGrammar, b byte, at int, space bool, proof *c
 	s.hash = (s.hash ^ uint32(b)) * 16777619
 	if d := g.compact; d != nil {
 		s.head = d.step(s.head, d.symbol[b])
+		if d.phrase != nil && !s.event.First {
+			proof.phrases.outer(d.phrase, b, space)
+		}
 		// The same register is reinitialized at '=' for the value.
 		if d.nameSide != nil && s.formState != 0 {
 			s.formState = d.nameSide.next[s.formState][b]
