@@ -47,6 +47,10 @@ func TestChainPositions(t *testing.T) {
 				t.Fatal(err)
 			}
 			pos, ok := sc.TrackChainPositions(TrackRaw)
+			actions := sc.Actions()
+			if facts, valid := actions.ChainPositions(TrackRaw); valid != ok || facts != pos {
+				t.Fatal("position fact drift")
+			}
 			if !ok {
 				t.Fatal("missing raw track")
 			}
@@ -85,6 +89,10 @@ func TestChainPositions(t *testing.T) {
 				t.Fatal(pos)
 			}
 			n, ok := sc.TrackChainPositions(TrackDecoded)
+			actions := sc.Actions()
+			if facts, valid := actions.ChainPositions(TrackDecoded); valid != ok || facts != n {
+				t.Fatal("position fact drift")
+			}
 			if !ok || n.Count != 2 || n.FirstFrom != 0 || n.FirstTo != 2 || n.LastFrom != 3 || n.LastTo != 4 || n.DistanceSum != 2 {
 				t.Fatal("decoded", n)
 			}
@@ -125,6 +133,10 @@ func TestChainPositionTracksAndReuse(t *testing.T) {
 			t.Fatal(err)
 		}
 		pos, ok := sc.TrackChainPositions(TrackBase64)
+		actions := sc.Actions()
+		if facts, valid := actions.ChainPositions(TrackBase64); valid != ok || facts != pos {
+			t.Fatal("position fact drift")
+		}
 		if !ok || pos.Count != 2 || pos.FirstFrom != 2 || pos.FirstTo != 4 || pos.LastTo != int32(len(b)) ||
 			pos.DistanceSum != uint64(len(b)-4) || !bytes.Equal(sc.B64Bytes(), b) {
 			t.Fatalf("base64 %v %+v bytes=%q", ok, pos, sc.B64Bytes())
