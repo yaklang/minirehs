@@ -522,6 +522,10 @@ func (s *RegionScanner) abort() {
 		s.outputs.commit = nil
 		s.outputs.all = false
 		s.outputs.short = shortDelivery{}
+		if s.outputs.edges.plan != nil {
+			clear(s.outputs.committed[:])
+			s.outputs.edges = edgeDelivery{}
+		}
 		s.outputs.next = outputBinding{}
 	}
 	s.opts = StreamOptions{}

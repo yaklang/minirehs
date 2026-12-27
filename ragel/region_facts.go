@@ -141,3 +141,12 @@ func (o RegionOutput) Window() (SyntaxWindow, bool) {
 	}
 	return o.lane.Stats.SyntaxWindow, true
 }
+
+// Statistics borrows the complete field's numeric counters. Reading
+// into caller storage never grants access to bytes or to live state.
+func (o RegionOutput) Statistics() Observation[StreamStats] {
+	if o.lane == nil || o.lane.Stats.ZeroSignalCertified || o.lane.Stats.BytesTotal != o.width {
+		return Observation[StreamStats]{}
+	}
+	return Observation[StreamStats]{&o.lane.Stats}
+}
