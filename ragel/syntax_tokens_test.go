@@ -235,6 +235,24 @@ func checkTokenParity(t testing.TB, p *Program, b []byte, cfg SyntaxOptions, cut
 		if !reflect.DeepEqual(st.Reduction(), sc.TrackReduction(TrackRaw)) || !reflect.DeepEqual(st.FieldReduction(), sc.FieldReduction()) || !reflect.DeepEqual(&raw, sc.TrackSyntax(TrackRaw)) || !reflect.DeepEqual(view, sc.FieldSyntax()) {
 			t.Fatalf("raw or field divergence, size %d split %d options %+v", len(b), cut, cfg)
 		}
+		a := sc.Actions()
+		var rs TokenRegisters
+		var qs SyntaxSummary
+		for _, k := range []TrackKind{TrackRaw, TrackDecoded, TrackBase64} {
+			got := a.Reduction(k)
+			if a.Available(k) && (!reflect.DeepEqual(got.Registers.Read(&rs), sc.TrackReduction(k)) || !reflect.DeepEqual(got.Summary.Read(&qs), sc.TrackSyntax(k))) {
+				t.Fatalf("committed reduction mismatch for %v", k)
+			}
+			if got.Coverage().Mapped {
+				t.Fatal("physical track borrowed field mapping")
+			}
+		}
+		r := a.FieldReduction()
+		f := r.Coverage()
+		lo, hi, mapped := view.RawRange(0, view.Summary.Processed)
+		if !reflect.DeepEqual(r.Summary.Read(&qs), view.Summary) || !reflect.DeepEqual(r.Registers.Read(&rs), st.FieldReduction()) || f.Encoding != view.Encoding || f.Runs != view.EditRuns() || f.ErrorAt != view.ErrorAt || f.Limited != view.MapLimited || f.Changes != view.Changes || f.From != lo || f.To != hi || f.Mapped != mapped {
+			t.Fatal("field observations or mapping differ")
+		}
 		for _, tr := range []TrackKind{TrackDecoded, TrackBase64} {
 			v := sc.TrackSyntax(tr)
 			got := sc.TrackReduction(tr)
