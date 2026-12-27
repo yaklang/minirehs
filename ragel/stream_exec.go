@@ -2051,6 +2051,9 @@ func (p *Program) stepTrackByteSlow(
 }
 
 func (p *Program) finalizeTrackEOF(sc *Scratch, tr *trackRuntime, trackKind TrackKind, raw, trackBuf []byte) {
+	if jobs := p.windows[trackKind]; len(jobs) != 0 {
+		commitTrackWindows(jobs, tr, &sc.Stats, trackKind, trackBuf)
+	}
 	if trackKind == TrackRaw && tr.lexer.limit != 0 {
 		if tr.fieldLex.only != 0 && tr.fieldLex.state != fieldPrefix {
 			// finishField needs the raw length for errors at EOF. Its

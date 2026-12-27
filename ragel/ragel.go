@@ -134,6 +134,7 @@ type Builder struct {
 	following       []followingBinding
 	anchors         []anchorBinding
 	classifiers     []trackBinding
+	windows         []windowBinding
 	trackStarts     [3]uint64
 	passiveUsed     [FlagWords]uint8
 	lexical         []lexicalBinding

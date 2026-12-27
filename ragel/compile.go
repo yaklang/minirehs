@@ -63,6 +63,7 @@ type Program struct {
 	following     []followingBinding
 	anchors       []anchorBinding
 	classifiers   []trackBinding
+	windows       [3][]windowBinding
 	trackStarts   [3]uint64
 	lexical       []lexicalBinding
 	bounds        []*LiteralBoundsPlan
