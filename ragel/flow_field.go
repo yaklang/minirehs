@@ -3,6 +3,7 @@ package ragel
 type flowField struct {
 	cookie              *CookieEvent
 	rolls               [2]rollupState
+	distributions       [2]DistributionReader
 	id                  FlowIdentity
 	raw, decoded        flowFold
 	stream              GrammarStream
@@ -24,7 +25,7 @@ func (f *flowField) open(p *FlowPlan, part FlowPart, ordinal, parent, start int)
 	rec := &p.fields[part]
 	s := &f.stream
 	_ = s.Begin(rec.role, start)
-	f.raw.reset(rec, &f.rolls[0])
+	f.raw.reset(rec, &f.rolls[0], &f.distributions[0])
 	f.forkAt = -1
 	f.sharedLimit = s.plan.limits.DerivedBytes - s.stats.DerivedBytes
 	f.alias = s.field.Derived.View
@@ -35,7 +36,7 @@ func (f *flowField) open(p *FlowPlan, part FlowPart, ordinal, parent, start int)
 		// JSON has a distinct source alphabet and invalid-byte recovery.
 		f.alias = RawView
 		f.forkAt = 0
-		f.decoded.reset(rec, &f.rolls[1])
+		f.decoded.reset(rec, &f.rolls[1], &f.distributions[1])
 	}
 }
 
@@ -59,6 +60,10 @@ func (f *flowField) fork() {
 	s.field.Derived.View = f.alias
 	f.alias = RawView
 	f.decoded = f.raw
+	if d := f.raw.dist; d != nil {
+		f.distributions[1] = *d
+		f.decoded.dist = &f.distributions[1]
+	}
 	if roll := f.raw.roll; roll != nil {
 		f.decoded.roll = &f.rolls[1]
 		if roll.plan != nil {

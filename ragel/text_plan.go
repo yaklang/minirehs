@@ -88,6 +88,7 @@ type TextReader struct {
 	Pairs                            byte
 	prevPair                         uint16
 	plan                             *TextPlan
+	column                           *ColumnReader
 	trigrams                         *WordPlan
 	run                              prefixWordRun
 	match                            wordState
@@ -176,6 +177,9 @@ func (s *TextReader) projectedByte() byte {
 }
 
 func (s *TextReader) step(c byte, visit func(WordSpan)) {
+	if x := s.column; x != nil && x.forked {
+		x.pushView(c, s.Bytes)
+	}
 	p := s.plan
 	if s.form != 0 && p.forms != nil {
 		s.form = p.forms.next[s.form][c]
@@ -230,6 +234,9 @@ func (s *TextReader) Feed(chunk []byte, final bool, visit func(WordSpan)) Gramma
 	s.RawBytes += len(chunk)
 	if w := &s.wire; w.view.plan != nil {
 		for _, c := range chunk {
+			if x := s.column; x != nil {
+				x.pushSource(c)
+			}
 			if s.wireForm != 0 && s.wireForms != nil {
 				s.wireForm = s.wireForms.next[s.wireForm][c]
 			}
@@ -270,6 +277,9 @@ func (s *TextReader) Feed(chunk []byte, final bool, visit func(WordSpan)) Gramma
 		}
 	} else {
 		for _, c := range chunk {
+			if x := s.column; x != nil {
+				x.raw.put(c)
+			}
 			s.Mask[c>>6] |= 1 << (c & 63)
 			s.step(c, visit)
 		}

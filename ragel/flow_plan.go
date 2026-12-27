@@ -53,6 +53,9 @@ type FlowBinding struct {
 	Forms     *ASCIIClassifier
 	WholeWord *WordPlan
 	Rollup    *RollupPlan
+	// Distribution supersedes Rollup on wider columns. Declaring both
+	// would compute overlapping statistics for the same view.
+	Distribution *DistributionPlan
 }
 
 type FlowSchema struct {
@@ -64,10 +67,11 @@ type FlowSchema struct {
 }
 
 type flowRoute struct {
-	rollup *RollupPlan
-	role   Role
-	forms  *ASCIIClassifier
-	word   *WordPlan
+	rollup       *RollupPlan
+	distribution *DistributionPlan
+	role         Role
+	forms        *ASCIIClassifier
+	word         *WordPlan
 }
 
 // FlowPlan is immutable. Dispatch does not search for a registration at
@@ -104,11 +108,11 @@ func CompileFlow(spec FlowSchema) (*FlowPlan, error) {
 	p.grammar = g
 	var seen [flowParts]bool
 	for _, b := range spec.Bindings {
-		if b.Rollup != nil && b.Rollup.limit == 0 || b.Part >= flowParts || seen[b.Part] || b.Forms != nil && len(b.Forms.next) < 2 || b.WholeWord != nil && len(b.WholeWord.out) == 0 {
+		if b.Distribution != nil && (b.Rollup != nil || b.Distribution.limit == 0) || b.Rollup != nil && b.Rollup.limit == 0 || b.Part >= flowParts || seen[b.Part] || b.Forms != nil && len(b.Forms.next) < 2 || b.WholeWord != nil && len(b.WholeWord.out) == 0 {
 			return nil, errors.New("ragel: invalid flow binding")
 		}
 		seen[b.Part] = true
-		p.fields[b.Part] = flowRoute{role: b.Role, forms: b.Forms, word: b.WholeWord, rollup: b.Rollup}
+		p.fields[b.Part] = flowRoute{role: b.Role, forms: b.Forms, word: b.WholeWord, rollup: b.Rollup, distribution: b.Distribution}
 	}
 	return p, nil
 }
@@ -233,6 +237,7 @@ func (o FlowOutput) Rollup(view GrammarView) (Rollup, bool) {
 
 type flowFold struct {
 	roll  *rollupState
+	dist  *DistributionReader
 	word  *WordPlan
 	run   wordRun
 	whole bool
@@ -240,7 +245,12 @@ type flowFold struct {
 	state uint16
 }
 
-func (r *flowFold) reset(p *flowRoute, roll *rollupState) {
+func (r *flowFold) reset(p *flowRoute, roll *rollupState, dist *DistributionReader) {
+	r.dist = nil
+	if p.distribution != nil {
+		r.dist = dist
+		dist.Reset(p.distribution)
+	}
 	r.roll = nil
 	if p.rollup != nil {
 		r.roll = roll
@@ -258,6 +268,9 @@ func (r *flowFold) resetProjection(p *flowRoute) {
 func (r *flowFold) put(b byte) {
 	if r.roll != nil && r.roll.plan != nil {
 		r.roll.put(b)
+	}
+	if r.dist != nil {
+		r.dist.Put(b)
 	}
 	if r.whole {
 		r.whole = r.run.extend(r.word, r.word.alphabet[b])
