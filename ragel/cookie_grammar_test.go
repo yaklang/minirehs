@@ -332,3 +332,76 @@ func TestCookieHeadComposition(t *testing.T) {
 	data := []byte("first; " + s.Fields.OrphanHeaders[2] + ": value;Key=x;Key=y")
 	checkCookieEquivalence(t, g, data, [][]byte{data[:10], data[10:114], data[114:]})
 }
+
+func TestCookieNameProjection(t *testing.T) {
+	spec := cookieTestSchema(t)
+	spec.ExtraForms = nil
+	spec.Fragment = Schema{Words: []Word{{ID: 1, Text: "frag", Match: WordPrefix, Class: 1}, {ID: 2, Text: "end", Match: WordSuffix, Class: 2}},
+		Grammar: Grammar{Rules: []Production{When(1, HasClass(1)), When(2, HasClass(2))}}}
+	forms, err := CompileASCIIClassifier([]string{"(?i:one|word|twins)", "w.*", "two", "x*"}, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys, err := CompileTextPlan(TextSpec{Forms: forms, Words: []Word{
+		{ID: 1, Match: WordPrefix, Text: "w", Class: 1},
+		{ID: 2, Match: WordExact, Text: "Word", Class: 2},
+		{ID: 3, Match: WordContains, Text: "Or", Class: 4, FoldASCII: true},
+		{ID: 4, Match: WordSuffix, Text: "rd", Class: 8},
+		{ID: 5, Match: WordContains, Text: strings.Repeat("a", 53), Class: 16},
+		{ID: 6, Match: WordContains, Text: "OrD", Class: 32},
+		{ID: 7, Match: WordSuffix, Text: "tail", Class: 64},
+		{ID: 64, Match: WordExact, Text: "twins", Class: 128},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, frag := range []bool{true, false} {
+		if !frag {
+			spec.Fragment = Schema{}
+		}
+		g, err := CompileCookieNames(spec, keys)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fallback, err := CompileCookieSchema(spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fallback.compact = nil
+		for _, v := range []string{
+			"one=1;Word=2;Word=3;two=3;frAg;word=4; wOrD=5;frag end ; Field: a;twins=v",
+			"Word =1;=empty;w=;ord=4;wOrd;cat=2; word=x;=;a\x00word=y;ord\xff=x;ordtail=1",
+			strings.Repeat("a", 54) + "tail=ok;Word;two;Field  : test;Order=1; orphan; end",
+		} {
+			raw := []byte(v)
+			var names CookieNames
+			batch := g.Read(raw)
+			old := cookieParts(t, fallback, raw, [][]byte{raw})
+			want := append([]CookieEvent(nil), old...)
+			for i, e := range old {
+				if e.Equal >= 0 {
+					_, cl, fs := keys.ClassifyString(v[e.Start:e.Equal])
+					want[i].NameKnown = true
+					want[i].NameClasses = cl
+					want[i].NameForms = fs
+				}
+				var ev CookieEvent
+				if !batch.Next(&ev, &names, false) || ev != want[i] {
+					t.Fatalf("pair %d in %q: got %+v, want %+v", i, v, ev, want[i])
+				}
+			}
+			if batch.Next(&CookieEvent{}, &names, false) {
+				t.Fatal("unexpected trailing event")
+			}
+			for cut := 0; cut <= len(raw); cut++ {
+				got := cookieParts(t, g, raw, [][]byte{raw[:cut], nil, raw[cut:]})
+				if !reflect.DeepEqual(got, want) {
+					t.Fatalf("name commit at cut %d of %q", cut, v)
+				}
+			}
+		}
+	}
+	if _, err := CompileCookieNames(spec, nil); err == nil {
+		t.Fatal("missing key declaration")
+	}
+}

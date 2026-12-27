@@ -31,6 +31,10 @@ type CookieGrammar struct {
 // unambiguous only at the separator. Do not schedule a late decoder or
 // leak provisional key facts into a later fragment.
 func CompileCookieSchema(spec CookieSchema) (*CookieGrammar, error) {
+	return compileCookieSchema(spec, nil)
+}
+
+func compileCookieSchema(spec CookieSchema, names *TextPlan) (*CookieGrammar, error) {
 	p, err := CompileCookiePlan(spec.Fields)
 	if err != nil {
 		return nil, err
@@ -48,7 +52,12 @@ func CompileCookieSchema(spec CookieSchema) (*CookieGrammar, error) {
 			return nil, errors.New("ragel: Cookie fragment cannot export or activate another view")
 		}
 		g.fragment = f
-		g.compact = compileCookieHead(p, f, spec.Fragment.Words)
+	}
+	if g.fragment != nil || names != nil {
+		g.compact = compileCookieHead(p, g.fragment, spec.Fragment.Words, names)
+		if names != nil && g.compact == nil {
+			return nil, errors.New("ragel: Cookie head exceeds projection budget")
+		}
 	}
 	return g, nil
 }
@@ -58,6 +67,12 @@ func CompileCookieSchema(spec CookieSchema) (*CookieGrammar, error) {
 // ExtraKnown distinguishes a zero classification from an inactive path.
 type CookieEvent struct {
 	CookiePair
+	// NameKnown distinguishes a negative raw-key projection from a missing one.
+	NameKnown bool
+	// NameClasses and NameForms are the optional raw-key projection. A
+	// fragment never publishes them, even if the pending key had a match.
+	NameClasses                  Class
+	NameForms                    uint64
 	FragmentWords, FragmentFacts uint64
 	ExtraForms                   uint64
 	ExtraKnown                   bool
@@ -93,6 +108,8 @@ type CookieReader struct {
 
 type cookieScan struct {
 	event                           CookieEvent
+	head, actions, lastHead         uint16
+	pendingClasses                  Class
 	nameState, starts, seen         uint64
 	shape, hash                     uint32
 	invalid                         uint8
@@ -225,11 +242,26 @@ func (s *cookieScan) name(g *CookieGrammar, b byte, at int, space bool) {
 	m := g.fields.names
 	sym := &m.key[b]
 	s.shape += sym.shape
+	s.hash = (s.hash ^ uint32(b)) * 16777619
+	if d := g.compact; d != nil {
+		s.head = d.step(s.head, d.symbol[b])
+		s.actions |= s.head
+		out := &d.out[s.head&headRow]
+		s.pendingClasses |= out.nameHit
+		s.fragWords |= out.fragment & d.sticky
+		if !space {
+			if s.head&headColon != 0 && d.out[s.lastHead&headRow].orphan {
+				s.colon = at
+			}
+			s.lastHead = s.head
+			s.event.FragmentWords = s.fragWords | out.fragment
+		}
+		return
+	}
 	s.invalid |= sym.invalid
 	s.nameState = (s.nameState<<1&^m.anchored | s.starts) & sym.positions
 	s.seen |= s.nameState
 	s.starts = m.starts
-	s.hash = (s.hash ^ uint32(b)) * 16777619
 	if p := g.fields.orphans; p != nil && s.colon < 0 && !s.event.First {
 		if b == ':' {
 			s.colon = at
@@ -265,8 +297,16 @@ func (s *cookieScan) equal(g *CookieGrammar, at int, raw []byte, names *CookieNa
 	e := &s.event
 	e.Equal = at
 	e.NameShape = s.shape
-	e.NameMatch = s.seen&m.hit != 0 || s.nameState&m.exact != 0
-	e.BadName = s.invalid != 0 || e.Start == at
+	if d := g.compact; d != nil {
+		last := &d.out[s.head&headRow]
+		e.NameKnown = d.names
+		e.NameClasses, e.NameForms = s.pendingClasses|last.nameEnd, last.forms
+		e.NameMatch = s.actions&headContains != 0 || last.exact
+		e.BadName = s.actions&headInvalid != 0 || e.Start == at
+	} else {
+		e.NameMatch = s.seen&m.hit != 0 || s.nameState&m.exact != 0
+		e.BadName = s.invalid != 0 || e.Start == at
+	}
 	e.FragmentWords = 0
 	if at > e.Start {
 		if names != nil {
@@ -332,7 +372,11 @@ func (r *CookieReader) complete(end int, out *CookieEvent) {
 	if e.Equal < 0 {
 		e.BadName = true
 		if p := g.fields.orphans; p != nil && s.colon > e.Start && e.End > s.colon+1 {
-			e.OrphanHeader = p.output[s.headerEnd] != 0
+			if g.compact != nil {
+				e.OrphanHeader = !e.First
+			} else {
+				e.OrphanHeader = p.output[s.headerEnd] != 0
+			}
 		}
 		if f := g.fragment; f != nil {
 			e.commitFragment(f, s.trimBounds)

@@ -28,9 +28,9 @@ func cookieColumns(a, b [][256]uint16) (classes [256]byte, reps []byte) {
 // Refine by all observable outputs and all successor classes. Only a
 // stable partition may merge rows. Class IDs follow first occurrence, so
 // the invalid sink, complete states and pending escapes stay disjoint.
-func cookieQuotient(matrix [][256]uint16, alphabet []byte, labels []cookieObjectRow) (trans, ids []uint16, outputs []cookieObjectRow) {
+func cookieQuotient[T comparable](matrix [][256]uint16, alphabet []byte, labels []T) (trans, ids []uint16, outputs []T) {
 	ids = make([]uint16, len(matrix))
-	groups := make(map[cookieObjectRow]uint16)
+	groups := make(map[T]uint16)
 	for i, label := range labels {
 		id, ok := groups[label]
 		if !ok {
@@ -74,7 +74,7 @@ func cookieQuotient(matrix [][256]uint16, alphabet []byte, labels []cookieObject
 		count = len(parts)
 	}
 	trans = make([]uint16, 0, count*len(alphabet))
-	outputs = make([]cookieObjectRow, 0, count)
+	outputs = make([]T, 0, count)
 	for i, id := range ids {
 		if int(id) != len(outputs) {
 			continue

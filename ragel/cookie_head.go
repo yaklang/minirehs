@@ -1,19 +1,33 @@
 package ragel
 
-// A compact Cookie head advances the name, orphan header and unassigned
-// fragment machines with a single transition. The low byte selects the
-// next row. The upper bits are observations for the current byte. A
-// larger product uses the ordinary incremental interpreter from byte zero.
+import (
+	"errors"
+	"math/bits"
+)
+
+// A compact head advances framing, name roles and fragment observers
+// together. The low bits select a row in the compact alphabet. The high
+// bits request only the actions produced by this edge.
 type cookieHeadPlan struct {
-	next   [][256]uint16
-	words  []uint64
+	names  bool
+	symbol [256]uint64
+	shift  uint8
+	next   []uint16
+	out    []cookieHeadOutput
 	sticky uint64
 }
+type cookieHeadOutput struct {
+	enter            uint16
+	exact, orphan    bool
+	fragment         uint64
+	nameHit, nameEnd Class
+	forms            uint64
+}
+
+const headRow = 1<<10 - 1
 
 const (
-	headContains uint16 = 1 << (8 + iota)
-	headExact
-	headOrphan
+	headContains uint16 = 1 << (10 + iota)
 	headInvalid
 	headWord
 	headSpace
@@ -21,20 +35,54 @@ const (
 	headNUL
 )
 
-func compileCookieHead(p *CookiePlan, f *GrammarPlan, words []Word) *cookieHeadPlan {
-	dict := compileCookieWords(f, words)
+// CompileCookieNames binds a compact name vocabulary and optional forms
+// to the same transitions as the Cookie head. Only '=' commits these
+// additional facts. Anchors refer to the complete raw name, including
+// any whitespace immediately before '='. A plan must fit 128 word
+// positions, without word-boundary lookahead, and 1024 product states.
+func CompileCookieNames(spec CookieSchema, names *TextPlan) (*CookieGrammar, error) {
+	if names == nil || (names.fields == nil && names.contains == nil && (names.forms == nil || names.lex.ids != 0)) || names.wordStats || names.open != 0 {
+		return nil, errors.New("ragel: expected a compact Cookie name projection")
+	}
+	return compileCookieSchema(spec, names)
+}
+
+func compileCookieHead(p *CookiePlan, f *GrammarPlan, words []Word, projection *TextPlan) *cookieHeadPlan {
+	dict := new(cookieWords)
+	if f != nil {
+		dict = compileCookieWords(f, words)
+	}
 	if dict == nil {
 		return nil
 	}
+	var keys [2]fieldPositions
+	var forms *ASCIIClassifier
+	maxRows := 256
+	if projection != nil {
+		if projection.fields != nil {
+			keys = *projection.fields
+		} else if projection.contains != nil {
+			keys[0].literalPositions = *projection.contains
+		}
+		forms = projection.forms
+		maxRows = 1024
+	}
+	a, b := &keys[0], &keys[1]
 	type step struct {
+		x, y       uint64
+		form       uint16
 		name, word uint64
 		header     uint16
 		first      bool
 	}
 	m := p.names
-	d := new(cookieHeadPlan)
+	d := &cookieHeadPlan{names: projection != nil}
 	d.sticky, _ = dict.outputs(dict.everywhere)
 	start := step{first: true}
+	if forms != nil {
+		start.form = 1
+	}
+	var matrix [][256]uint16
 	if p.orphans != nil {
 		start.header = 1
 	}
@@ -43,7 +91,23 @@ func compileCookieHead(p *CookiePlan, f *GrammarPlan, words []Word) *cookieHeadP
 	for i := 0; i < len(states); i++ {
 		s := states[i]
 		facts, _ := dict.outputs(s.word)
-		d.words = append(d.words, facts)
+		out := cookieHeadOutput{fragment: facts}
+		if projection != nil {
+			out.nameHit = projection.lex.classify(a.wordBits(s.x&^a.terminal) | b.wordBits(s.y&^b.terminal))
+			out.nameEnd = projection.lex.classify(a.wordBits(s.x&a.terminal) | b.wordBits(s.y&b.terminal))
+			if forms != nil {
+				out.forms = forms.output[s.form]
+			}
+		}
+		if s.name&m.hit != 0 {
+			out.enter |= headContains
+		}
+		if s.word&dict.everywhere != 0 || out.nameHit != 0 {
+			out.enter |= headWord
+		}
+		out.exact = s.name&m.exact != 0
+		out.orphan = s.header != 0 && p.orphans.output[s.header] != 0
+		d.out = append(d.out, out)
 		var row [256]uint16
 		name := s.name<<1&^m.anchored | m.starts
 		fragment := s.word<<1&^dict.starts | dict.repeat
@@ -52,82 +116,122 @@ func compileCookieHead(p *CookiePlan, f *GrammarPlan, words []Word) *cookieHeadP
 			fragment |= dict.starts
 		}
 		for j := range row {
-			b := byte(j)
-			if b == ';' || b == '=' {
+			c := byte(j)
+			if c == ';' || c == '=' {
 				continue
 			}
-			sym := &m.key[b]
-			t := step{name: name & sym.positions, word: fragment & dict.accept[b]}
-			var flags uint16
-			if s.header != 0 {
-				t.header = p.orphans.next[s.header][b]
-				if p.orphans.output[t.header] != 0 {
-					flags |= headOrphan
+			sym := &m.key[c]
+			t := step{name: name & sym.positions, word: fragment & dict.accept[c]}
+			if projection != nil {
+				t.x, t.y = a.advance(s.x, c), b.advance(s.y, c)
+				if s.first {
+					t.x |= a.anchored & a.accept[c]
+					t.y |= b.anchored & b.accept[c]
+				}
+				if s.form != 0 {
+					t.form = forms.next[s.form][c]
 				}
 			}
-			if sym.invalid != 0 {
-				flags |= headInvalid
-			}
-			if t.name&m.hit != 0 {
-				flags |= headContains
-			}
-			if t.name&m.exact != 0 {
-				flags |= headExact
-			}
-			if t.word&dict.everywhere != 0 {
-				flags |= headWord
-			}
-			if cookieSpace(b) {
-				flags |= headSpace
-			}
-			if b == 0 {
-				flags |= headNUL
-			}
-			if b == ':' {
-				flags |= headColon
+
+			if s.header != 0 {
+				t.header = p.orphans.next[s.header][c]
 			}
 			id, ok := ids[t]
 			if !ok {
-				if len(states) >= 256 {
+				if len(states) >= maxRows {
 					return nil
 				}
 				id = uint16(len(states))
 				states = append(states, t)
 				ids[t] = id
 			}
-			row[j] = id | flags
+			row[j] = id
 		}
-		d.next = append(d.next, row)
+		matrix = append(matrix, row)
+	}
+	// Each action depends either on the input octet or on the destination
+	// state. Keep both observable while quotienting, then pack the six
+	// event flags and the destination ID into a single transition.
+	var actions [1][256]uint16
+	for i, sym := range m.key {
+		if sym.invalid != 0 {
+			actions[0][i] |= headInvalid
+		}
+		if cookieSpace(byte(i)) {
+			actions[0][i] |= headSpace
+		}
+		if i == 0 {
+			actions[0][i] |= headNUL
+		}
+		if i == ':' {
+			actions[0][i] |= headColon
+		}
+	}
+	alpha, reps := cookieColumns(matrix, actions[:])
+	// Pack the shape increment, transition column and wire terminators
+	// together. The raw byte still owns the case-sensitive duplicate hash.
+	for i, id := range alpha {
+		d.symbol[i] = uint64(m.key[i].shape) | uint64(id)<<32
+	}
+	d.symbol['='] |= headEnd
+	d.symbol[';'] |= headEnd
+	d.symbol['\n'] |= headLine
+	next, _, outputs := cookieQuotient(matrix, reps, d.out)
+	d.out = outputs
+	d.shift = uint8(bits.Len(uint(len(reps) - 1)))
+	d.next = make([]uint16, len(outputs)<<d.shift)
+	for i := range outputs {
+		for j, c := range reps {
+			id := next[i*len(reps)+j]
+			d.next[i<<d.shift|j] = id | outputs[id].enter | actions[0][c]
+		}
 	}
 	return d
+}
+
+const (
+	headEnd  uint64 = 1 << 40
+	headLine uint64 = 1 << 41
+)
+
+func (p *cookieHeadPlan) step(state uint16, sym uint64) uint16 {
+	return p.next[int(state&headRow)<<(p.shift&15)|int(byte(sym>>32))]
 }
 
 // Only the assignment delimiter selects name facts. A bare fragment
 // instead learns the word set at its final non-space byte. This keeps
 // a match in pending whitespace from crossing either boundary.
-func (p *cookieHeadPlan) read(raw []byte, a int, names *NamePlan, out *CookiePair, e *CookieEvent, wire *cookieWire) (i int, h uint32) {
+func (p *cookieHeadPlan) read(raw []byte, a int, out *CookiePair, e *CookieEvent, wire *cookieWire) (i int, h uint32) {
+	stop := headEnd
+	if wire != nil {
+		stop |= headLine
+	}
 	h = 2166136261
 	var state, seen, trimmed uint16
+	var classes Class
 	var sticky, committed uint64
 	var shape uint32
 	end, colon := a, -1
 	for i = a; i < len(raw); i++ {
 		b := raw[i]
-		if b == '=' || b == ';' || wire != nil && b == '\n' {
+		sym := p.symbol[b]
+		if sym&stop != 0 {
 			break
 		}
-		state = p.next[byte(state)][b]
+		state = p.step(state, sym)
 		seen |= state
-		shape += names.key[b].shape
+		shape += uint32(sym)
 		h = (h ^ uint32(b)) * 16777619
 		if state&(headWord|headSpace|headColon) != 0 {
 			if state&headWord != 0 {
-				sticky |= p.words[byte(state)] & p.sticky
+				row := &p.out[state&headRow]
+				classes |= row.nameHit
+				sticky |= row.fragment & p.sticky
 			}
 			if state&headSpace != 0 {
 				continue
 			}
-			if state&headColon != 0 && trimmed&headOrphan != 0 {
+			if state&headColon != 0 && p.out[trimmed&headRow].orphan {
 				colon = i
 			}
 		}
@@ -137,13 +241,16 @@ func (p *cookieHeadPlan) read(raw []byte, a int, names *NamePlan, out *CookiePai
 		wire.nul = true
 	}
 	if i < len(raw) && raw[i] == '=' {
+		last := &p.out[state&headRow]
+		e.NameKnown = p.names
+		e.NameClasses, e.NameForms = classes|last.nameEnd, last.forms
 		out.NameShape = shape
-		out.NameMatch = seen&headContains != 0 || state&headExact != 0
+		out.NameMatch = seen&headContains != 0 || last.exact
 		out.BadName = seen&headInvalid != 0 || i == a
 	} else {
 		out.End = end
 		out.OrphanHeader = !out.First && colon > a && end > colon+1
-		e.FragmentWords = committed | p.words[byte(trimmed)]
+		e.FragmentWords = committed | p.out[trimmed&headRow].fragment
 	}
 	return
 }

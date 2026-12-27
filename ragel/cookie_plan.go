@@ -210,7 +210,7 @@ func (c *CookieCursor) next(out *CookiePair, names *CookieNames, g *CookieGramma
 	out.Start, out.Equal, out.First = a, -1, first
 	var h uint32
 	if g != nil && g.compact != nil {
-		i, h = g.compact.read(raw, a, p.names, out, event, wire)
+		i, h = g.compact.read(raw, a, out, event, wire)
 	} else {
 		i, h = p.readName(raw, a, out, wire)
 	}
@@ -256,7 +256,7 @@ func (c *CookieCursor) next(out *CookiePair, names *CookieNames, g *CookieGramma
 	if out.Equal < 0 {
 		i = out.End
 		out.BadName = true
-		if g != nil && g.compact != nil {
+		if g != nil && g.compact != nil && g.fragment != nil {
 			event.commitFragment(g.fragment, 0)
 		}
 	} else if start := out.Equal + 1; start < i {
