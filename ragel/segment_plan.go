@@ -90,7 +90,7 @@ type SegmentReader struct {
 	bad                            GrammarStatus
 	width                          int
 	ac                             uint16
-	word                           wordRun
+	word                           prefixWordRun
 	escape, high, last, lastAction byte
 	done                           bool
 }
@@ -188,7 +188,11 @@ func (s *SegmentReader) commit(c, a byte, dst []byte, word func(WordSpan)) bool 
 		s.Bits[1] |= hi
 	}
 	if w := s.words; w != nil {
-		s.word.step(w, c, s.Bytes, word)
+		if !s.word.extend(w, w.alphabet[c]) {
+			s.word.delimit(s.Bytes, word)
+		} else {
+			s.word.advance(c)
+		}
 	}
 	s.Bytes++
 	return true

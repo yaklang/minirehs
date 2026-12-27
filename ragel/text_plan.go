@@ -78,7 +78,7 @@ type TextReader struct {
 	prevPair                         uint16
 	plan                             *TextPlan
 	trigrams                         *WordPlan
-	run                              wordRun
+	run                              prefixWordRun
 	match                            wordState
 	positions, positions2            uint64
 	wire                             requestValueState
@@ -202,6 +202,8 @@ func (s *TextReader) step(c byte, visit func(WordSpan)) {
 		}
 		if !s.run.extend(w, e) {
 			s.run.delimit(s.Bytes, visit)
+		} else {
+			s.run.advance(c)
 		}
 	}
 	s.Bytes++
