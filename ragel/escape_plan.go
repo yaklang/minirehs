@@ -2,6 +2,7 @@ package ragel
 
 import (
 	"errors"
+	"unicode/utf16"
 	"unicode/utf8"
 )
 
@@ -34,6 +35,7 @@ type EscapePlan struct {
 	tags           [256]uint8
 	units          *[1 << 16]uint8
 	byteOnly, keep bool
+	utf16          *UTF16Emission
 }
 
 const (
@@ -82,6 +84,68 @@ func CompileEscapePlan(o EscapeOptions) (*EscapePlan, error) {
 		}
 	}
 	return p, nil
+}
+
+// UTF16Emission controls one layer of paired Hex16 escapes. EscapedNUL
+// replaces only an escaped zero unit. Empty means emit the zero byte.
+// PreserveUnpaired emits a lone surrogate in WTF-8. A consumer requiring
+// Unicode scalar values can reject those units using Hex16Tags.
+type UTF16Emission struct {
+	EscapedNUL       string
+	PreserveUnpaired bool
+}
+
+// CompileUTF16Escapes accepts adjacent high and low units as a single
+// scalar and accumulates tags from both. All output fits in the original
+// spelling, including a caller-selected replacement for an escaped zero.
+// CompileEscapePlan retains its independent BMP-unit semantics.
+func CompileUTF16Escapes(o EscapeOptions, emit UTF16Emission) (*EscapePlan, error) {
+	if o.Hex16 == "" || o.ByteOnly || o.KeepUnknown || len(emit.EscapedNUL) > 6 {
+		return nil, errors.New("ragel: UTF-16 requires strict hex16 and a replacement of at most six bytes")
+	}
+	p, err := CompileEscapePlan(o)
+	if err != nil {
+		return nil, err
+	}
+	p.utf16 = &emit
+	return p, nil
+}
+
+func escapeHex16(s []byte) (uint16, bool) {
+	if len(s) < 4 {
+		return 0, false
+	}
+	a, x := escapeOctet(s)
+	b, y := escapeOctet(s[2:])
+	return a<<8 | b, x && y
+}
+
+// The ordinary byte and BMP paths have no extra output state. Resolve
+// the three exceptional cases with at most one escaped unit of lookahead.
+func (p *EscapePlan) emitUTF16(dst, tail []byte, u uint16) (n, consumed int, tags uint8) {
+	if u == 0 {
+		s := p.utf16.EscapedNUL
+		if len(s) > len(dst) {
+			return 0, 0, 0
+		}
+		return copy(dst, s), 0, 0
+	}
+	if u <= 0xdbff && len(tail) >= 6 && tail[0] == '\\' && p.action[tail[1]] == escapeUnit {
+		if lo, ok := escapeHex16(tail[2:]); ok && lo >= 0xdc00 && lo <= 0xdfff {
+			if len(dst) < 4 {
+				return 0, 0, 0
+			}
+			if p.units != nil {
+				tags = p.units[lo]
+			}
+			return utf8.EncodeRune(dst, utf16.DecodeRune(rune(u), rune(lo))), 6, tags
+		}
+	}
+	if !p.utf16.PreserveUnpaired || len(dst) < 3 {
+		return 0, 0, 0
+	}
+	dst[0], dst[1], dst[2] = 0xe0|byte(u>>12), 0x80|byte(u>>6)&63, 0x80|byte(u)&63
+	return 3, 0, 0
 }
 
 func escapeOctet(s []byte) (uint16, bool) {
@@ -137,14 +201,9 @@ func (p *EscapePlan) decode(dst, src []byte, seen *[4]uint64) ([]byte, uint8, bo
 						return buf[:n], tags, false, i
 					}
 				case escapeUnit:
-					ok := i+6 <= len(src)
-					var unit uint16
-					if ok {
-						a, ok1 := escapeOctet(src[i+2:])
-						b, ok2 := escapeOctet(src[i+4:])
-						unit = a<<8 | b
-						ok = ok1 && ok2 && (unit <= 255 || !p.byteOnly && utf8.ValidRune(rune(unit)))
-					}
+					unit, ok := escapeHex16(src[i+2:])
+					surrogate := unit >= 0xd800 && unit <= 0xdfff
+					ok = ok && (unit <= 255 || !p.byteOnly && (!surrogate || p.utf16 != nil))
 					if !ok {
 						if !p.keep {
 							return buf[:n], tags, false, i
@@ -155,14 +214,26 @@ func (p *EscapePlan) decode(dst, src []byte, seen *[4]uint64) ([]byte, uint8, bo
 					if p.units != nil {
 						tags |= p.units[unit]
 					}
-					if unit < utf8.RuneSelf || p.byteOnly {
+					var size int
+					if p.utf16 != nil && (surrogate || unit == 0 && p.utf16.EscapedNUL != "") {
+						var skip int
+						var extra uint8
+						size, skip, extra = p.emitUTF16(buf[n:], src[i+1:], unit)
+						if size == 0 {
+							return buf[:n], tags, false, i - 5
+						}
+						i += skip
+						tags |= extra
+					} else if unit < utf8.RuneSelf || p.byteOnly {
 						c = byte(unit)
 					} else {
 						r := rune(unit)
 						if len(buf)-n < utf8.RuneLen(r) {
 							return buf[:n], tags, false, i - 5
 						}
-						size := utf8.EncodeRune(buf[n:], r)
+						size = utf8.EncodeRune(buf[n:], r)
+					}
+					if size != 0 {
 						if seen != nil {
 							for _, b := range buf[n : n+size] {
 								seen[b>>6] |= 1 << (b & 63)
