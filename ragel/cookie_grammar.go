@@ -107,6 +107,7 @@ type CookieReader struct {
 }
 
 type cookieScan struct {
+	marks                           windowCursor
 	words                           cookieWordState
 	event                           CookieEvent
 	head, actions, lastHead         uint16
@@ -326,6 +327,7 @@ func (s *cookieScan) equal(g *CookieGrammar, at int, raw []byte, names *CookieNa
 			}
 		}
 	}
+	s.marks = g.fields.windows.start()
 	s.forms = g.fields.forms != nil && !e.NameMatch && at > e.Start
 	s.formState, s.extraState, s.extraEnd = 1, 1, 1
 }
@@ -359,6 +361,7 @@ func (s *cookieScan) value(g *CookieGrammar, b byte, i int, space bool) {
 			return
 		}
 		s.event.Value.Mask[b>>6] |= uint64(1) << (b & 63)
+		s.marks.step(p.windows, i, b)
 		if p.contains != nil {
 			s.words.step(p.contains, b)
 		}
@@ -415,6 +418,9 @@ func (r *CookieReader) complete(end int, out *CookieEvent) {
 			}
 		} else {
 			e.Value = CookieValue{}
+		}
+		if e.Value.FormsKnown {
+			e.Value.Forms |= s.marks.bits
 		}
 		s.words.publish(p.contains, &e.Value)
 	}

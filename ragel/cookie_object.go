@@ -104,6 +104,10 @@ func compileCookieObject(p *CookiePlan, extra *cookiePercentDFA) (*cookieObjectP
 func (d *cookieObjectPlan) read(b []byte, p *CookiePlan, e *CookieEvent, wire *cookieWire) int {
 	k := (b[2] >> 5) & 1
 	state, extra := d.initial[k], d.begin[k]
+	marks := p.windowHead[k]
+	if p.windows == nil {
+		marks.next = noWindow
+	}
 	var words cookieWordState
 	if p.contains != nil {
 		words = p.contains.head[k]
@@ -114,7 +118,7 @@ func (d *cookieObjectPlan) read(b []byte, p *CookiePlan, e *CookieEvent, wire *c
 	var high byte
 	space := -1
 	var prev, aux uint16
-	var left, right uint64
+	var left, right, flags uint64
 	for i < len(b) {
 		c := b[i]
 		if c == ';' || wire != nil && c == '\n' {
@@ -122,7 +126,7 @@ func (d *cookieObjectPlan) read(b []byte, p *CookiePlan, e *CookieEvent, wire *c
 		}
 		if wire != nil && cookieSpace(c) {
 			if space < 0 {
-				space, prev, aux, left, right = i, state, extra, lo, hi
+				space, prev, aux, left, right, flags = i, state, extra, lo, hi, marks.bits
 			}
 			if i >= p.limit {
 				// It may still be physical OWS. Keep the saved prefix,
@@ -139,6 +143,7 @@ func (d *cookieObjectPlan) read(b []byte, p *CookiePlan, e *CookieEvent, wire *c
 				return i + 1 + cookieStop(b[i+1:], wire)
 			}
 		}
+		marks.step(p.windows, i, c)
 		if p.contains != nil {
 			words.step(p.contains, c)
 		}
@@ -153,14 +158,14 @@ func (d *cookieObjectPlan) read(b []byte, p *CookiePlan, e *CookieEvent, wire *c
 	}
 	if space >= 0 && (i == len(b) || b[i] == '\n') {
 		wire.skip = i - space
-		i, state, extra, lo, hi = space, prev, aux, left, right
+		i, state, extra, lo, hi, marks.bits = space, prev, aux, left, right, flags
 	}
 	row := d.rows[state]
 	if row.flag && i >= p.objects.minSingle && i <= p.objects.limit {
 		e.AssignmentDepth = 1
 	}
 	if high < 128 && i <= p.limit && !cookieSpace(b[i-1]) {
-		e.Value = CookieValue{Known: true, FormsKnown: true, Forms: row.form, Mask: [2]uint64{lo, hi}}
+		e.Value = CookieValue{Known: true, FormsKnown: true, Forms: row.form | marks.bits, Mask: [2]uint64{lo, hi}}
 		words.publish(p.contains, &e.Value)
 		d.publish(e, extra)
 	}

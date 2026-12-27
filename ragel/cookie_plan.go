@@ -34,6 +34,8 @@ type CookiePlan struct {
 	forms            *ASCIIClassifier
 	steps            *cookieValueSteps
 	contains         *cookieContains
+	windows          *FieldWindows
+	windowHead       [2]windowCursor
 	limit, formLimit int
 }
 
@@ -513,6 +515,8 @@ func (p *CookiePlan) projectValue(b []byte, out *CookieValue, wire *cookieWire) 
 	maskEnd := stop
 	var words cookieWordState
 	terms := p.contains
+	windows := p.windows
+	marks := windows.start()
 	if s := p.steps; s != nil {
 		pairs := s.cookieSteps
 		data := b[:formEnd]
@@ -522,6 +526,9 @@ func (p *CookiePlan) projectValue(b []byte, out *CookieValue, wire *cookieWire) 
 				// Commit only the prefix. The first special byte still
 				// belongs to the scalar cursor unless it ends this value.
 				count := bits.TrailingZeros64(bad) >> 3
+				if marks.next < end+count {
+					marks.packed(windows, end, count, word)
+				}
 				end += count
 				for count >= 2 {
 					if terms != nil {
@@ -552,6 +559,9 @@ func (p *CookiePlan) projectValue(b []byte, out *CookieValue, wire *cookieWire) 
 					goto known
 				}
 				goto scalar
+			}
+			if marks.next < end+8 {
+				marks.packed(windows, end, 8, word)
 			}
 			// Share the exact raw presence mask with the form DFA.
 			l0, h0 := cookieMaskPair(word)
@@ -589,6 +599,9 @@ func (p *CookiePlan) projectValue(b []byte, out *CookieValue, wire *cookieWire) 
 			if state != 0 {
 				state = pairs.step(state, code)
 			}
+			if marks.next < formEnd-len(tail)+2 {
+				marks.packed(windows, formEnd-len(tail), 2, uint64(ab))
+			}
 			if terms != nil {
 				words.pair(terms, uint64(ab))
 			}
@@ -602,7 +615,7 @@ scalar:
 	for end < stop {
 		// A scalar DFA may also stop early. Once no transitions are
 		// needed, handle the mask-only run up to its first special byte.
-		if terms == nil && maskEnd-end >= 8 && (end >= formEnd || state == 0 && p.steps == nil) {
+		if terms == nil && windows == nil && maskEnd-end >= 8 && (end >= formEnd || state == 0 && p.steps == nil) {
 			var n int
 			n, lo, hi = cookieMaskRun(b[end:stop], lo, hi)
 			end += n
@@ -623,9 +636,10 @@ scalar:
 				wire.nul = true
 			}
 			if cookieSpace(c) {
-				return wire.spaced(b, end, state, lo, hi, p, out, words)
+				return wire.spaced(b, end, state, lo, hi, p, out, words, marks)
 			}
 		}
+		marks.step(windows, end, c)
 		if terms != nil {
 			words.step(terms, c)
 		}
@@ -642,7 +656,7 @@ scalar:
 		c := b[end]
 		if wire != nil && c <= ' ' {
 			if cookieSpace(c) {
-				return wire.spaced(b, end, state, lo, hi, p, out, words)
+				return wire.spaced(b, end, state, lo, hi, p, out, words, marks)
 			}
 			if c == 0 {
 				wire.nul = true
@@ -657,7 +671,7 @@ known:
 	out.Mask = [2]uint64{lo, hi}
 	if state == 0 || end <= formEnd {
 		out.FormsKnown = true
-		out.Forms = q.output[state]
+		out.Forms = q.output[state] | marks.bits
 	}
 	words.publish(terms, out)
 	return end

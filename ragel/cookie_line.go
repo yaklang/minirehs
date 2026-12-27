@@ -119,18 +119,18 @@ func (w *cookieWire) stop(b []byte) int {
 // A pending whitespace run belongs to the field unless a physical
 // terminator follows. Only the preceding state is saved. The common
 // trailing CR takes no copying or speculative DFA transitions.
-func (w *cookieWire) spaced(b []byte, i int, state uint16, lo, hi uint64, p *CookiePlan, out *CookieValue, words cookieWordState) int {
+func (w *cookieWire) spaced(b []byte, i int, state uint16, lo, hi uint64, p *CookiePlan, out *CookieValue, words cookieWordState, marks windowCursor) int {
 	if b[i] == '\r' && (i+1 == len(b) || b[i+1] == '\n') {
 		w.skip = 1
 	} else if b[i] != '\n' {
 		start := -1
 		var prior uint16
-		var left, right uint64
+		var left, right, flags uint64
 		for ; i < len(b) && b[i] != ';' && b[i] != '\n'; i++ {
 			c := b[i]
 			if cookieSpace(c) {
 				if start < 0 {
-					start, prior, left, right = i, state, lo, hi
+					start, prior, left, right, flags = i, state, lo, hi, marks.bits
 				}
 			} else {
 				start = -1
@@ -141,6 +141,7 @@ func (w *cookieWire) spaced(b []byte, i int, state uint16, lo, hi uint64, p *Coo
 					return i + w.stop(b[i:])
 				}
 			}
+			marks.step(p.windows, i, c)
 			if p.contains != nil {
 				words.step(p.contains, c)
 			}
@@ -155,7 +156,7 @@ func (w *cookieWire) spaced(b []byte, i int, state uint16, lo, hi uint64, p *Coo
 				return i
 			}
 			w.skip = i - start
-			i, state, lo, hi = start, prior, left, right
+			i, state, lo, hi, marks.bits = start, prior, left, right, flags
 		}
 	}
 	if p.limit == 0 || i <= p.limit {
@@ -163,7 +164,7 @@ func (w *cookieWire) spaced(b []byte, i int, state uint16, lo, hi uint64, p *Coo
 		out.Mask = [2]uint64{lo, hi}
 		if state == 0 || p.formLimit == 0 || i <= p.formLimit {
 			out.FormsKnown = true
-			out.Forms = p.forms.output[state]
+			out.Forms = p.forms.output[state] | marks.bits
 			words.publish(p.contains, out)
 		}
 	}
