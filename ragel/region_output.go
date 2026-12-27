@@ -85,6 +85,7 @@ type outputBinding struct {
 }
 
 type regionDelivery struct {
+	owned    *octetDelivery
 	receiver RegionReceiver
 	next     outputBinding
 	slots    [maxArenaRegions]outputBinding
@@ -149,6 +150,9 @@ func (s *RegionScanner) deliver(slot, index int, data []byte, sc *Scratch) {
 	if d := s.outputs; d != nil && d.receiver != nil {
 		b := d.slots[slot]
 		if b.active || s.visit == nil {
+			if a := s.program.octets; a != nil {
+				a.prepare(d, sc, data)
+			}
 			d.receiver(RegionOutput{index: index, field: b.field, width: len(data), lane: sc})
 			if b.exclusive || s.visit == nil {
 				return

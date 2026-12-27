@@ -157,6 +157,9 @@ type trackRuntime struct {
 
 	reuseResetMask uint64 // opted-in EOF observers on this lane
 	freshSubs      uint64 // still reset, subject to subAccessMask
+
+	octets          *octetDelivery
+	octetsCommitted bool
 }
 
 func (tr *trackRuntime) dfaStateOf(id DFAID) DFAState {
@@ -322,6 +325,12 @@ func (tr *trackRuntime) activateSubs(autoSubs, live uint64) {
 }
 
 func (tr *trackRuntime) resetCore(nc, ns int, initCtx ContextFlag, p *Program) {
+	if tr.octetsCommitted {
+		tr.octetsCommitted = false
+		if tr.octets != nil {
+			tr.octets.release()
+		}
+	}
 	if tr.grammar != nil {
 		tr.beginSyntax()
 	}

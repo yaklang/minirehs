@@ -3826,6 +3826,7 @@ func (b *Builder) compileStreaming(opts ...minirehs.Option) (*Program, error) {
 		factIndex:          b.factIndex,
 		observedMasks:      append([]literalBinding(nil), b.observedMasks...),
 		lexical:            append([]lexicalBinding(nil), b.lexical...),
+		octets:             b.octets,
 		numSlots:           b.numSlots,
 		numRegs:            b.numRegs,
 		numPatterns:        numPats,

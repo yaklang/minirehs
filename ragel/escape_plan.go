@@ -162,13 +162,13 @@ func escapeOctet(s []byte) (uint16, bool) {
 // seen, if non-nil, accumulates the exact byte mask of newly written data.
 // The source must be disjoint from dst, or dst must start at src[:0].
 func (p *EscapePlan) Decode(dst, src []byte, seen *[4]uint64) (out []byte, tags uint8, complete bool) {
-	out, tags, complete, _ = p.decode(dst, src, seen)
+	out, tags, complete, _ = p.decode(dst, src, seen, nil, 0)
 	return
 }
 
 // Return the next input offset as well as the committed output. A
 // bounded byte reader can then resume without revisiting the prefix.
-func (p *EscapePlan) decode(dst, src []byte, seen *[4]uint64) ([]byte, uint8, bool, int) {
+func (p *EscapePlan) decode(dst, src []byte, seen *[4]uint64, reduce *octetReduction, base int) ([]byte, uint8, bool, int) {
 	if p == nil {
 		return dst, 0, false, 0
 	}
@@ -250,6 +250,9 @@ func (p *EscapePlan) decode(dst, src []byte, seen *[4]uint64) ([]byte, uint8, bo
 			}
 		}
 		buf[n] = c
+		if reduce != nil && n < reduce.plan.window {
+			reduce.emit(c, n, base+i+1)
+		}
 		n++
 		if seen != nil {
 			seen[c>>6] |= 1 << (c & 63)
@@ -266,6 +269,7 @@ type OctetCursor struct {
 	plan                  *EscapePlan
 	length, read, written int
 	mask                  [4]uint64
+	reduce                octetReduction
 }
 
 // Prefix returns the output up to the requested limit (len(dst)). The
@@ -273,7 +277,7 @@ type OctetCursor struct {
 // This contract is limited to byte plans that preserve unrecognized
 // units. Unicode plans cannot be shortened at arbitrary byte offsets.
 func (c *OctetCursor) Prefix(p *EscapePlan, dst, src []byte) ([]byte, bool) {
-	if p == nil || !p.byteOnly || !p.keep {
+	if p == nil || !p.byteOnly || !p.keep || c.reduce.plan != nil && c.reduce.plan.decoder != p {
 		return nil, false
 	}
 	if c.plan == nil {
@@ -282,7 +286,11 @@ func (c *OctetCursor) Prefix(p *EscapePlan, dst, src []byte) ([]byte, bool) {
 		return nil, false
 	}
 	if c.written < len(dst) && c.read < len(src) {
-		out, _, _, consumed := p.decode(dst[:c.written:len(dst)], src[c.read:], &c.mask)
+		var reduce *octetReduction
+		if c.reduce.plan != nil && c.written < c.reduce.plan.window {
+			reduce = &c.reduce
+		}
+		out, _, _, consumed := p.decode(dst[:c.written:len(dst)], src[c.read:], &c.mask, reduce, c.read)
 		c.read += consumed
 		c.written = len(out)
 	}

@@ -509,6 +509,14 @@ func (s *RegionScanner) abort() {
 	s.arenaOn = false
 	s.visit = nil
 	if s.outputs != nil {
+		for d := s.outputs.owned; d != nil; {
+			next := d.next
+			d.release()
+			d.next = nil
+			d.retained = false
+			d = next
+		}
+		s.outputs.owned = nil
 		s.outputs.receiver = nil
 		s.outputs.next = outputBinding{}
 	}
