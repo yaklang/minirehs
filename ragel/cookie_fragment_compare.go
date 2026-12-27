@@ -24,6 +24,7 @@ type CookieFragmentComparison struct {
 }
 
 type cookieComparison struct {
+	stream  bool
 	unknown uint64
 	max     int
 }
@@ -49,6 +50,57 @@ func (g *CookieGrammar) WithComparedFragmentSuffixes(c CookieFragmentComparison,
 	copy(plans, other)
 	plans[len(other)] = CookieFragmentSuffix{After: c.After, Opaque: c.Opaque, Plan: CookieFragmentPlan{First: c.First, Forms: c.Forms}}
 	return g.compileCookieSuffixes(plans, c.MaxBytes)
+}
+
+// WithStreamingFragmentComparison performs exact equality as the right
+// operand arrives. The left operand is held only in a bounded private
+// register until the pair commits or is discarded. No borrowed input or
+// hash is consulted, including in a contiguous batch. Two equal operands
+// cannot each exceed half the declared whole-fragment budget.
+func (g *CookieGrammar) WithStreamingFragmentComparison(c CookieFragmentComparison, other ...CookieFragmentSuffix) (*CookieGrammar, error) {
+	if c.MaxBytes > 2*cookieReferenceLimit {
+		return nil, errors.New("ragel: streaming comparison exceeds Cookie register")
+	}
+	plan, err := g.WithComparedFragmentSuffixes(c, other...)
+	if err != nil {
+		return nil, err
+	}
+	plan.compact.tail.comparison.stream = true
+	return plan, nil
+}
+
+const cookieReferenceLimit = 256
+
+type cookieCheckpoint struct {
+	mark      cookieMark
+	reference [cookieReferenceLimit]byte
+	used      uint16
+	mismatch  bool
+}
+
+func (v *cookieCheckpoint) release() {
+	if v.used != 0 {
+		clear(v.reference[:v.used])
+		v.used = 0
+	}
+	v.mismatch = false
+	v.mark = cookieMark{}
+}
+
+// Marks are validated separately. A malformed capture stays unknown
+// even if a mismatch was observed on an earlier transition.
+func (v *cookieCheckpoint) compare(left bool, right *CookieSpan, at int, b byte) {
+	if v.mark.end == 65535 {
+		return
+	}
+	if left {
+		if at-int(v.mark.value) == int(v.used) && v.used < cookieReferenceLimit {
+			v.reference[v.used] = b
+			v.used++
+		}
+	} else if i := at - int(right.Start); i >= 0 && i < int(v.used) && v.reference[i] != b {
+		v.mismatch = true
+	}
 }
 
 // Keep two half-open intervals in the existing checkpoint and span.
@@ -87,14 +139,20 @@ func (op cookieTailOp) markComparison(left *cookieMark, right *CookieSpan, at in
 
 // Only a complete, committed raw fragment can request spelling equality.
 // A negative or positive answer consumes the provisional unknown bit.
-func (c cookieComparison) finish(e *CookieEvent, left cookieMark, raw []byte) {
+func (c cookieComparison) finish(e *CookieEvent, v *cookieCheckpoint, raw []byte) {
+	left := v.mark
 	right := e.FragmentSpan
 	n := e.End - e.Start
 	if n > c.max || left.value == 0 || left.end <= left.value || right.Start < left.end || right.End <= right.Start || int(right.End) > n {
 		return
 	}
 	equal := left.end-left.value == right.End-right.Start
-	if equal {
+	if equal && c.stream {
+		if left.end-left.value != v.used {
+			return
+		}
+		equal = !v.mismatch
+	} else if equal {
 		if e.Start < 0 || e.End > len(raw) {
 			return
 		}

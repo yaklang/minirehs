@@ -100,7 +100,7 @@ func (w *cookiePrefixLimit) advance(e *CookieEvent, n cookieContinuation, b byte
 	return n
 }
 
-func (p *cookieHeadPlan) finishPrefix(e *CookieEvent, left cookieMark, raw []byte) {
+func (p *cookieHeadPlan) finishPrefix(e *CookieEvent, left *cookieCheckpoint, raw []byte) {
 	if c := p.tail.comparison; e.FragmentFacts&c.unknown != 0 {
 		c.finish(e, left, raw)
 	}

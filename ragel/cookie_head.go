@@ -379,7 +379,7 @@ func resumeCookie(base, detail uint16) cookieContinuation {
 	return cookieContinuation(base+1) | cookieContinuation(detail)<<cookieLaneBits
 }
 
-func (p *cookieHeadPlan) advanceTail(e *CookieEvent, seen *uint64, tail cookieContinuation, b byte, space bool, hash uint32, at int, prior *cookieMark) cookieContinuation {
+func (p *cookieHeadPlan) advanceTail(e *CookieEvent, seen *uint64, tail cookieContinuation, b byte, space bool, hash uint32, at int, prior *cookieCheckpoint) cookieContinuation {
 	prev := tail.base()
 	q := p.tail.next[prev][b]
 	outputs := p.tail.output[q] << p.factShift
@@ -389,8 +389,14 @@ func (p *cookieHeadPlan) advanceTail(e *CookieEvent, seen *uint64, tail cookieCo
 			count = 0
 		}
 		op := p.tail.ops[q-p.tail.primary]
-		if op.capture {
-			count = op.observe(&e.FragmentSpan, p.tail.span, count, at-e.Start, b, space, prior)
+		if op.left || op.right {
+			op.markComparison(&prior.mark, &e.FragmentSpan, at-e.Start)
+			if p.tail.comparison.stream {
+				prior.compare(op.left, &e.FragmentSpan, at-e.Start, b)
+			}
+			count = 0
+		} else if op.capture {
+			count = op.observe(&e.FragmentSpan, p.tail.span, count, at-e.Start, b, space, &prior.mark)
 		} else {
 			if op.reset {
 				count = 0
@@ -439,7 +445,7 @@ func (p *cookieHeadPlan) read(raw []byte, a int, out *CookiePair, e *CookieEvent
 	var state, seen, trimmed uint16
 	form := uint16(1)
 	var tail cookieContinuation
-	var prior cookieMark
+	var prior cookieCheckpoint
 	var prefixes uint64
 	var classes Class
 	var sticky, committed uint64
@@ -504,7 +510,7 @@ func (p *cookieHeadPlan) read(raw []byte, a int, out *CookiePair, e *CookieEvent
 		last := &p.out[trimmed&headRow]
 		e.FragmentWords = committed | last.fragment
 		e.FragmentFacts |= last.fragmentFacts
-		p.finishPrefix(e, prior, raw)
+		p.finishPrefix(e, &prior, raw)
 	}
 	return
 }

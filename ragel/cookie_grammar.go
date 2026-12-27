@@ -111,6 +111,7 @@ func (n *CookieNameStore) Reset(storage []byte) {
 // CookieReader can be resumed after any byte. Only a CookieBatch borrows
 // the input slice. A reader created with Reader retains no chunk bytes.
 type CookieReader struct {
+	proof                         cookieCheckpoint
 	grammar                       *CookieGrammar
 	names                         *CookieNameStore
 	pos                           int
@@ -135,7 +136,6 @@ type cookieScan struct {
 	shape, hash                     uint32
 	invalid                         uint8
 	lastHead                        uint16
-	prior                           cookieMark
 	colon                           int
 	fragment                        wordState
 	fragWords                       uint64
@@ -264,17 +264,18 @@ func (r *CookieReader) acceptPairByte(b byte, at int, space bool, raw []byte, na
 		s.value(g, b, at-item.Equal-1, space)
 	} else if b == '=' {
 		s.equal(g, at, raw, names, r.names)
+		r.proof.release()
 	} else {
 		if n := r.names; n != nil {
 			if j := n.used + at - item.Start; j < len(n.space) {
 				n.space[j] = b
 			}
 		}
-		s.name(g, b, at, space)
+		s.name(g, b, at, space, &r.proof)
 	}
 }
 
-func (s *cookieScan) name(g *CookieGrammar, b byte, at int, space bool) {
+func (s *cookieScan) name(g *CookieGrammar, b byte, at int, space bool, proof *cookieCheckpoint) {
 	m := g.fields.names
 	sym := &m.key[b]
 	s.shape += sym.shape
@@ -288,7 +289,7 @@ func (s *cookieScan) name(g *CookieGrammar, b byte, at int, space bool) {
 		s.actions |= s.head
 		out := &d.out[s.head&headRow]
 		if s.tail != 0 {
-			s.tail = d.advanceTail(&s.event, &s.seen, s.tail, b, space, s.hash, at, &s.prior)
+			s.tail = d.advanceTail(&s.event, &s.seen, s.tail, b, space, s.hash, at, proof)
 		} else if out.resume != 0 {
 			s.tail, s.seen = out.resume, out.fragmentFacts&d.prefixFacts
 			d.observePrefix(&s.event, s.hash, s.seen)
@@ -445,7 +446,8 @@ func (r *CookieReader) complete(end int, out *CookieEvent, raw []byte) {
 		}
 		if d := g.compact; d != nil {
 			e.FragmentFacts |= d.out[s.lastHead&headRow].fragmentFacts
-			d.finishPrefix(e, s.prior, raw)
+			d.finishPrefix(e, &r.proof, raw)
+			r.proof.release()
 		}
 		if f := g.fragment; f != nil {
 			e.commitFragment(f, s.trimBounds)

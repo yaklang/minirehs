@@ -174,3 +174,87 @@ func TestCookieFragmentComparisonDeclarations(t *testing.T) {
 		}
 	}
 }
+
+func TestCookieStreamingComparison(t *testing.T) {
+	g, s := cookieCompareFixture(t)
+	ref, err := g.WithComparedFragmentSuffixes(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, err := g.WithStreamingFragmentComparison(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.MaxBytes++
+	if _, e := g.WithStreamingFragmentComparison(s); e == nil {
+		t.Fatal("accepted an unbounded register")
+	}
+	if ref.compact.tail.comparison.stream || !plan.compact.tail.comparison.stream {
+		t.Fatal("mutated shared grammar")
+	}
+	lim := strings.Repeat("a", 253)
+	src := []byte("note a:a;note A:a; note x:yy; note tea:tea!; note 北:北;note 月:水;note a:z=value;note a:;note a:b;note " + lim + ":" + lim + ";note " + lim + ":" + lim + "!;note red:red")
+	var events []CookieEvent
+	var e CookieEvent
+	r := ref.Read(src)
+	for r.Next(&e, nil, false) {
+		events = append(events, e)
+	}
+	if len(events) != 12 || !events[0].Has(63) || !events[1].Has(64) || !events[9].Has(63) || !events[10].Has(62) {
+		t.Fatal("comparison oracle", len(events))
+	}
+	q := plan.Read(src)
+	for i, want := range events {
+		if !q.Next(&e, nil, false) || e != want {
+			t.Fatalf("batch event %d", i)
+		}
+	}
+	check := func(cut int) {
+		reader := plan.Reader(nil)
+		n := 0
+		push := func(part []byte, last bool) {
+			for {
+				used, ok := reader.Next(part, last, false, &e)
+				part = part[used:]
+				if !ok {
+					break
+				}
+				if n >= len(events) || events[n] != e {
+					t.Fatalf("cut %d event %d", cut, n)
+				}
+				if reader.proof != (cookieCheckpoint{}) {
+					t.Fatal("comparison retained after commit")
+				}
+				n++
+			}
+		}
+		if cut < 0 {
+			var buf [1]byte
+			for _, c := range src {
+				buf[0] = c
+				push(buf[:], false)
+				buf[0] = 0
+			}
+			push(nil, true)
+		} else {
+			push(src[:cut], false)
+			push(src[cut:], true)
+		}
+		if n != len(events) {
+			t.Fatal("incomplete event set")
+		}
+	}
+	for i := -1; i <= len(src); i++ {
+		check(i)
+	}
+	if n := testing.AllocsPerRun(25, func() { check(7) }); n != 0 {
+		t.Fatal("reader allocations", n)
+	}
+	if n := testing.AllocsPerRun(25, func() {
+		r := plan.Read(src)
+		for r.Next(&e, nil, false) {
+		}
+	}); n != 0 {
+		t.Fatal("batch allocations", n)
+	}
+}

@@ -28,10 +28,6 @@ type cookieMark struct{ end, value uint16 }
 // used for a prefix limit is now the residual classifier state. No byte
 // is retained or replayed when a later mark replaces the current one.
 func (op cookieTailOp) observe(x *CookieSpan, m *ASCIIClassifier, q cookieContinuation, offset int, b byte, space bool, prior *cookieMark) cookieContinuation {
-	if op.left || op.right {
-		op.markComparison(prior, x, offset)
-		return 0
-	}
 	if offset >= 65535 {
 		return 0
 	}
