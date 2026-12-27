@@ -234,7 +234,7 @@ func (s *RegionScanner) push(index int, data []byte, mode regionMode) (bool, err
 	if s.arenaOn {
 		curPending = s.arena.pending
 	}
-	if d := s.outputs; d != nil && d.receiver != nil {
+	if d := s.outputs; d.listening() {
 		d.slots[curPending] = d.next
 		d.next = outputBinding{}
 	}
@@ -518,6 +518,7 @@ func (s *RegionScanner) abort() {
 		}
 		s.outputs.owned = nil
 		s.outputs.receiver = nil
+		s.outputs.resolve = nil
 		s.outputs.next = outputBinding{}
 	}
 	s.opts = StreamOptions{}

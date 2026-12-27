@@ -87,12 +87,13 @@ type outputBinding struct {
 type regionDelivery struct {
 	owned    *octetDelivery
 	receiver RegionReceiver
+	resolve  RegionResolver
 	next     outputBinding
 	slots    [maxArenaRegions]outputBinding
 }
 
 func (s *RegionScanner) active() bool {
-	return s.visit != nil || s.outputs != nil && s.outputs.receiver != nil
+	return s.visit != nil || s.outputs.listening()
 }
 
 // BeginOutputs starts a read-only sequence. Every field is delivered
@@ -122,7 +123,7 @@ func (s *RegionScanner) enableReceiver(receiver RegionReceiver) {
 // field. During an incremental migration, independent consumers of the
 // same lane can subscribe before the original visitor runs.
 func (s *RegionScanner) SelectOutputs(receiver RegionReceiver) error {
-	if s.visit == nil || s.stats.Seen != 0 || s.outputs != nil && s.outputs.receiver != nil {
+	if s.visit == nil || s.stats.Seen != 0 || s.outputs.listening() {
 		return errRegionState
 	}
 	if receiver == nil {
@@ -136,7 +137,7 @@ func (s *RegionScanner) SelectOutputs(receiver RegionReceiver) error {
 // A pure output sequence is always exclusive. Unbound fields in such
 // sequences use field-local offsets and the zero role.
 func (s *RegionScanner) OutputNext(field RegionIdentity, exclusive bool) error {
-	if s.outputs == nil || s.outputs.receiver == nil || s.outputs.next.active {
+	if !s.outputs.listening() || s.outputs.next.active {
 		return errRegionState
 	}
 	if field.RawStart < -1 {
@@ -147,14 +148,20 @@ func (s *RegionScanner) OutputNext(field RegionIdentity, exclusive bool) error {
 }
 
 func (s *RegionScanner) deliver(slot, index int, data []byte, sc *Scratch) {
-	if d := s.outputs; d != nil && d.receiver != nil {
+	if d := s.outputs; d.listening() {
 		b := d.slots[slot]
 		if b.active || s.visit == nil {
 			if a := s.program.octets; a != nil {
 				a.prepare(d, sc, data)
 			}
-			d.receiver(RegionOutput{index: index, field: b.field, width: len(data), lane: sc})
-			if b.exclusive || s.visit == nil {
+			out := RegionOutput{index: index, field: b.field, width: len(data), lane: sc}
+			resolved := false
+			if d.resolve != nil {
+				resolved = d.resolve(out) == RegionResolved
+			} else {
+				d.receiver(out)
+			}
+			if resolved || b.exclusive || s.visit == nil {
 				return
 			}
 		}
