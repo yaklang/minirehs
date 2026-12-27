@@ -32,6 +32,7 @@ func (s *RegionScanner) ReuseUnobservedRegions() bool {
 // The original eight scratches are the only storage for scan results.
 // A bucket can become stale when a lane is replaced. It is only a hint.
 type regionSharing struct {
+	epochs  [8]int
 	buckets [64]uint8
 	data    [8][]byte
 	modes   [8]regionMode
@@ -101,6 +102,7 @@ func (s *RegionScanner) scanShared(out []*Scratch) error {
 	if !duplicate {
 		for i, d := range data {
 			m.data[i], m.modes[i] = d, s.decoding.at(i)
+			m.epochs[i] = s.stats.Scanned + i + 1
 			m.buckets[ref[i]-miss] = uint8(i + 1)
 		}
 		return s.program.scanStreamBatchWS(data, s.ctx, s.opts, out, s.decoding, s.ensureExecWS())
@@ -117,6 +119,7 @@ func (s *RegionScanner) scanShared(out []*Scratch) error {
 			free &= free - 1
 			mode := s.decoding.at(i)
 			m.data[k], m.modes[k] = d, mode
+			m.epochs[k] = s.stats.Scanned + i + 1
 			m.buckets[id-miss] = uint8(k + 1)
 			m.dirty = true
 			out[i] = s.lanes[k]

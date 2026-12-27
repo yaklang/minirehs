@@ -13,10 +13,11 @@ type RegionIdentity struct {
 // individual decisions and spans when retaining results past this point.
 // A zero output or a missing track never establishes absence.
 type RegionOutput struct {
-	index int
-	field RegionIdentity
-	width int
-	lane  *Scratch
+	source RegionSource
+	index  int
+	field  RegionIdentity
+	width  int
+	lane   *Scratch
 }
 
 func (o RegionOutput) Index() int { return o.index }
@@ -85,6 +86,7 @@ type outputBinding struct {
 }
 
 type regionDelivery struct {
+	all      bool
 	commit   RegionCommit
 	owned    *octetDelivery
 	receiver RegionReceiver
@@ -155,11 +157,15 @@ func (s *RegionScanner) deliver(slot, index int, data []byte, sc *Scratch) {
 			d.commit(index)
 			return
 		}
-		if b.active || s.visit == nil {
-			if a := s.program.octets; a != nil {
+		if b.active || d.all || s.visit == nil {
+			if a := s.program.octets; a != nil && (b.active || s.visit == nil) {
 				a.prepare(d, sc, data)
 			}
 			out := RegionOutput{index: index, field: b.field, width: len(data), lane: sc}
+			if s.shared.dirty {
+				k := sc.regionLaneIndex
+				out.source = RegionSource{slot: k + 1, serial: s.shared.epochs[k]}
+			}
 			resolved := false
 			if d.resolve != nil {
 				resolved = d.resolve(out) == RegionResolved

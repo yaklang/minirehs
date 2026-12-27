@@ -106,3 +106,29 @@ func (sc *Scratch) categoryOverlap(a, b TrackKind) (both, either int, ok bool) {
 	}
 	return both, either, true
 }
+
+// RegionSource describes the identity of an immutable projection in the
+// current message. It is not an input handle. A slot can be overwritten
+// by a future batch. Compare the entire value to establish identity.
+// Never carry an identity through Finish, abort or a new sequence.
+type RegionSource struct {
+	serial int
+	slot   uint8
+}
+
+// Slot returns a one-based projection slot (1..8), or zero when sharing
+// is unavailable. The field identity, range and role remain independent.
+func (s RegionSource) Slot() int { return int(s.slot) }
+
+func (o RegionOutput) Source() RegionSource { return o.source }
+
+// ResolveFields registers a single result stage on all real fields.
+// Individual OutputNext bindings may additionally select role-specific
+// octet projections. Cached tickets have no lexical stage at all.
+func (s *RegionScanner) ResolveFields(fn RegionResolver) error {
+	if err := s.ResolveOutputs(fn); err != nil {
+		return err
+	}
+	s.outputs.all = true
+	return nil
+}
