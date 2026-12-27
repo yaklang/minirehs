@@ -17,6 +17,11 @@ import (
 // to know the length up front.
 type DistributionSpec struct {
 	RollupSpec
+	// Syntax tracks the strongest punctuation window even across chunks.
+	Syntax bool
+	// Groups requests a six-way partition instead of the two independent
+	// split sets. Codes are in [0, 5]. The plan copies the table.
+	Groups                 *[256]uint8
 	ExtraTags              [256]uint8
 	AlternativeLag2        [256]bool
 	AdaptiveAfter, Divisor int
@@ -26,6 +31,7 @@ type distributionOp struct {
 	rollupOp
 	flags     uint16
 	alternate bool
+	group     uint8
 }
 
 // DistributionPlan contains only immutable tables. Its close schedule
@@ -36,7 +42,7 @@ type DistributionPlan struct {
 	edges                         [8][8]rollupEdge
 	closes                        []uint64
 	limit, window, after, divisor int
-	sketch                        bool
+	sketch, syntax, groups        bool
 }
 
 func CompileDistribution(spec DistributionSpec) (*DistributionPlan, error) {
@@ -51,12 +57,19 @@ func CompileDistribution(spec DistributionSpec) (*DistributionPlan, error) {
 	if err != nil {
 		return nil, err
 	}
-	p := &DistributionPlan{limit: n, window: w, after: spec.AdaptiveAfter, divisor: spec.Divisor, sketch: cfg.FoldedSketch, edges: basis.edges}
+	p := &DistributionPlan{limit: n, window: w, after: spec.AdaptiveAfter, divisor: spec.Divisor, sketch: cfg.FoldedSketch, syntax: spec.Syntax, groups: spec.Groups != nil, edges: basis.edges}
 	for b, op := range basis.symbols {
 		if op.class == 0 && (spec.ExtraTags[b] != 0 || spec.AlternativeLag2[b]) {
 			return nil, errors.New("ragel: optional output on excluded symbol")
 		}
-		p.ops[b] = distributionOp{op, uint16(op.tags) | uint16(spec.ExtraTags[b])<<8, spec.AlternativeLag2[b]}
+		var group uint8
+		if spec.Groups != nil {
+			group = spec.Groups[b]
+			if group >= 6 || cfg.Symbols[b].Split != 0 {
+				return nil, errors.New("ragel: invalid distribution group or conflicting split")
+			}
+		}
+		p.ops[b] = distributionOp{op, uint16(op.tags) | uint16(spec.ExtraTags[b])<<8, spec.AlternativeLag2[b], group}
 	}
 	if w == 0 || n < 2*w {
 		p.window = 0
@@ -92,6 +105,11 @@ type DistributionSplit struct{ Head, Total uint16 }
 // publishes its width only. Fields above the budget are distinguishable
 // from fields that leave the declared alphabet.
 type Distribution struct {
+	// Groups, Alphabet and Syntax are populated only for complete views
+	// that subscribed to the corresponding projection.
+	Groups                    [6]DistributionSplit
+	Alphabet                  [4]uint64
+	Syntax                    SyntaxWindow
 	Width                     int
 	Counts, Channels          [8]uint16
 	Split                     [2]DistributionSplit
@@ -168,7 +186,8 @@ type DistributionReader struct {
 	previous         uint8
 	hist             [256]uint16
 	repeated         [4]uint64
-	halves           [2][64]uint64
+	halves           [3][64]uint64
+	syntax           syntaxWindowAccum
 	sliding          distributionWindow
 	limits           [64]distributionRange
 	strides          uint64
@@ -228,8 +247,28 @@ func (r *DistributionReader) Put(b byte) {
 	}
 	r.out.LastTags = op.flags
 	j := (i >> 6) & 63
-	r.halves[0][j] |= uint64(op.splitA) << (i & 63)
-	r.halves[1][j] |= uint64(op.splitB) << (i & 63)
+	if p.groups {
+		// Three bit planes retain positions, never input spellings. For a
+		// known width the midpoint is fixed and no position state is needed.
+		r.out.Alphabet[b>>6] |= 1 << (b & 63)
+		g := &r.out.Groups[op.group]
+		g.Total++
+		if r.expected != 0 {
+			if i < r.expected/2 {
+				g.Head++
+			}
+		} else {
+			r.halves[0][j] |= uint64(op.group&1) << (i & 63)
+			r.halves[1][j] |= uint64(op.group>>1&1) << (i & 63)
+			r.halves[2][j] |= uint64(op.group>>2) << (i & 63)
+		}
+	} else {
+		r.halves[0][j] |= uint64(op.splitA) << (i & 63)
+		r.halves[1][j] |= uint64(op.splitB) << (i & 63)
+	}
+	if p.syntax {
+		r.syntax.push(i, b)
+	}
 	if i > 0 && byte(r.history) == b {
 		r.out.Adjacent++
 	}
@@ -291,14 +330,32 @@ func (r *DistributionReader) Finish() Distribution {
 	}
 	v := r.out
 	collectDistribution(&v, r.counts, r.channels)
-	for lane := range r.halves {
-		x := &v.Split[lane]
-		for k := 0; k < (n+63)>>6; k++ {
-			block := r.halves[lane][k]
-			x.Total += uint16(bits.OnesCount64(block))
-			left := n/2 - k*64
-			if left > 0 {
-				x.Head += uint16(bits.OnesCount64(block & (uint64(1)<<left - 1)))
+	if p.syntax {
+		a := r.syntax
+		v.Syntax = a.finish(n)
+	}
+	if p.groups {
+		if r.expected == 0 {
+			for offset := 0; offset < n/2; offset += 64 {
+				k := offset >> 6
+				valid := uint64(1)<<(n/2-offset) - 1
+				low, mid, hi := r.halves[0][k], r.halves[1][k], r.halves[2][k]
+				masks := [6]uint64{^(hi | mid | low), low &^ (hi | mid), mid &^ (hi | low), mid & low, hi &^ low, hi & low}
+				for group, positions := range masks {
+					v.Groups[group].Head += uint16(bits.OnesCount64(positions & valid))
+				}
+			}
+		}
+	} else {
+		for lane := range v.Split {
+			x := &v.Split[lane]
+			for k := 0; k < (n+63)>>6; k++ {
+				block := r.halves[lane][k]
+				x.Total += uint16(bits.OnesCount64(block))
+				left := n/2 - k*64
+				if left > 0 {
+					x.Head += uint16(bits.OnesCount64(block & (uint64(1)<<left - 1)))
+				}
 			}
 		}
 	}
