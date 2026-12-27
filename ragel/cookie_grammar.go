@@ -31,10 +31,10 @@ type CookieGrammar struct {
 // unambiguous only at the separator. Do not schedule a late decoder or
 // leak provisional key facts into a later fragment.
 func CompileCookieSchema(spec CookieSchema) (*CookieGrammar, error) {
-	return compileCookieSchema(spec, nil, nil, 0)
+	return compileCookieSchema(spec, nil, CookieFragmentPlan{})
 }
 
-func compileCookieSchema(spec CookieSchema, names *TextPlan, forms *ASCIIClassifier, first FactID) (*CookieGrammar, error) {
+func compileCookieSchema(spec CookieSchema, names *TextPlan, projection CookieFragmentPlan) (*CookieGrammar, error) {
 	p, err := CompileCookiePlan(spec.Fields)
 	if err != nil {
 		return nil, err
@@ -54,7 +54,7 @@ func compileCookieSchema(spec CookieSchema, names *TextPlan, forms *ASCIIClassif
 		g.fragment = f
 	}
 	if g.fragment != nil || names != nil {
-		g.compact = compileCookieHead(p, g.fragment, spec.Fragment.Words, names, forms, first)
+		g.compact = compileCookieHead(p, g.fragment, spec.Fragment.Words, names, projection)
 		if names != nil && g.compact == nil {
 			return nil, errors.New("ragel: Cookie head exceeds projection budget")
 		}
@@ -107,12 +107,15 @@ type CookieReader struct {
 }
 
 type cookieScan struct {
-	marks                           windowCursor
-	words                           cookieWordState
-	event                           CookieEvent
-	head, actions, lastHead         uint16
-	pendingClasses                  Class
-	nameState, starts, seen         uint64
+	marks                         windowCursor
+	words                         cookieWordState
+	event                         CookieEvent
+	head, actions, lastHead, tail uint16
+	pendingClasses                Class
+	nameState, starts             uint64
+	// These observers are mutually exclusive: accumulated name hits for
+	// the general key matcher or prefix facts for a compact continuation.
+	seen                            uint64
 	shape, hash                     uint32
 	invalid                         uint8
 	header, headerEnd               uint16
@@ -249,6 +252,11 @@ func (s *cookieScan) name(g *CookieGrammar, b byte, at int, space bool) {
 		s.head = d.step(s.head, d.symbol[b])
 		s.actions |= s.head
 		out := &d.out[s.head&headRow]
+		if s.tail != 0 {
+			s.tail = d.advanceTail(&s.event, &s.seen, s.tail, b, space)
+		} else if out.resume != 0 {
+			s.tail, s.seen = out.resume, out.fragmentFacts&d.prefixFacts
+		}
 		s.pendingClasses |= out.nameHit
 		s.fragWords |= out.fragment & d.sticky
 		if !space {
@@ -309,7 +317,7 @@ func (s *cookieScan) equal(g *CookieGrammar, at int, raw []byte, names *CookieNa
 		e.NameMatch = s.seen&m.hit != 0 || s.nameState&m.exact != 0
 		e.BadName = s.invalid != 0 || e.Start == at
 	}
-	e.FragmentWords = 0
+	e.FragmentWords, e.FragmentFacts = 0, 0
 	if at > e.Start {
 		if names != nil {
 			e.Duplicate, e.DuplicateUnknown = names.observe(raw[e.Start:at], s.hash)
@@ -386,7 +394,7 @@ func (r *CookieReader) complete(end int, out *CookieEvent) {
 			}
 		}
 		if d := g.compact; d != nil {
-			e.FragmentFacts = d.out[s.lastHead&headRow].fragmentFacts
+			e.FragmentFacts |= d.out[s.lastHead&headRow].fragmentFacts
 		}
 		if f := g.fragment; f != nil {
 			e.commitFragment(f, s.trimBounds)
