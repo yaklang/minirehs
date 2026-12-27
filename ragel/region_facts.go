@@ -150,3 +150,13 @@ func (o RegionOutput) Statistics() Observation[StreamStats] {
 	}
 	return Observation[StreamStats]{&o.lane.Stats}
 }
+
+// Entropy exposes the bit-per-octet reduction of this exact raw region.
+// A certified-only lane or a histogram outside the compiled budget has
+// no reduction. A valid all-equal field can legitimately return zero.
+func (o RegionOutput) Entropy() (float64, bool) {
+	if o.Length(TrackRaw) == 0 || o.width != o.lane.Stats.BytesTotal {
+		return 0, false
+	}
+	return o.lane.CachedRawEntropy()
+}
