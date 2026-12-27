@@ -56,6 +56,7 @@ type FlowBinding struct {
 }
 
 type FlowSchema struct {
+	Cookies           FlowCookies
 	Request, Response FlowHTTP
 	Grammar           Schema
 	Bindings          []FlowBinding
@@ -72,6 +73,7 @@ type flowRoute struct {
 // FlowPlan is immutable. Dispatch does not search for a registration at
 // run time. Multiple physical parts can share a single role and its DFA.
 type FlowPlan struct {
+	cookies           FlowCookies
 	request, response FlowHTTP
 	fields            [flowParts]flowRoute
 	grammar           *GrammarPlan
@@ -88,7 +90,10 @@ func CompileFlow(spec FlowSchema) (*FlowPlan, error) {
 	if err := spec.Response.validate(true); err != nil {
 		return nil, err
 	}
-	p := &FlowPlan{maxFields: spec.MaxFields, request: spec.Request, response: spec.Response}
+	if err := spec.Cookies.validate(); err != nil {
+		return nil, err
+	}
+	p := &FlowPlan{cookies: spec.Cookies, maxFields: spec.MaxFields, request: spec.Request, response: spec.Response}
 	if p.maxFields == 0 {
 		p.maxFields = 1024
 	}

@@ -3,6 +3,7 @@ package ragel
 // FlowCursor belongs to one message at a time. It never retains a source
 // slice. Call Reset for the next request, response or standalone field.
 type FlowCursor struct {
+	cookies       cookieFlow
 	http          flowHTTPStream
 	plan          *FlowPlan
 	sink          FlowSink
@@ -29,6 +30,11 @@ func (r *FlowCursor) Reset(p *FlowPlan, kind FlowKind, base int, sink FlowSink) 
 	r.plan, r.kind, r.pos, r.sink = p, kind, base, sink
 	r.stats, r.status, r.done = FlowStats{}, 0, false
 	r.f.reset(p.grammar)
+	cookieSpec := p.cookies
+	if kind != FlowRequest && kind != FlowCookie {
+		cookieSpec = FlowCookies{}
+	}
+	r.cookies.reset(cookieSpec)
 	r.pair = flowPair{}
 	r.unbound = httpAtoms{}
 	switch kind {
@@ -133,6 +139,9 @@ func (r *FlowCursor) Feed(src []byte, final bool) (int, error) {
 	r.pos += len(src)
 	r.stats.WireBytes += len(src)
 	r.done = final
+	if final && r.cookies.names.space != nil {
+		r.cookies.release()
+	}
 	r.feeding = false
 	return len(src), nil
 }
@@ -146,6 +155,7 @@ type flowPair struct {
 	key, value                       FlowPart
 	separator                        byte
 	trim, active, inValue, uncertain bool
+	cookie, after                    bool
 	parent                           int
 	pending, start                   int
 	spaces                           [8]byte
@@ -156,6 +166,7 @@ func (p *flowPair) reset(key, value FlowPart, separator byte, trim bool) {
 	p.key, p.value, p.separator, p.trim = key, value, separator, trim
 	p.active, p.inValue, p.uncertain = false, false, false
 	p.pending, p.parent = 0, 0
+	p.after, p.cookie = false, false
 }
 
 func (p *flowPair) space(r *FlowCursor, b byte, pos int) {
@@ -178,6 +189,9 @@ func (p *flowPair) flush(r *FlowCursor) {
 	at := p.start
 	for i := 0; i < p.pending; i++ {
 		for count := p.runs[i]; count > 0; count-- {
+			if p.cookie {
+				r.cookies.accept(p.spaces[i], at)
+			}
 			r.f.put(p.spaces[i], at)
 			at++
 		}
@@ -187,7 +201,8 @@ func (p *flowPair) flush(r *FlowCursor) {
 
 func (p *flowPair) step(r *FlowCursor, b byte, pos int) {
 	if b == p.separator {
-		p.end(r)
+		p.finishPart(r, true)
+		p.after = true
 		return
 	}
 	if !p.active {
@@ -198,6 +213,10 @@ func (p *flowPair) step(r *FlowCursor, b byte, pos int) {
 		r.f.stream.prior, r.f.stream.uncertain = 0, 0
 		p.parent = r.stats.Fields
 		r.open(p.key, p.parent, pos)
+		p.cookie = p.key == FlowCookieName && r.cookies.reader.grammar != nil
+		if p.cookie {
+			r.cookies.begin(pos, p.after, r.plan.cookies.ExtraForms)
+		}
 	}
 	if !r.f.stream.active {
 		r.unbound.put(b)
@@ -212,6 +231,9 @@ func (p *flowPair) step(r *FlowCursor, b byte, pos int) {
 		p.flush(r)
 		p.uncertain = false
 	}
+	if p.cookie {
+		r.cookies.accept(b, pos)
+	}
 	if b == '=' && !p.inValue {
 		r.close(0)
 		p.inValue = true
@@ -221,13 +243,18 @@ func (p *flowPair) step(r *FlowCursor, b byte, pos int) {
 	r.f.put(b, pos)
 }
 
-func (p *flowPair) end(r *FlowCursor) {
+func (p *flowPair) end(r *FlowCursor) { p.finishPart(r, false) }
+func (p *flowPair) finishPart(r *FlowCursor, separator bool) {
 	if !p.active {
 		return
 	}
 	var status GrammarStatus
 	if p.uncertain {
 		status = Overflow | Recovered
+	}
+	if p.cookie && r.f.stream.active {
+		r.f.cookie = r.cookies.end(p.pending != 0 && (separator || r.kind == FlowCookie))
+		status |= r.f.cookie.Status
 	}
 	r.f.id.Bare = !p.inValue
 	if p.key == FlowSetCookieName {

@@ -340,6 +340,9 @@ func (r *FlowCursor) feedHTTP(src []byte, final bool) (int, error) {
 			r.close(Partial | Invalid)
 		}
 		r.done = true
+		if r.cookies.names.space != nil {
+			r.cookies.release()
+		}
 	}
 	return i, nil
 }

@@ -1,6 +1,7 @@
 package ragel
 
 type flowField struct {
+	cookie              *CookieEvent
 	rolls               [2]rollupState
 	id                  FlowIdentity
 	raw, decoded        flowFold
@@ -18,6 +19,7 @@ func (f *flowField) reset(plan *GrammarPlan) {
 // The unmodified prefix has one physical lexer. Save only the live state
 // at the first transform. No earlier input chunk needs to be available.
 func (f *flowField) open(p *FlowPlan, part FlowPart, ordinal, parent, start int) {
+	f.cookie = nil
 	f.id = FlowIdentity{Part: part, Ordinal: ordinal, Parent: parent}
 	rec := &p.fields[part]
 	s := &f.stream

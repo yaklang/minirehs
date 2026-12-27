@@ -208,8 +208,6 @@ func (r *CookieReader) next(chunk []byte, final, extra bool, out *CookieEvent, r
 	if r.done {
 		return 0, false
 	}
-	g := r.grammar
-	s := &r.pair
 	for _, b := range chunk {
 		at := r.pos
 		used++
@@ -227,28 +225,9 @@ func (r *CookieReader) next(chunk []byte, final, extra bool, out *CookieEvent, r
 			if space {
 				continue
 			}
-			r.started = true
-			m := g.fields.names
-			*s = cookieScan{event: CookieEvent{CookiePair: CookiePair{Start: at, Equal: -1, First: !r.afterSeparator}},
-				starts: m.starts | m.anchored, hash: 2166136261, colon: -1, head: r.headStart, formState: 1,
-				extra: extra && g.extra != nil}
+			r.beginPair(at, extra)
 		}
-		item := &s.event
-		if !space {
-			item.End = at + 1
-		}
-		if item.Equal >= 0 {
-			s.value(g, b, at-item.Equal-1, space)
-		} else if b == '=' {
-			s.equal(g, at, raw, names, r.names)
-		} else {
-			if n := r.names; n != nil {
-				if j := n.used + at - item.Start; j < len(n.space) {
-					n.space[j] = b
-				}
-			}
-			s.name(g, b, at, space)
-		}
+		r.acceptPairByte(b, at, space, raw, names)
 	}
 	if final {
 		r.done = true
@@ -258,6 +237,35 @@ func (r *CookieReader) next(chunk []byte, final, extra bool, out *CookieEvent, r
 		}
 	}
 	return used, false
+}
+
+func (r *CookieReader) beginPair(at int, extra bool) {
+	g := r.grammar
+	r.started = true
+	m := g.fields.names
+	r.pair = cookieScan{event: CookieEvent{CookiePair: CookiePair{Start: at, Equal: -1, First: !r.afterSeparator}},
+		starts: m.starts | m.anchored, hash: 2166136261, colon: -1, head: r.headStart, formState: 1,
+		extra: extra && g.extra != nil}
+}
+
+func (r *CookieReader) acceptPairByte(b byte, at int, space bool, raw []byte, names *CookieNames) {
+	g, s := r.grammar, &r.pair
+	item := &s.event
+	if !space {
+		item.End = at + 1
+	}
+	if item.Equal >= 0 {
+		s.value(g, b, at-item.Equal-1, space)
+	} else if b == '=' {
+		s.equal(g, at, raw, names, r.names)
+	} else {
+		if n := r.names; n != nil {
+			if j := n.used + at - item.Start; j < len(n.space) {
+				n.space[j] = b
+			}
+		}
+		s.name(g, b, at, space)
+	}
 }
 
 func (s *cookieScan) name(g *CookieGrammar, b byte, at int, space bool) {
