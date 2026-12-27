@@ -8,9 +8,21 @@ import (
 
 func testRequestPlan(t *testing.T) *RequestRecordPlan {
 	t.Helper()
-	p := testHTTPRecord(t, false)
+	return testRequestPlanForTarget(t, nil)
+}
+
+// Bind both consumers at compile time. A different target alphabet also
+// changes the byte columns owned by the path plan.
+func testRequestPlanForTarget(t *testing.T, target *LiteralMask) *RequestRecordPlan {
+	t.Helper()
+	spec := testHTTPRecordSpec(t, false)
+	spec.Target = target
 	var err error
-	p.pseudo, err = CompileHeaderPlan(HeaderSpec{Keys: []HeaderKey{{Name: "method"}, {Name: "path"}, {Name: "authority"}}})
+	spec.Pseudo, err = CompileHeaderPlan(HeaderSpec{Keys: []HeaderKey{{Name: "method"}, {Name: "path"}, {Name: "authority"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := CompileRecordHTTPPlan(spec)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -22,7 +34,10 @@ func testRequestPlan(t *testing.T) *RequestRecordPlan {
 	if err != nil {
 		t.Fatal(err)
 	}
-	path, err := CompilePathSchema(PathSchema{Whole: mask})
+	if target == nil {
+		target = mask
+	}
+	path, err := CompilePathSchema(PathSchema{Whole: target})
 	if err != nil {
 		t.Fatal(err)
 	}

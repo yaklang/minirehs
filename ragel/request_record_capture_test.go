@@ -115,14 +115,17 @@ func TestRequestRecordCaptureStorage(t *testing.T) {
 // An independent capture cursor with the same dictionary is an oracle
 // for both words, including when the two target grammars disagree.
 func TestRequestRecordCaptureTarget(t *testing.T) {
-	p := testRequestPlan(t)
 	terms := []LiteralBit{{0, "notes"}, {1, "june"}, {72, "may"}, {76, "calendar"}}
 	mask, err := CompileLiteralMask(terms)
 	if err != nil {
 		t.Fatal(err)
 	}
-	p.records.target = mask
-	p.path.mask = mask
+	p := testRequestPlanForTarget(t, mask)
+	var lines [3]RecordHTTPLine
+	_, capture := p.ReadCapture([]byte("GET /notes/May?view=calendar HTTP/1.1\r\nHost: example.test\r\n\r\n"), RequestLine, lines[:], nil)
+	if capture.PathLo != 1 || capture.PathHi != 1<<(72-64) || capture.QueryLo != 0 || capture.QueryHi != 1<<(76-64) {
+		t.Fatalf("wrong shared projections: path %x/%x query %x/%x", capture.PathLo, capture.PathHi, capture.QueryLo, capture.QueryHi)
+	}
 	for _, s := range []string{
 		"GET /notes/May?view=calendar HTTP/1.1\r\nHost: example.test\r\n\r\n",
 		"GET /calendar/June?notes=May HTTP/1.1\nHost: example.test\n\nJune",

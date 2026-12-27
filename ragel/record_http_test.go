@@ -8,6 +8,15 @@ import (
 
 func testHTTPRecord(t *testing.T, strict bool) *RecordHTTPPlan {
 	t.Helper()
+	p, err := CompileRecordHTTPPlan(testHTTPRecordSpec(t, strict))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func testHTTPRecordSpec(t *testing.T, strict bool) RecordHTTPSpec {
+	t.Helper()
 	start, err := CompileStartPlan(StartSpec{Methods: []string{"GET", "HEAD", "POST"}})
 	if err != nil {
 		t.Fatal(err)
@@ -30,12 +39,8 @@ func testHTTPRecord(t *testing.T, strict bool) *RecordHTTPPlan {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p, err := CompileRecordHTTPPlan(RecordHTTPSpec{Start: start, Headers: headers, Pseudo: headers, Head: mask, StrictCRLF: strict,
-		Fields: []RecordHTTPField{{Role: 2, DecimalLimit: 100}, {Role: 3, Parameter: param, Media: media}, {Role: 4, List: headers}}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	return p
+	return RecordHTTPSpec{Start: start, Headers: headers, Pseudo: headers, Head: mask, StrictCRLF: strict,
+		Fields: []RecordHTTPField{{Role: 2, DecimalLimit: 100}, {Role: 3, Parameter: param, Media: media}, {Role: 4, List: headers}}}
 }
 
 type testRecordResult struct {
