@@ -77,7 +77,7 @@ func (w *cookiePrefixLimit) start(e *CookieEvent, t cookieContinuation, offset i
 	} else {
 		n += cookieContinuation(offset)
 	}
-	return t&^(1<<cookieSpanShift) | w.advance(e, n, b)
+	return t&^(1<<cookieSpanShift) | w.advance(e, n, b)<<cookieSpanShift
 }
 
 // One means leading trim. At max+2 the excess could still be trailing
@@ -88,7 +88,7 @@ func (w *cookiePrefixLimit) advance(e *CookieEvent, n cookieContinuation, b byte
 		return 0
 	}
 	if n == w.max+3 || n == 1 && w.trim[b] {
-		return n << cookieSpanShift
+		return n
 	}
 	if n <= w.max {
 		n++
@@ -97,10 +97,13 @@ func (w *cookiePrefixLimit) advance(e *CookieEvent, n cookieContinuation, b byte
 	} else {
 		n = w.max + 3
 	}
-	return n << cookieSpanShift
+	return n
 }
 
 func (p *cookieHeadPlan) finishPrefix(e *CookieEvent) {
+	if x := e.FragmentSpan; x.Start != 0 && (e.FragmentFacts&p.tail.spanOutputs == 0 || x.End <= x.Start || int(x.End) > e.End-e.Start || e.End-e.Start > 65535) {
+		e.FragmentSpan = CookieSpan{}
+	}
 	if e.PrefixExcluded && e.FragmentFacts&p.exclude.trigger == 0 {
 		e.PrefixExcluded = false
 	}

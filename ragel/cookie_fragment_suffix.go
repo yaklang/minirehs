@@ -13,18 +13,22 @@ type CookieFragmentSuffix struct {
 	Count, Reset uint64
 	MaxBytes     int
 	Opaque       byte
+	Span         CookieSuffixSpan
 }
 
 type cookieTail struct {
-	next    [][256]uint16
-	output  []uint64
-	primary uint16
-	ops     []cookieTailOp
+	next        [][256]uint16
+	output      []uint64
+	primary     uint16
+	ops         []cookieTailOp
+	span        *ASCIIClassifier
+	spanOutputs uint64
 }
 
 type cookieTailOp struct {
-	max        cookieContinuation
-	add, reset bool
+	max                         cookieContinuation
+	add, reset                  bool
+	capture, begin, mark, prior bool
 }
 
 // WithFragmentSuffixes replaces dead transitions of disjoint terminal
@@ -71,7 +75,21 @@ func (g *CookieGrammar) WithFragmentSuffixes(specs ...CookieFragmentSuffix) (*Co
 			return nil, err
 		}
 		shift := uint8(p.First - 1)
-		guard := s.Count | s.Reset
+		guard := s.Count | s.Reset | s.Span.Begin | s.Span.Mark
+		if s.Span != (CookieSuffixSpan{}) {
+			if s.Count|s.Reset != 0 || s.Span.Begin == 0 || s.Span.Mark == 0 || s.Span.Forms == nil ||
+				len(s.Span.Forms.next) < 2 || len(s.Span.Forms.next) > cookieSpanMax+1 || p.Prefixes != 0 ||
+				(d.span != nil && d.span != s.Span.Forms) {
+				return nil, errors.New("ragel: invalid Cookie suffix span")
+			}
+			for _, o := range s.Span.Forms.output {
+				if o > 65535 {
+					return nil, errors.New("ragel: Cookie span output budget exceeded")
+				}
+			}
+			d.span = s.Span.Forms
+			d.spanOutputs |= live &^ (guard << shift)
+		}
 		if p.ContinueAfter != "" || shift < h.factShift || s.Opaque > 127 ||
 			s.MaxBytes < 0 || s.MaxBytes >= cookieSpanMax || (s.MaxBytes == 0) != (s.Count == 0) ||
 			guard&^(live>>shift) != 0 || guard&p.Prefixes != 0 || s.Count&s.Reset != 0 || p.Forms.output[1]&^guard != 0 {
@@ -105,13 +123,17 @@ func (d *cookieTail) attach(s CookieFragmentSuffix, trigger uint64, shift uint8)
 				q = m.next[i][s.Opaque]
 			}
 			if q != 0 {
+				if s.Span.Previous && cookieSpace(byte(b)) && m.output[q]&s.Span.Mark != 0 {
+					return errors.New("ragel: previous Cookie mark requires a non-space boundary")
+				}
 				row[b] = offset + q
 			}
 		}
 		o := m.output[i]
 		d.next = append(d.next, row)
-		d.output = append(d.output, (o&^(s.Count|s.Reset))<<shift)
-		d.ops = append(d.ops, cookieTailOp{cookieContinuation(s.MaxBytes), o&s.Count != 0, o&s.Reset != 0})
+		d.output = append(d.output, (o&^(s.Count|s.Reset|s.Span.Begin|s.Span.Mark))<<shift)
+		d.ops = append(d.ops, cookieTailOp{max: cookieContinuation(s.MaxBytes), add: o&s.Count != 0, reset: o&s.Reset != 0,
+			capture: s.Span.Forms != nil, begin: o&s.Span.Begin != 0, mark: o&s.Span.Mark != 0, prior: s.Span.Previous})
 	}
 	found := false
 	for i, o := range d.output[:d.primary] {

@@ -69,6 +69,8 @@ type CookieEvent struct {
 	CookiePair
 	// NameKnown distinguishes a negative raw-key projection from a missing one.
 	NameKnown bool
+	// FragmentSpan is present only on a committed suffix with a selected raw interval.
+	FragmentSpan CookieSpan
 	// NameClasses and NameForms are the optional raw-key projection. A
 	// fragment never publishes them, even if the pending key had a match.
 	NameClasses                  Class
@@ -109,6 +111,7 @@ type CookieReader struct {
 	pos                           int
 	last                          GrammarStatus
 	started, afterSeparator, done bool
+	headStart                     uint16
 	pair                          cookieScan
 }
 
@@ -125,7 +128,8 @@ type cookieScan struct {
 	seen                            uint64
 	shape, hash                     uint32
 	invalid                         uint8
-	header, headerEnd, lastHead     uint16
+	lastHead                        uint16
+	prior                           cookieMark
 	colon                           int
 	fragment                        wordState
 	fragWords                       uint64
@@ -139,7 +143,13 @@ type cookieScan struct {
 
 // Reader starts an independent Cookie field at offset zero.
 func (g *CookieGrammar) Reader(names *CookieNameStore) CookieReader {
-	return CookieReader{grammar: g, names: names}
+	r := CookieReader{grammar: g, names: names}
+	// A standalone orphan classifier starts at one. The compact
+	// head already incorporates it and starts at zero.
+	if g != nil && g.compact == nil {
+		r.headStart = 1
+	}
+	return r
 }
 
 // CookieBatch uses the same transitions as CookieReader with a borrowed
@@ -220,7 +230,7 @@ func (r *CookieReader) next(chunk []byte, final, extra bool, out *CookieEvent, r
 			r.started = true
 			m := g.fields.names
 			*s = cookieScan{event: CookieEvent{CookiePair: CookiePair{Start: at, Equal: -1, First: !r.afterSeparator}},
-				starts: m.starts | m.anchored, hash: 2166136261, colon: -1, header: 1,
+				starts: m.starts | m.anchored, hash: 2166136261, colon: -1, head: r.headStart,
 				extra: extra && g.extra != nil}
 		}
 		item := &s.event
@@ -260,7 +270,7 @@ func (s *cookieScan) name(g *CookieGrammar, b byte, at int, space bool) {
 		s.actions |= s.head
 		out := &d.out[s.head&headRow]
 		if s.tail != 0 {
-			s.tail = d.advanceTail(&s.event, &s.seen, s.tail, b, space, s.hash)
+			s.tail = d.advanceTail(&s.event, &s.seen, s.tail, b, space, s.hash, at, &s.prior)
 		} else if out.resume != 0 {
 			s.tail, s.seen = out.resume, out.fragmentFacts&d.prefixFacts
 			d.observePrefix(&s.event, s.hash, s.seen)
@@ -287,9 +297,9 @@ func (s *cookieScan) name(g *CookieGrammar, b byte, at int, space bool) {
 		if b == ':' {
 			s.colon = at
 		} else {
-			s.header = p.next[s.header][b]
+			s.head = p.next[s.head][b]
 			if !space {
-				s.headerEnd = s.header
+				s.lastHead = s.head
 			}
 		}
 	}
@@ -329,6 +339,7 @@ func (s *cookieScan) equal(g *CookieGrammar, at int, raw []byte, names *CookieNa
 		e.BadName = s.invalid != 0 || e.Start == at
 	}
 	e.FragmentWords, e.FragmentFacts, e.PrefixExcluded, e.PrefixWithinLimit = 0, 0, false, false
+	e.FragmentSpan = CookieSpan{}
 	if at > e.Start {
 		if names != nil {
 			e.Duplicate, e.DuplicateUnknown = names.observe(raw[e.Start:at], s.hash)
@@ -401,7 +412,7 @@ func (r *CookieReader) complete(end int, out *CookieEvent) {
 			if g.compact != nil {
 				e.OrphanHeader = !e.First
 			} else {
-				e.OrphanHeader = p.output[s.headerEnd] != 0
+				e.OrphanHeader = p.output[s.lastHead] != 0
 			}
 		}
 		if d := g.compact; d != nil {

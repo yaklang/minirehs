@@ -360,7 +360,7 @@ func resumeCookie(base, detail uint16) cookieContinuation {
 	return cookieContinuation(base+1) | cookieContinuation(detail)<<cookieLaneBits
 }
 
-func (p *cookieHeadPlan) advanceTail(e *CookieEvent, seen *uint64, tail cookieContinuation, b byte, space bool, hash uint32) cookieContinuation {
+func (p *cookieHeadPlan) advanceTail(e *CookieEvent, seen *uint64, tail cookieContinuation, b byte, space bool, hash uint32, at int, prior *cookieMark) cookieContinuation {
 	prev := tail.base()
 	q := p.tail.next[prev][b]
 	outputs := p.tail.output[q] << p.factShift
@@ -370,20 +370,24 @@ func (p *cookieHeadPlan) advanceTail(e *CookieEvent, seen *uint64, tail cookieCo
 			count = 0
 		}
 		op := p.tail.ops[q-p.tail.primary]
-		if op.reset {
-			count = 0
-		}
-		if op.add && count <= op.max {
-			count++
-		}
-		if count > op.max {
-			outputs = 0
+		if op.capture {
+			count = op.observe(&e.FragmentSpan, p.tail.span, count, at-e.Start, b, space, prior)
+		} else {
+			if op.reset {
+				count = 0
+			}
+			if op.add && count <= op.max {
+				count++
+			}
+			if count > op.max {
+				outputs = 0
+			}
 		}
 	} else if count != 0 {
 		if prev >= p.tail.primary {
 			count = 0
 		} else {
-			count = p.span.advance(e, count, b) >> cookieSpanShift
+			count = p.span.advance(e, count, b)
 		}
 	}
 	r := uint16(tail >> cookieLaneBits & cookieLaneMask)
@@ -415,6 +419,7 @@ func (p *cookieHeadPlan) read(raw []byte, a int, out *CookiePair, e *CookieEvent
 	h = 2166136261
 	var state, seen, trimmed uint16
 	var tail cookieContinuation
+	var prior cookieMark
 	var prefixes uint64
 	var classes Class
 	var sticky, committed uint64
@@ -431,7 +436,7 @@ func (p *cookieHeadPlan) read(raw []byte, a int, out *CookiePair, e *CookieEvent
 		shape += uint32(sym)
 		h = (h ^ uint32(b)) * 16777619
 		if tail != 0 {
-			tail = p.advanceTail(e, &prefixes, tail, b, state&headSpace != 0, h)
+			tail = p.advanceTail(e, &prefixes, tail, b, state&headSpace != 0, h, i, &prior)
 		}
 		if state&(headWord|headSpace|headColon) != 0 {
 			if state&headWord != 0 {
@@ -461,6 +466,7 @@ func (p *cookieHeadPlan) read(raw []byte, a int, out *CookiePair, e *CookieEvent
 	if i < len(raw) && raw[i] == '=' {
 		last := &p.out[state&headRow]
 		e.FragmentFacts, e.PrefixExcluded, e.PrefixWithinLimit = 0, false, false
+		e.FragmentSpan = CookieSpan{}
 		e.NameKnown = p.names
 		e.NameClasses, e.NameForms = classes|last.nameEnd, last.forms
 		out.NameShape = shape
