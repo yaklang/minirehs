@@ -58,8 +58,12 @@ func (v *PercentProjection) ProjectLayer(p *LexicalPlan, data []byte, s *OctetSe
 	if !ok {
 		return LayerFacts{}, false
 	}
+	return projectEmission(f, a, b, v.data, v.mask, s, storage)
+}
+
+func projectEmission(f LexicalFacts, a, b int, data []byte, mask [4]uint64, s *OctetSelection, storage []byte) (LayerFacts, bool) {
 	out := LayerFacts{Lexical: f, Start: a, End: b}
-	if s == nil || a == b || !s.enabled(TrackTrimStats{TrimLen: b - a, FirstByte: v.data[a]}, v.mask) {
+	if s == nil || a == b || !s.enabled(TrackTrimStats{TrimLen: b - a, FirstByte: data[a]}, mask) {
 		return out, true
 	}
 	if s.plan == nil || len(storage) < 2*s.plan.window {
@@ -68,7 +72,7 @@ func (v *PercentProjection) ProjectLayer(p *LexicalPlan, data []byte, s *OctetSe
 	w := s.plan.window
 	var first, second OctetCursor
 	first.Subscribe(s.plan)
-	x, ok := first.Prefix(s.plan.decoder, storage[:w], v.data[a:b])
+	x, ok := first.Prefix(s.plan.decoder, storage[:w], data[a:b])
 	if !ok {
 		return LayerFacts{}, false
 	}

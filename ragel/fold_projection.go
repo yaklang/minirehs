@@ -117,3 +117,25 @@ func (o *FoldProjection) finish(r FoldResult) {
 		o.run.commit(r.Bytes, o.Word)
 	}
 }
+
+// ObserveLexicon subscribes before the first source byte. Unlike word
+// callbacks this also preserves matches spanning several word tokens.
+func (r *FoldReader) ObserveLexicon(p *LexicalPlan, cursor *LexicalCursor) error {
+	if r == nil || r.p == nil || cursor == nil || p == nil || r.spelling != nil || r.done || r.n != 0 || r.width != 0 || r.result != (FoldResult{}) {
+		return errGrammarLifecycle
+	}
+	cursor.Reset(p)
+	r.spelling = cursor
+	return nil
+}
+
+// ProjectLayer exposes results only after a successful final commit. The
+// returned mask uses original output case and covers the untrimmed field.
+func (r *FoldReader) ProjectLayer(p *LexicalPlan, s *OctetSelection, storage []byte) (LayerFacts, [4]uint64, bool) {
+	if r == nil || !r.done || r.result.Status != 0 || r.spelling == nil || r.spelling.plan != p || p == nil || r.spelling.width != r.result.Bytes || r.result.Bytes == 0 {
+		return LayerFacts{}, [4]uint64{}, false
+	}
+	f, a, b := r.spelling.Facts()
+	v, ok := projectEmission(f, a, b, r.dst[:r.result.Bytes], r.seen, s, storage)
+	return v, r.seen, ok
+}

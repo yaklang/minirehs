@@ -99,6 +99,8 @@ type FoldReader struct {
 	p                     *FoldPlan
 	dst                   []byte
 	out                   *FoldProjection
+	spelling              *LexicalCursor
+	seen                  [4]uint64
 	result                FoldResult
 	word                  LexemeMatch
 	inWord, altered, done bool
@@ -288,6 +290,10 @@ func (r *FoldReader) rewrite(sym SymbolValue, width int, tail []byte) bool {
 func (r *FoldReader) emit(c byte, width int, changed bool) {
 	pos := r.result.Bytes
 	r.dst[pos] = c
+	if r.spelling != nil {
+		r.spelling.Push(c)
+		r.seen[c>>6] |= 1 << (c & 63)
+	}
 	r.prev = c
 	r.result.Changed = r.result.Changed || changed
 	if w := r.p.words; w != nil {

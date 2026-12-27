@@ -253,3 +253,45 @@ func TestFoldCutAtLimit(t *testing.T) {
 		}
 	}
 }
+
+func TestFoldLayerConsumption(t *testing.T) {
+	plan, err := CompileFoldPlan(sampleFoldSpec(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lex, err := CompileLexicalPlan([]Word{{ID: 1, Text: "abfi", Match: WordPrefix, FoldASCII: true}, {ID: 2, Text: "red", Match: WordContains, FoldASCII: true}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sel := (OctetGate{Min: 1, Max: 80, Required: "\\"}).Compile(sampleOctets(t))
+	for _, s := range []string{" Ａbﬁ red  ", "A\u200bbﬁ", " b\\x4cue  ", " \t ", "\xf2\xff", "Ａbﬁ\x81", string(bytes.Repeat([]byte("Ａ"), 29))} {
+		for i := 0; i <= len(s); i++ {
+			var buf [80]byte
+			var x LexicalCursor
+			var temp [16]byte
+			r := plan.Start(buf[:], nil)
+			if r.ObserveLexicon(lex, &x) != nil || r.ObserveLexicon(lex, &x) == nil {
+				t.Fatal("bind")
+			}
+			r.Feed([]byte(s[:i]), false)
+			if _, _, ok := r.ProjectLayer(lex, sel, temp[:]); ok {
+				t.Fatal("partial")
+			}
+			z := r.Feed([]byte(s[i:]), true)
+			got, mask, ok := r.ProjectLayer(lex, sel, temp[:])
+			if ok != (z.Status == 0 && z.Bytes != 0) {
+				t.Fatal("status", i, z)
+			}
+			if !ok {
+				continue
+			}
+			b := buf[:z.Bytes]
+			if mask != BuildByteSetMask(string(b)) || got.Lexical != lex.Read(b) || got.End-got.Start != len(bytes.TrimSpace(b)) {
+				t.Fatalf("projection %d %v", i, got)
+			}
+			if bytes.Contains(b, []byte("\\")) && (got.Layers != 1 || got.Octets.Bits[0] != 1) {
+				t.Fatalf("inner %d %+v", i, got)
+			}
+		}
+	}
+}
