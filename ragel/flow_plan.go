@@ -241,6 +241,9 @@ func (r *flowFold) reset(p *flowRoute, roll *rollupState) {
 		r.roll = roll
 		roll.reset(p.rollup)
 	}
+	r.resetProjection(p)
+}
+func (r *flowFold) resetProjection(p *flowRoute) {
 	r.word = p.word
 	r.run = wordRun{}
 	r.whole = p.word != nil
