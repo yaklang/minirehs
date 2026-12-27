@@ -190,7 +190,7 @@ func (a *SyntaxAlignment) Project(mask uint64) (raw, missing uint64) {
 	return raw, mask &^ a.available
 }
 
-func (a *SyntaxAlignment) align(raw, view *SyntaxFootprint, field *FieldSyntax, sc *Scratch, kind TrackKind) bool {
+func (a *SyntaxAlignment) align(raw, view *SyntaxFootprint, field *FieldSyntax, sc sourceMap, kind TrackKind) bool {
 	if raw == nil || view == nil {
 		return false
 	}
@@ -219,13 +219,16 @@ func (a *SyntaxAlignment) align(raw, view *SyntaxFootprint, field *FieldSyntax, 
 // is unavailable. Consult Project for partial mapping and TrackSyntax
 // for the completeness of the original observations.
 func (sc *Scratch) TrackAlignment(kind TrackKind) (a SyntaxAlignment, ok bool) {
-	ok = a.align(sc.TrackFootprint(TrackRaw), sc.TrackFootprint(kind), nil, sc, kind)
+	if sc == nil {
+		return
+	}
+	ok = a.align(sc.TrackFootprint(TrackRaw), sc.TrackFootprint(kind), nil, sc.sourceMap(), kind)
 	return
 }
 
 // FieldAlignment projects the field view using its own edit map. No
 // assumption is made that generic normalization agrees with the field.
 func (sc *Scratch) FieldAlignment() (a SyntaxAlignment, ok bool) {
-	ok = a.align(sc.TrackFootprint(TrackRaw), sc.FieldFootprint(), sc.FieldSyntax(), nil, TrackRaw)
+	ok = a.align(sc.TrackFootprint(TrackRaw), sc.FieldFootprint(), sc.FieldSyntax(), sourceMap{}, TrackRaw)
 	return
 }

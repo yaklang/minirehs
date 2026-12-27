@@ -1811,37 +1811,8 @@ func (sc *Scratch) NormBytes() []byte {
 	return sc.normBuf[:sc.Stats.NormLen]
 }
 
-func (sc *Scratch) NormRawRange(from, to int) (rawFrom, rawTo int) {
-	if !sc.Stats.HasDecoded || sc.Stats.NormLen <= 0 {
-		return 0, 0
-	}
-	if from < 0 {
-		from = 0
-	}
-	if from >= sc.Stats.NormLen {
-		return sc.Stats.BytesTotal, sc.Stats.BytesTotal
-	}
-	if to <= from {
-		to = from + 1
-	}
-	if to > sc.Stats.NormLen {
-		to = sc.Stats.NormLen
-	}
-	var rf, rt int
-	if sc.bitmapNorm {
-		rf = int(bitmapEndpoint(sc.normRawFrom, from))
-		rt = int(bitmapEndpoint(sc.normRawTo, to-1))
-	} else if len(sc.normBuf) > denseNormLimit {
-		rf = int(normEndpoint(sc.normRawFrom, from))
-		rt = int(normEndpoint(sc.normRawTo, to-1))
-	} else {
-		rf = int(sc.normRawFrom[from])
-		rt = int(sc.normRawTo[to-1])
-	}
-	if rt < rf {
-		rt = rf
-	}
-	return rf, rt
+func (sc *Scratch) NormRawRange(from, to int) (int, int) {
+	return sc.normMap().project(from, to)
 }
 
 func (sc *Scratch) B64Bytes() []byte {
@@ -1856,16 +1827,11 @@ func (sc *Scratch) B64Bytes() []byte {
 // true only when both projections use the same source sextets, regardless
 // of padding. Two tokens with identical text at different offsets are
 // separate sources.
-func (sc *Scratch) Base64Boundary() (offset int, repeated bool) {
+func (sc *Scratch) Base64Boundary() (int, bool) {
 	if sc == nil {
 		return 0, false
 	}
-	bt := &sc.b64State
-	n := int(bt.jwtBytes)
-	if n == 0 || n+1 >= sc.Stats.B64Len {
-		return 0, false
-	}
-	return n, bt.jwtStart == bt.bestFrom && n*2+1 == sc.Stats.B64Len
+	return sc.transferMap().boundary()
 }
 
 // TrackRawRange projects a nonempty half-open interval from one completed
@@ -1874,46 +1840,10 @@ func (sc *Scratch) Base64Boundary() (offset int, repeated bool) {
 // A successful projection says nothing about coverage outside the interval.
 // Use FieldSyntax.RawRange for a context-specific field transformation.
 func (sc *Scratch) TrackRawRange(track TrackKind, from, to int) (int, int, bool) {
-	if sc == nil || from < 0 || from >= to {
+	if sc == nil {
 		return 0, 0, false
 	}
-	switch track {
-	case TrackRaw:
-		// Already in source coordinates.
-	case TrackDecoded:
-		if to > sc.Stats.NormLen {
-			return 0, 0, false
-		}
-		from, to = sc.NormRawRange(from, to)
-	case TrackBase64:
-		if to > sc.Stats.B64Len {
-			return 0, 0, false
-		}
-		bt := &sc.b64State
-		start, split := bt.bestFrom, int(bt.jwtBytes)
-		if split > 0 {
-			switch {
-			case to <= split:
-				start = bt.jwtStart
-			case from > split:
-				from -= split + 1
-				to -= split + 1
-			default:
-				return 0, 0, false
-			}
-		}
-		// Each output byte depends on two consecutive input sextets.
-		// Never include padding or round to an enclosing quartet.
-		last := to - 1
-		from = start + from + from/3
-		to = start + last + last/3 + 2
-	default:
-		return 0, 0, false
-	}
-	if from < 0 || from >= to || to > sc.Stats.BytesTotal {
-		return 0, 0, false
-	}
-	return from, to, true
+	return sc.sourceMap().TrackRawRange(track, from, to)
 }
 
 func (sc *Scratch) trackPtr(tr TrackKind) *trackRuntime {
