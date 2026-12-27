@@ -8,6 +8,9 @@ import "errors"
 // including the delimiter. Otherwise it ends at the production boundary.
 // Pattern, length and an optional qualified label sequence are conjunctive.
 type PhraseWindow struct {
+	// Trim limits a width-only window to the first and last byte other
+	// than SP and HTAB. Interior whitespace still counts at full width.
+	Trim                   bool
 	After, Before, Pattern string
 	Min, Max               int
 	Qualified              bool
@@ -16,6 +19,7 @@ type PhraseWindow struct {
 const phraseWindows = 4
 
 type phraseWindow struct {
+	trim     bool
 	start    uint64
 	stop     [256]bool
 	m        *ASCIIClassifier
@@ -30,6 +34,10 @@ type windowMark struct {
 }
 
 func (w *phraseWindow) configure(s PhraseWindow, limit int) error {
+	if s.Trim && (s.Pattern != "" || s.Qualified) {
+		return errors.New("ragel: invalid window trim")
+	}
+	w.trim = s.Trim
 	if s.Max == 0 {
 		s.Max = limit
 	}
@@ -49,9 +57,15 @@ func (w *phraseWindow) configure(s PhraseWindow, limit int) error {
 func (s *phraseCursor) putLexical(row *phraseRow, b byte) {
 	s.q = row.forms.next[s.q][b]
 	s.width++
-	if len(row.windows) == 0 || s.q == 0 {
-		return
+	if s.q != 0 && len(row.windows) != 0 {
+		s.advanceWindows(row, b)
 	}
+	if s.q != 0 && row.early != 0 && s.word.quote == 0 {
+		s.cross(row, b, row.early)
+	}
+}
+
+func (s *phraseCursor) advanceWindows(row *phraseRow, b byte) {
 	out := row.forms.output[s.q]
 	for i := range row.windows {
 		w, x := &row.windows[i], &s.marks[i]
@@ -70,6 +84,13 @@ func (s *phraseCursor) putLexical(row *phraseRow, b byte) {
 		}
 		if w.stop[b] {
 			x.closed = true
+			continue
+		}
+		if w.trim && (b == ' ' || b == '\t') {
+			if x.hi == x.lo {
+				x.lo = s.width
+				x.hi = s.width
+			}
 			continue
 		}
 		x.hi = s.width

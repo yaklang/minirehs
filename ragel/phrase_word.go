@@ -73,7 +73,7 @@ func (s *phraseCursor) advanceWord(row *phraseRow, b byte, sep bool) {
 		}
 	} else {
 		if sep {
-			if s.width == 0 || !s.cross(row, b) {
+			if s.width == 0 || !s.cross(row, b, row.edges) {
 				s.q = 0
 			}
 			return

@@ -10,6 +10,7 @@ import (
 // content byte and one separator, including self references. Whole tails
 // and the first word of each production share a single classifier.
 type PhraseSpec struct {
+	Reject     string
 	States     []PhraseState
 	Separators string
 	MaxBytes   int
@@ -33,6 +34,10 @@ type PhraseState struct {
 // Min and Max bound the width of this production, excluding skipped
 // separators. Zero Max uses the plan limit.
 type PhraseRule struct {
+	// Immediate commits the first complete prefix and delegates the
+	// untouched suffix, even without a separating byte. It never consumes
+	// a lookahead byte or restarts the recognition of the current word.
+	Immediate bool
 	// Windows requires each selected bounded subrange of the current token.
 	Windows         uint8
 	Pattern         string
@@ -59,6 +64,7 @@ type phraseTail struct {
 }
 
 type PhrasePlan struct {
+	reject    [256]bool
 	entries   map[string]uint16
 	rows      []phraseRow
 	separator [256]bool
@@ -66,13 +72,13 @@ type PhrasePlan struct {
 	size      int
 }
 type phraseRow struct {
-	windows     []phraseWindow
-	words       *phraseWords
-	end         *phraseTail
-	forms       *ASCIIClassifier
-	actions     []phraseAction
-	edges, ends uint64
-	skip        bool
+	windows            []phraseWindow
+	words              *phraseWords
+	end                *phraseTail
+	forms              *ASCIIClassifier
+	actions            []phraseAction
+	edges, ends, early uint64
+	skip               bool
 }
 type phraseAction struct {
 	windows                           uint8
@@ -86,9 +92,12 @@ func CompilePhrase(s PhraseSpec) (*PhrasePlan, error) {
 		return nil, errors.New("ragel: invalid phrase budget")
 	}
 	p := &PhrasePlan{rows: make([]phraseRow, len(s.States)), limit: uint16(s.MaxBytes)}
+	for i := 0; i < len(s.Reject); i++ {
+		p.reject[s.Reject[i]] = true
+	}
 	for i := 0; i < len(s.Separators); i++ {
 		b := s.Separators[i]
-		if b >= 128 {
+		if b >= 128 || p.reject[b] {
 			return nil, errors.New("ragel: expected an ASCII phrase separator")
 		}
 		p.separator[b] = true
@@ -164,7 +173,7 @@ func CompilePhrase(s PhraseSpec) (*PhrasePlan, error) {
 				return nil, errors.New("ragel: unbound phrase window")
 			}
 			to, ok := ids[v.Next]
-			if v.Next != "" && (!ok || len(s.Separators) == 0) || v.Next == "" && (v.Entered != 0 || v.Output == 0) || v.Pattern == "" {
+			if v.Next != "" && (!ok || !v.Immediate && len(s.Separators) == 0) || v.Next == "" && (v.Entered != 0 || v.Output == 0) || v.Pattern == "" {
 				return nil, errors.New("ragel: invalid phrase action or reference")
 			}
 			hi := v.Max
@@ -175,7 +184,12 @@ func CompilePhrase(s PhraseSpec) (*PhrasePlan, error) {
 				return nil, errors.New("ragel: invalid phrase width")
 			}
 			r.actions[j] = phraseAction{windows: v.Windows, quoting: v.Quoting, entered: v.Entered, output: v.Output, require: v.Require, exclude: v.Exclude, next: to, min: uint16(v.Min), max: uint16(hi)}
-			if v.Next != "" {
+			if v.Immediate {
+				if v.Next == "" || v.Output != 0 || st.Words != nil && v.Quoting != WordBare {
+					return nil, errors.New("ragel: invalid immediate action")
+				}
+				r.early |= 1 << j
+			} else if v.Next != "" {
 				r.edges |= 1 << j
 			}
 			if v.Output != 0 {
@@ -240,6 +254,9 @@ func CompilePhrase(s PhraseSpec) (*PhrasePlan, error) {
 				return nil, errors.New("ragel: ambiguous empty window trigger")
 			}
 		}
+		if m.output[1]&r.early != 0 {
+			return nil, errors.New("ragel: nullable immediate action")
+		}
 		r.forms = m
 	}
 	return p, nil
@@ -282,6 +299,10 @@ func (s *phraseCursor) advance(p *PhrasePlan, b byte) {
 		s.q = 1
 	}
 	s.n++
+	if p.reject[b] {
+		s.q = 0
+		return
+	}
 	if s.q == 0 {
 		return
 	}
@@ -307,7 +328,7 @@ func (s *phraseCursor) advance(p *PhrasePlan, b byte) {
 		return
 	}
 	if p.separator[b] {
-		if !s.tail && s.width > 0 && s.cross(row, b) {
+		if !s.tail && s.width > 0 && s.cross(row, b, row.edges) {
 			return
 		}
 		s.tail = true
@@ -315,13 +336,14 @@ func (s *phraseCursor) advance(p *PhrasePlan, b byte) {
 	s.putLexical(row, b)
 }
 
-func (s *phraseCursor) cross(row *phraseRow, b byte) bool {
-	for edges := row.forms.output[s.q] & row.edges; edges != 0; edges &= edges - 1 {
+func (s *phraseCursor) cross(row *phraseRow, b byte, mask uint64) bool {
+	for edges := row.forms.output[s.q] & mask; edges != 0; edges &= edges - 1 {
 		a := &row.actions[bits.TrailingZeros64(edges)]
 		if !a.enabled(s, row) {
 			continue
 		}
 		s.lastSep = b
+		s.tail = false
 		s.entered |= a.entered
 		if len(row.windows) != 0 {
 			clear(s.marks[:len(row.windows)])
@@ -343,6 +365,8 @@ func (s *phraseCursor) facts(p *PhrasePlan) PhraseFacts {
 	q := s.q
 	if s.n == 0 {
 		q = 1
+	} else if q == 0 {
+		return f
 	}
 	r := &p.rows[s.row]
 	if r.words != nil && (s.width == 0 || s.word.quote != 0) {

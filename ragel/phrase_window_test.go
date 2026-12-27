@@ -63,3 +63,36 @@ func TestPhraseWindowCompilerRejectsInvalid(t *testing.T) {
 		t.Fatal("missing window")
 	}
 }
+
+func TestPhraseImmediateBoundedTransition(t *testing.T) {
+	spec := PhraseSpec{Separators: " ", Reject: "\n", MaxBytes: 64, States: []PhraseState{
+		{Name: "entry", Rules: []PhraseRule{
+			{Pattern: "leaf=", Immediate: true, Next: "tail", Entered: 2},
+			{Pattern: "leaf=x", Immediate: true, Next: "tail", Entered: 4},
+		}},
+		{Name: "tail", Windows: []PhraseWindow{{Before: ")", Trim: true, Min: 1, Max: 3}}, Rules: []PhraseRule{{Pattern: "(?s:.*)[)]", Output: 1, Windows: 1}}},
+	}}
+	p, err := CompilePhrase(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ v, w string }{
+		{"leaf=x)", "x"}, {"leaf= oak   )", "oak"}, {"leaf= \t )", ""}, {"leaf=  moss )", ""}, {"leaf=x\n)", ""},
+		{"leaf=  a b\t)", "a b"}, {"leaf= a  b )", ""},
+	} {
+		b := []byte(tc.v)
+		for i := 0; i <= len(b); i++ {
+			r := p.Start()
+			r.Feed(b[:i], false)
+			f := r.Feed(b[i:], true)
+			lo, hi, ok := r.Window(0)
+			if (f.Output != 0) != (tc.w != "") || f.Entered != 2 || ok != (tc.w != "") || string(b[lo:hi]) != tc.w {
+				t.Fatal(i, tc, f, lo, hi)
+			}
+		}
+	}
+	spec.States[0].Rules[0].Pattern = "a*"
+	if _, err = CompilePhrase(spec); err == nil {
+		t.Fatal("accepted zero-width branch")
+	}
+}
