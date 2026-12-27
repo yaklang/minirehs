@@ -27,6 +27,7 @@ type ReferencePlan struct {
 	host            *HostPlan
 	words           *LiteralMask
 	components      *ReferenceComponents
+	query           *referenceQueryPlan
 	aliases         []rune
 	kinds           [256]byte
 	tolerant        uint64
@@ -84,6 +85,7 @@ func CompileReferencePlan(s ReferenceSpec) (*ReferencePlan, error) {
 			p.kinds[c] |= refHigh
 		}
 	}
+	p.query = p.compileQuery()
 	return p, nil
 }
 
@@ -146,6 +148,7 @@ const (
 	referenceSeparator
 	referenceAuthority
 	referenceTail
+	referenceQuery
 	referenceStop
 )
 
@@ -207,10 +210,14 @@ func (s *ReferenceReader) Feed(chunk []byte, final bool) GrammarStatus {
 	if s.plan == nil {
 		return Invalid
 	}
-	for _, c := range chunk {
-		if s.phase == referenceStop {
+	for j := 0; j < len(chunk); j++ {
+		if s.phase >= referenceQuery {
+			if s.phase == referenceQuery {
+				s.feedQuery(chunk[j:])
+			}
 			break
 		}
+		c := chunk[j]
 		i := s.n
 		s.n++
 		if s.phase >= referenceSeparator {
@@ -558,6 +565,17 @@ func (s *ReferenceReader) tail(c byte, i int) {
 		t.Terms[0] |= lo
 		t.Terms[1] |= hi
 	}
+	// A closed exact component guarantees that Direct and Limit are
+	// fixed. A standalone tail has no component observer.
+	if c == '?' && t.Query < 0 && s.component.closed && s.plan.query != nil {
+		s.phase = referenceQuery
+		id := s.component.term >> s.component.plan.Terms.outputShift
+		s.terms = id << s.plan.query.shift
+	}
+	t.mark(c, i)
+}
+
+func (t *ReferenceTail) mark(c byte, i int) {
 	switch c {
 	case '?':
 		if t.Query < 0 {

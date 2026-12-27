@@ -81,3 +81,65 @@ func TestComponentsUseCommittedDirectSpans(t *testing.T) {
 		}
 	}
 }
+
+// Compare the compiled product and the independent cursors at every
+// byte. The initial component prefix crosses '?' in several spellings.
+func TestReferenceJointQuery(t *testing.T) {
+	host, err := CompileHostPlan(HostSpec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := CompileLiteralMask([]LiteralBit{{70, "end?ab"}, {1, "?"}, {12, "cd"}, {94, "b%"}, {12, "abcd"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := CompileLiteralMask([]LiteralBit{{70, "ab"}, {25, "end?ab"}, {94, "?a"}, {127, "cd"}, {2, "b%"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec := ReferenceSpec{Schemes: []string{"(?i:https?)"}, Host: host, MaxSeparators: 12, MaxAuthority: 32, Query: b,
+		Components: &ReferenceComponents{Schemes: 1, Terms: a, PercentBytes: [4]uint64{1 << ' '}}}
+	p, err := CompileReferencePlan(spec)
+	if err != nil || p.query == nil {
+		t.Fatal("missing query product", err)
+	}
+	slow := *p
+	slow.query = nil
+	check := func(data []byte, joint bool) {
+		t.Helper()
+		x, y := p.Start(), slow.Start()
+		for i := range data {
+			if x.Feed(data[i:i+1], false) != y.Feed(data[i:i+1], false) || x.Facts() != y.Facts() {
+				t.Fatalf("partial at %d of %q", i, data)
+			}
+		}
+		if (x.phase == referenceQuery) != joint {
+			t.Fatalf("phase %d for %q", x.phase, data)
+		}
+		if x.Feed(nil, true) != y.Feed(nil, true) || x.Facts() != y.Facts() || p.Read(data) != y.Facts() {
+			t.Fatalf("final %q", data)
+		}
+	}
+	for _, tail := range []string{"", "aBcd#one=b&tw.o%20+end?ab///", "ab%", "aB%%20#?a\\.|", "cD   .#", "Ab%ab%z%G%4", "z?AB?ABcD"} {
+		check([]byte("http://acme.test/end?"+tail), true)
+		check([]byte("https://a.test/p#f?"+tail), true)
+		check([]byte("http://a.test?"+tail), false)
+	}
+	all := []byte("http://a.test/end?ab%")
+	for i := 0; i < 256; i++ {
+		all = append(all, byte(i))
+	}
+	check(all, true)
+	a, err = CompileLiteralMask([]LiteralBit{{0, strings.Repeat("x", 257)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec.Components.Terms = a
+	unpaired, err := CompileReferencePlan(spec)
+	if err != nil || unpaired.query != nil {
+		t.Fatal("product budget", err)
+	}
+	if f := unpaired.Read([]byte("https://a.test/path?ab" + strings.Repeat("x", 257))); f.Components.Terms[0] != 1 || f.Tail.Terms[1]&(1<<6) == 0 {
+		t.Fatal("missing independent evidence")
+	}
+}
