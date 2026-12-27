@@ -65,6 +65,7 @@ type Program struct {
 	anchors       []anchorBinding
 	classifiers   []trackBinding
 	windows       [3][]windowBinding
+	prefixTally   *prefixTable
 	trackStarts   [3]uint64
 	lexical       []lexicalBinding
 	bounds        []*LiteralBoundsPlan

@@ -1876,6 +1876,7 @@ func (ta *trimAccum) finish(totalLen int) TrackTrimStats {
 }
 
 func accumNormByteStats(b byte, idx int, sd *streamDecoder, stats *StreamStats) {
+	sd.prefix.add(idx, b)
 	if f := sd.contentFreq; f != nil {
 		if idx == 0 {
 			clear(f[:])
@@ -1937,6 +1938,7 @@ func accumNormByteStats(b byte, idx int, sd *streamDecoder, stats *StreamStats) 
 }
 
 type streamDecoder struct {
+	prefix      prefixAccum
 	contentFreq *[256]uint32
 	forked      bool
 	jsonString  bool
@@ -1981,6 +1983,7 @@ type streamDecoder struct {
 
 func (sd *streamDecoder) reset(decLimit int) {
 	sd.contentFreq = nil
+	sd.prefix = prefixAccum{}
 	sd.forked = false
 	sd.jsonString = false
 	sd.seenSpace = false
@@ -2263,6 +2266,7 @@ func (sd *streamDecoder) foldNormASCII(src []byte, st *StreamStats) int {
 		if v >= 128 {
 			break
 		}
+		sd.prefix.add(i, v)
 		c := &normASCII[v]
 		a += c.a
 		b += c.b
@@ -2514,6 +2518,7 @@ func (sd *streamDecoder) finish(normBuf []byte, normRawFrom, normRawTo []int32, 
 	sd.drainQ1(true, normBuf, normRawFrom, normRawTo, stats)
 	stats.HasDecoded = true
 	stats.NormLen = sd.normOut
+	stats.NormPrefix = unpackPrefix(sd.prefix.sum)
 	stats.NormTrim = sd.normTrimAcc.finish(sd.normOut)
 	stats.NormValidUTF8 = sd.decUTF8State == 0
 	layers := 1

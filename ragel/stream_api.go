@@ -1419,6 +1419,8 @@ type StreamStats struct {
 
 	RawByteMask  [4]uint64
 	NormByteMask [4]uint64
+	// NormPrefix counts the declared byte sets on the final normalized prefix.
+	NormPrefix [4]uint16
 
 	// ZeroSignalCertified identifies a region certified by EnableZeroSignalFast
 	// with full histogram, role, entropy and Sketch12 synthesis still deferred.

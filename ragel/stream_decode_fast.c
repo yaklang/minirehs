@@ -1073,6 +1073,11 @@ static inline void sd_accum_decoded_state(ragel_c_sd_state *sd, uint8_t b, int32
     }
 }
 
+static inline void sd_prefix_byte(ragel_c_sd_state *sd, int32_t i, uint8_t c) {
+    if (!i && sd->prefix_program) sd->prefix_stop = ((const ragel_c_prog *)sd->prefix_program)->prefix_limit[c];
+    if (i < sd->prefix_stop) sd->prefix_sum += ((const ragel_c_prog *)sd->prefix_program)->prefix_delta[c];
+}
+
 static inline void sd_accum_norm_state(ragel_c_sd_state *sd, uint8_t b, int32_t idx) {
     if (sd->content_enabled) {
         if (idx == 0) memset(sd->norm_freq, 0, sizeof(sd->norm_freq));
@@ -1082,6 +1087,7 @@ static inline void sd_accum_norm_state(ragel_c_sd_state *sd, uint8_t b, int32_t 
 }
 
 static inline void sd_accum_norm_byte_stats(ragel_c_sd_state *sd, uint8_t b, int32_t idx) {
+    sd_prefix_byte(sd, idx, b);
     sd_accum_norm_state(sd, b, idx);
     const sd_byte_class *c = &sd_classes[b];
     sd->norm_digits += c->digits;
@@ -1368,10 +1374,12 @@ typedef struct {
 // The caller proves a complete, ordinary ASCII group. Keep the two
 // packed count vectors in the same lanes as sd_add_counts.
 static inline RAGEL_FORCEINLINE void sd_copy_ascii(sd_ascii_run *r, const uint8_t *p,
-                                                   uint8_t *dst, unsigned len, uint32_t *freq) {
+                                                   uint8_t *dst, unsigned len, uint32_t *freq,
+                                                   ragel_c_sd_state *sd, int32_t base) {
     memcpy(dst, p, len);
     for (unsigned k = 0; k < len; ++k) {
         unsigned c = p[k];
+        if (base + (int32_t)k < sd->prefix_stop) sd->prefix_sum += ((const ragel_c_prog *)sd->prefix_program)->prefix_delta[c];
         if (freq) ++freq[c];
         r->lo |= sd_presence[c][0];
         r->hi |= sd_presence[c][1];
@@ -1411,6 +1419,7 @@ static inline int32_t sd_commit_span(ragel_c_sd_state *sd, const uint8_t *p, uin
     int32_t i = 0;
     uint32_t *hist = sd->content_enabled ? sd->norm_freq : NULL;
     if (hist && !start) memset(hist, 0, sizeof(sd->norm_freq));
+    if (!start && n && sd->prefix_program) sd->prefix_stop = ((const ragel_c_prog *)sd->prefix_program)->prefix_limit[p[0]];
     while (i < n) {
         uint8_t v = p[i];
         if (!sd->dec_utf8_state || sd->dec_utf8_state == 12) {
@@ -1418,11 +1427,11 @@ static inline int32_t sd_commit_span(ragel_c_sd_state *sd, const uint8_t *p, uin
                 int32_t first = i;
                 uint64_t before = r.counts1;
                 while (n - i >= 16 && sd_closed_ascii16(p + i) && !sd_is_trim_ws(p[i + 15])) {
-                    sd_copy_ascii(&r, p + i, dst + i, 16, hist);
+                    sd_copy_ascii(&r, p + i, dst + i, 16, hist, sd, start + i);
                     i += 16;
                 }
                 while (n - i >= 4 && sd_closed_ascii4(p + i) && !sd_is_trim_ws(p[i + 3])) {
-                    sd_copy_ascii(&r, p + i, dst + i, 4, hist);
+                    sd_copy_ascii(&r, p + i, dst + i, 4, hist, sd, start + i);
                     i += 4;
                 }
                 if (i != first) {
@@ -1438,6 +1447,10 @@ static inline int32_t sd_commit_span(ragel_c_sd_state *sd, const uint8_t *p, uin
                     ++hist[p[i + 1]];
                 }
                 if (age >= 0) age += 2;
+                if (start + i < sd->prefix_stop) {
+                    sd_prefix_byte(sd, start + i + 0, p[i + 0]);
+                    sd_prefix_byte(sd, start + i + 1, p[i + 1]);
+                }
                 sd_commit_utf8_pair(sd, start + i, v, p[i + 1]);
                 memcpy(dst + i, p + i, 2);
                 high += 2;
@@ -1452,6 +1465,11 @@ static inline int32_t sd_commit_span(ragel_c_sd_state *sd, const uint8_t *p, uin
                     ++hist[p[i + 2]];
                 }
                 if (age >= 0) age += 3;
+                if (start + i < sd->prefix_stop) {
+                    sd_prefix_byte(sd, start + i + 0, p[i + 0]);
+                    sd_prefix_byte(sd, start + i + 1, p[i + 1]);
+                    sd_prefix_byte(sd, start + i + 2, p[i + 2]);
+                }
                 sd_commit_utf8_triple(sd, start + i, v, p[i + 1], p[i + 2]);
                 memcpy(dst + i, p + i, 3);
                 high += 3;
@@ -1462,6 +1480,7 @@ static inline int32_t sd_commit_span(ragel_c_sd_state *sd, const uint8_t *p, uin
         dst[i] = v;
         if (hist) ++hist[v];
         age = sd_update_tag_age(age, v);
+        sd_prefix_byte(sd, start + i, v);
         sd_accum_decoded_state(sd, v, start + i);
         r.counts0 += sd_counts[v][0];
         r.counts1 += sd_counts[v][1];

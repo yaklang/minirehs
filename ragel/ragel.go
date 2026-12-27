@@ -136,6 +136,7 @@ type Builder struct {
 	anchors         []anchorBinding
 	classifiers     []trackBinding
 	windows         []windowBinding
+	prefixTally     *prefixTable
 	trackStarts     [3]uint64
 	passiveUsed     [FlagWords]uint8
 	lexical         []lexicalBinding

@@ -1899,6 +1899,7 @@ func (p *Program) tryScanRawAndStatsWithScratch(
 	outStats.NormVowels = 0
 	outStats.NormSymbols = 0
 	outStats.NormBlanks = 0
+	outStats.NormPrefix = [4]uint16{}
 	outStats.NormSpaces = 0
 	outStats.NormNewlines = 0
 	outStats.NormSlashes = 0
@@ -2126,6 +2127,7 @@ func (p *Program) TryScanHTTPFieldASCIIWithScratch(
 	normLen := 0
 	urlEncBytes := 0
 	urlHasUpper := false
+	prefix := prefixAccum{table: p.prefixTally}
 	var normA, normB, normLo, normHi, normFirst, normLast uint64
 	normBegin, normEnd := -1, -1
 	var prevNorm byte
@@ -2168,6 +2170,7 @@ func (p *Program) TryScanHTTPFieldASCIIWithScratch(
 				(normBuf[normLen-1] == 'x' || normBuf[normLen-1] == 'y' || normBuf[normLen-1] == 'z')) {
 			return nil, nil, 0, false
 		}
+		prefix.add(normLen, outB)
 		c := &normASCII[outB]
 		normA += c.a
 		normB += c.b
@@ -2228,6 +2231,7 @@ func (p *Program) TryScanHTTPFieldASCIIWithScratch(
 	outStats.NormAlphas = int(uint16(normA >> 16))
 	outStats.NormVowels = int(uint16(normA >> 32))
 	outStats.NormSymbols = int(uint16(normA >> 48))
+	outStats.NormPrefix = unpackPrefix(prefix.sum)
 	outStats.NormBlanks = int(uint16(normB))
 	outStats.NormSpaces = int(uint16(normB >> 16))
 	outStats.NormNewlines = int(uint16(normB >> 32))

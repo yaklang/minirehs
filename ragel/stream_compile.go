@@ -2925,7 +2925,7 @@ func unwrapRuleModifiers(e Expr) (Expr, unwrappedRuleProps) {
 }
 
 func (b *Builder) hasMachineRules() bool {
-	if len(b.parallelDFAs) > 0 || len(b.trackStateSpecs) > 0 || len(b.windows) > 0 {
+	if len(b.parallelDFAs) > 0 || len(b.trackStateSpecs) > 0 || len(b.windows) > 0 || b.prefixTally != nil {
 		return true
 	}
 	for _, ms := range b.machines {
@@ -3873,6 +3873,7 @@ func (b *Builder) compileStreaming(opts ...minirehs.Option) (*Program, error) {
 		}
 	}
 	prog.compilePlain()
+	prog.prefixTally = b.prefixTally
 	prog.initC99Fast()
 	prog.bindWindows(b.windows)
 	return prog, nil

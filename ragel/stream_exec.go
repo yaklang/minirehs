@@ -2864,6 +2864,7 @@ func (p *Program) prepareLane(data []byte, initCtx ContextFlag, opts *StreamOpti
 			p.initC99Decoder(sc, n, decLimit, decCap, mode&regionDecodeModeMask)
 		} else {
 			sc.sd.reset(decLimit)
+			sc.sd.prefix.table = p.prefixTally
 			if sc.content.enabled != 0 {
 				sc.sd.contentFreq = sc.normHistogram()
 			}
@@ -3982,6 +3983,7 @@ func (sc *Scratch) resetStats(bytesTotal int, opts *StreamOptions) {
 		st.NormAlphas = 0
 		st.NormVowels = 0
 		st.NormBlanks = 0
+		st.NormPrefix = [4]uint16{}
 		st.NormSpaces = 0
 		st.NormNewlines = 0
 		st.NormSlashes = 0

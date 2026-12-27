@@ -360,6 +360,8 @@ typedef struct {
     uint8_t  raw_b64_nibble[16];
     uint64_t soi_possible[256]; // SOI + SOLStrict follow sets for offsets 1 and 2
     ragel_c_morph_prog morph_prog;
+    uint64_t prefix_delta[256];
+    uint16_t prefix_limit[256];
 } ragel_c_prog;
 
 int ragel_c_prog_set_morpheme_prog(
@@ -503,6 +505,11 @@ typedef struct {
     int32_t stage_cap;
     int32_t stage_bytes;  // byte offset from norm_buf to q1 data
     int32_t stage_words;  // int32 offset from norm_raw_to to q1 endpoints
+    // Address of native, immutable program memory. No Go pointers are
+    // allowed in this state, which is embedded in a Go scratch arena.
+    uintptr_t prefix_program;
+    uint64_t prefix_sum;
+    int32_t prefix_stop;
     uint32_t content_enabled;
     uint32_t norm_freq[256];
     ragel_sd_history q1_history, q2_history;

@@ -1141,6 +1141,12 @@ func (p *Program) initC99Fast() {
 		return
 	}
 
+	if t := p.prefixTally; t != nil {
+		for i, d := range t.delta {
+			cp.prefix_delta[i] = C.uint64_t(d)
+			cp.prefix_limit[i] = C.uint16_t(t.limit[i])
+		}
+	}
 	C.ragel_c_prog_finalize(cp)
 	p.cProg = unsafe.Pointer(cp)
 	runtime.SetFinalizer(p, (*Program).freeC99Fast)
@@ -1166,6 +1172,11 @@ func (p *Program) initC99Decoder(sc *Scratch, rawTotal, decLimit, decCap int, mo
 	sd := &sc.cgo.raw.sd
 	wasForked := sd.forked != 0 || sd.has_decoded != 0 || sd.used_query_plus != 0 ||
 		sd.url_has_upper != 0 || sd.s0_non_url != 0 || sd.single_layer_url != 0
+	sd.prefix_program = 0
+	if p.prefixTally != nil {
+		sd.prefix_program = C.uintptr_t(uintptr(p.cProg))
+	}
+	sd.prefix_sum, sd.prefix_stop = 0, 0
 	sd.content_enabled = C.uint32_t(sc.content.enabled)
 	sd.seen_space = 0
 	sd.seen_plus = 0
@@ -1351,6 +1362,7 @@ func (p *Program) finishC99Decoder(sc *Scratch, enableSk bool, decSketchCur *int
 		sc.Stats.NormDigits = int(sd.norm_digits)
 		sc.Stats.NormAlphas = int(sd.norm_alphas)
 		sc.Stats.NormVowels = int(sd.norm_vowels)
+		sc.Stats.NormPrefix = unpackPrefix(uint64(sd.prefix_sum))
 		sc.Stats.NormBlanks = int(sd.norm_blanks)
 		sc.Stats.NormSpaces = int(sd.norm_spaces)
 		sc.Stats.NormNewlines = int(sd.norm_newlines)

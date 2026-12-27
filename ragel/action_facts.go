@@ -104,3 +104,11 @@ func (b *Builder) ObservationFlag() FlagID {
 	}
 	return FlagID(int(base)*64 + int(shift))
 }
+
+// FenceTransitions returns the ordered fence transition count for a committed track.
+func (a *ActionFacts) FenceTransitions(t TrackKind) uint16 {
+	if r := a.track(t); r != nil {
+		return r.totalFenceToggles
+	}
+	return 0
+}
