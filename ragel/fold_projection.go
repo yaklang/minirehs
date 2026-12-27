@@ -118,15 +118,19 @@ func (o *FoldProjection) finish(r FoldResult) {
 	}
 }
 
-// ObserveLexicon subscribes before the first source byte. Unlike word
-// callbacks this also preserves matches spanning several word tokens.
-func (r *FoldReader) ObserveLexicon(p *LexicalPlan, cursor *LexicalCursor) error {
-	if r == nil || r.p == nil || cursor == nil || p == nil || r.spelling != nil || r.done || r.n != 0 || r.width != 0 || r.result != (FoldResult{}) {
-		return errGrammarLifecycle
+// StartLexical binds the output cursor before any input can arrive.
+// Return the borrow as part of the reader value. It never escapes into
+// a longer-lived mutable owner. Destination and cursor are exclusive
+// until the caller has consumed the final layer.
+func (p *FoldPlan) StartLexical(dst []byte, out *FoldProjection, lex *LexicalPlan, cursor *LexicalCursor) FoldReader {
+	r := p.Start(dst, out)
+	if lex == nil || cursor == nil || p == nil {
+		r.result.Status = Invalid
+		return r
 	}
-	cursor.Reset(p)
+	cursor.Reset(lex)
 	r.spelling = cursor
-	return nil
+	return r
 }
 
 // ProjectLayer exposes results only after a successful final commit. The

@@ -269,10 +269,7 @@ func TestFoldLayerConsumption(t *testing.T) {
 			var buf [80]byte
 			var x LexicalCursor
 			var temp [16]byte
-			r := plan.Start(buf[:], nil)
-			if r.ObserveLexicon(lex, &x) != nil || r.ObserveLexicon(lex, &x) == nil {
-				t.Fatal("bind")
-			}
+			r := plan.StartLexical(buf[:], nil, lex, &x)
 			r.Feed([]byte(s[:i]), false)
 			if _, _, ok := r.ProjectLayer(lex, sel, temp[:]); ok {
 				t.Fatal("partial")
@@ -293,5 +290,29 @@ func TestFoldLayerConsumption(t *testing.T) {
 				t.Fatalf("inner %d %+v", i, got)
 			}
 		}
+	}
+}
+
+func TestFoldLayerStack(t *testing.T) {
+	p, err := CompileFoldPlan(sampleFoldSpec(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lex, err := CompileLexicalPlan([]Word{{ID: 1, Text: "Abfi", Match: WordPrefix, FoldASCII: true}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	input := []byte(" Ａbﬁ notes ")
+	if n := testing.AllocsPerRun(100, func() {
+		var dst [64]byte
+		var x LexicalCursor
+		r := p.StartLexical(dst[:], nil, lex, &x)
+		r.Feed(input, true)
+		layer, _, ok := r.ProjectLayer(lex, nil, nil)
+		if !ok || layer.Lexical.Words != 1 {
+			panic("projection")
+		}
+	}); n != 0 {
+		t.Fatalf("allocs %v", n)
 	}
 }
