@@ -43,7 +43,7 @@ func (p *Program) regionKernel(o *StreamOptions) regionKernel {
 		k.arenaMin = min(c99ArenaMinBytes, c99MinBytes)
 	}
 	k.native = k.native && !p.rawACMachine(*o)
-	k.fuseDecoded = k.native && o.EnableInlineDecode && !o.CollectDecodedLayout && k.liveSubs == 0 && p.standaloneAutoMask&^p.cPureDFAMask == 0
+	k.fuseDecoded = k.native && o.EnableInlineDecode && !o.CollectDecodedLayout && k.liveSubs == 0 && (p.standaloneAutoMask|p.trackStarts[TrackDecoded])&^p.cPureDFAMask == 0
 	return k
 }
 
@@ -70,7 +70,7 @@ func (p *Program) CompileRegionPlan(o StreamOptions) (*RegionPlan, error) {
 	// Reset always starts on MachineMain. The initial active set can
 	// enter C immediately unless it has a Go observer or a non-native
 	// DFA. ContentMinBytes can change morphology on a per-field basis.
-	if k.native && k.liveSubs == 0 && p.standaloneAutoMask&^p.cPureDFAMask == 0 && o.ContentMinBytes == 0 {
+	if k.native && k.liveSubs == 0 && (p.standaloneAutoMask|p.trackStarts[TrackRaw])&^p.cPureDFAMask == 0 && o.ContentMinBytes == 0 {
 		k.start = p.compileNativeStart(&o, &k)
 	}
 	return &RegionPlan{program: p, opts: o, kernel: k}, nil

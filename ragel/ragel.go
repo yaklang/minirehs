@@ -133,6 +133,8 @@ type Builder struct {
 	observedMasks   []literalBinding
 	following       []followingBinding
 	anchors         []anchorBinding
+	classifiers     []trackBinding
+	trackStarts     [3]uint64
 	passiveUsed     [FlagWords]uint8
 	lexical         []lexicalBinding
 	bounds          []*LiteralBoundsPlan

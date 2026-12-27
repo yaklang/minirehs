@@ -2,7 +2,6 @@ package ragel
 
 import (
 	"errors"
-	"math/bits"
 )
 
 // Following subscribes to an ASCII expression immediately after a literal.
@@ -125,36 +124,7 @@ func (b *Builder) ObserveFollowing(p *FollowingPlan) error {
 	base := int(binding.base)*64 + int(binding.shift)
 	for _, g := range p.groups {
 		m := g.machine
-		id := b.DefineParallelDFA("following", false, func(d *ParallelDFABuilder) {
-			live := make([]bool, len(m.next))
-			for i := 1; i < len(m.next); i++ {
-				if i > 1 {
-					d.NewState("")
-				}
-				for _, to := range m.next[i] {
-					if to != 0 {
-						live[i] = true
-						break
-					}
-				}
-			}
-			for i := 1; i < len(m.next); i++ {
-				for c, to := range m.next[i] {
-					if to == 0 {
-						continue
-					}
-					target := DeadDFAState
-					if live[to] {
-						target = DFAState(to - 1)
-					}
-					var effects []DFAEffect
-					for mask := m.output[to]; mask != 0; mask &= mask - 1 {
-						effects = append(effects, EffectSetFlag(FlagID(base+bits.TrailingZeros64(mask))))
-					}
-					d.OnByte(DFAState(i-1), byte(c), target, effects...)
-				}
-			}
-		})
+		id := b.passiveDFA("following", m, base, ^uint64(0))
 		if g.fold {
 			b.RuleRestartDFA(id, b.LitI(g.trigger))
 		} else {

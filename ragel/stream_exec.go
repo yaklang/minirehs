@@ -497,8 +497,9 @@ func (tr *trackRuntime) resetCore(nc, ns int, initCtx ContextFlag, p *Program) {
 		if len(p.standaloneDFAs) != 0 {
 			clear(tr.dfaStates[:p.numParallelDFAs]) // DFAStart is zero
 		}
-		tr.activeDFAMask = p.standaloneAutoMask
-		tr.dfaEnteredMask = p.dfaAutoStartMask
+		starts := p.trackStarts[tr.trackKind]
+		tr.activeDFAMask = p.standaloneAutoMask | starts
+		tr.dfaEnteredMask = p.dfaAutoStartMask | starts
 	} else {
 		tr.activeDFAMask = 0
 		tr.dfaEnteredMask = 0

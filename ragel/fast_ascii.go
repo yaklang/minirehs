@@ -927,13 +927,14 @@ func (p *Program) tryFastTrackFlagsWithScratch(
 	for pi := 0; pi < numProds; pi++ {
 		prodStates[pi] = 0
 	}
-	for m := p.standaloneAutoMask; m != 0; m &= m - 1 {
+	autoStart := p.fastStartMask(trackMask)
+	for m := autoStart; m != 0; m &= m - 1 {
 		dfaStates[bits.TrailingZeros64(m)] = 0
 	}
 	nRun := 0
 	var pendingExact, pendingSuffix [PendingFlagWords]uint64
 	if n == 0 {
-		return commitFastPureEOFFlags(p, cm, prodStates, dfaStates, p.standaloneAutoMask, regs, regsDirty, &pendingExact, &pendingSuffix, false, rejectFlags, outFlags, dirtyFlags)
+		return commitFastPureEOFFlags(p, cm, prodStates, dfaStates, autoStart, regs, regsDirty, &pendingExact, &pendingSuffix, false, rejectFlags, outFlags, dirtyFlags)
 	}
 
 	rawSOI := uint16(DeadDFAState)
@@ -969,8 +970,8 @@ func (p *Program) tryFastTrackFlagsWithScratch(
 	if numProds == 2 {
 		prod0, prod1 = &p.prodDFAs[0], &p.prodDFAs[1]
 	}
-	activeDFA := p.standaloneAutoMask
-	dfaEnteredMask := p.standaloneAutoMask
+	activeDFA := autoStart
+	dfaEnteredMask := autoStart
 	hasPendingTrim := false
 	standaloneDFAs := p.standaloneDFAs
 	dfaMap := &p.dfaToStandalone
@@ -1482,7 +1483,8 @@ func (p *Program) tryScanRawAndStatsWithScratch(
 	for pi := 0; pi < numProds; pi++ {
 		fs.prodStates[pi] = 0
 	}
-	for m := p.standaloneAutoMask; m != 0; m &= m - 1 {
+	autoStart := p.standaloneAutoMask | p.trackStarts[TrackRaw]
+	for m := autoStart; m != 0; m &= m - 1 {
 		fs.dfaStates[bits.TrailingZeros64(m)] = 0
 	}
 	nRun := 0
@@ -1496,8 +1498,8 @@ func (p *Program) tryScanRawAndStatsWithScratch(
 	if numProds == 2 {
 		prod0, prod1 = &p.prodDFAs[0], &p.prodDFAs[1]
 	}
-	activeDFA := p.standaloneAutoMask
-	dfaEnteredMask := p.standaloneAutoMask
+	activeDFA := autoStart
+	dfaEnteredMask := autoStart
 	var pendingExact, pendingSuffix [PendingFlagWords]uint64
 	hasPendingTrim := false
 	standaloneDFAs := p.standaloneDFAs

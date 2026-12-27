@@ -62,6 +62,8 @@ type Program struct {
 	observedMasks []literalBinding
 	following     []followingBinding
 	anchors       []anchorBinding
+	classifiers   []trackBinding
+	trackStarts   [3]uint64
 	lexical       []lexicalBinding
 	bounds        []*LiteralBoundsPlan
 	octets        *OctetSelection
