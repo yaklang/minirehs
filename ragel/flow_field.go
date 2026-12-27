@@ -1,6 +1,7 @@
 package ragel
 
 type flowField struct {
+	phrases             [2]flowPhrase
 	cookie              *CookieEvent
 	rolls               [2]rollupState
 	distributions       [2]DistributionReader
@@ -26,6 +27,9 @@ func (f *flowField) open(p *FlowPlan, part FlowPart, ordinal, parent, start int)
 	s := &f.stream
 	_ = s.Begin(rec.role, start)
 	f.raw.reset(rec, &f.rolls[0], &f.distributions[0])
+	if rec.phrase != nil {
+		f.raw.phrase = f.phrases[0].start(rec.phrase)
+	}
 	f.forkAt = -1
 	f.sharedLimit = s.plan.limits.DerivedBytes - s.stats.DerivedBytes
 	f.alias = s.field.Derived.View
@@ -37,6 +41,9 @@ func (f *flowField) open(p *FlowPlan, part FlowPart, ordinal, parent, start int)
 		f.alias = RawView
 		f.forkAt = 0
 		f.decoded.reset(rec, &f.rolls[1], &f.distributions[1])
+		if rec.phrase != nil {
+			f.decoded.phrase = f.phrases[1].start(rec.phrase)
+		}
 	}
 }
 
@@ -60,6 +67,10 @@ func (f *flowField) fork() {
 	s.field.Derived.View = f.alias
 	f.alias = RawView
 	f.decoded = f.raw
+	if x := f.raw.phrase; x != nil {
+		f.phrases[1] = *x
+		f.decoded.phrase = &f.phrases[1]
+	}
 	if d := f.raw.dist; d != nil {
 		f.distributions[1] = *d
 		f.decoded.dist = &f.distributions[1]
@@ -92,6 +103,9 @@ func (f *flowField) close(sink FlowSink, a *FlowStats) GrammarStatus {
 	facts, _ := s.endView(f.alias)
 	a.Fields++
 	a.FieldBytes += facts.Raw.Bytes
+	if f.raw.phrase != nil {
+		f.accountPhrases(a)
+	}
 	if f.alias != RawView {
 		a.SharedBytes += facts.Raw.Bytes
 		s.stats.DerivedBytes += facts.Raw.Bytes

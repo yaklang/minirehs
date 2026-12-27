@@ -48,6 +48,9 @@ const (
 // An omitted projection is unknown, including when its result would be
 // zero. Forms run on the same bytes as the baseline lexer.
 type FlowBinding struct {
+	// Phrase is run by the field cursor on each distinct spelling.
+	// Scalar-only projection helpers do not request this grammar.
+	Phrase    *PhrasePlan
 	Part      FlowPart
 	Role      Role
 	Forms     *ASCIIClassifier
@@ -68,6 +71,7 @@ type FlowSchema struct {
 }
 
 type flowRoute struct {
+	phrase       *PhrasePlan
 	rollup       *RollupPlan
 	distribution *DistributionPlan
 	role         Role
@@ -115,11 +119,11 @@ func CompileFlow(spec FlowSchema) (*FlowPlan, error) {
 			b.Part == FlowCookieValue && spec.Cookies.Grammar != nil && spec.Cookies.Grammar.values != nil) {
 			return nil, errors.New("ragel: invalid or ambiguous field dictionary")
 		}
-		if b.Distribution != nil && (b.Rollup != nil || b.Distribution.limit == 0) || b.Rollup != nil && b.Rollup.limit == 0 || b.Part >= flowParts || seen[b.Part] || b.Forms != nil && len(b.Forms.next) < 2 || b.WholeWord != nil && len(b.WholeWord.out) == 0 {
+		if b.Phrase != nil && len(b.Phrase.rows) == 0 || b.Distribution != nil && (b.Rollup != nil || b.Distribution.limit == 0) || b.Rollup != nil && b.Rollup.limit == 0 || b.Part >= flowParts || seen[b.Part] || b.Forms != nil && len(b.Forms.next) < 2 || b.WholeWord != nil && len(b.WholeWord.out) == 0 {
 			return nil, errors.New("ragel: invalid flow binding")
 		}
 		seen[b.Part] = true
-		p.fields[b.Part] = flowRoute{role: b.Role, forms: b.Forms, word: b.WholeWord, exact: b.Exact, rollup: b.Rollup, distribution: b.Distribution}
+		p.fields[b.Part] = flowRoute{phrase: b.Phrase, role: b.Role, forms: b.Forms, word: b.WholeWord, exact: b.Exact, rollup: b.Rollup, distribution: b.Distribution}
 	}
 	return p, nil
 }
@@ -199,6 +203,9 @@ func (o FlowOutput) track(view GrammarView) *flowFold {
 // WireBytes includes framing. An identity or shared prefix is charged
 // once to the raw lane and never counted as a second lexical pass.
 type FlowStats struct {
+	// PhraseBytes is the number of consumed bytes for active phrase
+	// productions. Forks copy state and are not cursor restarts.
+	PhraseStarts, PhraseForks, PhraseBytes, PhraseShared int
 	// UnboundBytes counts field octets retained only by the baseline
 	// morphology on exhaustion. No complete field is inferred from them.
 	UnboundBytes                                             int
@@ -243,6 +250,7 @@ func (o FlowOutput) Rollup(view GrammarView) (Rollup, bool) {
 }
 
 type flowFold struct {
+	phrase       *flowPhrase
 	committed    uint16
 	hasCommitted bool
 	exact        *ExactWords
@@ -270,6 +278,7 @@ func (r *flowFold) reset(p *flowRoute, roll *rollupState, dist *DistributionRead
 	r.resetProjection(p)
 }
 func (r *flowFold) resetProjection(p *flowRoute) {
+	r.phrase = nil
 	r.word = p.word
 	r.hasCommitted = false
 	r.exact, r.node = p.exact, 1
@@ -279,6 +288,9 @@ func (r *flowFold) resetProjection(p *flowRoute) {
 	r.state = 1
 }
 func (r *flowFold) put(b byte) {
+	if r.phrase != nil && !r.phrase.stopped {
+		r.phrase.stopped = !r.phrase.Put(b)
+	}
 	if p := r.exact; p != nil && r.node != 0 {
 		r.node = p.next[int(r.node)*p.width+int(p.class[b])]
 	}
