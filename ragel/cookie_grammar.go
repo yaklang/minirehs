@@ -107,6 +107,7 @@ type CookieReader struct {
 }
 
 type cookieScan struct {
+	words                           cookieWordState
 	event                           CookieEvent
 	head, actions, lastHead         uint16
 	pendingClasses                  Class
@@ -358,6 +359,9 @@ func (s *cookieScan) value(g *CookieGrammar, b byte, i int, space bool) {
 			return
 		}
 		s.event.Value.Mask[b>>6] |= uint64(1) << (b & 63)
+		if p.contains != nil {
+			s.words.step(p.contains, b)
+		}
 		if p.formLimit == 0 || i < p.formLimit {
 			s.formState = p.forms.next[s.formState][b]
 		}
@@ -412,6 +416,7 @@ func (r *CookieReader) complete(end int, out *CookieEvent) {
 		} else {
 			e.Value = CookieValue{}
 		}
+		s.words.publish(p.contains, &e.Value)
 	}
 	e.setStatus()
 	r.last = e.Status

@@ -1,0 +1,110 @@
+package ragel
+
+import (
+	"errors"
+	"math/bits"
+)
+
+// WithValueContains adds a case-folded substring output to the raw
+// value machine. It shares the delimiter cursor, including byte, pair
+// and eight-byte transitions. The bit is valid exactly when FormsKnown
+// holds, independently of admission decisions and percent spellings.
+// Terms must be nonempty graphic ASCII, excluding the field separator.
+// The packed dictionary has 64 positions including one stop per term.
+func (g *CookieGrammar) WithValueContains(bit uint64, words ...string) (*CookieGrammar, error) {
+	if g == nil || g.fields == nil || g.fields.forms == nil || g.fields.contains != nil || len(words) == 0 || bits.OnesCount64(bit) != 1 {
+		return nil, errors.New("ragel: invalid value word declaration")
+	}
+	for _, mask := range g.fields.forms.output {
+		if mask&bit != 0 {
+			return nil, errors.New("ragel: conflicting value word bit")
+		}
+	}
+	names, err := CompileNamePlan(NameSpec{Contains: words})
+	if err != nil {
+		return nil, err
+	}
+	p := &cookieContains{output: bit}
+	var pos int
+	for i, term := range words {
+		if len(term)+1 > 64-pos {
+			return nil, errors.New("ragel: value word position limit")
+		}
+		p.begin |= 1 << pos
+		src := bits.TrailingZeros64(names.words[i]) - len(term) + 1
+		for n := range len(term) {
+			c := term[n]
+			if c < '!' || c > '~' || c == ';' {
+				return nil, errors.New("ragel: invalid value word symbol")
+			}
+			// Use the name compiler's ASCII equivalence classes.
+			for x := range p.byteStep {
+				if names.key[x].positions&(1<<(src+n)) != 0 {
+					p.byteStep[x] |= 1 << (pos + n)
+					if n == 0 {
+						p.first[x>>6] |= 1 << (x & 63)
+					}
+				}
+			}
+		}
+		pos += len(term)
+		p.last |= 1 << (pos - 1)
+		pos++
+	}
+	// A stop bit keeps a hit visible when the first byte of a pair
+	// terminates a word. It cannot enter another term except through its
+	// own start state. Compose the two transitions at compile time.
+	p.both = p.begin | p.begin<<1
+	p.end = p.last | p.last<<1
+	for i := range p.byteStep {
+		p.byteStep[i] |= p.last << 1
+	}
+	for i, a := range p.byteStep {
+		for j, b := range p.byteStep {
+			p.pairStep[i|j<<7] = ((a << 1) | p.begin) & b
+		}
+	}
+	// These bytes have been consumed by the encoded object dispatch.
+	for _, v := range []string{"%7B%22", "%7b%22"} {
+		var s cookieWordState
+		for i := range len(v) {
+			s.step(p, v[i])
+		}
+		p.head[(v[2]>>5)&1] = s
+	}
+	out := *g
+	field := *g.fields
+	field.contains = p
+	out.fields = &field
+	return &out, nil
+}
+
+type cookieContains struct {
+	begin, both, last, end, output uint64
+	first                          [2]uint64
+	head                           [2]cookieWordState
+	byteStep                       [128]uint64
+	pairStep                       [1 << 14]uint64
+}
+type cookieWordState struct{ active, seen uint64 }
+
+func (x *cookieWordState) step(p *cookieContains, c byte) {
+	x.active = (x.active<<1 | p.begin) & p.byteStep[c&127]
+	x.seen |= x.active
+}
+func (x *cookieWordState) pair(p *cookieContains, w uint64) {
+	x.active = (x.active<<2 | p.both) & p.pairStep[(w&127)|(w>>1&0x3f80)]
+	x.seen |= x.active
+}
+
+func (x *cookieWordState) block(p *cookieContains, w uint64) {
+	x.pair(p, w)
+	x.pair(p, w>>16)
+	x.pair(p, w>>32)
+	x.pair(p, w>>48)
+}
+func (x cookieWordState) publish(p *cookieContains, out *CookieValue) {
+	if p != nil && out.FormsKnown && x.seen&p.end != 0 {
+		out.Forms |= p.output
+	}
+}

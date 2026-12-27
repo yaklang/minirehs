@@ -119,7 +119,7 @@ func (w *cookieWire) stop(b []byte) int {
 // A pending whitespace run belongs to the field unless a physical
 // terminator follows. Only the preceding state is saved. The common
 // trailing CR takes no copying or speculative DFA transitions.
-func (w *cookieWire) spaced(b []byte, i int, state uint16, lo, hi uint64, p *CookiePlan, out *CookieValue) int {
+func (w *cookieWire) spaced(b []byte, i int, state uint16, lo, hi uint64, p *CookiePlan, out *CookieValue, words cookieWordState) int {
 	if b[i] == '\r' && (i+1 == len(b) || b[i+1] == '\n') {
 		w.skip = 1
 	} else if b[i] != '\n' {
@@ -141,6 +141,9 @@ func (w *cookieWire) spaced(b []byte, i int, state uint16, lo, hi uint64, p *Coo
 					return i + w.stop(b[i:])
 				}
 			}
+			if p.contains != nil {
+				words.step(p.contains, c)
+			}
 			if p.formLimit == 0 || i < p.formLimit {
 				state = p.forms.next[state][c]
 			}
@@ -161,6 +164,7 @@ func (w *cookieWire) spaced(b []byte, i int, state uint16, lo, hi uint64, p *Coo
 		if state == 0 || p.formLimit == 0 || i <= p.formLimit {
 			out.FormsKnown = true
 			out.Forms = p.forms.output[state]
+			words.publish(p.contains, out)
 		}
 	}
 	return i

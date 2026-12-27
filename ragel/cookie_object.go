@@ -104,6 +104,10 @@ func compileCookieObject(p *CookiePlan, extra *cookiePercentDFA) (*cookieObjectP
 func (d *cookieObjectPlan) read(b []byte, p *CookiePlan, e *CookieEvent, wire *cookieWire) int {
 	k := (b[2] >> 5) & 1
 	state, extra := d.initial[k], d.begin[k]
+	var words cookieWordState
+	if p.contains != nil {
+		words = p.contains.head[k]
+	}
 	const opening = uint64(1)<<'%' | 1<<'7' | 1<<'2'
 	lo, hi := opening, uint64(1)<<(b[2]&63)
 	i := 6
@@ -135,6 +139,9 @@ func (d *cookieObjectPlan) read(b []byte, p *CookiePlan, e *CookieEvent, wire *c
 				return i + 1 + cookieStop(b[i+1:], wire)
 			}
 		}
+		if p.contains != nil {
+			words.step(p.contains, c)
+		}
 		col := int(d.class[c])
 		state = d.next[int(state)*d.width+col]
 		extra = d.lex[int(extra)*d.width+col]
@@ -154,6 +161,7 @@ func (d *cookieObjectPlan) read(b []byte, p *CookiePlan, e *CookieEvent, wire *c
 	}
 	if high < 128 && i <= p.limit && !cookieSpace(b[i-1]) {
 		e.Value = CookieValue{Known: true, FormsKnown: true, Forms: row.form, Mask: [2]uint64{lo, hi}}
+		words.publish(p.contains, &e.Value)
 		d.publish(e, extra)
 	}
 	return i
