@@ -427,3 +427,12 @@ func (v *PercentProjection) ReadInto(p *PercentPlan, dst []byte) (data []byte, m
 	}
 	return
 }
+
+// AlignedRecord certifies a full normalized JSON structure for the first
+// case-preserving layer of the same field. The index and the decoder
+// must be owned by this invocation. Subspans and nested layers cannot
+// borrow the parent record. Callers still interpret each view separately.
+func (p *PercentPlan) AlignedRecord(sc *Scratch, width int, record *JSONRecordIndex) bool {
+	return record.FoldStable() && record.start == 0 && record.size == width &&
+		sc != nil && sc.Stats.NormLen == width && p.foldAligned(sc)
+}

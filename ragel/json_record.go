@@ -23,16 +23,17 @@ type JSONRecordProjection struct {
 // can consume the result. Begin each new field with Reset.
 type JSONRecordIndex struct {
 	// Four bits per input position. Only event boundaries are populated.
-	marks        [JSONRecordBytes / 16]uint64
-	projection   *JSONRecordProjection
-	arrays       uint64
-	start, size  int
-	depth, peak  int
-	state        JSONState
-	status       GrammarStatus
-	atom         recordAtom
-	units        JSONTextMarks
-	done, tagged bool
+	marks         [JSONRecordBytes / 16]uint64
+	projection    *JSONRecordProjection
+	arrays        uint64
+	start, size   int
+	depth, peak   int
+	state         JSONState
+	status        GrammarStatus
+	atom          recordAtom
+	units         JSONTextMarks
+	done, tagged  bool
+	spellingBound bool
 }
 
 type recordAtom struct {
@@ -102,7 +103,15 @@ func (r *JSONRecordIndex) Status() GrammarStatus {
 func (r *JSONRecordIndex) Span() JSONSpan { return JSONSpan{r.start, r.start + r.size} }
 
 func (r *JSONRecordIndex) Complete() bool { return r.done && r.status == 0 }
-func (r *JSONRecordIndex) MaxDepth() int  { return r.peak }
+
+// FoldStable reports whether ASCII case changes preserve all committed
+// structural marks and numeric tags. Unquoted keywords and string escapes
+// are case-sensitive. This says nothing about application-level key/value
+// interpretation or whether two streams actually have matching positions.
+func (r *JSONRecordIndex) FoldStable() bool {
+	return r != nil && r.Complete() && !r.spellingBound
+}
+func (r *JSONRecordIndex) MaxDepth() int { return r.peak }
 
 // EscapedMarks reports the last quoted UTF-16 escape marks until the
 // next token or Finish. Raw text classes are supplied by QuotedSpan.Tags.
@@ -248,6 +257,7 @@ func (r *JSONRecordIndex) outside(c byte, at int) {
 		}
 	}
 	if len(a.word) != 0 {
+		r.spellingBound = true
 		if c != a.word[0] {
 			r.status = Invalid
 			return
@@ -274,6 +284,9 @@ func (r *JSONRecordIndex) outside(c byte, at int) {
 }
 
 func (r *JSONRecordIndex) quote(start, end int, escaped, closed bool) {
+	if escaped {
+		r.spellingBound = true
+	}
 	if !closed {
 		r.status |= Invalid | Partial
 		return
@@ -341,6 +354,9 @@ func (r *JSONRecordIndex) Observe(c *JSONCursor, e JSONEvent) {
 	case JSONScalarValue:
 		if e.Status&Invalid == 0 && (e.End == len(c.data) || jsonAtomEnd(c.data[e.End])) {
 			tag := false
+			if c.num.token.Kind != JSONNumber {
+				r.spellingBound = true
+			}
 			if c.num.token.Kind == JSONNumber && r.projection != nil {
 				magnitude, neg, exact := c.Exponent()
 				tag = r.decimal(JSONNumberForm{Negative: c.num.token.Negative, Exponent: magnitude, NegativeExponent: neg, ExponentOverflow: !exact})
