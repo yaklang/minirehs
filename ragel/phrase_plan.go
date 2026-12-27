@@ -19,6 +19,9 @@ type PhraseState struct {
 	Name           string
 	SkipSeparators bool
 	Rules          []PhraseRule
+	// A specialized tail owns the rest of a phrase. It is mutually
+	// exclusive with token edges and emits only on complete acceptance.
+	Tail *PhraseTail
 }
 
 // At the first separator the first applicable Next wins. If no edge
@@ -38,6 +41,16 @@ type PhraseRule struct {
 	Min, Max         int
 }
 
+type PhraseTail struct {
+	Endpoint *EndpointSpec
+	Output   uint64
+}
+
+type phraseTail struct {
+	endpoint EndpointSpec
+	output   uint64
+}
+
 type PhrasePlan struct {
 	rows      []phraseRow
 	separator [256]bool
@@ -45,6 +58,7 @@ type PhrasePlan struct {
 	size      int
 }
 type phraseRow struct {
+	end         *phraseTail
 	forms       *ASCIIClassifier
 	actions     []phraseAction
 	edges, ends uint64
@@ -70,7 +84,7 @@ func CompilePhrase(s PhraseSpec) (*PhrasePlan, error) {
 	var produced uint64
 	ids := make(map[string]uint16, len(p.rows))
 	for i, r := range s.States {
-		if _, ok := ids[r.Name]; ok || r.Name == "" || len(r.Rules) == 0 || len(r.Rules) > 64 {
+		if _, ok := ids[r.Name]; ok || r.Name == "" || (len(r.Rules) == 0) != (r.Tail != nil) || len(r.Rules) > 64 {
 			return nil, errors.New("ragel: invalid phrase state")
 		}
 		ids[r.Name] = uint16(i)
@@ -83,6 +97,13 @@ func CompilePhrase(s PhraseSpec) (*PhrasePlan, error) {
 	for i, st := range s.States {
 		r := &p.rows[i]
 		r.skip = st.SkipSeparators
+		if t := st.Tail; t != nil {
+			if t.Output == 0 || t.Endpoint == nil || !t.Endpoint.valid() {
+				return nil, errors.New("ragel: invalid phrase tail")
+			}
+			r.end = &phraseTail{endpoint: *t.Endpoint, output: t.Output}
+			continue
+		}
 		r.actions = make([]phraseAction, len(st.Rules))
 		var key tableKey
 		for j, v := range st.Rules {
@@ -145,6 +166,8 @@ type phraseCursor struct {
 	entered          uint64
 	row, q, n, width uint16
 	tail, over       bool
+	lastSep          byte
+	endpoint         endpointCursor
 }
 
 func (a *phraseAction) enabled(s *phraseCursor) bool {
@@ -164,16 +187,23 @@ func (s *phraseCursor) advance(p *PhrasePlan, b byte) {
 		return
 	}
 	row := &p.rows[s.row]
+	if s.width == 0 && row.skip && p.separator[b] {
+		s.lastSep = b
+		return
+	}
+	if row.end != nil {
+		s.width++
+		s.endpoint.put(row.end.endpoint, b)
+		return
+	}
 	if p.separator[b] {
-		if s.width == 0 && row.skip {
-			return
-		}
 		if !s.tail && s.width > 0 {
 			for edges := row.forms.output[s.q] & row.edges; edges != 0; edges &= edges - 1 {
 				a := &row.actions[bits.TrailingZeros64(edges)]
 				if !a.enabled(s) {
 					continue
 				}
+				s.lastSep = b
 				s.entered |= a.entered
 				s.row, s.q, s.width = a.next, 1, 0
 				return
@@ -195,6 +225,12 @@ func (s *phraseCursor) facts(p *PhrasePlan) PhraseFacts {
 		q = 1
 	}
 	r := &p.rows[s.row]
+	if r.end != nil {
+		if s.endpoint.accepted(r.end.endpoint) {
+			f.Output = r.end.output
+		}
+		return f
+	}
 	for hits := r.forms.output[q] & r.ends; hits != 0; hits &= hits - 1 {
 		a := &r.actions[bits.TrailingZeros64(hits)]
 		if a.enabled(s) {
