@@ -71,7 +71,7 @@ static uint8_t ragel_lower_lut[256];
 // the call site, since the raw track still consumes each input byte.
 enum {
     EMIT_LEAD = 3u << 8, EMIT_TRIPLE = 1u << 10, EMIT_UPPER = 1u << 11,
-    EMIT_SPACE = 1u << 12, EMIT_DISPATCH = 1u << 15
+    EMIT_SPACE = 1u << 12, EMIT_PERCENT = 1u << 13, EMIT_DISPATCH = 1u << 15
 };
 static uint16_t ragel_emit_lut[2][256];
 static uint16_t ragel_pct_hi[256], ragel_pct_lo[256], ragel_pct_action[512];
@@ -89,6 +89,7 @@ static void ragel_compile_emissions(void) {
         unsigned cell = lower | ((unsigned)ragel_sd_lead[lower] << 8);
         if (lower != b) cell |= EMIT_UPPER;
         if (ragel_sd_lead[b] && b != '+') cell |= EMIT_DISPATCH;
+        if (b == '%') cell |= EMIT_PERCENT;
         if (b == 0xe2 || b == 0xe5 || b == 0xef) cell |= EMIT_TRIPLE;
         ragel_emit_lut[0][b] = ragel_emit_lut[1][b] = (uint16_t)cell;
     }
@@ -4798,8 +4799,7 @@ static RAGEL_NOINLINE int32_t ragel_fork_prefix(
     const uint16_t *plan = ragel_emit_lut[sd->s0_convert_query_plus != 0];
     unsigned effects = 0;
     while (i < committed) {
-        uint8_t b = data[i];
-        uint16_t cell = plan[b];
+        uint16_t cell = plan[data[i]];
         // A group of one-to-one actions cannot open a tag.
         if (committed - i >= 4 && tag < 0 && !(cell & EMIT_DISPATCH)) {
             uint16_t v1 = plan[data[i + 1]];
@@ -4821,52 +4821,63 @@ static RAGEL_NOINLINE int32_t ragel_fork_prefix(
                 i += 4;
                 continue;
             }
+            // Emit only the proven one-to-one prefix. Carry the first
+            // exceptional instruction below. Its continuation bytes
+            // must not contribute upper-case or lead information.
+            const uint16_t tail[3] = {v1, v2, v3};
+            for (int j = 0; j < 3; ++j) {
+                effects |= cell;
+                q.q1_data[k] = (uint8_t)cell;
+                q.q1_rf[k] = i;
+                q.q1_rt[k++] = ++i;
+                cell = tail[j];
+                if (cell & EMIT_DISPATCH) break;
+            }
+            sd->s0_in_css_hex = 0;
         }
         uint8_t lower = (uint8_t)cell;
         int size = 1;
         if (cell & EMIT_DISPATCH) {
-            if (ragel_fork_literal(sd, data + i, st->dec_limit - i)) {
+            unsigned escaped = (cell & EMIT_PERCENT) && st->dec_limit - i >= 3 ? ragel_pct_lookup(data + i) : 0;
+            if (escaped) {
+                size = 3;
+                lower = (uint8_t)escaped;
+                effects |= escaped;
+                sd->s0_changed = 1;
+                sd->url_enc_bytes += 3;
+            } else if (ragel_fork_literal(sd, data + i, st->dec_limit - i)) {
                 effects |= cell;
-            } else {
-                unsigned escaped = b == '%' && st->dec_limit - i >= 3 ? ragel_pct_lookup(data + i) : 0;
-                if (escaped) {
-                    size = 3;
-                    lower = (uint8_t)escaped;
-                    effects |= escaped;
-                    sd->s0_changed = 1;
-                    sd->url_enc_bytes += 3;
-                } else if ((cell & EMIT_TRIPLE) && k > 0) {
-                    // At k == 0 the last byte may be in compacted history.
-                    int emit = sd_utf8_triple(data + i, st->dec_limit - i);
-                    if (emit >= 0) {
-                        if (sd_count_triple(q.q1_data[k - 1], data + i, st->dec_limit - i)) {
-                            sd->hex_uni_esc++;
-                            sd->evasion_unicode_hits++;
-                            sd->bidi_mark_hits += sd_bidi_mark(data + i);
-                        }
-                        sd->s0_changed = 1;
-                        sd->s0_non_url = 1;
-                        if (!emit) {
-                            // No emission, so neither the queue nor the tag advances.
-                            sd->s0_in_css_hex = 0;
-                            i += 3;
-                            continue;
-                        }
-                        lower = (uint8_t)emit;
-                        size = 3;
+            } else if ((cell & EMIT_TRIPLE) && k > 0) {
+                // At k == 0 the last byte may be in compacted history.
+                int emit = sd_utf8_triple(data + i, st->dec_limit - i);
+                if (emit >= 0) {
+                    if (sd_count_triple(q.q1_data[k - 1], data + i, st->dec_limit - i)) {
+                        sd->hex_uni_esc++;
+                        sd->evasion_unicode_hits++;
+                        sd->bidi_mark_hits += sd_bidi_mark(data + i);
                     }
-                    // Even a literal lead may become a substitution in the next queue.
-                    sd->q1_may_decode |= ragel_sd_lead[lower];
-                } else {
-                    sd->q1_tail = k;
-                    sd->s0_next_idx = i;
-                    sd->s0_tag_age = tag;
-                    ragel_sd_step_raw_byte(sd, data, i, norm_buf, norm_from, norm_to);
-                    k = sd->q1_tail;
-                    i = sd->s0_next_idx;
-                    tag = sd->s0_tag_age;
-                    continue;
+                    sd->s0_changed = 1;
+                    sd->s0_non_url = 1;
+                    if (!emit) {
+                        // No emission, so neither the queue nor the tag advances.
+                        sd->s0_in_css_hex = 0;
+                        i += 3;
+                        continue;
+                    }
+                    lower = (uint8_t)emit;
+                    size = 3;
                 }
+                // Even a literal lead may become a substitution in the next queue.
+                sd->q1_may_decode |= ragel_sd_lead[lower];
+            } else {
+                sd->q1_tail = k;
+                sd->s0_next_idx = i;
+                sd->s0_tag_age = tag;
+                ragel_sd_step_raw_byte(sd, data, i, norm_buf, norm_from, norm_to);
+                k = sd->q1_tail;
+                i = sd->s0_next_idx;
+                tag = sd->s0_tag_age;
+                continue;
             }
         } else {
             effects |= cell;
