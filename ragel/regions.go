@@ -45,6 +45,7 @@ type RegionScanner struct {
 	opts            StreamOptions
 	limits          RegionLimits
 	visit           RegionVisitor
+	outputs         *regionDelivery
 	stats           RegionStats
 	pending         int
 	decoding        regionModes
@@ -107,7 +108,7 @@ func (p *Program) NewRegionScanner() (*RegionScanner, error) {
 // Begin starts a message. Finish the preceding message before beginning
 // another one. The same context is used to initialize every region.
 func (s *RegionScanner) Begin(ctx ContextFlag, opts StreamOptions, limits RegionLimits, visit RegionVisitor) error {
-	if s.program == nil || s.visit != nil {
+	if s.program == nil || s.active() {
 		return errRegionState
 	}
 	if limits.MaxRegions < 0 || limits.MaxBytes < 0 || visit == nil {
@@ -126,7 +127,7 @@ func (s *RegionScanner) Begin(ctx ContextFlag, opts StreamOptions, limits Region
 // logical groups of up to eight regions.
 // Call immediately after Begin; incompatible with region sharing.
 func (s *RegionScanner) EnableArena() bool {
-	if s.visit == nil || s.stats.Seen != 0 || s.shared.enabled {
+	if !s.active() || s.stats.Seen != 0 || s.shared.enabled {
 		return false
 	}
 	if s.arena == nil {
@@ -225,13 +226,17 @@ func (s *RegionScanner) SetNextNeedSyntax() {
 func (s *RegionScanner) push(index int, data []byte, mode regionMode) (bool, error) {
 	mode |= s.nextSyntax
 	s.nextSyntax = 0
-	if s.visit == nil {
+	if !s.active() {
 		return false, errRegionState
 	}
 	s.stats.Seen++
 	curPending := s.pending
 	if s.arenaOn {
 		curPending = s.arena.pending
+	}
+	if d := s.outputs; d != nil && d.receiver != nil {
+		d.slots[curPending] = d.next
+		d.next = outputBinding{}
 	}
 	if (s.limits.MaxRegions > 0 && s.stats.Scanned+curPending >= s.limits.MaxRegions) ||
 		(s.limits.MaxBytes > 0 && len(data) > s.limits.MaxBytes-s.stats.Bytes) {
@@ -266,7 +271,7 @@ func (s *RegionScanner) push(index int, data []byte, mode regionMode) (bool, err
 // buffers without ending the sequence unless region sharing was enabled.
 // An error aborts the current message.
 func (s *RegionScanner) Flush() error {
-	if s.visit == nil {
+	if !s.active() {
 		return errRegionState
 	}
 	if s.arenaOn {
@@ -324,7 +329,7 @@ func (s *RegionScanner) Flush() error {
 	s.stats.Batches++
 	for i := 0; i < n; i++ {
 		sc := lanes[i]
-		s.visit(s.ids[i], s.data[i], sc)
+		s.deliver(i, s.ids[i], s.data[i], sc)
 		// The last streaming action may otherwise pin the entire message.
 		sc.actx.raw, sc.actx.trackBuf = nil, nil
 		s.stats.Scanned++
@@ -398,7 +403,7 @@ func (s *RegionScanner) flushArena() error {
 	s.stats.Batches += (n + len(s.data) - 1) / len(s.data)
 	for i := 0; i < n; i++ {
 		sc := lanes[i]
-		s.visit(a.ids[i], a.data[i], sc)
+		s.deliver(i, a.ids[i], a.data[i], sc)
 		sc.actx.raw, sc.actx.trackBuf = nil, nil
 		s.stats.Scanned++
 	}
@@ -503,6 +508,10 @@ func (s *RegionScanner) abort() {
 	}
 	s.arenaOn = false
 	s.visit = nil
+	if s.outputs != nil {
+		s.outputs.receiver = nil
+		s.outputs.next = outputBinding{}
+	}
 	s.opts = StreamOptions{}
 	s.plan = nil
 	if s.execWS != nil {

@@ -22,7 +22,7 @@ func (s *RegionScanner) ReuseEqualRegions() bool {
 // still runs for every index in order. A batch with any selected grammar
 // uses independent lanes and invalidates earlier shared results.
 func (s *RegionScanner) ReuseUnobservedRegions() bool {
-	if s.visit == nil || s.stats.Seen != 0 || s.arenaOn {
+	if !s.active() || s.stats.Seen != 0 || s.arenaOn {
 		return false
 	}
 	s.shared.enabled = true

@@ -93,7 +93,7 @@ func (p *Program) mergeReject(extra, dst *[FlagWords]uint64) *[FlagWords]uint64 
 // BeginPlan is Begin with the profile fixed at compilation. A plan cannot
 // be used with another program, even if both use the same flag indices.
 func (s *RegionScanner) BeginPlan(ctx ContextFlag, plan *RegionPlan, limits RegionLimits, visit RegionVisitor) error {
-	if s.program == nil || s.visit != nil {
+	if s.program == nil || s.active() {
 		return errRegionState
 	}
 	if plan == nil || plan.program != s.program || limits.MaxRegions < 0 || limits.MaxBytes < 0 || visit == nil {

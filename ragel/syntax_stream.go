@@ -171,7 +171,7 @@ func (r *regionSyntax) active() bool {
 // original order, before the batch is submitted. It receives the caller's
 // index, not the scratch lane index. It must not reenter the scanner.
 func (s *RegionScanner) SetSyntax(opts SyntaxOptions, selector func(int) bool) error {
-	if s == nil || s.program == nil || s.visit != nil {
+	if s == nil || s.program == nil || s.active() {
 		return errRegionState
 	}
 	o, err := opts.limits()
@@ -206,7 +206,7 @@ func (s *RegionScanner) SetSyntaxPlan(plan func(index int) SyntaxOptions) error 
 	if plan == nil {
 		return s.SetSyntax(SyntaxOptions{}, nil)
 	}
-	if s == nil || s.program == nil || s.visit != nil {
+	if s == nil || s.program == nil || s.active() {
 		return errRegionState
 	}
 	s.syntax = regionSyntax{plan: plan}
@@ -220,7 +220,7 @@ func (s *RegionScanner) SetTokenPlan(plan func(index int) (SyntaxOptions, TokenR
 	if plan == nil {
 		return s.SetSyntaxPlan(nil)
 	}
-	if s == nil || s.program == nil || s.visit != nil {
+	if s == nil || s.program == nil || s.active() {
 		return errRegionState
 	}
 	s.syntax = regionSyntax{tokenPlan: plan}
