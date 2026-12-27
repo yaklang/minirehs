@@ -2,6 +2,7 @@ package ragel
 
 import (
 	"errors"
+	"fmt"
 	"math/bits"
 )
 
@@ -263,7 +264,7 @@ func CompilePhrase(s PhraseSpec) (*PhrasePlan, error) {
 			var err error
 			m, err = CompileASCIIClassifier(key[:size], 1024)
 			if err != nil {
-				return nil, err
+				return nil, fmt.Errorf("ragel: phrase row %q: %w", st.Name, err)
 			}
 			tables[key] = m
 			p.size += len(m.next)
