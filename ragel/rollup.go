@@ -196,7 +196,7 @@ func (r *rollupState) put(b byte) {
 	}
 	r.history = (r.history<<8 | uint32(b)) & 0xffffff
 	if p.sketch {
-		r.pushGram(i, op.folded)
+		pushFoldedGram(&r.out.Sketch, &r.gram, i, op.folded)
 	}
 	pos := uint8(i + 1)
 	row := p.rows[i&63]
@@ -227,7 +227,7 @@ func (r *rollupState) put(b byte) {
 	}
 }
 
-var rollupWeight = func() (a [65]float64) {
+var rollupWeight = func() (a [len(fieldLog2)]float64) {
 	for i := 2; i < len(a); i++ {
 		a[i] = float64(i) * fieldLog2[i]
 	}
@@ -262,19 +262,28 @@ func (r *rollupState) closeWindow(w *rollupWindow) {
 	r.high = max(r.high, h)
 }
 
-// The largest possible magnitude is 62*4+61*3. Integer updates retain
-// exact signed quarter weights even when different grams share a bucket.
-func (r *rollupState) pushGram(i int, folded byte) {
-	g := r.gram<<8 | uint32(folded)
-	r.gram = g & 0xffffff
+// At most 4096 bytes contribute to a declared distribution. Even if
+// every signed quarter weight shares a bucket, 4094*4+4093*3 fits int16.
+func pushFoldedGram(dst *[12]int16, gram *uint32, i int, folded byte) {
+	g := *gram<<8 | uint32(folded)
+	*gram = g & 0xffffff
 	if i >= 3 {
 		h := sketchHash4(uint64(g))
-		r.out.Sketch[h%12] += 3 - int16(h>>6&1)*6
+		dst[h%12] += 3 - int16(h>>6&1)*6
 	}
 	if i >= 2 {
-		h := sketchHash3(uint64(r.gram))
-		r.out.Sketch[h%12] += 4 - int16(h>>5&1)*8
+		h := sketchHash3(uint64(*gram))
+		dst[h%12] += 4 - int16(h>>5&1)*8
 	}
+}
+
+func endShortGram(dst *[12]int16, n int, gram uint32) {
+	h := uint64(0x9e3779b97f4a7c15)
+	if n == 2 {
+		h = (h ^ uint64(gram>>8)) * 0xbf58476d1ce4e5b9
+	}
+	h = (h ^ uint64(byte(gram))) * 0xbf58476d1ce4e5b9
+	dst[h%12] = 4 - int16(h>>4&1)*8
 }
 
 func (r *rollupState) finish() Rollup {
@@ -303,12 +312,7 @@ func (r *rollupState) finish() Rollup {
 		out.Spread = r.high - r.low
 	}
 	if p.sketch && n < 3 {
-		h := uint64(0x9e3779b97f4a7c15)
-		if n == 2 {
-			h = (h ^ uint64(r.gram>>8)) * 0xbf58476d1ce4e5b9
-		}
-		h = (h ^ uint64(byte(r.gram))) * 0xbf58476d1ce4e5b9
-		out.Sketch[h%12] = 4 - int16(h>>4&1)*8
+		endShortGram(&out.Sketch, n, r.gram)
 	}
 	return out
 }
