@@ -157,10 +157,7 @@ func (p *PercentPlan) Borrow(sc *Scratch) ([]byte, bool) {
 // case-preserving bytes and mask for any case-sensitive operation. Neither
 // partial fields nor subsequent decoding layers are eligible.
 func (p *PercentPlan) FoldedLiteralFacts(sc *Scratch, n int) (uint64, bool) {
-	if sc == nil || sc.Stats.NormLen != n || !p.foldAligned(sc) {
-		return 0, false
-	}
-	return sc.LiteralFacts(TrackDecoded)
+	return p.FoldedProjection(sc, n).Bits()
 }
 
 func (p *PercentPlan) foldAligned(sc *Scratch) bool {

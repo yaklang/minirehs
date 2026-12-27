@@ -232,3 +232,85 @@ func TestPackedStreamMaskBindings(t *testing.T) {
 		}
 	}
 }
+
+func TestLiteralProjectionIsolatedViews(t *testing.T) {
+	b := NewBuilder()
+	b.ObserveLiterals(LiteralBit{0, "blue"}, LiteralBit{4, "."})
+	dict, err := CompileLiteralMask([]LiteralBit{{3, "blue"}, {8, ".green"}, {72, "+"}, {127, "noon"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.ObserveMask(dict)
+	p, err := b.Compile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, pr := range []*Program{p, p.PureGoView()} {
+		sc, err := pr.NewScratch()
+		if err != nil {
+			t.Fatal(err)
+		}
+		opts := StreamOptions{EnableInlineDecode: true, CollectMorphology: true, EnableBase64Peek: true}
+		for _, str := range []string{"blue%2EGreen+tea", "snow%2E%2BNoon", "room", "中文 笔记", "key\\name.v2", "blue.\\B", "bG9uZyBibHVlIGJvb2sgb25l", "z"} {
+			raw := []byte(str)
+			if _, err = pr.ScanStream(raw, 0, opts, sc); err != nil {
+				t.Fatal(err)
+			}
+			for j, v := range [][]byte{raw, sc.NormBytes(), sc.B64Bytes()} {
+				tr := TrackKind(j)
+				src := sc.ProjectLiterals(tr, len(v))
+				if _, ok := sc.ProjectLiterals(tr, len(v)-1).Bits(); ok {
+					t.Fatal("accepted a prefix")
+				}
+				if _, ok := sc.ProjectLiterals(tr, len(v)+1).Mask(dict); ok {
+					t.Fatal("accepted a larger field")
+				}
+				got, ok := src.Mask(dict)
+				if len(v) == 0 {
+					if ok {
+						t.Fatal("missing view")
+					}
+					continue
+				}
+				want0, want1 := dict.Matches(v)
+				if !ok || got != [2]uint64{want0, want1} {
+					t.Fatalf("dictionary mismatch on %d", tr)
+				}
+				f, k := src.Bits()
+				if baseline, valid := sc.LiteralFacts(tr); !k || !valid || f != baseline {
+					t.Fatal("wrong primary bits")
+				}
+				for c := 0; c < 256; c++ {
+					found, available := src.HasFoldedByte(byte(c))
+					if tr == TrackBase64 {
+						if available {
+							t.Fatal("no base64 alphabet")
+						}
+						continue
+					}
+					present := false
+					for _, x := range v {
+						if asciiLowerLUT[x] == asciiLowerLUT[c] {
+							present = true
+							break
+						}
+					}
+					if !available || found != present {
+						t.Fatalf("alphabet mismatch %d %02x %v %v %v", tr, c, found, available, present)
+					}
+				}
+			}
+		}
+		if _, err := pr.ScanStream([]byte("plain"), 0, StreamOptions{}, sc); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := sc.ProjectLiterals(TrackRaw, 5).HasFoldedByte('.'); ok {
+			t.Fatal("absent morphology retained alphabet")
+		}
+		sc.Stats.ZeroSignalCertified = true
+		if _, ok := sc.ProjectLiterals(TrackRaw, 5).Bits(); ok {
+			t.Fatal("deferred projection")
+		}
+		sc.Close()
+	}
+}

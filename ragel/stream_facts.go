@@ -148,6 +148,75 @@ func (b *Builder) bindExistingMask(m *LiteralMask) bool {
 	return false
 }
 
+// LiteralProjection borrows the passive observations of one completed
+// track. It exposes neither the input nor scanner controls. A projection
+// expires on the next scan of the lane or when its region callback returns.
+// Its zero value means unknown, never an empty set of matches.
+type LiteralProjection struct {
+	track    *trackRuntime
+	alphabet *[4]uint64
+}
+
+// ProjectLiterals selects the entire track. A private spelling, a shorter
+// prefix and a different field must not use the projection, even when their
+// lengths happen to agree.
+func (sc *Scratch) ProjectLiterals(kind TrackKind, width int) LiteralProjection {
+	if sc == nil || width <= 0 || sc.Stats.ZeroSignalCertified {
+		return LiteralProjection{}
+	}
+	var alphabet *[4]uint64
+	switch kind {
+	case TrackRaw:
+		if sc.Stats.BytesTotal != width {
+			return LiteralProjection{}
+		}
+		if sc.statsDirtyMorph {
+			alphabet = &sc.Stats.RawByteMask
+		}
+	case TrackDecoded:
+		if sc.Stats.NormLen != width {
+			return LiteralProjection{}
+		}
+		if sc.statsDirtyNorm {
+			alphabet = &sc.Stats.NormByteMask
+		}
+	case TrackBase64:
+		if sc.Stats.B64Len != width {
+			return LiteralProjection{}
+		}
+	default:
+		return LiteralProjection{}
+	}
+	t := sc.trackPtr(kind)
+	if t == nil || t.prog == nil {
+		return LiteralProjection{}
+	}
+	return LiteralProjection{t, alphabet}
+}
+
+// FoldedProjection is for a successful first-layer decode of the same
+// input, of the stated width. The original spelling still owns its case,
+// spans and validation status.
+func (p *PercentPlan) FoldedProjection(sc *Scratch, width int) LiteralProjection {
+	if p == nil || sc == nil || !p.foldAligned(sc) {
+		return LiteralProjection{}
+	}
+	return sc.ProjectLiterals(TrackDecoded, width)
+}
+
+// HasFoldedByte queries the complete track alphabet. ASCII letters of
+// either case match. A track without a collected alphabet returns unknown.
+func (v LiteralProjection) HasFoldedByte(c byte) (present, known bool) {
+	a := v.alphabet
+	if a == nil {
+		return false, false
+	}
+	if c|32 >= 'a' && c|32 <= 'z' {
+		return a[1]&(uint64(1)<<(c&63)|uint64(1)<<((c^32)&63)) != 0, true
+	}
+	return a[c>>6]&(uint64(1)<<(c&63)) != 0, true
+}
+
 // ObservedMask reads the two words for an entire committed track.
 // The bool distinguishes an empty match set from an unbound dictionary,
 // a deferred lane or a missing track. Dictionary identity is exact.
@@ -156,8 +225,14 @@ func (sc *Scratch) ObservedMask(kind TrackKind, mask *LiteralMask) (result [2]ui
 	if sc == nil || kind > TrackBase64 || mask == nil || sc.Stats.ZeroSignalCertified {
 		return
 	}
-	t := sc.trackPtr(kind)
-	if t == nil || t.prog == nil {
+	return LiteralProjection{track: sc.trackPtr(kind)}.Mask(mask)
+}
+
+// Mask returns the selected dictionary words without scanning. Unbound
+// dictionaries cannot provide evidence of absence.
+func (v LiteralProjection) Mask(mask *LiteralMask) (result [2]uint64, ok bool) {
+	t := v.track
+	if t == nil || t.prog == nil || mask == nil {
 		return
 	}
 	for _, bound := range t.prog.observedMasks {
@@ -198,7 +273,13 @@ func (sc *Scratch) LiteralFacts(kind TrackKind) (uint64, bool) {
 	if sc == nil || kind > TrackBase64 || sc.Stats.ZeroSignalCertified {
 		return 0, false
 	}
-	t := sc.trackPtr(kind)
+	return LiteralProjection{track: sc.trackPtr(kind)}.Bits()
+}
+
+// Bits reads the primary ObserveLiterals bank. The second return value
+// distinguishes an unbound bank from zero matches.
+func (v LiteralProjection) Bits() (uint64, bool) {
+	t := v.track
 	if t == nil || t.prog == nil || t.prog.factIndex == 0 {
 		return 0, false
 	}
