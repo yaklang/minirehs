@@ -19,6 +19,7 @@ const (
 )
 
 type CookieGrammar struct {
+	values     *ExactWords
 	fields     *CookiePlan
 	compact    *cookieHeadPlan
 	object     *cookieObjectPlan
@@ -66,6 +67,10 @@ func compileCookieSchema(spec CookieSchema, names *TextPlan, projection cookieFr
 // offsets are relative to the field, irrespective of chunk boundaries.
 // ExtraKnown distinguishes a zero classification from an inactive path.
 type CookieEvent struct {
+	// ValueID is the exact dictionary result. ValueIndexed distinguishes a
+	// miss from an inactive or structurally inapplicable name/value pair.
+	ValueID      uint16
+	ValueIndexed bool
 	CookiePair
 	// NameKnown distinguishes a negative raw-key projection from a missing one.
 	NameKnown bool
@@ -116,6 +121,7 @@ type CookieReader struct {
 }
 
 type cookieScan struct {
+	literal           uint16
 	marks             windowCursor
 	words             cookieWordState
 	event             CookieEvent
@@ -374,11 +380,18 @@ func (s *cookieScan) equal(g *CookieGrammar, at int, raw []byte, names *CookieNa
 	}
 	s.marks = g.fields.windows.start()
 	s.forms = g.fields.forms != nil && !e.NameMatch && at > e.Start
+	if s.forms && g.values != nil {
+		s.literal = 1
+		e.ValueIndexed = true
+	}
 	s.formState, s.extraState, s.extraEnd = 1, 1, 1
 }
 
 func (s *cookieScan) value(g *CookieGrammar, b byte, i int, space bool) {
 	p := g.fields
+	if s.literal != 0 || s.event.ValueID != 0 {
+		s.exactValue(g.values, b, space)
+	}
 	if i == 0 {
 		s.left = b == '"'
 		s.object = b == '%' && p.objects != nil
@@ -456,19 +469,15 @@ func (r *CookieReader) complete(end int, out *CookieEvent, raw []byte) {
 				e.Value.Forms = p.forms.output[s.formState]
 				g.object.publish(e, s.extraState)
 			}
-		} else if s.forms && end == e.End {
-			e.Value.Known = true
-			if s.formState == 0 || p.formLimit == 0 || n <= p.formLimit {
-				e.Value.FormsKnown = true
-				e.Value.Forms = p.forms.output[s.formState]
+			if e.Value.FormsKnown {
+				e.Value.Forms |= s.marks.bits
 			}
+			s.words.publish(p.contains, &e.Value)
+		} else if end == e.End {
+			e.Value = s.projectValue(p, n)
 		} else {
 			e.Value = CookieValue{}
 		}
-		if e.Value.FormsKnown {
-			e.Value.Forms |= s.marks.bits
-		}
-		s.words.publish(p.contains, &e.Value)
 	}
 	e.setStatus()
 	r.last = e.Status

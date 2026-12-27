@@ -110,7 +110,9 @@ func CompileFlow(spec FlowSchema) (*FlowPlan, error) {
 	p.grammar = g
 	var seen [flowParts]bool
 	for _, b := range spec.Bindings {
-		if b.Exact != nil && (len(b.Exact.out) < 2 || b.Part == FlowHeaderValue && (spec.Request.Plan.hasValues() || spec.Response.Plan.hasValues())) {
+		if b.Exact != nil && (len(b.Exact.out) < 2 ||
+			b.Part == FlowHeaderValue && (spec.Request.Plan.hasValues() || spec.Response.Plan.hasValues()) ||
+			b.Part == FlowCookieValue && spec.Cookies.Grammar != nil && spec.Cookies.Grammar.values != nil) {
 			return nil, errors.New("ragel: invalid or ambiguous field dictionary")
 		}
 		if b.Distribution != nil && (b.Rollup != nil || b.Distribution.limit == 0) || b.Rollup != nil && b.Rollup.limit == 0 || b.Part >= flowParts || seen[b.Part] || b.Forms != nil && len(b.Forms.next) < 2 || b.WholeWord != nil && len(b.WholeWord.out) == 0 {
@@ -299,6 +301,9 @@ func (r *flowFold) put(b byte) {
 // As with Forms, a truncated interval is not proof about a complete field.
 func (o FlowOutput) Exact(view GrammarView) (uint16, bool) {
 	v := o.track(view)
+	if v != nil && v == &o.field.raw && o.field.cookie != nil && o.field.cookie.ValueIndexed {
+		return o.field.cookie.ValueID, true
+	}
 	if v != nil && v.hasCommitted {
 		return v.committed, true
 	}

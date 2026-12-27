@@ -236,6 +236,16 @@ func (c *CookieCursor) next(out *CookiePair, names *CookieNames, g *CookieGramma
 			event.setStatus()
 			return true
 		}
+		if g != nil && g.values != nil && !out.NameMatch && out.Equal > a {
+			event.ValueIndexed = true
+			if len(b) > 0 && g.values.next[g.values.width+int(g.values.class[b[0]])] != 0 {
+				end, trim := g.dictionaryValue(b, event, wire)
+				out.End = i + trim
+				c.advance(i+end, out.End)
+				event.setStatus()
+				return true
+			}
+		}
 		end := -1
 		if p.objects != nil && len(b) > 0 && b[0] == '%' {
 			if g != nil && g.object != nil && !out.NameMatch && out.Equal > a && len(b) > 1 && b[1] == '7' {
