@@ -31,10 +31,10 @@ type CookieGrammar struct {
 // unambiguous only at the separator. Do not schedule a late decoder or
 // leak provisional key facts into a later fragment.
 func CompileCookieSchema(spec CookieSchema) (*CookieGrammar, error) {
-	return compileCookieSchema(spec, nil, CookieFragmentPlan{})
+	return compileCookieSchema(spec, nil, cookieFragments{})
 }
 
-func compileCookieSchema(spec CookieSchema, names *TextPlan, projection CookieFragmentPlan) (*CookieGrammar, error) {
+func compileCookieSchema(spec CookieSchema, names *TextPlan, projection cookieFragments) (*CookieGrammar, error) {
 	p, err := CompileCookiePlan(spec.Fields)
 	if err != nil {
 		return nil, err
@@ -110,18 +110,19 @@ type CookieReader struct {
 }
 
 type cookieScan struct {
-	marks                         windowCursor
-	words                         cookieWordState
-	event                         CookieEvent
-	head, actions, lastHead, tail uint16
-	pendingClasses                Class
-	nameState, starts             uint64
+	marks             windowCursor
+	words             cookieWordState
+	event             CookieEvent
+	head, actions     uint16
+	tail              cookieContinuation
+	pendingClasses    Class
+	nameState, starts uint64
 	// These observers are mutually exclusive: accumulated name hits for
 	// the general key matcher or prefix facts for a compact continuation.
 	seen                            uint64
 	shape, hash                     uint32
 	invalid                         uint8
-	header, headerEnd               uint16
+	header, headerEnd, lastHead     uint16
 	colon                           int
 	fragment                        wordState
 	fragWords                       uint64

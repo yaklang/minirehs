@@ -9,20 +9,21 @@ import (
 // together. The low bits select a row in the compact alphabet. The high
 // bits request only the actions produced by this edge.
 type cookieHeadPlan struct {
-	names       bool
-	symbol      [256]uint64
-	shift       uint8
-	next        []uint16
-	out         []cookieHeadOutput
-	sticky      uint64
-	tail        *ASCIIClassifier
-	exclude     *cookiePrefixFilter
-	prefixFacts uint64
-	factShift   uint8
+	names                  bool
+	symbol                 [256]uint64
+	shift                  uint8
+	next                   []uint16
+	out                    []cookieHeadOutput
+	sticky                 uint64
+	tail, detail           *ASCIIClassifier
+	exclude                *cookiePrefixFilter
+	prefixFacts            uint64
+	factShift, detailShift uint8
 }
 type cookieHeadOutput struct {
-	enter, resume           uint16
+	enter                   uint16
 	exact, orphan           bool
+	resume                  cookieContinuation
 	fragment, fragmentFacts uint64
 	nameHit, nameEnd        Class
 	forms                   uint64
@@ -45,7 +46,7 @@ const (
 // any whitespace immediately before '='. A plan must fit 128 word
 // positions, without word-boundary lookahead, and 1024 product states.
 func CompileCookieNames(spec CookieSchema, names *TextPlan) (*CookieGrammar, error) {
-	return compileCookieNames(spec, names, CookieFragmentPlan{})
+	return compileCookieNames(spec, names, cookieFragments{})
 }
 
 // CompileCookieNamesWithFragmentForms also classifies each complete
@@ -75,37 +76,85 @@ type CookieFragmentPlan struct {
 // CompileCookieNamesWithFragmentPlan binds optional prefix and continuation
 // outputs to the same bounded name and fragment plans.
 func CompileCookieNamesWithFragmentPlan(spec CookieSchema, names *TextPlan, plan CookieFragmentPlan) (*CookieGrammar, error) {
+	return compileCookieFragments(spec, names, plan, CookieFragmentPlan{})
+}
+
+// CompileCookieNamesWithFragmentDetail binds a second bounded classifier
+// to the same raw span. Before the first cut the two classifiers share
+// one head transition. A cut carries both residual states; dead branches
+// need no suffix work. Only the primary plan can specify the cut bytes.
+// A nonzero requireAny limits the detail to positions accepting one of
+// the specified local output bits; impossible continuations are pruned.
+func CompileCookieNamesWithFragmentDetail(spec CookieSchema, names *TextPlan, plan, detail CookieFragmentPlan, requireAny uint64) (*CookieGrammar, error) {
+	if detail.Forms == nil || detail.ContinueAfter != "" {
+		return nil, errors.New("ragel: invalid Cookie fragment detail")
+	}
+	if requireAny != 0 {
+		if _, err := detail.outputs(); err != nil {
+			return nil, err
+		}
+		detail.Forms = selectCookieOutputs(detail.Forms, requireAny)
+		if detail.Forms == nil {
+			return nil, errors.New("ragel: unknown Cookie detail guard")
+		}
+	}
+	return compileCookieFragments(spec, names, plan, detail)
+}
+
+type cookieFragments struct {
+	CookieFragmentPlan
+	detail CookieFragmentPlan
+}
+
+func compileCookieFragments(spec CookieSchema, names *TextPlan, plan, detail CookieFragmentPlan) (*CookieGrammar, error) {
+	live, err := plan.outputs()
+	if err != nil {
+		return nil, err
+	}
+	if detail.Forms != nil {
+		more, err := detail.outputs()
+		if err != nil {
+			return nil, err
+		}
+		if more&live != 0 {
+			return nil, errors.New("ragel: duplicate Cookie fragment output")
+		}
+		live |= more
+	}
+	for _, rule := range spec.Fragment.Grammar.Rules {
+		if live&idBit(uint64(rule.ID)) != 0 {
+			return nil, errors.New("ragel: duplicate Cookie fragment fact")
+		}
+	}
+	return compileCookieNames(spec, names, cookieFragments{plan, detail})
+}
+
+func (plan CookieFragmentPlan) outputs() (uint64, error) {
 	forms, first, prefixes := plan.Forms, plan.First, plan.Prefixes
 	if forms == nil || len(forms.next) < 2 || first == 0 || first > 64 {
-		return nil, errors.New("ragel: invalid Cookie fragment projection")
+		return 0, errors.New("ragel: invalid Cookie fragment projection")
 	}
 	var live uint64
 	for _, mask := range forms.output {
 		live |= mask
 	}
 	if prefixes&^live != 0 {
-		return nil, errors.New("ragel: unknown Cookie fragment prefix class")
+		return 0, errors.New("ragel: unknown Cookie fragment prefix class")
 	}
 	if bits.Len64(live) > 65-int(first) {
-		return nil, errors.New("ragel: Cookie fragment fact overflow")
+		return 0, errors.New("ragel: Cookie fragment fact overflow")
 	}
-	live <<= first - 1
-	for _, rule := range spec.Fragment.Grammar.Rules {
-		if live&idBit(uint64(rule.ID)) != 0 {
-			return nil, errors.New("ragel: duplicate Cookie fragment fact")
-		}
-	}
-	return compileCookieNames(spec, names, plan)
+	return live << (first - 1), nil
 }
 
-func compileCookieNames(spec CookieSchema, names *TextPlan, projection CookieFragmentPlan) (*CookieGrammar, error) {
+func compileCookieNames(spec CookieSchema, names *TextPlan, projection cookieFragments) (*CookieGrammar, error) {
 	if names == nil || (names.fields == nil && names.contains == nil && (names.forms == nil || names.lex.ids != 0)) || names.wordStats || names.open != 0 {
 		return nil, errors.New("ragel: expected a compact Cookie name projection")
 	}
 	return compileCookieSchema(spec, names, projection)
 }
 
-func compileCookieHead(p *CookiePlan, f *GrammarPlan, words []Word, projection *TextPlan, fragmentForms CookieFragmentPlan) *cookieHeadPlan {
+func compileCookieHead(p *CookiePlan, f *GrammarPlan, words []Word, projection *TextPlan, fragmentForms cookieFragments) *cookieHeadPlan {
 	bare := fragmentForms.Forms
 	var cut [256]bool
 	for i := 0; i < len(fragmentForms.ContinueAfter); i++ {
@@ -132,12 +181,12 @@ func compileCookieHead(p *CookiePlan, f *GrammarPlan, words []Word, projection *
 	}
 	a, b := &keys[0], &keys[1]
 	type step struct {
-		x, y       uint64
-		form, bare uint16
-		resume     bool
-		name, word uint64
-		header     uint16
-		first      bool
+		x, y               uint64
+		form, bare, detail uint16
+		resume             bool
+		name, word         uint64
+		header             uint16
+		first              bool
 	}
 	m := p.names
 	d := &cookieHeadPlan{names: projection != nil}
@@ -151,6 +200,12 @@ func compileCookieHead(p *CookiePlan, f *GrammarPlan, words []Word, projection *
 		d.factShift = uint8(fragmentForms.First - 1)
 		d.prefixFacts = fragmentForms.Prefixes << d.factShift
 	}
+	if extra := fragmentForms.detail; extra.Forms != nil {
+		d.detail = extra.Forms
+		start.detail = 1
+		d.detailShift = uint8(extra.First - 1)
+		d.prefixFacts |= extra.Prefixes << d.detailShift
+	}
 	var matrix [][256]uint16
 	if p.orphans != nil {
 		start.header = 1
@@ -163,11 +218,14 @@ func compileCookieHead(p *CookiePlan, f *GrammarPlan, words []Word, projection *
 		out := cookieHeadOutput{fragment: facts}
 		if bare != nil {
 			out.fragmentFacts = (bare.output[s.bare] | bare.output[1]&fragmentForms.Prefixes) << (fragmentForms.First - 1)
+			if d.detail != nil {
+				out.fragmentFacts |= (d.detail.output[s.detail] | d.detail.output[1]&fragmentForms.detail.Prefixes) << d.detailShift
+			}
 			if s.resume {
 				// This row has consumed the cut byte. Its successors
 				// carry only key/word state; the suffix owns the form.
 				d.tail = bare
-				out.resume = s.bare + 1
+				out.resume = resumeCookie(s.bare, s.detail)
 				out.enter |= headWord
 			}
 		}
@@ -212,9 +270,14 @@ func compileCookieHead(p *CookiePlan, f *GrammarPlan, words []Word, projection *
 				}
 			}
 
-			if s.bare != 0 && !s.resume {
+			if !s.resume && (s.bare|s.detail) != 0 {
 				t.bare = bare.next[s.bare][c]
-				t.resume = t.bare != 0 && (cut[c] || bare.output[t.bare]&fragmentForms.Prefixes != 0)
+				accept := bare.output[t.bare]&fragmentForms.Prefixes != 0
+				if s.detail != 0 {
+					t.detail = d.detail.next[s.detail][c]
+					accept = accept || d.detail.output[t.detail]&fragmentForms.detail.Prefixes != 0
+				}
+				t.resume = t.bare|t.detail != 0 && (cut[c] || accept)
 			}
 			if s.header != 0 {
 				t.header = p.orphans.next[s.header][c]
@@ -281,23 +344,33 @@ func (p *cookieHeadPlan) step(state uint16, sym uint64) uint16 {
 	return p.next[int(state&headRow)<<(p.shift&15)|int(byte(sym>>32))]
 }
 
-// A nonzero continuation stores 1 + the classifier state. Even the
-// absorbing state has to survive pending spaces: trailing spaces vanish,
-// but if another byte follows they belong to the fragment.
-func (p *cookieHeadPlan) advanceTail(e *CookieEvent, seen *uint64, tail uint16, b byte, space bool, hash uint32) uint16 {
-	q := p.tail.next[tail-1][b]
+// Zero means no continuation. A live continuation, even with two
+// dead states, must survive pending whitespace until the next non-space.
+type cookieContinuation uint32
+
+func resumeCookie(base, detail uint16) cookieContinuation {
+	return cookieContinuation(base+1) | cookieContinuation(detail)<<16
+}
+
+func (p *cookieHeadPlan) advanceTail(e *CookieEvent, seen *uint64, tail cookieContinuation, b byte, space bool, hash uint32) cookieContinuation {
+	q := p.tail.next[uint16(tail)-1][b]
 	outputs := p.tail.output[q] << p.factShift
+	r := uint16(tail >> 16)
+	if r != 0 {
+		r = p.detail.next[r][b]
+		outputs |= p.detail.output[r] << p.detailShift
+	}
 	if extra := outputs & p.prefixFacts &^ *seen; extra != 0 {
 		p.observePrefix(e, hash, extra)
 		*seen |= extra
 	}
 	if !space {
 		e.FragmentFacts = outputs | *seen
-		if q == 0 {
+		if q|r == 0 {
 			return 0
 		}
 	}
-	return q + 1
+	return resumeCookie(q, r)
 }
 
 // Only the assignment delimiter selects name facts. A bare fragment
@@ -309,7 +382,8 @@ func (p *cookieHeadPlan) read(raw []byte, a int, out *CookiePair, e *CookieEvent
 		stop |= headLine
 	}
 	h = 2166136261
-	var state, seen, trimmed, tail uint16
+	var state, seen, trimmed uint16
+	var tail cookieContinuation
 	var prefixes uint64
 	var classes Class
 	var sticky, committed uint64
