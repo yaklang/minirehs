@@ -31,6 +31,7 @@ type RecordSpec struct {
 type RecordPlan struct {
 	all                                                                uint64
 	choices                                                            *recordChoices
+	textPlan                                                           *recordTextPlan
 	flags                                                              [256]uint16
 	keys, prefixes                                                     *LiteralMask
 	prefixLen                                                          int
@@ -48,6 +49,7 @@ const (
 	recInfix
 	recAlnum
 	recDistinct
+	recProject
 )
 
 // RecordProfile is a complete alternative key and root-infix grammar.
@@ -220,20 +222,21 @@ func (p *RecordPlan) Read(data []byte) RecordReader {
 	if n < 2 || n > p.maxBytes {
 		return r
 	}
-	arr := data[0] == '['
+	first := data[0]
+	arr := first == '['
 	if arr {
 		if !p.rootArray || data[n-1] != ']' {
 			return r
 		}
-	} else if data[0] != '{' || data[n-1] != '}' {
+	} else if first != '{' || data[n-1] != '}' {
 		return r
 	}
+	r.stack[0].array = arr
 	if n == 2 {
 		r.accepted = p.emptyRoot
 		return r
 	}
 	r.pos, r.level = 1, 1
-	r.stack[0].array = arr
 	if !arr {
 		r.stack[0].depth = 1
 	}
@@ -243,6 +246,9 @@ func (p *RecordPlan) Read(data []byte) RecordReader {
 // HasRootScalar distinguishes an array containing scalars from a list
 // of objects. It is definitive only after Accepted returns true.
 func (r *RecordReader) HasRootScalar() bool { return r.rootScalar }
+
+// RootArray distinguishes the two outer forms once the whole input commits.
+func (r *RecordReader) RootArray() bool { return r.accepted && r.stack[0].array }
 
 func (r *RecordReader) Accepted() bool { return r.accepted }
 
@@ -391,7 +397,7 @@ func (r *RecordReader) scalar(array bool) bool {
 	return true
 }
 
-func (r *RecordReader) text(out *RecordString, array bool) bool {
+func (r *RecordReader) text(out *RecordString, array bool, x *recordTextState) bool {
 	b, p := r.data, r.plan
 	at := r.pos + 1
 	*out = RecordString{Start: at, Element: array}
@@ -403,11 +409,19 @@ func (r *RecordReader) text(out *RecordString, array bool) bool {
 	if p.prefixes != nil {
 		state, _, _ = p.prefixes.Step(0, 0)
 	}
+	var active uint16
+	if x != nil {
+		x.begin(p.textPlan, array, len(b)-at-1)
+		active = recProject // first byte supplies the initial tags
+	}
 	var prev byte
 	for i := at; i < len(b); i++ {
 		c := b[i]
 		if c == '"' {
 			out.End = i
+			if x != nil && i != at {
+				x.finish(i-at, byte(p.flags[prev]>>8))
+			}
 			r.pos = i + 1
 			return true
 		}
@@ -435,6 +449,9 @@ func (r *RecordReader) text(out *RecordString, array bool) bool {
 			state, bits, _ = p.prefixes.Step(state, c)
 			out.Prefixes |= bits
 		}
+		if (f|active)&recProject != 0 && x != nil {
+			active = x.step(c, tag, i-at)
+		}
 		prev = c
 	}
 	return false
@@ -443,17 +460,21 @@ func (r *RecordReader) text(out *RecordString, array bool) bool {
 // Next returns each string value once. A false result is terminal.
 // Accepted distinguishes a complete match from an unsupported record.
 func (r *RecordReader) Next(out *RecordString) bool {
+	return r.next(out, nil)
+}
+
+func (r *RecordReader) next(out *RecordString, x *recordTextState) bool {
 	if r.level == 0 {
 		return false
 	}
-	if r.advance(out) {
+	if r.advance(out, x) {
 		return true
 	}
 	r.level = 0
 	return false
 }
 
-func (r *RecordReader) advance(out *RecordString) bool {
+func (r *RecordReader) advance(out *RecordString, x *recordTextState) bool {
 	b, p := r.data, r.plan
 	for r.pos < len(b) && r.level > 0 {
 		f := &r.stack[r.level-1]
@@ -508,7 +529,7 @@ func (r *RecordReader) advance(out *RecordString) bool {
 		f.used++
 		switch b[r.pos] {
 		case '"':
-			return r.text(out, f.array)
+			return r.text(out, f.array, x)
 		case '{':
 			if !f.array && r.pos+1 < len(b) && b[r.pos+1] == '}' {
 				r.pos += 2
