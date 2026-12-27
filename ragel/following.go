@@ -111,17 +111,14 @@ func (b *Builder) ObserveFollowing(p *FollowingPlan) error {
 		if entry.plan == p {
 			return nil
 		}
-		binding.base = entry.base
-		binding.shift = entry.shift + entry.plan.width
 	}
 	if len(b.parallelDFAs)+len(p.groups) > MaxParallelDFAs {
 		return errors.New("ragel: following DFA budget exceeded")
 	}
-	if len(b.following) == 0 || int(binding.shift)+int(p.width) > 64 {
-		if (b.numFlags+63)&^63 > MaxFlags-64 {
-			return errors.New("ragel: following output budget exceeded")
-		}
-		binding.base, binding.shift = b.reserveFacts(1), 0
+	var ok bool
+	binding.base, binding.shift, ok = b.packFacts(p.width)
+	if !ok {
+		return errors.New("ragel: following output budget exceeded")
 	}
 	binding.plan = p
 	b.following = append(b.following, binding)

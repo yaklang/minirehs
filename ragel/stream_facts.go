@@ -46,6 +46,27 @@ func (b *Builder) reserveFacts(words uint8) uint8 {
 	return index
 }
 
+// packFacts is shared by independent, passive subscriptions. Whole
+// words used by a decision, a primary dictionary or a multiword mask are
+// never offered here. First-fit is deterministic in declaration order.
+func (b *Builder) packFacts(width uint8) (base, shift uint8, ok bool) {
+	if width == 0 || width > 64 {
+		return 0, 0, false
+	}
+	for i, used := range b.passiveUsed {
+		if used != 0 && used+width <= 64 {
+			b.passiveUsed[i] += width
+			return uint8(i), used, true
+		}
+	}
+	if (b.numFlags+63)&^63 > MaxFlags-64 {
+		return 0, 0, false
+	}
+	base = b.reserveFacts(1)
+	b.passiveUsed[base] = width
+	return base, 0, true
+}
+
 func (b *Builder) registerFacts(index uint8, spec []LiteralBit) {
 	for _, e := range spec {
 		b.RuleFlag(FlagID(int(index)*64+e.Bit), b.LitI(e.Text))
@@ -100,11 +121,6 @@ func (b *Builder) ObserveMasks(masks ...*LiteralMask) {
 		items = append(items, request{m, w})
 	}
 	slices.SortStableFunc(items, func(a, b request) int { return b.width - a.width })
-	type bank struct {
-		index uint8
-		used  int
-	}
-	var banks []bank
 	for _, r := range items {
 		if b.bindExistingMask(r.mask) {
 			continue
@@ -113,19 +129,14 @@ func (b *Builder) ObserveMasks(masks ...*LiteralMask) {
 			b.ObserveMask(r.mask)
 			continue
 		}
-		i := 0
-		for i < len(banks) && banks[i].used+r.width > 64 {
-			i++
+		index, shift, ok := b.packFacts(uint8(r.width))
+		if !ok {
+			panic("ragel: no flag word available for literal facts")
 		}
-		if i == len(banks) {
-			banks = append(banks, bank{index: b.reserveFacts(1)})
-		}
-		word := &banks[i]
-		base := int(word.index)*64 + word.used
+		base := int(index)*64 + int(shift)
 		b.observedMasks = append(b.observedMasks, literalBinding{
-			mask: r.mask, base: word.index, words: 1, shift: uint8(word.used), width: uint8(r.width),
+			mask: r.mask, base: index, words: 1, shift: shift, width: uint8(r.width),
 		})
-		word.used += r.width
 		for _, t := range r.mask.terms {
 			b.RuleFlag(FlagID(base+t.Bit), b.LitI(t.Text))
 		}

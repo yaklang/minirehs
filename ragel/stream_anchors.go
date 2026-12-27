@@ -1,0 +1,129 @@
+package ragel
+
+import (
+	"errors"
+	"slices"
+	"strings"
+)
+
+// Anchor is a passive prefix output. Mode distinguishes byte zero from
+// the first non-space byte. A literal may end in whitespace. Each bit
+// can be produced by several alternatives on the same committed track.
+type Anchor struct {
+	Text      string
+	Bit       uint8
+	Mode      PrefixMode
+	FoldASCII bool
+}
+
+// AnchorPlan is immutable. A subscription restricted to one view must
+// not be treated as a negative result on any other view.
+type AnchorPlan struct {
+	terms     []Anchor
+	tracks    TrackMask
+	width     uint8
+	sensitive bool
+}
+
+type anchorBinding struct {
+	plan        *AnchorPlan
+	base, shift uint8
+}
+
+func CompileAnchors(tracks TrackMask, terms ...Anchor) (*AnchorPlan, error) {
+	if tracks == 0 || tracks&^TrackMaskAll != 0 || len(terms) == 0 {
+		return nil, errors.New("ragel: expected anchor tracks and terms")
+	}
+	p := &AnchorPlan{tracks: tracks}
+	seen := make(map[Anchor]bool, len(terms))
+	for _, term := range terms {
+		if term.Text == "" || term.Bit >= 64 || term.Mode > PrefixTrimSOI ||
+			term.Mode == PrefixTrimSOI && trimWSLUT[term.Text[0]] {
+			return nil, errors.New("ragel: invalid anchor")
+		}
+		if term.FoldASCII {
+			// Canonicalize ASCII only. Unicode folding changes byte
+			// boundaries and is a distinct projection.
+			buf := []byte(term.Text)
+			for i, c := range buf {
+				if c >= 'A' && c <= 'Z' {
+					buf[i] = c + 32
+				}
+			}
+			term.Text = string(buf)
+		}
+		if seen[term] {
+			continue
+		}
+		seen[term] = true
+		p.terms = append(p.terms, term)
+		p.sensitive = p.sensitive || !term.FoldASCII
+		p.width = max(p.width, term.Bit+1)
+	}
+	slices.SortFunc(p.terms, func(a, b Anchor) int {
+		if a.Bit != b.Bit {
+			return int(a.Bit) - int(b.Bit)
+		}
+		if a.Mode != b.Mode {
+			return int(a.Mode) - int(b.Mode)
+		}
+		if a.FoldASCII != b.FoldASCII {
+			if a.FoldASCII {
+				return 1
+			}
+			return -1
+		}
+		return strings.Compare(a.Text, b.Text)
+	})
+	return p, nil
+}
+
+// ObserveAnchors joins the existing SOI tries. There is no per-byte
+// callback and no independent lookup after the stream has advanced.
+func (b *Builder) ObserveAnchors(p *AnchorPlan) error {
+	if p == nil || len(p.terms) == 0 {
+		return errors.New("ragel: missing anchor plan")
+	}
+	for _, v := range b.anchors {
+		if v.plan == p {
+			return nil
+		}
+		if v.plan.tracks == p.tracks && slices.Equal(v.plan.terms, p.terms) {
+			v.plan = p
+			b.anchors = append(b.anchors, v)
+			return nil
+		}
+	}
+	base, shift, ok := b.packFacts(p.width)
+	if !ok {
+		return errors.New("ragel: anchor output budget exceeded")
+	}
+	b.ensureMachine(MachineMain)
+	m := &b.machines[MachineMain]
+	for _, term := range p.terms {
+		m.prefixes = append(m.prefixes, prefixRuleSpec{
+			mode: term.Mode, tracks: p.tracks, caseless: term.FoldASCII, hasFlag: true,
+			flag: FlagID(int(base)*64 + int(shift) + int(term.Bit)), lits: []string{term.Text},
+		})
+	}
+	b.anchors = append(b.anchors, anchorBinding{p, base, shift})
+	return nil
+}
+
+// Anchors reads only an already compiled and subscribed result. Width,
+// case and track ownership are checked by the projection and binding.
+func (v LiteralProjection) Anchors(p *AnchorPlan) (uint64, bool) {
+	t := v.track
+	if p == nil || t == nil || t.prog == nil || v.foldedOnly && p.sensitive || p.tracks&(1<<t.trackKind) == 0 {
+		return 0, false
+	}
+	for _, f := range t.prog.anchors {
+		if f.plan == p {
+			if t.dirtyFlagWords&(1<<f.base) == 0 {
+				return 0, true
+			}
+			return (t.flags[f.base] >> f.shift) & (uint64(1)<<p.width - 1), true
+		}
+	}
+	return 0, false
+}

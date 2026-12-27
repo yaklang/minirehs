@@ -61,6 +61,7 @@ type Program struct {
 	factIndex     uint8 // one-based word for ObserveLiterals
 	observedMasks []literalBinding
 	following     []followingBinding
+	anchors       []anchorBinding
 	lexical       []lexicalBinding
 	bounds        []*LiteralBoundsPlan
 	octets        *OctetSelection
