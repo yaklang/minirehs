@@ -127,3 +127,57 @@ func (v LiteralProjection) Anchors(p *AnchorPlan) (uint64, bool) {
 	}
 	return 0, false
 }
+
+// AnchorHead is the independent, bounded reader for a field without a
+// corresponding stream. It shares the prefix compiler and output IDs.
+// It has no reference to borrowed data or to a scan workspace.
+type AnchorHead struct {
+	dfa    pureTrieDFA
+	output []uint64
+}
+
+// CompileHead selects one origin from this declaration. For a trimmed
+// origin the caller must provide the already committed first non-space
+// offset. This method never adds a second executor to a Builder.
+func (p *AnchorPlan) CompileHead(mode PrefixMode) (*AnchorHead, error) {
+	if p == nil {
+		return nil, errors.New("ragel: missing anchor plan")
+	}
+	var items []trieBuildItem
+	for _, a := range p.terms {
+		if a.Mode == mode {
+			items = append(items, trieBuildItem{lit: a.Text, caseless: a.FoldASCII, out: trieOutEntry{hasFlag: true, flag: FlagID(a.Bit)}})
+		}
+	}
+	if len(items) == 0 {
+		return nil, errors.New("ragel: no terms at anchor origin")
+	}
+	d, err := buildPureTrieDFA(items)
+	if err != nil {
+		return nil, err
+	}
+	head := &AnchorHead{output: make([]uint64, d.numStates)}
+	for i := range head.output {
+		for _, o := range d.outFlat[d.outStart[i]:d.outEnd[i]] {
+			head.output[i] |= 1 << o.flag
+		}
+	}
+	d.outStart, d.outEnd, d.outFlat = nil, nil, nil
+	head.dfa = d
+	return head, nil
+}
+
+// Read starts at the declared origin of an independent field and stops
+// as soon as its prefix is dead. It does not search later in the field.
+func (h *AnchorHead) Read(atOrigin []byte) (bits uint64) {
+	d := &h.dfa
+	var q uint16
+	for _, c := range atOrigin {
+		q = uint16(d.trans[(int(q)<<d.alphaShift)|int(d.alphaMap[c])])
+		if q == uint16(DeadDFAState) {
+			break
+		}
+		bits |= h.output[q]
+	}
+	return
+}

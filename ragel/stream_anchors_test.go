@@ -52,6 +52,17 @@ func TestStreamAnchorsShareAndIsolate(t *testing.T) {
 	if b.numFlags != 64 || len(b.anchors) != 4 || b.anchors[0].shift != 6 || b.anchors[3].shift != 6 {
 		t.Fatal("passive facts not shared")
 	}
+	zero, err := p.CompileHead(PrefixSOI)
+	if err != nil {
+		t.Fatal(err)
+	}
+	trimmed, err := p.CompileHead(PrefixTrimSOI)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = raw.CompileHead(PrefixTrimSOI); err == nil {
+		t.Fatal("missing mode")
+	}
 	ordinary := b.Flag("separate")
 	if ordinary != 64 {
 		t.Fatal(ordinary)
@@ -90,6 +101,9 @@ func TestStreamAnchorsShareAndIsolate(t *testing.T) {
 					}
 					if bytes.HasPrefix(trim, []byte("Mint")) {
 						want |= 4
+					}
+					if zero.Read(view)|trimmed.Read(trim) != want {
+						t.Fatal("anchor head")
 					}
 					for _, q := range []*AnchorPlan{p, alias} {
 						if v, ok := x.Anchors(q); !ok || v != want {
