@@ -22,6 +22,9 @@ func (r *JSONContainerReader) startString(phase jsonPhase) {
 	r.capacity = min(size, spec.Limits.DerivedBytes-r.summary.DerivedBytes)
 	r.str = JSONStringReader{}
 	r.str.plan, r.str.wantMarks = p, spec.TextMarks
+	if p.words != nil && phase == jsonStringBody {
+		r.str.word.q = 1
+	}
 	if r.key {
 		r.str.key.recover = spec.RecoverKeys
 		r.str.key.hashing = spec.FoldedKeySeed != 0
@@ -117,7 +120,7 @@ func (r *JSONContainerReader) stringBytes(b []byte, final bool) int {
 	if s.plan.mapping != nil {
 		v = &r.spelling
 	}
-	if r.phase == jsonStringBody && final && r.pos == s.facts.Start && r.lex == nil &&
+	if r.phase == jsonStringBody && final && r.pos == s.facts.Start && r.lex == nil && s.word.q == 0 &&
 		!r.key {
 		// The fast contiguous reader carries its ASCII prefix state into
 		// the very same decoder. No search for the end precedes this call.

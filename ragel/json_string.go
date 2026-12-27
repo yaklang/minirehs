@@ -57,6 +57,7 @@ type JSONStringSpec struct {
 }
 
 type JSONStringPlan struct {
+	words        *TextVocabulary
 	names        *NamePlan
 	raw          [256]uint32
 	mapping      *jsonMap
@@ -133,6 +134,7 @@ type jsonStringState struct {
 // The container can then use its inline buffers without storing pointers
 // back into itself between calls.
 type jsonStringProgress struct {
+	word                   textTransition
 	key                    jsonKeyProjection
 	marks                  JSONTextMarks
 	wantMarks              bool
@@ -457,7 +459,7 @@ func (r *JSONStringReader) plainValue() bool {
 // never need a copy of the reader or a reference to container scratch.
 // handled means the chunk ended or the token closed.
 func (r *JSONStringReader) consumeRun(b []byte, final bool, dst []byte, v *JSONSpelling, path *uint64) (n int, handled bool) {
-	if r.decoder.n != 0 || r.decoder.high != 0 {
+	if r.word.q != 0 || r.decoder.n != 0 || r.decoder.high != 0 {
 		return 0, false
 	}
 	if path == nil && r.plainValue() {
@@ -504,7 +506,7 @@ func (r *JSONStringReader) decodeField(b []byte, final bool, field *GrammarStrea
 	for ; i < len(b); i++ {
 		// Hand a boundary byte straight to the decoder. The run which
 		// stopped there has already classified it as exceptional.
-		if (plain || name) && r.decoder.n == 0 && r.decoder.high == 0 &&
+		if r.word.q == 0 && (plain || name) && r.decoder.n == 0 && r.decoder.high == 0 &&
 			b[i] >= ' ' && b[i] != '\\' && b[i] != '"' {
 			switch {
 			case plain:
@@ -528,6 +530,9 @@ func (r *JSONStringReader) decodeField(b []byte, final bool, field *GrammarStrea
 		if c == '"' && r.decoder.n != 1 {
 			r.facts.Closed = true
 			break
+		}
+		if r.word.q != 0 {
+			r.word.feed(r.plan.words, c)
 		}
 		if c < 32 && r.wantMarks && r.decoder.n != 1 {
 			r.marks.RawC0 |= uint32(1) << c

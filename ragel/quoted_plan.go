@@ -20,6 +20,7 @@ type QuotedSpec struct {
 
 // QuotedPlan is immutable. Each cursor owns the state for one view.
 type QuotedPlan struct {
+	words      *TextVocabulary
 	class      [256]byte
 	text       [256]uint16
 	literals   *LiteralMask
@@ -116,6 +117,7 @@ type QuotedSpan struct {
 // before an illegal outside byte or unmatched close. Bad is its offset,
 // or -1. It is a lexical summary, not a document validity decision.
 type QuotedCursor struct {
+	word              QuotedWord
 	plan              *QuotedPlan
 	data              []byte
 	pos, depth, limit int
@@ -202,6 +204,7 @@ func (c *QuotedCursor) next(counts *QuoteCounts, record *JSONRecordIndex) (Quote
 	p := c.plan
 	b := c.data
 	i := c.pos
+	c.word = QuotedWord{}
 	if p == nil {
 		return QuotedSpan{}, false
 	}
@@ -222,11 +225,15 @@ func (c *QuotedCursor) next(counts *QuoteCounts, record *JSONRecordIndex) (Quote
 				stop |= quoteTextCount
 			}
 			var tags uint16
+			var word textTransition
+			if p.words != nil {
+				word.q = 1
+			}
 			for i < len(b) {
 				var op uint16
 				// An active literal consumes every raw byte. At the root
 				// merge pairs until a lane requires its own transition.
-				if counts == nil || c.state == 0 {
+				if word.q == 0 && (counts == nil || c.state == 0) {
 					for len(b)-i >= 2 {
 						first, second := p.text[b[i]], p.text[b[i+1]]
 						if (first|second)&stop == 0 {
@@ -257,6 +264,7 @@ func (c *QuotedCursor) next(counts *QuoteCounts, record *JSONRecordIndex) (Quote
 					q.Tags = byte(tags)
 					q.End = i - 1
 					q.Closed = true
+					c.word = word.finish(p.words)
 					for i < len(b) && p.class[b[i]] == quotedSpace {
 						if counts != nil {
 							c.count(counts, b[i], i+1)
@@ -267,10 +275,16 @@ func (c *QuotedCursor) next(counts *QuoteCounts, record *JSONRecordIndex) (Quote
 					c.pos = i
 					return q, true
 				}
+				if word.q != 0 {
+					word.feed(p.words, b[i-1])
+				}
 				if op&quoteTextEscape != 0 {
 					q.Escaped = true
 					if i < len(b) {
 						code := b[i]
+						if word.q != 0 {
+							word.feed(p.words, code)
+						}
 						if counts != nil {
 							c.count(counts, code, i+1)
 						}
@@ -286,6 +300,9 @@ func (c *QuotedCursor) next(counts *QuoteCounts, record *JSONRecordIndex) (Quote
 									break
 								}
 								unit = unit<<4 | uint16(d)
+								if word.q != 0 {
+									word.feed(p.words, b[i])
+								}
 								tags |= p.text[b[i]]
 								if counts != nil {
 									c.count(counts, b[i], i+1)

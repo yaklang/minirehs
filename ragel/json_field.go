@@ -162,7 +162,11 @@ func (p *QuotedPlan) JSONStrings() (*JSONStringPlan, error) {
 	for i, v := range p.text {
 		spec.RawTags[i] = uint16(byte(v))
 	}
-	return CompileJSONStrings(spec)
+	s, err := CompileJSONStrings(spec)
+	if err == nil {
+		s.words = p.words
+	}
+	return s, err
 }
 
 // NextWithQuote supplies a previously framed double-quoted token on this
