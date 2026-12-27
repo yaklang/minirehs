@@ -146,7 +146,20 @@ func (r *StartReader) projectPath(b []byte, path *PathPrefix) int {
 		i++
 	}
 	m := r.originTarget()
+	fused := path.reader.plan.fusedOrigin && (m == nil || m.single >= 0)
+	lead := -1
+	if m != nil {
+		lead = m.single
+	}
 	for i < len(b) {
+		if fused && len(b)-i >= 3 && path.reader.have && path.reader.gap == 0 && b[i] != '/' && (m == nil || r.uri.state == 0) {
+			n := path.reader.extendOrigin(b[i:], lead)
+			r.n += n
+			i += n
+			if i == len(b) {
+				break
+			}
+		}
 		c := b[i]
 		if c <= ' ' || c == '?' {
 			break

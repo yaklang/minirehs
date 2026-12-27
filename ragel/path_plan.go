@@ -24,21 +24,16 @@ const (
 	PathLeaf
 )
 
-type pathByte struct {
-	tags   uint16
-	sextet byte
-	hex    bool
-}
 type PathPlan struct {
 	segment              *GrammarPlan
 	words                *pathWords
 	decisions            pathDecisions
 	table                [256]pathByte
-	count                byte
 	mask                 *LiteralMask
 	window               int
 	counters             [2]uint64
 	uuid, base64, bounds bool
+	fusedOrigin          bool
 }
 
 // CompilePathSchema accepts raw, role-aware segment productions and
@@ -52,7 +47,7 @@ func CompilePathSchema(s PathSchema) (*PathPlan, error) {
 	if err != nil {
 		return nil, err
 	}
-	p := &PathPlan{segment: plan, count: s.Count, mask: s.Whole, window: s.Window, counters: s.CountBits, uuid: s.UUID, base64: s.Base64}
+	p := &PathPlan{segment: plan, mask: s.Whole, window: s.Window, counters: s.CountBits, uuid: s.UUID, base64: s.Base64}
 	for _, n := range plan.nodes {
 		switch n.op {
 		case condBound:
@@ -63,10 +58,8 @@ func CompilePathSchema(s PathSchema) (*PathPlan, error) {
 	}
 	p.words = compilePathWords(&plan.lex, s.Segment.Words)
 	p.decisions = compilePathDecisions(plan)
-	for i, t := range s.Tags {
-		b := byte(i)
-		p.table[i] = pathByte{tags: t, hex: isHexByte(b), sextet: pathSextet(b)}
-	}
+	p.compileSteps(&s.Tags, s.Count)
+	p.fusedOrigin = p.base64 && p.words != nil && !p.bounds && p.mask != nil && p.mask.rowShift == 0
 	return p, nil
 }
 
@@ -116,14 +109,12 @@ type PathSegment struct {
 func (e *PathSegment) Has(id FactID) bool { return e.Facts&idBit(uint64(id)) != 0 }
 
 type pathPart struct {
-	e              PathSegment
-	names          wordState
-	boundaries     uint32
-	node           uint16
-	lastKind       byte
-	b64            [6]byte
-	pad            byte
-	badUUID, bad64 bool
+	e          PathSegment
+	names      wordState
+	boundaries uint32
+	node       uint16
+	lastKind   byte
+	pathSpelling
 }
 
 // PathReader delays one nonempty segment until it can commit the
@@ -165,9 +156,13 @@ func (r *PathReader) put(c byte, out *PathSegment) (ready bool) {
 	p := r.plan
 	v := &r.facts
 	v.Bytes++
+	t := p.table[c]
 	v.Mask[c>>6] |= 1 << (c & 63)
+	v.Tags |= t.tags
 	if p.mask != nil {
-		r.ac, v.Last, _ = p.mask.Step(r.ac, c)
+		m := p.mask
+		r.ac = m.trans[int(r.ac)<<(m.rowShift&literalShiftMask)|int(t.symbol)]
+		v.Last = m.output[r.ac>>(m.outputShift&literalShiftMask)][0]
 		v.Seen |= v.Last
 	}
 	if v.Bytes <= p.window {
@@ -184,11 +179,9 @@ func (r *PathReader) put(c byte, out *PathSegment) (ready bool) {
 	// A captured target consumes only whole-path facts, including
 	// byte tags. It never starts or commits a segment production.
 	if out == nil {
-		v.Tags |= p.table[c].tags
 		return false
 	}
 	if c == '/' {
-		v.Tags |= p.table['/'].tags
 		if r.have {
 			r.gap++
 		}
@@ -203,9 +196,9 @@ func (r *PathReader) put(c byte, out *PathSegment) (ready bool) {
 		}
 		r.gap = 0
 		r.have = true
-		r.part = pathPart{e: PathSegment{Index: index, Start: pos, First: c}}
+		r.part = pathPart{e: PathSegment{Index: index, Start: pos, First: c}, pathSpelling: pathSpelling{bad64: !p.base64}}
 	}
-	v.Tags |= r.part.consume(p, c, pos)
+	r.part.consume(p, t, c, pos)
 	return ready
 }
 
@@ -243,28 +236,26 @@ func (p *PathPlan) Segment(b []byte) PathSegment {
 		return PathSegment{}
 	}
 	r.part.e.First = b[0]
+	r.part.bad64 = !p.base64
 	for i, c := range b {
-		r.part.consume(p, c, i)
+		r.part.consume(p, p.table[c], c, i)
 	}
 	var e PathSegment
 	r.commit(&e, false)
 	return e
 }
 
-// Return the same byte classification for the whole-path projection.
-func (a *pathPart) consume(p *PathPlan, c byte, pos int) uint16 {
+// Both the path and the segment consume the same compiled byte action.
+func (a *pathPart) consume(p *PathPlan, t pathByte, c byte, pos int) {
 	e := &a.e
-	t := p.table[c]
 	i := pos - e.Start
 	e.End = pos + 1
 	e.Last = c
 	e.Tags |= t.tags
-	if c == p.count {
-		e.Count++
-	}
+	e.Count += int(t.count)
 	if w := p.words; w != nil {
 		if i == 0 || a.node != 0 {
-			a.node = w.next[a.node|uint16(w.alpha[c])]
+			a.node = w.next[a.node|uint16(t.word)]
 			e.Words |= w.end[a.node>>w.shift].prefix
 		}
 	} else if p.segment.lex.ids != 0 {
@@ -280,38 +271,7 @@ func (a *pathPart) consume(p *PathPlan, c byte, pos int) uint16 {
 		a.lastKind = observeGrammarByte(&v, c, i, grammarIdent(c), a.lastKind)
 		a.boundaries = v.Boundaries
 	}
-	if p.uuid && !a.badUUID {
-		if i == 8 || i == 13 || i == 18 || i == 23 {
-			a.badUUID = c != '-'
-		} else {
-			a.badUUID = !t.hex
-		}
-	}
-	if p.base64 && !a.bad64 {
-		switch {
-		case c == '=':
-			a.pad++
-			a.bad64 = a.pad > 2
-		case a.pad != 0 || t.sextet == 255:
-			a.bad64 = true
-		case i < 8:
-			k := i / 4 * 3
-			v := t.sextet
-			switch i & 3 {
-			case 0:
-				a.b64[k] = v << 2
-			case 1:
-				a.b64[k] |= v >> 4
-				a.b64[k+1] = v << 4
-			case 2:
-				a.b64[k+1] |= v >> 2
-				a.b64[k+2] = v << 6
-			case 3:
-				a.b64[k+2] |= v
-			}
-		}
-	}
-	return t.tags
+	a.advanceShape(t, c, i)
 }
 
 func (r *PathReader) commit(out *PathSegment, more bool) {
@@ -320,11 +280,11 @@ func (r *PathReader) commit(out *PathSegment, more bool) {
 	n := e.End - e.Start
 	e.More = more
 	e.Terminated = r.gap != 0
-	e.UUID = r.plan.uuid && n == 36 && !a.badUUID
+	e.UUID = r.plan.uuid && n == 36 && a.invalidUUID == 0
 	e.Padded = a.pad != 0
 	if r.plan.base64 && !a.bad64 && n-int(a.pad) >= 2 && n%4 != 1 && (a.pad == 0 || n%4 == 0) {
 		e.Base64 = true
-		e.EncodedText = n-int(a.pad) >= 8 && printablePrefix(a.b64[:])
+		e.EncodedText = n-int(a.pad) >= 8 && printablePathHead(a.b64)
 	}
 	p := r.plan.segment
 	if w := r.plan.words; w != nil {
