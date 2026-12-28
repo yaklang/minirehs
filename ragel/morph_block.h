@@ -19,11 +19,18 @@ static inline RAGEL_FORCEINLINE uint32_t ragel_observe_byte(
     int64_t *trans36 = roles ? roles + 12 : NULL;
     // Trim accumulator
     if (RAGEL_UNLIKELY(ragel_trim_ws_lut[b])) {
+        int32_t run = ++st->ws_run;
+        if (run > st->max_ws_run) st->max_ws_run = run;
+        if (b == '\n') st->line_state = 0;
+        else if ((b == ' ' || b == '\t') && st->line_state == 0) st->line_state = 1;
         if (st->first_non_ws >= 0) {
             if (b == ' ') st->blanks_seen++;
             else if (b == '\n') st->nl_seen++;
         }
     } else {
+        st->ws_run = 0;
+        if (st->line_state == 1) st->indented_lines++;
+        st->line_state = 2;
         if (RAGEL_UNLIKELY(st->first_non_ws < 0)) {
             st->first_non_ws = i;
             st->first_byte = b;
@@ -184,6 +191,9 @@ static inline RAW_AVX void ragel_morph_events(
     // A full non-whitespace block anchors both trim boundaries. Only
     // pending separators from the previous block can enter its counts.
     if (vminvq_u8(b) > ' ') {
+        st->ws_run = 0;
+        if (st->line_state == 1) st->indented_lines++;
+        st->line_state = 2;
         if (st->first_non_ws < 0) {
             st->first_non_ws = pos;
             st->first_byte = b[0];

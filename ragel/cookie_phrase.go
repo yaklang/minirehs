@@ -35,7 +35,8 @@ type cookiePhrases struct {
 // dispatching the whole phrase. The independent inner span stays live.
 func (s *cookiePhrases) outer(p *PhrasePlan, b byte, space bool) bool {
 	r := &s.whole
-	if r.n != 0 && r.q == 0 {
+	row := &p.rows[r.row]
+	if r.n != 0 && !r.alive(row) {
 		s.pendingSpace = s.pendingSpace && space
 		return s.pendingSpace
 	}
@@ -44,7 +45,8 @@ func (s *cookiePhrases) outer(p *PhrasePlan, b byte, space bool) bool {
 	}
 	s.pendingSpace = space
 	r.advance(p, b)
-	return space || r.q != 0
+	row = &p.rows[r.row]
+	return space || r.alive(row)
 }
 
 func (s *cookiePhrases) inner(p *PhrasePlan, b byte, at int, x CookieSpan, priorEnd uint16, marked bool) {

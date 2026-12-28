@@ -224,6 +224,9 @@ func (p *markupParser) beginTag(s *SyntaxState, t syntaxToken) {
 	p.opaque = t.key&lexNumber != 0
 	p.dataScript, p.jsonScript, p.self = false, false, false
 	p.emit(s, RoleDelimiter, p.from, t.from)
+	if s.opts.HTMLAttributes && p.from == 0 && p.lang(s) == SyntaxHTML {
+		s.htmlAttributes.startRootTag(s, t)
+	}
 }
 
 func (p *markupParser) nameEnd(s *SyntaxState) {
@@ -232,7 +235,7 @@ func (p *markupParser) nameEnd(s *SyntaxState) {
 		s.markupRelations.begin(p, &s.out.Markup)
 	}
 	if s.opts.HTMLAttributes && !p.closing && p.lang(s) == SyntaxHTML {
-		s.htmlAttributes.beginTag(p, &s.out.Markup)
+		s.htmlAttributes.beginTag(s, p, &s.out.Markup)
 	}
 	if s.opts.ResourceRelations && !p.closing && p.lang(s) == SyntaxHTML {
 		s.resources.beginTag(p.from, &s.out.Markup)
@@ -283,9 +286,6 @@ func (p *markupParser) startValue(s *SyntaxState, t syntaxToken) {
 	v := &s.out.Markup
 	nameEnd := p.valueEnd
 	p.valueFrom, p.valueEnd = t.from, t.from
-	if s.opts.HTMLAttributes && p.lang(s) == SyntaxHTML {
-		s.htmlAttributes.beginValue(p, nameEnd)
-	}
 	p.mode = markBare
 	p.quote = 0
 	p.numeric = false
@@ -300,8 +300,11 @@ func (p *markupParser) startValue(s *SyntaxState, t syntaxToken) {
 			s.inner.attribute = XMLAttributeSpan{TagFrom: p.from, NameFrom: p.attrFrom, NameTo: nameEnd, From: t.to, Depth: p.depth + 1}
 		}
 	}
+	if s.opts.HTMLAttributes && p.lang(s) == SyntaxHTML {
+		s.htmlAttributes.beginValue(s, p, nameEnd, p.valueFrom)
+	}
 	if s.opts.ResourceRelations && p.lang(s) == SyntaxHTML {
-		s.resources.beginValue(p, nameEnd)
+		s.resources.beginValue(s, p, nameEnd)
 	}
 	switch p.attrKind {
 	case attrHandler:
@@ -318,8 +321,11 @@ func (p *markupParser) startValue(s *SyntaxState, t syntaxToken) {
 
 func (p *markupParser) valueToken(s *SyntaxState, t syntaxToken) {
 	p.span(s, t)
+	if s.opts.HTMLAttributes && p.lang(s) == SyntaxHTML {
+		s.htmlAttributes.valueToken(s, p, t)
+	}
 	if s.opts.ResourceRelations && p.lang(s) == SyntaxHTML {
-		s.resources.value.token(t)
+		s.resources.value.token(s, t, s.opts.Vocabulary)
 	}
 	first := p.valueEnd == p.valueFrom
 	p.numeric = first && t.number()
@@ -354,10 +360,10 @@ func (p *markupParser) endValue(s *SyntaxState, end uint32) {
 		s.markupRelations.value(p)
 	}
 	if s.opts.HTMLAttributes && p.lang(s) == SyntaxHTML {
-		s.htmlAttributes.endValue(p, end)
+		s.htmlAttributes.endValue(s, p, end)
 	}
 	if s.opts.ResourceRelations && p.lang(s) == SyntaxHTML {
-		s.resources.endValue()
+		s.resources.endValue(s)
 	}
 	p.childEnd(s, end, true)
 	v.Valued++
@@ -393,7 +399,7 @@ func (p *markupParser) finishTag(s *SyntaxState, t syntaxToken) {
 	v.Tags.add(p.from, t.to)
 	v.Language = p.lang(s)
 	if s.opts.HTMLAttributes && !p.closing && v.Language == SyntaxHTML {
-		s.htmlAttributes.finishTag(v, t.to)
+		s.htmlAttributes.finishTag(p, v, t.to)
 	}
 	if s.opts.ResourceRelations && !p.closing && v.Language == SyntaxHTML {
 		s.resources.commit(p, v, t.to)
@@ -683,12 +689,23 @@ func (p *markupParser) advance(s *SyntaxState, t syntaxToken) bool {
 		if t.from == p.last && markNameChar(t) {
 			p.tag = (p.tag ^ t.key) * 1099511628211
 			p.opaque = true
+			if s.opts.HTMLAttributes && p.from == 0 && p.lang(s) == SyntaxHTML {
+				s.htmlAttributes.contRootTag(s, t)
+			}
 			return true
 		}
 		p.nameEnd(s)
 	case markAttribute:
 		if t.from == p.last && markNameChar(t) {
 			p.attr = 0
+			if p.lang(s) == SyntaxHTML {
+				if s.opts.HTMLAttributes {
+					s.htmlAttributes.contAttr(s, t)
+				}
+				if s.opts.ResourceRelations {
+					s.resources.contAttr(s, t)
+				}
+			}
 			return true
 		}
 		p.attrNameEnd(s)
@@ -808,7 +825,18 @@ func (p *markupParser) advance(s *SyntaxState, t syntaxToken) bool {
 			p.self = false
 		}
 		p.mode, p.attrFrom, p.attr = markAttribute, t.from, t.folded()
+		if p.lang(s) == SyntaxHTML {
+			if s.opts.HTMLAttributes {
+				s.htmlAttributes.beginAttr(s, t)
+			}
+			if s.opts.ResourceRelations {
+				s.resources.beginAttr(s, t)
+			}
+		}
 	default:
+		if s.opts.HTMLAttributes && p.lang(s) == SyntaxHTML && !p.closing && p.mode == markBetween && p.depth == 0 && !s.htmlAttributes.rootFirstAttr {
+			s.htmlAttributes.rootGapToken(t)
+		}
 		p.recover(s, t.from, t.to)
 	}
 	return true

@@ -35,6 +35,9 @@ const (
 	// MaxSubMachines bounds registered per-track TrackState sub-machines per Program.
 	MaxSubMachines = 64
 
+	// MaxFieldRoles bounds compile-time caller-declared FieldRole slots per RegionPlan.
+	MaxFieldRoles = 64
+
 	// DeadDFAState is the canonical sink state for parallel and prefix-trie DFAs.
 	DeadDFAState DFAState = 0xffff
 
@@ -62,6 +65,55 @@ type DFAID uint16
 
 // SubMachineID identifies a registered stateful TrackState [0..MaxSubMachines-1] inside *Program.
 type SubMachineID uint16
+
+// FieldRole identifies a caller-declared compile-time field role [0..MaxFieldRoles-1]
+// used to specialize sub-machine activation and track finalization per submitted region.
+type FieldRole uint8
+
+// ScalarClass categorizes a bounded region certified by the single-pass
+// fast scalar / zero-signal classifier without domain assumptions.
+type ScalarClass uint8
+
+const (
+	ScalarNone ScalarClass = iota
+	ScalarEmpty
+	ScalarBooleanNull
+	ScalarInteger
+	ScalarDecimal
+	ScalarUUID
+	ScalarCleanSlash
+	ScalarPlainIdent  // [A-Za-z0-9-]+ (1..64 bytes)
+	ScalarSimpleIdent // [A-Za-z0-9_-]+ (1..64 bytes, contains '_')
+	ScalarDottedIdent // [A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+ (1..64 bytes)
+)
+
+// FastScalarPolicy selects which universal scalar grammars may short-circuit
+// full AC/DFA/Decode/EOF traversal on a region when zero veto conditions hold.
+type FastScalarPolicy uint16
+
+const (
+	FastScalarNone        FastScalarPolicy = 0
+	FastScalarEmpty       FastScalarPolicy = 1 << 0
+	FastScalarBoolNull    FastScalarPolicy = 1 << 1
+	FastScalarUnsignedInt FastScalarPolicy = 1 << 2 // [0-9]{1,24}
+	FastScalarSignedInt   FastScalarPolicy = 1 << 3 // -[0-9]{1,23}
+	FastScalarDecimal     FastScalarPolicy = 1 << 4 // -?[0-9]+\.[0-9]{1,8} (width <= 20)
+	FastScalarUUID        FastScalarPolicy = 1 << 5 // 36-byte 8-4-4-4-12 hex UUID free of FastPrefix4Veto
+	FastScalarSlash       FastScalarPolicy = 1 << 6 // "/"
+	FastScalarIdent       FastScalarPolicy = 1 << 7 // [A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)* (1..64B) free of FastIdentVetoMasks & FastPrefix4Veto
+)
+
+// DecodeFlags records single-pass lexical escape observations on raw and normalized views.
+type DecodeFlags uint16
+
+const (
+	DecodeFlagPercentHex       DecodeFlags = 1 << 0 // Any %HH hex escape
+	DecodeFlagPercentNon25     DecodeFlags = 1 << 1 // %HH (HH != "25") excluding <%def / <%call tag directives
+	DecodeFlagPercentU         DecodeFlags = 1 << 2 // %uHHHH or %UHHHH
+	DecodeFlagPercentAlnum     DecodeFlags = 1 << 3 // %HH decoding to ASCII [0-9A-Za-z]
+	DecodeFlagDoublePctDelim   DecodeFlags = 1 << 4 // %25HH where decoded HH not in {' ', '$', '%'}
+	DecodeFlagUnsafeUnicodeEsc DecodeFlags = 1 << 5 // \u or \U with malformed hex or control/invisible/surrogate/identifier codepoint
+)
 
 // DFAState identifies a state within a ParallelDFA (0 = start, DeadDFAState = permanent sink).
 type DFAState uint16
@@ -1239,6 +1291,9 @@ type StreamOptions struct {
 	EnableWindowEntropy   bool
 	EnableSketch12        bool
 	SkipSubMachines       uint64
+	RoleSkipSubMachines   *[MaxFieldRoles]uint64
+	FastIdentVetoMasks    *[8][2]uint64
+	FastPrefix4Veto       *[4]uint32
 	SkipLegacyMaterialize bool
 	// ContentMinBytes enables extra raw run statistics and exact byte
 	// histograms for inputs at least this long. Zero disables collection.
@@ -1287,6 +1342,60 @@ type StreamOptions struct {
 	// ZeroSignalRejectFlags adds to the program's disqualifying FlagID bits
 	// for this message. Begin copies this mask. A match requires a full scan.
 	ZeroSignalRejectFlags *[FlagWords]uint64
+	// NarrowingText optionally evaluates a caller-declared TextPlan over the
+	// bounded narrowed cast window when UTF-16->8-bit narrowing occurs.
+	NarrowingText *TextPlan
+	// NarrowingMask optionally evaluates caller-declared literal bits over
+	// bounded narrowed cast windows without exposing input slices.
+	NarrowingMask *LiteralMask
+}
+
+// NarrowCluster* bits describe structural proximity and paired-syntax
+// properties observed inside bounded UTF-16->8-bit narrowed windows.
+const (
+	NarrowClusterExpr uint8 = 1 << iota
+	NarrowClusterAngle
+	NarrowClusterSemiSlash
+	NarrowClusterQuoteEq
+	NarrowClusterPaired
+	NarrowClusterTagName
+)
+
+// NarrowingFacts summarizes non-ASCII / high-codepoint UTF-16 -> 8-bit narrowing
+// observations accumulated in single pass during ScanStream.
+type NarrowingFacts struct {
+	Count            int
+	NulCount         int
+	CRLFCount        int
+	OpCount          int
+	FirstOffset      int
+	LastOffset       int
+	WindowMask       [4]uint64
+	TextWords        uint64
+	ChangedWords     uint64
+	TextClasses      uint64
+	TextForms        uint64
+	NulPrefixWords   uint64
+	NulPrefixClasses uint64
+	AfterCRLFWords   uint64
+	AfterCRLFClasses uint64
+	AfterCRLFChanged uint64
+	Mask             [2]uint64
+	PlainMask        [2]uint64
+	ChangedMask      [2]uint64
+	TokenEndMask     [2]uint64
+	TokenEndPlain    [2]uint64
+	NulPrefixMask    [2]uint64
+	NulTerminalMask  [2]uint64
+	AfterCRLFMask    [2]uint64
+	AfterCRLFPlain   [2]uint64
+	ClusterFlags     uint8
+	NarrowedQuotes   int
+	HasNulTrail      bool
+	HexFolded        bool
+	HasNarrowedSep   bool
+	WordRejected     bool
+	HasText          bool
 }
 
 // Lexical BehaviorWitness bit definitions packed in StreamStats.BehaviorWitness.
@@ -1393,9 +1502,23 @@ type StreamStats struct {
 	NullBytes                     int
 	NestedLayers                  int
 	B64Len                        int
+	RawDecodeFlags                DecodeFlags
+	NormDecodeFlags               DecodeFlags
 
 	RawTrim  TrackTrimStats
 	NormTrim TrackTrimStats
+
+	RawMaxWSRun       int
+	NormMaxWSRun      int
+	RawIndentedLines  int
+	NormIndentedLines int
+
+	Q1ByteMask [4]uint64
+	Q1Len      int
+	Q1NulCount int
+	Q1Changed  bool
+
+	Narrowing NarrowingFacts
 
 	NormDigits    int
 	NormAlphas    int
@@ -1425,6 +1548,10 @@ type StreamStats struct {
 	// ZeroSignalCertified identifies a region certified by EnableZeroSignalFast
 	// with full histogram, role, entropy and Sketch12 synthesis still deferred.
 	ZeroSignalCertified bool
+	// FastScalarCertified identifies a region certified by FastScalarPolicy
+	// in single-pass C99/Go fast-scalar mode with ScalarClass populated.
+	FastScalarCertified bool
+	ScalarClass         ScalarClass
 	// BehaviorWitness is lazy. Call Scratch.EnsureBehaviorWitness with the
 	// current raw region before reading it. A zero value before that call
 	// does not establish the absence of a witness.
@@ -1547,10 +1674,13 @@ func (c *ActionCtx) MatchStart() int     { return c.mFrom }
 func (c *ActionCtx) MatchEnd() int       { return c.mTo }
 func (c *ActionCtx) RawStart() int       { return c.rawFrom }
 func (c *ActionCtx) RawEnd() int         { return c.rawTo }
+func (c *ActionCtx) RawLen() int         { return len(c.raw) }
+func (c *ActionCtx) TrackLen() int       { return len(c.trackBuf) }
 func (c *ActionCtx) RawInput() []byte    { return c.raw }
 func (c *ActionCtx) TrackBytes() []byte  { return c.trackBuf }
-func (c *ActionCtx) Scratch() *Scratch   { return c.sc }
-func (c *ActionCtx) Stats() *StreamStats { return &c.sc.Stats }
+func (c *ActionCtx) Scratch() *Scratch     { return c.sc }
+func (c *ActionCtx) Stats() *StreamStats   { return &c.sc.Stats }
+func (c *ActionCtx) FieldRole() FieldRole  { return c.sc.fieldRole }
 func (c *ActionCtx) MatchedBytes() []byte {
 	if c.mFrom < 0 || c.mTo > len(c.trackBuf) || c.mFrom > c.mTo {
 		return nil
@@ -1618,6 +1748,14 @@ func (c *ActionCtx) SetContext(ctx ContextFlag) { c.tr.ctx = ctx }
 func (c *ActionCtx) InCodeFence() bool          { return (c.tr.ctx & CtxCodeFenceMask) != 0 }
 func (c *ActionCtx) QuoteState() byte           { return c.sc.curQuoteByte }
 func (c *ActionCtx) BracketDepth() int          { return c.sc.curBracketDepth }
+
+// UnfencedSpan returns the last completed unfenced span on this track, if any.
+func (c *ActionCtx) UnfencedSpan(id ChainID) (int32, int32, bool) {
+	if c == nil || c.tr == nil || int(id) >= len(c.tr.unfencedHits) || c.tr.unfencedHits[id] == 0 {
+		return -1, -1, false
+	}
+	return c.tr.unfencedSpanFrom[id], c.tr.unfencedSpanTo[id], true
+}
 func (c *ActionCtx) Machine() MachineID         { return c.tr.curMachine }
 func (c *ActionCtx) CallDepth() int             { return c.tr.callTop }
 
@@ -2162,28 +2300,28 @@ func (sc *Scratch) TrackActiveChainWords(tr TrackKind) [DirtyChainWords]uint64 {
 	return t.dirtyChainMask
 }
 
-func (t *trackRuntime) hasDirtyEffectExcept(ignore uint32) bool {
+func (t *trackRuntime) hasDirtyEffectExcept(ignore uint32, ignoreRegs [2]uint64) bool {
 	if len(t.chainHits) > DirtyChainWords*64 {
 		return true
 	}
 	return (t.dirtyChainMask[0] | t.dirtyChainMask[1] | t.dirtyChainMask[2] | t.dirtyChainMask[3] |
 		uint64(t.dirtyFlagWords&^ignore) |
 		t.dirtySlotMask[0] | t.dirtySlotMask[1] |
-		t.dirtyRegMask[0] | t.dirtyRegMask[1]) != 0
+		(t.dirtyRegMask[0] &^ ignoreRegs[0]) | (t.dirtyRegMask[1] &^ ignoreRegs[1])) != 0
 }
 
 // ZeroTrackEffects reports in O(1) whether TrackRaw, any active TrackDecoded,
 // and any active TrackBase64 completed with zero chain progressions/hits,
 // zero flags, zero nonzero slots, and zero nonzero registers.
-func (sc *Scratch) ZeroTrackEffects() bool { return sc.zeroTrackEffectsExcept(0) }
-func (sc *Scratch) zeroTrackEffectsExcept(ignore uint32) bool {
-	if sc == nil || sc.rawTrack.hasDirtyEffectExcept(ignore) {
+func (sc *Scratch) ZeroTrackEffects() bool { return sc.zeroTrackEffectsExcept(0, [2]uint64{}) }
+func (sc *Scratch) zeroTrackEffectsExcept(ignore uint32, ignoreRegs [2]uint64) bool {
+	if sc == nil || sc.rawTrack.hasDirtyEffectExcept(ignore, ignoreRegs) {
 		return false
 	}
-	if sc.Stats.HasDecoded && sc.decTrack.trackRuntime != nil && sc.decTrack.hasDirtyEffectExcept(ignore) {
+	if sc.Stats.HasDecoded && sc.decTrack.trackRuntime != nil && sc.decTrack.hasDirtyEffectExcept(ignore, ignoreRegs) {
 		return false
 	}
-	if sc.Stats.B64Len > 0 && sc.b64Track.trackRuntime != nil && sc.b64Track.hasDirtyEffectExcept(ignore) {
+	if sc.Stats.B64Len > 0 && sc.b64Track.trackRuntime != nil && sc.b64Track.hasDirtyEffectExcept(ignore, ignoreRegs) {
 		return false
 	}
 	return true

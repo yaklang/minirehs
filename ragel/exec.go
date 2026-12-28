@@ -56,6 +56,8 @@ type Scratch struct {
 	sd              streamDecoder
 	rawSketch       sketchAccum
 	rawSketchKeys   []uint32
+	narrowWinBuf    [1024]byte
+	narrowHiBuf     [1024]byte
 	sketchOwnerMask uint64
 	sketchOwner     regionSketchReceiver
 	normKeyOwner    regionNormSketchReceiver
@@ -68,6 +70,7 @@ type Scratch struct {
 	cgo                  cgoScratch
 	regionLane           bool
 	hasRawEntropy        bool
+	cgoNarrowDone        bool
 	packedRawKeys        bool
 	preferNormSketch     bool
 	statsDirtyMorph      bool
@@ -85,6 +88,9 @@ type Scratch struct {
 	legacyChainsDirty    bool
 	legacyCatsDirty      bool
 	decTrackClean        bool
+	fieldRole            FieldRole
+	fastPolicy           FastScalarPolicy
+	roleSkipSubs         uint64
 	decTrackProg         *Program
 	longestASCII         int
 	cachedRawEntropy     float64

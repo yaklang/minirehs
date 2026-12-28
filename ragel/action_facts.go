@@ -105,6 +105,15 @@ func (b *Builder) ObservationFlag() FlagID {
 	return FlagID(int(base)*64 + int(shift))
 }
 
+// ObservationReg reserves one passive register for declarative or EOF
+// observations. Its value is readable via ActionFacts.Register without
+// changing ZeroDecisionEffects().
+func (b *Builder) ObservationReg(name string) RegID {
+	id := b.Reg(name)
+	b.passiveRegMask[id>>6] |= uint64(1) << (id & 63)
+	return id
+}
+
 // FenceTransitions returns the ordered fence transition count for a committed track.
 func (a *ActionFacts) FenceTransitions(t TrackKind) uint16 {
 	if r := a.track(t); r != nil {

@@ -68,6 +68,13 @@ type phraseTail struct {
 	output   uint64
 }
 
+type phraseRuleBank struct {
+	forms              *ASCIIClassifier
+	edges, ends, early uint64
+}
+
+const maxPhraseBanks = 4
+
 type PhrasePlan struct {
 	reject    [256]bool
 	entries   map[string]uint16
@@ -85,6 +92,7 @@ type phraseRow struct {
 	forms              *ASCIIClassifier
 	actions            []phraseAction
 	edges, ends, early uint64
+	extra              []phraseRuleBank
 	skip               bool
 }
 type phraseAction struct {
@@ -113,7 +121,7 @@ func CompilePhrase(s PhraseSpec) (*PhrasePlan, error) {
 	var bind, compare bool
 	ids := make(map[string]uint16, len(p.rows))
 	for i, r := range s.States {
-		if _, ok := ids[r.Name]; ok || r.Name == "" || (len(r.Rules) == 0) != (r.Tail != nil) || len(r.Rules) > 64 {
+		if _, ok := ids[r.Name]; ok || r.Name == "" || (len(r.Rules) == 0) != (r.Tail != nil) || len(r.Rules) > maxPhraseBanks*64 || len(r.Windows) != 0 && len(r.Rules) > 64 {
 			return nil, errors.New("ragel: invalid phrase state")
 		}
 		ids[r.Name] = uint16(i)
@@ -180,7 +188,9 @@ func CompilePhrase(s PhraseSpec) (*PhrasePlan, error) {
 			continue
 		}
 		r.actions = make([]phraseAction, len(st.Rules))
-		var key tableKey
+		bankCount := (len(st.Rules) + 63) / 64
+		var keys [maxPhraseBanks]tableKey
+		var keySizes [maxPhraseBanks]int
 		for j, v := range st.Rules {
 			if v.Require&v.Exclude != 0 || v.Require&^produced != 0 {
 				return nil, errors.New("ragel: unsatisfiable phrase reference")
@@ -203,25 +213,50 @@ func CompilePhrase(s PhraseSpec) (*PhrasePlan, error) {
 				return nil, errors.New("ragel: invalid phrase width")
 			}
 			r.actions[j] = phraseAction{windows: v.Windows, quoting: v.Quoting, entered: v.Entered, output: v.Output, require: v.Require, exclude: v.Exclude, next: to, min: uint16(v.Min), max: uint16(hi)}
+			bi := j >> 6
+			bit := uint64(1) << (j & 63)
+			var dst *phraseRuleBank
+			if bi > 0 {
+				for len(r.extra) < bi {
+					r.extra = append(r.extra, phraseRuleBank{})
+				}
+				dst = &r.extra[bi-1]
+			}
 			if v.Immediate {
 				if v.Next == "" || v.Output != 0 || v.On != "" || st.Words != nil && v.Quoting != WordBare {
 					return nil, errors.New("ragel: invalid immediate action")
 				}
-				r.early |= 1 << j
+				if dst != nil {
+					dst.early |= bit
+				} else {
+					r.early |= bit
+				}
 			} else if v.On != "" {
+				if bi > 0 {
+					return nil, errors.New("ragel: punctuation beyond first rule bank")
+				}
 				if err := r.addBoundary(p, &v, j); err != nil {
 					return nil, err
 				}
 			} else if v.Next != "" {
-				r.edges |= 1 << j
+				if dst != nil {
+					dst.edges |= bit
+				} else {
+					r.edges |= bit
+				}
 			}
 			if v.Output != 0 {
-				r.ends |= 1 << j
+				if dst != nil {
+					dst.ends |= bit
+				} else {
+					r.ends |= bit
+				}
 			}
-			key[j] = v.Pattern
+			keys[bi][j&63] = v.Pattern
+			keySizes[bi] = (j & 63) + 1
 		}
-		size := len(st.Rules)
 		if len(st.Windows) != 0 {
+			size := len(st.Rules)
 			r.windows = make([]phraseWindow, len(st.Windows))
 			for j, v := range st.Windows {
 				w := &r.windows[j]
@@ -230,14 +265,14 @@ func CompilePhrase(s PhraseSpec) (*PhrasePlan, error) {
 				}
 				if v.After != "" {
 					k := 0
-					for k < size && key[k] != v.After {
+					for k < size && keys[0][k] != v.After {
 						k++
 					}
-					if k >= len(key) {
+					if k >= len(keys[0]) {
 						return nil, errors.New("ragel: too many window triggers")
 					}
 					if k == size {
-						key[k] = v.After
+						keys[0][k] = v.After
 						size++
 					}
 					w.start = 1 << k
@@ -258,29 +293,39 @@ func CompilePhrase(s PhraseSpec) (*PhrasePlan, error) {
 					w.m = tables[own]
 				}
 			}
+			keySizes[0] = size
 		}
-		m := tables[key]
-		if m == nil {
-			var err error
-			m, err = CompileASCIIClassifier(key[:size], 1024)
-			if err != nil {
-				return nil, fmt.Errorf("ragel: phrase row %q: %w", st.Name, err)
+		for bi := 0; bi < bankCount; bi++ {
+			m := tables[keys[bi]]
+			if m == nil {
+				var err error
+				m, err = CompileASCIIClassifier(keys[bi][:keySizes[bi]], 1024)
+				if err != nil {
+					return nil, fmt.Errorf("ragel: phrase row %q: %w", st.Name, err)
+				}
+				tables[keys[bi]] = m
+				p.size += len(m.next)
+				if p.size > 16384 {
+					return nil, errors.New("ragel: phrase graph exceeds table budget")
+				}
 			}
-			tables[key] = m
-			p.size += len(m.next)
-			if p.size > 16384 {
-				return nil, errors.New("ragel: phrase graph exceeds table budget")
+			if bi == 0 {
+				for _, w := range r.windows {
+					if w.start&m.output[1] != 0 {
+						return nil, errors.New("ragel: ambiguous empty window trigger")
+					}
+				}
+				if m.output[1]&r.early != 0 {
+					return nil, errors.New("ragel: nullable immediate action")
+				}
+				r.forms = m
+			} else {
+				if m.output[1]&r.extra[bi-1].early != 0 {
+					return nil, errors.New("ragel: nullable immediate action")
+				}
+				r.extra[bi-1].forms = m
 			}
 		}
-		for _, w := range r.windows {
-			if w.start&m.output[1] != 0 {
-				return nil, errors.New("ragel: ambiguous empty window trigger")
-			}
-		}
-		if m.output[1]&r.early != 0 {
-			return nil, errors.New("ragel: nullable immediate action")
-		}
-		r.forms = m
 	}
 	return p, nil
 }
@@ -305,9 +350,36 @@ type phraseCursor struct {
 	word             phraseWord
 	entered          uint64
 	row, q, n, width uint16
+	qHi              [maxPhraseBanks - 1]uint16
 	tail, over       bool
 	lastSep          byte
 	call             callCursor
+}
+
+func (s *phraseCursor) resetStates(row *phraseRow) {
+	s.q = 1
+	for k := range row.extra {
+		s.qHi[k] = 1
+	}
+}
+
+func (s *phraseCursor) kill(row *phraseRow) {
+	s.q = 0
+	for k := range row.extra {
+		s.qHi[k] = 0
+	}
+}
+
+func (s *phraseCursor) alive(row *phraseRow) bool {
+	if s.q != 0 {
+		return true
+	}
+	for k := range row.extra {
+		if s.qHi[k] != 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func (a *phraseAction) enabled(s *phraseCursor, row *phraseRow) bool {
@@ -319,18 +391,18 @@ func (s *phraseCursor) advance(p *PhrasePlan, b byte) {
 		s.over = true
 		return
 	}
+	row := &p.rows[s.row]
 	if s.n == 0 {
-		s.q = 1
+		s.resetStates(row)
 	}
 	s.n++
 	if p.reject[b] {
-		s.q = 0
+		s.kill(row)
 		return
 	}
-	if s.q == 0 {
+	if !s.alive(row) {
 		return
 	}
-	row := &p.rows[s.row]
 	if s.width == 0 && row.skip && p.separator[b] && s.word.quoting == 0 {
 		s.lastSep = b
 		return
@@ -348,40 +420,77 @@ func (s *phraseCursor) advance(p *PhrasePlan, b byte) {
 		return
 	}
 	if row.words != nil {
-		s.advanceWord(row, b, p.separator[b])
+		s.advanceWord(p, row, b, p.separator[b])
 		return
 	}
 	if p.separator[b] {
-		if !s.tail && s.width > 0 && s.cross(row, b, row.edges) {
+		if !s.tail && s.width > 0 && s.cross(p, row, b, row.edges, false) {
 			return
 		}
 		s.tail = true
 	}
-	s.putLexical(row, b)
+	s.putLexical(p, row, b)
 }
 
-func (s *phraseCursor) cross(row *phraseRow, b byte, mask uint64) bool {
+func (s *phraseCursor) cross(p *PhrasePlan, row *phraseRow, b byte, bank0Mask uint64, extraSep bool) bool {
 	if !s.referenceOK(row) {
 		return false
 	}
-	for edges := row.forms.output[s.q] & mask; edges != 0; edges &= edges - 1 {
-		a := &row.actions[bits.TrailingZeros64(edges)]
-		if !a.enabled(s, row) {
-			continue
+	for edges := row.forms.output[s.q] & bank0Mask; edges != 0; edges &= edges - 1 {
+		if s.takeEdge(p, row, b, bits.TrailingZeros64(edges)) {
+			return true
 		}
-		s.lastSep = b
-		s.tail = false
-		s.entered |= a.entered
-		if len(row.windows) != 0 {
-			clear(s.marks[:len(row.windows)])
+	}
+	if !extraSep {
+		for k := range row.extra {
+			eb := &row.extra[k]
+			for edges := eb.forms.output[s.qHi[k]] & eb.edges; edges != 0; edges &= edges - 1 {
+				if s.takeEdge(p, row, b, (k+1)*64+bits.TrailingZeros64(edges)) {
+					return true
+				}
+			}
 		}
-		s.row, s.q, s.width = a.next, 1, 0
-		if row.words != nil {
-			s.word = phraseWord{count: s.word.count}
-		}
-		return true
 	}
 	return false
+}
+
+func (s *phraseCursor) crossEarly(p *PhrasePlan, row *phraseRow, b byte) bool {
+	if !s.referenceOK(row) {
+		return false
+	}
+	for edges := row.forms.output[s.q] & row.early; edges != 0; edges &= edges - 1 {
+		if s.takeEdge(p, row, b, bits.TrailingZeros64(edges)) {
+			return true
+		}
+	}
+	for k := range row.extra {
+		eb := &row.extra[k]
+		for edges := eb.forms.output[s.qHi[k]] & eb.early; edges != 0; edges &= edges - 1 {
+			if s.takeEdge(p, row, b, (k+1)*64+bits.TrailingZeros64(edges)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (s *phraseCursor) takeEdge(p *PhrasePlan, row *phraseRow, b byte, idx int) bool {
+	a := &row.actions[idx]
+	if !a.enabled(s, row) {
+		return false
+	}
+	s.lastSep = b
+	s.tail = false
+	s.entered |= a.entered
+	if len(row.windows) != 0 {
+		clear(s.marks[:len(row.windows)])
+	}
+	s.row, s.width = a.next, 0
+	s.resetStates(&p.rows[a.next])
+	if row.words != nil {
+		s.word = phraseWord{count: s.word.count}
+	}
+	return true
 }
 
 func (s *phraseCursor) facts(p *PhrasePlan) PhraseFacts {
@@ -389,13 +498,13 @@ func (s *phraseCursor) facts(p *PhrasePlan) PhraseFacts {
 		return PhraseFacts{Status: Overflow}
 	}
 	f := PhraseFacts{Entered: s.entered}
+	r := &p.rows[s.row]
 	q := s.q
 	if s.n == 0 {
 		q = 1
-	} else if q == 0 {
+	} else if !s.alive(r) {
 		return f
 	}
-	r := &p.rows[s.row]
 	if r.words != nil && (s.width == 0 || s.word.quote != 0 || !s.referenceOK(r)) {
 		return f
 	}
@@ -417,6 +526,19 @@ func (s *phraseCursor) facts(p *PhrasePlan) PhraseFacts {
 		a := &r.actions[bits.TrailingZeros64(hits)]
 		if a.enabled(s, r) {
 			f.Output |= a.output
+		}
+	}
+	for k := range r.extra {
+		qh := s.qHi[k]
+		if s.n == 0 {
+			qh = 1
+		}
+		eb := &r.extra[k]
+		for hits := eb.forms.output[qh] & eb.ends; hits != 0; hits &= hits - 1 {
+			a := &r.actions[(k+1)*64+bits.TrailingZeros64(hits)]
+			if a.enabled(s, r) {
+				f.Output |= a.output
+			}
 		}
 	}
 	return f
@@ -462,7 +584,7 @@ func (r *PhraseReader) Put(b byte) bool {
 		return false
 	}
 	r.cursor.advance(r.plan, b)
-	return !r.cursor.over && r.cursor.q != 0 && !r.cursor.call.bad && !r.cursor.call.over
+	return !r.cursor.over && r.cursor.alive(&r.plan.rows[r.cursor.row]) && !r.cursor.call.bad && !r.cursor.call.over
 }
 
 // Facts commits no source buffers. It may be used on a grammar-owned

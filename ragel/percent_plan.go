@@ -254,6 +254,15 @@ func (p *PercentPlan) ProjectBound(storage, src []byte, sc *Scratch, id FieldOri
 	return v
 }
 
+// ProjectRegion projects an active delivered RegionOutput without exposing its slice.
+func (p *PercentPlan) ProjectRegion(storage []byte, o RegionOutput) PercentProjection {
+	raw := o.activeRaw()
+	if raw == nil {
+		return PercentProjection{}
+	}
+	return p.ProjectBound(storage, raw, o.lane, o.Origin())
+}
+
 // ProjectFieldLexical retains identity for form consumers in addition to
 // emitting lexical facts. It borrows src under the same rules as ProjectField.
 func (p *PercentPlan) ProjectFieldLexical(storage, src []byte, sc *Scratch, plan *LexicalPlan, x *LexicalCursor) PercentProjection {
@@ -283,6 +292,15 @@ func (v *PercentProjection) FormSpelling(src []byte) FormSpelling {
 		return FormSpelling{}
 	}
 	return FormSpelling{source: src, value: v.data}
+}
+
+// FormSpellingOutput binds FormSpelling for an active delivered RegionOutput.
+func (v *PercentProjection) FormSpellingOutput(o RegionOutput) FormSpelling {
+	raw := o.activeRaw()
+	if raw == nil {
+		return FormSpelling{}
+	}
+	return v.FormSpelling(raw)
 }
 
 // Valid reports whether a committed layer is available.

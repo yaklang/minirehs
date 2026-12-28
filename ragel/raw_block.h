@@ -70,6 +70,27 @@ static const uint8_t raw_high[16] = {1, 2, 4, 8, 16, 32, 64, 128, 0, 0, 0, 0, 0,
 // Spaces and newlines after the last nonblank stay pending across blocks.
 static inline void raw_observe(ragel_c_scan_state *st, const uint8_t *data, int32_t i, uint32_t ws,
                                uint32_t spaces, uint32_t nl, uint32_t qb, uint32_t valid) {
+    if (valid) {
+        if ((ws & valid) == 0) {
+            st->ws_run = 0;
+            if (st->line_state == 1) st->indented_lines++;
+            st->line_state = 2;
+        } else {
+            for (uint32_t m = valid, k = 0; m; m >>= 1, k++) {
+                if (ws & (UINT32_C(1) << k)) {
+                    uint8_t b = data[k];
+                    int32_t run = ++st->ws_run;
+                    if (run > st->max_ws_run) st->max_ws_run = run;
+                    if (b == '\n') st->line_state = 0;
+                    else if ((b == ' ' || b == '\t') && st->line_state == 0) st->line_state = 1;
+                } else {
+                    st->ws_run = 0;
+                    if (st->line_state == 1) st->indented_lines++;
+                    st->line_state = 2;
+                }
+            }
+        }
+    }
     uint32_t plain = valid & ~ws;
     if (plain) {
         uint32_t last = 31u - (uint32_t)__builtin_clz(plain);

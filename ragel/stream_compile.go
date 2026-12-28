@@ -326,6 +326,208 @@ func (cm *compiledMachine) compileStarterPairs() {
 			}
 		}
 	}
+	cm.starterProbes, cm.starterRoots, cm.starterLimits = starterProbes(cm)
+	cm.starterShared, cm.starterUnion = unionStarterProbes(cm, cm.starterProbes, cm.starterRoots)
+}
+
+// Probe rows never commit a match. A dead path is the only reason
+// to suppress a starter. Any accepting path or exhausted budget sends
+// the byte through the normal dispatcher.
+const (
+	probeFallback       = 1
+	probeFirst          = 2
+	probeMaxRows        = 256 - probeFirst // one byte per transition, <64 KiB per program
+	probeRowsPerPattern = 16
+	probeExtended       = 40 // rows and bytes of lookahead for low-overlap paths
+)
+
+func (gp *glushkovProg) probeReach(b int) []uint64 {
+	if gp.single {
+		return gp.reach1[b : b+1]
+	}
+	return gp.reachFlat[b*gp.nword:][:gp.nword]
+}
+
+// Compute the union of the successors of every matching position.
+// This is valid only for expressions without zero-width assertions.
+func (gp *glushkovProg) probeNext(state *[8]uint64, b int) (next [8]uint64, accept bool) {
+	for w, reach := range gp.probeReach(b) {
+		live := state[w] & reach
+		if live&gp.lastAny[w] != 0 {
+			return next, true
+		}
+		for ; live != 0; live &= live - 1 {
+			pos := 64*w + bits.TrailingZeros64(live)
+			orBits(&next, &gp.follow[pos], gp.nword)
+		}
+	}
+	return next, false
+}
+
+func (gp *glushkovProg) boundedRestarts() bool {
+	var starts [8]uint64
+	for b := 0; b < 256; b++ {
+		reach := gp.probeReach(b)
+		for w, r := range reach {
+			if gp.first[w]&r != 0 {
+				for i, m := range reach {
+					starts[i] |= m
+				}
+				break
+			}
+		}
+	}
+	count, last := 0, -1
+	for w, m := range starts {
+		if m != 0 {
+			count += bits.OnesCount64(m)
+			last = 64*w + bits.Len64(m) - 1
+		}
+	}
+	if count > maxSameRunners {
+		return false
+	}
+	for i, row := range gp.follow {
+		for w, m := range row {
+			if 64*w > min(i, last) {
+				break
+			}
+			if m != 0 && 64*w+bits.TrailingZeros64(m) <= min(i, last) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func starterProbes(cm *compiledMachine) (rows [][256]byte, roots, limits []byte) {
+	roots = make([]byte, len(cm.glushkovs))
+	limits = make([]byte, len(cm.glushkovs))
+	for gi := range cm.glushkovs {
+		gp := &cm.glushkovs[gi]
+		if gp.acTriggered || gp.hasZW || len(rows) >= probeMaxRows {
+			continue
+		}
+		base := len(rows)
+		budget := probeRowsPerPattern
+		if gp.boundedRestarts() {
+			budget = probeExtended
+		}
+		limits[gi] = byte(budget)
+		roots[gi] = byte(base + probeFirst)
+		states := [][8]uint64{gp.first}
+		index := map[[8]uint64]byte{gp.first: roots[gi]}
+		for j := 0; j < len(states); j++ {
+			var row [256]byte
+			for b := range row {
+				next, accept := gp.probeNext(&states[j], b)
+				switch {
+				case accept:
+					row[b] = probeFallback
+				case next == [8]uint64{}:
+					continue
+				case index[next] != 0:
+					row[b] = index[next]
+				case b >= 128 && budget == probeExtended:
+					row[b] = probeFallback
+				case len(states) >= budget || base+len(states) >= probeMaxRows:
+					row[b] = probeFallback
+				default:
+					row[b] = byte(base + len(states) + probeFirst)
+					index[next] = row[b]
+					states = append(states, next)
+				}
+			}
+			rows = append(rows, row)
+		}
+	}
+	return rows, roots, limits
+}
+
+func unionStarterProbes(cm *compiledMachine, probes [][256]byte, roots []byte) ([][256]byte, [256]byte) {
+	type subset [4]uint64
+	var front [256]byte
+	var rows [][256]byte
+	var queue []subset
+	add := func(part subset) byte {
+		if len(rows) >= probeMaxRows {
+			return probeFallback
+		}
+		id := byte(len(rows) + probeFirst)
+		rows = append(rows, [256]byte{})
+		queue = append(queue, part)
+		return id
+	}
+	index := make(map[subset]byte)
+	edge := func(next subset) byte {
+		next[0] &^= 1
+		if next == (subset{}) {
+			return 0
+		}
+		if next[0]&(1<<probeFallback) != 0 {
+			return probeFallback
+		}
+		if id := index[next]; id != 0 {
+			return id
+		}
+		id := add(next)
+		if id >= probeFirst {
+			index[next] = id
+		}
+		return id
+	}
+leads:
+	for b, starters := range cm.starters {
+		front[b] = probeFallback
+		if len(starters) == 0 || cm.starterPairs.first[b] == 0 || len(probes) == 0 || len(queue) >= probeMaxRows {
+			continue
+		}
+		var byByte [256]subset
+		for i := range starters {
+			t := &starters[i]
+			if t.canAccept1 {
+				continue leads
+			}
+			id := byte(probeFallback)
+			if root := roots[t.gIdx]; root >= probeFirst {
+				id = probes[root-probeFirst][b]
+			}
+			for c := range byByte {
+				if t.nextValid[c>>6]&(uint64(1)<<(c&63)) == 0 {
+					continue
+				}
+				s := id
+				if s >= probeFirst {
+					s = probes[s-probeFirst][c]
+				}
+				byByte[c][s>>6] |= uint64(1) << (s & 63)
+			}
+		}
+		front[b] = add(subset{})
+		var row [256]byte
+		for c, next := range byByte {
+			row[c] = edge(next)
+		}
+		rows[front[b]-probeFirst] = row
+	}
+	for r := 0; r < len(queue); r++ {
+		if queue[r] == (subset{}) {
+			continue
+		}
+		var row [256]byte
+		for b := range row {
+			var next subset
+			for i, word := range queue[r] {
+				for ; word != 0; word &= word - 1 {
+					s := probes[i*64+bits.TrailingZeros64(word)-probeFirst][b]
+					next[s>>6] |= uint64(1) << (s & 63)
+				}
+			}
+			row[b] = edge(next)
+		}
+		rows[r] = row
+	}
+	return rows, front
 }
 
 type compiledMachine struct {
@@ -348,6 +550,11 @@ type compiledMachine struct {
 	starterPairs       pairFilter
 	soiStarters        [256]bool
 	starters           [256][]starterTrigger
+	starterUnion       [256]byte
+	starterProbes      [][256]byte
+	starterShared      [][256]byte
+	starterRoots       []byte
+	starterLimits      []byte
 	localPatBinds      [][]patBinding       // indexed by machine-local pattern index
 	localPatGlobal     []minirehs.PatternID // maps local pat idx -> global PatternID
 }
@@ -3753,6 +3960,13 @@ func (b *Builder) compileStreaming(opts ...minirehs.Option) (*Program, error) {
 
 	prodDFAs, standaloneDFAs, dfaAutoStartMask, standaloneAutoMask, dfaToStandalone, prodOfDFA, prodSlotOfDFA := compileParallelAndProductDFAs(b.parallelDFAs)
 
+	var eofProds []uint16
+	for pi := range prodDFAs {
+		if prodDFAs[pi].hasEOF {
+			eofProds = append(eofProds, uint16(pi))
+		}
+	}
+
 	// Only registered DFA state tables with terminal actions need
 	// an EOF pass. Parked machines still participate after entry.
 	var standaloneEOFMask uint64
@@ -3771,9 +3985,10 @@ func (b *Builder) compileStreaming(opts ...minirehs.Option) (*Program, error) {
 			subAutoStartMask |= uint64(1) << i
 		}
 		if spec.factory != nil {
-			if eo, ok := spec.factory().(EOFOnlyTrackState); ok && eo.EOFOnly() {
+			inst := spec.factory()
+			if eo, ok := inst.(EOFOnlyTrackState); ok && eo.EOFOnly() {
 				subEOFOnlyMask |= uint64(1) << i
-				if _, ok := eo.(regionSketchReceiver); ok && spec.autoStart {
+				if _, ok := inst.(regionSketchReceiver); ok && spec.autoStart {
 					deferredSketchMask |= uint64(1) << i
 				}
 			}
@@ -3835,6 +4050,7 @@ func (b *Builder) compileStreaming(opts ...minirehs.Option) (*Program, error) {
 		octets:             b.octets,
 		numSlots:           b.numSlots,
 		numRegs:            b.numRegs,
+		passiveRegMask:     b.passiveRegMask,
 		numPatterns:        numPats,
 		numChains:          numChains,
 		chainNames:         chainNames,
@@ -3850,6 +4066,7 @@ func (b *Builder) compileStreaming(opts ...minirehs.Option) (*Program, error) {
 		standaloneAutoMask: standaloneAutoMask,
 		standaloneEOFMask:  standaloneEOFMask,
 		prodDFAs:           prodDFAs,
+		eofProds:           eofProds,
 		standaloneDFAs:     standaloneDFAs,
 		dfaToStandalone:    dfaToStandalone,
 		prodOfDFA:          prodOfDFA,
@@ -3860,6 +4077,8 @@ func (b *Builder) compileStreaming(opts ...minirehs.Option) (*Program, error) {
 		subEOFOnlyMask:     subEOFOnlyMask,
 		deferredSketchMask: deferredSketchMask,
 		subFactories:       subFactories,
+		enclBadLinks:       append([]string(nil), b.enclBadLinks...),
+		enclCellPlan:       b.enclCellPlan,
 		patMeta:            cs.metas,
 		entryTable:         entryTable,
 		advanceTable:       advanceTable,

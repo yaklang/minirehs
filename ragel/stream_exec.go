@@ -138,6 +138,13 @@ type trackRuntime struct {
 	unfencedDepth    []float32
 	unfencedSpanFrom []int32
 	unfencedSpanTo   []int32
+	firstUnfSpanFrom []int32
+	firstUnfSpanTo   []int32
+	firstEncl        []uint16
+	lastEncl         []uint16
+	rawEncl          []uint16
+	cellClasses      []uint64
+	rawCellClasses   []uint64
 
 	totalFenceToggles uint16
 	hasPrevCat        bool
@@ -255,7 +262,7 @@ func (tr *trackRuntime) init(nc, ns int, p *Program, subs laneSubs) {
 	}
 	tr.prog = p
 	nHist := ns * stepHistSlots
-	i32Words := 3*nHist + 4*nc
+	i32Words := 3*nHist + 6*nc
 	u16Words := (3*nc + 1) >> 1
 	u8Words := (2*nc + 3) >> 2
 	if totalWords := i32Words + u16Words + u8Words; totalWords > 0 {
@@ -273,6 +280,8 @@ func (tr *trackRuntime) init(nc, ns int, p *Program, subs laneSubs) {
 	tr.lastUnfencedEnd = tr.chainI32[3*nHist+nc : 3*nHist+2*nc]
 	tr.unfencedSpanFrom = tr.chainI32[3*nHist+2*nc : 3*nHist+3*nc]
 	tr.unfencedSpanTo = tr.chainI32[3*nHist+3*nc : 3*nHist+4*nc]
+	tr.firstUnfSpanFrom = tr.chainI32[3*nHist+4*nc : 3*nHist+5*nc]
+	tr.firstUnfSpanTo = tr.chainI32[3*nHist+5*nc : 3*nHist+6*nc]
 
 	tr.chainHits = tr.chainU16[0:nc]
 	tr.unfencedHits = tr.chainU16[nc : 2*nc]
@@ -282,6 +291,11 @@ func (tr *trackRuntime) init(nc, ns int, p *Program, subs laneSubs) {
 
 	tr.chainDepth = make([]float32, nc)
 	tr.unfencedDepth = make([]float32, nc)
+	tr.firstEncl = make([]uint16, nc)
+	tr.lastEncl = make([]uint16, nc)
+	tr.rawEncl = make([]uint16, nc)
+	tr.cellClasses = make([]uint64, nc)
+	tr.rawCellClasses = make([]uint64, nc)
 
 	if p != nil {
 		if len(p.prodDFAs) > 0 {
@@ -374,6 +388,13 @@ func (tr *trackRuntime) resetCore(nc, ns int, initCtx ContextFlag, p *Program) {
 			tr.unfencedDepth[i] = 0
 			tr.unfencedSpanFrom[i] = -1
 			tr.unfencedSpanTo[i] = -1
+			tr.firstUnfSpanFrom[i] = -1
+			tr.firstUnfSpanTo[i] = -1
+			tr.firstEncl[i] = 0
+			tr.lastEncl[i] = 0
+			tr.rawEncl[i] = 0
+			tr.cellClasses[i] = 0
+			tr.rawCellClasses[i] = 0
 		}
 		tr.catHits = [MaxCategories]uint16{}
 		tr.bigram = [MaxCategories][MaxCategories]uint16{}
@@ -437,6 +458,13 @@ func (tr *trackRuntime) resetCore(nc, ns int, initCtx ContextFlag, p *Program) {
 						tr.unfencedDepth[cid] = 0
 						tr.unfencedSpanFrom[cid] = -1
 						tr.unfencedSpanTo[cid] = -1
+						tr.firstUnfSpanFrom[cid] = -1
+						tr.firstUnfSpanTo[cid] = -1
+						tr.firstEncl[cid] = 0
+						tr.lastEncl[cid] = 0
+						tr.rawEncl[cid] = 0
+						tr.cellClasses[cid] = 0
+						tr.rawCellClasses[cid] = 0
 					}
 					tr.dirtyChainMask[cw] = 0
 				}
@@ -460,6 +488,13 @@ func (tr *trackRuntime) resetCore(nc, ns int, initCtx ContextFlag, p *Program) {
 				tr.unfencedDepth[i] = 0
 				tr.unfencedSpanFrom[i] = -1
 				tr.unfencedSpanTo[i] = -1
+				tr.firstUnfSpanFrom[i] = -1
+				tr.firstUnfSpanTo[i] = -1
+				tr.firstEncl[i] = 0
+				tr.lastEncl[i] = 0
+				tr.rawEncl[i] = 0
+				tr.cellClasses[i] = 0
+				tr.rawCellClasses[i] = 0
 			}
 			tr.dirtyChainMask = [DirtyChainWords]uint64{}
 		}
@@ -955,6 +990,10 @@ func (p *Program) applyBindingEffects(tr *trackRuntime, b *patBinding, mFrom, mT
 					tr.maxUnfencedStep[cid] = uint8(reachUK + 1)
 				}
 				if reachUK+1 == L && mTo > tr.lastUnfencedEnd[cid] {
+					if tr.unfencedHits[cid] == 0 {
+						tr.firstUnfSpanFrom[cid] = origStart
+						tr.firstUnfSpanTo[cid] = mTo
+					}
 					tr.lastUnfencedEnd[cid] = mTo
 					tr.unfencedSpanFrom[cid] = origStart
 					tr.unfencedSpanTo[cid] = mTo
@@ -1004,6 +1043,10 @@ func (p *Program) applyBindingEffects(tr *trackRuntime, b *patBinding, mFrom, mT
 				tr.unfencedSpanFrom[cid] = mFrom
 			}
 			if reachU0+1 == L && mTo > tr.lastUnfencedEnd[cid] {
+				if tr.unfencedHits[cid] == 0 {
+					tr.firstUnfSpanFrom[cid] = mFrom
+					tr.firstUnfSpanTo[cid] = mTo
+				}
 				tr.lastUnfencedEnd[cid] = mTo
 				tr.unfencedSpanFrom[cid] = mFrom
 				tr.unfencedSpanTo[cid] = mTo
@@ -1014,6 +1057,9 @@ func (p *Program) applyBindingEffects(tr *trackRuntime, b *patBinding, mFrom, mT
 					tr.unfencedHits[cid]++
 				}
 			} else if reachU0+1 == L && mTo == tr.lastUnfencedEnd[cid] && mTo == tr.unfencedSpanTo[cid] && mFrom < tr.unfencedSpanFrom[cid] {
+				if tr.unfencedHits[cid] == 1 && mTo == tr.firstUnfSpanTo[cid] && mFrom < tr.firstUnfSpanFrom[cid] {
+					tr.firstUnfSpanFrom[cid] = mFrom
+				}
 				tr.unfencedSpanFrom[cid] = mFrom
 				if tr.positions.state == positionsOn {
 					tr.positions.add(mFrom, mTo)
@@ -2079,6 +2125,14 @@ func (p *Program) finalizeTrackEOF(sc *Scratch, tr *trackRuntime, trackKind Trac
 		}
 	}
 	cm := &p.machines[tr.curMachine]
+	liveSubs := tr.subEnteredMask &^ (sc.roleSkipSubs & p.subEOFOnlyMask)
+	if !tr.hasPendingTrim && len(p.eofProds) == 0 &&
+		(tr.dfaEnteredMask&p.standaloneEOFMask) == 0 &&
+		liveSubs == 0 && cm.onEOF == nil &&
+		p.numChains <= DirtyChainWords*64 &&
+		tr.dirtyChainMask == [DirtyChainWords]uint64{} {
+		return
+	}
 
 	// 1. Commit pending ExactTrimFlag and TrimSuffixFlag bits (only whitespace followed until EOF).
 	if tr.hasPendingTrim {
@@ -2145,10 +2199,10 @@ func (p *Program) finalizeTrackEOF(sc *Scratch, tr *trackRuntime, trackKind Trac
 	n := len(trackBuf)
 	// 2. Product states remain packed. Both callbacks and TrackDFAState
 	// resolve the component through dfaStateOf, including during EOF.
-	for pi := range p.prodDFAs {
+	for _, pi := range p.eofProds {
 		prod := &p.prodDFAs[pi]
 		ps := tr.prodStates[pi]
-		if prod.hasEOF && int(ps) < len(prod.eofStart) {
+		if int(ps) < len(prod.eofStart) {
 			es := prod.eofStart[ps]
 			ee := prod.eofEnd[ps]
 			if es < ee {
@@ -2191,7 +2245,7 @@ func (p *Program) finalizeTrackEOF(sc *Scratch, tr *trackRuntime, trackKind Trac
 			rawFrom:   len(raw),
 			rawTo:     len(raw),
 		}
-		sm := tr.subEnteredMask
+		sm := tr.subEnteredMask &^ (sc.roleSkipSubs & p.subEOFOnlyMask)
 		if sc.regionLane && p.regionEOF != nil {
 			sm &= p.regionEOF(&sc.actx, sm, tr.subAccessMask) | ^p.subEOFOnlyMask
 			tr.freshSubs &^= sm
@@ -2628,7 +2682,7 @@ func (p *Program) stepTrackSlice(sc *Scratch, tr *trackRuntime, trackKind TrackK
 				if cur >= limit {
 					break
 				}
-				if syntaxYield && tr.grammar.reduce == nil {
+				if syntaxYield && tr.grammar.reduce == nil && tr.grammar.lexReduce == nil {
 					continue
 				}
 			}
@@ -2993,7 +3047,7 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 		// A batch may have stopped for a Go action, even at position
 		// zero. Retry only a drained queue, a decoded-track handoff
 		// or a user reducer's bounded callback batch.
-		if lv.batchStarted && !resumeBatch && (sc.rawTrack.lexer.limit == 0 || sc.rawTrack.grammar.reduce == nil) {
+		if lv.batchStarted && !resumeBatch && (sc.rawTrack.lexer.limit == 0 || (sc.rawTrack.grammar.reduce == nil && sc.rawTrack.grammar.lexReduce == nil)) {
 			c99SkipUntil++
 		}
 		cm := &p.machines[sc.rawTrack.curMachine]
@@ -3362,6 +3416,8 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 	}
 
 	sc.Stats.RawTrim = lv.rawTrimAcc.finish(n)
+	sc.Stats.RawMaxWSRun = lv.rawTrimAcc.maxWSRun
+	sc.Stats.RawIndentedLines = lv.rawTrimAcc.indentedLines
 	if sc.content.enabled != 0 {
 		sc.content.finishWord()
 	}
@@ -3403,9 +3459,16 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 		}
 	}
 	p.finalizeTrackEOF(sc, &sc.rawTrack, TrackRaw, data, data)
+	p.finishTrackEnclosures(&sc.rawTrack, data)
 	sc.Stats.HasFences = sc.rawTrack.totalFenceToggles > 0 ||
 		(initCtx&CtxCodeFenceMask) != 0 ||
 		(sc.rawTrack.ctx&CtxCodeFenceMask) != 0
+
+	if !sc.cgoNarrowDone && n >= 4 && n <= 65536 &&
+		((!lv.collectMorph && (opts.NarrowingText != nil || opts.NarrowingMask != nil)) ||
+			(lv.collectMorph && mayHaveNarrowingCandidate(sc.Stats.RawByteMask))) {
+		collectNarrowingFacts(data, opts, &sc.Stats.Narrowing, &sc.narrowWinBuf, &sc.narrowHiBuf)
+	}
 
 	// Drain remaining inline decoder stages & execute TrackDecoded through NormLen
 	if opts.EnableInlineDecode {
@@ -3414,6 +3477,18 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 		} else {
 			sc.sd.finish(sc.normBuf, sc.normRawFrom, sc.normRawTo, &sc.Stats)
 		}
+		if lv.decLimit < n {
+			zCur := sc.activeZero()
+			rawHasPctOrBS := (sc.Stats.RawByteMask[0]&(uint64(1)<<'%')) != 0 ||
+				(sc.Stats.RawByteMask[1]&(uint64(1)<<('\\'-64))) != 0 ||
+				(zCur != nil && zCur.hasPctOrBS) ||
+				(!lv.collectMorph && true)
+			if rawHasPctOrBS {
+				sc.Stats.RawDecodeFlags |= scanDecodeFlagsRange(data, max(0, lv.decLimit-5))
+			}
+		}
+	}
+	if opts.EnableInlineDecode {
 		// A late edit can produce empty output. Commit the complete raw
 		// fallback only after the decoder has drained its pending bytes.
 		if sc.preferNormSketch && (!sc.Stats.HasDecoded || sc.Stats.NormLen == 0) {
@@ -3478,6 +3553,8 @@ func (p *Program) finishDecodedAndB64Stage(data []byte, initCtx ContextFlag, opt
 			sc.decTrack.grammar.finish(&sc.decTrack.lexer, uint64(len(normView)), lv.decLimit < lv.n)
 		}
 		p.finalizeTrackEOF(sc, sc.decTrack.trackRuntime, TrackDecoded, data, normView)
+		p.finishTrackEnclosures(sc.decTrack.trackRuntime, normView)
+		p.finishDecodedRawEnclosures(sc, data)
 		if sc.decTrack.totalFenceToggles > 0 || (sc.decTrack.ctx&CtxCodeFenceMask) != 0 {
 			sc.Stats.HasFences = true
 		}
@@ -3576,6 +3653,11 @@ func (p *Program) scanRawAC(data []byte, sc *Scratch, lv *scanLoopVars) {
 						state = int(pairs.root[b])
 						lv.rawTrimAcc.lastNonWS = i
 						lv.rawTrimAcc.lastByte = b
+						lv.rawTrimAcc.curWSRun = 0
+						if lv.rawTrimAcc.lineState == 1 {
+							lv.rawTrimAcc.indentedLines++
+						}
+						lv.rawTrimAcc.lineState = 2
 					}
 				}
 				continue
@@ -3638,10 +3720,251 @@ func (p *Program) ScanStream(data []byte, initCtx ContextFlag, opts StreamOption
 	if !opts.validRoles() {
 		return initCtx, errInvalidRoleLUT
 	}
+	if sc != nil {
+		sc.fieldRole = 0
+		sc.roleSkipSubs = 0
+		if opts.RoleSkipSubMachines != nil {
+			sc.roleSkipSubs = opts.RoleSkipSubMachines[0]
+		}
+	}
 	return p.scanStream(data, initCtx, opts, sc, regionAuto)
 }
 
+func isAlnumFast(b byte) bool {
+	lc := b | 32
+	return (lc >= 'a' && lc <= 'z') || (b >= '0' && b <= '9')
+}
+
+func isIdentEdgeByteFast(b byte) bool {
+	lc := b | 32
+	return (lc >= 'a' && lc <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+}
+
+func isHexEdgeByteFast(b byte) bool {
+	lc := b | 32
+	return (b >= '0' && b <= '9') || (lc >= 'a' && lc <= 'f')
+}
+
+func mayBeFastScalarO1(data []byte, policy FastScalarPolicy) bool {
+	n := len(data)
+	if policy == 0 || n > 64 {
+		return false
+	}
+	if n == 0 {
+		return policy&FastScalarEmpty != 0
+	}
+	b0, bn := data[0], data[n-1]
+	if n == 1 && b0 == '/' && policy&FastScalarSlash != 0 {
+		return true
+	}
+	if policy&FastScalarBoolNull != 0 {
+		if (n == 4 && ((b0 == 't' && bn == 'e') || (b0 == 'n' && bn == 'l'))) ||
+			(n == 5 && b0 == 'f' && bn == 'e') {
+			return true
+		}
+	}
+	if policy&(FastScalarUnsignedInt|FastScalarSignedInt|FastScalarDecimal) != 0 && n <= 24 {
+		if (b0 >= '0' && b0 <= '9' || (b0 == '-' && n >= 2)) && (bn >= '0' && bn <= '9') {
+			return true
+		}
+	}
+	if policy&FastScalarUUID != 0 && n == 36 && data[8] == '-' && data[23] == '-' {
+		return true
+	}
+	if policy&FastScalarIdent != 0 && n <= 64 && isIdentEdgeByteFast(b0) && isIdentEdgeByteFast(bn) {
+		return true
+	}
+	return false
+}
+
+func hasPrefix4VetoGo(data []byte, p4Veto *[4]uint32) bool {
+	if p4Veto == nil || len(data) < 4 {
+		return false
+	}
+	p4 := uint32(data[0]|32) | (uint32(data[1]|32) << 8) | (uint32(data[2]|32) << 16) | (uint32(data[3]|32) << 24)
+	for _, v := range p4Veto {
+		if v == 0 {
+			break
+		}
+		if p4 == v {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *Program) tryFastScalarGo(data []byte, policy FastScalarPolicy, veto *[8][2]uint64, p4Veto *[4]uint32) ScalarClass {
+	if policy == 0 {
+		return ScalarNone
+	}
+	n := len(data)
+	if n == 0 {
+		if policy&FastScalarEmpty != 0 {
+			return ScalarEmpty
+		}
+		return ScalarNone
+	}
+	if n > 64 {
+		return ScalarNone
+	}
+	b0 := data[0]
+	if n == 1 && b0 == '/' && policy&FastScalarSlash != 0 {
+		return ScalarCleanSlash
+	}
+	if policy&FastScalarBoolNull != 0 {
+		if n == 4 && ((b0 == 't' && data[1] == 'r' && data[2] == 'u' && data[3] == 'e') ||
+			(b0 == 'n' && data[1] == 'u' && data[2] == 'l' && data[3] == 'l')) {
+			return ScalarBooleanNull
+		}
+		if n == 5 && b0 == 'f' && data[1] == 'a' && data[2] == 'l' && data[3] == 's' && data[4] == 'e' {
+			return ScalarBooleanNull
+		}
+	}
+	if policy&(FastScalarUnsignedInt|FastScalarSignedInt|FastScalarDecimal) != 0 && n <= 24 {
+		i := 0
+		isNeg := false
+		if b0 == '-' {
+			if n >= 2 && policy&(FastScalarSignedInt|FastScalarDecimal) != 0 {
+				isNeg = true
+				i = 1
+			} else {
+				i = n + 1
+			}
+		}
+		if i < n {
+			dStart := i
+			for i < n && data[i] >= '0' && data[i] <= '9' {
+				i++
+			}
+			if i-dStart >= 1 {
+				if i == n {
+					if !isNeg && policy&FastScalarUnsignedInt != 0 {
+						return ScalarInteger
+					}
+					if isNeg && policy&FastScalarSignedInt != 0 {
+						return ScalarInteger
+					}
+				} else if data[i] == '.' && policy&FastScalarDecimal != 0 && n <= 20 {
+					fStart := i + 1
+					j := fStart
+					for j < n && data[j] >= '0' && data[j] <= '9' {
+						j++
+					}
+					frac := j - fStart
+					if j == n && frac >= 1 && frac <= 8 {
+						return ScalarDecimal
+					}
+				}
+			}
+		}
+	}
+	if policy&FastScalarUUID != 0 && n == 36 {
+		if data[8] == '-' && data[13] == '-' && data[18] == '-' && data[23] == '-' &&
+			!hasPrefix4VetoGo(data, p4Veto) {
+			ok := true
+			for i := 0; i < 36; i++ {
+				if i == 8 || i == 13 || i == 18 || i == 23 {
+					continue
+				}
+				c := data[i]
+				lc := c | 32
+				if !((c >= '0' && c <= '9') || (lc >= 'a' && lc <= 'f')) {
+					ok = false
+					break
+				}
+			}
+			if ok {
+				return ScalarUUID
+			}
+		}
+	}
+	if policy&FastScalarIdent != 0 && n <= 64 && b0 != '.' && !hasPrefix4VetoGo(data, p4Veto) {
+		var fold0, fold1 uint64
+		var hasUnder, hasDot, prevDot bool
+		identOK := true
+		for i := 0; i < n; i++ {
+			c := data[i]
+			lc := c | 32
+			if lc >= 'a' && lc <= 'z' {
+				fold1 |= uint64(1) << (lc - 64)
+				prevDot = false
+			} else if (c >= '0' && c <= '9') || c == '-' {
+				fold0 |= uint64(1) << c
+				prevDot = false
+			} else if c == '_' {
+				fold1 |= uint64(1) << ('_' - 64)
+				hasUnder = true
+				prevDot = false
+			} else if c == '.' {
+				if prevDot || i+1 == n {
+					identOK = false
+					break
+				}
+				fold0 |= uint64(1) << '.'
+				hasDot = true
+				prevDot = true
+			} else {
+				identOK = false
+				break
+			}
+		}
+		if identOK {
+			vetoed := false
+			if veto != nil {
+				for v := 0; v < len(veto); v++ {
+					vm0, vm1 := veto[v][0], veto[v][1]
+					if (vm0 | vm1) == 0 {
+						break
+					}
+					if (fold0&vm0) == vm0 && (fold1&vm1) == vm1 {
+						vetoed = true
+						break
+					}
+				}
+			}
+			if !vetoed {
+				if hasDot {
+					return ScalarDottedIdent
+				}
+				if hasUnder {
+					return ScalarSimpleIdent
+				}
+				return ScalarPlainIdent
+			}
+		}
+	}
+	return ScalarNone
+}
+
+func computeFastSyntaxWindowGo(data []byte, cls ScalarClass) SyntaxWindow {
+	n := len(data)
+	if n == 0 {
+		return SyntaxWindow{}
+	}
+	if cls == ScalarBooleanNull ||
+		(cls == ScalarInteger && data[0] != '-') {
+		return SyntaxWindow{Start: 0, End: min(n, 64)}
+	}
+	var a syntaxWindowAccum
+	for i, b := range data {
+		a.push(i, b)
+	}
+	return a.finish(n)
+}
+
 func (p *Program) scanStream(data []byte, initCtx ContextFlag, opts StreamOptions, sc *Scratch, mode regionMode) (ContextFlag, error) {
+	if sc != nil && sc.fastPolicy != 0 {
+		if cls := p.tryFastScalarGo(data, sc.fastPolicy, opts.FastIdentVetoMasks, opts.FastPrefix4Veto); cls != ScalarNone {
+			sc.Stats.BytesTotal = len(data)
+			sc.Stats.FastScalarCertified = true
+			sc.Stats.ScalarClass = cls
+			sc.Stats.ZeroSignalCertified = false
+			if opts.EnableSyntaxWindow {
+				sc.Stats.SyntaxWindow = computeFastSyntaxWindowGo(data, cls)
+			}
+			return initCtx, nil
+		}
+	}
 	if p == nil || len(p.machines) == 0 {
 		// The legacy database has no per-track chain events. Do not
 		// expose a prior scan as the result of an unsupported operation.
@@ -3733,6 +4056,8 @@ type arenaExecWorkspace struct {
 	bSc       [maxArenaRegions]*Scratch
 	bLV       [maxArenaRegions]scanLoopVars
 	bProdM    [maxArenaRegions]c99AutoMasks
+	bFastOnly [maxArenaRegions]bool
+	bMode     [maxArenaRegions]regionMode
 	trackJobs [2 * maxArenaRegions]c99TrackJob
 }
 
@@ -3811,14 +4136,29 @@ func (p *Program) scanStreamArenaWS(inputs [][]byte, initCtx ContextFlag, opts S
 		ws = new(arenaExecWorkspace)
 	}
 	var bCount, bBytes int
+	autoMorph := opts.EnableMorpheme && opts.LazyMorpheme
 	flushArenaChunk := func() {
 		if bCount == 0 {
 			return
 		}
-		p.runC99ArenaFast(ws.bData[:bCount], ws.bSc[:bCount], ws.bLV[:bCount], &opts)
+		p.runC99ArenaFast(ws.bData[:bCount], ws.bSc[:bCount], ws.bLV[:bCount], ws.bFastOnly[:bCount], &opts)
 		tCount := 0
 		for k := 0; k < bCount; k++ {
 			sc := ws.bSc[k]
+			if cls, ok := p.checkC99FastCertified(sc, opts.EnableSyntaxWindow); ok {
+				sc.Stats.BytesTotal = len(ws.bData[k])
+				sc.Stats.FastScalarCertified = true
+				sc.Stats.ScalarClass = cls
+				sc.Stats.ZeroSignalCertified = false
+				continue
+			}
+			if ws.bFastOnly[k] {
+				savedPol := sc.fastPolicy
+				sc.fastPolicy = 0
+				_, _ = p.scanStream(ws.bData[k], initCtx, opts, sc, ws.bMode[k])
+				sc.fastPolicy = savedPol
+				continue
+			}
 			lv := &ws.bLV[k]
 			newI := p.unmarshalC99RawOut(ws.bData[k], sc, 0, &opts, lv, ws.bProdM[k])
 			if newI == 0 {
@@ -3826,7 +4166,8 @@ func (p *Program) scanStreamArenaWS(inputs [][]byte, initCtx ContextFlag, opts S
 			}
 			lv.batchStarted = true
 			p.finishRawAndDecodeStage(ws.bData[k], newI, initCtx, &opts, sc, lv)
-			if opts.EnableInlineDecode && sc.Stats.HasDecoded && sc.Stats.NormLen-lv.decTrackCur >= 64 &&
+			minTrack := min(16, c99MinChunk)
+			if opts.EnableInlineDecode && sc.Stats.HasDecoded && sc.Stats.NormLen-lv.decTrackCur >= minTrack &&
 				sc.decTrack.curMachine == MachineMain && len(sc.decTrack.runners) <= c99RunnerCapacity &&
 				(sc.decTrack.activeDFAMask&^p.cPureDFAMask) == 0 && sc.decTrack.activeSubMask == 0 {
 				ws.trackJobs[tCount] = c99TrackJob{idx: uint8(k), isB64: false}
@@ -3834,7 +4175,7 @@ func (p *Program) scanStreamArenaWS(inputs [][]byte, initCtx ContextFlag, opts S
 			}
 			if opts.EnableBase64Peek {
 				p.prepareB64Stage(ws.bData[k], &opts, sc, lv)
-				if sc.Stats.B64Len-lv.b64TrackCur >= 64 &&
+				if sc.Stats.B64Len-lv.b64TrackCur >= minTrack &&
 					sc.b64Track.curMachine == MachineMain && len(sc.b64Track.runners) <= c99RunnerCapacity &&
 					(sc.b64Track.activeDFAMask&^p.cPureDFAMask) == 0 && sc.b64Track.activeSubMask == 0 {
 					ws.trackJobs[tCount] = c99TrackJob{idx: uint8(k), isB64: true}
@@ -3846,18 +4187,35 @@ func (p *Program) scanStreamArenaWS(inputs [][]byte, initCtx ContextFlag, opts S
 			p.runC99TracksBatchFast(ws.bSc[:bCount], ws.bLV[:bCount], ws.trackJobs[:tCount])
 		}
 		for k := 0; k < bCount; k++ {
-			p.finishDecodedAndB64Stage(ws.bData[k], initCtx, &opts, ws.bSc[k], &ws.bLV[k])
+			sc := ws.bSc[k]
+			if sc.Stats.FastScalarCertified || ws.bFastOnly[k] {
+				continue
+			}
+			if (opts.EnableInlineDecode && sc.Stats.HasDecoded) || (opts.EnableBase64Peek && sc.Stats.B64Len > 0) || !opts.SkipLegacyMaterialize {
+				p.finishDecodedAndB64Stage(ws.bData[k], initCtx, &opts, sc, &ws.bLV[k])
+			}
 		}
 		clear(ws.bData[:bCount])
 		clear(ws.bSc[:bCount])
+		clear(ws.bFastOnly[:bCount])
 		bCount = 0
 		bBytes = 0
 	}
 
-	const maxChunkBytes = 6144
+	const maxChunkBytes = 65536
 	for idx, data := range inputs {
 		sc := scratches[idx]
 		m := modeAt(idx)
+		if len(data) == 0 && sc.fastPolicy&FastScalarEmpty != 0 {
+			sc.Stats.BytesTotal = 0
+			sc.Stats.FastScalarCertified = true
+			sc.Stats.ScalarClass = ScalarEmpty
+			sc.Stats.ZeroSignalCertified = false
+			if opts.EnableSyntaxWindow {
+				sc.Stats.SyntaxWindow = SyntaxWindow{}
+			}
+			continue
+		}
 		certify := opts.EnableZeroSignalFast && m&regionCertifyZero != 0
 		if certify || len(data) == 0 || len(data) > 0x7fffffff {
 			if certify {
@@ -3869,9 +4227,23 @@ func (p *Program) scanStreamArenaWS(inputs [][]byte, initCtx ContextFlag, opts S
 			}
 			continue
 		}
-		if bCount > 0 && (bBytes+len(data) > maxChunkBytes || bCount == 24) {
+		if sc.fastPolicy != 0 && mayBeFastScalarO1(data, sc.fastPolicy) {
+			if cls := p.tryFastScalarGo(data, sc.fastPolicy, opts.FastIdentVetoMasks, opts.FastPrefix4Veto); cls != ScalarNone {
+				sc.Stats.BytesTotal = len(data)
+				sc.Stats.FastScalarCertified = true
+				sc.Stats.ScalarClass = cls
+				sc.Stats.ZeroSignalCertified = false
+				if opts.EnableSyntaxWindow {
+					sc.Stats.SyntaxWindow = computeFastSyntaxWindowGo(data, cls)
+				}
+				continue
+			}
+		}
+		if bCount > 0 && (bBytes+len(data) > maxChunkBytes || bCount == maxArenaRegions) {
 			flushArenaChunk()
 		}
+		ws.bFastOnly[bCount] = false
+		ws.bMode[bCount] = m
 		p.prepareLane(data, initCtx, &opts, sc, &ws.bLV[bCount], true, m, &k)
 		if k.start == nil && (sc.rawTrack.curMachine != MachineMain || (sc.rawTrack.activeDFAMask&^p.cPureDFAMask) != 0 || sc.rawTrack.activeSubMask != 0) {
 			p.finishAndTailScanStream(data, 0, initCtx, &opts, sc, &ws.bLV[bCount])
@@ -3884,10 +4256,11 @@ func (p *Program) scanStreamArenaWS(inputs [][]byte, initCtx ContextFlag, opts S
 		} else {
 			ws.bProdM[bCount] = p.marshalC99RawIn(sc, 0, &opts, &ws.bLV[bCount], true)
 		}
+		p.setC99JobFlags(sc, sc.fastPolicy, autoMorph && m&regionNoMorpheme == 0, opts.EnableSyntaxWindow)
 		p.prepareFusedDecC99(sc, initCtx, &opts, k.fuseDecoded)
 		bBytes += len(data)
 		bCount++
-		if bCount == 24 || bBytes >= maxChunkBytes {
+		if bCount == maxArenaRegions || bBytes >= maxChunkBytes {
 			flushArenaChunk()
 		}
 	}
@@ -3906,8 +4279,10 @@ func (sc *Scratch) resetStats(bytesTotal int, opts *StreamOptions) {
 	}
 	st.BytesTotal = bytesTotal
 	sc.hasRawEntropy = false
+	sc.cgoNarrowDone = false
 	sc.cachedRawEntropy = 0
 	sc.longestASCII = 0
+	st.Narrowing = NarrowingFacts{}
 	st.QueryPlusDecoded = false
 	st.SingleLayerURL = false
 	st.URLDecodedUpper = false
@@ -3993,11 +4368,23 @@ func (sc *Scratch) resetStats(bytesTotal int, opts *StreamOptions) {
 		st.NormSymbols = 0
 		st.NormByteMask = [4]uint64{}
 		st.NormTrim = TrackTrimStats{FirstNonWS: -1, LastNonWS: -1}
+		st.NormMaxWSRun = 0
+		st.NormIndentedLines = 0
+		st.Q1Changed = false
+		st.Q1Len = 0
+		st.Q1NulCount = 0
+		st.Q1ByteMask = [4]uint64{}
 		sc.statsDirtyNorm = false
 	} else {
 		st.HasDecoded = false
 		st.NormLen = 0
 		st.NormTrim = TrackTrimStats{FirstNonWS: -1, LastNonWS: -1}
+		st.NormMaxWSRun = 0
+		st.NormIndentedLines = 0
+		st.Q1Changed = false
+		st.Q1Len = 0
+		st.Q1NulCount = 0
+		st.Q1ByteMask = [4]uint64{}
 	}
 	if sc.statsDirtySketch {
 		st.RawSketch12 = [12]float32{}
@@ -4014,6 +4401,10 @@ func (sc *Scratch) resetStats(bytesTotal int, opts *StreamOptions) {
 		sc.statsDirtyB64Sketch = false
 	}
 	st.ZeroSignalCertified = false
+	st.FastScalarCertified = false
+	st.ScalarClass = ScalarNone
+	st.RawDecodeFlags = 0
+	st.NormDecodeFlags = 0
 	st.BehaviorWitness = 0
 	sc.witnessReady = false
 	st.HasFences = false
@@ -4024,6 +4415,8 @@ func (sc *Scratch) resetStats(bytesTotal int, opts *StreamOptions) {
 	st.MaxWinEntropy = 0
 	st.B64Len = 0
 	st.RawTrim = TrackTrimStats{FirstNonWS: -1, LastNonWS: -1}
+	st.RawMaxWSRun = 0
+	st.RawIndentedLines = 0
 }
 
 // Only chains and category counters merge across tracks. A decoded

@@ -60,6 +60,18 @@ func (p *Program) CompileRegionPlan(o StreamOptions) (*RegionPlan, error) {
 		roles := *o.RoleLUT
 		o.RoleLUT = &roles
 	}
+	if o.RoleSkipSubMachines != nil {
+		roleSkips := *o.RoleSkipSubMachines
+		o.RoleSkipSubMachines = &roleSkips
+	}
+	if o.FastIdentVetoMasks != nil {
+		veto := *o.FastIdentVetoMasks
+		o.FastIdentVetoMasks = &veto
+	}
+	if o.FastPrefix4Veto != nil {
+		p4 := *o.FastPrefix4Veto
+		o.FastPrefix4Veto = &p4
+	}
 	if o.EnableZeroSignalFast {
 		var reject [FlagWords]uint64
 		o.ZeroSignalRejectFlags = p.mergeReject(o.ZeroSignalRejectFlags, &reject)
@@ -108,4 +120,7 @@ func (s *RegionScanner) startMessage(ctx ContextFlag, opts StreamOptions, limits
 	s.plan = plan
 	s.arenaOn = false
 	s.stats = RegionStats{}
+	if s.outputs != nil {
+		s.outputs.program = s.program
+	}
 }

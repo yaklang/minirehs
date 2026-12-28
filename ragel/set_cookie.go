@@ -2,7 +2,6 @@ package ragel
 
 import (
 	"errors"
-	"regexp"
 	"strings"
 )
 
@@ -43,7 +42,7 @@ func CompileSetCookiePlan(spec SetCookieSpec) (*SetCookiePlan, error) {
 			return nil, errors.New("ragel: duplicate Set-Cookie attribute name")
 		}
 		seen[key] = true
-		patterns[i] = "(?i:" + regexp.QuoteMeta(key) + ")"
+		patterns[i] = "(?i:" + quoteRegexMeta(key) + ")"
 	}
 	a, err := CompileASCIIClassifier(patterns, 1024)
 	if err != nil {

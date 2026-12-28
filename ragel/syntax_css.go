@@ -138,7 +138,7 @@ func (p *styleParser) step(s *SyntaxState, t syntaxToken) {
 		return
 	}
 	if s.opts.ResourceRelations {
-		s.resources.styleToken(p, t)
+		s.resources.styleToken(s, p, t)
 	}
 	c := t.key
 	if !p.active && !p.comment && !p.escaped && p.quote == 0 && p.slash == 0 && !styleAnchor(c) {
@@ -252,13 +252,13 @@ func (p *styleParser) step(s *SyntaxState, t syntaxToken) {
 		p.hasValue, p.named = true, false
 		p.push(s, t, from, ')')
 		if s.opts.ResourceRelations && from < t.from && v.Status&SyntaxDepthLimit == 0 {
-			s.resources.startCall(p, from, t)
+			s.resources.startCall(s, p, from, t)
 		}
 	case c == ')' && inFunc:
 		p.depth--
 		frame := s.styleStack[p.depth]
 		if s.opts.ResourceRelations {
-			s.resources.finishCall(p, frame, t.to)
+			s.resources.finishCall(s, p, frame, t.to)
 		}
 		p.emit(s, RoleDelimiter, t.from, t.to)
 		if frame.from < frame.open {

@@ -9,6 +9,7 @@ const maxZeroSignalFastBytes = 4096
 // a failed proof never rewinds either cursor.
 type zeroSignalState struct {
 	active, histogram, rawSketch, normSketch bool
+	hasPctOrBS                               bool
 	reject                                   [FlagWords]uint64
 	prev, older, normPrev                    byte
 	percent, hexEnd, run                     int
@@ -73,6 +74,9 @@ func (z *zeroSignalState) raw(b byte, i, n int, opts *StreamOptions) bool {
 	z.older, z.prev = c, b
 	if !zeroPrintable(b) || a == '~' && c == '~' && b == '~' {
 		return false
+	}
+	if b == '%' {
+		z.hasPctOrBS = true
 	}
 	if opts.EnableInlineDecode {
 		if zeroCompound(c, b) || c == '0' && b|32 == 'x' && n-i >= 7 {
@@ -142,7 +146,14 @@ func (z *zeroSignalState) rejects(t *trackRuntime, id uint16) bool {
 }
 
 func (z *zeroSignalState) cleanTrack(t *trackRuntime) bool {
-	if t == nil || t.hasDirtyEffectExcept(^uint32(0)) || t.dirtyCatMask != 0 || t.dirtyBigramRow != 0 ||
+	if t == nil {
+		return false
+	}
+	var prm [2]uint64
+	if t.prog != nil {
+		prm = t.prog.passiveRegMask
+	}
+	if t.hasDirtyEffectExcept(^uint32(0), prm) || t.dirtyCatMask != 0 || t.dirtyBigramRow != 0 ||
 		t.ctx != 0 || t.totalFenceToggles != 0 || t.subEnteredMask != 0 || t.curMachine != MachineMain || t.callTop != 0 {
 		return false
 	}

@@ -2,7 +2,6 @@ package ragel
 
 import (
 	"errors"
-	"regexp"
 	"strings"
 )
 
@@ -74,7 +73,7 @@ func CompileEdges(s EdgeSpec) (*EdgePlan, error) {
 			for i, j := 0, len(v)-1; i < j; i, j = i+1, j-1 {
 				v[i], v[j] = v[j], v[i]
 			}
-			pattern := regexp.QuoteMeta(string(v))
+			pattern := quoteRegexMeta(string(v))
 			if t.FoldASCII {
 				pattern = "(?i:" + pattern + ")"
 			}
@@ -123,18 +122,76 @@ func (s *RegionScanner) SelectEdges(p *EdgePlan) error {
 }
 
 func (o RegionOutput) Edges(p *EdgePlan) (EdgeResult, bool) {
-	if o.edges == nil || p == nil || o.edges.plan != p {
+	d := o.delivery
+	if d == nil || p == nil || o.lane == nil || d.activeLane != o.lane || d.edges.plan != p {
 		return EdgeResult{}, false
 	}
-	return o.edges.facts, true
+	if d.edgesState == 0 {
+		ed := d.edgeFacts(d.activeSource, d.activeData, d.activeLane)
+		if ed == nil {
+			d.edgesState = 1
+		} else {
+			d.activeEdges = ed
+			d.edgesState = 2
+		}
+	}
+	if d.edgesState != 2 || d.activeEdges == nil {
+		return EdgeResult{}, false
+	}
+	return d.activeEdges.facts, true
+}
+
+// EvalEdges evaluates any compiled EdgePlan over at most 32 leading and 32
+// trailing bytes of the committed track without exposing input slices.
+func (o RegionOutput) EvalEdges(t TrackKind, p *EdgePlan) (EdgeResult, bool) {
+	d := o.delivery
+	if d == nil || p == nil || o.lane == nil || d.activeLane != o.lane || o.lane.Stats.ZeroSignalCertified {
+		return EdgeResult{}, false
+	}
+	sc := o.lane
+	var data []byte
+	var mask [4]uint64
+	switch t {
+	case TrackRaw:
+		if len(d.activeData) == 0 || len(d.activeData) != sc.Stats.BytesTotal {
+			return EdgeResult{}, false
+		}
+		data = d.activeData
+		mask = sc.Stats.RawByteMask
+	case TrackDecoded:
+		if !sc.Stats.HasDecoded || sc.Stats.NormLen == 0 {
+			return EdgeResult{}, false
+		}
+		data = sc.NormBytes()
+		if len(data) != sc.Stats.NormLen {
+			return EdgeResult{}, false
+		}
+		mask = sc.Stats.NormByteMask
+	default:
+		return EdgeResult{}, false
+	}
+	return p.eval(data, mask)
 }
 
 // Source bytes are fetched at most once across both bounded windows.
 // All tests share those positions and one set of loose sextets.
 func (d *edgeDelivery) bind(raw []byte, sc *Scratch) *edgeDelivery {
 	p, n := d.plan, len(raw)
-	if n < p.min || n > p.max || n == 0 || n != sc.Stats.BytesTotal || sc.Stats.ZeroSignalCertified || sc.Stats.HasAnyRawByte(&p.reject) || p.reject != ([4]uint64{}) && sc.Stats.RawByteMask == ([4]uint64{}) {
+	if n == 0 || n != sc.Stats.BytesTotal || sc.Stats.ZeroSignalCertified || p.reject != ([4]uint64{}) && sc.Stats.RawByteMask == ([4]uint64{}) {
 		return nil
+	}
+	result, ok := p.eval(raw, sc.Stats.RawByteMask)
+	if !ok {
+		return nil
+	}
+	d.facts = result
+	return d
+}
+
+func (p *EdgePlan) eval(raw []byte, mask [4]uint64) (EdgeResult, bool) {
+	n := len(raw)
+	if n < p.min || n > p.max || n == 0 || mask[0]&p.reject[0]|mask[1]&p.reject[1]|mask[2]&p.reject[2]|mask[3]&p.reject[3] != 0 {
+		return EdgeResult{}, false
 	}
 	var result EdgeResult
 	var lead [32]byte
@@ -187,8 +244,7 @@ func (d *edgeDelivery) bind(raw []byte, sc *Scratch) *edgeDelivery {
 			}
 		}
 	}
-	d.facts = result
-	return d
+	return result, true
 }
 
 type edgeMemo struct {

@@ -16,6 +16,8 @@ type syntaxToken struct {
 	hint, unit uint16
 }
 
+const tokEvenHexUnit = 0x8001
+
 // Keep the first byte, up to four hex digits after u, x or an
 // initial digit (JSON escapes and numeric references), and prefix
 // facts needed to recognize escapes and numbers inside a mixed word.
@@ -60,6 +62,21 @@ func (t syntaxToken) folded() uint64 {
 }
 func (t syntaxToken) word(s string) bool {
 	return len(s) <= 10 && int(t.to-t.from) == len(s) && t.folded() == wordKey(s)
+}
+
+func (t syntaxToken) evenHex() bool {
+	return !t.number() && byte(t.hint) == '0' && t.unit == tokEvenHexUnit &&
+		t.hint&hintBadHex == 0 && t.to-t.from >= 4 && ((t.to-t.from)&1) == 0
+}
+
+func (t syntaxToken) firstByte() (byte, bool) {
+	if t.key&lexWord != 0 {
+		return byte(t.hint), true
+	}
+	if t.to == t.from+1 && t.key < 256 {
+		return byte(t.key), true
+	}
+	return 0, false
 }
 
 func (l *syntaxLexer) finish(i uint32) syntaxToken {
@@ -133,13 +150,34 @@ func (l *syntaxLexer) push(b byte, i uint32, s *SyntaxState) {
 			l.start = i
 			l.hint = uint16(b)
 			l.unit = 0
+			if s != nil {
+				s.tokRaw[0] = b
+				s.tokLen = 1
+			}
 			if digit {
 				l.key = lexNumber
 				return
 			}
 			l.key = 1
 		} else {
-			if i-l.start <= 4 {
+			if s != nil {
+				if int(s.tokLen) < len(s.tokRaw) {
+					s.tokRaw[s.tokLen] = b
+					s.tokLen++
+				} else {
+					s.tokLen = 255
+				}
+			}
+			pos := i - l.start
+			if pos == 1 && byte(l.hint) == '0' && (b|32) == 'x' {
+				l.unit = 0x8000
+			} else if pos >= 2 && byte(l.hint) == '0' && (l.unit&0x8000) != 0 {
+				if info.hex >= 16 {
+					l.hint |= hintBadHex
+				} else {
+					l.unit = tokEvenHexUnit
+				}
+			} else if pos <= 4 {
 				if info.hex >= 16 {
 					l.hint |= hintBadHex
 				} else if byte(l.hint) == 'u' || byte(l.hint)|32 == 'x' || l.key == lexNumber {

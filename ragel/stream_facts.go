@@ -316,8 +316,19 @@ func (sc *Scratch) ZeroDecisionEffects() bool {
 		return false
 	}
 	var ignore uint32
+	var ignoreRegs [2]uint64
 	if p := sc.rawTrack.prog; p != nil {
 		ignore = p.factWord
+		ignoreRegs = p.passiveRegMask
 	}
-	return sc.zeroTrackEffectsExcept(ignore)
+	return sc.zeroTrackEffectsExcept(ignore, ignoreRegs)
+}
+
+// ZeroDecisionEffects reports whether a delivered region recorded zero
+// chain, register or decision-flag effects across its tracks.
+func (o RegionOutput) ZeroDecisionEffects() bool {
+	if o.lane == nil || o.Length(TrackRaw) == 0 || o.width != o.lane.Stats.BytesTotal {
+		return false
+	}
+	return o.lane.ZeroDecisionEffects()
 }

@@ -72,11 +72,11 @@ type phraseWord struct {
 	closed      bool
 }
 
-func (s *phraseCursor) advanceWord(row *phraseRow, b byte, sep bool) {
+func (s *phraseCursor) advanceWord(p *PhrasePlan, row *phraseRow, b byte, sep bool) {
 	w := &s.word
 	if w.quote != 0 {
 		if row.words.inside[b] {
-			s.q = 0
+			s.kill(row)
 			return
 		}
 		if b == w.quote {
@@ -87,23 +87,25 @@ func (s *phraseCursor) advanceWord(row *phraseRow, b byte, sep bool) {
 		}
 	} else {
 		edges := row.edges
+		customSep := false
 		if row.boundaries != nil && b < 128 && row.boundaries[b] != 0 {
 			edges = row.boundaries[b]
 			sep = true
+			customSep = true
 		}
 		if sep {
-			if s.width == 0 || !s.cross(row, b, edges) {
-				s.q = 0
+			if s.width == 0 || !s.cross(p, row, b, edges, customSep) {
+				s.kill(row)
 			}
 			return
 		}
 		if w.closed || row.words.kind[b]&pwReject != 0 {
-			s.q = 0
+			s.kill(row)
 			return
 		}
 		if s.width == 0 {
 			if row.words.max != 0 && w.count >= row.words.max {
-				s.q = 0
+				s.kill(row)
 				return
 			}
 			w.count++
@@ -118,16 +120,16 @@ func (s *phraseCursor) advanceWord(row *phraseRow, b byte, sep bool) {
 			}
 		} else if row.words.kind[b]&pwQuote != 0 {
 			if row.words.kind[w.prev]&pwEmbed == 0 {
-				s.q = 0
+				s.kill(row)
 				return
 			}
 			w.quote = b
 		}
 	}
 	if row.reference != noPhraseReference && !s.register.put(row.reference, s.width, b) {
-		s.q = 0
+		s.kill(row)
 		return
 	}
 	w.prev = b
-	s.putLexical(row, b)
+	s.putLexical(p, row, b)
 }

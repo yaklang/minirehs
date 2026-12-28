@@ -511,6 +511,81 @@ func (s *stage0State) reset() {
 	*s = stage0State{tagOpenAge: -1}
 }
 
+func isSafeJSONUniCodepoint(cp uint16) bool {
+	if cp < 0x80 {
+		b := byte(cp)
+		return b >= 0x20 && b < 0x7f && !isAlphaASCII(b) && !(b >= '0' && b <= '9') &&
+			b != '_' && b != '"' && b != '\'' && b != '`' && b != '\\'
+	}
+	if cp < 0x00a0 || cp == 0x00ad || cp == 0x061c || cp == 0x180e ||
+		(cp >= 0x2000 && cp <= 0x200f) || (cp >= 0x2028 && cp <= 0x206f) || cp >= 0xd800 {
+		return false
+	}
+	return true
+}
+
+func observeEscapeFlagsAt(buf []byte, i int) DecodeFlags {
+	n := len(buf)
+	b := buf[i]
+	var flags DecodeFlags
+	if b == '%' {
+		if i+2 < n {
+			h1, h2 := unhexByte(buf[i+1]), unhexByte(buf[i+2])
+			if h1 >= 0 && h2 >= 0 {
+				flags |= DecodeFlagPercentHex
+				isAngleTagIdent := ((i > 0 && buf[i-1] == '<') || (i >= 2 && buf[i-2] == '<' && buf[i-1] == '/')) &&
+					i+3 < n && isAlphaASCII(buf[i+1]) && isAlphaASCII(buf[i+2]) && isAlphaASCII(buf[i+3])
+				if !isAngleTagIdent && (buf[i+1] != '2' || buf[i+2] != '5') {
+					flags |= DecodeFlagPercentNon25
+				}
+				dec := byte((h1 << 4) | h2)
+				if isAlphaASCII(dec) || (dec >= '0' && dec <= '9') {
+					flags |= DecodeFlagPercentAlnum
+				}
+				if buf[i+1] == '2' && buf[i+2] == '5' && i+4 < n {
+					h3, h4 := unhexByte(buf[i+3]), unhexByte(buf[i+4])
+					if h3 >= 0 && h4 >= 0 {
+						d2 := byte((h3 << 4) | h4)
+						if d2 != ' ' && d2 != '$' && d2 != '%' {
+							flags |= DecodeFlagDoublePctDelim
+						}
+					}
+				}
+			} else if (buf[i+1] == 'u' || buf[i+1] == 'U') && i+5 < n {
+				if isHexByte(buf[i+2]) && isHexByte(buf[i+3]) && isHexByte(buf[i+4]) && isHexByte(buf[i+5]) {
+					flags |= DecodeFlagPercentU
+				}
+			}
+		}
+	} else if b == '\\' {
+		if i+5 < n && (buf[i+1] == 'u' || buf[i+1] == 'U') {
+			u0, u1, u2, u3 := unhexByte(buf[i+2]), unhexByte(buf[i+3]), unhexByte(buf[i+4]), unhexByte(buf[i+5])
+			if u0 < 0 || u1 < 0 || u2 < 0 || u3 < 0 {
+				flags |= DecodeFlagUnsafeUnicodeEsc
+			} else {
+				cp := uint16((u0 << 12) | (u1 << 8) | (u2 << 4) | u3)
+				if !isSafeJSONUniCodepoint(cp) {
+					flags |= DecodeFlagUnsafeUnicodeEsc
+				}
+			}
+		}
+	}
+	return flags
+}
+
+func scanDecodeFlagsRange(buf []byte, start int) DecodeFlags {
+	if start < 0 {
+		start = 0
+	}
+	var flags DecodeFlags
+	for i := start; i < len(buf); i++ {
+		if buf[i] == '%' || buf[i] == '\\' {
+			flags |= observeEscapeFlagsAt(buf, i)
+		}
+	}
+	return flags
+}
+
 func computeShortStripFlags(src []byte) (jsonSplit, dblBS, emptyQ, escEL bool) {
 	n := len(src)
 	if n < 10 || n >= 512 {
@@ -1817,6 +1892,10 @@ type trimAccum struct {
 	blanksCommitted int
 	nlSeen          int
 	nlCommitted     int
+	curWSRun        int
+	maxWSRun        int
+	indentedLines   int
+	lineState       uint8
 }
 
 func (ta *trimAccum) reset() {
@@ -1828,10 +1907,23 @@ func (ta *trimAccum) reset() {
 	ta.blanksCommitted = 0
 	ta.nlSeen = 0
 	ta.nlCommitted = 0
+	ta.curWSRun = 0
+	ta.maxWSRun = 0
+	ta.indentedLines = 0
+	ta.lineState = 0
 }
 
 func (ta *trimAccum) step(i int, b byte) {
 	if trimWSLUT[b] {
+		ta.curWSRun++
+		if ta.curWSRun > ta.maxWSRun {
+			ta.maxWSRun = ta.curWSRun
+		}
+		if b == '\n' {
+			ta.lineState = 0
+		} else if (b == ' ' || b == '\t') && ta.lineState == 0 {
+			ta.lineState = 1
+		}
 		if ta.firstNonWS >= 0 {
 			if b == ' ' {
 				ta.blanksSeen++
@@ -1841,6 +1933,11 @@ func (ta *trimAccum) step(i int, b byte) {
 		}
 		return
 	}
+	ta.curWSRun = 0
+	if ta.lineState == 1 {
+		ta.indentedLines++
+	}
+	ta.lineState = 2
 	if ta.firstNonWS < 0 {
 		ta.firstNonWS = i
 		ta.firstByte = b
@@ -1979,6 +2076,9 @@ type streamDecoder struct {
 	decUTF8State uint8
 	decRune      rune
 	normTrimAcc  trimAccum
+	q1ByteMask   [4]uint64
+	q1Len        int
+	q1NulCount   int
 }
 
 func (sd *streamDecoder) reset(decLimit int) {
@@ -2020,6 +2120,9 @@ func (sd *streamDecoder) reset(decLimit int) {
 	sd.normOut = 0
 	sd.decUTF8State = 0
 	sd.normTrimAcc.reset()
+	sd.q1ByteMask = [4]uint64{}
+	sd.q1Len = 0
+	sd.q1NulCount = 0
 }
 
 func (sd *streamDecoder) pushNormByte(b byte, rf, rt int32, normBuf []byte, normRawFrom, normRawTo []int32, stats *StreamStats) {
@@ -2261,6 +2364,7 @@ func init() {
 func (sd *streamDecoder) foldNormASCII(src []byte, st *StreamStats) int {
 	var a, b, lo, hi, first, last uint64
 	begin, end, i := -1, -1, 0
+	t := &sd.normTrimAcc
 	for ; i < len(src); i++ {
 		v := src[i]
 		if v >= 128 {
@@ -2273,10 +2377,25 @@ func (sd *streamDecoder) foldNormASCII(src []byte, st *StreamStats) int {
 		lo |= c.lo
 		hi |= c.hi
 		if !trimWSLUT[v] {
+			t.curWSRun = 0
+			if t.lineState == 1 {
+				t.indentedLines++
+			}
+			t.lineState = 2
 			if begin < 0 {
 				begin, first = i, b
 			}
 			end, last = i, b
+		} else {
+			t.curWSRun++
+			if t.curWSRun > t.maxWSRun {
+				t.maxWSRun = t.curWSRun
+			}
+			if v == '\n' {
+				t.lineState = 0
+			} else if (v == ' ' || v == '\t') && t.lineState == 0 {
+				t.lineState = 1
+			}
 		}
 	}
 	st.NormByteMask[0], st.NormByteMask[1] = lo, hi
@@ -2378,6 +2497,9 @@ func (sd *streamDecoder) stepRawByte(raw []byte, i int, normBuf []byte, normRawF
 	}
 	b := raw[i]
 	if !sd.forked {
+		if b == '%' || b == '\\' {
+			stats.RawDecodeFlags |= observeEscapeFlagsAt(raw, i)
+		}
 		// The heuristic for unframed text deliberately skips ordinary
 		// quotes. In a known string this would leave a partly escaped
 		// prefix if a later delimiter were the first decoder trigger.
@@ -2414,6 +2536,8 @@ func (sd *streamDecoder) stepRawByte(raw []byte, i int, normBuf []byte, normRawF
 					sd.drainQ1(false, normBuf, normRawFrom, normRawTo, stats)
 				}
 				sd.q1MayDecode |= decodeLead[outB]
+				sd.q1ByteMask[outB>>6] |= uint64(1) << (outB & 63)
+				sd.q1Len++
 				sd.q1.push(outB, int32(k), int32(k+1))
 				sd.s0.tagOpenAge = updateTagAge(sd.s0.tagOpenAge, outB)
 			}
@@ -2440,6 +2564,8 @@ func (sd *streamDecoder) stepRawByte(raw []byte, i int, normBuf []byte, normRawF
 				sd.drainQ1(false, normBuf, normRawFrom, normRawTo, stats)
 			}
 			sd.q1MayDecode |= decodeLead[out]
+			sd.q1ByteMask[out>>6] |= uint64(1) << (out & 63)
+			sd.q1Len++
 			sd.q1.push(out, int32(i), int32(i+1))
 			sd.s0NextIdx = i + 1
 			if sd.q1.tail-sd.q1.head >= decodeLookahead {
@@ -2447,6 +2573,10 @@ func (sd *streamDecoder) stepRawByte(raw []byte, i int, normBuf []byte, normRawF
 			}
 			return
 		}
+		if b == '%' || b == '\\' {
+			stats.RawDecodeFlags |= observeEscapeFlagsAt(raw, i)
+		}
+		preNull := stats.NullBytes
 		res := decodeOneStep(
 			raw[i:sd.decLimit],
 			sd.q1.trail(),
@@ -2460,6 +2590,9 @@ func (sd *streamDecoder) stepRawByte(raw []byte, i int, normBuf []byte, normRawF
 			sd.s0.tagOpenAge,
 			stats,
 		)
+		if stats.NullBytes > preNull {
+			sd.q1NulCount += stats.NullBytes - preNull
+		}
 		if res.nonURL {
 			sd.s0NonURL = true
 		} else if !res.changed {
@@ -2478,6 +2611,13 @@ func (sd *streamDecoder) stepRawByte(raw []byte, i int, normBuf []byte, normRawF
 		if i+res.consumed > sd.decLimit {
 			res.consumed = sd.decLimit - i
 		}
+		if res.consumed > 1 && !(b == '%' && res.consumed == 3) {
+			for k := i + 1; k < i+res.consumed; k++ {
+				if raw[k] == '%' || raw[k] == '\\' {
+					stats.RawDecodeFlags |= observeEscapeFlagsAt(raw, k)
+				}
+			}
+		}
 		sd.s0.inCSSHexRun = res.inCSSHex
 		if res.changed {
 			sd.s0Changed = true
@@ -2495,6 +2635,8 @@ func (sd *streamDecoder) stepRawByte(raw []byte, i int, normBuf []byte, normRawF
 				sd.drainQ1(false, normBuf, normRawFrom, normRawTo, stats)
 			}
 			sd.q1MayDecode |= decodeLead[outB]
+			sd.q1ByteMask[outB>>6] |= uint64(1) << (outB & 63)
+			sd.q1Len++
 			sd.q1.push(outB, rf, rt)
 		}
 		sd.s0NextIdx = i + res.consumed
@@ -2511,15 +2653,33 @@ func (sd *streamDecoder) finish(normBuf []byte, normRawFrom, normRawTo []int32, 
 		stats.URLDecodedUpper = false
 		stats.NormLen = 0
 		stats.NestedLayers = 0
+		stats.NormDecodeFlags = 0
 		stats.NormTrim = TrackTrimStats{FirstNonWS: -1, LastNonWS: -1}
+		stats.NormMaxWSRun = 0
+		stats.NormIndentedLines = 0
 		stats.NormValidUTF8 = true
+		stats.Q1Changed = false
+		stats.Q1Len = 0
+		stats.Q1NulCount = 0
+		stats.Q1ByteMask = [4]uint64{}
 		return
 	}
 	sd.drainQ1(true, normBuf, normRawFrom, normRawTo, stats)
 	stats.HasDecoded = true
 	stats.NormLen = sd.normOut
+	if (stats.NormByteMask[0]&(uint64(1)<<'%')) != 0 || (stats.NormByteMask[1]&(uint64(1)<<('\\'-64))) != 0 {
+		stats.NormDecodeFlags = scanDecodeFlagsRange(normBuf[:sd.normOut], 0)
+	} else {
+		stats.NormDecodeFlags = 0
+	}
 	stats.NormPrefix = unpackPrefix(sd.prefix.sum)
 	stats.NormTrim = sd.normTrimAcc.finish(sd.normOut)
+	stats.NormMaxWSRun = sd.normTrimAcc.maxWSRun
+	stats.NormIndentedLines = sd.normTrimAcc.indentedLines
+	stats.Q1Changed = true
+	stats.Q1Len = sd.q1Len
+	stats.Q1NulCount = sd.q1NulCount
+	stats.Q1ByteMask = sd.q1ByteMask
 	stats.NormValidUTF8 = sd.decUTF8State == 0
 	layers := 1
 	if sd.q2Changed {

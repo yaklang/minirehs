@@ -89,6 +89,9 @@ type SyntaxOptions struct {
 	// field view with deferred span tokenization (like SetLocalFieldTokenPlan),
 	// even when another region in the same RegionScanner batch uses full tracks.
 	LocalField bool
+	// Vocabulary supplies an optional immutable ASCII dictionary for HTML/CSS
+	// tag, attribute, value, property, scheme, and suffix classifications.
+	Vocabulary *SyntaxVocabulary
 }
 
 const (
@@ -266,6 +269,8 @@ type SyntaxState struct {
 	footprint       *SyntaxFootprint
 	observe         func(SyntaxEvent)
 	reduce          TokenReducer
+	lexReduce       LexicalReducer
+	editOwner       *FieldSyntax
 	syntaxProgress
 	containers  [MaxSyntaxDepth]jsonLevel
 	elements    [MaxSyntaxDepth]markupFrame
@@ -284,6 +289,12 @@ type syntaxProgress struct {
 	fieldOnly             bool
 	upperHead, terminated bool
 	weakEvidence          uint8
+	tokLen                uint8
+	openLen               uint8
+	tokRaw                [24]byte
+	openBuf               [24]byte
+	punctBuf              [1]byte
+	decCursor             uint32
 	request               requestPrefix
 	out                   SyntaxSummary
 	previous              [7]SyntaxEvent
@@ -314,7 +325,7 @@ func (s *SyntaxState) Reset() {
 	// A push initializes its entire stack entry. No level is reachable
 	// after the parser's depth is reset, so do not clear dormant stacks.
 	s.lex = syntaxLexer{limit: uint32(s.opts.MaxBytes)}
-	if s.reduce != nil {
+	if s.reduce != nil || s.lexReduce != nil {
 		s.registers = TokenRegisters{}
 	}
 	s.prepareField()
@@ -324,6 +335,7 @@ func (s *SyntaxState) Reset() {
 	}
 	s.bytes, s.done = 0, false
 	s.upperHead, s.terminated = false, false
+	s.tokLen, s.openLen, s.decCursor = 0, 0, 0
 	s.request = requestPrefix{}
 	s.out = SyntaxSummary{}
 	s.weakEvidence = 0
@@ -420,15 +432,95 @@ func (s *SyntaxState) token(t syntaxToken) {
 	if s.reduce != nil {
 		s.reduce(&s.registers, SyntaxToken(t))
 	}
+	if s.lexReduce != nil {
+		raw, _ := s.curTokenBytes(t)
+		s.lexReduce(&s.registers, SyntaxToken(t), raw, !s.editOwner.hasEditOverlap(t.from, t.to))
+	}
 	if s.opts.Languages != SyntaxTokens {
 		if s.opts.InnerLanguages != 0 {
 			s.inner.observe(s, t)
 		}
 		s.consume(t)
+		if s.opts.HTMLAttributes && s.htmlAttributes != nil && s.htmlAttributes.out.RootClosed && t.from >= s.htmlAttributes.out.RootTagEnd {
+			s.htmlAttributes.observeTail(s, t)
+		}
 		if s.request.state != 0 && v.Tokens > 1 && s.request.advance(t) {
 			s.closeRequestHead(t.to)
 		}
 	}
+	s.tokLen = 0
+}
+
+func (s *SyntaxState) curTokenBytes(t syntaxToken) ([]byte, bool) {
+	if s.tokLen >= 1 && int(s.tokLen) <= len(s.tokRaw) && uint32(s.tokLen) == t.to-t.from {
+		return s.tokRaw[:s.tokLen], true
+	}
+	if t.to == t.from+1 && t.key < 256 {
+		s.punctBuf[0] = byte(t.key)
+		return s.punctBuf[:1], true
+	}
+	return nil, false
+}
+
+func (s *SyntaxState) setTokenFromBuf(t syntaxToken, buf []byte) {
+	n := t.to - t.from
+	if n > 0 && int(n) <= len(s.tokRaw) && int(t.to) <= len(buf) {
+		copy(s.tokRaw[:n], buf[t.from:t.to])
+		s.tokLen = uint8(n)
+		return
+	}
+	s.tokLen = 0
+}
+
+func (s *SyntaxState) setTokenFromBatch(t syntaxToken, batch []byte) {
+	n := int(t.to - t.from)
+	if n <= 0 || n > len(s.tokRaw) {
+		s.tokLen = 0
+		return
+	}
+	end := s.decCursor + uint32(len(batch))
+	if t.to > end {
+		s.tokLen = 0
+		return
+	}
+	if t.from >= s.decCursor {
+		copy(s.tokRaw[:n], batch[t.from-s.decCursor:t.to-s.decCursor])
+		s.tokLen = uint8(n)
+		return
+	}
+	openStart := s.decCursor - uint32(s.openLen)
+	if t.from < openStart {
+		s.tokLen = 0
+		return
+	}
+	off := int(t.from - openStart)
+	head := copy(s.tokRaw[:n], s.openBuf[off:s.openLen])
+	if head < n {
+		copy(s.tokRaw[head:n], batch[:n-head])
+	}
+	s.tokLen = uint8(n)
+}
+
+func (s *SyntaxState) pushBatchBytes(batch []byte) {
+	m := len(batch)
+	if m == 0 {
+		return
+	}
+	capBuf := len(s.openBuf)
+	if m >= capBuf {
+		copy(s.openBuf[:], batch[m-capBuf:])
+		s.openLen = uint8(capBuf)
+	} else {
+		total := int(s.openLen) + m
+		if total > capBuf {
+			drop := total - capBuf
+			copy(s.openBuf[:], s.openBuf[drop:s.openLen])
+			s.openLen -= uint8(drop)
+		}
+		copy(s.openBuf[s.openLen:], batch)
+		s.openLen += uint8(m)
+	}
+	s.decCursor += uint32(m)
 }
 
 func (s *SyntaxState) finish(l *syntaxLexer, n uint64, partial bool) *SyntaxSummary {

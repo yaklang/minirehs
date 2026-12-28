@@ -49,10 +49,21 @@ func (s *RegionScanner) SelectShortLayout(p *ShortLayoutPlan) error {
 }
 
 func (o RegionOutput) ShortLayout(p *ShortLayoutPlan) (ShortLayout, bool) {
-	if p == nil || o.short == nil || o.short.plan != p || o.short.facts.Width == 0 {
+	d := o.delivery
+	if p == nil || d == nil || o.lane == nil || d.activeLane != o.lane || d.short.plan != p {
 		return ShortLayout{}, false
 	}
-	return o.short.facts, true
+	if d.shortState == 0 {
+		if d.short.bind(d.activeData, d.activeLane) == nil {
+			d.shortState = 1
+		} else {
+			d.shortState = 2
+		}
+	}
+	if d.shortState != 2 || d.short.facts.Width == 0 {
+		return ShortLayout{}, false
+	}
+	return d.short.facts, true
 }
 
 func (d *shortDelivery) bind(raw []byte, sc *Scratch) *shortDelivery {

@@ -304,10 +304,12 @@ func (sd *streamDecoder) queuePlain(src []byte) {
 		c := asciiLowerLUT[b]
 		q.data[j] = c
 		q.rawFrom[j], q.rawTo[j] = int32(pos), int32(pos+1)
+		sd.q1ByteMask[c>>6] |= uint64(1) << (c & 63)
 		age = updateTagAge(age, c)
 		pos++
 		j++
 	}
+	sd.q1Len += len(src)
 	q.tail, sd.s0NextIdx, sd.s0.tagOpenAge = j, pos, age
 	sd.s0.inCSSHexRun = false
 }

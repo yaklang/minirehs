@@ -5,7 +5,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"math/bits"
-	"regexp"
 )
 
 // CookieSpec declares projections on request Cookie fields. It is not a
@@ -71,7 +70,7 @@ func CompileCookiePlan(spec CookieSpec) (*CookiePlan, error) {
 					return nil, errors.New("ragel: invalid orphan field octet")
 				}
 			}
-			exprs[i] = "(?i:" + regexp.QuoteMeta(v) + ")"
+			exprs[i] = "(?i:" + quoteRegexMeta(v) + ")"
 		}
 		var err error
 		p.orphans, err = CompileASCIIClassifier(exprs, 1024)

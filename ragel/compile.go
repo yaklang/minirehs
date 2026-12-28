@@ -3,7 +3,6 @@ package ragel
 import (
 	"errors"
 	"fmt"
-	"regexp"
 	"regexp/syntax"
 	"sort"
 	"strings"
@@ -69,9 +68,10 @@ type Program struct {
 	trackStarts   [3]uint64
 	lexical       []lexicalBinding
 	bounds        []*LiteralBoundsPlan
-	octets        *OctetSelection
-	numSlots      int
-	numRegs       int
+	octets         *OctetSelection
+	numSlots       int
+	numRegs        int
+	passiveRegMask [2]uint64
 	numPatterns   int
 	numChains     int
 	chainNames    []string
@@ -86,6 +86,7 @@ type Program struct {
 	standaloneEOFMask  uint64
 	cPureDFAMask       uint64
 	prodDFAs           []compiledProductDFA
+	eofProds           []uint16
 	standaloneDFAs     []compiledParallelDFA
 	dfaToStandalone    [MaxParallelDFAs]int8
 	prodOfDFA          [MaxParallelDFAs]int8
@@ -97,6 +98,8 @@ type Program struct {
 	subEOFOnlyMask     uint64
 	deferredSketchMask uint64
 	subFactories       []func() TrackState
+	enclBadLinks       []string
+	enclCellPlan       *TextPlan
 
 	// Flat CSR layout for active per-chain step tracking in Scratch:
 	// step slot for (chain m, step k) is at chainStepBase[m] + uint32(k).
@@ -653,15 +656,37 @@ func buildFactoredLiteralRegex(rawLits []string) (string, error) {
 		return "", errors.New("ragel: empty literal set")
 	}
 	if len(lits) == 1 {
-		return regexp.QuoteMeta(lits[0]), nil
+		return quoteRegexMeta(lits[0]), nil
 	}
 	sort.Strings(lits)
 	return factorSortedLits(lits), nil
 }
 
+func quoteRegexMeta(s string) string {
+	var b []byte
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '\\', '.', '+', '*', '?', '(', ')', '|', '[', ']', '{', '}', '^', '$':
+			if b == nil {
+				b = make([]byte, 0, len(s)+8)
+				b = append(b, s[:i]...)
+			}
+			b = append(b, '\\', s[i])
+		default:
+			if b != nil {
+				b = append(b, s[i])
+			}
+		}
+	}
+	if b == nil {
+		return s
+	}
+	return string(b)
+}
+
 func factorSortedLits(lits []string) string {
 	if len(lits) == 1 {
-		return regexp.QuoteMeta(lits[0])
+		return quoteRegexMeta(lits[0])
 	}
 	// Group adjacent sorted literals sharing at least a 2-byte common prefix
 	var branches []string
@@ -672,7 +697,7 @@ func factorSortedLits(lits []string) string {
 			j++
 		}
 		if j-i == 1 {
-			branches = append(branches, regexp.QuoteMeta(lits[i]))
+			branches = append(branches, quoteRegexMeta(lits[i]))
 			i++
 			continue
 		}
@@ -682,7 +707,7 @@ func factorSortedLits(lits []string) string {
 				lcp = p
 			}
 		}
-		prefix := regexp.QuoteMeta(lits[i][:lcp])
+		prefix := quoteRegexMeta(lits[i][:lcp])
 		var suffixes []string
 		hasEmptySuffix := false
 		for k := i; k < j; k++ {

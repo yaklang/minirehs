@@ -10,10 +10,12 @@ import (
 // are emitted only at EOF. The alphabet and origin always refer to the
 // exact submitted view, including leading whitespace.
 type TrackClassifier struct {
-	machine *ASCIIClassifier
-	tracks  TrackMask
-	width   uint8
-	prefix  uint64
+	machine    *ASCIIClassifier
+	wordCont   [4]uint64
+	tracks     TrackMask
+	width      uint8
+	prefix     uint64
+	wordPrefix uint64
 }
 
 type trackBinding struct {
@@ -32,7 +34,30 @@ func CompileTrackClassifier(m *ASCIIClassifier, tracks TrackMask, prefix uint64)
 	if live == 0 || prefix&^live != 0 || m.output[1]&prefix != 0 {
 		return nil, errors.New("ragel: invalid or nullable prefix outputs")
 	}
-	return &TrackClassifier{m, tracks, uint8(bits.Len64(live)), prefix}, nil
+	return &TrackClassifier{machine: m, tracks: tracks, width: uint8(bits.Len64(live)), prefix: prefix}, nil
+}
+
+// CompileWordPrefixClassifier compiles an anchored prefix classifier whose
+// accepting states fire either at EOF or when the immediately following byte
+// has no further DFA transition and is outside wordCont.
+func CompileWordPrefixClassifier(m *ASCIIClassifier, tracks TrackMask, wordCont [4]uint64) (*TrackClassifier, error) {
+	if m == nil || len(m.next) < 2 || tracks == 0 || tracks&^TrackMaskAll != 0 {
+		return nil, errors.New("ragel: invalid track classifier")
+	}
+	var live uint64
+	for _, v := range m.output {
+		live |= v
+	}
+	if live == 0 || m.output[1] != 0 {
+		return nil, errors.New("ragel: invalid or nullable word-prefix outputs")
+	}
+	return &TrackClassifier{
+		machine:    m,
+		wordCont:   wordCont,
+		tracks:     tracks,
+		width:      uint8(bits.Len64(live)),
+		wordPrefix: live,
+	}, nil
 }
 
 // ObserveClassifier installs a single passive machine. The compiler
@@ -59,7 +84,7 @@ func (b *Builder) ObserveClassifier(p *TrackClassifier) error {
 	if !ok {
 		return errors.New("ragel: track classifier output budget exceeded")
 	}
-	id := b.passiveDFA("track classes", p.machine, int(word)*64+int(shift), p.prefix)
+	id := b.passiveClassifierDFA("track classes", p, int(word)*64+int(shift))
 	for i := range b.trackStarts {
 		if p.tracks&(1<<i) != 0 {
 			b.trackStarts[i] |= 1 << id
@@ -102,6 +127,13 @@ func trackClasses(t *trackRuntime, p *TrackClassifier) (uint64, bool) {
 // A terminal prefix can retire immediately. A terminal whole-track
 // acceptance must keep its state until EOF or the next byte.
 func (b *Builder) passiveDFA(name string, m *ASCIIClassifier, base int, prefix uint64) DFAID {
+	return b.passiveClassifierDFA(name, &TrackClassifier{machine: m, prefix: prefix}, base)
+}
+
+func (b *Builder) passiveClassifierDFA(name string, p *TrackClassifier, base int) DFAID {
+	m := p.machine
+	prefix := p.prefix
+	wordPrefix := p.wordPrefix
 	return b.DefineParallelDFA(name, false, func(d *ParallelDFABuilder) {
 		live := make([]bool, len(m.next))
 		for i := 1; i < len(m.next); i++ {
@@ -112,6 +144,9 @@ func (b *Builder) passiveDFA(name string, m *ASCIIClassifier, base int, prefix u
 				d.EOFSetFlag(DFAState(i-1), FlagID(base+bits.TrailingZeros64(mask)))
 				live[i] = true
 			}
+			if m.output[i]&wordPrefix != 0 {
+				live[i] = true
+			}
 			for _, to := range m.next[i] {
 				if to != 0 {
 					live[i] = true
@@ -120,8 +155,15 @@ func (b *Builder) passiveDFA(name string, m *ASCIIClassifier, base int, prefix u
 			}
 		}
 		for i := 1; i < len(m.next); i++ {
+			var wordEffects []DFAEffect
+			for mask := m.output[i] & wordPrefix; mask != 0; mask &= mask - 1 {
+				wordEffects = append(wordEffects, EffectSetFlag(FlagID(base+bits.TrailingZeros64(mask))))
+			}
 			for c, to := range m.next[i] {
 				if to == 0 {
+					if len(wordEffects) > 0 && (p.wordCont[uint(c)>>6]&(uint64(1)<<(uint(c)&63))) == 0 {
+						d.OnByte(DFAState(i-1), byte(c), DeadDFAState, wordEffects...)
+					}
 					continue
 				}
 				target := DeadDFAState
@@ -133,6 +175,17 @@ func (b *Builder) passiveDFA(name string, m *ASCIIClassifier, base int, prefix u
 					effects = append(effects, EffectSetFlag(FlagID(base+bits.TrailingZeros64(mask))))
 				}
 				d.OnByte(DFAState(i-1), byte(c), target, effects...)
+			}
+			if len(wordEffects) > 0 {
+				if p.wordCont[2] == 0 && p.wordCont[3] == 0 {
+					d.OnRange(DFAState(i-1), 0x80, 0xff, DeadDFAState, wordEffects...)
+				} else {
+					for c := 128; c < 256; c++ {
+						if (p.wordCont[uint(c)>>6] & (uint64(1) << (uint(c) & 63))) == 0 {
+							d.OnByte(DFAState(i-1), byte(c), DeadDFAState, wordEffects...)
+						}
+					}
+				}
 			}
 		}
 	})

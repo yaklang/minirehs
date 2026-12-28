@@ -69,11 +69,15 @@ type ResourceSpan struct {
 	TagFrom, TagTo, NameFrom, NameTo            uint32
 	From, To, SchemeTo                          uint32
 	PropertyFrom, PropertyTo, CallTo            uint32
+	NameVocab, PropertyVocab                    uint16
+	SchemeVocab, Suffix4Vocab                   uint16
+	AssignOwnerVocab                            uint16
 	Use                                         ResourceUse
 	Kind                                        ResourceKind
 	Site                                        ResourceSite
 	Quote                                       uint8
 	Authority, Ambiguous, Recovered, DataScript bool
+	RemoteHostRawOK, MemberAssignLiteral        bool
 }
 
 const MaxResourceSpans = 32
@@ -113,10 +117,22 @@ func (r *ResourceRelationSet) add(x ResourceSpan) {
 
 type resourceState struct {
 	out, pending   ResourceRelationSet
+	outHost        [MaxResourceSpans]uint32
+	pendingHost    [MaxResourceSpans]uint32
 	value          resourceValue
 	css            resourceCall
 	tagFrom, tagTo uint32
 	recoveries     uint16
+
+	attrBuf   [24]byte
+	attrLen   uint8
+	attrOver  bool
+	attrEnd   uint32
+	propBuf   [24]byte
+	propLen   uint8
+	propBad   bool
+	propEnd   uint32
+	propVocab uint16
 }
 
 func (r *resourceState) reset() {
@@ -124,11 +140,39 @@ func (r *resourceState) reset() {
 	// Committing a tag already clears the whole set. Always clear the
 	// exposed result, including the tail of its borrowed span array.
 	r.out = ResourceRelationSet{}
+	clear(r.outHost[:])
 	if r.pending.Count != 0 {
 		r.pending = ResourceRelationSet{}
+		clear(r.pendingHost[:])
 	}
 	r.value, r.css = resourceValue{}, resourceCall{}
 	r.tagFrom, r.tagTo, r.recoveries = 0, 0, 0
+	r.attrLen, r.attrOver, r.attrEnd = 0, false, 0
+	r.propLen, r.propBad, r.propEnd, r.propVocab = 0, false, 0, 0
+}
+
+func (r *resourceState) beginAttr(s *SyntaxState, t syntaxToken) {
+	tb, ok := s.curTokenBytes(t)
+	r.attrEnd = t.to
+	if !ok || len(tb) > len(r.attrBuf) {
+		r.attrLen, r.attrOver = 0, true
+		return
+	}
+	r.attrLen = uint8(copy(r.attrBuf[:], tb))
+	r.attrOver = false
+}
+
+func (r *resourceState) contAttr(s *SyntaxState, t syntaxToken) {
+	r.attrEnd = t.to
+	if r.attrOver {
+		return
+	}
+	tb, ok := s.curTokenBytes(t)
+	if !ok || int(r.attrLen)+len(tb) > len(r.attrBuf) {
+		r.attrOver = true
+		return
+	}
+	r.attrLen += uint8(copy(r.attrBuf[r.attrLen:], tb))
 }
 
 func (r *resourceState) beginTag(from uint32, v *MarkupSyntax) {
@@ -137,6 +181,7 @@ func (r *resourceState) beginTag(from uint32, v *MarkupSyntax) {
 	r.value = resourceValue{}
 	if r.pending.Count != 0 {
 		r.pending = ResourceRelationSet{}
+		clear(r.pendingHost[:])
 	}
 }
 
@@ -155,6 +200,7 @@ func (r *resourceState) commit(p *markupParser, v *MarkupSyntax, end uint32) {
 			x := b.Spans[i]
 			x.TagTo, x.Recovered, x.DataScript = end, recovered, p.dataScript
 			dst.Spans[dst.Count+i] = x
+			r.outHost[dst.Count+i] = r.pendingHost[i]
 		}
 	}
 	dst.Count += b.Count
@@ -227,7 +273,7 @@ func resourceUse(tag, attr uint64) ResourceUse {
 	return ResourceUnknown
 }
 
-func (r *resourceState) beginValue(p *markupParser, end uint32) {
+func (r *resourceState) beginValue(s *SyntaxState, p *markupParser, end uint32) {
 	r.value = resourceValue{}
 	if p.opaque || p.attr == 0 {
 		return
@@ -236,9 +282,14 @@ func (r *resourceState) beginValue(p *markupParser, end uint32) {
 	if u == ResourceUnknown {
 		return
 	}
+	var nameVocab uint16
+	if !r.attrOver && r.attrLen > 0 && s.opts.Vocabulary != nil {
+		nameVocab = s.opts.Vocabulary.lookupFold(r.attrBuf[:r.attrLen])
+	}
 	r.out.Seen++
 	r.value.span = ResourceSpan{TagFrom: p.from, NameFrom: p.attrFrom, NameTo: end,
-		From: p.valueFrom, To: p.valueFrom, Use: u, Quote: p.quote}
+		NameVocab: nameVocab,
+		From:      p.valueFrom, To: p.valueFrom, Use: u, Quote: p.quote}
 }
 
 type resourceValue struct {
@@ -247,6 +298,21 @@ type resourceValue struct {
 	// Phase 0 at the start, 1 after the first word, 2 after the
 	// scheme delimiter, 3 after one slash, 4 after the prefix.
 	phase uint8
+
+	schemeBuf [24]byte
+	schemeLen uint8
+	schemeEnd uint32
+
+	last4    [4]byte
+	last4Len uint8
+	prevTo   uint32
+
+	needHostAt uint32
+	hostPos    uint32
+
+	assignState      uint8
+	assignEnd        uint32
+	assignOwnerVocab uint16
 }
 
 func schemeHint(t syntaxToken) ResourceKind {
@@ -263,7 +329,108 @@ func schemeHint(t syntaxToken) ResourceKind {
 	return ResourceOtherScheme
 }
 
-func (v *resourceValue) token(t syntaxToken) {
+func (v *resourceValue) pushSuffix(b byte) {
+	if v.last4Len < 4 {
+		v.last4[v.last4Len] = b
+		v.last4Len++
+		return
+	}
+	v.last4[0], v.last4[1], v.last4[2], v.last4[3] = v.last4[1], v.last4[2], v.last4[3], b
+}
+
+func (v *resourceValue) stepAssign(s *SyntaxState, t syntaxToken, vocab *SyntaxVocabulary) {
+	if v.assignState == 9 || v.span.Use == ResourceCSSURL || v.span.Use == ResourceCSSExpression {
+		v.assignState = 9
+		return
+	}
+	tb, haveBytes := s.curTokenBytes(t)
+	switch v.assignState {
+	case 0:
+		if (t.name() || haveBytes) && haveBytes && len(tb) > 0 && len(tb) <= 24 {
+			v.assignOwnerVocab = vocab.lookupExact(tb)
+			v.assignEnd = t.to
+			v.assignState = 1
+		} else {
+			v.assignState = 9
+		}
+	case 1:
+		if t.key == '.' && t.from == v.assignEnd {
+			v.assignEnd = t.to
+			v.assignState = 2
+		} else {
+			v.assignState = 9
+		}
+	case 2:
+		if t.from != v.assignEnd || !haveBytes || len(tb) == 0 || !isASCIILetterByte(tb[0]) {
+			v.assignState = 9
+			return
+		}
+		for i := 1; i < len(tb); i++ {
+			if !isJSIdentPart(tb[i]) {
+				v.assignState = 9
+				return
+			}
+		}
+		v.assignEnd = t.to
+		v.assignState = 3
+	case 3:
+		if t.key == '=' {
+			v.assignEnd = t.to
+			v.assignState = 4
+			return
+		}
+		if t.from != v.assignEnd {
+			v.assignState = 9
+			return
+		}
+		if SyntaxToken(t).ASCIIIdentifier() {
+			v.assignEnd = t.to
+			return
+		}
+		if !haveBytes {
+			v.assignState = 9
+			return
+		}
+		for i := 0; i < len(tb); i++ {
+			if !isJSIdentPart(tb[i]) {
+				v.assignState = 9
+				return
+			}
+		}
+		v.assignEnd = t.to
+	case 4:
+		if t.number() {
+			v.assignEnd = t.to
+			v.assignState = 5
+			return
+		}
+		if haveBytes && (string(tb) == "true" || string(tb) == "false") {
+			v.assignEnd = t.to
+			v.assignState = 5
+			return
+		}
+		v.assignState = 9
+	case 5:
+		if t.key == ';' {
+			v.assignEnd = t.to
+			v.assignState = 6
+			return
+		}
+		v.assignState = 9
+	default:
+		v.assignState = 9
+	}
+}
+
+func isASCIILetterByte(b byte) bool {
+	return (b|32)-'a' < 26
+}
+
+func isJSIdentPart(b byte) bool {
+	return isASCIILetterByte(b) || (b >= '0' && b <= '9') || b == '_' || b == '$'
+}
+
+func (v *resourceValue) token(s *SyntaxState, t syntaxToken, vocab *SyntaxVocabulary) {
 	x := &v.span
 	if x.Use == ResourceUnknown {
 		return
@@ -271,6 +438,15 @@ func (v *resourceValue) token(t syntaxToken) {
 	if t.key == '\n' || t.key == '\r' {
 		x.Ambiguous = true
 		return
+	}
+	if v.needHostAt != 0 {
+		if t.from == v.needHostAt {
+			if fb, ok := t.firstByte(); ok && isAuthorityLeadByte(fb) {
+				v.hostPos = t.from
+				x.RemoteHostRawOK = true
+			}
+		}
+		v.needHostAt = 0
 	}
 	if x.Use == ResourceCSSExpression {
 		if x.Kind == ResourceEmpty {
@@ -286,7 +462,27 @@ func (v *resourceValue) token(t syntaxToken) {
 	if t.key == '\\' || t.key == 0 || (t.key == '&' && v.phase < 2) {
 		x.Ambiguous = true
 	}
+	if vocab != nil {
+		if tb, ok := s.curTokenBytes(t); ok {
+			if v.prevTo != 0 && t.from > v.prevTo {
+				v.pushSuffix(' ')
+			}
+			if len(tb) >= 4 {
+				copy(v.last4[:], tb[len(tb)-4:])
+				v.last4Len = 4
+			} else {
+				for i := 0; i < len(tb); i++ {
+					v.pushSuffix(tb[i])
+				}
+			}
+			v.prevTo = t.to
+		} else {
+			v.last4Len = 0
+			v.prevTo = t.to
+		}
+	}
 	x.To = t.to
+	prevPhase := v.phase
 	switch v.phase {
 	case 0:
 		x.From, x.Kind = t.from, ResourceRelative
@@ -298,35 +494,81 @@ func (v *resourceValue) token(t syntaxToken) {
 			return
 		case t.name():
 			v.hint = schemeHint(t)
+			if tb, ok := s.curTokenBytes(t); ok && len(tb) <= len(v.schemeBuf) {
+				v.schemeLen = uint8(copy(v.schemeBuf[:], tb))
+				v.schemeEnd = t.to
+			}
 			v.phase = 1
 			return
 		}
 	case 1:
 		if t.key == ':' {
 			x.Kind, x.SchemeTo, v.phase = v.hint, t.to, 2
+			if v.schemeLen > 0 && t.from == v.schemeEnd && vocab != nil {
+				x.SchemeVocab = vocab.lookupFold(v.schemeBuf[:v.schemeLen])
+			}
 			return
 		}
 	case 2:
-		if t.key == '/' {
+		if prevPhase == 2 && x.SchemeTo != 0 {
+			v.stepAssign(s, t, vocab)
+		}
+		if t.key == '/' && v.assignState == 9 {
 			v.phase = 3
 			return
 		}
+		if t.key == '/' && v.assignState <= 1 {
+			v.phase = 3
+			return
+		}
+		return
 	case 3:
 		if t.key == '/' {
 			x.Authority = true
 			if x.SchemeTo == 0 {
 				x.Kind = ResourceNetwork
+			} else {
+				v.needHostAt = x.SchemeTo + 2
 			}
 		}
 	}
-	v.phase = 4
+	if v.phase >= 2 && x.SchemeTo != 0 && vocab != nil {
+		v.stepAssign(s, t, vocab)
+	} else {
+		v.phase = 4
+	}
 }
 
-func (r *resourceState) endValue() {
+func (r *resourceState) endValue(s *SyntaxState) {
 	if x := r.value.span; x.Use != ResourceUnknown {
+		if r.value.last4Len == 4 && s.opts.Vocabulary != nil {
+			x.Suffix4Vocab = s.opts.Vocabulary.lookupFold(r.value.last4[:])
+		}
+		if r.value.assignState == 5 || r.value.assignState == 6 {
+			x.MemberAssignLiteral = true
+			x.AssignOwnerVocab = r.value.assignOwnerVocab
+		}
+		if r.pending.Count < MaxResourceSpans {
+			r.pendingHost[r.pending.Count] = r.value.hostPos
+		}
 		r.pending.add(x)
 	}
 	r.value = resourceValue{}
+}
+
+func (r *resourceState) finish(s *SyntaxState) {}
+
+func (r *resourceState) resolveRaw(f *FieldSyntax) {
+	if f == nil {
+		return
+	}
+	for i := 0; i < min(int(r.out.Count), MaxResourceSpans); i++ {
+		if r.out.Spans[i].RemoteHostRawOK {
+			pos := r.outHost[i]
+			rf, rt, ok := f.RawRange(pos, pos+1)
+			r.out.Spans[i].RemoteHostRawOK = ok && rt-rf == 1
+		}
+	}
 }
 
 // ResourceRelations borrows a completed track until the next reset.

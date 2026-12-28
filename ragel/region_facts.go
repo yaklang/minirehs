@@ -70,6 +70,7 @@ func (o RegionOutput) Profile(t TrackKind) (ViewProfile, bool) {
 type TransformProfile struct {
 	PercentSigns, URLBytes, Depth                                                        int
 	Backslashes, Control, Null, Comments, UnicodeEscapes, Entities, UnicodeEvents, Folds int
+	RawDecodeFlags, NormDecodeFlags                                                      DecodeFlags
 	Decoded, Plus, SingleURL, Fences                                                     bool
 }
 
@@ -79,7 +80,8 @@ func (o RegionOutput) Transforms() (TransformProfile, bool) {
 	}
 	s := &o.lane.Stats
 	return TransformProfile{int(s.Freq['%']), s.URLEncBytes, s.NestedLayers, s.Backslashes, s.Ctrls, s.NullBytes, s.CommentHits,
-		s.HexUniEsc, s.HTMLEntCount, s.EvasionUnicodeHits, s.LatinFoldHits, s.HasDecoded, s.QueryPlusDecoded, s.SingleLayerURL, s.HasFences}, true
+		s.HexUniEsc, s.HTMLEntCount, s.EvasionUnicodeHits, s.LatinFoldHits, s.RawDecodeFlags, s.NormDecodeFlags,
+		s.HasDecoded, s.QueryPlusDecoded, s.SingleLayerURL, s.HasFences}, true
 }
 
 // CategoryOverlap counts distinct categories rather than events. Both
@@ -125,6 +127,9 @@ func (s *RegionScanner) ResolveFields(fn RegionResolver) error {
 // Window is the syntax window committed for the original region. A
 // caller needing only a rank statistic never borrows a live scan lane.
 func (o RegionOutput) Window() (SyntaxWindow, bool) {
+	if o.fastClass != ScalarNone {
+		return o.fastWin, true
+	}
 	if o.lane == nil || o.lane.Stats.BytesTotal != o.width {
 		return SyntaxWindow{}, false
 	}
@@ -138,6 +143,16 @@ func (o RegionOutput) Statistics() Observation[StreamStats] {
 		return Observation[StreamStats]{}
 	}
 	return Observation[StreamStats]{&o.lane.Stats}
+}
+
+// BorrowStats borrows the active region's read-only StreamStats pointer
+// strictly for the duration of the synchronous delivery or refocus callback.
+func (o RegionOutput) BorrowStats() *StreamStats {
+	if o.delivery == nil || o.lane == nil || o.delivery.activeLane != o.lane ||
+		o.lane.Stats.ZeroSignalCertified || o.lane.Stats.BytesTotal != o.width {
+		return nil
+	}
+	return &o.lane.Stats
 }
 
 // Entropy exposes the bit-per-octet reduction of this exact raw region.

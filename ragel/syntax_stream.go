@@ -27,7 +27,7 @@ func (sc *Scratch) SetRawSyntax(opts SyntaxOptions) error {
 	if sc == nil {
 		return errRegionState
 	}
-	sc.configurePlan(o, nil, true)
+	sc.configurePlan(o, nil, nil, true)
 	return nil
 }
 
@@ -46,16 +46,16 @@ func (sc *Scratch) SetSyntaxReducer(opts SyntaxOptions, reduce TokenReducer) err
 }
 
 func (sc *Scratch) configureSyntax(o SyntaxOptions, reduce TokenReducer) {
-	sc.configurePlan(o, reduce, false)
+	sc.configurePlan(o, reduce, nil, false)
 }
 
-func (sc *Scratch) configurePlan(o SyntaxOptions, reduce TokenReducer, fieldOnly bool) {
+func (sc *Scratch) configurePlan(o SyntaxOptions, reduce TokenReducer, lexReduce LexicalReducer, fieldOnly bool) {
 	if o.Languages == 0 {
 		o.Field = FieldIdentity
 		o.FieldAlternatives = 0
 		fieldOnly = false
 	}
-	sc.rawTrack.configureSyntax(o, reduce, fieldOnly)
+	sc.rawTrack.configureSyntax(o, reduce, lexReduce, fieldOnly)
 	o.FieldAlternatives = 0
 	o.SuffixStart = 0
 	o.FieldProfile = false
@@ -65,24 +65,24 @@ func (sc *Scratch) configurePlan(o SyntaxOptions, reduce TokenReducer, fieldOnly
 		o.Languages = 0
 	}
 	sc.decTrackClean = false
-	sc.decTrack.configure(sc.rawTrack.prog, o, reduce)
+	sc.decTrack.configure(sc.rawTrack.prog, o, reduce, lexReduce)
 	if !o.IncludeBase64 {
 		o.Languages = 0
 	}
-	sc.b64Track.configure(sc.rawTrack.prog, o, reduce)
+	sc.b64Track.configure(sc.rawTrack.prog, o, reduce, lexReduce)
 }
 
-func (tr *derivedTrack) configure(p *Program, o SyntaxOptions, reduce TokenReducer) {
+func (tr *derivedTrack) configure(p *Program, o SyntaxOptions, reduce TokenReducer, lexReduce LexicalReducer) {
 	if tr.trackRuntime == nil {
 		if o.Languages == 0 || p == nil {
 			return
 		}
 		tr.ensure(p)
 	}
-	tr.configureSyntax(o, reduce, false)
+	tr.configureSyntax(o, reduce, lexReduce, false)
 }
 
-func (tr *trackRuntime) configureSyntax(o SyntaxOptions, reduce TokenReducer, fieldOnly bool) {
+func (tr *trackRuntime) configureSyntax(o SyntaxOptions, reduce TokenReducer, lexReduce LexicalReducer, fieldOnly bool) {
 	tr.localTokens = false
 	tr.lexer = syntaxLexer{}
 	tr.fieldLex = fieldLexer{}
@@ -97,8 +97,10 @@ func (tr *trackRuntime) configureSyntax(o SyntaxOptions, reduce TokenReducer, fi
 	tr.grammar.fieldOnly = fieldOnly
 	if o.Languages == 0 {
 		reduce = nil
+		lexReduce = nil
 	}
 	tr.grammar.reduce = reduce
+	tr.grammar.lexReduce = lexReduce
 	tr.grammar.clearAlternativeReducers()
 	if tr.grammar.field != nil && tr.grammar.field.dst != nil {
 		tr.grammar.field.dst.reduce = nil
@@ -150,6 +152,7 @@ type regionSyntax struct {
 	selectRegion func(index int) bool
 	plan         func(index int) SyntaxOptions
 	tokenPlan    func(index int) (SyntaxOptions, TokenReducer)
+	lexPlan      func(index int) (SyntaxOptions, LexicalReducer)
 	fieldOnly    bool
 	localTokens  bool
 	perSlot      bool
@@ -163,7 +166,7 @@ func (s *RegionScanner) SetPerSlotSyntax(on bool) {
 }
 
 func (r *regionSyntax) active() bool {
-	return r.opts.Languages != 0 || r.plan != nil || r.tokenPlan != nil
+	return r.opts.Languages != 0 || r.plan != nil || r.tokenPlan != nil || r.lexPlan != nil
 }
 
 // SetSyntax enables the same observer on selected regions. A nil selector
@@ -255,6 +258,36 @@ func (s *RegionScanner) SetLocalFieldTokenPlan(plan func(index int) (SyntaxOptio
 	return nil
 }
 
+// SetLexicalPlan selects a syntax budget and a single-pass LexicalReducer per region.
+func (s *RegionScanner) SetLexicalPlan(plan func(index int) (SyntaxOptions, LexicalReducer)) error {
+	if plan == nil {
+		return s.SetSyntaxPlan(nil)
+	}
+	if s == nil || s.program == nil || s.active() {
+		return errRegionState
+	}
+	s.syntax = regionSyntax{lexPlan: plan}
+	return nil
+}
+
+// SetFieldLexicalPlan selects one field-scoped grammar and LexicalReducer per region.
+func (s *RegionScanner) SetFieldLexicalPlan(plan func(index int) (SyntaxOptions, LexicalReducer)) error {
+	if err := s.SetLexicalPlan(plan); err != nil {
+		return err
+	}
+	s.syntax.fieldOnly = plan != nil
+	return nil
+}
+
+// SetLocalFieldLexicalPlan restricts LexicalReducer execution to declared field spans.
+func (s *RegionScanner) SetLocalFieldLexicalPlan(plan func(index int) (SyntaxOptions, LexicalReducer)) error {
+	if err := s.SetFieldLexicalPlan(plan); err != nil {
+		return err
+	}
+	s.syntax.localTokens = plan != nil
+	return nil
+}
+
 func (s *RegionScanner) selectSyntax(lanes []*Scratch) error {
 	return s.selectSyntaxItems(lanes, s.ids[:len(lanes)], s.data[:len(lanes)], s.decoding, nil)
 }
@@ -292,6 +325,7 @@ func (s *RegionScanner) selectSyntaxItems(lanes []*Scratch, ids []int, data [][]
 	for i, sc := range lanes {
 		var o SyntaxOptions
 		var reduce TokenReducer
+		var lexReduce LexicalReducer
 		slotNeeds := true
 		if perSlot {
 			if sliceModes != nil {
@@ -302,10 +336,13 @@ func (s *RegionScanner) selectSyntaxItems(lanes []*Scratch, ids []int, data [][]
 		}
 		if slotNeeds {
 			o = s.syntax.opts
-			if s.syntax.plan != nil || s.syntax.tokenPlan != nil {
-				if s.syntax.tokenPlan != nil {
+			if s.syntax.plan != nil || s.syntax.tokenPlan != nil || s.syntax.lexPlan != nil {
+				switch {
+				case s.syntax.lexPlan != nil:
+					o, lexReduce = s.syntax.lexPlan(ids[i])
+				case s.syntax.tokenPlan != nil:
 					o, reduce = s.syntax.tokenPlan(ids[i])
-				} else {
+				default:
 					o = s.syntax.plan(ids[i])
 				}
 				var err error
@@ -321,7 +358,7 @@ func (s *RegionScanner) selectSyntaxItems(lanes []*Scratch, ids []int, data [][]
 			}
 		}
 		fieldOnly := s.syntax.fieldOnly || o.LocalField
-		localTok := (s.syntax.localTokens || o.LocalField) && reduce != nil && o.Languages != 0 &&
+		localTok := (s.syntax.localTokens || o.LocalField) && (reduce != nil || lexReduce != nil) && o.Languages != 0 &&
 			!o.FieldProfile && len(data[i]) <= maxLocalFieldBytes
 		// Input order may differ from scratch order after long-lane placement.
 		bit := uint64(1) << sc.regionLaneIndex
@@ -333,12 +370,13 @@ func (s *RegionScanner) selectSyntaxItems(lanes []*Scratch, ids []int, data [][]
 		} else {
 			s.syntaxDirtyMask |= bit
 			if st := sc.rawTrack.grammar; st != nil && st.opts == o && st.fieldOnly == fieldOnly &&
-				*(*uintptr)(unsafe.Pointer(&reduce)) == *(*uintptr)(unsafe.Pointer(&st.reduce)) {
+				*(*uintptr)(unsafe.Pointer(&reduce)) == *(*uintptr)(unsafe.Pointer(&st.reduce)) &&
+				*(*uintptr)(unsafe.Pointer(&lexReduce)) == *(*uintptr)(unsafe.Pointer(&st.lexReduce)) {
 				sc.rawTrack.localTokens = localTok
 				continue
 			}
 		}
-		sc.configurePlan(o, reduce, fieldOnly)
+		sc.configurePlan(o, reduce, lexReduce, fieldOnly)
 		// Keep the synchronous lexer for large fields and observers that
 		// need the profile queue. This choice belongs to this input only.
 		sc.rawTrack.localTokens = localTok

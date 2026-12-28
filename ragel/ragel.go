@@ -147,6 +147,7 @@ type Builder struct {
 	slotNames       []string
 	numRegs         int
 	regNames        []string
+	passiveRegMask  [2]uint64
 	parallelDFAs    []parallelDFASpec
 	trackStateSpecs []trackStateSpec
 	regionEOF       func(*ActionCtx, uint64, uint64) uint64
@@ -159,6 +160,24 @@ type Builder struct {
 	numMorphClasses int
 	morphClassNames []string
 	morphRules      []morphRuleSpec
+	enclBadLinks    []string
+	enclCellPlan    *TextPlan
+}
+
+// ExcludeEnclosureSchemes registers lowercase URI scheme prefixes (e.g.
+// "javascript:") that disqualify markdown link-title enclosure context.
+func (b *Builder) ExcludeEnclosureSchemes(schemes ...string) {
+	for _, s := range schemes {
+		if s != "" {
+			b.enclBadLinks = append(b.enclBadLinks, s)
+		}
+	}
+}
+
+// ObserveEnclosureCells attaches an immutable TextPlan evaluated over bounded
+// delimiter spans surrounding completed unfenced chains.
+func (b *Builder) ObserveEnclosureCells(plan *TextPlan) {
+	b.enclCellPlan = plan
 }
 
 // NewBuilder creates an empty Ragel-style operator chain compiler builder.

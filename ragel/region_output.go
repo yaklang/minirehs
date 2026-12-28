@@ -13,23 +13,38 @@ type RegionIdentity struct {
 // individual decisions and spans when retaining results past this point.
 // A zero output or a missing track never establishes absence.
 type RegionOutput struct {
-	edges  *edgeDelivery
-	short  *shortDelivery
-	source RegionSource
-	origin FieldOrigin
-	index  int
-	field  RegionIdentity
-	width  int
-	lane   *Scratch
+	delivery  *regionDelivery
+	source    RegionSource
+	origin    FieldOrigin
+	index     int
+	field     RegionIdentity
+	width     int
+	fieldRole FieldRole
+	lane      *Scratch
+	fastWin   SyntaxWindow
+	fastClass ScalarClass
 }
 
 // Origin binds the exact submitted interval. Shared scan results do not
 // merge distinct submitted intervals, even when all bytes are equal.
-func (o RegionOutput) Origin() FieldOrigin { return o.origin }
+func (o RegionOutput) Origin() FieldOrigin  { return o.origin }
 
-func (o RegionOutput) Index() int { return o.index }
-func (o RegionOutput) Role() Role { return o.field.Role }
-func (o RegionOutput) Width() int { return o.width }
+func (o RegionOutput) Index() int           { return o.index }
+func (o RegionOutput) Role() Role           { return o.field.Role }
+func (o RegionOutput) FieldRole() FieldRole { return o.fieldRole }
+func (o RegionOutput) Width() int           { return o.width }
+
+// FastScalar reports the certified ScalarClass when the region was resolved
+// by the single-pass fast-scalar classifier without full automaton execution.
+func (o RegionOutput) FastScalar() (ScalarClass, bool) {
+	if o.fastClass != ScalarNone {
+		return o.fastClass, true
+	}
+	if o.lane == nil || !o.lane.Stats.FastScalarCertified {
+		return ScalarNone, false
+	}
+	return o.lane.Stats.ScalarClass, true
+}
 
 // Range returns a half-open interval in the submitted message. Values
 // from a virtual field, an unavailable view or outside committed coverage
@@ -43,6 +58,20 @@ func (o RegionOutput) Range(track TrackKind, start, end int) (GrammarSpan, bool)
 		return GrammarSpan{}, false
 	}
 	return GrammarSpan{RawStart: o.field.RawStart + from, RawEnd: o.field.RawStart + to, Start: start, End: end}, true
+}
+
+// NormRawRange maps a half-open decoded track interval [from, to) back
+// to original raw byte offsets without exposing either slice.
+func (o RegionOutput) NormRawRange(from, to int) (int, int, bool) {
+	if o.lane == nil || !o.lane.Stats.HasDecoded || o.width != o.lane.Stats.BytesTotal || from < 0 || to < from || to > o.lane.Stats.NormLen {
+		return 0, 0, false
+	}
+	if from == to {
+		a, _ := o.lane.NormRawRange(from, from)
+		return a, a, a >= 0 && a <= o.width
+	}
+	a, z, ok := o.lane.TrackRawRange(TrackDecoded, from, to)
+	return a, z, ok && a >= 0 && z >= a && z <= o.width
 }
 
 // Length returns the committed width. Zero means no observable bytes.
@@ -66,6 +95,15 @@ func (o RegionOutput) Literals(t TrackKind) LiteralProjection {
 	return o.lane.ProjectLiterals(t, o.Length(t))
 }
 
+// ObservedMask returns the passive LiteralMask hit bitmap recorded during
+// the single-pass scan of track t without exposing Scratch or input bytes.
+func (o RegionOutput) ObservedMask(t TrackKind, m *LiteralMask) ([2]uint64, bool) {
+	if o.lane == nil || m == nil || o.width == 0 || o.lane.Stats.ZeroSignalCertified {
+		return [2]uint64{}, false
+	}
+	return o.lane.ObservedMask(t, m)
+}
+
 // Envelope uses the trim state accumulated by the scan. An unavailable
 // trim summary does not imply that the input consisted of whitespace.
 func (o RegionOutput) Envelope(t TrackKind) (TrackTrimStats, bool) {
@@ -85,24 +123,106 @@ func (o RegionOutput) Envelope(t TrackKind) (TrackTrimStats, bool) {
 	return r, r.LeadWS+r.TrimLen+r.TrailWS == n
 }
 
+// Narrowing returns single-pass UTF-16->8-bit narrowing facts for this region.
+func (o RegionOutput) Narrowing() NarrowingFacts {
+	if o.lane == nil || o.width == 0 || o.lane.Stats.ZeroSignalCertified {
+		return NarrowingFacts{}
+	}
+	return o.lane.Stats.Narrowing
+}
+
+// Morpheme returns the single-pass or lazily computed morpheme summary for this region.
+func (o RegionOutput) Morpheme() (MorphemeSummary, bool) {
+	if o.lane == nil || o.width == 0 || o.lane.Stats.ZeroSignalCertified {
+		return MorphemeSummary{}, false
+	}
+	if !o.lane.morphemeDirty {
+		if d := o.delivery; d != nil && d.activeLane == o.lane && d.program != nil && d.activeData != nil {
+			d.program.EnsureMorpheme(o.lane, d.activeData)
+		}
+	}
+	return o.lane.Morpheme, o.lane.morphemeDirty
+}
+
+// MorphemeIfReady returns the morpheme summary only if it was already
+// computed during scanning, without triggering lazy EnsureMorpheme.
+func (o RegionOutput) MorphemeIfReady() (MorphemeSummary, bool) {
+	if o.lane == nil || o.width == 0 || o.lane.Stats.ZeroSignalCertified || !o.lane.morphemeDirty {
+		return MorphemeSummary{}, false
+	}
+	return o.lane.Morpheme, true
+}
+
 type RegionReceiver func(RegionOutput)
+
+// RegionWindowRefocus selects an optional narrower raw sub-window inside
+// RegionScanner before delivery when explicitly configured for focused scans.
+type RegionWindowRefocus func(out RegionOutput) (relFrom, relTo, minWidth int, tighten bool, opts StreamOptions, ok bool)
 
 type outputBinding struct {
 	field                         RegionIdentity
+	fieldRole                     FieldRole
 	active, exclusive, commitOnly bool
 }
 
 type regionDelivery struct {
-	edges     edgeDelivery
-	committed [8]edgeMemo
-	short     shortDelivery
-	all       bool
-	commit    RegionCommit
-	owned     *octetDelivery
-	receiver  RegionReceiver
-	resolve   RegionResolver
-	next      outputBinding
-	slots     [maxArenaRegions]outputBinding
+	program      *Program
+	edges        edgeDelivery
+	committed    [maxArenaRegions]edgeMemo
+	short        shortDelivery
+	all          bool
+	commit       RegionCommit
+	owned        *octetDelivery
+	receiver     RegionReceiver
+	resolve      RegionResolver
+	refocus      RegionWindowRefocus
+	next         outputBinding
+	slots        [maxArenaRegions]outputBinding
+	activeData   []byte
+	activeLane   *Scratch
+	activeEdges  *edgeDelivery
+	activeSource RegionSource
+	focusLane    *Scratch
+	focus        *regionDelivery
+	views        *regionViewCache
+	activeFocus  RegionOutput
+	hasFocus     bool
+	edgesState   uint8
+	shortState   uint8
+}
+
+func (d *regionDelivery) releaseOwned() {
+	for p := d.owned; p != nil; {
+		next := p.next
+		p.release()
+		p.next = nil
+		p.retained = false
+		p = next
+	}
+	d.owned = nil
+}
+
+func (d *regionDelivery) clearActive() {
+	d.activeData = nil
+	d.activeLane = nil
+	d.activeEdges = nil
+	d.activeFocus = RegionOutput{}
+	d.hasFocus = false
+	d.edgesState = 0
+	d.shortState = 0
+	if d.views != nil {
+		d.views.reset()
+	}
+}
+
+// RefocusedOutput borrows the optional tighter focused window produced during
+// delivery when the caller configured RegionScanner.SetWindowRefocus.
+func (o RegionOutput) RefocusedOutput() (RegionOutput, bool) {
+	d := o.delivery
+	if d == nil || o.lane == nil || d.activeLane != o.lane || !d.hasFocus {
+		return RegionOutput{}, false
+	}
+	return d.activeFocus, true
 }
 
 func (s *RegionScanner) active() bool {
@@ -123,10 +243,28 @@ func (s *RegionScanner) BeginOutputs(ctx ContextFlag, plan *RegionPlan, limits R
 	return nil
 }
 
+// BeginOptionsOutputs starts a read-only sequence using explicit StreamOptions
+// with no RegionVisitor callback.
+func (s *RegionScanner) BeginOptionsOutputs(ctx ContextFlag, opts StreamOptions, limits RegionLimits, receiver RegionReceiver) error {
+	if s.program == nil || s.active() {
+		return errRegionState
+	}
+	if limits.MaxRegions < 0 || limits.MaxBytes < 0 || receiver == nil {
+		return errRegionConfig
+	}
+	if opts.EnableZeroSignalFast {
+		opts.ZeroSignalRejectFlags = s.program.mergeReject(opts.ZeroSignalRejectFlags, &s.rejectFlags)
+	}
+	s.startMessage(ctx, opts, limits, nil, nil)
+	s.enableReceiver(receiver)
+	return nil
+}
+
 func (s *RegionScanner) enableReceiver(receiver RegionReceiver) {
 	if s.outputs == nil {
 		s.outputs = new(regionDelivery)
 	}
+	s.outputs.program = s.program
 	s.outputs.receiver = receiver
 }
 
@@ -161,6 +299,10 @@ func (s *RegionScanner) OutputNext(field RegionIdentity, exclusive bool) error {
 }
 
 func (s *RegionScanner) deliver(slot, index int, data []byte, sc *Scratch) {
+	s.deliverWithSource(slot, index, data, sc, RegionSource{})
+}
+
+func (s *RegionScanner) deliverWithSource(slot, index int, data []byte, sc *Scratch, arenaSrc RegionSource) {
 	if d := s.outputs; d != nil && (d.listening() || d.commit != nil) {
 		b := d.slots[slot]
 		if b.commitOnly {
@@ -168,19 +310,28 @@ func (s *RegionScanner) deliver(slot, index int, data []byte, sc *Scratch) {
 			return
 		}
 		if b.active || d.all || s.visit == nil {
-			if a := s.program.octets; a != nil && (b.active || s.visit == nil) {
-				a.prepare(d, sc, data)
+			if !sc.Stats.FastScalarCertified {
+				if a := s.program.octets; a != nil && (b.active || s.visit == nil) {
+					a.prepare(d, sc, data)
+				}
 			}
-			out := RegionOutput{index: index, field: b.field, width: len(data), lane: sc, origin: IdentifyField(data)}
-			if s.shared.dirty {
+			out := RegionOutput{delivery: d, index: index, field: b.field, width: len(data), fieldRole: b.fieldRole, lane: sc, origin: IdentifyField(data)}
+			if arenaSrc.slot != 0 {
+				out.source = arenaSrc
+			} else if s.shared.dirty && sc.regionLaneIndex < 8 && s.shared.epochs[sc.regionLaneIndex] > 0 {
 				k := sc.regionLaneIndex
 				out.source = RegionSource{slot: k + 1, serial: s.shared.epochs[k]}
 			}
-			if d.edges.plan != nil {
-				out.edges = d.edgeFacts(out.source, data, sc)
-			}
-			if d.short.plan != nil {
-				out.short = d.short.bind(data, sc)
+			d.activeData = data
+			d.activeLane = sc
+			d.activeSource = out.source
+			d.activeEdges = nil
+			d.activeFocus = RegionOutput{}
+			d.hasFocus = false
+			d.edgesState = 0
+			d.shortState = 0
+			if !sc.Stats.FastScalarCertified && d.refocus != nil && len(data) > 0 && len(data) == sc.Stats.BytesTotal {
+				s.prepareRefocus(d, index, b.field, data, sc, out)
 			}
 			resolved := false
 			if d.resolve != nil {
@@ -188,10 +339,179 @@ func (s *RegionScanner) deliver(slot, index int, data []byte, sc *Scratch) {
 			} else {
 				d.receiver(out)
 			}
+			d.clearActive()
+			if d.focus != nil {
+				d.focus.releaseOwned()
+				d.focus.clearActive()
+				if d.focusLane != nil {
+					d.focusLane.actx.raw, d.focusLane.actx.trackBuf = nil, nil
+				}
+			}
 			if resolved || b.exclusive || s.visit == nil {
 				return
 			}
 		}
 	}
 	s.visit(index, data, sc)
+}
+
+func (s *RegionScanner) SetWindowRefocus(fn RegionWindowRefocus) {
+	if s == nil {
+		return
+	}
+	if s.outputs == nil {
+		s.outputs = new(regionDelivery)
+	}
+	s.outputs.program = s.program
+	s.outputs.refocus = fn
+}
+
+func (s *RegionScanner) prepareRefocus(d *regionDelivery, index int, field RegionIdentity, data []byte, sc *Scratch, out RegionOutput) {
+	relFrom, relTo, minWidth, tighten, opts, ok := d.refocus(out)
+	if !ok {
+		return
+	}
+	fLo, fHi := relFrom, relTo
+	if tighten {
+		if len(data) <= 360 && !(len(data) > 96 && hasIdenticalNonNewlineRunBytes(data, 48)) {
+			return
+		}
+		fLo, fHi = tightenWindowBoundsBytes(data, relFrom, relTo)
+	}
+	if fLo < 0 || fHi > len(data) || fHi-fLo < minWidth || fHi-fLo >= len(data) {
+		return
+	}
+	if d.focusLane == nil {
+		lane, err := d.program.newScratch(true)
+		if err != nil {
+			return
+		}
+		d.focusLane = lane
+	}
+	if d.focus == nil {
+		d.focus = &regionDelivery{program: d.program}
+	}
+	d.focus.releaseOwned()
+	d.focus.program = d.program
+	if opts.RoleLUT == nil {
+		opts.RoleLUT = s.opts.RoleLUT
+	}
+	if opts.NarrowingText == nil {
+		opts.NarrowingText = s.opts.NarrowingText
+	}
+	if opts.NarrowingMask == nil {
+		opts.NarrowingMask = s.opts.NarrowingMask
+	}
+	sub := data[fLo:fHi]
+	d.focusLane.fieldRole = sc.fieldRole
+	d.focusLane.roleSkipSubs = sc.roleSkipSubs
+	if _, err := d.program.scanStream(sub, 0, opts, d.focusLane, regionAuto); err != nil {
+		return
+	}
+	if a := d.program.octets; a != nil {
+		a.prepare(d.focus, d.focusLane, sub)
+	}
+	d.focus.activeData = sub
+	d.focus.activeLane = d.focusLane
+	d.activeFocus = RegionOutput{
+		delivery:  d.focus,
+		index:     index,
+		field:     field,
+		width:     len(sub),
+		fieldRole: out.fieldRole,
+		lane:      d.focusLane,
+		origin:    IdentifyField(sub),
+	}
+	d.hasFocus = true
+}
+
+func hasIdenticalNonNewlineRunBytes(raw []byte, minRun int) bool {
+	n := len(raw)
+	if n < minRun || minRun <= 1 {
+		return false
+	}
+	step := minRun >> 1
+	for pos := step; pos < n; pos += step {
+		b := raw[pos]
+		if b != raw[pos-1] || b == '\n' || b == '\r' {
+			continue
+		}
+		lo := pos - 1
+		for lo > 0 && raw[lo-1] == b {
+			lo--
+		}
+		hi := pos + 1
+		limit := lo + minRun
+		if limit > n {
+			return false
+		}
+		for hi < limit && raw[hi] == b {
+			hi++
+		}
+		if hi-lo >= minRun {
+			return true
+		}
+		if hi > pos {
+			pos = hi
+		}
+	}
+	return false
+}
+
+func tightenWindowBoundsBytes(raw []byte, relFrom, relTo int) (int, int) {
+	n := len(raw)
+	if relFrom < 0 {
+		relFrom = 0
+	}
+	if relTo > n {
+		relTo = n
+	}
+	if relFrom >= relTo {
+		return 0, n
+	}
+	anchor := func(pos int) bool {
+		switch raw[pos] {
+		case '\n', '\r', '<', ';', '$', '(', ')', '{', '}', '\'', '"':
+			return true
+		}
+		return false
+	}
+	padTrimmed := false
+	lo := relFrom
+	for steps := 0; steps < 96 && lo > 0; steps++ {
+		if anchor(lo-1) && lo-relFrom > 24 {
+			break
+		}
+		b := raw[lo-1]
+		if steps >= 12 && b != ' ' && b != '\t' && lo >= 8 &&
+			raw[lo-2] == b && raw[lo-3] == b && raw[lo-4] == b &&
+			raw[lo-5] == b && raw[lo-6] == b && raw[lo-7] == b && raw[lo-8] == b {
+			padTrimmed = true
+			break
+		}
+		lo--
+	}
+	hi := relTo
+	for steps := 0; steps < 96 && hi < n; steps++ {
+		if anchor(hi) && hi-relTo > 24 {
+			break
+		}
+		b := raw[hi]
+		if steps >= 12 && b != ' ' && b != '\t' && hi+8 <= n &&
+			raw[hi+1] == b && raw[hi+2] == b && raw[hi+3] == b &&
+			raw[hi+4] == b && raw[hi+5] == b && raw[hi+6] == b && raw[hi+7] == b {
+			padTrimmed = true
+			break
+		}
+		hi++
+	}
+	if !padTrimmed {
+		if n-hi <= 64 {
+			hi = n
+		}
+		if lo <= 64 {
+			lo = 0
+		}
+	}
+	return lo, hi
 }

@@ -92,6 +92,85 @@ static inline int sd_has_prefix_fold(const uint8_t *s, int32_t n, const char *p,
     return 1;
 }
 
+static inline int sd_is_safe_json_uni_cp(uint16_t cp) {
+    if (cp < 0x80U) {
+        uint8_t b = (uint8_t)cp;
+        return b >= 0x20U && b < 0x7fU && !sd_is_alpha(b) && !(b >= '0' && b <= '9') &&
+               b != '_' && b != '"' && b != '\'' && b != '`' && b != '\\';
+    }
+    if (cp < 0x00a0U || cp == 0x00adU || cp == 0x061cU || cp == 0x180eU ||
+        (cp >= 0x2000U && cp <= 0x200fU) || (cp >= 0x2028U && cp <= 0x206fU) || cp >= 0xd800U) {
+        return 0;
+    }
+    return 1;
+}
+
+uint16_t ragel_observe_escape_flags_at(const uint8_t *buf, int32_t i, int32_t n) {
+    uint8_t b = buf[i];
+    uint16_t flags = 0;
+    if (b == '%') {
+        if (i + 2 < n) {
+            int h1 = sd_unhex(buf[i + 1]);
+            int h2 = sd_unhex(buf[i + 2]);
+            if (h1 >= 0 && h2 >= 0) {
+                flags |= RAGEL_DEC_FLAG_PCT_HEX;
+                int is_angle_tag_ident = ((i > 0 && buf[i - 1] == '<') || (i >= 2 && buf[i - 2] == '<' && buf[i - 1] == '/')) &&
+                                         i + 3 < n && sd_is_alpha(buf[i + 1]) && sd_is_alpha(buf[i + 2]) && sd_is_alpha(buf[i + 3]);
+                if (!is_angle_tag_ident && (buf[i + 1] != '2' || buf[i + 2] != '5')) {
+                    flags |= RAGEL_DEC_FLAG_PCT_NON25;
+                }
+                uint8_t dec = (uint8_t)((h1 << 4) | h2);
+                if (sd_is_alpha(dec) || (dec >= '0' && dec <= '9')) {
+                    flags |= RAGEL_DEC_FLAG_PCT_ALNUM;
+                }
+                if (buf[i + 1] == '2' && buf[i + 2] == '5' && i + 4 < n) {
+                    int h3 = sd_unhex(buf[i + 3]);
+                    int h4 = sd_unhex(buf[i + 4]);
+                    if (h3 >= 0 && h4 >= 0) {
+                        uint8_t d2 = (uint8_t)((h3 << 4) | h4);
+                        if (d2 != ' ' && d2 != '$' && d2 != '%') {
+                            flags |= RAGEL_DEC_FLAG_DOUBLE_PCT_DELIM;
+                        }
+                    }
+                }
+            } else if ((buf[i + 1] == 'u' || buf[i + 1] == 'U') && i + 5 < n) {
+                if (sd_is_hex(buf[i + 2]) && sd_is_hex(buf[i + 3]) && sd_is_hex(buf[i + 4]) && sd_is_hex(buf[i + 5])) {
+                    flags |= RAGEL_DEC_FLAG_PCT_U;
+                }
+            }
+        }
+    } else if (b == '\\') {
+        if (i + 5 < n && (buf[i + 1] == 'u' || buf[i + 1] == 'U')) {
+            int u0 = sd_unhex(buf[i + 2]);
+            int u1 = sd_unhex(buf[i + 3]);
+            int u2 = sd_unhex(buf[i + 4]);
+            int u3 = sd_unhex(buf[i + 5]);
+            if (u0 < 0 || u1 < 0 || u2 < 0 || u3 < 0) {
+                flags |= RAGEL_DEC_FLAG_UNSAFE_UNI_ESC;
+            } else {
+                uint16_t cp = (uint16_t)((u0 << 12) | (u1 << 8) | (u2 << 4) | u3);
+                if (!sd_is_safe_json_uni_cp(cp)) {
+                    flags |= RAGEL_DEC_FLAG_UNSAFE_UNI_ESC;
+                }
+            }
+        }
+    }
+    return flags;
+}
+
+uint16_t ragel_scan_decode_flags_range(const uint8_t *buf, int32_t start, int32_t n) {
+    if (buf == NULL || start >= n) return 0;
+    if (start < 0) start = 0;
+    uint16_t flags = 0;
+    for (int32_t i = start; i < n; i++) {
+        uint8_t b = buf[i];
+        if (b == '%' || b == '\\') {
+            flags |= ragel_observe_escape_flags_at(buf, i, n);
+        }
+    }
+    return flags;
+}
+
 static void sd_compute_short_strip_flags(
     const uint8_t *src, int32_t n,
     uint8_t *json_split, uint8_t *dbl_bs, uint8_t *empty_q, uint8_t *esc_el
@@ -1053,11 +1132,18 @@ static inline void sd_commit_non_ws(ragel_c_sd_state *sd, int32_t idx, int32_t w
 static inline void sd_accum_decoded_state(ragel_c_sd_state *sd, uint8_t b, int32_t idx) {
     sd->norm_byte_mask[b >> 6] |= 1ULL << (b & 63);
     if (sd_is_trim_ws(b)) {
+        int32_t run = ++sd->nt_ws_run;
+        if (run > sd->nt_max_ws_run) sd->nt_max_ws_run = run;
+        if (b == '\n') sd->nt_line_state = 0;
+        else if ((b == ' ' || b == '\t') && sd->nt_line_state == 0) sd->nt_line_state = 1;
         if (sd->nt_first_non_ws >= 0) {
             if (b == ' ') sd->nt_blanks_seen++;
             else if (b == '\n') sd->nt_nl_seen++;
         }
     } else {
+        sd->nt_ws_run = 0;
+        if (sd->nt_line_state == 1) sd->nt_indented_lines++;
+        sd->nt_line_state = 2;
         sd_commit_non_ws(sd, idx, 1, b, b);
     }
     if (b >= 0x80 || sd->dec_utf8_state != 0) {
@@ -1355,6 +1441,9 @@ static inline void sd_commit_utf8_pair(ragel_c_sd_state *sd, int32_t idx, uint8_
     }
     sd->norm_byte_mask[3] |= UINT64_C(1) << (v & 63);
     sd->norm_byte_mask[2] |= UINT64_C(1) << (x & 63);
+    sd->nt_ws_run = 0;
+    if (sd->nt_line_state == 1) sd->nt_indented_lines++;
+    sd->nt_line_state = 2;
     sd_commit_non_ws(sd, idx, 2, v, x);
 }
 
@@ -1362,6 +1451,9 @@ static inline void sd_commit_utf8_triple(ragel_c_sd_state *sd, int32_t idx, uint
     uint32_t r = ((v & 15u) << 12) | ((x & 63u) << 6) | (y & 63u);
     sd->dec_rune = r;
     sd->norm_letter_bytes += 3 * ((sd_letters[r >> 6] >> (r & 63)) & 1);
+    sd->nt_ws_run = 0;
+    if (sd->nt_line_state == 1) sd->nt_indented_lines++;
+    sd->nt_line_state = 2;
     sd_commit_non_ws(sd, idx, 3, v, y);
     sd->norm_byte_mask[3] |= UINT64_C(1) << (v & 63);
     sd->norm_byte_mask[2] |= (UINT64_C(1) << (x & 63)) | (UINT64_C(1) << (y & 63));
@@ -1385,6 +1477,16 @@ static inline RAGEL_FORCEINLINE void sd_copy_ascii(sd_ascii_run *r, const uint8_
         r->hi |= sd_presence[c][1];
         r->counts0 += sd_counts[c][0];
         r->counts1 += sd_counts[c][1];
+        if (RAGEL_SD_UNLIKELY(sd_is_trim_ws((uint8_t)c))) {
+            int32_t run = ++sd->nt_ws_run;
+            if (run > sd->nt_max_ws_run) sd->nt_max_ws_run = run;
+            if (c == '\n') sd->nt_line_state = 0;
+            else if ((c == ' ' || c == '\t') && sd->nt_line_state == 0) sd->nt_line_state = 1;
+        } else {
+            sd->nt_ws_run = 0;
+            if (sd->nt_line_state == 1) sd->nt_indented_lines++;
+            sd->nt_line_state = 2;
+        }
     }
 }
 
@@ -1900,6 +2002,16 @@ static void sd_lazy_init_pipeline(ragel_c_sd_state *sd) {
     sd->nt_blanks_committed = 0;
     sd->nt_nl_seen = 0;
     sd->nt_nl_committed = 0;
+    sd->nt_ws_run = 0;
+    sd->nt_max_ws_run = 0;
+    sd->nt_indented_lines = 0;
+    sd->nt_line_state = 0;
+    sd->q1_byte_mask[0] = 0;
+    sd->q1_byte_mask[1] = 0;
+    sd->q1_byte_mask[2] = 0;
+    sd->q1_byte_mask[3] = 0;
+    sd->q1_len = 0;
+    sd->q1_nul_count = 0;
     sd->q1_head = 0;
     sd->q1_tail = 0;
     sd->q2_head = 0;
@@ -2012,6 +2124,11 @@ static RAGEL_SD_NOINLINE void sd_seed_prefix(
     bits |= bits >> 16;
     sd->q1_may_decode |= (uint8_t)(bits | (bits >> 8));
     sd->s0_tag_age = age;
+    for (int32_t k = 0; k < n; k++) {
+        uint8_t c = q.q1_data[sd->q1_tail + k];
+        sd->q1_byte_mask[c >> 6] |= UINT64_C(1) << (c & 63);
+    }
+    sd->q1_len += n;
     sd->q1_tail += n;
 }
 #endif
@@ -2028,6 +2145,9 @@ RAGEL_SD_NOINLINE void ragel_sd_step_raw_byte(
     if (i >= sd->dec_limit) return;
     uint8_t b = raw[i];
     if (!sd->forked) {
+        if (b == '%' || b == '\\') {
+            sd->raw_decode_flags |= ragel_observe_escape_flags_at(raw, i, sd->raw_total);
+        }
         if (ragel_sd_lead[b] == RAGEL_SD_FORK &&
             ((sd->json_string && b == '\\' && i + 1 < sd->dec_limit &&
               (raw[i + 1] == '"' || raw[i + 1] == '/')) ||
@@ -2077,6 +2197,8 @@ RAGEL_SD_NOINLINE void ragel_sd_step_raw_byte(
                 }
                 sd_q_push(sd->stage_cap, q.q1_data, q.q1_rf, q.q1_rt, &sd->q1_head, &sd->q1_tail, &sd->q1_history, out_b, k, k + 1);
                 sd->q1_may_decode |= ragel_sd_lead[out_b];
+                sd->q1_byte_mask[out_b >> 6] |= UINT64_C(1) << (out_b & 63);
+                sd->q1_len++;
                 sd->s0_tag_age = sd_update_tag_age(sd->s0_tag_age, out_b);
                 ++k;
             }
@@ -2097,7 +2219,11 @@ RAGEL_SD_NOINLINE void ragel_sd_step_raw_byte(
             }
             return;
         }
+        if (b == '%' || b == '\\') {
+            sd->raw_decode_flags |= ragel_observe_escape_flags_at(raw, i, sd->raw_total);
+        }
         sd_counters cnt = sd_load_counters(sd);
+        int32_t pre_nul = cnt.null_bytes;
         int32_t trail_len;
         uint8_t scratch[SD_TRAIL];
         const uint8_t *trail = sd_queue_trail(q.q1_data, sd->q1_tail, &sd->q1_history, scratch, &trail_len);
@@ -2111,10 +2237,18 @@ RAGEL_SD_NOINLINE void ragel_sd_step_raw_byte(
             sd->s0_in_css_hex, sd->s0_tag_age, &cnt
         );
         sd_store_counters(sd, &cnt);
+        if (cnt.null_bytes > pre_nul) sd->q1_nul_count += cnt.null_bytes - pre_nul;
         sd->url_has_upper |= res.orig_upper;
         sd->s0_non_url |= res.non_url;
         if (res.consumed <= 0) res.consumed = 1;
         if (i + res.consumed > sd->dec_limit) res.consumed = sd->dec_limit - i;
+        if (res.consumed > 1 && !(b == '%' && res.consumed == 3)) {
+            for (int32_t k = i + 1; k < i + res.consumed; k++) {
+                if (raw[k] == '%' || raw[k] == '\\') {
+                    sd->raw_decode_flags |= ragel_observe_escape_flags_at(raw, k, sd->raw_total);
+                }
+            }
+        }
         sd->s0_in_css_hex = res.in_css_hex;
         if (b == '+' && sd->s0_convert_query_plus) sd->used_query_plus = 1;
         if (res.changed) {
@@ -2132,6 +2266,8 @@ RAGEL_SD_NOINLINE void ragel_sd_step_raw_byte(
             }
             sd_q_push(sd->stage_cap, q.q1_data, q.q1_rf, q.q1_rt, &sd->q1_head, &sd->q1_tail, &sd->q1_history, out_b, rf, rt);
             sd->q1_may_decode |= ragel_sd_lead[out_b];
+            sd->q1_byte_mask[out_b >> 6] |= UINT64_C(1) << (out_b & 63);
+            sd->q1_len++;
         }
         sd->s0_next_idx = i + res.consumed;
         int32_t drain_thr = sd->q1_drain_at;
@@ -2179,6 +2315,7 @@ void ragel_sd_finish(
         sd->norm_out = 0;
         sd->nested_layers = 0;
         sd->norm_valid_utf8 = 1;
+        sd->norm_decode_flags = 0;
         return;
     }
     sd_drain_q1(sd, 1, norm_buf, norm_raw_from, norm_raw_to);
@@ -2190,6 +2327,12 @@ void ragel_sd_finish(
         st->dec_sketch_cursor = sd->norm_out;
     }
     sd->has_decoded = 1;
+    if ((sd->norm_byte_mask[0] & (UINT64_C(1) << '%')) != 0 ||
+        (sd->norm_byte_mask[1] & (UINT64_C(1) << ('\\' - 64))) != 0) {
+        sd->norm_decode_flags = ragel_scan_decode_flags_range(norm_buf, 0, sd->norm_out);
+    } else {
+        sd->norm_decode_flags = 0;
+    }
     sd->norm_valid_utf8 = (sd->dec_utf8_state == 0) ? 1 : 0;
     int32_t layers = 1;
     if (sd->q2_changed) layers = 2;
@@ -2203,4 +2346,594 @@ void ragel_sd_finish(
                             (sd->dec_limit - sd->norm_out) == 2 * (sd->url_enc_bytes / 3) &&
                             (sd->norm_byte_mask[0] & (UINT64_C(1) << '%')) == 0) ? 1 : 0;
     sd->url_has_upper &= sd->single_layer_url;
+}
+
+static const uint8_t narrow_plain_lut[256] = {
+    ['\t'] = 1, ['\n'] = 1, ['\r'] = 1,
+    [' '] = 1, ['!'] = 1, ['"'] = 1, ['#'] = 1, ['$'] = 1,
+    ['\''] = 1, ['('] = 1, [')'] = 1, ['*'] = 1, ['+'] = 1, [','] = 1, ['-'] = 1, ['.'] = 1, ['/'] = 1,
+    ['0'] = 1, ['1'] = 1, ['2'] = 1, ['3'] = 1, ['4'] = 1, ['5'] = 1, ['6'] = 1, ['7'] = 1, ['8'] = 1, ['9'] = 1,
+    [':'] = 1, [';'] = 1, ['<'] = 1, ['='] = 1, ['>'] = 1, ['?'] = 1, ['@'] = 1,
+    ['A'] = 1, ['B'] = 1, ['C'] = 1, ['D'] = 1, ['E'] = 1, ['F'] = 1, ['G'] = 1, ['H'] = 1, ['I'] = 1, ['J'] = 1,
+    ['K'] = 1, ['L'] = 1, ['M'] = 1, ['N'] = 1, ['O'] = 1, ['P'] = 1, ['Q'] = 1, ['R'] = 1, ['S'] = 1, ['T'] = 1,
+    ['U'] = 1, ['V'] = 1, ['W'] = 1, ['X'] = 1, ['Y'] = 1, ['Z'] = 1,
+    ['['] = 1, [']'] = 1, ['^'] = 1, ['_'] = 1, ['`'] = 1,
+    ['a'] = 1, ['b'] = 1, ['c'] = 1, ['d'] = 1, ['e'] = 1, ['f'] = 1, ['g'] = 1, ['h'] = 1, ['i'] = 1, ['j'] = 1,
+    ['k'] = 1, ['l'] = 1, ['m'] = 1, ['n'] = 1, ['o'] = 1, ['p'] = 1, ['q'] = 1, ['r'] = 1, ['s'] = 1, ['t'] = 1,
+    ['u'] = 1, ['v'] = 1, ['w'] = 1, ['x'] = 1, ['y'] = 1, ['z'] = 1,
+    ['{'] = 1, ['|'] = 1, ['}'] = 1, ['~'] = 1,
+};
+
+static inline int narrow_is_printable(uint8_t b) {
+    return (b >= 0x20 && b <= 0x7e) || b == '\t' || b == '\n' || b == '\r';
+}
+
+static inline int narrow_is_word_dot_slash(uint8_t b) {
+    return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') ||
+           b == '.' || b == '/' || b == '_' || b == '-';
+}
+
+static inline int narrow_is_op_or_syntax(uint8_t b) {
+    switch (b) {
+        case '\'': case '"': case '`': case '<': case '>': case '$': case '@':
+        case '{': case '}': case '(': case ')': case '[': case ']': case ';':
+        case '|': case '&': case '=': case '/': case '\\': case '.': case '%':
+        case ':': case '\r': case '\n': case '!': case '-': case '*': case '+':
+            return 1;
+        default:
+            return 0;
+    }
+}
+
+static inline int narrow_hex_nib(uint8_t b) {
+    if (b >= '0' && b <= '9') return b - '0';
+    if (b >= 'a' && b <= 'f') return b - 'a' + 10;
+    if (b >= 'A' && b <= 'F') return b - 'A' + 10;
+    return -1;
+}
+
+static inline int narrow_parse_hex16(const uint8_t *s, uint16_t *out) {
+    uint16_t v = 0;
+    for (int i = 0; i < 4; i++) {
+        int h = narrow_hex_nib(s[i]);
+        if (h < 0) return 0;
+        v = (uint16_t)((v << 4) | (uint16_t)h);
+    }
+    *out = v;
+    return 1;
+}
+
+static inline int narrow_parse_entity(const uint8_t *s, int32_t rem, uint32_t *out_r, int32_t *out_adv) {
+    int32_t lim = rem < 12 ? rem : 12;
+    int32_t semi = -1;
+    for (int32_t k = 2; k < lim; k++) {
+        if (s[k] == ';') {
+            semi = k - 2;
+            break;
+        }
+    }
+    if (semi <= 0) return 0;
+    const uint8_t *body = s + 2;
+    uint32_t val = 0;
+    if (body[0] == 'x' || body[0] == 'X') {
+        if (semi < 2 || semi > 7) return 0;
+        for (int32_t k = 1; k < semi; k++) {
+            int h = narrow_hex_nib(body[k]);
+            if (h < 0) return 0;
+            val = (val << 4) | (uint32_t)h;
+        }
+    } else {
+        if (semi > 7) return 0;
+        for (int32_t k = 0; k < semi; k++) {
+            if (body[k] < '0' || body[k] > '9') return 0;
+            val = val * 10U + (uint32_t)(body[k] - '0');
+        }
+    }
+    if (val == 0 || val > 0x10ffffU || (val >= 0xd800U && val <= 0xdfffU)) return 0;
+    *out_r = val;
+    *out_adv = 2 + semi + 1;
+    return 1;
+}
+
+typedef struct {
+    uint8_t  w[RAGEL_NARROW_WIN_CAP];
+    uint8_t  hi[RAGEL_NARROW_WIN_CAP];
+    uint64_t cast_mask[2];
+    int32_t  n;
+    int32_t  ghost_count;
+    int32_t  op_ghost;
+    int32_t  nul_ghost;
+    int32_t  crlf_ghost;
+    int32_t  raw_start;
+    int32_t  raw_end;
+} narrow_win_cur;
+
+static inline void narrow_cur_reset(narrow_win_cur *c) {
+    c->cast_mask[0] = 0;
+    c->cast_mask[1] = 0;
+    c->n = 0;
+    c->ghost_count = 0;
+    c->op_ghost = 0;
+    c->nul_ghost = 0;
+    c->crlf_ghost = 0;
+    c->raw_start = -1;
+    c->raw_end = -1;
+}
+
+static inline void narrow_cur_push(narrow_win_cur *c, uint8_t b, uint8_t hi, int is_ghost, int32_t start_off, int32_t end_off) {
+    if (c->n >= RAGEL_NARROW_WIN_CAP) return;
+    if (c->raw_start < 0) c->raw_start = start_off;
+    c->raw_end = end_off;
+    int32_t idx = c->n;
+    c->w[idx] = b;
+    if (is_ghost) {
+        c->hi[idx] = hi ? hi : 1;
+        c->ghost_count++;
+        if (b == 0) {
+            c->nul_ghost++;
+        } else {
+            if (b == '\r' || b == '\n') c->crlf_ghost++;
+            if (narrow_is_op_or_syntax(b)) c->op_ghost++;
+        }
+    } else {
+        c->hi[idx] = 0;
+    }
+    c->cast_mask[(b & 0x7f) >> 6] |= UINT64_C(1) << (b & 63);
+    c->n++;
+}
+
+static inline void narrow_ensure_win(narrow_win_cur *c, const uint8_t *raw, int32_t *pend_s, int32_t *pend_e) {
+    if (*pend_s >= 0) {
+        if (c->raw_start < 0) c->raw_start = *pend_s;
+        int32_t sl = *pend_e - *pend_s;
+        int32_t avail = RAGEL_NARROW_WIN_CAP - c->n;
+        if (avail > 0) {
+            int32_t k = sl < avail ? sl : avail;
+            memcpy(c->w + c->n, raw + *pend_s, (size_t)k);
+            memset(c->hi + c->n, 0, (size_t)k);
+            for (int32_t j = 0; j < k; j++) {
+                uint8_t b = raw[*pend_s + j];
+                c->cast_mask[(b & 0x7f) >> 6] |= UINT64_C(1) << (b & 63);
+            }
+            c->n += k;
+            c->raw_end = *pend_s + k;
+        }
+        *pend_s = -1;
+        *pend_e = -1;
+    }
+}
+
+static inline void narrow_cur_len_last(const narrow_win_cur *c, const uint8_t *raw, int32_t pend_s, int32_t pend_e, int32_t *out_n, uint8_t *out_b) {
+    if (pend_s >= 0) {
+        int32_t tot = c->n + (pend_e - pend_s);
+        if (tot > RAGEL_NARROW_WIN_CAP) tot = RAGEL_NARROW_WIN_CAP;
+        if (tot > c->n) {
+            *out_n = tot;
+            *out_b = raw[pend_s + (tot - c->n) - 1];
+            return;
+        }
+    }
+    if (c->n > 0) {
+        *out_n = c->n;
+        *out_b = c->w[c->n - 1];
+        return;
+    }
+    *out_n = 0;
+    *out_b = 0;
+}
+
+static inline int narrow_can_push_rune(uint32_t r, int32_t cur_n, uint8_t prev_b) {
+    if (r <= 0xffffU) {
+        uint8_t low = (uint8_t)(r & 0xffU);
+        if (narrow_is_printable(low)) return 1;
+        return low == 0 && cur_n >= 3 && narrow_is_word_dot_slash(prev_b);
+    }
+    uint32_t u = r - 0x10000U;
+    uint16_t hi = (uint16_t)(0xd800U + (u >> 10));
+    uint16_t lo = (uint16_t)(0xdc00U + (u & 0x3ffU));
+    return narrow_is_printable((uint8_t)(hi & 0xffU)) && narrow_is_printable((uint8_t)(lo & 0xffU));
+}
+
+static inline void narrow_push_rune(narrow_win_cur *c, uint32_t r, int32_t start_off, int32_t end_off) {
+    if (r <= 0xffffU) {
+        uint8_t low = (uint8_t)(r & 0xffU);
+        uint8_t hi = (uint8_t)(r >> 8);
+        if (narrow_is_printable(low)) {
+            narrow_cur_push(c, low, hi, 1, start_off, end_off);
+            return;
+        }
+        if (low == 0 && c->n >= 3 && narrow_is_word_dot_slash(c->w[c->n - 1])) {
+            narrow_cur_push(c, 0, hi, 1, start_off, end_off);
+        }
+        return;
+    }
+    uint32_t u = r - 0x10000U;
+    uint16_t hi = (uint16_t)(0xd800U + (u >> 10));
+    uint16_t lo = (uint16_t)(0xdc00U + (u & 0x3ffU));
+    uint8_t low1 = (uint8_t)(hi & 0xffU), low2 = (uint8_t)(lo & 0xffU);
+    if (!narrow_is_printable(low1) || !narrow_is_printable(low2)) return;
+    narrow_cur_push(c, low1, (uint8_t)(hi >> 8), 1, start_off, end_off);
+    narrow_cur_push(c, low2, (uint8_t)(lo >> 8), 1, start_off, end_off);
+}
+
+static inline void narrow_flush_cur(narrow_win_cur *c, ragel_c_narrow_state *nw, int32_t *pend_s, int32_t *pend_e) {
+    static const uint64_t SYN_M0 =
+        (UINT64_C(1) << '\t') | (UINT64_C(1) << '\n') | (UINT64_C(1) << '\r') | (UINT64_C(1) << ' ') |
+        (UINT64_C(1) << '!') | (UINT64_C(1) << '"') | (UINT64_C(1) << '#') | (UINT64_C(1) << '$') |
+        (UINT64_C(1) << '%') | (UINT64_C(1) << '&') | (UINT64_C(1) << '\'') | (UINT64_C(1) << '(') |
+        (UINT64_C(1) << ')') | (UINT64_C(1) << '*') | (UINT64_C(1) << '+') | (UINT64_C(1) << ',') |
+        (UINT64_C(1) << '-') | (UINT64_C(1) << '.') | (UINT64_C(1) << '/') | (UINT64_C(1) << ':') |
+        (UINT64_C(1) << ';') | (UINT64_C(1) << '<') | (UINT64_C(1) << '=') | (UINT64_C(1) << '>') |
+        (UINT64_C(1) << '?');
+    static const uint64_t SYN_M1 =
+        (UINT64_C(1) << ('@' - 64)) | (UINT64_C(1) << ('[' - 64)) | (UINT64_C(1) << ('\\' - 64)) |
+        (UINT64_C(1) << (']' - 64)) | (UINT64_C(1) << ('_' - 64)) | (UINT64_C(1) << ('`' - 64)) |
+        (UINT64_C(1) << ('{' - 64)) | (UINT64_C(1) << ('|' - 64)) | (UINT64_C(1) << ('}' - 64)) |
+        (UINT64_C(1) << ('~' - 64));
+    *pend_s = -1;
+    *pend_e = -1;
+    if (c->ghost_count > 0 && c->n >= 4 &&
+        (c->op_ghost > 0 || c->nul_ghost > 0 ||
+         (c->cast_mask[0] & SYN_M0) != 0 || (c->cast_mask[1] & SYN_M1) != 0)) {
+        if (nw->count == 0) nw->first_off = c->raw_start;
+        nw->last_off = c->raw_end;
+        nw->count += c->ghost_count;
+        nw->nul_count += c->nul_ghost;
+        nw->crlf_count += c->crlf_ghost;
+        nw->op_count += c->op_ghost;
+        for (int32_t j = 0; j < c->n; j++) {
+            uint8_t b = c->w[j];
+            nw->win_mask[b >> 6] |= UINT64_C(1) << (b & 63);
+        }
+        int32_t sep = nw->win_len > 0 ? 1 : 0;
+        if (nw->win_len + sep + c->n <= RAGEL_NARROW_WIN_CAP) {
+            if (sep) {
+                nw->win_buf[nw->win_len] = 0x7f;
+                nw->hi_buf[nw->win_len] = 0;
+                nw->win_len++;
+            }
+            memcpy(nw->win_buf + nw->win_len, c->w, (size_t)c->n);
+            memcpy(nw->hi_buf + nw->win_len, c->hi, (size_t)c->n);
+            nw->win_len += c->n;
+        }
+    }
+    narrow_cur_reset(c);
+}
+
+static inline int narrow_push_utf16(narrow_win_cur *c, const uint8_t *raw, uint16_t u, int32_t start_off, int32_t end_off, int32_t *pend_s, int32_t *pend_e) {
+    uint8_t low = (uint8_t)(u & 0xffU);
+    uint8_t hi = (uint8_t)(u >> 8);
+    int is_ghost = u >= 0x0100U;
+    if (narrow_is_printable(low)) {
+        narrow_ensure_win(c, raw, pend_s, pend_e);
+        narrow_cur_push(c, low, hi, is_ghost, start_off, end_off);
+        return 1;
+    }
+    int32_t cur_n = 0;
+    uint8_t prev_b = 0;
+    narrow_cur_len_last(c, raw, *pend_s, *pend_e, &cur_n, &prev_b);
+    if (is_ghost && low == 0 && cur_n >= 3 && narrow_is_word_dot_slash(prev_b)) {
+        narrow_ensure_win(c, raw, pend_s, pend_e);
+        narrow_cur_push(c, 0, hi, 1, start_off, end_off);
+        return 1;
+    }
+    return 0;
+}
+
+void ragel_c_collect_narrowing(const uint8_t *raw, int32_t n, ragel_c_narrow_state *nw) {
+    nw->count = 0;
+    nw->nul_count = 0;
+    nw->crlf_count = 0;
+    nw->op_count = 0;
+    nw->first_off = 0;
+    nw->last_off = 0;
+    nw->win_len = 0;
+    nw->done = 1;
+    nw->win_mask[0] = 0;
+    nw->win_mask[1] = 0;
+    nw->win_mask[2] = 0;
+    nw->win_mask[3] = 0;
+    if (n < 4 || n > 65536 || raw == NULL) return;
+
+    narrow_win_cur cur;
+    narrow_cur_reset(&cur);
+    int32_t pend_s = -1, pend_e = -1;
+
+    int32_t i = 0;
+    while (i < n) {
+        int32_t step_start = i;
+        uint8_t c = raw[i];
+        if (narrow_plain_lut[c]) {
+            i++;
+            while (i + 8 <= n &&
+                   (narrow_plain_lut[raw[i]] & narrow_plain_lut[raw[i + 1]] & narrow_plain_lut[raw[i + 2]] & narrow_plain_lut[raw[i + 3]] &
+                    narrow_plain_lut[raw[i + 4]] & narrow_plain_lut[raw[i + 5]] & narrow_plain_lut[raw[i + 6]] & narrow_plain_lut[raw[i + 7]]) != 0) {
+                i += 8;
+            }
+            while (i < n && narrow_plain_lut[raw[i]]) i++;
+            if (cur.ghost_count == 0 && cur.n == 0) {
+                if (pend_s < 0) pend_s = step_start;
+                pend_e = i;
+            } else {
+                pend_s = step_start;
+                pend_e = i;
+                narrow_ensure_win(&cur, raw, &pend_s, &pend_e);
+            }
+            continue;
+        }
+
+        // 1. \uXXXX / \UXXXX
+        if (c == '\\' && i + 5 < n && (raw[i + 1] == 'u' || raw[i + 1] == 'U')) {
+            uint16_t u1 = 0;
+            if (narrow_parse_hex16(raw + i + 2, &u1)) {
+                int32_t next = i + 6;
+                if (u1 >= 0xd800U && u1 <= 0xdfffU && next + 6 <= n && raw[next] == '\\' && (raw[next + 1] == 'u' || raw[next + 1] == 'U')) {
+                    uint16_t u2 = 0;
+                    if (narrow_parse_hex16(raw + next + 2, &u2)) {
+                        uint8_t low1 = (uint8_t)(u1 & 0xffU), low2 = (uint8_t)(u2 & 0xffU);
+                        if (narrow_is_printable(low1) && narrow_is_printable(low2)) {
+                            narrow_ensure_win(&cur, raw, &pend_s, &pend_e);
+                            narrow_cur_push(&cur, low1, (uint8_t)(u1 >> 8), u1 >= 0x0100U, step_start, next);
+                            narrow_cur_push(&cur, low2, (uint8_t)(u2 >> 8), u2 >= 0x0100U, next, next + 6);
+                        } else {
+                            narrow_flush_cur(&cur, nw, &pend_s, &pend_e);
+                        }
+                        i = next + 6;
+                        continue;
+                    }
+                }
+                if (!narrow_push_utf16(&cur, raw, u1, step_start, next, &pend_s, &pend_e)) {
+                    narrow_flush_cur(&cur, nw, &pend_s, &pend_e);
+                }
+                i = next;
+                continue;
+            }
+        }
+
+        // 1b. %uXXXX / %25uXXXX
+        if (c == '%' && i + 5 < n && (raw[i + 1] == 'u' || raw[i + 1] == 'U')) {
+            uint16_t u1 = 0;
+            if (narrow_parse_hex16(raw + i + 2, &u1)) {
+                if (!narrow_push_utf16(&cur, raw, u1, step_start, i + 6, &pend_s, &pend_e)) {
+                    narrow_flush_cur(&cur, nw, &pend_s, &pend_e);
+                }
+                i += 6;
+                continue;
+            }
+        }
+        if (c == '%' && i + 7 < n && raw[i + 1] == '2' && raw[i + 2] == '5' && (raw[i + 3] == 'u' || raw[i + 3] == 'U')) {
+            uint16_t u1 = 0;
+            if (narrow_parse_hex16(raw + i + 4, &u1)) {
+                if (!narrow_push_utf16(&cur, raw, u1, step_start, i + 8, &pend_s, &pend_e)) {
+                    narrow_flush_cur(&cur, nw, &pend_s, &pend_e);
+                }
+                i += 8;
+                continue;
+            }
+        }
+
+        // 1c. &#...;
+        if (c == '&' && i + 4 < n && raw[i + 1] == '#') {
+            uint32_t r = 0;
+            int32_t adv = 0;
+            if (narrow_parse_entity(raw + i, n - i, &r, &adv)) {
+                if (r < 0x80U) {
+                    if (narrow_is_printable((uint8_t)r)) {
+                        narrow_ensure_win(&cur, raw, &pend_s, &pend_e);
+                        narrow_cur_push(&cur, (uint8_t)r, 0, 0, step_start, i + adv);
+                    }
+                    i += adv;
+                    continue;
+                } else if (r >= 0x0100U) {
+                    int32_t cur_n = 0;
+                    uint8_t prev_b = 0;
+                    narrow_cur_len_last(&cur, raw, pend_s, pend_e, &cur_n, &prev_b);
+                    if (narrow_can_push_rune(r, cur_n, prev_b)) {
+                        narrow_ensure_win(&cur, raw, &pend_s, &pend_e);
+                        narrow_push_rune(&cur, r, step_start, i + adv);
+                    } else {
+                        narrow_flush_cur(&cur, nw, &pend_s, &pend_e);
+                    }
+                    i += adv;
+                    continue;
+                }
+            }
+        }
+
+        // 2. %XX or %25XX
+        if (c == '%' && i + 2 < n) {
+            int32_t pct_step = 3;
+            int32_t h_off = i + 1;
+            if (raw[i + 1] == '2' && raw[i + 2] == '5' && i + 4 < n &&
+                narrow_hex_nib(raw[i + 3]) >= 0 && narrow_hex_nib(raw[i + 4]) >= 0) {
+                pct_step = 5;
+                h_off = i + 3;
+            }
+            int h1 = narrow_hex_nib(raw[h_off]);
+            int l1 = narrow_hex_nib(raw[h_off + 1]);
+            if (h1 >= 0 && l1 >= 0) {
+                uint8_t b0 = (uint8_t)((h1 << 4) | l1);
+                if (b0 < 0x80U) {
+                    if (narrow_is_printable(b0)) {
+                        narrow_ensure_win(&cur, raw, &pend_s, &pend_e);
+                        narrow_cur_push(&cur, b0, 0, 0, step_start, i + pct_step);
+                    } else {
+                        narrow_flush_cur(&cur, nw, &pend_s, &pend_e);
+                    }
+                    i += pct_step;
+                    continue;
+                }
+                int need = 0;
+                if (b0 >= 0xc4U && b0 <= 0xdfU) need = 2;
+                else if (b0 >= 0xe0U && b0 <= 0xefU) need = 3;
+                else if (b0 >= 0xf0U && b0 <= 0xf4U) need = 4;
+                if (need > 0) {
+                    uint8_t u8[4];
+                    u8[0] = b0;
+                    int u_len = 1;
+                    int32_t cp = i + pct_step;
+                    while (u_len < need && cp + pct_step - 1 < n && raw[cp] == '%') {
+                        int32_t sh = cp + 1;
+                        if (pct_step == 5) {
+                            if (!(raw[cp + 1] == '2' && raw[cp + 2] == '5')) break;
+                            sh = cp + 3;
+                        }
+                        int h2 = narrow_hex_nib(raw[sh]), l2 = narrow_hex_nib(raw[sh + 1]);
+                        if (h2 < 0 || l2 < 0) break;
+                        uint8_t bx = (uint8_t)((h2 << 4) | l2);
+                        if (bx < 0x80U || bx >= 0xc0U) break;
+                        u8[u_len++] = bx;
+                        cp += pct_step;
+                    }
+                    if (u_len == need) {
+                        if (need == 2) {
+                            uint8_t low = (uint8_t)(((b0 & 3U) << 6) | (u8[1] & 0x3fU));
+                            uint8_t hi_b = (uint8_t)((b0 & 0x1cU) >> 2);
+                            if (narrow_is_printable(low)) {
+                                narrow_ensure_win(&cur, raw, &pend_s, &pend_e);
+                                narrow_cur_push(&cur, low, hi_b, 1, step_start, cp);
+                            } else if (low == 0) {
+                                int32_t cur_n = 0; uint8_t prev_b = 0;
+                                narrow_cur_len_last(&cur, raw, pend_s, pend_e, &cur_n, &prev_b);
+                                if (cur_n >= 3 && narrow_is_word_dot_slash(prev_b)) {
+                                    narrow_ensure_win(&cur, raw, &pend_s, &pend_e);
+                                    narrow_cur_push(&cur, 0, hi_b, 1, step_start, cp);
+                                } else {
+                                    narrow_flush_cur(&cur, nw, &pend_s, &pend_e);
+                                }
+                            } else {
+                                narrow_flush_cur(&cur, nw, &pend_s, &pend_e);
+                            }
+                            i = cp;
+                            continue;
+                        } else if (need == 3 && ((b0 > 0xe0U && b0 != 0xedU) || (b0 == 0xe0U && u8[1] >= 0xa0U) || (b0 == 0xedU && u8[1] < 0xa0U))) {
+                            uint8_t low = (uint8_t)(((u8[1] & 3U) << 6) | (u8[2] & 0x3fU));
+                            uint8_t hi_b = (uint8_t)(((b0 & 0x0fU) << 4) | ((u8[1] & 0x3cU) >> 2));
+                            if (narrow_is_printable(low)) {
+                                narrow_ensure_win(&cur, raw, &pend_s, &pend_e);
+                                narrow_cur_push(&cur, low, hi_b, 1, step_start, cp);
+                            } else if (low == 0) {
+                                int32_t cur_n = 0; uint8_t prev_b = 0;
+                                narrow_cur_len_last(&cur, raw, pend_s, pend_e, &cur_n, &prev_b);
+                                if (cur_n >= 3 && narrow_is_word_dot_slash(prev_b)) {
+                                    narrow_ensure_win(&cur, raw, &pend_s, &pend_e);
+                                    narrow_cur_push(&cur, 0, hi_b, 1, step_start, cp);
+                                } else {
+                                    narrow_flush_cur(&cur, nw, &pend_s, &pend_e);
+                                }
+                            } else {
+                                narrow_flush_cur(&cur, nw, &pend_s, &pend_e);
+                            }
+                            i = cp;
+                            continue;
+                        } else if (need == 4 && ((b0 == 0xf0U && u8[1] >= 0x90U) || (b0 > 0xf0U && b0 < 0xf4U) || (b0 == 0xf4U && u8[1] <= 0x8fU))) {
+                            uint32_t r = ((uint32_t)(b0 & 0x07U) << 18) | ((uint32_t)(u8[1] & 0x3fU) << 12) |
+                                         ((uint32_t)(u8[2] & 0x3fU) << 6) | (uint32_t)(u8[3] & 0x3fU);
+                            int32_t cur_n = 0; uint8_t prev_b = 0;
+                            narrow_cur_len_last(&cur, raw, pend_s, pend_e, &cur_n, &prev_b);
+                            if (narrow_can_push_rune(r, cur_n, prev_b)) {
+                                narrow_ensure_win(&cur, raw, &pend_s, &pend_e);
+                                narrow_push_rune(&cur, r, step_start, cp);
+                            } else {
+                                narrow_flush_cur(&cur, nw, &pend_s, &pend_e);
+                            }
+                            i = cp;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Remaining ASCII byte
+        if (c < 0x80U) {
+            if (narrow_is_printable(c)) {
+                if (cur.ghost_count == 0 && cur.n == 0) {
+                    if (pend_s < 0) pend_s = step_start;
+                    pend_e = i + 1;
+                } else {
+                    narrow_ensure_win(&cur, raw, &pend_s, &pend_e);
+                    narrow_cur_push(&cur, c, 0, 0, step_start, i + 1);
+                }
+            } else {
+                narrow_flush_cur(&cur, nw, &pend_s, &pend_e);
+            }
+            i++;
+            continue;
+        }
+
+        // 4. Direct multi-byte UTF-8 rune
+        if (c >= 0xe0U && c <= 0xefU && i + 2 < n) {
+            uint8_t b1 = raw[i + 1], b2 = raw[i + 2];
+            if ((b1 & 0xc0U) == 0x80U && (b2 & 0xc0U) == 0x80U &&
+                ((c > 0xe0U && c != 0xedU) || (c == 0xe0U && b1 >= 0xa0U) || (c == 0xedU && b1 < 0xa0U))) {
+                uint8_t low = (uint8_t)(((b1 & 3U) << 6) | (b2 & 0x3fU));
+                uint8_t hi_b = (uint8_t)(((c & 0x0fU) << 4) | ((b1 & 0x3cU) >> 2));
+                if (narrow_is_printable(low)) {
+                    narrow_ensure_win(&cur, raw, &pend_s, &pend_e);
+                    narrow_cur_push(&cur, low, hi_b, 1, step_start, i + 3);
+                } else if (low == 0) {
+                    int32_t cur_n = 0; uint8_t prev_b = 0;
+                    narrow_cur_len_last(&cur, raw, pend_s, pend_e, &cur_n, &prev_b);
+                    if (cur_n >= 3 && narrow_is_word_dot_slash(prev_b)) {
+                        narrow_ensure_win(&cur, raw, &pend_s, &pend_e);
+                        narrow_cur_push(&cur, 0, hi_b, 1, step_start, i + 3);
+                    } else {
+                        narrow_flush_cur(&cur, nw, &pend_s, &pend_e);
+                    }
+                } else {
+                    narrow_flush_cur(&cur, nw, &pend_s, &pend_e);
+                }
+                i += 3;
+                continue;
+            }
+        } else if (c >= 0xc4U && c <= 0xdfU && i + 1 < n) {
+            uint8_t b1 = raw[i + 1];
+            if ((b1 & 0xc0U) == 0x80U) {
+                uint8_t low = (uint8_t)(((c & 3U) << 6) | (b1 & 0x3fU));
+                uint8_t hi_b = (uint8_t)((c & 0x1cU) >> 2);
+                if (narrow_is_printable(low)) {
+                    narrow_ensure_win(&cur, raw, &pend_s, &pend_e);
+                    narrow_cur_push(&cur, low, hi_b, 1, step_start, i + 2);
+                } else if (low == 0) {
+                    int32_t cur_n = 0; uint8_t prev_b = 0;
+                    narrow_cur_len_last(&cur, raw, pend_s, pend_e, &cur_n, &prev_b);
+                    if (cur_n >= 3 && narrow_is_word_dot_slash(prev_b)) {
+                        narrow_ensure_win(&cur, raw, &pend_s, &pend_e);
+                        narrow_cur_push(&cur, 0, hi_b, 1, step_start, i + 2);
+                    } else {
+                        narrow_flush_cur(&cur, nw, &pend_s, &pend_e);
+                    }
+                } else {
+                    narrow_flush_cur(&cur, nw, &pend_s, &pend_e);
+                }
+                i += 2;
+                continue;
+            }
+        } else if ((c == 0xc2U || c == 0xc3U) && i + 1 < n && (raw[i + 1] & 0xc0U) == 0x80U) {
+            narrow_flush_cur(&cur, nw, &pend_s, &pend_e);
+            i += 2;
+            continue;
+        } else if (c >= 0xf0U && c <= 0xf4U && i + 3 < n) {
+            uint8_t b1 = raw[i + 1], b2 = raw[i + 2], b3 = raw[i + 3];
+            if ((b1 & 0xc0U) == 0x80U && (b2 & 0xc0U) == 0x80U && (b3 & 0xc0U) == 0x80U &&
+                ((c == 0xf0U && b1 >= 0x90U) || (c > 0xf0U && c < 0xf4U) || (c == 0xf4U && b1 <= 0x8fU))) {
+                uint32_t r = ((uint32_t)(c & 0x07U) << 18) | ((uint32_t)(b1 & 0x3fU) << 12) |
+                             ((uint32_t)(b2 & 0x3fU) << 6) | (uint32_t)(b3 & 0x3fU);
+                int32_t cur_n = 0; uint8_t prev_b = 0;
+                narrow_cur_len_last(&cur, raw, pend_s, pend_e, &cur_n, &prev_b);
+                if (narrow_can_push_rune(r, cur_n, prev_b)) {
+                    narrow_ensure_win(&cur, raw, &pend_s, &pend_e);
+                    narrow_push_rune(&cur, r, step_start, i + 4);
+                } else {
+                    narrow_flush_cur(&cur, nw, &pend_s, &pend_e);
+                }
+                i += 4;
+                continue;
+            }
+        }
+        narrow_flush_cur(&cur, nw, &pend_s, &pend_e);
+        i++;
+    }
+    narrow_flush_cur(&cur, nw, &pend_s, &pend_e);
 }

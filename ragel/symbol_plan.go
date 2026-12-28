@@ -3,7 +3,6 @@ package ragel
 import (
 	"errors"
 	"math/bits"
-	"regexp"
 	"unicode/utf16"
 	"unicode/utf8"
 )
@@ -154,7 +153,7 @@ func CompileSymbolPlan(m *SymbolMap, opts SymbolOptions) (*SymbolPlan, error) {
 				p.action[c-32] = symName
 			}
 			p.values[i] = v.Value
-			exprs = append(exprs, "(?i:"+regexp.QuoteMeta(v.Text)+")")
+			exprs = append(exprs, "(?i:"+quoteRegexMeta(v.Text)+")")
 		}
 		var err error
 		p.named, err = CompileASCIIClassifier(exprs, 1024)

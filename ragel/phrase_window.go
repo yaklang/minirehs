@@ -54,14 +54,17 @@ func (w *phraseWindow) configure(s PhraseWindow, limit int) error {
 	return nil
 }
 
-func (s *phraseCursor) putLexical(row *phraseRow, b byte) {
+func (s *phraseCursor) putLexical(p *PhrasePlan, row *phraseRow, b byte) {
 	s.q = row.forms.next[s.q][b]
+	for k := range row.extra {
+		s.qHi[k] = row.extra[k].forms.next[s.qHi[k]][b]
+	}
 	s.width++
 	if s.q != 0 && len(row.windows) != 0 {
 		s.advanceWindows(row, b)
 	}
-	if s.q != 0 && row.early != 0 && s.word.quote == 0 {
-		s.cross(row, b, row.early)
+	if s.word.quote == 0 && (row.early != 0 || len(row.extra) != 0) && s.alive(row) {
+		s.crossEarly(p, row, b)
 	}
 }
 

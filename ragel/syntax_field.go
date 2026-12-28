@@ -123,6 +123,50 @@ func (p *FieldSyntax) offset(i uint32, last bool) uint32 {
 	return i + delta
 }
 
+func (p *FieldSyntax) hasEditOverlap(start, end uint32) bool {
+	if p == nil || p.count == 0 || start >= end {
+		return false
+	}
+	if p.MapLimited {
+		return true
+	}
+	runs := p.edits[:]
+	if p.count <= MaxSyntaxEdits {
+		runs = runs[:p.count]
+	} else {
+		runs, _ = p.mappingPage(end - 1)
+	}
+	for i := len(runs) - 1; i >= 0; i-- {
+		e := runs[i]
+		b, gap := uint32(e.out), uint32(e.gap)
+		stride := b + gap
+		stop := e.start + e.count*stride - gap
+		if stop <= start {
+			break
+		}
+		if e.start >= end {
+			continue
+		}
+		if gap == 0 {
+			return true
+		}
+		k := uint32(0)
+		if start > e.start {
+			k = (start - e.start) / stride
+		}
+		for ; k < e.count; k++ {
+			es := e.start + k*stride
+			if es >= end {
+				break
+			}
+			if es+b > start {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (p *FieldSyntax) edit(pos uint32, in, out uint8) {
 	p.Changes++
 	if in == out || p.MapLimited {
@@ -215,17 +259,20 @@ func (sc *Scratch) FieldSyntax() *FieldSyntax {
 
 func (s *SyntaxState) prepareField() {
 	if s.opts.Field == FieldIdentity {
+		s.editOwner = nil
 		return
 	}
 	if s.field == nil {
 		s.field = new(syntaxFieldState)
 	}
 	p := s.field
+	s.editOwner = &p.view
 	if !s.fieldOnly && p.dst == nil {
 		p.dst = new(SyntaxState)
 	}
 	if !s.fieldOnly {
 		p.dst.prepareObservers(s.opts)
+		p.dst.editOwner = &p.view
 	}
 	p.resetDecoder(s.opts.Field, s.opts.MaxFieldEdits)
 }
@@ -268,15 +315,25 @@ func (s *SyntaxState) forkInto(d *SyntaxState) {
 	// observers instead of copying all parser stacks. This always
 	// applies to Base64, which starts with the first input byte.
 	if s.out.Tokens == 0 {
-		d.opts, d.observe, d.reduce = s.opts, nil, s.reduce
+		tokRaw, tokLen := s.tokRaw, s.tokLen
+		decCursor, openLen, openBuf := s.decCursor, s.openLen, s.openBuf
+		d.opts, d.observe, d.reduce, d.lexReduce = s.opts, nil, s.reduce, s.lexReduce
 		d.opts.Field, d.opts.FieldAlternatives = FieldIdentity, 0
 		d.opts.SuffixStart = 0
 		d.opts.FieldProfile, d.opts.FieldGrams = false, false
 		d.Reset()
+		d.tokRaw, d.tokLen = tokRaw, tokLen
+		d.decCursor, d.openLen, d.openBuf = decCursor, openLen, openBuf
+		if s.field != nil {
+			d.editOwner = &s.field.view
+		}
 		return
 	}
-	d.opts, d.reduce = s.opts, s.reduce
+	d.opts, d.reduce, d.lexReduce = s.opts, s.reduce, s.lexReduce
 	d.syntaxProgress = s.syntaxProgress
+	if s.field != nil {
+		d.editOwner = &s.field.view
+	}
 	copy(d.containers[:], s.containers[:s.json.depth])
 	copy(d.elements[:], s.elements[:s.markup.depth])
 	copy(d.scriptStack[:], s.scriptStack[:s.js.depth])
@@ -331,6 +388,7 @@ func (s *SyntaxState) finishField(l *fieldLexer, partial bool) {
 	if l.state == fieldPrefix {
 		v.Summary = &s.out
 		v.Mapped = uint32(min(s.out.Bytes, uint64(s.opts.MaxBytes)))
+		resolveFieldSpans(s, v)
 		return
 	}
 	if l.state != fieldText || l.mode == FieldDoublePercent && l.bits != 0 {
@@ -348,7 +406,21 @@ func (s *SyntaxState) finishField(l *fieldLexer, partial bool) {
 	} else if l.mode == FieldPercentBase64 {
 		v.Mapped = min(l.pos, v.Mapped*3/4)
 	}
-	v.Summary = s.fieldTarget().finish(&l.lex, uint64(l.pos), partial)
+	d := s.fieldTarget()
+	v.Summary = d.finish(&l.lex, uint64(l.pos), partial)
+	resolveFieldSpans(d, v)
+}
+
+func resolveFieldSpans(d *SyntaxState, v *FieldSyntax) {
+	if d == nil || v == nil {
+		return
+	}
+	if d.opts.HTMLAttributes && d.htmlAttributes != nil {
+		d.htmlAttributes.resolveRaw(v)
+	}
+	if d.opts.ResourceRelations && d.resources != nil {
+		d.resources.resolveRaw(v)
+	}
 }
 
 // startsField reports when a decoder needs its own parser. This includes

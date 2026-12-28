@@ -196,13 +196,20 @@ func (d *octetDelivery) release() {
 	d.layers = 0
 }
 
-func (a *OctetSelection) commit(output *regionDelivery, t *trackRuntime, src []byte, trim TrackTrimStats, mask *[4]uint64) {
-	if t == nil || len(src) == 0 || t.octetsCommitted || trim.LeadWS+trim.TrimLen+trim.TrailWS != len(src) {
+func (a *OctetSelection) commitIf(output *regionDelivery, t *trackRuntime, length int, trim TrackTrimStats, mask [4]uint64, raw []byte, sc *Scratch) {
+	if t == nil || length == 0 || t.octetsCommitted || trim.LeadWS+trim.TrimLen+trim.TrailWS != length {
 		return
 	}
 	t.octetsCommitted = true
-	if !a.enabled(trim, *mask) {
+	if !a.enabled(trim, mask) {
 		return
+	}
+	src := raw
+	if src == nil {
+		src = sc.NormBytes()
+		if len(src) < trim.LeadWS+trim.TrimLen {
+			return
+		}
 	}
 	if t.octets == nil {
 		t.octets = new(octetDelivery)
@@ -235,10 +242,10 @@ func (a *OctetSelection) prepare(output *regionDelivery, sc *Scratch, raw []byte
 		return
 	}
 	if sc.statsDirtyMorph {
-		a.commit(output, &sc.rawTrack, raw, sc.Stats.RawTrim, &sc.Stats.RawByteMask)
+		a.commitIf(output, &sc.rawTrack, len(raw), sc.Stats.RawTrim, sc.Stats.RawByteMask, raw, nil)
 	}
 	if sc.statsDirtyNorm && sc.Stats.NormLen > 0 {
-		a.commit(output, sc.trackPtr(TrackDecoded), sc.NormBytes(), sc.Stats.NormTrim, &sc.Stats.NormByteMask)
+		a.commitIf(output, sc.trackPtr(TrackDecoded), sc.Stats.NormLen, sc.Stats.NormTrim, sc.Stats.NormByteMask, nil, sc)
 	}
 }
 

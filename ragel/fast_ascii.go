@@ -1882,6 +1882,8 @@ func (p *Program) tryScanRawAndStatsWithScratch(
 	outStats.HasFences = false
 	outStats.NormLen = 0
 	outStats.NestedLayers = 0
+	outStats.RawDecodeFlags = 0
+	outStats.NormDecodeFlags = 0
 	outStats.URLEncBytes = 0
 	outStats.HTMLEntCount = 0
 	outStats.HexUniEsc = 0
@@ -1917,7 +1919,16 @@ func (p *Program) tryScanRawAndStatsWithScratch(
 	outStats.RawByteMask = [4]uint64{mask0, mask1, 0, 0}
 	outStats.NormByteMask = [4]uint64{}
 	outStats.RawTrim = trimAcc.finish(n)
+	outStats.RawMaxWSRun = trimAcc.maxWSRun
+	outStats.RawIndentedLines = trimAcc.indentedLines
 	outStats.NormTrim = TrackTrimStats{FirstNonWS: -1, LastNonWS: -1}
+	outStats.NormMaxWSRun = 0
+	outStats.NormIndentedLines = 0
+	outStats.Q1Changed = false
+	outStats.Q1Len = 0
+	outStats.Q1NulCount = 0
+	outStats.Q1ByteMask = [4]uint64{}
+	outStats.Narrowing = NarrowingFacts{}
 	if enableSyntaxWin {
 		outStats.SyntaxWindow = synAcc.finish(n)
 	} else {
@@ -2127,8 +2138,11 @@ func (p *Program) TryScanHTTPFieldASCIIWithScratch(
 	normLen := 0
 	urlEncBytes := 0
 	urlHasUpper := false
+	var rawDecodeFlags DecodeFlags
 	prefix := prefixAccum{table: p.prefixTally}
 	var normA, normB, normLo, normHi, normFirst, normLast uint64
+	var normTrimAcc trimAccum
+	normTrimAcc.reset()
 	normBegin, normEnd := -1, -1
 	var prevNorm byte
 
@@ -2150,6 +2164,7 @@ func (p *Program) TryScanHTTPFieldASCIIWithScratch(
 			if dec >= 'A' && dec <= 'Z' {
 				urlHasUpper = true
 			}
+			rawDecodeFlags |= observeEscapeFlagsAt(data, i)
 			outB = asciiLowerLUT[dec]
 			urlEncBytes += 3
 			i += 2
@@ -2177,10 +2192,25 @@ func (p *Program) TryScanHTTPFieldASCIIWithScratch(
 		normLo |= c.lo
 		normHi |= c.hi
 		if !trimWSLUT[outB] {
+			normTrimAcc.curWSRun = 0
+			if normTrimAcc.lineState == 1 {
+				normTrimAcc.indentedLines++
+			}
+			normTrimAcc.lineState = 2
 			if normBegin < 0 {
 				normBegin, normFirst = normLen, normB
 			}
 			normEnd, normLast = normLen, normB
+		} else {
+			normTrimAcc.curWSRun++
+			if normTrimAcc.curWSRun > normTrimAcc.maxWSRun {
+				normTrimAcc.maxWSRun = normTrimAcc.curWSRun
+			}
+			if outB == '\n' {
+				normTrimAcc.lineState = 0
+			} else if (outB == ' ' || outB == '\t') && normTrimAcc.lineState == 0 {
+				normTrimAcc.lineState = 1
+			}
 		}
 		normBuf[normLen] = outB
 		normLen++
@@ -2224,6 +2254,8 @@ func (p *Program) TryScanHTTPFieldASCIIWithScratch(
 	outStats.SingleLayerURL = true
 	outStats.URLDecodedUpper = urlHasUpper
 	outStats.URLEncBytes = urlEncBytes
+	outStats.RawDecodeFlags = rawDecodeFlags
+	outStats.NormDecodeFlags = 0
 	outStats.NormLen = normLen
 	outStats.NormValidUTF8 = true
 	outStats.NormByteMask = [4]uint64{normLo, normHi, 0, 0}
@@ -2237,8 +2269,6 @@ func (p *Program) TryScanHTTPFieldASCIIWithScratch(
 	outStats.NormNewlines = int(uint16(normB >> 32))
 	outStats.NormSlashes = int(uint16(normB >> 48))
 
-	var normTrimAcc trimAccum
-	normTrimAcc.reset()
 	if normBegin >= 0 {
 		normTrimAcc.firstNonWS, normTrimAcc.lastNonWS = normBegin, normEnd
 		normTrimAcc.firstByte, normTrimAcc.lastByte = norm[normBegin], norm[normEnd]
@@ -2251,6 +2281,12 @@ func (p *Program) TryScanHTTPFieldASCIIWithScratch(
 		normTrimAcc.nlSeen = outStats.NormNewlines
 	}
 	outStats.NormTrim = normTrimAcc.finish(normLen)
+	outStats.NormMaxWSRun = normTrimAcc.maxWSRun
+	outStats.NormIndentedLines = normTrimAcc.indentedLines
+	outStats.Q1Changed = true
+	outStats.Q1Len = normLen
+	outStats.Q1NulCount = 0
+	outStats.Q1ByteMask = outStats.NormByteMask
 
 	var pkBytes uint16
 	if canDeferNorm {
