@@ -123,13 +123,19 @@ uint16_t ragel_observe_escape_flags_at(const uint8_t *buf, int32_t i, int32_t n)
                 if (sd_is_alpha(dec) || (dec >= '0' && dec <= '9')) {
                     flags |= RAGEL_DEC_FLAG_PCT_ALNUM;
                 }
-                if (buf[i + 1] == '2' && buf[i + 2] == '5' && i + 4 < n) {
-                    int h3 = sd_unhex(buf[i + 3]);
-                    int h4 = sd_unhex(buf[i + 4]);
-                    if (h3 >= 0 && h4 >= 0) {
-                        uint8_t d2 = (uint8_t)((h3 << 4) | h4);
-                        if (d2 != ' ' && d2 != '$' && d2 != '%') {
-                            flags |= RAGEL_DEC_FLAG_DOUBLE_PCT_DELIM;
+                if (buf[i + 1] == '2' && buf[i + 2] == '5') {
+                    if (i + 4 < n) {
+                        int h3 = sd_unhex(buf[i + 3]);
+                        int h4 = sd_unhex(buf[i + 4]);
+                        if (h3 >= 0 && h4 >= 0) {
+                            uint8_t d2 = (uint8_t)((h3 << 4) | h4);
+                            if (d2 != ' ' && d2 != '$' && d2 != '%') {
+                                flags |= RAGEL_DEC_FLAG_DOUBLE_PCT_DELIM;
+                            }
+                        } else if ((buf[i + 3] == 'u' || buf[i + 3] == 'U') && i + 7 < n &&
+                                   sd_is_hex(buf[i + 4]) && sd_is_hex(buf[i + 5]) &&
+                                   sd_is_hex(buf[i + 6]) && sd_is_hex(buf[i + 7])) {
+                            flags |= RAGEL_DEC_FLAG_PCT25_U;
                         }
                     }
                 }
@@ -148,6 +154,7 @@ uint16_t ragel_observe_escape_flags_at(const uint8_t *buf, int32_t i, int32_t n)
             if (u0 < 0 || u1 < 0 || u2 < 0 || u3 < 0) {
                 flags |= RAGEL_DEC_FLAG_UNSAFE_UNI_ESC;
             } else {
+                flags |= RAGEL_DEC_FLAG_ANY_BS_U;
                 uint16_t cp = (uint16_t)((u0 << 12) | (u1 << 8) | (u2 << 4) | u3);
                 if (!sd_is_safe_json_uni_cp(cp)) {
                     flags |= RAGEL_DEC_FLAG_UNSAFE_UNI_ESC;
@@ -1468,6 +1475,78 @@ typedef struct {
 static inline RAGEL_FORCEINLINE void sd_copy_ascii(sd_ascii_run *r, const uint8_t *p,
                                                    uint8_t *dst, unsigned len, uint32_t *freq,
                                                    ragel_c_sd_state *sd, int32_t base) {
+#if RAGEL_RAW_WIDTH == 16
+    if (len == 16 && !freq) {
+        if (RAGEL_SD_UNLIKELY(base < sd->prefix_stop)) {
+            int32_t lim = sd->prefix_stop - base;
+            if (lim > 16) lim = 16;
+            const uint64_t *delta = ((const ragel_c_prog *)sd->prefix_program)->prefix_delta;
+            uint64_t psum = sd->prefix_sum;
+            for (int32_t k = 0; k < lim; ++k) psum += delta[p[k]];
+            sd->prefix_sum = psum;
+        }
+        uint8x16_t b = vld1q_u8(p);
+        vst1q_u8(dst, b);
+        uint8x16_t dig = vcltq_u8(vsubq_u8(b, vdupq_n_u8('0')), vdupq_n_u8(10));
+        uint8x16_t let = vsubq_u8(vorrq_u8(b, vdupq_n_u8(32)), vdupq_n_u8('a'));
+        uint8x16_t alp = vcltq_u8(let, vdupq_n_u8(26));
+        uint8x16_t vow = vorrq_u8(
+            vorrq_u8(vceqq_u8(let, vdupq_n_u8(0)), vceqq_u8(let, vdupq_n_u8(4))),
+            vorrq_u8(vorrq_u8(vceqq_u8(let, vdupq_n_u8(8)), vceqq_u8(let, vdupq_n_u8(14))),
+                     vceqq_u8(let, vdupq_n_u8(20))));
+        uint8x16_t prt = vcltq_u8(vsubq_u8(b, vdupq_n_u8(33)), vdupq_n_u8(94));
+        uint8x16_t sym = vbicq_u8(prt, vorrq_u8(alp, dig));
+        uint8x16_t sls = vceqq_u8(b, vdupq_n_u8('/'));
+        uint64_t nd = vaddvq_u8(vshrq_n_u8(dig, 7));
+        uint64_t na = vaddvq_u8(vshrq_n_u8(alp, 7));
+        uint64_t nv = vaddvq_u8(vshrq_n_u8(vow, 7));
+        uint64_t ns = vaddvq_u8(vshrq_n_u8(sym, 7));
+        uint64_t nsl = vaddvq_u8(vshrq_n_u8(sls, 7));
+        r->counts0 += nd | (na << 16) | (nv << 32) | (ns << 48);
+        if (RAGEL_SD_LIKELY(vminvq_u8(b) > ' ')) {
+            r->counts1 += (nsl << 48);
+            sd->nt_ws_run = 0;
+            if (sd->nt_line_state == 1) sd->nt_indented_lines++;
+            sd->nt_line_state = 2;
+        } else {
+            uint8x16_t blk = vceqq_u8(b, vdupq_n_u8(' '));
+            uint8x16_t nl = vceqq_u8(b, vdupq_n_u8('\n'));
+            uint8x16_t sp = vorrq_u8(blk, vcltq_u8(vsubq_u8(b, vdupq_n_u8('\t')), vdupq_n_u8(5)));
+            uint64_t nb = vaddvq_u8(vshrq_n_u8(blk, 7));
+            uint64_t nsp = vaddvq_u8(vshrq_n_u8(sp, 7));
+            uint64_t nnl = vaddvq_u8(vshrq_n_u8(nl, 7));
+            r->counts1 += nb | (nsp << 16) | (nnl << 32) | (nsl << 48);
+            if (nsp == 0) {
+                sd->nt_ws_run = 0;
+                if (sd->nt_line_state == 1) sd->nt_indented_lines++;
+                sd->nt_line_state = 2;
+            } else {
+                for (unsigned k = 0; k < 16; ++k) {
+                    unsigned c = p[k];
+                    if (RAGEL_SD_UNLIKELY(sd_is_trim_ws((uint8_t)c))) {
+                        int32_t run = ++sd->nt_ws_run;
+                        if (run > sd->nt_max_ws_run) sd->nt_max_ws_run = run;
+                        if (c == '\n') sd->nt_line_state = 0;
+                        else if ((c == ' ' || c == '\t') && sd->nt_line_state == 0) sd->nt_line_state = 1;
+                    } else {
+                        sd->nt_ws_run = 0;
+                        if (sd->nt_line_state == 1) sd->nt_indented_lines++;
+                        sd->nt_line_state = 2;
+                    }
+                }
+            }
+        }
+        uint64_t lo = r->lo, hi = r->hi;
+        for (unsigned k = 0; k < 16; k += 4) {
+            unsigned c0 = p[k], c1 = p[k + 1], c2 = p[k + 2], c3 = p[k + 3];
+            lo |= sd_presence[c0][0] | sd_presence[c1][0] | sd_presence[c2][0] | sd_presence[c3][0];
+            hi |= sd_presence[c0][1] | sd_presence[c1][1] | sd_presence[c2][1] | sd_presence[c3][1];
+        }
+        r->lo = lo;
+        r->hi = hi;
+        return;
+    }
+#endif
     memcpy(dst, p, len);
     for (unsigned k = 0; k < len; ++k) {
         unsigned c = p[k];

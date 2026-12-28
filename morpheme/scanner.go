@@ -2374,6 +2374,7 @@ const (
 	ovPrec20
 	ovPrec22
 	ovPrec25
+	ovPrec35
 	ovPrec40
 	ovPrec45
 	ovPrec50
@@ -2540,24 +2541,66 @@ func (f *IdentifierField) ProveLimits(field []byte, mode InputMode, st *ragel.St
 		return false
 	}
 
-	stackers := 0
-	openOrUnary := false
+	// Track a provably sound upper bound on shift-reduce stack depth:
+	//   outerSlots: conservative worst-case slots held by enclosing open delimiters
+	//   frozen:     slots permanently occupied below the active binary chain by
+	//               trapped (missing-LHS/unary) ops or frozen chains beneath them
+	//   activeOps:  max live binary operators in the current strictly-increasing chain
+	//   activePrec: superset bitmask of precedences in the active binary chain
+	// At any instant, sr.depth <= outerSlots + frozen + 2*min(activeOps, popcount(activePrec)) + 1.
+	outerSlots := 0
+	frozen := 0
+	activeOps := 0
+	var activePrec uint16
 	prevWasOperand := false
 	afterValOp := false
-	var precMask uint16
 
 	scopeClean := true
 	delimDepth := 0
-	var scopeStack [7]uint32
-	packScope := func(st int, ou bool, pm uint16) uint32 {
-		v := uint32(st&0xff) | (uint32(pm) << 16)
-		if ou {
-			v |= 1 << 8
-		}
-		return v
+	var scopeStack [MaxExprStackDepth]uint32
+	packScope := func(fr, ao, os int, ap uint16) uint32 {
+		return uint32(fr&0x1f) | (uint32(ao&0x1f) << 5) | (uint32(os&0x1f) << 10) | (uint32(ap) << 16)
 	}
-	unpackScope := func(v uint32) (int, bool, uint16) {
-		return int(v & 0xff), (v & (1 << 8)) != 0, uint16(v >> 16)
+	unpackScope := func(v uint32) (int, int, int, uint16) {
+		return int(v & 0x1f), int((v >> 5) & 0x1f), int((v >> 10) & 0x1f), uint16(v >> 16)
+	}
+	curPairs := func() int {
+		p := bits.OnesCount16(activePrec)
+		if activeOps < p {
+			return activeOps
+		}
+		return p
+	}
+	breakScope := func() {
+		scopeClean = false
+		if delimDepth > 0 {
+			frozen += outerSlots
+			outerSlots = 0
+			delimDepth = 0
+		}
+	}
+	pushTrapped := func(hasTrailingOperand bool) bool {
+		frozen += 2*curPairs() + 1
+		if hasTrailingOperand {
+			frozen++
+		}
+		activeOps, activePrec = 0, 0
+		return outerSlots+frozen+1 < MaxExprStackDepth
+	}
+	pushBinary := func(opMask, hiBit uint16) bool {
+		if prevWasOperand {
+			kept := activePrec & (hiBit - 1)
+			surv := bits.OnesCount16(kept)
+			if activeOps < surv {
+				surv = activeOps
+			}
+			activeOps = surv + 1
+			activePrec = kept | opMask
+		} else {
+			frozen += 2*curPairs() + 1
+			activeOps, activePrec = 0, 0
+		}
+		return outerSlots+frozen+2*curPairs()+1 < MaxExprStackDepth
 	}
 
 	for i := 0; i < n; {
@@ -2590,7 +2633,7 @@ func (f *IdentifierField) ProveLimits(field []byte, mode InputMode, st *ragel.St
 				i = closedNext
 				continue
 			}
-			scopeClean = false
+			breakScope()
 			prevWasOperand = false
 			i = nextI
 			continue
@@ -2626,13 +2669,24 @@ func (f *IdentifierField) ProveLimits(field []byte, mode InputMode, st *ragel.St
 			}
 			spec := structuralClass(match.Classes())
 			if spec != nil && (spec.precedence != 0 || spec.op == OpNot) {
-				stackers++
-				precMask |= spec.precedence
-				openOrUnary = openOrUnary || spec.op == OpNot || !prevWasOperand
-				prevWasOperand = false
-				maxSt := 7 - delimDepth
-				if stackers > maxSt && (openOrUnary || bits.OnesCount16(precMask) > maxSt-1) {
-					return false
+				if spec.op == OpNot {
+					if !pushTrapped(prevWasOperand) {
+						return false
+					}
+					prevWasOperand = false
+				} else if spec.op != OpNone {
+					if !pushBinary(spec.precedence, spec.precedence) {
+						return false
+					}
+					prevWasOperand = false
+				} else if !scopeClean {
+					// Filter clauses (where/having) may promote to OpFilter after an unmatched delimiter.
+					if !pushTrapped(prevWasOperand) {
+						return false
+					}
+					prevWasOperand = false
+				} else {
+					prevWasOperand = true
 				}
 			} else {
 				prevWasOperand = true
@@ -2704,49 +2758,66 @@ func (f *IdentifierField) ProveLimits(field []byte, mode InputMode, st *ragel.St
 		if scopeClean {
 			switch b {
 			case '#':
-				scopeClean = false
+				breakScope()
 			case '-':
-				if nextI < n && field[nextI] == '-' {
-					scopeClean = false
+				if nextI < n {
+					nb, _, okN := nextDeclaredASCIIByte(field, nextI, mode)
+					if !okN || nb == '-' {
+						breakScope()
+					}
 				}
 			case '/':
-				if nextI < n && (field[nextI] == '*' || field[nextI] == '/') {
-					scopeClean = false
+				if nextI < n {
+					nb, _, okN := nextDeclaredASCIIByte(field, nextI, mode)
+					if !okN || nb == '*' || nb == '/' {
+						breakScope()
+					}
 				}
 			case '<':
-				if !(prevWasOperand && nextI < n && (field[nextI] == ' ' || field[nextI] == '=' || (field[nextI] >= '0' && field[nextI] <= '9'))) {
-					scopeClean = false
+				if !prevWasOperand || nextI >= n {
+					breakScope()
+				} else {
+					nb, _, okN := nextDeclaredASCIIByte(field, nextI, mode)
+					if !okN || !(nb == ' ' || nb == '=' || (nb >= '0' && nb <= '9')) {
+						breakScope()
+					}
 				}
 			case '(', '[', '{':
-				if delimDepth >= len(scopeStack) {
+				curSlots := frozen + 2*curPairs()
+				if prevWasOperand {
+					curSlots++
+				}
+				nextOuter := outerSlots + curSlots + 1
+				if delimDepth >= len(scopeStack) || nextOuter >= MaxExprStackDepth-1 {
 					return false
 				}
-				scopeStack[delimDepth] = packScope(stackers, openOrUnary, precMask)
+				scopeStack[delimDepth] = packScope(frozen, activeOps, outerSlots, activePrec)
 				delimDepth++
-				stackers, openOrUnary, precMask, prevWasOperand = 0, false, 0, false
+				outerSlots = nextOuter
+				frozen, activeOps, activePrec, prevWasOperand = 0, 0, 0, false
 				afterValOp = true
 				i = nextI
 				continue
 			case ')', ']', '}':
 				if delimDepth > 0 {
 					delimDepth--
-					stackers, openOrUnary, precMask = unpackScope(scopeStack[delimDepth])
+					frozen, activeOps, outerSlots, activePrec = unpackScope(scopeStack[delimDepth])
 					prevWasOperand = true
 				} else {
-					scopeClean = false
+					breakScope()
 					prevWasOperand = false
 				}
 				afterValOp = false
 				i = nextI
 				continue
 			case ',':
-				stackers, openOrUnary, precMask, prevWasOperand = 0, false, 0, false
+				frozen, activeOps, activePrec, prevWasOperand = 0, 0, 0, false
 				afterValOp = true
 				i = nextI
 				continue
 			case ';':
 				if delimDepth == 0 {
-					stackers, openOrUnary, precMask, prevWasOperand = 0, false, 0, false
+					frozen, activeOps, activePrec, prevWasOperand = 0, 0, 0, false
 				} else {
 					prevWasOperand = false
 				}
@@ -2756,142 +2827,106 @@ func (f *IdentifierField) ProveLimits(field []byte, mode InputMode, st *ragel.St
 			}
 		}
 
+		var okDepth bool
 		switch b {
 		case ' ', '\t', '\n', '\r':
 			i = nextI
 			continue
 		case '(', '[', '{':
-			stackers++
-			openOrUnary = true
+			okDepth = pushTrapped(prevWasOperand)
 			prevWasOperand = false
 			afterValOp = true
 		case '!':
-			stackers++
 			if prevWasOperand && singleStream && nextI < n && field[nextI] == '=' {
 				nextI++
-				precMask |= ovPrec40
+				okDepth = pushBinary(ovPrec40, ovPrec40)
 				afterValOp = true
 			} else {
-				openOrUnary = true
+				okDepth = pushTrapped(prevWasOperand)
 				afterValOp = false
 			}
 			prevWasOperand = false
 		case '.':
-			stackers++
-			if prevWasOperand {
-				precMask |= ovPrec70
-			} else {
-				openOrUnary = true
-			}
+			okDepth = pushBinary(ovPrec70, ovPrec70)
 			prevWasOperand = false
 			afterValOp = false
 		case '+', '-':
-			stackers++
 			afterValOp = false
 			if prevWasOperand && !(singleStream && b == '-' && nextI < n && field[nextI] == '-') {
 				if singleStream && b == '-' && nextI < n && field[nextI] == '>' {
 					nextI++
-					precMask |= ovPrec70
+					okDepth = pushBinary(ovPrec70, ovPrec70)
 				} else {
-					precMask |= ovPrec50
+					okDepth = pushBinary(ovPrec50, ovPrec50)
 					afterValOp = b == '+'
 				}
 			} else {
-				openOrUnary = true
+				okDepth = pushTrapped(prevWasOperand)
 			}
 			prevWasOperand = false
 		case '<':
-			stackers++
 			afterValOp = false
 			if prevWasOperand && singleStream && nextI < n && (field[nextI] == ' ' || field[nextI] == '=' || field[nextI] == '>' || field[nextI] == '<' || (field[nextI] >= '0' && field[nextI] <= '9')) {
-				if field[nextI] == '=' || field[nextI] == '>' {
+				if field[nextI] == '<' {
 					nextI++
-					precMask |= ovPrec40
-				} else if field[nextI] == '<' {
-					nextI++
-					precMask |= ovPrec45
+					okDepth = pushBinary(ovPrec45, ovPrec45)
 				} else {
-					precMask |= ovPrec40
+					if field[nextI] == '=' || field[nextI] == '>' {
+						nextI++
+					}
+					okDepth = pushBinary(ovPrec40, ovPrec40)
 				}
 			} else {
-				openOrUnary = true
+				okDepth = pushTrapped(prevWasOperand)
 			}
 			prevWasOperand = false
 		case '*', '/', '%':
-			stackers++
-			if !prevWasOperand {
-				openOrUnary = true
-			}
-			precMask |= ovPrec60
+			okDepth = pushBinary(ovPrec60, ovPrec60)
 			prevWasOperand = false
 			afterValOp = false
 		case '=':
-			stackers++
 			isFatArrow := false
 			if singleStream && nextI < n && (field[nextI] == '=' || field[nextI] == '>') {
 				isFatArrow = field[nextI] == '>'
 				nextI++
 			}
-			if !prevWasOperand {
-				openOrUnary = true
-			}
-			precMask |= ovPrec40
+			okDepth = pushBinary(ovPrec15|ovPrec40, ovPrec40)
 			prevWasOperand = false
 			afterValOp = !isFatArrow
 		case '>':
-			stackers++
 			if singleStream && nextI < n && (field[nextI] == '=' || field[nextI] == '>') {
 				nextI++
 			}
-			if !prevWasOperand {
-				openOrUnary = true
-			}
-			precMask |= ovPrec40 | ovPrec45
+			okDepth = pushBinary(ovPrec40|ovPrec45, ovPrec45)
 			prevWasOperand = false
 			afterValOp = false
 		case '^':
-			stackers++
-			if !prevWasOperand {
-				openOrUnary = true
-			}
-			precMask |= ovPrec22
+			okDepth = pushBinary(ovPrec22, ovPrec22)
 			prevWasOperand = false
 			afterValOp = false
 		case '&':
-			stackers++
 			if singleStream && nextI < n && field[nextI] == '&' {
 				nextI++
 			}
-			if !prevWasOperand {
-				openOrUnary = true
-			}
-			precMask |= ovPrec5 | ovPrec25
+			okDepth = pushBinary(ovPrec5|ovPrec25|ovPrec35, ovPrec35)
 			prevWasOperand = false
 			afterValOp = false
 		case '|':
-			stackers++
 			isConcat := false
 			if singleStream && nextI < n && field[nextI] == '|' {
 				isConcat = true
 				nextI++
 			}
-			if !prevWasOperand {
-				openOrUnary = true
-			}
-			precMask |= ovPrec10 | ovPrec20 | ovPrec50
+			okDepth = pushBinary(ovPrec10|ovPrec20|ovPrec50, ovPrec50)
 			prevWasOperand = false
 			afterValOp = isConcat
 		case ':':
-			stackers++
 			isDoubleColon := false
 			if singleStream && nextI < n && (field[nextI] == ':' || field[nextI] == '=') {
 				isDoubleColon = field[nextI] == ':'
 				nextI++
 			}
-			if !prevWasOperand {
-				openOrUnary = true
-			}
-			precMask |= ovPrec15 | ovPrec70
+			okDepth = pushBinary(ovPrec15|ovPrec70, ovPrec70)
 			prevWasOperand = false
 			afterValOp = !isDoubleColon
 		default:
@@ -2900,19 +2935,7 @@ func (f *IdentifierField) ProveLimits(field []byte, mode InputMode, st *ragel.St
 			i = nextI
 			continue
 		}
-		maxSt := 7 - delimDepth
-		if !scopeClean && delimDepth > 0 {
-			// Conservatively fold all unpopped outer scopes back into stackers.
-			for d := 0; d < delimDepth; d++ {
-				ost, oou, opm := unpackScope(scopeStack[d])
-				stackers += ost + 1
-				openOrUnary = openOrUnary || oou || true
-				precMask |= opm
-			}
-			delimDepth = 0
-			maxSt = 7
-		}
-		if stackers > maxSt && (openOrUnary || bits.OnesCount16(precMask) > maxSt-1) {
+		if !okDepth {
 			return false
 		}
 		i = nextI

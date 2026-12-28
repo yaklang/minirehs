@@ -367,6 +367,118 @@ func (v *httpValue) finish(c *HTTPControl, lineEnd int) (start, end int) {
 // Header grammar, presence masks, length and lexical observations share
 // a single cursor. CR padding never requires a backwards scan.
 func (p *HTTPPlan) controlLine(data []byte, n, limit int, f *HeaderLine, c *HTTPControl, columns *HeaderColumns) (line, rest []byte) {
+	if p.actions[f.ID].kind == HTTPPlain && (columns == nil || columns.action == nil) {
+		c.Kind = HTTPPlain
+		var exact *ExactWords
+		if p.values != nil {
+			exact = p.values.byID[f.ID]
+			c.ExactKnown = exact != nil
+		}
+		valTab := &p.headers.value
+		end, vStart, vEnd := n, n, n
+		var seen uint32
+		i := n
+		for i < len(data) {
+			b := data[i]
+			if b == '\n' {
+				rest = data[i+1:]
+				goto plainDone
+			}
+			seen |= valTab[b]
+			if b != '\r' {
+				end = i + 1
+			}
+			if !cookieSpace(b) {
+				break
+			}
+			vStart, vEnd = i+1, i+1
+			i++
+		}
+		if exact != nil {
+			node := uint16(1)
+			for i < len(data) && node != 0 {
+				b := data[i]
+				if b == '\n' {
+					rest = data[i+1:]
+					goto plainDone
+				}
+				seen |= valTab[b]
+				if b != '\r' {
+					end = i + 1
+				}
+				node = exact.next[int(node)*exact.width+int(exact.class[b])]
+				if !cookieSpace(b) {
+					c.ExactID = exact.out[node]
+					vEnd = i + 1
+				}
+				i++
+			}
+			if i < len(data) {
+				out0 := exact.out[0]
+				for i < len(data) {
+					if len(data)-i >= 4 {
+						b0, b1, b2, b3 := data[i], data[i+1], data[i+2], data[i+3]
+						if b0 > ' ' && b1 > ' ' && b2 > ' ' && b3 > ' ' {
+							seen |= valTab[b0] | valTab[b1] | valTab[b2] | valTab[b3]
+							end = i + 4
+							vEnd = i + 4
+							c.ExactID = out0
+							i += 4
+							continue
+						}
+					}
+					b := data[i]
+					if b == '\n' {
+						rest = data[i+1:]
+						break
+					}
+					seen |= valTab[b]
+					if b != '\r' {
+						end = i + 1
+					}
+					if !cookieSpace(b) {
+						c.ExactID = out0
+						vEnd = i + 1
+					}
+					i++
+				}
+			}
+		} else {
+			for i < len(data) {
+				if len(data)-i >= 4 {
+					b0, b1, b2, b3 := data[i], data[i+1], data[i+2], data[i+3]
+					if b0 > ' ' && b1 > ' ' && b2 > ' ' && b3 > ' ' {
+						seen |= valTab[b0] | valTab[b1] | valTab[b2] | valTab[b3]
+						end = i + 4
+						vEnd = i + 4
+						i += 4
+						continue
+					}
+				}
+				b := data[i]
+				if b == '\n' {
+					rest = data[i+1:]
+					break
+				}
+				seen |= valTab[b]
+				if b != '\r' {
+					end = i + 1
+				}
+				if !cookieSpace(b) {
+					vEnd = i + 1
+				}
+				i++
+			}
+		}
+	plainDone:
+		if vStart > end {
+			vStart, vEnd = end, end
+		}
+		f.HasNUL = f.HasNUL || seen&headerNUL != 0
+		f.ValueTags = uint16(seen) & f.ValueMask
+		f.ValueStart, f.ValueEnd = vStart, vEnd
+		return data[:end], rest
+	}
 	var v httpValue
 	v.begin(p, f.ID, n, limit, c)
 	end := n

@@ -2,13 +2,14 @@ package ragel
 
 import (
 	"bytes"
-	"compress/gzip"
 	"encoding/binary"
 	"io"
 	"net/netip"
 	"unicode"
 	"unicode/utf8"
 	"unsafe"
+
+	"github.com/klauspost/compress/gzip"
 )
 
 // ViewKind selects a committed or derived byte view inside an active delivery
@@ -59,8 +60,8 @@ type regionViewCache struct {
 	scalarBuf2 [8192]byte
 	foldBuf    [2048]byte
 	br         bytes.Reader
-	gzipR      *gzip.Reader
-	zlibR      io.ReadCloser
+	gzipR      gzip.Reader
+	flateR     io.ReadCloser
 }
 
 func (c *regionViewCache) reset() {
@@ -68,7 +69,7 @@ func (c *regionViewCache) reset() {
 		c.entries[i] = cachedViewEntry{}
 	}
 	c.count = 0
-	c.wire.valid = [2]bool{}
+	c.wire.reset()
 }
 
 func computeFoldedViewMask(b []byte) (m [4]uint64) {
@@ -424,11 +425,16 @@ func (o RegionOutput) MatchViewMask(v ViewSpec, m *LiteralMask) ([2]uint64, bool
 	if m == nil {
 		return [2]uint64{}, false
 	}
-	data, _, _, _, ok := o.resolveView(v)
+	data, mask, _, _, ok := o.resolveView(v)
 	if !ok {
 		return [2]uint64{}, false
 	}
-	lo, hi := m.Matches(data)
+	var lo, hi uint64
+	if (mask[0] | mask[1] | mask[2] | mask[3]) != 0 {
+		lo, hi = m.MatchesMasked(data, &mask)
+	} else {
+		lo, hi = m.Matches(data)
+	}
 	return [2]uint64{lo, hi}, true
 }
 

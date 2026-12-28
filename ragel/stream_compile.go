@@ -39,9 +39,11 @@ type patBinding struct {
 	slots      []slotDelta
 	gOp        gateOp
 	gFlag      ContextFlag
-	primaryCat uint8 // 0 = none, else CategoryID + 1
-	captureEnd uint8 // destination register + 1, zero for an ordinary binding
-	restartDFA uint8 // target DFA + 1, zero for an ordinary binding
+	primaryCat   uint8 // 0 = none, else CategoryID + 1
+	captureEnd   uint8 // destination register + 1, zero for an ordinary binding
+	captureCount uint8 // count register + 1 for multi-slot capture, zero for single-slot
+	captureCap   uint8 // max slots (1..16) when captureCount != 0
+	restartDFA   uint8 // target DFA + 1, zero for an ordinary binding
 	flagTest   bool  // sole action created by RuleFlagIf
 	flagTestID FlagID
 	flagTestFn func(data []byte, start, end int) bool
@@ -137,12 +139,14 @@ type acDFA struct {
 
 type trieOutEntry struct {
 	enterDFA   uint8
+	skipSub    uint8
 	afterBreak bool
 	exactTrim  bool
 	exactBit   uint8
 	hasFlag    bool
 	trackMask  uint8
 	flag       FlagID
+	maxLen     int32
 	fn         ActionFunc
 	litLen     uint16
 }
@@ -3407,6 +3411,8 @@ func (b *Builder) compileStreaming(opts ...minirehs.Option) (*Program, error) {
 					pb := &bindTasks[k].binding
 					if len(pb.actions) == 1 && len(pb.slots) == 0 && len(pb.flags) == 0 && pb.gOp == gateNone && pb.primaryCat == 0 {
 						pb.captureEnd = r.captureEnd
+						pb.captureCount = r.captureCount
+						pb.captureCap = r.captureCap
 						pb.restartDFA = r.restartDFA
 						pb.flagTest = r.flagTest
 						pb.flagTestID = r.flagTestID
@@ -3795,10 +3801,12 @@ func (b *Builder) compileStreaming(opts ...minirehs.Option) (*Program, error) {
 				}
 				out := trieOutEntry{
 					enterDFA:  pr.enterDFA,
+					skipSub:   pr.skipSub,
 					exactTrim: pr.exactTrim,
 					hasFlag:   pr.hasFlag && !pr.exactTrim,
 					trackMask: uint8(tm),
 					flag:      pr.flag,
+					maxLen:    pr.maxLen,
 					fn:        pr.fn,
 				}
 				if pr.exactTrim {
@@ -3978,7 +3986,8 @@ func (b *Builder) compileStreaming(opts ...minirehs.Option) (*Program, error) {
 	}
 
 	subFactories := make([]func() TrackState, len(b.trackStateSpecs))
-	var subAutoStartMask, subEOFOnlyMask, deferredSketchMask uint64
+	var subAutoStartMask, subEOFOnlyMask, subNoEOFMask, subEOFGuardMask, deferredSketchMask uint64
+	var subEOFGuards []compiledSubEOFGuard
 	for i, spec := range b.trackStateSpecs {
 		subFactories[i] = spec.factory
 		if spec.autoStart {
@@ -3990,8 +3999,39 @@ func (b *Builder) compileStreaming(opts ...minirehs.Option) (*Program, error) {
 				subEOFOnlyMask |= uint64(1) << i
 				if _, ok := inst.(regionSketchReceiver); ok && spec.autoStart {
 					deferredSketchMask |= uint64(1) << i
+					if _, isBuf := inst.(*SketchBuffer12); isBuf {
+						subNoEOFMask |= uint64(1) << i
+					}
 				}
 			}
+		}
+		if g, ok := b.subEOFGuards[SubMachineID(i)]; ok && (subEOFOnlyMask&(uint64(1)<<i)) != 0 {
+			if g.NeverEOF {
+				subNoEOFMask |= uint64(1) << i
+				continue
+			}
+			cg := compiledSubEOFGuard{
+				id:                   uint8(i),
+				hasReg:               g.HasRequireReg,
+				regID:                g.RequireReg,
+				hasByteMask:          g.HasByteMask,
+				allowOnDecodedEscape: g.AllowOnDecodedEscape,
+				allowWrapByte:        g.AllowWrapByte,
+				allowWrapMinLen:      g.AllowWrapMinLen,
+				byteMask:             g.RequireByteMask,
+				minLen:               g.RequireMinLen,
+				skipTracks:           g.SkipTracks,
+				orAccessed:           g.OrAccessed,
+			}
+			for _, fid := range g.RequireAnyFlags {
+				if fw := fid >> 6; int(fw) < FlagWords {
+					cg.hasFlags = true
+					cg.flagMask[fw] |= uint64(1) << (fid & 63)
+					cg.flagWordsMask |= uint32(1) << fw
+				}
+			}
+			subEOFGuardMask |= uint64(1) << i
+			subEOFGuards = append(subEOFGuards, cg)
 		}
 	}
 
@@ -4075,6 +4115,9 @@ func (b *Builder) compileStreaming(opts ...minirehs.Option) (*Program, error) {
 		subAutoStartMask:   subAutoStartMask,
 		regionEOF:          b.regionEOF,
 		subEOFOnlyMask:     subEOFOnlyMask,
+		subNoEOFMask:       subNoEOFMask,
+		subEOFGuardMask:    subEOFGuardMask,
+		subEOFGuards:       subEOFGuards,
 		deferredSketchMask: deferredSketchMask,
 		subFactories:       subFactories,
 		enclBadLinks:       append([]string(nil), b.enclBadLinks...),

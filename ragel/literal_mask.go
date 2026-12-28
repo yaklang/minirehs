@@ -24,6 +24,7 @@ type LiteralMask struct {
 	alpha                 [256]uint8
 	rowShift, outputShift uint8
 	trans                 []uint16
+	fastTrans             []uint16 // when non-nil, pre-shifted compact table with bit 15 = hasOutput
 	output                [][2]uint64
 	single                int
 	minLen, maxLen        int
@@ -112,8 +113,31 @@ func (m *LiteralMask) buildTransitions(items []acItem, alpha [256]byte, width, n
 		for i, x := range m.trans {
 			m.trans[i] = x << shift
 		}
+		if len(m.trans) <= 1<<15 {
+			ft := make([]uint16, len(m.trans))
+			for i, x := range m.trans {
+				st := x >> shift
+				if m.output[st][0]|m.output[st][1] != 0 {
+					ft[i] = x | 0x8000
+				} else {
+					ft[i] = x
+				}
+			}
+			m.fastTrans = ft
+		}
 	} else {
 		m.rowShift = shift
+		if len(m.output) < 1<<15 {
+			ft := make([]uint16, len(m.trans))
+			for i, st := range m.trans {
+				if m.output[st][0]|m.output[st][1] != 0 {
+					ft[i] = st | 0x8000
+				} else {
+					ft[i] = st
+				}
+			}
+			m.fastTrans = ft
+		}
 	}
 }
 
@@ -215,6 +239,50 @@ func matchLiterals[T []byte | string](m *LiteralMask, data T) (lo, hi uint64) {
 			seen |= state
 		}
 		return p.outputs(seen)
+	}
+	if ft := m.fastTrans; len(ft) > 0 {
+		alpha := &m.alpha
+		output := m.output
+		if m.rowShift == 0 {
+			outShift := m.outputShift & literalShiftMask
+			state := 0
+			for i := 0; i < len(data); i++ {
+				x := ft[state|int(alpha[data[i]])]
+				state = int(x & 0x7fff)
+				if x >= 0x8000 {
+					v := &output[state>>outShift]
+					lo |= v[0]
+					hi |= v[1]
+				}
+			}
+			return
+		}
+		rowShift := m.rowShift & literalShiftMask
+		state := 0
+		for i := 0; i < len(data); i++ {
+			x := ft[(state<<rowShift)|int(alpha[data[i]])]
+			state = int(x & 0x7fff)
+			if x >= 0x8000 {
+				v := &output[state]
+				lo |= v[0]
+				hi |= v[1]
+			}
+		}
+		return
+	}
+	if m.rowShift == 0 {
+		trans := m.trans
+		alpha := &m.alpha
+		output := m.output
+		outShift := m.outputShift & literalShiftMask
+		state := 0
+		for i := 0; i < len(data); i++ {
+			state = int(trans[state|int(alpha[data[i]])])
+			v := &output[state>>outShift]
+			lo |= v[0]
+			hi |= v[1]
+		}
+		return
 	}
 	var state int
 	for i := 0; i < len(data); i++ {

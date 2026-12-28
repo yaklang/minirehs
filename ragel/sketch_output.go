@@ -1,5 +1,7 @@
 package ragel
 
+import "unsafe"
+
 // SketchBuffer12 accepts the selected folded gram stream from a region
 // scanner. The plan owns the storage bound. All deliveries for a lane
 // reuse the same storage. A normalized stream replaces raw only after EOF.
@@ -76,12 +78,18 @@ func (s *SketchBuffer12) DeferRegionCompactSketch12(t TrackKind, n int) []uint32
 // delivery. Use Keep to detach a ranking candidate before lane reuse.
 type DeferredSketch12 struct {
 	keys    []uint32
+	raw     []byte
+	norm    []byte
 	packed  uint16
 	decoded bool
+	lazy    bool
 }
 
 func (s *SketchBuffer12) View() DeferredSketch12 { return s.view }
 func (d DeferredSketch12) Width() int {
+	if d.lazy {
+		return len(d.raw)
+	}
 	if d.packed != 0 {
 		return int(d.packed)
 	}
@@ -93,14 +101,31 @@ func (d DeferredSketch12) Width() int {
 func (d DeferredSketch12) Packed() bool  { return d.packed != 0 }
 func (d DeferredSketch12) Decoded() bool { return d.decoded }
 func (d DeferredSketch12) Matches(decoded bool) bool {
+	if d.lazy {
+		if decoded {
+			return len(d.norm) > 0
+		}
+		return len(d.raw) > 0
+	}
 	return d.decoded == decoded && len(d.keys) != 0
 }
 
 // DeferredSketch returns an empty handle when this delivery uses eager
 // statistics, a different receiver or an incomplete field.
 func (o RegionOutput) DeferredSketch() DeferredSketch12 {
-	if o.Length(TrackRaw) == 0 {
+	if o.lane == nil || o.Length(TrackRaw) == 0 {
 		return DeferredSketch12{}
+	}
+	if o.lane.spectrumPending&specWantSketch != 0 {
+		raw := o.activeRaw()
+		if len(raw) == 0 {
+			return DeferredSketch12{}
+		}
+		return DeferredSketch12{
+			raw:  raw,
+			norm: o.activeNorm(),
+			lazy: true,
+		}
 	}
 	return o.lane.DeferredSketch()
 }
@@ -124,11 +149,34 @@ type KeptSketch12 struct {
 }
 
 func (d DeferredSketch12) Keep(dst *KeptSketch12) bool {
-	if len(d.keys) == 0 || dst == nil || len(d.keys) > len(dst.keys) {
+	if d.lazy || len(d.keys) == 0 || dst == nil || len(d.keys) > len(dst.keys) {
 		return false
 	}
 	dst.packed = d.packed
 	dst.count = uint8(copy(dst.keys[:], d.keys))
+	return true
+}
+
+// KeepView detaches the selected view (raw or decoded) into dst. For lazy
+// sketches up to 504 bytes, it copies raw bytes without hashing so evicted
+// ranking candidates pay zero sketch reduction cost.
+func (d DeferredSketch12) KeepView(dst *KeptSketch12, decoded bool) bool {
+	if dst == nil {
+		return false
+	}
+	if !d.lazy {
+		return d.decoded == decoded && d.Keep(dst)
+	}
+	src := d.raw
+	if decoded {
+		src = d.norm
+	}
+	if len(src) == 0 || len(src) > len(dst.keys)*4 {
+		return false
+	}
+	dst.packed = 0x8000 | uint16(len(src))
+	dst.count = 1
+	copy(unsafe.Slice((*byte)(unsafe.Pointer(&dst.keys[0])), len(dst.keys)*4), src)
 	return true
 }
 
@@ -137,6 +185,14 @@ func (s *KeptSketch12) Write(dst *[12]float32) bool {
 	if s == nil || s.count == 0 || dst == nil {
 		return false
 	}
+	if s.packed&0x8000 != 0 {
+		n := int(s.packed & 0x7fff)
+		src := unsafe.Slice((*byte)(unsafe.Pointer(&s.keys[0])), n)
+		var a sketchAccum
+		a.pushSlice(src)
+		a.finish(dst)
+		return true
+	}
 	reduceSketch12(dst, s.keys[:s.count], s.packed)
 	return true
 }
@@ -144,6 +200,16 @@ func (s *KeptSketch12) Write(dst *[12]float32) bool {
 func (d DeferredSketch12) Write(dst *[12]float32, decoded bool) bool {
 	if dst == nil || !d.Matches(decoded) {
 		return false
+	}
+	if d.lazy {
+		src := d.raw
+		if decoded {
+			src = d.norm
+		}
+		var a sketchAccum
+		a.pushSlice(src)
+		a.finish(dst)
+		return true
 	}
 	reduceSketch12(dst, d.keys, d.packed)
 	return true

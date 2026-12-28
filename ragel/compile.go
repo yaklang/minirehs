@@ -96,6 +96,9 @@ type Program struct {
 	subAutoStartMask   uint64
 	regionEOF          func(*ActionCtx, uint64, uint64) uint64
 	subEOFOnlyMask     uint64
+	subNoEOFMask       uint64
+	subEOFGuardMask    uint64
+	subEOFGuards       []compiledSubEOFGuard
 	deferredSketchMask uint64
 	subFactories       []func() TrackState
 	enclBadLinks       []string

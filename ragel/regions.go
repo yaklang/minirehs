@@ -15,7 +15,7 @@ type RegionLimits struct {
 type RegionStats struct {
 	Seen, Scanned, Skipped int
 	Bytes, Batches         int
-	FastScalars            int
+	FastScalars int
 }
 
 // RegionVisitor receives a completed, independent scan in submission order.
@@ -289,8 +289,16 @@ func (s *RegionScanner) push(index int, data []byte, mode regionMode) (bool, err
 		return false, nil
 	}
 	s.stats.Bytes += len(data)
-	if fastPolicy != 0 && s.visit == nil && mayBeFastScalarO1(data, fastPolicy) {
-		if cls := s.program.tryFastScalarGo(data, fastPolicy, s.opts.FastIdentVetoMasks, s.opts.FastPrefix4Veto); cls != ScalarNone {
+	if s.visit == nil && fastPolicy != 0 {
+		var cls ScalarClass
+		if len(data) == 0 {
+			if fastPolicy&FastScalarEmpty != 0 {
+				cls = ScalarEmpty
+			}
+		} else if mayBeFastScalarO1(data, fastPolicy) {
+			cls = tryFastScalarGo(data, fastPolicy, s.opts.FastIdentVetoMasks, s.opts.FastPrefix4Veto)
+		}
+		if cls != ScalarNone {
 			var b outputBinding
 			if d := s.outputs; d != nil && (d.listening() || d.commit != nil) {
 				b = d.slots[curPending]
@@ -305,7 +313,7 @@ func (s *RegionScanner) push(index int, data []byte, mode regionMode) (bool, err
 				}
 				if b.active || d.all || s.visit == nil {
 					var win SyntaxWindow
-					if s.opts.EnableSyntaxWindow {
+					if s.opts.EnableSyntaxWindow && cls != ScalarEmpty {
 						win = computeFastSyntaxWindowGo(data, cls)
 					}
 					out := RegionOutput{
@@ -327,6 +335,9 @@ func (s *RegionScanner) push(index int, data []byte, mode regionMode) (bool, err
 			}
 			return true, nil
 		}
+		// Already rejected by tryFastScalarGo for this exact input; skip
+		// redundant re-checks in scanStreamArenaWS and C99 arena dispatch.
+		fastPolicy = 0
 	}
 	if s.arenaOn {
 		a := s.arena
@@ -471,26 +482,27 @@ func (s *RegionScanner) flushArena() error {
 		return nil
 	}
 	needPrimary := min(n, len(s.lanes))
-	for i := 0; i < n; i++ {
-		if i < len(s.lanes) {
-			if s.lanes[i] == nil {
-				sc, err := s.program.newScratch(true)
-				if err != nil {
-					s.abort()
-					return err
-				}
-				sc.regionLaneIndex = uint8(i)
-				s.lanes[i] = sc
-			}
-			a.lanes[i] = s.lanes[i]
-		} else if a.lanes[i] == nil {
+	for k := 0; k < needPrimary; k++ {
+		if s.lanes[k] == nil {
 			sc, err := s.program.newScratch(true)
 			if err != nil {
 				s.abort()
 				return err
 			}
-			sc.regionLaneIndex = uint8(i)
-			a.lanes[i] = sc
+			sc.regionLaneIndex = uint8(k)
+			s.lanes[k] = sc
+		}
+		a.lanes[k] = s.lanes[k]
+	}
+	for k := len(s.lanes); k < n; k++ {
+		if a.lanes[k] == nil {
+			sc, err := s.program.newScratch(true)
+			if err != nil {
+				s.abort()
+				return err
+			}
+			sc.regionLaneIndex = uint8(k)
+			a.lanes[k] = sc
 		}
 	}
 	lanes := a.lanes[:n]
@@ -589,11 +601,9 @@ func (s *RegionScanner) flushArena() error {
 			uModes[uCount] = a.modes[i]
 			uCount++
 		}
-		if uCount > 0 {
-			if err := s.program.scanStreamArenaWS(uData[:uCount], s.ctx, s.opts, uLanes[:uCount], uModes[:uCount], s.ensureExecWS()); err != nil {
-				s.abort()
-				return err
-			}
+		if err := s.program.scanStreamArenaWS(uData[:uCount], s.ctx, s.opts, uLanes[:uCount], uModes[:uCount], s.ensureExecWS()); err != nil {
+			s.abort()
+			return err
 		}
 		s.stats.Batches += (n + len(s.data) - 1) / len(s.data)
 		for i := 0; i < n; i++ {

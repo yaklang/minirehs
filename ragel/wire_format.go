@@ -2,10 +2,10 @@ package ragel
 
 import (
 	"bytes"
-	"compress/gzip"
-	"compress/zlib"
 	"encoding/base64"
 	"io"
+
+	"github.com/klauspost/compress/flate"
 )
 
 // WireFormatBits identifies generic binary/text wire serialization containers
@@ -92,13 +92,15 @@ type WireFormatFacts struct {
 }
 
 type wireFormatMemo struct {
-	valid [2]bool
-	plan  [2]*WireFormatPlan
-	facts [2]WireFormatFacts
+	valid     [2]bool
+	authValid [2]bool
+	plan      [2]*WireFormatPlan
+	facts     [2]WireFormatFacts
 }
 
 func (m *wireFormatMemo) reset() {
 	m.valid = [2]bool{}
+	m.authValid = [2]bool{}
 }
 
 // EvalWireFormat probes binary/text wire serialization containers (Java/PHP/
@@ -119,7 +121,33 @@ func (o RegionOutput) EvalWireFormat(tr TrackKind, p *WireFormatPlan, checkAutho
 	if tr == TrackDecoded {
 		slot = 1
 	}
-	if !checkAuthority && d.views.wire.valid[slot] && d.views.wire.plan[slot] == p {
+	if d.views.wire.valid[slot] && d.views.wire.plan[slot] == p {
+		if !checkAuthority || d.views.wire.authValid[slot] {
+			return d.views.wire.facts[slot], true
+		}
+		vk := ViewRaw
+		if tr == TrackDecoded {
+			vk = ViewDecoded
+		}
+		data, _, _, _, ok := o.resolveView(ViewSpec{Kind: vk, MaxBytes: p.spec.MaxBytes})
+		if !ok || len(data) < 4 {
+			return WireFormatFacts{}, false
+		}
+		if len(data) > p.spec.MaxBytes {
+			data = data[:p.spec.MaxBytes]
+		}
+		var m0 uint64
+		if st := o.BorrowStats(); st != nil {
+			if tr == TrackRaw {
+				m0 = st.RawByteMask[0]
+			} else {
+				m0 = st.NormByteMask[0]
+			}
+		} else {
+			m0, _ = asciiMask2(data)
+		}
+		p.evalAuthorityDiff(trimASCIISpace(data), m0, &d.views.wire.facts[slot])
+		d.views.wire.authValid[slot] = true
 		return d.views.wire.facts[slot], true
 	}
 	vk := ViewRaw
@@ -134,13 +162,65 @@ func (o RegionOutput) EvalWireFormat(tr TrackKind, p *WireFormatPlan, checkAutho
 		data = data[:p.spec.MaxBytes]
 	}
 	var out WireFormatFacts
-	p.evalAll(data, d.views, checkAuthority, &out)
-	if !checkAuthority {
-		d.views.wire.valid[slot] = true
-		d.views.wire.plan[slot] = p
-		d.views.wire.facts[slot] = out
+	var m0, m1 uint64
+	if st := o.BorrowStats(); st != nil {
+		if tr == TrackRaw {
+			m0, m1 = st.RawByteMask[0], st.RawByteMask[1]
+		} else {
+			m0, m1 = st.NormByteMask[0], st.NormByteMask[1]
+		}
+	} else {
+		m0, m1 = asciiMask2(data)
 	}
+	p.evalAllMasked(data, m0, m1, d.views, checkAuthority, &out)
+	d.views.wire.valid[slot] = true
+	d.views.wire.authValid[slot] = checkAuthority
+	d.views.wire.plan[slot] = p
+	d.views.wire.facts[slot] = out
 	return out, true
+}
+
+// EvalAuthorityDiff evaluates only the RFC 3986 authority-differential step
+// of a WireFormatPlan without running binary/serialization/dictionary probes.
+func (o RegionOutput) EvalAuthorityDiff(tr TrackKind, p *WireFormatPlan) (AuthorityDiffFacts, bool) {
+	if p == nil || p.spec.Reference == nil {
+		return AuthorityDiffFacts{}, false
+	}
+	d := o.delivery
+	if d == nil {
+		return AuthorityDiffFacts{}, false
+	}
+	slot := 0
+	if tr == TrackDecoded {
+		slot = 1
+	}
+	if d.views != nil && d.views.wire.valid[slot] && d.views.wire.authValid[slot] && d.views.wire.plan[slot] == p {
+		return d.views.wire.facts[slot].Authority, true
+	}
+	vk := ViewRaw
+	if tr == TrackDecoded {
+		vk = ViewDecoded
+	}
+	data, _, _, _, ok := o.resolveView(ViewSpec{Kind: vk, MaxBytes: p.spec.MaxBytes})
+	if !ok || len(data) < 4 {
+		return AuthorityDiffFacts{}, false
+	}
+	if len(data) > p.spec.MaxBytes {
+		data = data[:p.spec.MaxBytes]
+	}
+	var m0 uint64
+	if st := o.BorrowStats(); st != nil {
+		if tr == TrackRaw {
+			m0 = st.RawByteMask[0]
+		} else {
+			m0 = st.NormByteMask[0]
+		}
+	} else {
+		m0, _ = asciiMask2(data)
+	}
+	var out WireFormatFacts
+	p.evalAuthorityDiff(trimASCIISpace(data), m0, &out)
+	return out.Authority, true
 }
 
 // EvalWireFormatView evaluates the WireFormatPlan over an explicit ViewSpec
@@ -160,8 +240,48 @@ func (o RegionOutput) EvalWireFormatView(v ViewSpec, p *WireFormatPlan, checkAut
 		data = data[:p.spec.MaxBytes]
 	}
 	var out WireFormatFacts
-	p.evalAll(data, o.delivery.views, checkAuthority, &out)
+	m0, m1 := asciiMask2(data)
+	p.evalAllMasked(data, m0, m1, o.delivery.views, checkAuthority, &out)
 	return out, true
+}
+
+func (p *WireFormatPlan) evalAuthorityDiff(tb []byte, m0 uint64, out *WireFormatFacts) {
+	if p.spec.Reference != nil && len(tb) >= 4 && m0&(uint64(1)<<':') != 0 && bytes.IndexByte(tb, ':') >= 2 {
+		rf := p.spec.Reference.Read(tb)
+		if rf.Status == 0 && !rf.Dirty && rf.Start >= 0 && rf.End > rf.Start && rf.End <= len(tb) {
+			auth := tb[rf.Start:rf.End]
+			if rf.At >= rf.Start && rf.At < rf.End {
+				out.Authority.HasMultiAuthority = true
+				auth = tb[rf.At+1 : rf.End]
+			}
+			ip := classifyIPAuthorityBytes(auth)
+			if ip.Valid {
+				out.Authority.HostIPScope = ip.Scope
+				out.Authority.HostObfuscated = ip.Obfuscated
+			}
+		}
+	}
+}
+
+func (p *WireFormatPlan) matchGatedMasksMasked(b []byte, formats WireFormatBits, mask *[4]uint64, out *WireFormatFacts) {
+	for i := 0; i < WireFormatMaxMasks; i++ {
+		m := p.spec.Masks[i]
+		if m == nil {
+			continue
+		}
+		gate := p.spec.MaskFormatGate[i]
+		if gate != 0 && formats&gate == 0 {
+			continue
+		}
+		var lo, hi uint64
+		if mask != nil {
+			lo, hi = m.MatchesMasked(b, mask)
+		} else {
+			lo, hi = m.Matches(b)
+		}
+		out.MaskHits[i][0] |= lo
+		out.MaskHits[i][1] |= hi
+	}
 }
 
 func (p *WireFormatPlan) matchGatedMasks(b []byte, formats WireFormatBits, forceAll bool, out *WireFormatFacts) {
@@ -180,7 +300,19 @@ func (p *WireFormatPlan) matchGatedMasks(b []byte, formats WireFormatBits, force
 	}
 }
 
-func (p *WireFormatPlan) evalAll(sample []byte, cache *regionViewCache, checkAuthority bool, out *WireFormatFacts) {
+func asciiMask2(b []byte) (m0, m1 uint64) {
+	for i := 0; i < len(b); i++ {
+		c := b[i]
+		if c < 64 {
+			m0 |= uint64(1) << c
+		} else if c < 128 {
+			m1 |= uint64(1) << (c - 64)
+		}
+	}
+	return
+}
+
+func (p *WireFormatPlan) evalAllMasked(sample []byte, m0, m1 uint64, cache *regionViewCache, checkAuthority bool, out *WireFormatFacts) {
 	tb := trimASCIISpace(sample)
 	if len(tb) < 4 {
 		return
@@ -191,47 +323,41 @@ func (p *WireFormatPlan) evalAll(sample []byte, cache *regionViewCache, checkAut
 		out.Formats |= WireFmtPHP
 	} else if isPHPSerializedArray(tb) {
 		out.Formats |= WireFmtPHPArray
-	} else if bytes.IndexByte(tb, ':') > 0 && bytes.IndexByte(tb, '"') > 0 && bytes.IndexByte(tb, '{') > 0 && hasEmbeddedPHPObject(tb) {
+	} else if m0&(uint64(1)<<':'|uint64(1)<<'"') == (uint64(1)<<':'|uint64(1)<<'"') && m1&(uint64(1)<<('{'-64)) != 0 && hasEmbeddedPHPObject(tb) {
 		out.Formats |= WireFmtPHP
 	}
-	if tb[0] == '<' && bytes.IndexByte(tb, '>') > 2 {
+	if tb[0] == '<' && m0&(uint64(1)<<'>') != 0 && bytes.IndexByte(tb, '>') > 2 {
 		out.Formats |= WireFmtXML
-	} else if hasPrefixFoldASCII(tb, "<?xml") || hasPrefixFoldASCII(tb, "<!doctype") {
+	} else if tb[0] == '<' && (hasPrefixFoldASCII(tb, "<?xml") || hasPrefixFoldASCII(tb, "<!doctype")) {
 		out.Formats |= WireFmtXML
 	}
-	if bytes.IndexByte(tb, '!') >= 0 && (bytes.Index(tb, []byte("!!")) >= 0 || bytes.Index(tb, []byte("!ruby/")) >= 0) {
+	if m0&(uint64(1)<<'!') != 0 && (bytes.Index(tb, []byte("!!")) >= 0 || bytes.Index(tb, []byte("!ruby/")) >= 0) {
 		out.Formats |= WireFmtYAML
 	}
-	if (tb[0] == 'c' || tb[0] == '(') && bytes.IndexByte(tb, '\n') > 1 {
+	if (tb[0] == 'c' || tb[0] == '(') && m0&(uint64(1)<<'\n') != 0 {
 		out.Formats |= WireFmtPickle
 	}
 
 	// 2. Compact JWS (`eyJ<hdr>.<payload>.<sig>`)
-	if bytes.IndexByte(tb, '.') > 6 && bytes.Index(tb, []byte("eyJ")) >= 0 {
+	const eyJMask1 = (uint64(1) << ('e' - 64)) | (uint64(1) << ('y' - 64)) | (uint64(1) << ('J' - 64))
+	if m0&(uint64(1)<<'.') != 0 && m1&eyJMask1 == eyJMask1 && bytes.IndexByte(tb, '.') > 6 && bytes.Index(tb, []byte("eyJ")) >= 0 {
 		p.evalCompactJWS(tb, out)
 	}
 
 	// 3. Binary / Base64 / Hex / Gzip / Zlib containers
-	p.evalBinary(tb, cache, out)
+	p.evalBinaryMasked(tb, m0, m1, cache, out)
 
 	// 4. Match ONLY masks whose format gate is satisfied (or ungated slots).
-	p.matchGatedMasks(tb, out.Formats, false, out)
+	mask4 := [4]uint64{m0, m1, ^uint64(0), ^uint64(0)}
+	if m0|m1 != 0 {
+		p.matchGatedMasksMasked(tb, out.Formats, &mask4, out)
+	} else {
+		p.matchGatedMasks(tb, out.Formats, false, out)
+	}
 
 	// 5. Optional RFC 3986 authority differential
-	if checkAuthority && p.spec.Reference != nil && bytes.IndexByte(tb, ':') >= 2 {
-		rf := p.spec.Reference.Read(tb)
-		if rf.Status == 0 && !rf.Dirty && rf.Start >= 0 && rf.End > rf.Start && rf.End <= len(tb) {
-			auth := tb[rf.Start:rf.End]
-			if rf.At >= rf.Start && rf.At < rf.End {
-				out.Authority.HasMultiAuthority = true
-				auth = tb[rf.At+1 : rf.End]
-			}
-			ip := classifyIPAuthorityBytes(auth)
-			if ip.Valid {
-				out.Authority.HostIPScope = ip.Scope
-				out.Authority.HostObfuscated = ip.Obfuscated
-			}
-		}
+	if checkAuthority {
+		p.evalAuthorityDiff(tb, m0, out)
 	}
 }
 
@@ -333,44 +459,87 @@ func (p *WireFormatPlan) evalCompactJWS(sample []byte, out *WireFormatFacts) {
 	}
 }
 
-func (p *WireFormatPlan) evalBinary(sample []byte, cache *regionViewCache, out *WireFormatFacts) {
+type wireB64Prefix struct {
+	text []byte
+	m0   uint64
+	m1   uint64
+}
+
+var wireEmbeddedB64Prefixes = func() [9]wireB64Prefix {
+	raw := [9]string{"rO0AB", "H4sI", "eJx", "Tzo", "YTo", "gASV", "BAh", "/wEP", "/wEY"}
+	var out [9]wireB64Prefix
+	for i, s := range raw {
+		b := []byte(s)
+		m0, m1 := asciiMask2(b)
+		out[i] = wireB64Prefix{text: b, m0: m0, m1: m1}
+	}
+	return out
+}()
+
+func (p *WireFormatPlan) evalBinaryMasked(sample []byte, m0, m1 uint64, cache *regionViewCache, out *WireFormatFacts) {
 	p.inspectBinary(sample, 0, cache, out)
 	if len(sample) >= 8 {
-		if hn := decodeSpacedHexPrefix(sample, cache.hexBuf[:]); hn >= 4 &&
-			cache.hexBuf[0] == 0xac && cache.hexBuf[1] == 0xed && cache.hexBuf[2] == 0x00 && cache.hexBuf[3] == 0x05 {
-			out.Formats |= WireFmtHexWrapped | WireFmtJava
-			p.inspectBinary(cache.hexBuf[:hn], 1, cache, out)
+		c0 := sample[0] | 32
+		if c0 == 'a' || c0 == '\\' || c0 == ' ' || c0 == '\t' {
+			if hn := decodeSpacedHexPrefix(sample, cache.hexBuf[:]); hn >= 4 &&
+				cache.hexBuf[0] == 0xac && cache.hexBuf[1] == 0xed && cache.hexBuf[2] == 0x00 && cache.hexBuf[3] == 0x05 {
+				out.Formats |= WireFmtHexWrapped | WireFmtJava
+				p.inspectBinary(cache.hexBuf[:hn], 1, cache, out)
+			}
 		}
 	}
 	// Base64-encoded binary container prefixes (Java/Gzip/Zlib/PHP/Pickle/Ruby/.NET),
-	// including when embedded inside a surrounding structured parameter.
+	// gated in O(1) by exact-case ASCII presence bitmasks and Base64 token boundaries.
 	embeddedDecoded := false
-	for _, pfx := range [...][]byte{
-		[]byte("rO0AB"), []byte("H4sI"), []byte("eJx"),
-		[]byte("Tzo"), []byte("YTo"), []byte("gASV"),
-		[]byte("BAh"), []byte("/wEP"), []byte("/wEY"),
-	} {
-		if idx := bytes.Index(sample, pfx); idx >= 0 && len(sample)-idx >= 12 {
-			end := idx
-			for end < len(sample) && end-idx < len(cache.b64Buf) {
-				c := sample[end]
-				if isAlphaASCII(c) || (c >= '0' && c <= '9') || c == '+' || c == '/' || c == '=' || c == '-' || c == '_' {
-					end++
-					continue
-				}
-				break
+	if len(sample) >= 12 {
+		for i := range wireEmbeddedB64Prefixes {
+			pfx := &wireEmbeddedB64Prefixes[i]
+			if (m0&pfx.m0) != pfx.m0 || (m1&pfx.m1) != pfx.m1 {
+				continue
 			}
-			if bn := decodeCleanB64Prefix(sample[idx:end], cache.b64Buf[:]); bn >= 4 {
-				prevFmt := out.Formats
-				p.inspectBinary(cache.b64Buf[:bn], 1, cache, out)
-				if out.Formats != prevFmt {
-					out.Formats |= WireFmtBase64Wrapped
-					embeddedDecoded = true
+			for searchPos := 0; searchPos+12 <= len(sample); {
+				rel := bytes.Index(sample[searchPos:], pfx.text)
+				if rel < 0 {
+					break
+				}
+				idx := searchPos + rel
+				searchPos = idx + 1
+				if idx > 0 && pfx.text[0] != '/' {
+					pb := sample[idx-1]
+					if isAlphaASCII(pb) || (pb >= '0' && pb <= '9') || pb == '+' || pb == '/' || pb == '-' || pb == '_' {
+						if !(idx >= 3 && sample[idx-3] == '%' && ASCIIHexValue(sample[idx-2]) >= 0 && ASCIIHexValue(pb) >= 0) {
+							continue
+						}
+					}
+				}
+				if len(sample)-idx < 12 {
+					break
+				}
+				end := idx
+				for end < len(sample) && end-idx < len(cache.b64Buf) {
+					c := sample[end]
+					if isAlphaASCII(c) || (c >= '0' && c <= '9') || c == '+' || c == '/' || c == '=' || c == '-' || c == '_' {
+						end++
+						continue
+					}
+					break
+				}
+				if bn := decodeCleanB64Prefix(sample[idx:end], cache.b64Buf[:]); bn >= 4 {
+					prevFmt := out.Formats
+					p.inspectBinary(cache.b64Buf[:bn], 1, cache, out)
+					if out.Formats != prevFmt {
+						out.Formats |= WireFmtBase64Wrapped
+						embeddedDecoded = true
+						break
+					}
 				}
 			}
 		}
 	}
-	if !embeddedDecoded && len(sample) >= 8 && len(sample) <= len(cache.b64Buf) && (out.Formats&(WireFmtXML|WireFmtYAML|WireFmtCompactJWS) == 0) {
+	const wfB64SpaceM0 = uint64(0x3ff<<'0') | (1 << '+') | (1 << '-') | (1 << '/') | (1 << '=') | (1 << ' ') | (1 << '\t') | (1 << '\r') | (1 << '\n')
+	const wfB64SpaceM1 = uint64(0x3ffffff<<('A'-64)) | uint64(0x3ffffff<<('a'-64)) | (1 << ('_' - 64))
+	if !embeddedDecoded && len(sample) >= 8 && len(sample) <= len(cache.b64Buf) && (out.Formats&(WireFmtXML|WireFmtYAML|WireFmtCompactJWS) == 0) &&
+		(m0&^wfB64SpaceM0)|(m1&^wfB64SpaceM1) == 0 {
 		if bn := decodeCleanB64Prefix(sample, cache.b64Buf[:]); bn >= 4 {
 			prevFmt := out.Formats
 			p.inspectBinary(cache.b64Buf[:bn], 1, cache, out)
@@ -386,7 +555,7 @@ func (p *WireFormatPlan) inspectBinary(b []byte, layer uint8, cache *regionViewC
 		return
 	}
 	// Decompress Gzip / Zlib using pooled readers (zero steady-state heap allocs).
-	if layer < 2 && ((b[0] == 0x1f && b[1] == 0x8b) || (b[0] == 0x78 && (b[1] == 0x9c || b[1] == 0xda || b[1] == 0x01))) {
+	if layer < 2 && isPlausibleCompressedHeader(b) {
 		out.Formats |= WireFmtCompressed
 		if dec := decompressBoundedPooled(b, cache, p.spec.MaxDecompBytes); len(dec) >= 4 {
 			p.inspectBinary(dec, layer+1, cache, out)
@@ -443,8 +612,19 @@ func isPHPSerializedObject(b []byte) bool {
 }
 
 func hasEmbeddedPHPObject(b []byte) bool {
-	for i := 0; i+8 <= len(b); i++ {
-		if (b[i] == 'O' || b[i] == 'o' || b[i] == 'C' || b[i] == 'c') && b[i+1] == ':' &&
+	for pos := 1; pos+7 <= len(b); {
+		rel := bytes.IndexByte(b[pos:], ':')
+		if rel < 0 {
+			return false
+		}
+		colon := pos + rel
+		pos = colon + 1
+		i := colon - 1
+		if i+8 > len(b) {
+			return false
+		}
+		c := b[i]
+		if (c == 'O' || c == 'o' || c == 'C' || c == 'c') &&
 			(i == 0 || b[i-1] == '{' || b[i-1] == ';' || b[i-1] == '"' || b[i-1] == '\'' || b[i-1] == ' ' || b[i-1] == '=') {
 			if isPHPSerializedObject(b[i:]) {
 				return true
@@ -488,6 +668,30 @@ func extractJSONStringValue(b []byte) []byte {
 	return b[start:i]
 }
 
+func isPlausibleCompressedHeader(b []byte) bool {
+	if len(b) >= 18 && b[0] == 0x1f && b[1] == 0x8b && b[2] == 0x08 && (b[3]&0xe0) == 0 {
+		return true
+	}
+	if len(b) >= 10 && b[0] == 0x78 && (b[1] == 0x9c || b[1] == 0xda || b[1] == 0x01) {
+		btype := (b[2] >> 1) & 3
+		if btype == 3 {
+			return false
+		}
+		if btype == 0 {
+			if len(b) < 7 {
+				return false
+			}
+			ln := uint16(b[3]) | (uint16(b[4]) << 8)
+			nln := uint16(b[5]) | (uint16(b[6]) << 8)
+			if ln != ^nln {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
 func decompressBoundedPooled(b []byte, cache *regionViewCache, limit int) []byte {
 	if cache == nil || limit <= 0 {
 		return nil
@@ -495,39 +699,43 @@ func decompressBoundedPooled(b []byte, cache *regionViewCache, limit int) []byte
 	if limit > len(cache.decompBuf) {
 		limit = len(cache.decompBuf)
 	}
-	cache.br.Reset(b)
 	var r io.Reader
-	if b[0] == 0x1f && b[1] == 0x8b {
-		if cache.gzipR == nil {
-			gr, err := gzip.NewReader(&cache.br)
-			if err != nil {
-				return nil
-			}
-			cache.gzipR = gr
-		} else if err := cache.gzipR.Reset(&cache.br); err != nil {
+	isGzip := len(b) >= 2 && b[0] == 0x1f && b[1] == 0x8b
+	if isGzip {
+		cache.br.Reset(b)
+		if err := cache.gzipR.Reset(&cache.br); err != nil {
+			cache.br.Reset(nil)
 			return nil
 		}
-		r = cache.gzipR
+		cache.gzipR.Multistream(false)
+		r = &cache.gzipR
 	} else {
-		if cache.zlibR == nil {
-			zr, err := zlib.NewReader(&cache.br)
-			if err != nil {
-				return nil
-			}
-			cache.zlibR = zr
-		} else if zr, ok := cache.zlibR.(zlib.Resetter); !ok || zr.Reset(&cache.br, nil) != nil {
+		if len(b) < 3 {
 			return nil
 		}
-		r = cache.zlibR
+		cache.br.Reset(b[2:])
+		if cache.flateR == nil {
+			cache.flateR = flate.NewReader(&cache.br)
+		} else if zr, ok := cache.flateR.(flate.Resetter); !ok || zr.Reset(&cache.br, nil) != nil {
+			cache.br.Reset(nil)
+			return nil
+		}
+		r = cache.flateR
 	}
 	total := 0
 	for total < limit {
 		n, err := r.Read(cache.decompBuf[total:limit])
 		total += n
-		if err != nil {
+		if err != nil || n == 0 {
 			break
 		}
 	}
+	if isGzip {
+		_ = cache.gzipR.Close()
+	} else if cache.flateR != nil {
+		_ = cache.flateR.Close()
+	}
+	cache.br.Reset(nil)
 	return cache.decompBuf[:total]
 }
 
@@ -568,12 +776,13 @@ func decodeCleanB64Prefix(src, dst []byte) int {
 		return 0
 	}
 	// Quick alphabet validation
-	hasURL := false
+	hasURL, hasStd := false, false
 	for _, c := range clean {
 		if isAlphaASCII(c) || (c >= '0' && c <= '9') || c == '=' {
 			continue
 		}
 		if c == '+' || c == '/' {
+			hasStd = true
 			continue
 		}
 		if c == '-' || c == '_' {
@@ -582,13 +791,22 @@ func decodeCleanB64Prefix(src, dst []byte) int {
 		}
 		return 0
 	}
+	if hasURL && hasStd {
+		return 0
+	}
 	enc := base64.StdEncoding
 	if hasURL {
 		enc = base64.RawURLEncoding
 		clean = bytes.TrimRight(clean, "=")
-	} else if len(clean)%4 != 0 {
+		if len(clean) < 8 || len(clean)&3 == 1 {
+			return 0
+		}
+	} else if len(clean)&3 != 0 {
 		enc = base64.RawStdEncoding
 		clean = bytes.TrimRight(clean, "=")
+		if len(clean) < 8 || len(clean)&3 == 1 {
+			return 0
+		}
 	}
 	n, err := enc.Decode(dst, clean)
 	if err != nil || n < 4 {

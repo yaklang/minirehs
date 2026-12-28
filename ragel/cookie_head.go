@@ -10,6 +10,7 @@ import (
 // bits request only the actions produced by this edge.
 type cookieHeadPlan struct {
 	phrase                 *PhrasePlan
+	phraseStart            [4]uint64
 	names                  bool
 	symbol                 [256]uint64
 	shift                  uint8
@@ -454,52 +455,96 @@ func (p *cookieHeadPlan) read(raw []byte, a int, out *CookiePair, e *CookieEvent
 	phrase := p.phrase
 	if out.First {
 		phrase = nil
+	} else if phrase != nil && a < len(raw) && p.phraseStart[raw[a]>>6]&(uint64(1)<<(raw[a]&63)) == 0 {
+		phrase = nil
 	}
+	nameSide := p.nameSide
 	var prefixes uint64
 	var classes Class
 	var sticky, committed uint64
 	var shape uint32
 	end, colon := a, -1
-	for i = a; i < len(raw); i++ {
-		b := raw[i]
-		sym := p.symbol[b]
-		if sym&stop != 0 {
-			break
-		}
-		state = p.step(state, sym)
-		if phrase != nil && !prior.phrases.outer(phrase, b, state&headSpace != 0) {
-			phrase = nil
-		}
-		if p.nameSide != nil && form != 0 {
-			form = p.nameSide.next[form][b]
-		}
-		seen |= state
-		shape += uint32(sym)
-		h = (h ^ uint32(b)) * 16777619
-		if tail != 0 {
-			tail = p.advanceTail(e, &prefixes, tail, b, state&headSpace != 0, h, i, &prior)
-		}
-		if state&(headWord|headSpace|headColon) != 0 {
-			if state&headWord != 0 {
-				row := &p.out[state&headRow]
-				if row.resume != 0 {
-					tail, prefixes = row.resume, row.fragmentFacts&p.prefixFacts
-					p.observePrefix(e, h, prefixes)
-					if tail>>cookieSpanShift != 0 {
-						tail = p.span.start(e, tail, i-a, b)
+	if phrase == nil && nameSide == nil {
+		symTab := &p.symbol
+		nextTab := p.next
+		shift := p.shift & 15
+		for i = a; i < len(raw); i++ {
+			b := raw[i]
+			sym := symTab[b]
+			if sym&stop != 0 {
+				break
+			}
+			state = nextTab[int(state&headRow)<<shift|int(byte(sym>>32))]
+			seen |= state
+			shape += uint32(sym)
+			h = (h ^ uint32(b)) * 16777619
+			if tail != 0 {
+				tail = p.advanceTail(e, &prefixes, tail, b, state&headSpace != 0, h, i, &prior)
+			}
+			if state&(headWord|headSpace|headColon) != 0 {
+				if state&headWord != 0 {
+					row := &p.out[state&headRow]
+					if row.resume != 0 {
+						tail, prefixes = row.resume, row.fragmentFacts&p.prefixFacts
+						p.observePrefix(e, h, prefixes)
+						if tail>>cookieSpanShift != 0 {
+							tail = p.span.start(e, tail, i-a, b)
+						}
 					}
+					classes |= row.nameHit
+					sticky |= row.fragment & p.sticky
 				}
-				classes |= row.nameHit
-				sticky |= row.fragment & p.sticky
+				if state&headSpace != 0 {
+					continue
+				}
+				if state&headColon != 0 && p.out[trimmed&headRow].orphan {
+					colon = i
+				}
 			}
-			if state&headSpace != 0 {
-				continue
-			}
-			if state&headColon != 0 && p.out[trimmed&headRow].orphan {
-				colon = i
-			}
+			end, trimmed, committed = i+1, state, sticky
 		}
-		end, trimmed, committed = i+1, state, sticky
+	} else {
+		for i = a; i < len(raw); i++ {
+			b := raw[i]
+			sym := p.symbol[b]
+			if sym&stop != 0 {
+				break
+			}
+			state = p.step(state, sym)
+			if phrase != nil && !prior.phrases.outer(phrase, b, state&headSpace != 0) {
+				phrase = nil
+			}
+			if nameSide != nil && form != 0 {
+				form = nameSide.next[form][b]
+			}
+			seen |= state
+			shape += uint32(sym)
+			h = (h ^ uint32(b)) * 16777619
+			if tail != 0 {
+				tail = p.advanceTail(e, &prefixes, tail, b, state&headSpace != 0, h, i, &prior)
+			}
+			if state&(headWord|headSpace|headColon) != 0 {
+				if state&headWord != 0 {
+					row := &p.out[state&headRow]
+					if row.resume != 0 {
+						tail, prefixes = row.resume, row.fragmentFacts&p.prefixFacts
+						p.observePrefix(e, h, prefixes)
+						if tail>>cookieSpanShift != 0 {
+							tail = p.span.start(e, tail, i-a, b)
+						}
+					}
+					classes |= row.nameHit
+					sticky |= row.fragment & p.sticky
+				}
+				if state&headSpace != 0 {
+					continue
+				}
+				if state&headColon != 0 && p.out[trimmed&headRow].orphan {
+					colon = i
+				}
+			}
+			end, trimmed, committed = i+1, state, sticky
+		}
 	}
 	if wire != nil && seen&headNUL != 0 {
 		wire.nul = true

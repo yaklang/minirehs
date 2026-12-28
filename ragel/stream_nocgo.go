@@ -44,6 +44,10 @@ func (p *Program) checkC99FastCertified(_ *Scratch, _ bool) (ScalarClass, bool) 
 	return ScalarNone, false
 }
 
+func (p *Program) finishArenaCleanC99(_ []byte, _ *StreamOptions, _ *Scratch, _ *scanLoopVars) bool {
+	return false
+}
+
 func (p *Program) runC99ArenaFast(_ [][]byte, _ []*Scratch, _ []scanLoopVars, _ []bool, _ *StreamOptions) {
 }
 
@@ -56,6 +60,8 @@ func (p *Program) runC99TracksBatchFast(_ []*Scratch, _ []scanLoopVars, _ []c99T
 func (p *Program) rawPrefix(data []byte, sc *Scratch, lv *scanLoopVars) int { return 0 }
 
 func (p *Program) ensureMorphemeC99(_ *Scratch, _ []byte) {}
+
+func (p *Program) ensureSpectrumC99(_ *Scratch, _ []byte, _ uint8) {}
 
 type nativeRegionStart struct{}
 

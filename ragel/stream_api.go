@@ -85,6 +85,9 @@ const (
 	ScalarPlainIdent  // [A-Za-z0-9-]+ (1..64 bytes)
 	ScalarSimpleIdent // [A-Za-z0-9_-]+ (1..64 bytes, contains '_')
 	ScalarDottedIdent // [A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+ (1..64 bytes)
+	ScalarHexDigest   // [0-9a-fA-F]{8,4096} free of FastPrefix4Veto
+	ScalarDateTime    // ISO-8601 or RFC-1123 timestamp
+	ScalarQuotedHex   // "hex" or W/"hex" (4..96 bytes, RFC 9110 entity tag)
 )
 
 // FastScalarPolicy selects which universal scalar grammars may short-circuit
@@ -95,12 +98,15 @@ const (
 	FastScalarNone        FastScalarPolicy = 0
 	FastScalarEmpty       FastScalarPolicy = 1 << 0
 	FastScalarBoolNull    FastScalarPolicy = 1 << 1
-	FastScalarUnsignedInt FastScalarPolicy = 1 << 2 // [0-9]{1,24}
-	FastScalarSignedInt   FastScalarPolicy = 1 << 3 // -[0-9]{1,23}
-	FastScalarDecimal     FastScalarPolicy = 1 << 4 // -?[0-9]+\.[0-9]{1,8} (width <= 20)
-	FastScalarUUID        FastScalarPolicy = 1 << 5 // 36-byte 8-4-4-4-12 hex UUID free of FastPrefix4Veto
-	FastScalarSlash       FastScalarPolicy = 1 << 6 // "/"
-	FastScalarIdent       FastScalarPolicy = 1 << 7 // [A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)* (1..64B) free of FastIdentVetoMasks & FastPrefix4Veto
+	FastScalarUnsignedInt FastScalarPolicy = 1 << 2  // [0-9]{1,24}
+	FastScalarSignedInt   FastScalarPolicy = 1 << 3  // -[0-9]{1,23}
+	FastScalarDecimal     FastScalarPolicy = 1 << 4  // -?[0-9]+\.[0-9]{1,8} (width <= 20)
+	FastScalarUUID        FastScalarPolicy = 1 << 5  // 36-byte 8-4-4-4-12 hex UUID free of FastPrefix4Veto
+	FastScalarSlash       FastScalarPolicy = 1 << 6  // "/"
+	FastScalarIdent       FastScalarPolicy = 1 << 7  // [A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)* (1..64B) free of FastIdentVetoMasks & FastPrefix4Veto
+	FastScalarHexDigest   FastScalarPolicy = 1 << 8  // [0-9a-fA-F]{8,4096} free of FastPrefix4Veto
+	FastScalarDateTime    FastScalarPolicy = 1 << 9  // ISO-8601 or RFC-1123 date/time string
+	FastScalarQuotedHex   FastScalarPolicy = 1 << 10 // "hex" or W/"hex" (4..96B)
 )
 
 // DecodeFlags records single-pass lexical escape observations on raw and normalized views.
@@ -314,6 +320,10 @@ const (
 	guardChainUnfencedHit
 	guardPrevTrimInSet
 	guardTagAttribute
+	guardFlagSet
+	guardAtEnd
+	guardMaxEnd
+	guardAtEndOrOffset
 )
 
 type flagWrapExpr struct {
@@ -351,14 +361,24 @@ func (*guardWrapExpr) isRagelExpr() {}
 
 type prefixRuleSpec struct {
 	enterDFA  uint8 // DFA id + 1 for a declarative EnterDFA action
+	skipSub   uint8 // SubMachineID + 1; skip rule when sub-machine is skipped
 	mode      PrefixMode
 	tracks    TrackMask
 	caseless  bool
 	exactTrim bool
 	hasFlag   bool
 	flag      FlagID
+	maxLen    int32 // 0 = unlimited; skip rule when track length exceeds maxLen
 	fn        ActionFunc
 	lits      []string
+}
+
+// PrefixGuard constrains a declarative prefix callback without entering Go
+// when the track exceeds MaxLen or when SkipSub is masked by SkipSubMachines.
+type PrefixGuard struct {
+	SkipSub    SubMachineID
+	HasSkipSub bool
+	MaxLen     int
 }
 
 type linePrefixRuleSpec struct {
@@ -566,12 +586,14 @@ func (d *ParallelDFABuilder) EOFAction(st DFAState, fn ActionFunc) {
 }
 
 type machineRuleSpec struct {
-	flagTest   bool
-	captureEnd uint8
-	restartDFA uint8
-	flagTestID FlagID
-	flagTestFn func(data []byte, start, end int) bool
-	expr       Expr
+	flagTest     bool
+	captureEnd   uint8
+	captureCount uint8
+	captureCap   uint8
+	restartDFA   uint8
+	flagTestID   FlagID
+	flagTestFn   func(data []byte, start, end int) bool
+	expr         Expr
 }
 
 type machineSpec struct {
@@ -693,6 +715,55 @@ func (b *Builder) SetRegionEOFFilter(fn func(ctx *ActionCtx, entered, accessed u
 		panic("ragel: expected a single non-nil region EOF filter")
 	}
 	b.regionEOF = fn
+}
+
+// SubEOFGuard declares static O(1) preconditions for invoking an EOF-only
+// TrackState's OnEOF hook. When none of the declared triggers hold (and
+// either OrAccessed is false or the sub-machine was not accessed on this
+// track), finalizeTrackEOF skips the sub-machine without constructing
+// ActionCtx or invoking RegionEOFFilter.
+type SubEOFGuard struct {
+	RequireAnyFlags      []FlagID
+	RequireReg           RegID
+	HasRequireReg        bool
+	RequireByteMask      [4]uint64
+	HasByteMask          bool
+	AllowOnDecodedEscape bool
+	AllowWrapByte        byte // if non-zero, allow when FirstByte==LastByte==AllowWrapByte && len>=AllowWrapMinLen
+	AllowWrapMinLen      int
+	RequireMinLen        int
+	SkipTracks           uint8 // bitmask of 1<<TrackKind
+	OrAccessed           bool
+	NeverEOF             bool
+}
+
+type compiledSubEOFGuard struct {
+	id                   uint8
+	hasFlags             bool
+	flagWordsMask        uint32
+	flagMask             [FlagWords]uint64
+	hasReg               bool
+	regID                RegID
+	hasByteMask          bool
+	allowOnDecodedEscape bool
+	allowWrapByte        byte
+	allowWrapMinLen      int
+	byteMask             [4]uint64
+	minLen               int
+	skipTracks           uint8
+	orAccessed           bool
+}
+
+// SetSubMachineEOFGuard attaches a static O(1) EOF precondition to an
+// EOF-only TrackState registered on this builder.
+func (b *Builder) SetSubMachineEOFGuard(id SubMachineID, g SubEOFGuard) {
+	if int(id) >= len(b.trackStateSpecs) {
+		panic("ragel: SetSubMachineEOFGuard invalid SubMachineID")
+	}
+	if b.subEOFGuards == nil {
+		b.subEOFGuards = make(map[SubMachineID]SubEOFGuard)
+	}
+	b.subEOFGuards[id] = g
 }
 
 // DefineParallelDFA declaratively defines a finite-state machine stepped in parallel per track.
@@ -877,6 +948,38 @@ func (b *Builder) GuardFlagClear(flag FlagID, e Expr) Expr {
 	return &guardWrapExpr{kind: guardFlagClear, argReg: RegID(flag), inner: e}
 }
 
+// GuardFlagSet constrains e to match only after flag has been set on the current track.
+func (b *Builder) GuardFlagSet(flag FlagID, e Expr) Expr {
+	if e == nil {
+		return nil
+	}
+	return &guardWrapExpr{kind: guardFlagSet, argReg: RegID(flag), inner: e}
+}
+
+// GuardAtEnd constrains e to match only when the match ends at the end of the track (mTo == len(track)).
+func (b *Builder) GuardAtEnd(e Expr) Expr {
+	if e == nil {
+		return nil
+	}
+	return &guardWrapExpr{kind: guardAtEnd, inner: e}
+}
+
+// GuardMaxEnd constrains e to match only when the match ends at or before limit (mTo <= limit).
+func (b *Builder) GuardMaxEnd(limit int32, e Expr) Expr {
+	if e == nil {
+		return nil
+	}
+	return &guardWrapExpr{kind: guardMaxEnd, argLimit: limit, inner: e}
+}
+
+// GuardAtEndOrOffset constrains e to match only when the match ends at min(len(track), limit).
+func (b *Builder) GuardAtEndOrOffset(limit int32, e Expr) Expr {
+	if e == nil {
+		return nil
+	}
+	return &guardWrapExpr{kind: guardAtEndOrOffset, argLimit: limit, inner: e}
+}
+
 // GuardChainUnfencedHit constrains e to match only after chain has recorded at least one unfenced completion on the current track.
 func (b *Builder) GuardChainUnfencedHit(chain ChainID, e Expr) Expr {
 	if e == nil {
@@ -1007,6 +1110,38 @@ func (b *Builder) CaptureEndOrCall(r RegID, e Expr, fn ActionFunc) {
 	ms.rules = append(ms.rules, machineRuleSpec{expr: b.Action(act, e), captureEnd: uint8(r + 1)})
 }
 
+// CaptureEndsOrCall appends up to cap exclusive match ends into consecutive
+// registers [first .. first+cap-1] while tracking the occupied slot count in
+// register count. When the window is full, or the end is not representable as
+// a positive int32, it invokes fn instead. Pure native scanners execute the
+// in-capacity path without yielding to Go.
+func (b *Builder) CaptureEndsOrCall(first, count RegID, cap int, e Expr, fn ActionFunc) {
+	if e == nil || fn == nil {
+		return
+	}
+	if cap < 1 || cap > 16 || int(first)+cap > MaxRegs || count >= MaxRegs ||
+		(count >= first && count < first+RegID(cap)) {
+		panic("ragel: invalid capture register window")
+	}
+	act := func(c *ActionCtx) {
+		if end := c.MatchEnd(); end > 0 && end <= 0x7fffffff {
+			if cnt := int(c.Reg(count)); cnt >= 0 && cnt < cap {
+				c.SetReg(first+RegID(cnt), int32(end))
+				c.SetReg(count, int32(cnt+1))
+				return
+			}
+		}
+		fn(c)
+	}
+	ms := b.ensureMachine(MachineMain)
+	ms.rules = append(ms.rules, machineRuleSpec{
+		expr:         b.Action(act, e),
+		captureEnd:   uint8(first + 1),
+		captureCount: uint8(count + 1),
+		captureCap:   uint8(cap),
+	})
+}
+
 // RuleRestartDFA restarts ParallelDFA id at DFAStart whenever e matches,
 // beginning transitions on the following byte. Pure DFAs execute natively in C99.
 func (b *Builder) RuleRestartDFA(id DFAID, e Expr) {
@@ -1054,6 +1189,40 @@ func (b *Builder) OnPrefix(mode PrefixMode, caseless bool, fn ActionFunc, lits .
 func (b *Builder) OnPrefixTrack(mode PrefixMode, tracks TrackMask, caseless bool, fn ActionFunc, lits ...string) {
 	b.ensureMachine(MachineMain)
 	(&MachineBuilder{b: b, m: &b.machines[MachineMain]}).OnPrefixTrack(mode, tracks, caseless, fn, lits...)
+}
+
+// OnPrefixTrackGuarded registers declarative prefix-tree literals restricted to
+// tracks and skipped natively when guard rejects the track length or sub-machine.
+func (b *Builder) OnPrefixTrackGuarded(mode PrefixMode, tracks TrackMask, caseless bool, guard PrefixGuard, fn ActionFunc, lits ...string) {
+	if fn == nil || len(lits) == 0 || tracks&TrackMaskAll == 0 {
+		return
+	}
+	var skipSub uint8
+	if guard.HasSkipSub {
+		if int(guard.SkipSub) >= MaxSubMachines {
+			panic("ragel: invalid prefix skip sub-machine")
+		}
+		skipSub = uint8(guard.SkipSub) + 1
+	}
+	var maxLen int32
+	if guard.MaxLen > 0 {
+		if guard.MaxLen > 0x7fffffff {
+			maxLen = 0x7fffffff
+		} else {
+			maxLen = int32(guard.MaxLen)
+		}
+	}
+	b.ensureMachine(MachineMain)
+	m := &b.machines[MachineMain]
+	m.prefixes = append(m.prefixes, prefixRuleSpec{
+		mode:     mode,
+		tracks:   tracks & TrackMaskAll,
+		caseless: caseless,
+		skipSub:  skipSub,
+		maxLen:   maxLen,
+		fn:       fn,
+		lits:     append([]string(nil), lits...),
+	})
 }
 
 // PrefixEnterDFA is equivalent to OnPrefixTrack with a single EnterDFA
@@ -1291,6 +1460,7 @@ type StreamOptions struct {
 	EnableWindowEntropy   bool
 	EnableSketch12        bool
 	SkipSubMachines       uint64
+	LazyEOFSubMachines    uint64
 	RoleSkipSubMachines   *[MaxFieldRoles]uint64
 	FastIdentVetoMasks    *[8][2]uint64
 	FastPrefix4Veto       *[4]uint32
@@ -1326,6 +1496,11 @@ type StreamOptions struct {
 	// LazyMorpheme defers EnableMorpheme collection during ScanStream / ScanStreamBatch
 	// until Program.EnsureMorpheme(sc, raw) is explicitly requested on that lane.
 	LazyMorpheme bool
+	// LazySpectrum defers 24-byte sliding window entropy during scanning until
+	// RegionOutput.EnsureSpectrum() / Program.EnsureSpectrum() is called, while
+	// keeping NEON morphology and deferred sketch keys intact on the main pass.
+	// Disabled automatically when ContentMinBytes > 0.
+	LazySpectrum bool
 	// MinC99Bytes optionally raises the minimum input / arena byte floor required
 	// before crossing CGO into the C99 kernel (0 uses package default).
 	MinC99Bytes int
@@ -1569,8 +1744,22 @@ type TrackTrimStats struct {
 	TrailWS      int
 	FirstByte    byte
 	LastByte     byte
+	LeadIdent64  bool
 	TrimSpaces   int
 	TrimNewlines int
+}
+
+func hasLeadIdent64(b []byte) bool {
+	if len(b) < 256 {
+		return false
+	}
+	for i := 0; i < 64; i++ {
+		c := b[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-') {
+			return false
+		}
+	}
+	return true
 }
 
 // BuildByteSetMask precomputes a 256-bit byte membership mask for O(1) StreamStats or slice byte-set tests.
@@ -1681,6 +1870,24 @@ func (c *ActionCtx) TrackBytes() []byte   { return c.trackBuf }
 func (c *ActionCtx) Scratch() *Scratch    { return c.sc }
 func (c *ActionCtx) Stats() *StreamStats  { return &c.sc.Stats }
 func (c *ActionCtx) FieldRole() FieldRole { return c.sc.fieldRole }
+
+// ClassifyTrack runs a compiled whole-buffer ASCIIClassifier over the active
+// track bytes inside a callback without exposing raw slices.
+func (c *ActionCtx) ClassifyTrack(plan *ASCIIClassifier) uint64 {
+	if c == nil || plan == nil {
+		return 0
+	}
+	return plan.Classify(c.trackBuf)
+}
+
+// ClassifyTrackPrefix runs a compiled ASCIIClassifier over the exact n-byte
+// prefix of the active track without exposing raw slices.
+func (c *ActionCtx) ClassifyTrackPrefix(plan *ASCIIClassifier, n int) uint64 {
+	if c == nil || plan == nil || n <= 0 || len(c.trackBuf) < n {
+		return 0
+	}
+	return plan.Classify(c.trackBuf[:n])
+}
 func (c *ActionCtx) MatchedBytes() []byte {
 	if c.mFrom < 0 || c.mTo > len(c.trackBuf) || c.mFrom > c.mTo {
 		return nil

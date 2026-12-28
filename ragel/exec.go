@@ -80,6 +80,8 @@ type Scratch struct {
 	statsDirtyNormSketch bool
 	statsDirtyB64Sketch  bool
 	morphemeDirty        bool
+	spectrumPending      uint8
+	spectrumRoleLUT      *[256]uint8
 	regionLaneIndex      uint8 // Physical index within the owning RegionScanner.
 	witnessReady         bool
 	zero                 *zeroSignalState // allocated only for explicit region certification
@@ -87,10 +89,12 @@ type Scratch struct {
 	legacyInitDone       bool
 	legacyChainsDirty    bool
 	legacyCatsDirty      bool
+	rawTrackClean        bool
 	decTrackClean        bool
 	fieldRole            FieldRole
 	fastPolicy           FastScalarPolicy
 	roleSkipSubs         uint64
+	lazyEOFSubs          uint64
 	decTrackProg         *Program
 	longestASCII         int
 	cachedRawEntropy     float64

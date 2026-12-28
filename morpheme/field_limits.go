@@ -15,7 +15,11 @@ func StatsProveLimits(size int, mode InputMode, st *ragel.StreamStats) bool {
 	if size-st.Alphas-st.Digits < 7 {
 		return true
 	}
-	if st.HighBytes == 0 && st.URLEncBytes == 0 && st.Backslashes == 0 && st.HTMLEntCount == 0 {
+	const riskyUTF8Lead3 = uint64(1)<<(0xc2-192) | uint64(1)<<(0xc5-192) |
+		uint64(1)<<(0xce-192) | uint64(1)<<(0xcf-192) | uint64(1)<<(0xd0-192) | uint64(1)<<(0xd1-192) |
+		uint64(1)<<(0xe2-192) | uint64(1)<<(0xe3-192) | uint64(1)<<(0xef-192) | uint64(1)<<(0xf3-192)
+	cleanUTF8 := st.HighBytes == 0 || (st.ValidUTF8 && st.EvasionUnicodeHits == 0 && st.LatinFoldHits == 0 && st.RawByteMask[3]&riskyUTF8Lead3 == 0)
+	if cleanUTF8 && st.URLEncBytes == 0 && st.Backslashes == 0 && st.HTMLEntCount == 0 {
 		const unaryOrDot0 = 1<<'+' | 1<<'-' | 1<<'!' | 1<<'.'
 		const notLetters1 = (uint64(1) << ('n' - 64)) | (uint64(1) << ('o' - 64)) | (uint64(1) << ('t' - 64))
 		const ctrl0 = (uint64(1)<<32 - 1) &^ (1<<'\t' | 1<<'\n' | 1<<'\r')
@@ -40,8 +44,23 @@ func StatsProveLimits(size int, mode InputMode, st *ragel.StreamStats) bool {
 			((st.RawByteMask[1]|(st.RawByteMask[1]>>32))&notLetters1) != notLetters1 {
 			return true
 		}
+		if size <= 16384 && st.NullBytes == 0 && noEscForMode &&
+			st.RawByteMask[0]&ctrl0 == 0 && st.RawByteMask[1]&(1<<(127-64)) == 0 {
+			// Bound total stack-pushing punctuation bytes (delimiters + unary/binary ops)
+			// plus possible keyword-operator tokens. Harmless symbols (@,$,#,?,,,;,_,",',~)
+			// never push operators onto the shift-reduce stack.
+			stackPunc := int(st.Freq['(']) + int(st.Freq['[']) + int(st.Freq['{']) + int(st.Freq['<']) +
+				int(st.Freq['!']) + int(st.Freq['.']) + int(st.Freq['+']) + int(st.Freq['-']) +
+				int(st.Freq['*']) + int(st.Freq['/']) + int(st.Freq['%']) + int(st.Freq['=']) +
+				int(st.Freq['>']) + int(st.Freq['^']) + int(st.Freq['&']) + int(st.Freq['|']) +
+				int(st.Freq[':'])
+			if stackPunc < 8 && (st.Spaces+st.WeirdSpaces == 0 || ((st.RawByteMask[1]|(st.RawByteMask[1]>>32))&notLetters1) != notLetters1 && stackPunc+st.Spaces+st.WeirdSpaces < 8) {
+				return true
+			}
+		}
 	}
-	if st.SingleLayerURL && st.NullBytes == 0 && st.NormHighBytes == 0 &&
+	if st.SingleLayerURL && st.NullBytes == 0 && st.HighBytes == 0 && st.NormHighBytes == 0 &&
+		st.Backslashes == 0 && st.HTMLEntCount == 0 && st.NormByteMask[0]&(1<<'%') == 0 &&
 		st.NormByteMask[0]&(1<<'('|1<<'<') == 0 && st.NormByteMask[1]&(1<<('['-64)|1<<('{'-64)) == 0 &&
 		st.NormSymbols+st.NormSlashes < 8 && st.Symbols+st.Slashes-int(st.Freq['%']) < 8 &&
 		st.RawByteMask[0]&(1<<'('|1<<'<') == 0 && st.RawByteMask[1]&(1<<('['-64)|1<<('{'-64)) == 0 {

@@ -383,6 +383,23 @@ func TestDeclaredFieldOverflowParity(t *testing.T) {
 			check("%2F" + strings.Repeat("a", n-3))
 		}
 		check("plain value")
+		check(strings.Repeat("/", MaxExprStackDepth+2))
+		check(strings.Repeat("=", 2*MaxExprStackDepth+2))
+		check(strings.Repeat("+", MaxExprStackDepth+2))
+		check(strings.Repeat("and ", MaxExprStackDepth+2))
+		check("https%3A%2F%2Fexample.com%2Fa%2Fb%2Fc%3Fx%3D1%26y%3D2%26z%3D3%26w%3D4%26u%3D5%26v%3D6")
+		if mode == ModeQuery || mode == ModeForm {
+			url := []byte("https%3A%2F%2Fexample.com%2Fa%2Fb%2Fc%3Fx%3D1%26y%3D2%26z%3D3%26w%3D4%26u%3D5%26v%3D6")
+			if !DeclaredFieldCannotOverflowASCII(url, mode) {
+				t.Fatalf("mode %d: expected ProveLimits to certify multi-param encoded URL without fallback", mode)
+			}
+		}
+		if DeclaredFieldCannotOverflowASCII([]byte(strings.Repeat("/", MaxExprStackDepth+2)), mode) {
+			t.Fatalf("mode %d: ProveLimits must never certify consecutive slashes overflow", mode)
+		}
+		if DeclaredFieldCannotOverflowASCII([]byte(strings.Repeat("=", 2*MaxExprStackDepth+2)), mode) {
+			t.Fatalf("mode %d: ProveLimits must never certify consecutive equals overflow", mode)
+		}
 	}
 }
 

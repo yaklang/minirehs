@@ -802,12 +802,38 @@ func CompileMultiFormDocSchema(spec MultiFormDocSpec) *MultiFormDocSchema {
 	return &MultiFormDocSchema{spec: spec}
 }
 
-// EvalTrack classifies ctx's active track buffer without exposing raw bytes.
+// EvalTrack classifies ctx's active track buffer without exposing raw bytes,
+// reusing committed StreamStats to avoid redundant NUL/UTF-8 and trigger scans.
 func (m *MultiFormDocSchema) EvalTrack(ctx *ActionCtx) MultiFormDocFacts {
 	if m == nil || ctx == nil {
 		return MultiFormDocFacts{RejectCode: DocRejectLen}
 	}
-	return m.EvalBytes(ctx.trackBuf)
+	buf := ctx.trackBuf
+	st := ctx.Stats()
+	if st != nil {
+		dec := ctx.Track() == TrackDecoded
+		match := (!dec && st.BytesTotal == len(buf)) || (dec && st.HasDecoded && st.NormLen == len(buf))
+		if match {
+			if len(buf) < m.spec.MinBytes {
+				return MultiFormDocFacts{RejectCode: DocRejectLen}
+			}
+			if m.spec.RejectNUL && st.NullBytes != 0 {
+				return MultiFormDocFacts{RejectCode: DocRejectNUL}
+			}
+			if m.spec.ValidateUTF8 {
+				valid := st.ValidUTF8
+				if dec {
+					valid = st.NormValidUTF8
+				}
+				if !valid {
+					return MultiFormDocFacts{RejectCode: DocRejectUTF8}
+				}
+			}
+			noTrigger := m.spec.Shadow.Enabled && m.spec.Shadow.TriggerByte == '\\' && !dec && st.Backslashes == 0
+			return m.evalValidated(buf, noTrigger)
+		}
+	}
+	return m.EvalBytes(buf)
 }
 
 func (m *MultiFormDocSchema) evalTrimmedView(trimmed []byte) MultiFormDocFacts {
@@ -920,6 +946,100 @@ func collapseInternalDocWS(src, dst []byte, trimWS *[4]uint64, maxRun int) (int,
 	return w, changed
 }
 
+func hasWSRunExceeding(src []byte, trimWS *[4]uint64, maxRun int) bool {
+	run := 0
+	for i := 0; i < len(src); i++ {
+		if lineMaskHas(trimWS, src[i]) {
+			run++
+			if run > maxRun {
+				return true
+			}
+		} else {
+			run = 0
+		}
+	}
+	return false
+}
+
+//go:noinline
+func (m *MultiFormDocSchema) evalCollapsedWS(rawTrimmed []byte, origLen int, noTrigger bool) MultiFormDocFacts {
+	var out MultiFormDocFacts
+	var wsBuf [4160]byte
+	dstCap := m.spec.MaxBytes
+	if dstCap > len(wsBuf) {
+		dstCap = len(wsBuf)
+	}
+	wn, _ := collapseInternalDocWS(rawTrimmed, wsBuf[:dstCap], &m.spec.TrimWS, m.spec.MaxInternalWSRun)
+	if wn > m.spec.MaxBytes {
+		out.RejectCode = DocRejectBudget
+		return out
+	}
+	return m.evalPrepared(wsBuf[:wn], origLen, noTrigger)
+}
+
+//go:noinline
+func (m *MultiFormDocSchema) evalShadow(trimmed []byte, primary MultiFormDocFacts) MultiFormDocFacts {
+	var shadowStack [4160]byte
+	shadowDst := shadowStack[:]
+	if len(trimmed) > len(shadowStack) {
+		shadowDst = make([]byte, len(trimmed))
+	}
+	wn, changed, ok := m.decodeShadow(trimmed, shadowDst)
+	if !ok || !changed || wn < m.spec.MinBytes {
+		return primary
+	}
+	st := lineTrimByMask(shadowDst[:wn], &m.spec.TrimWS)
+	if m.spec.MaxInternalWSRun > 0 && hasWSRunExceeding(st, &m.spec.TrimWS, m.spec.MaxInternalWSRun) {
+		var shWSBuf [4160]byte
+		dstCap := m.spec.MaxBytes
+		if dstCap > len(shWSBuf) {
+			dstCap = len(shWSBuf)
+		}
+		sw, sChanged := collapseInternalDocWS(st, shWSBuf[:dstCap], &m.spec.TrimWS, m.spec.MaxInternalWSRun)
+		if sw > m.spec.MaxBytes {
+			return primary
+		}
+		if sChanged {
+			st = shWSBuf[:sw]
+		}
+	}
+	if len(st) >= m.spec.MinBytes && len(st) <= m.spec.MaxBytes {
+		sf := m.evalTrimmedView(st)
+		if sf.Score > primary.Score {
+			sf.UsedShadow = 1
+			return sf
+		}
+	}
+	return primary
+}
+
+func (m *MultiFormDocSchema) evalPrepared(trimmed []byte, origLen int, noTrigger bool) MultiFormDocFacts {
+	var out MultiFormDocFacts
+	if origLen > m.spec.MaxBytes+m.spec.MaxTrimOverflow && len(trimmed) > m.spec.MaxBytes {
+		out.RejectCode = DocRejectBudget
+		return out
+	}
+	if len(trimmed) < m.spec.MinBytes || len(trimmed) > m.spec.MaxBytes {
+		out.RejectCode = DocRejectLen
+		return out
+	}
+	out = m.evalTrimmedView(trimmed)
+	sh := &m.spec.Shadow
+	if !noTrigger && sh.Enabled && out.Score < sh.EvalIfPrimaryBelow && bytes.IndexByte(trimmed, sh.TriggerByte) >= 0 {
+		return m.evalShadow(trimmed, out)
+	}
+	return out
+}
+
+func (m *MultiFormDocSchema) evalValidated(buf []byte, noTrigger bool) MultiFormDocFacts {
+	rawTrimmed := lineTrimByMask(buf, &m.spec.TrimWS)
+	if m.spec.MaxInternalWSRun > 0 && len(rawTrimmed) > m.spec.MaxInternalWSRun &&
+		hasWSRunExceeding(rawTrimmed, &m.spec.TrimWS, m.spec.MaxInternalWSRun) {
+		return m.evalCollapsedWS(rawTrimmed, len(buf), noTrigger)
+	}
+	return m.evalPrepared(rawTrimmed, len(buf), noTrigger)
+}
+
 // EvalBytes runs outer validation (bounds, NUL, UTF-8), primary evaluation,
 // and lazy zero-alloc escape-shadow fallback when configured.
 func (m *MultiFormDocSchema) EvalBytes(buf []byte) MultiFormDocFacts {
@@ -952,66 +1072,5 @@ func (m *MultiFormDocSchema) EvalBytes(buf []byte) MultiFormDocFacts {
 			return out
 		}
 	}
-
-	rawTrimmed := lineTrimByMask(buf, &m.spec.TrimWS)
-	trimmed := rawTrimmed
-	var wsBuf [4160]byte
-	if m.spec.MaxInternalWSRun > 0 {
-		dstCap := m.spec.MaxBytes
-		if dstCap > len(wsBuf) {
-			dstCap = len(wsBuf)
-		}
-		wn, changed := collapseInternalDocWS(rawTrimmed, wsBuf[:dstCap], &m.spec.TrimWS, m.spec.MaxInternalWSRun)
-		if wn > m.spec.MaxBytes {
-			out.RejectCode = DocRejectBudget
-			return out
-		}
-		if changed {
-			trimmed = wsBuf[:wn]
-		}
-	}
-	if n > m.spec.MaxBytes+m.spec.MaxTrimOverflow && len(trimmed) > m.spec.MaxBytes {
-		out.RejectCode = DocRejectBudget
-		return out
-	}
-	if len(trimmed) < m.spec.MinBytes || len(trimmed) > m.spec.MaxBytes {
-		out.RejectCode = DocRejectLen
-		return out
-	}
-
-	out = m.evalTrimmedView(trimmed)
-	sh := &m.spec.Shadow
-	if sh.Enabled && out.Score < sh.EvalIfPrimaryBelow && bytes.IndexByte(trimmed, sh.TriggerByte) >= 0 {
-		var shadowStack [4160]byte
-		shadowDst := shadowStack[:]
-		if len(trimmed) > len(shadowStack) {
-			shadowDst = make([]byte, len(trimmed))
-		}
-		wn, changed, ok := m.decodeShadow(trimmed, shadowDst)
-		if ok && changed && wn >= m.spec.MinBytes {
-			st := lineTrimByMask(shadowDst[:wn], &m.spec.TrimWS)
-			var shWSBuf [4160]byte
-			if m.spec.MaxInternalWSRun > 0 {
-				dstCap := m.spec.MaxBytes
-				if dstCap > len(shWSBuf) {
-					dstCap = len(shWSBuf)
-				}
-				sw, sChanged := collapseInternalDocWS(st, shWSBuf[:dstCap], &m.spec.TrimWS, m.spec.MaxInternalWSRun)
-				if sw > m.spec.MaxBytes {
-					return out
-				}
-				if sChanged {
-					st = shWSBuf[:sw]
-				}
-			}
-			if len(st) >= m.spec.MinBytes && len(st) <= m.spec.MaxBytes {
-				sf := m.evalTrimmedView(st)
-				if sf.Score > out.Score {
-					out = sf
-					out.UsedShadow = 1
-				}
-			}
-		}
-	}
-	return out
+	return m.evalValidated(buf, false)
 }

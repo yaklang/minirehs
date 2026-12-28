@@ -59,11 +59,6 @@ func (g *CookieGrammar) WithValueContains(bit uint64, words ...string) (*CookieG
 	for i := range p.byteStep {
 		p.byteStep[i] |= p.last << 1
 	}
-	for i, a := range p.byteStep {
-		for j, b := range p.byteStep {
-			p.pairStep[i|j<<7] = ((a << 1) | p.begin) & b
-		}
-	}
 	// These bytes have been consumed by the encoded object dispatch.
 	for _, v := range []string{"%7B%22", "%7b%22"} {
 		var s cookieWordState
@@ -84,7 +79,6 @@ type cookieContains struct {
 	first                          [2]uint64
 	head                           [2]cookieWordState
 	byteStep                       [128]uint64
-	pairStep                       [1 << 14]uint64
 }
 type cookieWordState struct{ active, seen uint64 }
 
@@ -93,15 +87,35 @@ func (x *cookieWordState) step(p *cookieContains, c byte) {
 	x.seen |= x.active
 }
 func (x *cookieWordState) pair(p *cookieContains, w uint64) {
-	x.active = (x.active<<2 | p.both) & p.pairStep[(w&127)|(w>>1&0x3f80)]
-	x.seen |= x.active
+	begin := p.begin
+	a := (x.active<<1 | begin) & p.byteStep[byte(w)&127]
+	s := x.seen | a
+	a = (a<<1 | begin) & p.byteStep[byte(w>>8)&127]
+	x.active = a
+	x.seen = s | a
 }
 
 func (x *cookieWordState) block(p *cookieContains, w uint64) {
-	x.pair(p, w)
-	x.pair(p, w>>16)
-	x.pair(p, w>>32)
-	x.pair(p, w>>48)
+	begin := p.begin
+	step := &p.byteStep
+	a, s := x.active, x.seen
+	a = (a<<1 | begin) & step[byte(w)&127]
+	s |= a
+	a = (a<<1 | begin) & step[byte(w>>8)&127]
+	s |= a
+	a = (a<<1 | begin) & step[byte(w>>16)&127]
+	s |= a
+	a = (a<<1 | begin) & step[byte(w>>24)&127]
+	s |= a
+	a = (a<<1 | begin) & step[byte(w>>32)&127]
+	s |= a
+	a = (a<<1 | begin) & step[byte(w>>40)&127]
+	s |= a
+	a = (a<<1 | begin) & step[byte(w>>48)&127]
+	s |= a
+	a = (a<<1 | begin) & step[byte(w>>56)&127]
+	x.active = a
+	x.seen = s | a
 }
 func (x cookieWordState) publish(p *cookieContains, out *CookieValue) {
 	if p != nil && out.FormsKnown && x.seen&p.end != 0 {

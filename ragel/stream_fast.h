@@ -99,7 +99,11 @@ enum {
     RAGEL_GUARD_FLAG_CLEAR = 15,
     RAGEL_GUARD_CHAIN_UNFENCED_HIT = 16,
     RAGEL_GUARD_PREV_TRIM_IN_SET = 17,
-    RAGEL_GUARD_TAG_ATTRIBUTE = 18
+    RAGEL_GUARD_TAG_ATTRIBUTE = 18,
+    RAGEL_GUARD_FLAG_SET = 19,
+    RAGEL_GUARD_AT_END = 20,
+    RAGEL_GUARD_MAX_END = 21,
+    RAGEL_GUARD_AT_END_OR_OFFSET = 22
 };
 
 enum {
@@ -110,7 +114,8 @@ enum {
     RAGEL_DFA_EFF_SET_SLOT_MAX = 4,
     RAGEL_DFA_EFF_SET_REG = 5,
     RAGEL_DFA_EFF_ADD_REG = 6,
-    RAGEL_DFA_EFF_SET_REG_MAX = 7
+    RAGEL_DFA_EFF_SET_REG_MAX = 7,
+    RAGEL_DFA_EFF_PARK = 9
 };
 
 typedef struct {
@@ -155,8 +160,10 @@ typedef struct {
     uint8_t  has_action;
     uint8_t  mutates_fence;
     uint8_t  can_complete_chain;
-    uint8_t  capture_end;  // one-based destination, zero if not a capture
-    uint8_t  restart_dfa;  // one-based pure DFA id, zero if not a restart
+    uint8_t  capture_end;   // one-based destination, zero if not a capture
+    uint8_t  restart_dfa;   // one-based pure DFA id, zero if not a restart
+    uint8_t  capture_count; // one-based count register for multi-slot capture, zero for single-slot
+    uint8_t  capture_cap;   // max captured slots (1..16) when capture_count != 0
 } ragel_c_pure_bind;
 
 typedef struct {
@@ -188,7 +195,9 @@ typedef struct {
     uint8_t  has_flag;
     uint8_t  track_mask;
     uint8_t  after_break;
+    uint8_t  skip_sub; // one-based SubMachineID; skip entry if bit set in skip_sub_mask
     uint16_t flag;
+    int32_t  max_len; // 0 = unlimited; skip entry if st->n > max_len
 } ragel_c_trie_out;
 
 typedef struct {
@@ -232,6 +241,9 @@ typedef struct {
     uint8_t  *pair_index; // Optional remap at the end of trans2.
     ragel_c_dfa_trans_eff *eff_table;
     ragel_c_dfa_eff *effects;
+    uint32_t *eof_start;
+    uint32_t *eof_end;
+    uint32_t eof_len;
 } ragel_c_prod;
 
 typedef struct {
@@ -349,6 +361,14 @@ typedef struct {
     ragel_c_prod prods[RAGEL_MAX_PRODS];
     uint64_t     pure_dfa_mask;
     ragel_c_prod s_dfas[RAGEL_MAX_PRODS];
+    uint64_t     eof_prod_mask;
+    uint64_t     eof_dfa_mask;
+    uint64_t     impure_eof_dfa_mask;
+    uint16_t     exact_flag_map[RAGEL_PENDING_WORDS * 64];
+    uint16_t     suffix_flag_map[RAGEL_PENDING_WORDS * 64];
+    uint8_t      exact_flag_len;
+    uint8_t      suffix_flag_len;
+    uint8_t      eof_all_pure;
 
     // Byte-pair event masks, compressed alphabets and decoder observations.
     uint64_t plain_props[256];
@@ -408,7 +428,10 @@ enum {
     RAGEL_DEC_FLAG_PCT_U            = 1u << 2,
     RAGEL_DEC_FLAG_PCT_ALNUM        = 1u << 3,
     RAGEL_DEC_FLAG_DOUBLE_PCT_DELIM = 1u << 4,
-    RAGEL_DEC_FLAG_UNSAFE_UNI_ESC   = 1u << 5
+    RAGEL_DEC_FLAG_UNSAFE_UNI_ESC   = 1u << 5,
+    RAGEL_DEC_FLAG_PUBLIC_MASK      = 0x3fu,
+    RAGEL_DEC_FLAG_ANY_BS_U         = 1u << 6,
+    RAGEL_DEC_FLAG_PCT25_U          = 1u << 7
 };
 
 // 3-Layer Pipelined Inline Multi-Layer Transducer State (lazily initialized on fork)
@@ -660,6 +683,7 @@ typedef struct {
     uint8_t  enable_inline_decode;
     uint8_t  enable_morpheme;
     uint8_t  morpheme_done;
+    uint8_t  eof_done;
     uint8_t  num_runners;
     uint16_t ctx;
     uint16_t total_fence_toggles;
@@ -748,9 +772,11 @@ typedef struct {
     uint16_t sol_indent_state;
     int32_t  sol_indent_start;
     uint8_t  in_line_indent;
+    uint64_t skip_sub_mask;
     uint64_t active_prod_mask;
     uint16_t prod_states[RAGEL_MAX_PRODS];
     uint64_t active_dfa_mask;
+    uint64_t dfa_entered_mask;
     uint64_t new_dfa_mask;
     uint64_t restart_dfa_mask;
     uint16_t dfa_states[RAGEL_MAX_PRODS];
@@ -905,6 +931,7 @@ typedef struct {
     uint8_t  scalar_class;
     uint8_t  auto_morpheme;
     uint8_t  fast_syntax;
+    uint8_t  arena_clean_eof;
     uint16_t fast_policy;
     int32_t  fast_len;
     int32_t  fast_win_end;
@@ -920,14 +947,12 @@ enum {
     RAGEL_SCALAR_DECIMAL      = 4,
     RAGEL_SCALAR_UUID         = 5,
     RAGEL_SCALAR_CLEAN_SLASH  = 6,
-    RAGEL_SCALAR_PLAIN_IDENT      = 7,
-    RAGEL_SCALAR_SIMPLE_IDENT     = 8,
-    RAGEL_SCALAR_DOTTED_IDENT     = 9,
-    RAGEL_SCALAR_PLAIN_WORD       = 10,
-    RAGEL_SCALAR_VALUE_IDENT      = 11,
-    RAGEL_SCALAR_HEX_DIGEST       = 12,
-    RAGEL_SCALAR_SAFE_HEADER      = 13,
-    RAGEL_SCALAR_SAFE_HEADER_TEXT = 14
+    RAGEL_SCALAR_PLAIN_IDENT  = 7,
+    RAGEL_SCALAR_SIMPLE_IDENT = 8,
+    RAGEL_SCALAR_DOTTED_IDENT = 9,
+    RAGEL_SCALAR_HEX_DIGEST   = 10,
+    RAGEL_SCALAR_DATE_TIME    = 11,
+    RAGEL_SCALAR_QUOTED_HEX   = 12
 };
 
 enum {
@@ -939,9 +964,9 @@ enum {
     RAGEL_FAST_UUID         = 1u << 5,
     RAGEL_FAST_SLASH        = 1u << 6,
     RAGEL_FAST_IDENT        = 1u << 7,
-    RAGEL_FAST_VALUE_IDENT  = 1u << 8,
-    RAGEL_FAST_HEX          = 1u << 9,
-    RAGEL_FAST_SAFE_HEADER  = 1u << 10
+    RAGEL_FAST_HEX_DIGEST   = 1u << 8,
+    RAGEL_FAST_DATE_TIME    = 1u << 9,
+    RAGEL_FAST_QUOTED_HEX   = 1u << 10
 };
 
 int ragel_c_init_tables(const uint64_t *syntax_table);
@@ -1011,6 +1036,15 @@ int ragel_c_prog_set_standalone_dfa(
     const uint32_t *trans, uint32_t trans_len,
     const ragel_c_dfa_trans_eff *eff_table, uint32_t eff_table_len,
     const ragel_c_dfa_eff *effects, uint32_t effects_len
+);
+int ragel_c_prog_set_dfa_eof(
+    ragel_c_prog *p, int is_prod, uint32_t idx,
+    const uint32_t *eof_start, const uint32_t *eof_end, uint32_t eof_len
+);
+void ragel_c_prog_set_eof_tables(
+    ragel_c_prog *p, uint8_t all_pure, uint64_t impure_dfa_mask,
+    const uint16_t *exact_map, uint32_t exact_len,
+    const uint16_t *suffix_map, uint32_t suffix_len
 );
 
 void ragel_sd_drain_live(
@@ -1190,6 +1224,20 @@ void ragel_ensure_morpheme_fast(
     uint8_t used_query_plus,
     uint32_t html_ent_count,
     uint32_t hex_uni_esc
+);
+
+void ragel_ensure_spectrum_fast(
+    const uint8_t *raw, int32_t raw_n,
+    const uint8_t *role_lut,
+    int64_t *roles48,
+    int32_t *out_token_switches,
+    uint8_t want_win,
+    ragel_c_scan_state *st,
+    uint8_t *win24_freq256,
+    uint8_t want_raw_sketch,
+    ragel_c_sketch *out_raw_sk,
+    const uint8_t *norm, int32_t norm_n, ragel_c_sketch *out_norm_sk,
+    const uint8_t *b64, int32_t b64_n, ragel_c_sketch *out_b64_sk
 );
 
 #endif

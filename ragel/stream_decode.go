@@ -132,20 +132,36 @@ func (sa *sketchAccum) pushSlice(src []byte) {
 			sa.pushWarmup(asciiLowerLUT[src[0]])
 			src = src[1:]
 		}
-		var q [4][12]int32
 		g := sa.g3
 		sa.cnt += len(src) &^ 3
-		for ; len(src) >= 4; src = src[4:] {
-			g = g<<32 | uint64(asciiLowerLUT[src[0]])<<24 | uint64(asciiLowerLUT[src[1]])<<16 |
-				uint64(asciiLowerLUT[src[2]])<<8 | uint64(asciiLowerLUT[src[3]])
-			sketchLane(&q[0], sketchHash3(g>>32&0xffffff), sketchHash4(g>>24&0xffffffff))
-			sketchLane(&q[1], sketchHash3(g>>24&0xffffff), sketchHash4(g>>16&0xffffffff))
-			sketchLane(&q[2], sketchHash3(g>>16&0xffffff), sketchHash4(g>>8&0xffffffff))
-			sketchLane(&q[3], sketchHash3(g>>8&0xffffff), sketchHash4(g&0xffffffff))
-		}
-		sa.g3 = g & 0xffffff
-		for i := range sa.acc {
-			sa.acc[i] += float32(q[0][i]+q[1][i]+q[2][i]+q[3][i]) * .25
+		if len(src) < 96 {
+			var q [12]int32
+			for ; len(src) >= 4; src = src[4:] {
+				g = g<<32 | uint64(asciiLowerLUT[src[0]])<<24 | uint64(asciiLowerLUT[src[1]])<<16 |
+					uint64(asciiLowerLUT[src[2]])<<8 | uint64(asciiLowerLUT[src[3]])
+				sketchLane(&q, sketchHash3(g>>32&0xffffff), sketchHash4(g>>24&0xffffffff))
+				sketchLane(&q, sketchHash3(g>>24&0xffffff), sketchHash4(g>>16&0xffffffff))
+				sketchLane(&q, sketchHash3(g>>16&0xffffff), sketchHash4(g>>8&0xffffffff))
+				sketchLane(&q, sketchHash3(g>>8&0xffffff), sketchHash4(g&0xffffffff))
+			}
+			sa.g3 = g & 0xffffff
+			for i := range sa.acc {
+				sa.acc[i] += float32(q[i]) * .25
+			}
+		} else {
+			var q [4][12]int32
+			for ; len(src) >= 4; src = src[4:] {
+				g = g<<32 | uint64(asciiLowerLUT[src[0]])<<24 | uint64(asciiLowerLUT[src[1]])<<16 |
+					uint64(asciiLowerLUT[src[2]])<<8 | uint64(asciiLowerLUT[src[3]])
+				sketchLane(&q[0], sketchHash3(g>>32&0xffffff), sketchHash4(g>>24&0xffffffff))
+				sketchLane(&q[1], sketchHash3(g>>24&0xffffff), sketchHash4(g>>16&0xffffffff))
+				sketchLane(&q[2], sketchHash3(g>>16&0xffffff), sketchHash4(g>>8&0xffffffff))
+				sketchLane(&q[3], sketchHash3(g>>8&0xffffff), sketchHash4(g&0xffffffff))
+			}
+			sa.g3 = g & 0xffffff
+			for i := range sa.acc {
+				sa.acc[i] += float32(q[0][i]+q[1][i]+q[2][i]+q[3][i]) * .25
+			}
 		}
 	}
 	for _, b := range src {
@@ -2674,6 +2690,9 @@ func (sd *streamDecoder) finish(normBuf []byte, normRawFrom, normRawTo []int32, 
 	}
 	stats.NormPrefix = unpackPrefix(sd.prefix.sum)
 	stats.NormTrim = sd.normTrimAcc.finish(sd.normOut)
+	if sd.normOut >= 256 {
+		stats.NormTrim.LeadIdent64 = hasLeadIdent64(normBuf[:sd.normOut])
+	}
 	stats.NormMaxWSRun = sd.normTrimAcc.maxWSRun
 	stats.NormIndentedLines = sd.normTrimAcc.indentedLines
 	stats.Q1Changed = true

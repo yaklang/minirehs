@@ -114,12 +114,20 @@ func (o RegionOutput) EvalPathName(v ViewSpec, spec *PathNameSpec) (PathNameFact
 	hasSlash := mask[0]&(1<<'/') != 0 || mask[1]&(1<<('\\'-64)) != 0
 	hasHigh := (mask[2] | mask[3]) != 0
 
-	// Single-pass AC scan for all multi-byte syntactic markers.
-	synLo, _ := pathSyntaxMask.Matches(raw)
+	// Single-pass AC scan for multi-byte syntactic markers, skipped in O(1)
+	// when no trigger byte exists in the already-computed CharMask.
+	var synLo uint64
+	mayPathSyntax := (hasColon && (hasSlash || mask[0]&(1<<'$') != 0)) ||
+		(hasDot && (hasSlash || out.HasSpace)) ||
+		out.HasPercent || mask[1]&(1<<('\\'-64)) != 0 ||
+		mask[0]&(1<<'\''|1<<'"') != 0 || mask[3]&(1<<(0xe2-192)) != 0
+	if mayPathSyntax {
+		synLo, _ = pathSyntaxMask.MatchesMasked(raw, &mask)
+	}
 	out.HasSchemeSep = synLo&(1<<pnBitSchemeSep) != 0
 	out.HasDotDot = synLo&(1<<pnBitDotDot) != 0
 	if !out.HasDotDot && spec.TraversalMask != nil && (out.HasPercent || mask[1]&(1<<('\\'-64)) != 0) {
-		if lo, hi := spec.TraversalMask.Matches(raw); (lo | hi) != 0 {
+		if lo, hi := spec.TraversalMask.MatchesMasked(raw, &mask); (lo | hi) != 0 {
 			out.HasDotDot = true
 		}
 	}
@@ -184,11 +192,11 @@ func (o RegionOutput) EvalPathName(v ViewSpec, spec *PathNameSpec) (PathNameFact
 	}
 
 	if hasSlash && spec.PrefixMask != nil {
-		lo, _ := spec.PrefixMask.Matches(raw)
+		lo, _ := spec.PrefixMask.MatchesMasked(raw, &mask)
 		out.PrefixMaskBits = lo
 	}
 	if !out.HasSpace && hasDot && (hasHigh || out.HasPercent || mask[1]&(1<<('\\'-64)) != 0) && spec.ControlMask != nil {
-		if lo, hi := spec.ControlMask.Matches(raw); (lo | hi) != 0 {
+		if lo, hi := spec.ControlMask.MatchesMasked(raw, &mask); (lo | hi) != 0 {
 			out.HasControlUnicode = true
 		}
 	}
@@ -196,13 +204,13 @@ func (o RegionOutput) EvalPathName(v ViewSpec, spec *PathNameSpec) (PathNameFact
 	// 2. Alternate dot or caller-supplied invisible sequences inside extension
 	if !out.HasSpace && (hasHigh || out.HasPercent || mask[1]&(1<<('\\'-64)) != 0) {
 		if spec.DotAliasMask != nil && len(spec.DotAliasTokens) > 0 {
-			if lo, hi := spec.DotAliasMask.Matches(raw); (lo | hi) != 0 {
+			if lo, hi := spec.DotAliasMask.MatchesMasked(raw, &mask); (lo | hi) != 0 {
 				if idx, tlen := findFirstFoldToken(raw, spec.DotAliasTokens); idx > 0 {
 					out.AltDotExtBits |= clsExt(raw[idx+tlen:])
 				}
 			}
 		}
-		if hasDot && (synLo&(1<<pnBitZWSP) != 0 || len(spec.StripTokens) > 0) {
+		if hasDot && (synLo&(1<<pnBitZWSP) != 0 || (len(spec.StripTokens) > 0 && (out.HasPercent || mask[1]&(1<<('\\'-64)) != 0))) {
 			var stripped [512]byte
 			n, removed := stripFoldTokens(raw, stripped[:], spec.StripTokens)
 			if removed {

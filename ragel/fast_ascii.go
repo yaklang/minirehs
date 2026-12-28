@@ -132,6 +132,23 @@ func evalGuardsFastPureASCII(guards []guardSpec, trackMask uint8, flags *[FlagWo
 			if f>>6 < FlagWords && (flags[f>>6]&(uint64(1)<<(f&63))) != 0 {
 				return false, true
 			}
+		case guardFlagSet:
+			f := FlagID(g.argReg)
+			if f>>6 >= FlagWords || (flags[f>>6]&(uint64(1)<<(f&63))) == 0 {
+				return false, true
+			}
+		case guardAtEnd:
+			if mTo != len(buf) {
+				return false, true
+			}
+		case guardMaxEnd:
+			if mTo > int(g.argLimit) {
+				return false, true
+			}
+		case guardAtEndOrOffset:
+			if mTo != min(len(buf), int(g.argLimit)) {
+				return false, true
+			}
 		case guardTagAttribute:
 			if !inTagAttribute(buf, mFrom, mTo, int(g.argLimit), int(g.argByte), int(g.argReg)) {
 				return false, true
@@ -1919,6 +1936,9 @@ func (p *Program) tryScanRawAndStatsWithScratch(
 	outStats.RawByteMask = [4]uint64{mask0, mask1, 0, 0}
 	outStats.NormByteMask = [4]uint64{}
 	outStats.RawTrim = trimAcc.finish(n)
+	if n >= 256 {
+		outStats.RawTrim.LeadIdent64 = hasLeadIdent64(data)
+	}
 	outStats.RawMaxWSRun = trimAcc.maxWSRun
 	outStats.RawIndentedLines = trimAcc.indentedLines
 	outStats.NormTrim = TrackTrimStats{FirstNonWS: -1, LastNonWS: -1}
@@ -2281,6 +2301,9 @@ func (p *Program) TryScanHTTPFieldASCIIWithScratch(
 		normTrimAcc.nlSeen = outStats.NormNewlines
 	}
 	outStats.NormTrim = normTrimAcc.finish(normLen)
+	if normLen >= 256 {
+		outStats.NormTrim.LeadIdent64 = hasLeadIdent64(norm)
+	}
 	outStats.NormMaxWSRun = normTrimAcc.maxWSRun
 	outStats.NormIndentedLines = normTrimAcc.indentedLines
 	outStats.Q1Changed = true

@@ -150,6 +150,7 @@ type Builder struct {
 	passiveRegMask  [2]uint64
 	parallelDFAs    []parallelDFASpec
 	trackStateSpecs []trackStateSpec
+	subEOFGuards    map[SubMachineID]SubEOFGuard
 	regionEOF       func(*ActionCtx, uint64, uint64) uint64
 	modules         []string
 	runePrefixes    bool

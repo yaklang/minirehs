@@ -281,6 +281,7 @@ type ScalarViewSpec struct {
 	Terminals         *LiteralMask
 	BoolWords         *ASCIIClassifier // optional boolean keyword classifier for peeled numeric relations
 	StripLeadingSlash bool
+	SkipBaseLiterals  bool
 }
 
 // ScalarViewFacts reports compiled dictionary hits discovered on raw or peeled views.
@@ -300,12 +301,17 @@ type ScalarViewFacts struct {
 	ViewMask             [4]uint64
 }
 
-func evalScalarSlice(out *ScalarViewFacts, spec *ScalarViewSpec, b []byte, layer uint8, allowPeeled bool) {
+func evalScalarSliceMasked(out *ScalarViewFacts, spec *ScalarViewSpec, b []byte, mask *[4]uint64, layer uint8, allowPeeled bool) {
 	if len(b) == 0 {
 		return
 	}
 	if spec.Literals != nil {
-		lo, hi := spec.Literals.Matches(b)
+		var lo, hi uint64
+		if mask != nil {
+			lo, hi = spec.Literals.MatchesMasked(b, mask)
+		} else {
+			lo, hi = spec.Literals.Matches(b)
+		}
 		if (lo | hi) != 0 {
 			out.LiteralHitsLo |= lo
 			out.LiteralHitsHi |= hi
@@ -315,7 +321,12 @@ func evalScalarSlice(out *ScalarViewFacts, spec *ScalarViewSpec, b []byte, layer
 		}
 	}
 	if allowPeeled && spec.PeeledLiterals != nil {
-		lo, hi := spec.PeeledLiterals.Matches(b)
+		var lo, hi uint64
+		if mask != nil {
+			lo, hi = spec.PeeledLiterals.MatchesMasked(b, mask)
+		} else {
+			lo, hi = spec.PeeledLiterals.Matches(b)
+		}
 		if (lo | hi) != 0 {
 			out.LiteralHitsLo |= lo
 			out.LiteralHitsHi |= hi
@@ -332,7 +343,7 @@ func evalScalarSlice(out *ScalarViewFacts, spec *ScalarViewSpec, b []byte, layer
 			}
 		}
 	}
-	if spec.Terminals != nil && len(b) >= 3 {
+	if spec.Terminals != nil && len(b) >= 3 && (mask == nil || mask[0]&(uint64(1)<<'.') != 0) {
 		if lo, _ := spec.Terminals.Terminal(b[1:]); lo != 0 {
 			out.TerminalHits |= lo
 			if layer > out.PeeledLayers {
@@ -340,6 +351,10 @@ func evalScalarSlice(out *ScalarViewFacts, spec *ScalarViewSpec, b []byte, layer
 			}
 		}
 	}
+}
+
+func evalScalarSlice(out *ScalarViewFacts, spec *ScalarViewSpec, b []byte, layer uint8, allowPeeled bool) {
+	evalScalarSliceMasked(out, spec, b, nil, layer, allowPeeled)
 }
 
 // EvalScalarView runs bounded transport peeling + compiled dictionary matching
@@ -384,7 +399,13 @@ func (o RegionOutput) EvalScalarView(v ViewSpec, spec ScalarViewSpec) (ScalarVie
 		cur = cur[:limit]
 	}
 
-	evalScalarSlice(&out, &spec, cur, 0, false)
+	var maskPtr *[4]uint64
+	if (mask[0] | mask[1] | mask[2] | mask[3]) != 0 {
+		maskPtr = &mask
+	}
+	if !spec.SkipBaseLiterals {
+		evalScalarSliceMasked(&out, &spec, cur, maskPtr, 0, false)
+	}
 
 	// Optional Unicode/compatibility folding for high-byte or control-separated scalars.
 	if spec.Fold != nil && len(cur) <= len(cache.foldBuf) &&
@@ -419,7 +440,35 @@ func (o RegionOutput) EvalScalarView(v ViewSpec, spec ScalarViewSpec) (ScalarVie
 			tail := cur[i:]
 			if len(tail) <= len(cache.scalarBuf1) {
 				out.PaddedTail = true
-				evalScalarSlice(&out, &spec, tail, 1, true)
+				if spec.SkipBaseLiterals {
+					if spec.PeeledLiterals != nil {
+						if lo, hi := spec.PeeledLiterals.Matches(tail); (lo | hi) != 0 {
+							out.LiteralHitsLo |= lo
+							out.LiteralHitsHi |= hi
+							if out.PeeledLayers < 1 {
+								out.PeeledLayers = 1
+							}
+						}
+					}
+					if spec.Prefixes != nil {
+						if bits, _ := spec.Prefixes.PrefixClasses(tail); bits != 0 {
+							out.PrefixHits |= bits
+							if out.PeeledLayers < 1 {
+								out.PeeledLayers = 1
+							}
+						}
+					}
+					if spec.Terminals != nil && len(tail) >= 3 {
+						if lo, _ := spec.Terminals.Terminal(tail[1:]); lo != 0 {
+							out.TerminalHits |= lo
+							if out.PeeledLayers < 1 {
+								out.PeeledLayers = 1
+							}
+						}
+					}
+				} else {
+					evalScalarSlice(&out, &spec, tail, 1, true)
+				}
 				if spec.Percent != nil && bytes.IndexByte(tail, '%') >= 0 {
 					if dec, ok := spec.Percent.Decode(cache.scalarBuf1[:0], tail, nil); ok && len(dec) < len(tail) {
 						evalScalarSlice(&out, &spec, dec, 1, true)
@@ -432,6 +481,12 @@ func (o RegionOutput) EvalScalarView(v ViewSpec, spec ScalarViewSpec) (ScalarVie
 	tryB64Input := func(in []byte, baseLayer uint8, allowSlashStrip bool) {
 		tryTok := func(tok []byte) {
 			if len(tok) < 8 || len(tok) > len(cache.b64Buf) {
+				return
+			}
+			// Base64 symbols A(0), B(1), E..H(4..7) always produce first byte <0x20
+			// (excluding \t\r\n), which isPrintableTextSlice rejects immediately.
+			c0 := tok[0]
+			if c0 == 'A' || c0 == 'B' || (c0 >= 'E' && c0 <= 'H') {
 				return
 			}
 			if bn := decodeCleanB64Prefix(tok, cache.b64Buf[:]); bn >= 6 {
@@ -457,9 +512,17 @@ func (o RegionOutput) EvalScalarView(v ViewSpec, spec ScalarViewSpec) (ScalarVie
 		if allowSlashStrip && spec.StripLeadingSlash && len(b64In) > 8 && b64In[0] == '/' {
 			b64In = b64In[1:]
 		}
-		if !bytes.ContainsAny(b64In, " \t\r\n<>&;\"'{}") {
+		const nonTok0 = (1 << ' ') | (1 << '\t') | (1 << '\r') | (1 << '\n') | (1 << '<') | (1 << '>') | (1 << '&') | (1 << ';') | (1 << '"') | (1 << '\'')
+		const nonTok1 = (1 << ('{' - 64)) | (1 << ('}' - 64))
+		hasNonTok := false
+		if baseLayer == 0 && maskPtr != nil {
+			hasNonTok = (mask[0]&nonTok0)|(mask[1]&nonTok1) != 0
+		} else {
+			hasNonTok = bytes.ContainsAny(b64In, " \t\r\n<>&;\"'{}")
+		}
+		if !hasNonTok {
 			tryTok(b64In)
-		} else if bytes.IndexByte(b64In, '"') >= 0 {
+		} else if (baseLayer != 0 || maskPtr == nil || mask[0]&(1<<'"') != 0) && bytes.IndexByte(b64In, '"') >= 0 {
 			for q := 0; q < len(b64In); {
 				s1 := bytes.IndexByte(b64In[q:], '"')
 				if s1 < 0 {
@@ -471,7 +534,7 @@ func (o RegionOutput) EvalScalarView(v ViewSpec, spec ScalarViewSpec) (ScalarVie
 					break
 				}
 				tok := b64In[start : start+s2]
-				if len(tok) >= 12 && len(tok) <= 512 && !bytes.ContainsAny(tok, " \t\r\n<>&;\"'{}:,") {
+				if len(tok) >= 12 && len(tok) <= 512 {
 					tryTok(tok)
 				}
 				q = start + s2 + 1

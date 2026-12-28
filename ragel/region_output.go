@@ -171,6 +171,52 @@ func (o RegionOutput) MorphemeIfReady() (MorphemeSummary, bool) {
 	return o.lane.Morpheme, true
 }
 
+// EnsureSpectrum materializes any spectrum statistics (window entropy,
+// role transitions, token switches, and 12-d N-gram sketches) deferred by
+// StreamOptions.LazySpectrum. It is an O(1) no-op if already ready.
+func (o RegionOutput) EnsureSpectrum() {
+	if o.lane == nil || o.lane.Stats.ZeroSignalCertified {
+		return
+	}
+	mask := o.lane.spectrumPending &^ specWantSketch
+	if mask == 0 {
+		return
+	}
+	if d := o.delivery; d != nil && d.activeLane == o.lane && d.program != nil && d.activeData != nil {
+		d.program.ensureSpectrumMask(o.lane, d.activeData, mask)
+	}
+}
+
+// EnsureSubEOF materializes an EOF-only TrackState sub-machine deferred by
+// StreamOptions.LazyEOFSubMachines on track t. It is an O(1) no-op if
+// already finalized, skipped, or not deferred on this track.
+func (o RegionOutput) EnsureSubEOF(t TrackKind, id SubMachineID) {
+	if o.lane == nil || o.lane.Stats.ZeroSignalCertified || id >= MaxSubMachines {
+		return
+	}
+	var tr *trackRuntime
+	switch t {
+	case TrackRaw:
+		tr = &o.lane.rawTrack
+	case TrackDecoded:
+		if o.lane.Stats.HasDecoded {
+			tr = o.lane.decTrack.trackRuntime
+		}
+	case TrackBase64:
+		if o.lane.Stats.B64Len > 0 {
+			tr = o.lane.b64Track.trackRuntime
+		}
+	}
+	bit := uint64(1) << id
+	if tr == nil || tr.lazyEOFPending&bit == 0 {
+		return
+	}
+	tr.lazyEOFPending &^= bit
+	if d := o.delivery; d != nil && d.activeLane == o.lane && d.program != nil && d.activeData != nil {
+		d.program.ensureSubEOF(o.lane, tr, t, id, d.activeData)
+	}
+}
+
 type RegionReceiver func(RegionOutput)
 
 // RegionWindowRefocus selects an optional narrower raw sub-window inside
