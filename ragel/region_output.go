@@ -27,12 +27,30 @@ type RegionOutput struct {
 
 // Origin binds the exact submitted interval. Shared scan results do not
 // merge distinct submitted intervals, even when all bytes are equal.
-func (o RegionOutput) Origin() FieldOrigin  { return o.origin }
+func (o RegionOutput) Origin() FieldOrigin { return o.origin }
 
 func (o RegionOutput) Index() int           { return o.index }
 func (o RegionOutput) Role() Role           { return o.field.Role }
 func (o RegionOutput) FieldRole() FieldRole { return o.fieldRole }
 func (o RegionOutput) Width() int           { return o.width }
+
+func (o RegionOutput) activeRaw() []byte {
+	d := o.delivery
+	if d == nil || o.lane == nil || d.activeLane != o.lane || d.activeData == nil || o.width != len(d.activeData) {
+		return nil
+	}
+	return d.activeData
+}
+
+func (o RegionOutput) activeNorm() []byte {
+	if o.activeRaw() == nil {
+		return nil
+	}
+	if o.lane.Stats.HasDecoded && o.lane.Stats.NormLen > 0 && o.lane.Stats.NormLen <= len(o.lane.normBuf) {
+		return o.lane.normBuf[:o.lane.Stats.NormLen]
+	}
+	return nil
+}
 
 // FastScalar reports the certified ScalarClass when the region was resolved
 // by the single-pass fast-scalar classifier without full automaton execution.

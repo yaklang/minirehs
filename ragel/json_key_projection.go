@@ -341,6 +341,32 @@ func (f *LexemeField) JSONKeys(plan *JSONKeyPlan, view []byte, layout bool) (JSO
 	return f.keys.facts, true
 }
 
+// OutputJSONKeys returns committed JSON key facts from f when aligned with o's
+// active view, otherwise projects directly on o without exposing bytes.
+func (f *LexemeField) OutputJSONKeys(plan *JSONKeyPlan, o RegionOutput, useNormalized, layout bool) (JSONKeyFacts, bool) {
+	if plan == nil {
+		return JSONKeyFacts{}, false
+	}
+	view := o.activeRaw()
+	if useNormalized {
+		view = o.activeNorm()
+	}
+	if view == nil {
+		return JSONKeyFacts{}, false
+	}
+	if f != nil {
+		if facts, ok := f.JSONKeys(plan, view, layout); ok {
+			return facts, true
+		}
+	}
+	return plan.Project(view, layout), true
+}
+
+// EvalJSONKeys projects JSON key facts from an active RegionOutput without exposing bytes.
+func (o RegionOutput) EvalJSONKeys(plan *JSONKeyPlan, useNormalized, layout bool) (JSONKeyFacts, bool) {
+	return (*LexemeField)(nil).OutputJSONKeys(plan, o, useNormalized, layout)
+}
+
 func (f *LexemeField) activateKeys(p *ActivationPlan, decoder *SymbolPlan, hits *[]ActivationHit) (uint32, bool) {
 	reader := f.keys.plan.Begin(f.keys.layout)
 	mask, ok := f.activate(p, decoder, hits, &reader)

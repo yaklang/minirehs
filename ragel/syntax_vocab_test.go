@@ -10,9 +10,9 @@ type testObsState struct {
 	reg  RegID
 }
 
-func (*testObsState) Reset()                  {}
+func (*testObsState) Reset()                     {}
 func (*testObsState) Step(*ActionCtx, byte) bool { return false }
-func (*testObsState) EOFOnly() bool           { return true }
+func (*testObsState) EOFOnly() bool              { return true }
 func (s *testObsState) OnEOF(ctx *ActionCtx) {
 	ctx.SetFlag(s.flag)
 	ctx.SetReg(s.reg, 42)

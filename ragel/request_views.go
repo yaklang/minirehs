@@ -7,27 +7,27 @@ import (
 // RequestRecordViewFacts summarizes a RequestRecordPlan.ReadCapture run over
 // a RegionOutput view without exposing input slices.
 type RequestRecordViewFacts struct {
-	Facts               RequestRecordFacts
-	Capture             RecordHTTPCapture
-	ViewLen             int
-	HasLF               bool
-	HasEscapedLF        bool
-	ValidVersion        bool
-	IsHTTP09            bool
-	TargetStartsRoot    bool
-	HeaderCount         int
-	HasValidHost        bool
-	HasChunkedTE        bool
-	HasContentLength    bool
-	HasDupCLConflict    bool
-	HasNegativeCL       bool
-	HasObsFold          bool
-	HasDepthInfinity    bool
-	HasSensitiveDest    bool
-	HasDestScriptExt    bool
-	HasMultipartUpload  bool
-	HasSecondReqLine    bool
-	MediaClass          Class
+	Facts                RequestRecordFacts
+	Capture              RecordHTTPCapture
+	ViewLen              int
+	HasLF                bool
+	HasEscapedLF         bool
+	ValidVersion         bool
+	IsHTTP09             bool
+	TargetStartsRoot     bool
+	HeaderCount          int
+	HasValidHost         bool
+	HasChunkedTE         bool
+	HasContentLength     bool
+	HasDupCLConflict     bool
+	HasNegativeCL        bool
+	HasObsFold           bool
+	HasDepthInfinity     bool
+	HasSensitiveDest     bool
+	HasDestScriptExt     bool
+	HasMultipartUpload   bool
+	HasSecondReqLine     bool
+	MediaClass           Class
 	PseudoMethodOK       bool
 	PseudoPathRoot       bool
 	PseudoForbiddenHdr   bool
@@ -265,16 +265,16 @@ func (o RegionOutput) EvalRequestRecordView(v ViewSpec, mode RequestRecordMode, 
 // ScalarViewSpec configures a generic multi-layer peel & compiled dictionary
 // scan over a RegionOutput without exposing input bytes or domain policy.
 type ScalarViewSpec struct {
-	MaxBytes         int
-	AllowPercentPeel int // 0..3 bounded percent-decode layers
-	AllowPlusSpace   bool
-	AllowHexEscape   bool
-	AllowBase64Peel  bool
-	AllowPaddedTail  bool
-	StripNUL         bool
-	Percent          *PercentPlan
-	Escape           *EscapePlan
-	Fold             *FoldPlan
+	MaxBytes          int
+	AllowPercentPeel  int // 0..3 bounded percent-decode layers
+	AllowPlusSpace    bool
+	AllowHexEscape    bool
+	AllowBase64Peel   bool
+	AllowPaddedTail   bool
+	StripNUL          bool
+	Percent           *PercentPlan
+	Escape            *EscapePlan
+	Fold              *FoldPlan
 	Literals          *LiteralMask
 	PeeledLiterals    *LiteralMask
 	Prefixes          *ASCIIClassifier

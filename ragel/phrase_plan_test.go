@@ -166,7 +166,7 @@ func TestPhraseMultiBankAndWords(t *testing.T) {
 			wordRules = append(wordRules, PhraseRule{
 				Pattern: fmt.Sprintf("w%02d", i),
 				Require: 1 << 1,
-				Output:  uint64(1 << (uint(i-64)%8)) << 8,
+				Output:  uint64(1<<(uint(i-64)%8)) << 8,
 			})
 		}
 	}
@@ -216,20 +216,20 @@ func TestPhraseMultiBankAndWords(t *testing.T) {
 		output  uint64
 		status  GrammarStatus
 	}{
-		{"k00 alpha", 1, 1 << 22, 0},                        // bank 0 -> args bare
-		{"k00 \"quoted 7\"", 1, 1 << 23, 0},                 // bank 0 -> args quoted
-		{"k07 alpha", 1 << 7, 0, 0},                         // bank 0 Excluded by self-guard on k07? k07 enters 1<<7 with Exclude 1<<7 (ok at entry), outputs nothing on wrong state? Wait: k07 -> args -> alpha outputs 1<<22
-		{"k65 w05", 1 << 1, 1 << 5, 0},                      // bank 1 -> wordbank bank 0
-		{"k65 w70", 1 << 1, 1 << (8 + 6), 0},                // bank 1 -> wordbank bank 1 (Require 1<<1 satisfied by k65)
-		{"k64 w70", 1, 0, 0},                                // bank 1 -> wordbank bank 1 (Require 1<<1 NOT satisfied by k64)
-		{"k65 alpha", 1 << 1, 1 << 20, 0},                   // bank 1 -> wordbank WordBare
-		{"k65 'item oak'", 1 << 1, 1 << 21, 0},              // bank 1 -> wordbank WordQuoted
-		{"k65 bad#cmd", 1 << 1, 0, 0},                       // PhraseWords Reject stops cleanly
-		{"z78 42", 0, 1 << 16, 0},                           // bank 1 direct rule
-		{"k65\t\t  w79", 1 << 1, 0, 0},                      // non-matching
+		{"k00 alpha", 1, 1 << 22, 0},                       // bank 0 -> args bare
+		{"k00 \"quoted 7\"", 1, 1 << 23, 0},                // bank 0 -> args quoted
+		{"k07 alpha", 1 << 7, 0, 0},                        // bank 0 Excluded by self-guard on k07? k07 enters 1<<7 with Exclude 1<<7 (ok at entry), outputs nothing on wrong state? Wait: k07 -> args -> alpha outputs 1<<22
+		{"k65 w05", 1 << 1, 1 << 5, 0},                     // bank 1 -> wordbank bank 0
+		{"k65 w70", 1 << 1, 1 << (8 + 6), 0},               // bank 1 -> wordbank bank 1 (Require 1<<1 satisfied by k65)
+		{"k64 w70", 1, 0, 0},                               // bank 1 -> wordbank bank 1 (Require 1<<1 NOT satisfied by k64)
+		{"k65 alpha", 1 << 1, 1 << 20, 0},                  // bank 1 -> wordbank WordBare
+		{"k65 'item oak'", 1 << 1, 1 << 21, 0},             // bank 1 -> wordbank WordQuoted
+		{"k65 bad#cmd", 1 << 1, 0, 0},                      // PhraseWords Reject stops cleanly
+		{"z78 42", 0, 1 << 16, 0},                          // bank 1 direct rule
+		{"k65\t\t  w79", 1 << 1, 0, 0},                     // non-matching
 		{"z79", 0, 1 << 17, 0},                             // bank 1 leaf output without transition
-		{"z79 alpha", 1 << 17, 1 << 22, 0},                  // bank 1 transition -> args
-		{"k65 " + strings.Repeat("a", 61), 0, 0, Overflow},  // overflow across bank 1
+		{"z79 alpha", 1 << 17, 1 << 22, 0},                 // bank 1 transition -> args
+		{"k65 " + strings.Repeat("a", 61), 0, 0, Overflow}, // overflow across bank 1
 	}
 	// Fix expected for k07: Entry from begin has Entered == 0 before matching k07, so Exclude 1<<7 passes!
 	cases[2].output = 1 << 22

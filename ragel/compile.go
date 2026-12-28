@@ -48,37 +48,37 @@ type compiledStep struct {
 type Program struct {
 	zeroSignalReject *[FlagWords]uint64
 
-	db            minirehs.Database
-	info          minirehs.DatabaseInfo
-	cProg         unsafe.Pointer
-	machines      []compiledMachine
-	rawPairs      *rawPairs
-	plain         *[256]uint32
-	maxGlushkov   int
-	numFlags      int
-	factWord      uint32
-	factIndex     uint8 // one-based word for ObserveLiterals
-	observedMasks []literalBinding
-	following     []followingBinding
-	contexts      []contextBinding
-	anchors       []anchorBinding
-	classifiers   []trackBinding
-	windows       [3][]windowBinding
-	prefixTally   *prefixTable
-	trackStarts   [3]uint64
-	lexical       []lexicalBinding
-	bounds        []*LiteralBoundsPlan
+	db             minirehs.Database
+	info           minirehs.DatabaseInfo
+	cProg          unsafe.Pointer
+	machines       []compiledMachine
+	rawPairs       *rawPairs
+	plain          *[256]uint32
+	maxGlushkov    int
+	numFlags       int
+	factWord       uint32
+	factIndex      uint8 // one-based word for ObserveLiterals
+	observedMasks  []literalBinding
+	following      []followingBinding
+	contexts       []contextBinding
+	anchors        []anchorBinding
+	classifiers    []trackBinding
+	windows        [3][]windowBinding
+	prefixTally    *prefixTable
+	trackStarts    [3]uint64
+	lexical        []lexicalBinding
+	bounds         []*LiteralBoundsPlan
 	octets         *OctetSelection
 	numSlots       int
 	numRegs        int
 	passiveRegMask [2]uint64
-	numPatterns   int
-	numChains     int
-	chainNames    []string
-	chainGroups   []CategoryID
-	totalSteps    []uint8
-	invTotalSteps []float32
-	modules       []string
+	numPatterns    int
+	numChains      int
+	chainNames     []string
+	chainGroups    []CategoryID
+	totalSteps     []uint8
+	invTotalSteps  []float32
+	modules        []string
 
 	numParallelDFAs    int
 	dfaAutoStartMask   uint64

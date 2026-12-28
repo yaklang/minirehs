@@ -84,11 +84,11 @@ func CompileWireFormatPlan(spec WireFormatSpec) (*WireFormatPlan, error) {
 
 // WireFormatFacts holds purely structural wire-format findings and caller mask hits.
 type WireFormatFacts struct {
-	Formats     WireFormatBits
-	Layer       uint8
-	MaskHits    [WireFormatMaxMasks][2]uint64
-	JWS         CompactJWSFacts
-	Authority   AuthorityDiffFacts
+	Formats   WireFormatBits
+	Layer     uint8
+	MaskHits  [WireFormatMaxMasks][2]uint64
+	JWS       CompactJWSFacts
+	Authority AuthorityDiffFacts
 }
 
 type wireFormatMemo struct {

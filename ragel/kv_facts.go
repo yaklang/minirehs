@@ -363,15 +363,15 @@ func parsePosDec100(v []byte) (int64, bool) {
 // DeclBlockSpec configures generic declaration/line-block parsing (`k: v`,
 // `cmd arg1 arg2`, CSS `prop:val;...`, header lines).
 type DeclBlockSpec struct {
-	MaxBytes         int
-	Delim            byte             // ':' for CSS/headers, ' ' for directive lines, 0 = auto ':'
-	AllowEqFallback  bool             // when Delim == ' ', also accept key=value lines
-	SplitSemicolon   bool             // split on ';' in addition to line breaks
-	KeyClassifier    *ASCIIClassifier // classifies declaration keys / directive names
-	ValClassifier    *ASCIIClassifier // classifies declaration values
-	ValMasks         [4]*LiteralMask  // optional substring masks evaluated over values
-	LinePrefixClass  *ASCIIClassifier // optional first-token classifier on line 1
-	PairRules        []DeclPairRule
+	MaxBytes        int
+	Delim           byte             // ':' for CSS/headers, ' ' for directive lines, 0 = auto ':'
+	AllowEqFallback bool             // when Delim == ' ', also accept key=value lines
+	SplitSemicolon  bool             // split on ';' in addition to line breaks
+	KeyClassifier   *ASCIIClassifier // classifies declaration keys / directive names
+	ValClassifier   *ASCIIClassifier // classifies declaration values
+	ValMasks        [4]*LiteralMask  // optional substring masks evaluated over values
+	LinePrefixClass *ASCIIClassifier // optional first-token classifier on line 1
+	PairRules       []DeclPairRule
 }
 
 // DeclPairRule maps a (KeyClass, ValClass/ValMask, Separator) tuple to an output bit.
@@ -388,21 +388,21 @@ type DeclPairRule struct {
 
 // DeclBlockFacts reports generic structural properties of a declaration/line block.
 type DeclBlockFacts struct {
-	EntryCount           uint16
-	LineCount            uint16
-	Line1HasColon        bool
-	Line1HasEq           bool
-	Line1StartsDashDash  bool
-	Line1PrefixBits      uint64
-	HasCRLF              bool
-	HasLF                bool
-	HasUnicodeLineSep    bool
-	KeyClassBits         uint64
-	AfterBreakKeyBits    uint64
-	AfterStrongKeyBits   uint64
-	AfterStrongXPrefix   bool // `X-*:` header token immediately after \r\n or U+2028/U+2029
-	DupConflictKeyBits   uint64
-	MatchedPairBits      uint64
+	EntryCount          uint16
+	LineCount           uint16
+	Line1HasColon       bool
+	Line1HasEq          bool
+	Line1StartsDashDash bool
+	Line1PrefixBits     uint64
+	HasCRLF             bool
+	HasLF               bool
+	HasUnicodeLineSep   bool
+	KeyClassBits        uint64
+	AfterBreakKeyBits   uint64
+	AfterStrongKeyBits  uint64
+	AfterStrongXPrefix  bool // `X-*:` header token immediately after \r\n or U+2028/U+2029
+	DupConflictKeyBits  uint64
+	MatchedPairBits     uint64
 }
 
 // EvalDeclBlock parses CSS/header/directive declaration blocks in one zero-alloc pass.

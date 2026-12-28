@@ -103,7 +103,7 @@ func TestEnclosureAndNarrowingFactsParity(t *testing.T) {
 		}
 		actsLink := scStream.Actions()
 		_, ll := actsLink.ChainEnclosure(TrackRaw, cid)
-		if ll&(EnclOpenBracket|EnclCloseLink) != (EnclOpenBracket | EnclCloseLink) || ll&EnclLinkUnsafe != 0 {
+		if ll&(EnclOpenBracket|EnclCloseLink) != (EnclOpenBracket|EnclCloseLink) || ll&EnclLinkUnsafe != 0 {
 			t.Fatalf("unexpected safe link enclosure %#x", ll)
 		}
 		badLink := []byte("visit [label;whoami](javascript:alert(1)) now")
@@ -216,27 +216,27 @@ func TestEnclosureAndNarrowingFactsParity(t *testing.T) {
 			if _, err := prog.ScanStream(sample, 0, opts, scStream); err != nil {
 				t.Fatal(err)
 			}
-		if got[idx] != scStream.Stats.Narrowing {
-			t.Fatalf("sample %d mismatch Region vs ScanStream:\nregion=%+v\nstream=%+v", idx, got[idx], scStream.Stats.Narrowing)
-		}
-		scGo, err := prog.NewScratch()
-		if err != nil {
-			t.Fatal(err)
-		}
-		goOpts := opts
-		goOpts.MinC99Bytes = 1 << 20
-		if _, err := prog.ScanStream(sample, 0, goOpts, scGo); err != nil {
-			t.Fatal(err)
-		}
-		if got[idx] != scGo.Stats.Narrowing {
-			t.Fatalf("sample %d mismatch C99/Region vs PureGo ScanStream:\nc99=%+v\ngo=%+v", idx, got[idx], scGo.Stats.Narrowing)
-		}
+			if got[idx] != scStream.Stats.Narrowing {
+				t.Fatalf("sample %d mismatch Region vs ScanStream:\nregion=%+v\nstream=%+v", idx, got[idx], scStream.Stats.Narrowing)
+			}
+			scGo, err := prog.NewScratch()
+			if err != nil {
+				t.Fatal(err)
+			}
+			goOpts := opts
+			goOpts.MinC99Bytes = 1 << 20
+			if _, err := prog.ScanStream(sample, 0, goOpts, scGo); err != nil {
+				t.Fatal(err)
+			}
+			if got[idx] != scGo.Stats.Narrowing {
+				t.Fatalf("sample %d mismatch C99/Region vs PureGo ScanStream:\nc99=%+v\ngo=%+v", idx, got[idx], scGo.Stats.Narrowing)
+			}
 		}
 
 		if got[0].Count != 1 || got[0].OpCount != 1 || got[0].ChangedMask[0]&((1<<1)|(1<<2)) != 0 && false {
 			t.Fatalf("unexpected cjkSQL stats: %+v", got[0])
 		}
-		if got[0].Mask[0]&((1<<1)|(1<<2)) != ((1 << 1) | (1 << 2)) || !got[0].HasText || got[0].NarrowedQuotes != 1 {
+		if got[0].Mask[0]&((1<<1)|(1<<2)) != ((1<<1)|(1<<2)) || !got[0].HasText || got[0].NarrowedQuotes != 1 {
 			t.Fatalf("cjkSQL missing literals/quotes: %+v", got[0])
 		}
 		if !got[1].HasNulTrail || got[1].NulCount != 1 || got[1].NulPrefixWords&(1<<(narrowWordNulExt-1)) == 0 || got[1].NulTerminalMask[0]&1 == 0 {
@@ -245,7 +245,7 @@ func TestEnclosureAndNarrowingFactsParity(t *testing.T) {
 		if got[2].CRLFCount != 2 || got[2].AfterCRLFWords&(1<<(narrowWordCRLFHdr-1)) == 0 || got[2].AfterCRLFMask[0]&(1<<3) == 0 || got[2].AfterCRLFChanged&(1<<(narrowWordCRLFHdr-1)) == 0 {
 			t.Fatalf("crlfHdr missing CRLF header facts: %+v", got[2])
 		}
-		if !got[3].HexFolded || got[3].Mask[0]&((1<<1)|(1<<2)) != ((1 << 1) | (1 << 2)) || got[3].WindowMask[0]&(1<<'\'') == 0 {
+		if !got[3].HexFolded || got[3].Mask[0]&((1<<1)|(1<<2)) != ((1<<1)|(1<<2)) || got[3].WindowMask[0]&(1<<'\'') == 0 {
 			t.Fatalf("hexLook missing folded hex facts: %+v", got[3])
 		}
 		if got[4].Count != 4 || got[4].TextWords&(1<<(narrowWordSQLPred-1)) == 0 {

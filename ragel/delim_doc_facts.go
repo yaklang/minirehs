@@ -391,7 +391,7 @@ func (o RegionOutput) EvalFilterExpr(v ViewSpec, fold *FoldPlan, checkFolded boo
 			out.HasScalarMaskHit = true
 		}
 	}
-	if mask[0]&(1<<'('|1<<')'|1<<'=') == (1<<'('|1<<')'|1<<'=') {
+	if mask[0]&(1<<'('|1<<')'|1<<'=') == (1<<'(' | 1<<')' | 1<<'=') {
 		out.HasUnbalancedParen, out.ClosedRFC4515 = scanRFC4515Parens(tb)
 	}
 	if !out.HasUnbalancedParen && checkFolded && fold != nil && len(tb) <= 2048 && o.delivery != nil {

@@ -254,10 +254,10 @@ func (p *PercentPlan) ProjectBound(storage, src []byte, sc *Scratch, id FieldOri
 	return v
 }
 
-// ProjectRegion projects an active delivered RegionOutput without exposing its slice.
-func (p *PercentPlan) ProjectRegion(storage []byte, o RegionOutput) PercentProjection {
+// EvalPercent projects an active delivered RegionOutput using p without exposing its slice.
+func (o RegionOutput) EvalPercent(p *PercentPlan, storage []byte) PercentProjection {
 	raw := o.activeRaw()
-	if raw == nil {
+	if p == nil || raw == nil {
 		return PercentProjection{}
 	}
 	return p.ProjectBound(storage, raw, o.lane, o.Origin())
@@ -453,4 +453,111 @@ func (v *PercentProjection) ReadInto(p *PercentPlan, dst []byte) (data []byte, m
 func (p *PercentPlan) AlignedRecord(sc *Scratch, width int, record *JSONRecordIndex) bool {
 	return record.FoldStable() && record.start == 0 && record.size == width &&
 		sc != nil && sc.Stats.NormLen == width && p.foldAligned(sc)
+}
+
+// PercentTrackSpan identifies a half-open byte range [Start, End) on a track.
+type PercentTrackSpan struct {
+	Start, End uint16
+}
+
+// PercentTrackCaseSpec declares case-sensitivity constraints verified against
+// the single-layer percent-decoded wire spelling of ctx's raw input when its
+// length matches ctx's active normalized track.
+type PercentTrackCaseSpec struct {
+	MaxRawBytes     int
+	MaxTrackBytes   int
+	UpperStart      int
+	UpperEnd        int
+	UpperStopByte   byte
+	UpperMinLen     int
+	UpperMaxLen     int
+	UpperExtraByte  byte
+	AllowMixedSpans [4]PercentTrackSpan
+	AllowMixedCount int
+}
+
+// EvalTrackCase replays a single-layer percent decode of ctx's raw input using p
+// on a stack buffer, verifies length equality with ctx's active track, and checks
+// exact-case vs uppercase-key vs mixed-case spans without exposing raw bytes.
+func (p *PercentPlan) EvalTrackCase(ctx *ActionCtx, spec PercentTrackCaseSpec) bool {
+	if p == nil || ctx == nil {
+		return false
+	}
+	maxRaw := spec.MaxRawBytes
+	if maxRaw <= 0 || maxRaw > 1536 {
+		maxRaw = 1536
+	}
+	maxTrack := spec.MaxTrackBytes
+	if maxTrack <= 0 || maxTrack > 512 {
+		maxTrack = 512
+	}
+	if len(ctx.raw) == 0 || len(ctx.raw) > maxRaw || len(ctx.trackBuf) == 0 || len(ctx.trackBuf) > maxTrack {
+		return false
+	}
+	var buf [1536]byte
+	var mask [4]uint64
+	dec, ok := p.Decode(buf[:0:maxTrack], ctx.raw, &mask)
+	if !ok || len(dec) != len(ctx.trackBuf) {
+		return false
+	}
+	track := ctx.trackBuf
+	uLo, uHi := spec.UpperStart, spec.UpperEnd
+	if uLo < 0 || uHi <= uLo || uHi > len(dec) {
+		return false
+	}
+	stopPos := uHi
+	if spec.UpperStopByte != 0 {
+		found := false
+		for i := uLo; i < uHi; i++ {
+			if dec[i] == spec.UpperStopByte {
+				stopPos = i
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	keyLen := stopPos - uLo
+	if (spec.UpperMinLen > 0 && keyLen < spec.UpperMinLen) || (spec.UpperMaxLen > 0 && keyLen > spec.UpperMaxLen) {
+		return false
+	}
+	for i := uLo; i < stopPos; i++ {
+		c := dec[i]
+		if !(c >= 'A' && c <= 'Z') && (spec.UpperExtraByte == 0 || c != spec.UpperExtraByte) {
+			return false
+		}
+	}
+	nMix := spec.AllowMixedCount
+	if nMix > len(spec.AllowMixedSpans) {
+		nMix = len(spec.AllowMixedSpans)
+	}
+	for i := 0; i < len(dec); i++ {
+		d, t := dec[i], track[i]
+		if d == t {
+			continue
+		}
+		if d == '\t' && t == ' ' {
+			continue
+		}
+		if d >= 'A' && d <= 'Z' && d+32 == t {
+			if i >= uLo && i < stopPos {
+				continue
+			}
+			allowed := false
+			for k := 0; k < nMix; k++ {
+				sp := spec.AllowMixedSpans[k]
+				if i >= int(sp.Start) && i < int(sp.End) {
+					allowed = true
+					break
+				}
+			}
+			if allowed {
+				continue
+			}
+		}
+		return false
+	}
+	return true
 }

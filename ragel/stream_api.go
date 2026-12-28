@@ -1668,19 +1668,19 @@ const (
 	jmpRet  uint8 = 3
 )
 
-func (c *ActionCtx) Track() TrackKind    { return c.trackKind }
-func (c *ActionCtx) CurrentByte() byte   { return c.curByte }
-func (c *ActionCtx) MatchStart() int     { return c.mFrom }
-func (c *ActionCtx) MatchEnd() int       { return c.mTo }
-func (c *ActionCtx) RawStart() int       { return c.rawFrom }
-func (c *ActionCtx) RawEnd() int         { return c.rawTo }
-func (c *ActionCtx) RawLen() int         { return len(c.raw) }
-func (c *ActionCtx) TrackLen() int       { return len(c.trackBuf) }
-func (c *ActionCtx) RawInput() []byte    { return c.raw }
-func (c *ActionCtx) TrackBytes() []byte  { return c.trackBuf }
-func (c *ActionCtx) Scratch() *Scratch     { return c.sc }
-func (c *ActionCtx) Stats() *StreamStats   { return &c.sc.Stats }
-func (c *ActionCtx) FieldRole() FieldRole  { return c.sc.fieldRole }
+func (c *ActionCtx) Track() TrackKind     { return c.trackKind }
+func (c *ActionCtx) CurrentByte() byte    { return c.curByte }
+func (c *ActionCtx) MatchStart() int      { return c.mFrom }
+func (c *ActionCtx) MatchEnd() int        { return c.mTo }
+func (c *ActionCtx) RawStart() int        { return c.rawFrom }
+func (c *ActionCtx) RawEnd() int          { return c.rawTo }
+func (c *ActionCtx) RawLen() int          { return len(c.raw) }
+func (c *ActionCtx) TrackLen() int        { return len(c.trackBuf) }
+func (c *ActionCtx) RawInput() []byte     { return c.raw }
+func (c *ActionCtx) TrackBytes() []byte   { return c.trackBuf }
+func (c *ActionCtx) Scratch() *Scratch    { return c.sc }
+func (c *ActionCtx) Stats() *StreamStats  { return &c.sc.Stats }
+func (c *ActionCtx) FieldRole() FieldRole { return c.sc.fieldRole }
 func (c *ActionCtx) MatchedBytes() []byte {
 	if c.mFrom < 0 || c.mTo > len(c.trackBuf) || c.mFrom > c.mTo {
 		return nil
@@ -1756,8 +1756,8 @@ func (c *ActionCtx) UnfencedSpan(id ChainID) (int32, int32, bool) {
 	}
 	return c.tr.unfencedSpanFrom[id], c.tr.unfencedSpanTo[id], true
 }
-func (c *ActionCtx) Machine() MachineID         { return c.tr.curMachine }
-func (c *ActionCtx) CallDepth() int             { return c.tr.callTop }
+func (c *ActionCtx) Machine() MachineID { return c.tr.curMachine }
+func (c *ActionCtx) CallDepth() int     { return c.tr.callTop }
 
 func (c *ActionCtx) SetFlag(f FlagID) {
 	if w := f >> 6; w < FlagWords {

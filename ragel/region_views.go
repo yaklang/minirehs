@@ -546,18 +546,18 @@ type FormViewOptions struct {
 
 // FormViewFacts reports structural properties of a key=value sequence.
 type FormViewFacts struct {
-	Count        int
-	Observed     bool
-	Plain        bool
-	Simple       bool
-	Distinct     bool
-	ValidLabels  bool
-	Unquoted     bool
-	HasInvalid   bool
-	HasExtraEq   bool
-	KeyClasses   Class
-	KeyTags      uint16
-	ValueTags    uint16
+	Count       int
+	Observed    bool
+	Plain       bool
+	Simple      bool
+	Distinct    bool
+	ValidLabels bool
+	Unquoted    bool
+	HasInvalid  bool
+	HasExtraEq  bool
+	KeyClasses  Class
+	KeyTags     uint16
+	ValueTags   uint16
 }
 
 func isWeekdayPrefixASCIIBytes(b []byte) bool {
@@ -2055,16 +2055,16 @@ func simpleBase36Range(b []byte, minLen, maxLen int) bool {
 // QueryURLSchemaSpec configures a generic URL-query / plain-prose structural
 // check with caller-owned route words, parameter keys, and reject literals.
 type QueryURLSchemaSpec struct {
-	MinBytes        int
-	MaxBytes        int
-	RouteWords      *ASCIIClassifier
-	ParamKeys       *ASCIIClassifier
-	RejectLiterals  *LiteralMask
-	MinHighBytes    int
-	LeadPrefix      string
-	MinLeadWords    int
-	MinProseBytes   int
-	MinProseSpaces  int
+	MinBytes       int
+	MaxBytes       int
+	RouteWords     *ASCIIClassifier
+	ParamKeys      *ASCIIClassifier
+	RejectLiterals *LiteralMask
+	MinHighBytes   int
+	LeadPrefix     string
+	MinLeadWords   int
+	MinProseBytes  int
+	MinProseSpaces int
 }
 
 // QueryURLSchemaPlan is immutable and evaluates URL/prose conformity with zero allocations.

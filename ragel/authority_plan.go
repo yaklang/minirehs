@@ -325,3 +325,25 @@ func (p *AuthorityPlan) Read(b, dst []byte, seed bool) AuthorityFacts {
 	r.Feed(b, true)
 	return r.f
 }
+
+// ReadTrackSpan evaluates the authority plan on [start, end) of ctx's active track
+// without exposing the raw track slice to callers.
+func (p *AuthorityPlan) ReadTrackSpan(ctx *ActionCtx, start, end int, dst []byte, seed bool) AuthorityFacts {
+	if p == nil || ctx == nil {
+		return AuthorityFacts{Abandoned: true}
+	}
+	tb := ctx.trackBuf
+	if start < 0 {
+		start = 0
+	}
+	if start > len(tb) {
+		start = len(tb)
+	}
+	if end < start {
+		end = start
+	}
+	if end > len(tb) {
+		end = len(tb)
+	}
+	return p.Read(tb[start:end], dst, seed)
+}

@@ -2,7 +2,6 @@ package ragel
 
 import (
 	"errors"
-	"strings"
 )
 
 // HeaderKey declares the role and lexical classes of an HTTP field name.
@@ -83,7 +82,7 @@ func CompileHeaderPlan(s HeaderSpec) (*HeaderPlan, error) {
 			}
 			h = (h ^ uint64(b)) * 0x100000001b3
 		}
-		names[i] = strings.ToLower(key.Name)
+		names[i] = asciiLowerString(key.Name)
 		p.fields[i+1] = headerEntry{HeaderIdentity{ID: uint16(i + 1), Role: key.Role, Class: key.Class}, names[i], h}
 	}
 	if err := p.compileMarks(s.Marks); err != nil {

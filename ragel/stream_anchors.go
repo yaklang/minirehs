@@ -181,3 +181,12 @@ func (h *AnchorHead) Read(atOrigin []byte) (bits uint64) {
 	}
 	return
 }
+
+// ReadTrackFrom evaluates the anchor head starting at start on ctx's active track
+// without exposing the track buffer to callers.
+func (h *AnchorHead) ReadTrackFrom(ctx *ActionCtx, start int) uint64 {
+	if h == nil || ctx == nil || start < 0 || start >= len(ctx.trackBuf) {
+		return 0
+	}
+	return h.Read(ctx.trackBuf[start:])
+}

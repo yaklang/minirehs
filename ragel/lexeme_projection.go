@@ -99,6 +99,23 @@ func (p *LexemeProjection) Begin(src []byte, base int, runs RunIndex, buf *Lexem
 	return LexemeField{p: p, buf: buf, work: work, src: src, epoch: buf.epoch, base: base, next: base, runs: runs}
 }
 
+// BeginOutput binds a LexemeField directly to an active delivered RegionOutput's
+// raw or normalized spelling without exposing byte slices outside package ragel.
+func (p *LexemeProjection) BeginOutput(o RegionOutput, useNormalized bool, buf *LexemeBuffer, work *LexemeWork) (LexemeField, bool) {
+	raw := o.activeRaw()
+	if p == nil || raw == nil {
+		return LexemeField{}, false
+	}
+	if useNormalized {
+		return p.BeginNormalized(raw, 0, o.lane, buf, work)
+	}
+	var runs RunIndex
+	if o.lane != nil {
+		runs = o.lane.TrackRuns(TrackRaw)
+	}
+	return p.Begin(raw, 0, runs, buf, work), true
+}
+
 func (f *LexemeField) live() bool {
 	return f != nil && f.p != nil && (f.buf == nil || f.buf.epoch == f.epoch)
 }

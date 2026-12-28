@@ -365,3 +365,54 @@ func (c *ActionCtx) TrackEnvelope() (TrackTrimStats, *[4]uint64, bool) {
 	valid := present != nil && t.TrimLen > 0 && t.FirstNonWS == t.LeadWS && t.LeadWS >= 0 && t.LastNonWS == n-1-t.TrailWS && t.TrailWS >= 0 && t.LastNonWS+1-t.FirstNonWS == t.TrimLen
 	return t, present, valid
 }
+
+// EvalTrackRange feeds [from, to) of ctx's active track into the compact field
+// plan without exposing the underlying track slice to callers.
+func (p *CompactFieldPlan) EvalTrackRange(ctx *ActionCtx, from, to int, dst []byte, index *FieldPositions) CompactFieldFacts {
+	if p == nil || ctx == nil {
+		return CompactFieldFacts{Status: Invalid}
+	}
+	tb := ctx.trackBuf
+	if from < 0 {
+		from = 0
+	}
+	if from > len(tb) {
+		from = len(tb)
+	}
+	if to < from {
+		to = from
+	}
+	if to > len(tb) {
+		to = len(tb)
+	}
+	r := p.StartIndexed(dst, index)
+	r.Feed(tb[from:to], true)
+	return r.Facts()
+}
+
+// TrimEdgeBytes returns the first two and last two bytes of ctx's active track
+// after ASCII whitespace trimming, along with the trimmed length.
+func (c *ActionCtx) TrimEdgeBytes() (first, second, prevLast, last byte, trimLen int, ok bool) {
+	if c == nil {
+		return 0, 0, 0, 0, 0, false
+	}
+	b := c.trackBuf
+	lo, hi := 0, len(b)
+	for lo < hi && trimWSLUT[b[lo]] {
+		lo++
+	}
+	for hi > lo && trimWSLUT[b[hi-1]] {
+		hi--
+	}
+	trimLen = hi - lo
+	if trimLen == 0 {
+		return 0, 0, 0, 0, 0, false
+	}
+	first = b[lo]
+	last = b[hi-1]
+	if trimLen >= 2 {
+		second = b[lo+1]
+		prevLast = b[hi-2]
+	}
+	return first, second, prevLast, last, trimLen, true
+}

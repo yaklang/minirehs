@@ -3,7 +3,6 @@ package ragel
 import (
 	"errors"
 	"math/bits"
-	"strings"
 )
 
 // MediaScope defines the anchor for a media word. MediaWhole includes
@@ -70,7 +69,7 @@ func CompileMediaPlan(s MediaSpec) (*MediaPlan, error) {
 		p.scopes[t.Scope] |= bit
 		if t.Intern {
 			p.intern |= bit
-			p.spellings[t.ID-1] = strings.ToLower(t.Text)
+			p.spellings[t.ID-1] = asciiLowerString(t.Text)
 		}
 	}
 	p.compileLiterals()

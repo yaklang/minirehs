@@ -9,6 +9,38 @@ type RegionPlan struct {
 	kernel  regionKernel
 }
 
+// RegionPlanDiag summarizes compiled execution-mode properties of a RegionPlan
+// without exposing mutable scanner internals.
+type RegionPlanDiag struct {
+	Native             bool
+	FuseDecoded        bool
+	EagerMorpheme      bool
+	AutoSubs           uint64
+	LiveSubs           uint64
+	StandaloneAutoMask uint64
+	RawStartMask       uint64
+	DecodedStartMask   uint64
+	CPureDFAMask       uint64
+}
+
+// DiagSummary returns a read-only snapshot of the compiled plan's execution flags.
+func (p *RegionPlan) DiagSummary() RegionPlanDiag {
+	if p == nil || p.program == nil {
+		return RegionPlanDiag{}
+	}
+	return RegionPlanDiag{
+		Native:             p.kernel.native,
+		FuseDecoded:        p.kernel.fuseDecoded,
+		EagerMorpheme:      p.kernel.eagerMorph,
+		AutoSubs:           p.kernel.autoSubs,
+		LiveSubs:           p.kernel.liveSubs,
+		StandaloneAutoMask: p.program.standaloneAutoMask,
+		RawStartMask:       p.program.trackStarts[TrackRaw],
+		DecodedStartMask:   p.program.trackStarts[TrackDecoded],
+		CPureDFAMask:       p.program.cPureDFAMask,
+	}
+}
+
 // A kernel contains only dependencies that do not observe the input or
 // any mutable lane. Decoder fork, local grammar, EOF and callback state
 // remain dynamic even for a native-only batch.

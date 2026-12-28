@@ -26,6 +26,37 @@ func (p *IdentifierPlan) BeginNormalized(raw []byte, sc *ragel.Scratch, buf *rag
 	return IdentifierField{field: field}, ok
 }
 
+// BeginOutput binds an IdentifierField to an active RegionOutput's raw or
+// normalized spelling without exposing byte slices outside minirehs.
+func (p *IdentifierPlan) BeginOutput(out ragel.RegionOutput, useNormalized bool, buf *ragel.LexemeBuffer, work *ragel.LexemeWork) (IdentifierField, bool) {
+	if p == nil {
+		return IdentifierField{}, false
+	}
+	field, ok := p.projection.BeginOutput(out, useNormalized, buf, work)
+	if !ok {
+		return IdentifierField{}, false
+	}
+	if useNormalized {
+		field.BindFormUnits()
+	}
+	return IdentifierField{field: field}, true
+}
+
+// ActivateOutput runs IdentifierPlan activation over an active RegionOutput.
+func (p *IdentifierPlan) ActivateOutput(out ragel.RegionOutput, useNormalized bool, jsonKeys *ragel.JSONKeyPlan, quotedJSONKeys bool, actPlan *ragel.ActivationPlan, symbolPlan *ragel.SymbolPlan, hits *[]ragel.ActivationHit) (uint32, bool) {
+	if p == nil || actPlan == nil {
+		return 0, false
+	}
+	field, ok := p.BeginOutput(out, useNormalized, nil, nil)
+	if !ok {
+		return 0, false
+	}
+	if jsonKeys != nil {
+		field.RequestJSONKeys(jsonKeys, quotedJSONKeys)
+	}
+	return field.Activate(actPlan, symbolPlan, hits)
+}
+
 func (f *IdentifierField) Symbols(p *ragel.SymbolPlan) ragel.LexemeSymbols { return f.field.Symbols(p) }
 
 func (f *IdentifierField) StartSymbolWord(at int) ragel.SymbolWord {
