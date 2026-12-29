@@ -7,10 +7,13 @@ import (
 )
 
 type selectionObservation struct {
-	input    []byte
-	at       int
-	status   GrammarStatus
-	spelling ActionSpelling
+	input     []byte
+	at        int
+	status    GrammarStatus
+	spelling  ActionSpelling
+	origins   []int
+	preWidth  int
+	badOrigin bool
 }
 
 func (w *selectionObservation) CommitField(o FlowOutput) {
@@ -21,6 +24,20 @@ func (w *selectionObservation) CommitField(o FlowOutput) {
 	w.at++
 	w.status = a.Status()
 	w.spelling = o.ActionSpelling()
+	w.preWidth, ok = o.SpellingWidth()
+	w.badOrigin = !ok
+	w.origins = w.origins[:0]
+	for offset := -1; offset <= w.spelling.Width+1; offset++ {
+		at, valid := o.ActionSourceOffset(offset)
+		if offset < 0 || offset > w.spelling.Width {
+			w.badOrigin = w.badOrigin || valid
+			continue
+		}
+		if !valid || at < 0 || at > w.spelling.SourceWidth || offset > 0 && w.origins[offset-1] > at {
+			w.badOrigin = true
+		}
+		w.origins = append(w.origins, at)
+	}
 	// White-box check inside the SDK only. A subscriber cannot read this.
 	w.input = append(w.input[:0], a.state.raw...)
 }
@@ -68,6 +85,7 @@ func TestActionSelectionMembership(t *testing.T) {
 		if len(src) >= 17 {
 			want = run.View(src)
 		}
+		width := len(want)
 		reduced := len(want) != len(src)
 		sampled := len(want) > 256
 		if sampled {
@@ -95,6 +113,22 @@ func TestActionSelectionMembership(t *testing.T) {
 			}
 			if _, e := r.Feed(nil, true); e != nil {
 				t.Fatal(e)
+			}
+			if got.badOrigin || got.preWidth != width {
+				t.Fatalf("trial %d origin invalid or width %d instead of %d", trial, got.preWidth, width)
+			}
+			for offset, gotAt := range got.origins {
+				expected := offset
+				if sampled {
+					window := offset / 65
+					expected = window*(width-64)/3 + offset%65
+				}
+				if reduced {
+					expected = run.SourceOffset(expected)
+				}
+				if gotAt != expected {
+					t.Fatalf("trial %d step %d relative %d mapped to %d, want %d", trial, step, offset, gotAt, expected)
+				}
 			}
 			if got.at != 1 || got.status != 0 || got.spelling.Width != len(want) || got.spelling.SourceWidth != len(src) || got.spelling.Reduced != reduced || got.spelling.Sampled != sampled || !bytes.Equal(got.input, want) {
 				t.Fatalf("case %d step %d source=%d spelling=%+v got=%d want=%d status=%v", trial, step, len(src), got.spelling, len(got.input), len(want), got.status)

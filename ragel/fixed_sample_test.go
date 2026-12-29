@@ -3,6 +3,7 @@ package ragel
 import (
 	"bytes"
 	"math/rand"
+	"slices"
 	"testing"
 )
 
@@ -71,6 +72,9 @@ func TestFixedSampleExtent(t *testing.T) {
 		got := measure(small, b, len(b), 1+rng.Intn(57))
 		if got.at != 1 || want.at != 1 || got.status != 0 || want.status != 0 || got.spelling != want.spelling || !bytes.Equal(got.input, want.input) {
 			t.Fatalf("trial %d, width %d: %d %v %+v vs %d %v %+v", i, len(b), len(got.input), got.status, got.spelling, len(want.input), want.status, want.spelling)
+		}
+		if got.badOrigin || want.badOrigin || got.preWidth != want.preWidth || !slices.Equal(got.origins, want.origins) {
+			t.Fatalf("trial %d mismatched origins on fixed and open input", i)
 		}
 		if z := r.projection.field.selection.fixed; z == nil || cap(z.index.suffix) > 1024 {
 			t.Fatalf("logical gaps retained")

@@ -105,4 +105,8 @@ func (z *fixedSample) finish(a *flowActionReader) {
 		a.put(b)
 	}
 	z.index.finish(a)
+	p := z.index.plan
+	for j := 0; j < z.index.count; j++ {
+		z.index.bands[j].source += sampleAnchor(j, z.width-p.Width, p.Windows-1) - j*z.stride
+	}
 }

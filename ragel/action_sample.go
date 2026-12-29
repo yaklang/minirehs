@@ -47,7 +47,10 @@ func compileActionSample(d *ActionSampleSpec, s FlowActionSpec) (*actionSamplePl
 // Only the adjustable suffix is pending. Position indexes are populated
 // during ingestion. At commit, bounded rank/select queries replace scans
 // of the unselected gaps. Each accepted symbol is dispatched once.
+type sampleBand struct{ from, to, source int }
 type actionSample struct {
+	bands   [16]sampleBand
+	count   int
 	plan    *actionSamplePlan
 	suffix  []byte
 	markers []int
@@ -208,6 +211,12 @@ func (r *actionSample) finish(a *flowActionReader) bool {
 		if open {
 			put(p.Resume)
 		}
+		start := len(a.raw)
+		if j == 0 {
+			start = 0
+		}
+		r.bands[r.count] = sampleBand{start, start + to - from, from}
+		r.count++
 		for _, b := range r.suffix[max(from-p.first, 0) : to-p.first] {
 			a.put(b)
 		}

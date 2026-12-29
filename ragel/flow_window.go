@@ -17,11 +17,13 @@ type FlowWindowSpec struct {
 	LookBack, LookAhead                      int
 	MaxSpan, RepeatedSpan, Keep, BoundaryRun int
 	Stops, PairTail, RightFollowers          string
-	PairLead, RightQuote, Escape             byte
-	UTF8                                     bool
-	Prefix                                   *WindowPrefix
-	SkipSubMachines                          uint64
-	MaxDecodeBytes                           int
+	// GroupGap optionally indexes an exact pair for scoped evidence.
+	GroupGap                     string
+	PairLead, RightQuote, Escape byte
+	UTF8                         bool
+	Prefix                       *WindowPrefix
+	SkipSubMachines              uint64
+	MaxDecodeBytes               int
 }
 
 type WindowPrefix struct {
@@ -68,6 +70,9 @@ type windowPlan struct {
 }
 
 func compileWindowEdges(s FlowWindowSpec) (*windowEdges, error) {
+	if len(s.GroupGap) != 0 && len(s.GroupGap) != 2 {
+		return nil, errors.New("ragel: group separator requires a pair")
+	}
 	if s.MaxOutput < 1 || s.MaxOutput > 4096 || s.MinOutput < 1 || s.MinOutput > s.MaxOutput || s.Keep < 1 || s.MaxSpan < s.Keep || s.MaxSpan > s.MaxOutput || s.RepeatedSpan < 0 || s.RepeatedSpan > s.MaxSpan || s.BoundaryRun < 2 || s.LookBack < 0 || s.LookBack > s.MaxOutput || s.LookAhead < 0 || s.LookAhead > s.MaxOutput || s.DefaultBefore < 0 || s.DefaultBefore > s.LookBack || s.DefaultAfter < 0 || s.DefaultAfter > s.LookAhead || s.MaxDecodeBytes < 0 {
 		return nil, errors.New("ragel: invalid bounded window")
 	}
@@ -126,9 +131,10 @@ const (
 	edgeNext
 	edgeRepeat
 	edgeRune
+	edgeGroup
 )
 
-type boundaryWord [4]uint64
+type boundaryWord [5]uint64
 
 type flowWindowIndex struct {
 	p                       *windowEdges
@@ -161,6 +167,9 @@ func (r *flowWindowIndex) put(b byte, run int, repeated bool) {
 		r.words = append(r.words, boundaryWord{})
 	}
 	word, bit := &r.words[i>>6], uint64(1)<<(i&63)
+	if i > 0 && p.GroupGap != "" && p.GroupGap[0] == r.prev && p.GroupGap[1] == b {
+		word[edgeGroup] |= bit
+	}
 	if kind&edgeStop != 0 || kind&edgeLeft != 0 && i > 0 && r.prev == p.PairLead || run >= p.BoundaryRun {
 		word[edgePrev] |= bit
 	}
