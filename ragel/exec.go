@@ -19,6 +19,7 @@ type Scratch struct {
 	references                *trackReferences
 	variantStorage, variants  *variantViews
 	mappedStorage, mapped     *mappedPair
+	scopes                    *scopeViews
 	envelopes                 *envelopeViews
 	escaped                   jsonMaskState
 	percentTerms              percentMaskState
@@ -174,6 +175,9 @@ func (p *Program) newScratch(regionLane bool) (*Scratch, error) {
 	}
 	if regionLane && p.viewTerms.variants != nil {
 		sc.variantStorage = new(variantViews)
+	}
+	if plan := p.viewTerms.scopes; regionLane && plan != nil {
+		sc.scopes = newScopeViews(plan, &p.machines[0].ac)
 	}
 	if def := p.viewTerms.envelope; regionLane && def != nil {
 		sc.envelopes = newEnvelopeViews(def, &p.machines[0].ac)

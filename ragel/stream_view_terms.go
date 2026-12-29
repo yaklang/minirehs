@@ -8,6 +8,7 @@ import (
 // A derived spelling needs only a state number in the same AC and a
 // packed selection of its passive outputs. No actions run on this branch.
 type viewTermPlan struct {
+	scopes                             *scopeProgram
 	printable                          uint8
 	mapped                             *MappedClassifier
 	envelope                           *envelopeProgram
@@ -114,6 +115,9 @@ func (p viewTermPlan) augment(a []acItem) []acItem {
 			}
 		}
 	}
+	if p.scopes != nil {
+		a = p.scopes.augment(a)
+	}
 	if p.envelope != nil {
 		a = p.envelope.augment(a)
 	}
@@ -124,6 +128,7 @@ func (p viewTermPlan) augment(a []acItem) []acItem {
 // The prefix is not matched again. When legacy view consumers also need
 // exact spelling, one contiguous buffer represents this derived view.
 type viewTermLane struct {
+	scope     *scopeLane
 	printable *PrintableToken
 	mapped    *mappedRun
 	envelope  *envelopeColumn
@@ -186,6 +191,9 @@ func (s *viewTermLane) publish(a *acDFA, b byte, plus bool, width int) {
 		s.follow.push(a, s.policy, s.termPoint, b, nil)
 	}
 	s.accept(a, b)
+	if s.scope != nil {
+		s.scope.push(b, s.ac)
+	}
 	if s.envelope != nil {
 		s.envelope.push(b, s.ac)
 	}

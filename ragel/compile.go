@@ -232,7 +232,7 @@ func (cs *compilerState) intern(expr string, flags minirehs.Flag, cat int, gOp g
 //   - Pass 2: Local step-free sub-graph regex fusion (Gap <= MaxLocalFusionGap)
 //   - Pass 3: Alphabet-compressed Aho-Corasick DFA, byte-level Glushkov NFAs, and flat CSR transition tables
 func (b *Builder) Compile(opts ...minirehs.Option) (*Program, error) {
-	if len(b.chains) == 0 && len(b.gates) == 0 && !b.hasMachineRules() && len(b.morphRules) == 0 && b.viewTerms.envelope == nil {
+	if len(b.chains) == 0 && len(b.gates) == 0 && !b.hasMachineRules() && len(b.morphRules) == 0 && b.viewTerms.scopes == nil && b.viewTerms.envelope == nil {
 		return nil, errors.New("ragel.Compile: builder has no chains, gates, or machine rules")
 	}
 	return b.compileStreaming(opts...)

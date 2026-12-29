@@ -339,7 +339,7 @@ func TestArchGate(t *testing.T) {
 		// calls. New fact/view/schema/plan/eval files default to <= 1.
 		legacyScanRatchet := map[string]int{
 			"delim_doc_facts.go":    2,
-			"region_views.go":       4,
+			"region_views.go":       2,
 			"request_views.go":      2,
 			"path_archive_facts.go": 1,
 			"expr_facts.go":         1,
@@ -482,15 +482,15 @@ func TestArchGate(t *testing.T) {
 	t.Run("SurfaceBudgetGate", func(t *testing.T) {
 		const (
 			maxRegionOutputExportedMethods = 12
-			maxRescanViewMethods           = 9
+			maxRescanViewMethods           = 4
 			maxRegionFactsMethods          = 16
 			// Monotonic ratchets blocking EvalOn/rescan surface transfer bloat:
 			//   - maxEvalOnRescanCount caps ALL exported *On methods on non-RegionOutput
 			//     receivers that accept a RegionOutput parameter (covers *Plan.*On, *Spec.*On,
 			//     *Query.*On, *Classifier.*On).
 			//   - maxPlanOnRescanCount caps exported *Plan.*On(RegionOutput, ...) methods specifically.
-			maxEvalOnRescanCount = 22
-			maxPlanOnRescanCount = 13
+			maxEvalOnRescanCount = 19
+			maxPlanOnRescanCount = 12
 		)
 		roMethods := 0
 		rescanViewMethods := 0

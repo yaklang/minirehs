@@ -106,6 +106,7 @@ func orderCheckpointBindings(binds []patBinding, table []advanceEdge) []patBindi
 
 // acOutEntry describes a leaf match, a TrimSuffixFlag match, or a dormant Glushkov prefix wake-up stored in acDFA.outFlat.
 type acOutEntry struct {
+	scopedOnly         bool
 	eofOnly            bool
 	viewOnly, viewFork bool
 	isGlushkov         bool
@@ -133,6 +134,7 @@ type acDFA struct {
 	final     []uint64
 	viewBits  []uint64
 	variants  []*variantOutput
+	scopes    []*scopeSymbols
 	envelopes [][]uint16
 	alphaMap  [256]uint8
 	stride    int
@@ -2208,6 +2210,9 @@ func (a *acDFA) compileACBoundary(items []acItem) {
 		if len(a.variants) != 0 {
 			a.variants = append(a.variants, a.variants[u])
 		}
+		if a.scopes != nil {
+			a.scopes = append(a.scopes, a.scopes[u])
+		}
 		if a.envelopes != nil {
 			a.envelopes = append(a.envelopes, a.envelopes[u])
 		}
@@ -2268,6 +2273,7 @@ func (a *acDFA) compileACBoundary(items []acItem) {
 type acBuildNode struct {
 	final, viewBits uint64
 	variant         *variantOutput
+	scopes          *scopeSymbols
 	envelopes       []uint16
 	first, sibling  int
 	class           byte
@@ -2293,7 +2299,12 @@ func acBuildTrie(items []acItem, classes *[256]byte, estimate int) []acBuildNode
 			*link = u // Assign before append can move the slice.
 			nodes = append(nodes, acBuildNode{class: c, sibling: next})
 		}
-		if it.entry.viewOnly && it.entry.targetIdx >= envelopeBase {
+		if it.entry.scopedOnly {
+			if nodes[u].scopes == nil {
+				nodes[u].scopes = new(scopeSymbols)
+			}
+			nodes[u].scopes.add(int(it.entry.targetIdx), uint8(len(it.keyBytes)))
+		} else if it.entry.viewOnly && it.entry.targetIdx >= envelopeBase {
 			nodes[u].envelopes = append(nodes[u].envelopes, it.entry.targetIdx-envelopeBase)
 		} else if it.entry.viewOnly && it.entry.targetIdx >= 64 {
 			bit := int(it.entry.targetIdx - 64)
@@ -2342,6 +2353,13 @@ func acFillRowsWithOutput[T uint16 | uint32](nodes []acBuildNode, table []T, wid
 			var hasOutput bool
 			if merge == nil {
 				nodes[v].viewBits |= nodes[order[f]].viewBits
+				if src := nodes[order[f]].scopes; src != nil {
+					if nodes[v].scopes == nil {
+						nodes[v].scopes = src
+					} else {
+						nodes[v].scopes.inherit(src)
+					}
+				}
 				nodes[v].envelopes = append(nodes[v].envelopes, nodes[order[f]].envelopes...)
 				if src := nodes[order[f]].variant; src != nil {
 					if nodes[v].variant == nil {
@@ -2445,6 +2463,12 @@ func buildACDFA(items []acItem, contiguous bool) acDFA {
 	dfa.outEnd = make([]uint32, numStates, rows)
 	for newSt := 0; newSt < numStates; newSt++ {
 		node := &nodes[newToOld[newSt]]
+		if node.scopes != nil {
+			if dfa.scopes == nil {
+				dfa.scopes = make([]*scopeSymbols, numStates, rows)
+			}
+			dfa.scopes[newSt] = node.scopes
+		}
 		if len(node.envelopes) > 0 {
 			if dfa.envelopes == nil {
 				dfa.envelopes = make([][]uint16, numStates, rows)
@@ -3540,10 +3564,10 @@ func (b *Builder) compileStreaming(opts ...minirehs.Option) (*Program, error) {
 
 	// Attempt to compile ALL machines natively via pure-Go AC DFA + Glushkov NFAs!
 	numMachines := len(b.machines)
-	if numMachines > 1 && (len(b.endings) != 0 || b.viewTerms.envelope != nil || len(b.viewTerms.bindings) != 0) {
+	if numMachines > 1 && (len(b.endings) != 0 || b.viewTerms.scopes != nil || b.viewTerms.envelope != nil || len(b.viewTerms.bindings) != 0) {
 		return nil, fmt.Errorf("ragel: terminal observations require an uninterrupted track")
 	}
-	hasExtraStreamFeatures := b.viewTerms.envelope != nil || len(b.endings) != 0 || numMachines > 1 || b.numFlags > 0 || b.numSlots > 0 || b.numRegs > 0 || len(bindTasks) > 0 || len(b.parallelDFAs) > 0 || len(b.trackStateSpecs) > 0
+	hasExtraStreamFeatures := b.viewTerms.scopes != nil || b.viewTerms.envelope != nil || len(b.endings) != 0 || numMachines > 1 || b.numFlags > 0 || b.numSlots > 0 || b.numRegs > 0 || len(bindTasks) > 0 || len(b.parallelDFAs) > 0 || len(b.trackStateSpecs) > 0
 	for _, ms := range b.machines {
 		if ms.onAnyByte != nil || ms.onEOF != nil || len(ms.prefixes) > 0 || len(ms.lineStarts) > 0 || len(ms.suffixes) > 0 {
 			hasExtraStreamFeatures = true
