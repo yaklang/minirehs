@@ -101,9 +101,13 @@ func (f *flowField) deliver(sink FlowSink, a *FlowStats, fold ActionFold) {
 		a.ActionBytes += f.actions.cursor
 		a.ActionDropped += f.actions.dropped
 		if v := f.selection; v != nil && v.sourceActive {
-			v.source.sealSource(f.id.Discontinuous, facts.Raw.Bytes)
-			a.SourceStarts++
-			a.SourceBytes += v.source.cursor
+			if v.source.plan.parts == nil {
+				v.source.sealSource(f.id.Discontinuous, facts.Raw.Bytes)
+				a.SourceStarts++
+				a.SourceBytes += v.source.cursor
+			} else if f.id.Discontinuous || len(v.source.raw) != facts.Raw.Bytes {
+				v.source.status |= Invalid
+			}
 			a.ActionDropped += v.source.dropped
 		}
 		if v := f.selection; v != nil && (v.minimumAvailable || v.minimumSource) {
@@ -127,6 +131,11 @@ func (f *flowField) deliver(sink FlowSink, a *FlowStats, fold ActionFold) {
 	}
 	if fold != nil {
 		f.dispatch(fold, a)
+		if v := f.selection; v != nil && v.sourceActive && v.source.plan.parts != nil && v.report.Reduced {
+			if dst, ok := sink.(SourceIntervalSubscriber); ok {
+				v.source.deliverIntervals(dst, a, FlowOutput{field: f})
+			}
+		}
 	}
 	if sink != nil {
 		sink.CommitField(FlowOutput{field: f})

@@ -7,7 +7,7 @@ import "errors"
 // is also delivered if the partition-sensitive policy would choose it.
 // Equal spellings and multi-part sources do not start a second action lane.
 func (p *FlowActionPlan) WithMinimumSource() (*FlowActionPlan, error) {
-	if p == nil || p.selection == nil || p.intervals == nil || p.parts == nil {
+	if p == nil || p.selection == nil || p.intervals == nil || p.parts == nil || (p.selection.source != nil && p.selection.source.parts != nil) {
 		return nil, errors.New("ragel: no selection boundary")
 	}
 	variant, selection := *p, *p.selection

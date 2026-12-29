@@ -6,7 +6,7 @@ import "errors"
 // Windows consume the same entropy measurements as the scalar subscriber.
 // Derived partitions and local windows do not inherit this subscription.
 func (p *FlowActionPlan) WithContent() (*FlowActionPlan, error) {
-	if p == nil || p.prog == nil || !p.options.CollectMorphology || p.options.RoleLUT == nil {
+	if p == nil || p.prog == nil || (p.selection != nil && p.selection.source != nil && p.selection.source.parts != nil) || !p.options.CollectMorphology || p.options.RoleLUT == nil {
 		return nil, errors.New("ragel: detailed content requires a classified field")
 	}
 	if p.options.ContentMinBytes == 1 {
@@ -82,16 +82,20 @@ func (v *actionSelection) forkSource(a *flowActionReader) {
 	}
 	r := v.source
 	r.plan, r.init = v.plan.source, a.init
-	if r.owner != r.plan.prog {
-		r.owner = r.plan.prog
-		r.lane, _ = r.owner.newScratch(false)
+	if r.plan.parts != nil {
+		r.openIntervals(a)
+	} else {
+		if r.owner != r.plan.prog {
+			r.owner = r.plan.prog
+			r.lane, _ = r.owner.newScratch(false)
+		}
+		if r.lane == nil || a.cursor != 0 || len(a.raw) > r.plan.max {
+			r.status = Invalid
+			return
+		}
+		r.raw = append(r.raw[:0], a.raw...)
+		r.short, r.decode = a.short, a.decode
 	}
-	if r.lane == nil || a.cursor != 0 || len(a.raw) > r.plan.max {
-		r.status = Invalid
-		return
-	}
-	r.raw = append(r.raw[:0], a.raw...)
-	r.short, r.decode = a.short, a.decode
 	for _, b := range v.sampler.suffix {
 		r.sourceByte(b)
 	}
@@ -107,6 +111,10 @@ func (r *flowActionReader) sourceByte(b byte) {
 		return
 	}
 	r.raw = append(r.raw, b)
+	if r.plan.parts != nil {
+		r.intervalByte(b, n)
+		return
+	}
 	if r.plan.options.EnableInlineDecode && n <= r.plan.loop.decodeCap {
 		r.short.push(b, n)
 		r.decode.put(nil, b, n)

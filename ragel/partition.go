@@ -16,6 +16,7 @@ type PartitionSpec struct {
 	Statement, Separator, RelaxClose, RelaxSpace, CR, Inline byte
 }
 type PartitionPlan struct {
+	retainPrimary bool
 	PartitionSpec
 	table *surfaceTable
 	flags [256]uint16
@@ -157,7 +158,7 @@ func (c *partitionCursor) advance(src []byte, final bool) {
 			}
 		}
 		safe := c.plan.flags[src[i]]&partProtected == 0
-		if !c.forked || i < c.plan.WideAfter {
+		if !c.forked || i < c.plan.WideAfter || c.plan.retainPrimary {
 			if safe {
 				c.primary.safe = i + 1
 			}
