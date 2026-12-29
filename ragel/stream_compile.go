@@ -131,6 +131,7 @@ type acDFA struct {
 	endings   []endingBinding
 	final     []uint64
 	viewBits  []uint64
+	variants  []*variantOutput
 	alphaMap  [256]uint8
 	stride    int
 	numStates int
@@ -2202,6 +2203,9 @@ func (a *acDFA) compileACBoundary(items []acItem) {
 		if len(a.viewBits) != 0 {
 			a.viewBits = append(a.viewBits, a.viewBits[u])
 		}
+		if len(a.variants) != 0 {
+			a.variants = append(a.variants, a.variants[u])
+		}
 		a.outStart = append(a.outStart, a.outStart[u])
 		a.outEnd = append(a.outEnd, a.outEnd[u])
 		a.trans16 = append(a.trans16, a.trans16[u*width:(u+1)*width]...)
@@ -2258,6 +2262,7 @@ func (a *acDFA) compileACBoundary(items []acItem) {
 // ordered by class so breadth-first row IDs do not depend on insertion order.
 type acBuildNode struct {
 	final, viewBits uint64
+	variant         *variantOutput
 	first, sibling  int
 	class           byte
 	outs            []acOutEntry
@@ -2282,7 +2287,13 @@ func acBuildTrie(items []acItem, classes *[256]byte, estimate int) []acBuildNode
 			*link = u // Assign before append can move the slice.
 			nodes = append(nodes, acBuildNode{class: c, sibling: next})
 		}
-		if it.entry.viewOnly {
+		if it.entry.viewOnly && it.entry.targetIdx >= 64 {
+			bit := int(it.entry.targetIdx - 64)
+			if nodes[u].variant == nil {
+				nodes[u].variant = new(variantOutput)
+			}
+			nodes[u].variant.accept(bit, len(it.keyBytes))
+		} else if it.entry.viewOnly {
 			nodes[u].viewBits |= uint64(1) << it.entry.targetIdx
 		} else if it.entry.eofOnly {
 			nodes[u].final |= uint64(1) << it.entry.targetIdx
@@ -2323,6 +2334,13 @@ func acFillRowsWithOutput[T uint16 | uint32](nodes []acBuildNode, table []T, wid
 			var hasOutput bool
 			if merge == nil {
 				nodes[v].viewBits |= nodes[order[f]].viewBits
+				if src := nodes[order[f]].variant; src != nil {
+					if nodes[v].variant == nil {
+						nodes[v].variant = src
+					} else {
+						nodes[v].variant.inherit(src)
+					}
+				}
 				nodes[v].final |= nodes[order[f]].final
 				nodes[v].outs = append(nodes[v].outs, nodes[order[f]].outs...)
 				hasOutput = len(nodes[v].outs) > 0
@@ -2418,6 +2436,12 @@ func buildACDFA(items []acItem, contiguous bool) acDFA {
 	dfa.outEnd = make([]uint32, numStates, rows)
 	for newSt := 0; newSt < numStates; newSt++ {
 		node := &nodes[newToOld[newSt]]
+		if node.variant != nil {
+			if dfa.variants == nil {
+				dfa.variants = make([]*variantOutput, numStates, rows)
+			}
+			dfa.variants[newSt] = node.variant
+		}
 		if node.viewBits != 0 {
 			if dfa.viewBits == nil {
 				dfa.viewBits = make([]uint64, numStates, rows)

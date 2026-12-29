@@ -8,6 +8,7 @@ import (
 // A derived spelling needs only a state number in the same AC and a
 // packed selection of its passive outputs. No actions run on this branch.
 type viewTermPlan struct {
+	variants                           *VariantPlan
 	layout                             *ReferenceLayout
 	jsonLimit, pctLimit, continueLimit int
 	literalReference, continuePlan     *PercentPlan
@@ -103,6 +104,13 @@ func (p viewTermPlan) augment(a []acItem) []acItem {
 			a = append(a, acItem{keyBytes: []byte(t.Text), entry: acOutEntry{viewOnly: true, targetIdx: uint16(t.Bit) + uint16(v.shift)}})
 		}
 	}
+	if p.variants != nil {
+		for lane, dict := range [2]*LiteralMask{p.variants.spec.Base, p.variants.spec.Extra} {
+			for _, t := range dict.terms {
+				a = append(a, acItem{keyBytes: []byte(t.Text), entry: acOutEntry{viewOnly: true, targetIdx: uint16(64 + lane*16 + t.Bit)}})
+			}
+		}
+	}
 	return a
 }
 
@@ -110,6 +118,7 @@ func (p viewTermPlan) augment(a []acItem) []acItem {
 // The prefix is not matched again. When legacy view consumers also need
 // exact spelling, one contiguous buffer represents this derived view.
 type viewTermLane struct {
+	tap       *variantNode
 	reference *referenceLane
 	termPoint
 	follow          *percentTail
@@ -157,10 +166,20 @@ func (s *viewTermLane) begin(sc *Scratch, raw []byte, pos int, state uint8) {
 }
 
 func (s *viewTermLane) byte(a *acDFA, b byte) {
+	s.publish(a, b, false, 1)
+}
+func (s *viewTermLane) publish(a *acDFA, b byte, plus bool, width int) {
+	tap := s.tap
+	if tap != nil && tap.enabled {
+		tap.enter(b, plus, width)
+	}
 	if s.follow != nil {
 		s.follow.push(a, s.policy, s.termPoint, b, nil)
 	}
 	s.accept(a, b)
+	if tap != nil && tap.enabled {
+		tap.leave(s.ac, b, width)
+	}
 	if b >= 128 || s.utf8 != 0 {
 		s.utf8 = stepUTF8State(s.utf8, b)
 	}
@@ -193,7 +212,7 @@ func (s *percentMaskState) advance(a *acDFA, p *PercentPlan, b byte) {
 				s.literal.push(b)
 			}
 		}
-		s.byte(a, byte(v))
+		s.publish(a, byte(v), b == '+' && p.options.PlusAsSpace, 1)
 		return
 	}
 	x := syntaxBytes[b].hex
@@ -213,7 +232,7 @@ func (s *percentMaskState) advance(a *acDFA, p *PercentPlan, b byte) {
 	if s.literal != nil {
 		s.literal.push(v)
 	}
-	s.byte(a, v)
+	s.publish(a, v, false, 3)
 }
 
 func (s *viewTermLane) folded() [4]uint64 {

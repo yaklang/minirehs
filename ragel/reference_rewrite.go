@@ -190,62 +190,13 @@ func (f *referenceTransforms) push(p *ReferenceLayoutSpec, t *referenceToken, h 
 }
 
 func (f *referenceTransforms) escape(p *ReferenceLayoutSpec, b byte) {
-	q := &f.literal
-	if q.used == 0 {
-		if b == '\\' {
-			q.offer(b, 2)
-		} else {
-			f.octet.emit(b)
-		}
-		return
+	var block [6]byte
+	n, changed := f.literal.escape(p.Escape, b, &block)
+	if changed && f.octet.change < 0 {
+		f.octet.change = f.octet.n
 	}
-	if q.used == 1 {
-		switch a := p.Escape.action[b]; a {
-		case escapePair:
-			q.offer(b, 4)
-			return
-		case escapeUnit:
-			q.offer(b, 6)
-			return
-		case escapeLiteral:
-		default:
-			if f.octet.change < 0 {
-				f.octet.change = f.octet.n
-			}
-			f.octet.emit(byte(a))
-			q.used = 0
-			return
-		}
-	} else if syntaxBytes[b].hex < 16 {
-		if !q.offer(b, 0) {
-			return
-		}
-		var n uint16
-		for _, c := range q.buf[2:q.used] {
-			n = n<<4 | uint16(syntaxBytes[c].hex)
-		}
-		if n <= 255 {
-			if f.octet.change < 0 {
-				f.octet.change = f.octet.n
-			}
-			f.octet.emit(byte(n))
-			q.used = 0
-			return
-		}
-		for _, c := range q.buf[:q.used] {
-			f.octet.emit(c)
-		}
-		q.used = 0
-		return
-	}
-	for _, c := range q.buf[:q.used] {
-		f.octet.emit(c)
-	}
-	q.used = 0
-	if b == '\\' {
-		q.offer(b, 2)
-	} else {
-		f.octet.emit(b)
+	for _, x := range block[:n] {
+		f.octet.emit(x)
 	}
 }
 

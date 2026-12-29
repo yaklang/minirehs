@@ -69,7 +69,6 @@ func TestRegionOutputSurfaceBudget(t *testing.T) {
 		"EvalAuthorityDiff":  true, // wire_format.go (2 prod calls)
 		"EvalWireFormatView": true, // wire_format.go (1 prod call)
 		"EvalJSONStructure":  true, // json_facts.go (1 prod call)
-		"EvalScalarView":     true, // request_views.go (3 prod calls)
 		"EvalEdges":          true, // region_edges.go (3 prod calls, <=32B edge scan)
 	}
 
@@ -140,7 +139,6 @@ func TestRegionOutputSurfaceBudget(t *testing.T) {
 		"PrefixView":         true,
 		"MatchViewMask":      true,
 		"EvalReferenceView":  true, // retired, including the rescan handle
-		"EvalScalarView":     true,
 		"EvalWireFormat":     true,
 		"EvalAuthorityDiff":  true,
 		"EvalWireFormatView": true,
@@ -159,16 +157,16 @@ func TestRegionOutputSurfaceBudget(t *testing.T) {
 
 	// Strict downward-only ratchets:
 	//   - RegionOutput exported methods:      77 -> 76 -> 75 -> 47 -> 44 -> 12 (target <= 12)
-	//   - RegionRescanViews exported methods: 8 (explicit HOT [RESCAN_BYTES] handle, downward-only)
+	//   - RegionRescanViews exported methods: 7 (explicit HOT [RESCAN_BYTES] handle, downward-only)
 	//   - RegionFacts exported methods:       16 (non-rescan read-only handle, downward-only)
-	//   - Distinct [RESCAN_BYTES] ops:        36 -> 35 -> 34 -> 33 (9 HOT + 24 COLD)
-	//   - HOT [RESCAN_BYTES] ops:             9 (1 on RegionOutput + 8 on RegionRescanViews)
+	//   - Distinct [RESCAN_BYTES] ops:        36 -> 35 -> 34 -> 33 -> 32 (8 HOT + 24 COLD)
+	//   - HOT [RESCAN_BYTES] ops:             8 (1 on RegionOutput + 7 on RegionRescanViews)
 	const (
 		maxRegionOutputMethods      = 12 // strict ratchet: 77 -> 76 -> 75 -> 47 -> 44 -> 12
-		maxRescanViewMethods        = 8  // strict ratchet on explicit HOT rescan handle
+		maxRescanViewMethods        = 7  // strict ratchet on explicit HOT rescan handle
 		maxRegionFactsMethods       = 16 // strict ratchet on non-rescan read-only facts handle
-		maxDistinctRescanMethods    = 33 // strict ratchet: 36 -> 35 -> 34 -> 33 (9 HOT + 24 COLD)
-		maxHotRescanMethods         = 9  // explicit hot rescan ceiling (no fake EvalOn hiding!)
+		maxDistinctRescanMethods    = 32 // strict ratchet: 36 -> 35 -> 34 -> 33 -> 32 (8 HOT + 24 COLD)
+		maxHotRescanMethods         = 8  // explicit hot rescan ceiling (no fake EvalOn hiding!)
 		maxRegionViewsROMethods     = 0  // was 14 -> 12 -> 5 -> 4 -> 0
 		maxRegionViewsRescanMethods = 3  // 3 HOT methods on RegionRescanViews in region_views.go
 		maxRegionViewsColdShims     = 0  // ALL B3/W2 merge shims physically deleted!
@@ -259,7 +257,7 @@ func TestRegionOutputSurfaceBudget(t *testing.T) {
 					if takesRegionOutputParam(d.Type.Params) {
 						key := recv + "." + d.Name.Name
 						// Enforce NO fake slimming of hot rescan types!
-						if recv == "LiteralMask" || recv == "ReferencePlan" || recv == "WireFormatPlan" || recv == "JSONStructureSpec" || recv == "ScalarViewSpec" {
+						if recv == "LiteralMask" || recv == "ReferencePlan" || recv == "WireFormatPlan" || recv == "JSONStructureSpec" {
 							t.Errorf("%s:%d: forbidden fake slimming of hot rescan %s.%s; promote to single-pass ObserveMasks/facts instead",
 								pf.name, fset.Position(d.Pos()).Line, recv, d.Name.Name)
 						}

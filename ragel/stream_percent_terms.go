@@ -44,6 +44,7 @@ func (t *termPoint) accept(a *acDFA, b byte) {
 // inherits its parent's exact search state, including suffix outputs.
 // A partial escape buffers at most the introducer and one hex digit.
 type percentTail struct {
+	tap *variantNode
 	termPoint
 	next, first     byte
 	active, shorter bool
@@ -56,10 +57,20 @@ type percentFollowers struct {
 }
 
 func (t *percentTail) emit(a *acDFA, p *PercentPlan, b byte, child *percentTail) {
+	t.event(a, p, b, child, false, 1)
+}
+func (t *percentTail) event(a *acDFA, p *PercentPlan, b byte, child *percentTail, plus bool, width int) {
+	tap := t.tap
+	if tap != nil && tap.enabled {
+		tap.enter(b, plus, width)
+	}
 	if child != nil {
 		child.push(a, p, t.termPoint, b, nil)
 	}
 	t.accept(a, b)
+	if tap != nil && tap.enabled {
+		tap.leave(t.ac, b, width)
+	}
 }
 func (t *percentTail) pending(a *acDFA, p *PercentPlan, child *percentTail) {
 	if t.next != 0 {
@@ -93,7 +104,7 @@ func (t *percentTail) push(a *acDFA, p *PercentPlan, base termPoint, b byte, chi
 			} else {
 				t.next = 0
 				t.shorter = true
-				t.emit(a, p, byte(p.escaped[code]), child)
+				t.event(a, p, byte(p.escaped[code]), child, false, 3)
 			}
 			return
 		}
@@ -103,7 +114,7 @@ func (t *percentTail) push(a *acDFA, p *PercentPlan, base termPoint, b byte, chi
 		t.next = 1
 		return
 	}
-	t.emit(a, p, byte(p.literal[b]), child)
+	t.event(a, p, byte(p.literal[b]), child, b == '+' && p.options.PlusAsSpace, 1)
 }
 
 // The strict and tolerant decoders agree through the first incomplete,
@@ -118,6 +129,8 @@ func (z *percentFollowers) copyPrimary(s *percentMaskState) percentTail {
 func (z *percentFollowers) fork(s *percentMaskState) {
 	z.alternate = z.copyPrimary(s)
 	z.second = z.strict
+	z.alternate.tap, s.tap = s.tap, nil
+	z.strict.tap = nil
 }
 func (z *percentFollowers) advance(a *acDFA, s *percentMaskState, b byte) {
 	if !z.alternate.active && s.next != 0 {
