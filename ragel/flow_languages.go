@@ -9,7 +9,8 @@ import (
 // View zero is the submitted track. Later views refer to the zero-based
 // ordinal of a previous view, so a cycle cannot be expressed.
 type LanguageSpec struct {
-	Inline *InlineOperands
+	Inline  *InlineOperands
+	Binding *ContinuationReference
 	// WordStart restricts the selected forms to BOF or a position
 	// preceded by a byte outside the ASCII identifier alphabet.
 	WordStart uint64
@@ -47,6 +48,10 @@ type LanguageView struct {
 // in First must finish before a form in Last, in the same spelling.
 // Coincident permits a shared terminal. No input or hit list is saved.
 type FormOrder struct {
+	// Reset invalidates an unpaired First, e.g. a new record start.
+	// A fresh First ending on the same byte is eligible. Previously
+	// committed pairs remain valid.
+	Reset       [4]uint64
 	First, Last uint64
 	Coincident  bool
 	// FirstThrough is the inclusive end boundary for an eligible
@@ -55,8 +60,10 @@ type FormOrder struct {
 }
 type LanguagePlan struct {
 	inline     *InlineOperands
+	binding    *continuationRefPlan
 	counted    *LengthWord
 	orders     []FormOrder
+	clearOrder [256]uint64
 	openers    uint64
 	ends       uint64
 	octets     *octetSeriesPlan
@@ -118,6 +125,9 @@ func CompileLanguages(s LanguageSpec) (*LanguagePlan, error) {
 		}
 		p.after = append(p.after, x)
 		p.triggers |= x.Trigger
+	}
+	if p.binding, err = compileContinuationRef(s.Binding, p.after); err != nil {
+		return nil, err
 	}
 	if s.Records != nil {
 		if s.Prefix == nil || s.Prefix.Capture != nil {
@@ -188,8 +198,13 @@ func CompileLanguages(s LanguageSpec) (*LanguagePlan, error) {
 		}
 		p.ends |= x.Last
 		p.orders = append(p.orders, x)
-		if x.FirstThrough > 0 {
+		if x.FirstThrough > 0 || x.Reset != [4]uint64{} {
 			p.openers |= x.First
+			for b := range 256 {
+				if x.Reset[b>>6]&(1<<(b&63)) != 0 {
+					p.clearOrder[b] |= 1 << (len(p.orders) - 1)
+				}
+			}
 		}
 	}
 	if len(s.Forms) > 0 {
@@ -308,7 +323,8 @@ func CompileLanguages(s LanguageSpec) (*LanguagePlan, error) {
 // LanguageFacts contains only declared classes. Bytes is the number of
 // committed output symbols. SourceBytes belongs to the original track.
 type LanguageFacts struct {
-	Inline InlineFacts
+	Binding BindingFacts
+	Inline  InlineFacts
 	// EscapeLeads records only escape codes consumed on the incoming
 	// edge of this view. A literal escaped escape is its own code.
 	EscapeLeads [4]uint64
@@ -368,6 +384,7 @@ type AfterTerm struct {
 }
 
 type languageState struct {
+	binding                  *refState
 	instructions             operandPrefix
 	counted                  lengthWordState
 	qualifiedAfter           uint16
@@ -397,6 +414,7 @@ type languageFork struct {
 	links    uint16
 }
 type languageCursor struct {
+	refBank     [16]*refState
 	operandBank [16]*operandScan
 	octets      [16]*octetBody
 	spans       [16]*spanValues
@@ -415,7 +433,7 @@ func (r *languageCursor) reset(p *LanguagePlan) {
 		cells = cells[:len(p.nodes)]
 		clear(cells)
 	}
-	*r = languageCursor{operandBank: r.operandBank, octets: r.octets, spans: r.spans, bank: r.bank, plan: p, cells: cells, active: 1}
+	*r = languageCursor{refBank: r.refBank, operandBank: r.operandBank, octets: r.octets, spans: r.spans, bank: r.bank, plan: p, cells: cells, active: 1}
 }
 func (r *languageCursor) push(b byte) {
 	if r != nil && !r.closed {
@@ -516,8 +534,13 @@ func (r *languageCursor) emit(i int, b byte) {
 		if p.counted != nil {
 			z.counted.put(p.counted, b, a, f.Bytes, &f.Counted)
 		}
-		if z.activeAfter != 0 || p.triggers&a != 0 {
-			z.observeAfter(p, a, b)
+		prior := z.activeAfter
+		var accepted uint64
+		if prior != 0 || p.triggers&a != 0 {
+			accepted = z.observeAfter(p, a, b)
+		}
+		if p.binding != nil && (z.binding != nil || prior&p.binding.lanes != 0) {
+			r.refStep(i, b, a, c, accepted, prior)
 		}
 		if sc := p.scope; sc != nil {
 			if z.inScope {
@@ -556,13 +579,16 @@ func (r *languageCursor) emit(i int, b byte) {
 			z.anchor = q.next[z.anchor][b]
 			out |= q.output[z.anchor]
 		}
+		if z.prior != 0 {
+			z.prior &^= p.clearOrder[b]
+		}
 		if out&(p.ends|p.openers) != 0 {
 			for k, x := range p.orders {
 				ready := f.Forms&x.First != 0
 				current := out&x.First != 0
-				if x.FirstThrough != 0 {
+				if x.FirstThrough != 0 || x.Reset != [4]uint64{} {
 					ready = z.prior&(1<<k) != 0
-					current = current && f.Bytes <= x.FirstThrough
+					current = current && (x.FirstThrough == 0 || f.Bytes <= x.FirstThrough)
 					if current {
 						z.prior |= 1 << k
 					}
@@ -825,7 +851,7 @@ type LanguageHead struct {
 // separately validate its start.
 type LanguageScope struct{ Begin, End [4]uint64 }
 
-func (z *languageState) observeAfter(p *LanguagePlan, hit uint64, b byte) {
+func (z *languageState) observeAfter(p *LanguagePlan, hit uint64, b byte) uint64 {
 	f := &z.facts
 	// Dispatch the union of currently live and newly triggered nodes.
 	// Expressions sharing a trigger retain declaration order and receive
@@ -883,11 +909,16 @@ func (z *languageState) observeAfter(p *LanguagePlan, hit uint64, b byte) {
 		f.RepeatedAfter |= f.After & out
 		f.After |= out
 	}
+	return out
 }
 
 // bindFork detaches mutable subordinate state. Immutable declarations are
 // shared between continuations. Neither cursor can mutate the other.
 func (r *languageCursor) bindFork(k int, dst *languageFork) {
+	if from := dst.binding; from != nil {
+		dst.binding = r.refStateAt(k)
+		dst.binding.fork(from)
+	}
 	p := r.plan
 	if p.inline != nil {
 		if p.inline.Views&(1<<k) == 0 {
