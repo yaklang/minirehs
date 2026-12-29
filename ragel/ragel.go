@@ -135,6 +135,7 @@ type Builder struct {
 	viewTerms       viewTermPlan
 	following       []followingBinding
 	chainEdges      []chainEdgeBinding
+	neighborhoods   []neighborhoodBinding
 	contexts        []contextBinding
 	anchors         []anchorBinding
 	classifiers     []trackBinding

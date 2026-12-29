@@ -4221,7 +4221,7 @@ func (b *Builder) compileStreaming(opts ...minirehs.Option) (*Program, error) {
 	}
 	prog.compilePlain()
 	prog.prefixTally = b.prefixTally
-	prog.bindChainEdges(b.chainEdges)
+	prog.bindChainEdges(b.chainEdges, b.neighborhoods)
 	prog.initC99Fast()
 	prog.bindWindows(b.windows)
 	return prog, nil

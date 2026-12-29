@@ -70,8 +70,8 @@ func (b *Builder) ObserveChainEdges(id ChainID, p *ChainEdgePlan) error {
 	return nil
 }
 
-func (p *Program) bindChainEdges(bindings []chainEdgeBinding) {
-	if len(bindings) == 0 {
+func (p *Program) bindChainEdges(bindings []chainEdgeBinding, neighbors []neighborhoodBinding) {
+	if len(bindings) == 0 && len(neighbors) == 0 {
 		return
 	}
 	p.chainEdges = append([]chainEdgeBinding(nil), bindings...)
@@ -80,6 +80,11 @@ func (p *Program) bindChainEdges(bindings []chainEdgeBinding) {
 		e := &p.chainEdges[i]
 		p.edgeByChain[e.chain] = e
 	}
+	p.nearByChain = make([]*neighborhoodBinding, p.numChains)
+	for _, b := range neighbors {
+		v := b
+		p.nearByChain[b.chain] = &v
+	}
 	// A native interval ends only at bindings that can update a subscription.
 	// Other matching and rejected guards keep the regular native fast path.
 	for i := range p.machines {
@@ -87,12 +92,12 @@ func (p *Program) bindChainEdges(bindings []chainEdgeBinding) {
 			for j := range group {
 				b := &group[j]
 				for _, x := range p.entryTable[b.entryStart:b.entryEnd] {
-					if p.edgeByChain[x.chainID] != nil {
+					if p.edgeByChain[x.chainID] != nil || p.nearByChain[x.chainID] != nil {
 						b.edge = true
 					}
 				}
 				for _, x := range p.advanceTable[b.advanceStart:b.advanceEnd] {
-					if p.edgeByChain[x.chainID] != nil {
+					if p.edgeByChain[x.chainID] != nil || p.nearByChain[x.chainID] != nil {
 						b.edge = true
 					}
 				}

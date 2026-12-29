@@ -1032,6 +1032,7 @@ func (p *Program) applyBindingEffects(tr *trackRuntime, b *patBinding, mFrom, mT
 					tr.lastUnfencedEnd[cid] = mTo
 					if b.edge {
 						p.edgeByChain[cid].complete(tr, view, int(mTo))
+						p.nearByChain[cid].activate(tr, view, int(origStart), int(mTo))
 					}
 					tr.unfencedSpanFrom[cid] = origStart
 					tr.unfencedSpanTo[cid] = mTo
@@ -1088,6 +1089,7 @@ func (p *Program) applyBindingEffects(tr *trackRuntime, b *patBinding, mFrom, mT
 				tr.lastUnfencedEnd[cid] = mTo
 				if b.edge {
 					p.edgeByChain[cid].complete(tr, view, int(mTo))
+					p.nearByChain[cid].activate(tr, view, int(mFrom), int(mTo))
 				}
 				tr.unfencedSpanFrom[cid] = mFrom
 				tr.unfencedSpanTo[cid] = mTo
@@ -1100,6 +1102,9 @@ func (p *Program) applyBindingEffects(tr *trackRuntime, b *patBinding, mFrom, mT
 			} else if reachU0+1 == L && mTo == tr.lastUnfencedEnd[cid] && mTo == tr.unfencedSpanTo[cid] && mFrom < tr.unfencedSpanFrom[cid] {
 				if tr.unfencedHits[cid] == 1 && mTo == tr.firstUnfSpanTo[cid] && mFrom < tr.firstUnfSpanFrom[cid] {
 					tr.firstUnfSpanFrom[cid] = mFrom
+					if b.edge {
+						p.nearByChain[cid].activate(tr, view, int(mFrom), int(mTo))
+					}
 				}
 				tr.unfencedSpanFrom[cid] = mFrom
 				if tr.positions.state == positionsOn {

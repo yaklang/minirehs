@@ -65,6 +65,7 @@ type Program struct {
 	following      []followingBinding
 	chainEdges     []chainEdgeBinding
 	edgeByChain    []*chainEdgeBinding
+	nearByChain    []*neighborhoodBinding
 	contexts       []contextBinding
 	anchors        []anchorBinding
 	classifiers    []trackBinding
