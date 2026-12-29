@@ -25,12 +25,15 @@ func scopeTerm(a []acItem, k int, text string) []acItem {
 // A fork inherits only bounded reducer state and already committed
 // symbols. No prefix of the source or derived spelling is fed twice.
 type scopeProgram struct {
-	elements *ElementPlan
+	declarations declarationProgram
+	wake         [256]bool
+	elements     *ElementPlan
 }
 type scopeViews struct {
 	raw, norm, escaped, percent scopeLane
 }
 type scopeLane struct {
+	decls    *declarationStream
 	plan     *scopeProgram
 	scopes   []*scopeSymbols
 	idle     bool
@@ -40,6 +43,7 @@ type scopeLane struct {
 }
 
 func (p *scopeProgram) augment(a []acItem) []acItem {
+	a = p.declarations.augment(a)
 	if p.elements != nil {
 		a = p.elements.augment(a)
 	}
@@ -50,6 +54,10 @@ func newScopeViews(p *scopeProgram, ac *acDFA) *scopeViews {
 	for _, x := range []*scopeLane{&set.raw, &set.norm, &set.escaped, &set.percent} {
 		x.scopes = ac.scopes
 		x.plan = p
+		if p.declarations.size != 0 {
+			x.decls = new(declarationStream)
+			x.decls.init(&p.declarations)
+		}
 		if p.elements != nil {
 			x.elements.init(p.elements)
 		}
@@ -63,10 +71,16 @@ func (v *scopeViews) reset() {
 func (x *scopeLane) start() {
 	x.width, x.done, x.idle = 0, false, false
 	x.elements.reset()
+	if x.decls != nil {
+		x.decls.start(&x.plan.declarations)
+	}
 }
 func (x *scopeLane) fork(prev *scopeLane) {
 	x.width, x.done, x.idle = 0, false, prev.idle
 	x.elements.fork(&prev.elements)
+	if x.decls != nil {
+		x.decls.fork(&x.plan.declarations, prev.decls)
+	}
 }
 
 // The existing cursor already owns the position. Do not maintain an
@@ -74,21 +88,32 @@ func (x *scopeLane) fork(prev *scopeLane) {
 // event, only the first non-blank byte and passive automaton outputs
 // matter. A completed cursor supplies the width even with no such output.
 func (x *scopeLane) needs(b byte, state int) bool {
-	return !x.idle || b == '<' || x.scopes != nil && x.scopes[state] != nil
+	return !x.idle || x.plan.wake[b] || x.scopes != nil && x.scopes[state] != nil
 }
 func (x *scopeLane) push(b byte, state, i int) {
 	var m *scopeSymbols
 	if x.scopes != nil {
 		m = x.scopes[state]
 	}
+	x.idle = true
 	if p := x.plan.elements; p != nil && i < p.spec.Limit {
-		x.elements.accept(p, b, i, m)
-		x.idle = x.elements.nonblank && !x.elements.seen
+		z := &x.elements
+		if !z.nonblank || z.seen || b == '<' || m != nil && m[elementInDocument] != 0 {
+			z.accept(p, b, i, m)
+			x.idle = z.nonblank && !z.seen
+		}
+	}
+	if s := x.decls; s != nil && i < x.plan.declarations.limit {
+		s.accept(&x.plan.declarations, b, m, i)
+		x.idle = x.idle && s.active == 0 && s.pending == 0
 	}
 }
 func (x *scopeLane) finish(n int) {
 	x.width = n
 	x.done = true
+	if x.decls != nil && n <= x.plan.declarations.limit {
+		x.decls.finish(&x.plan.declarations, n)
+	}
 	if p := x.plan.elements; p != nil && x.width <= p.spec.Limit {
 		x.elements.finish(p)
 	}

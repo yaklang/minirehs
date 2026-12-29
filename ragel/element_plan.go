@@ -122,6 +122,7 @@ func (b *Builder) ObserveElements(p *ElementPlan) error {
 		*u = *old
 	}
 	u.elements = p
+	u.wake['<'] = true
 	b.viewTerms.scopes = u
 	return nil
 }

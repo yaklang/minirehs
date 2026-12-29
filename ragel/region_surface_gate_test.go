@@ -153,13 +153,13 @@ func TestRegionOutputSurfaceBudget(t *testing.T) {
 	//   - RegionOutput exported methods:      77 -> 76 -> 75 -> 47 -> 44 -> 12 (target <= 12)
 	//   - RegionRescanViews exported methods: 4 (explicit HOT [RESCAN_BYTES] handle, downward-only)
 	//   - RegionFacts exported methods:       16 (non-rescan read-only handle, downward-only)
-	//   - Distinct [RESCAN_BYTES] ops:        36 -> 35 -> 34 -> 33 -> 32 -> 29 -> 28 -> 26 (5 HOT + 21 COLD)
+	//   - Distinct [RESCAN_BYTES] ops:        36 -> 35 -> 34 -> 33 -> 32 -> 29 -> 28 -> 26 -> 25 (5 HOT + 20 COLD)
 	//   - HOT [RESCAN_BYTES] ops:             5 (1 on RegionOutput + 4 on RegionRescanViews)
 	const (
 		maxRegionOutputMethods      = 12 // strict ratchet: 77 -> 76 -> 75 -> 47 -> 44 -> 12
 		maxRescanViewMethods        = 4  // strict ratchet on explicit HOT rescan handle
 		maxRegionFactsMethods       = 16 // strict ratchet on non-rescan read-only facts handle
-		maxDistinctRescanMethods    = 26 // strict ratchet: 36 -> 35 -> 34 -> 33 -> 32 -> 29 -> 28 -> 26 (5 HOT + 21 COLD)
+		maxDistinctRescanMethods    = 25 // strict ratchet: 36 -> 35 -> 34 -> 33 -> 32 -> 29 -> 28 -> 26 -> 25 (5 HOT + 20 COLD)
 		maxHotRescanMethods         = 5  // explicit hot rescan ceiling (no fake EvalOn hiding!)
 		maxRegionViewsROMethods     = 0  // was 14 -> 12 -> 5 -> 4 -> 0
 		maxRegionViewsRescanMethods = 3  // 3 HOT methods on RegionRescanViews in region_views.go
