@@ -26,8 +26,9 @@ type RegionOutput struct {
 }
 
 // RegionMeta captures the O(1) read-only identity, dimensions, track lengths,
-// fast-path classification, and decision-effect metadata of a delivered region
-// in a single zero-allocation value copy (no raw slices, *Scratch, or rescans).
+// fast-path classification, health snapshot, and decision-effect metadata of a
+// delivered region in a single zero-allocation value copy (no raw slices,
+// *Scratch, or rescans).
 type RegionMeta struct {
 	Origin              FieldOrigin
 	Source              RegionSource
@@ -46,6 +47,9 @@ type RegionMeta struct {
 	ZeroDecisionEffects bool
 	RawChainFree        bool
 	DecodedChainFree    bool
+	Base64ChainFree     bool
+	Health              RegionHealth
+	HasHealth           bool
 }
 
 // FastScalar reports the certified ScalarClass when resolved by the single-pass
@@ -79,12 +83,15 @@ func (m RegionMeta) ChainFree(t TrackKind) bool {
 		return m.RawChainFree
 	case TrackDecoded:
 		return m.DecodedChainFree
+	case TrackBase64:
+		return m.Base64ChainFree
 	}
 	return false
 }
 
 // Meta snapshots O(1) read-only identity, dimensions, track lengths, fast-path
-// classification, and decision-effect metadata in a single zero-allocation copy.
+// classification, health, and decision-effect metadata in a single
+// zero-allocation copy.
 func (o RegionOutput) Meta() RegionMeta {
 	return ReadRegionMeta(o)
 }
@@ -119,15 +126,114 @@ func ReadRegionMeta(o RegionOutput) RegionMeta {
 		m.SyntaxWindow = st.SyntaxWindow
 		m.HasWindow = true
 	}
-	if o.width > 0 && !st.ZeroSignalCertified {
-		m.RawLen = o.width
-		m.DecodedLen = st.NormLen
-		m.Base64Len = st.B64Len
-		m.ZeroDecisionEffects = o.ZeroDecisionEffects()
-		m.RawChainFree = o.ChainFree(TrackRaw)
-		m.DecodedChainFree = o.ChainFree(TrackDecoded)
+	if !st.ZeroSignalCertified {
+		m.HasHealth = true
+		m.Health = RegionHealth{
+			NormValid:  st.NormValidUTF8,
+			Width:      st.BytesTotal,
+			URLBytes:   st.URLEncBytes,
+			Percent:    st.Freq['%'] != 0,
+			Decoded:    st.HasDecoded,
+			InvalidRaw: !st.ValidUTF8,
+			Control:    st.NullBytes != 0 || st.Ctrls != 0,
+		}
+		if st.HasDecoded {
+			m.Health.InvalidDecoded = !st.NormValidUTF8
+			m.Health.DecodedControl = st.NormByteMask[0]&0xffffffff | st.NormByteMask[1]&(1<<63)
+		}
+		if o.width > 0 {
+			m.RawLen = o.width
+			m.DecodedLen = st.NormLen
+			m.Base64Len = st.B64Len
+			if o.width == st.BytesTotal {
+				m.ZeroDecisionEffects = sc.ZeroDecisionEffects()
+			}
+			m.RawChainFree = sc.TrackActiveChainWords(TrackRaw) == [DirtyChainWords]uint64{}
+			if st.NormLen > 0 {
+				m.DecodedChainFree = sc.TrackActiveChainWords(TrackDecoded) == [DirtyChainWords]uint64{}
+			}
+			if st.B64Len > 0 {
+				m.Base64ChainFree = sc.TrackActiveChainWords(TrackBase64) == [DirtyChainWords]uint64{}
+			}
+		}
 	}
 	return m
+}
+
+// RegionFacts borrows read-only committed statistics, projections, coordinate
+// maps, and syntax views from a delivered RegionOutput without exposing raw
+// bytes, *Scratch, *RegionScanner, or performing byte rescans.
+type RegionFacts struct {
+	delivery *regionDelivery
+	lane     *Scratch
+	width    int
+	rawStart int
+}
+
+// Facts returns a zero-allocation read-only handle over committed per-region
+// derived statistics, coordinate maps, sketches, and syntax views (no rescans).
+func (o RegionOutput) Facts() RegionFacts {
+	return RegionFacts{
+		delivery: o.delivery,
+		lane:     o.lane,
+		width:    o.width,
+		rawStart: o.field.RawStart,
+	}
+}
+
+// RegionRescanViews explicitly groups the remaining HOT [RESCAN_BYTES] view
+// and plan evaluators on a delivered RegionOutput. Every exported method on
+// this handle inspects committed track bytes on demand and is strictly tracked
+// by the surface and rescan-bytes architecture gates.
+// It borrows the active delivery only until the receiver returns and never
+// exposes raw []byte, *Scratch, or *RegionScanner.
+type RegionRescanViews struct {
+	delivery *regionDelivery
+	lane     *Scratch
+	width    int
+}
+
+// RescanViews returns the explicit zero-allocation handle for HOT on-demand
+// byte-rescan evaluators on this delivered region.
+func (o RegionOutput) RescanViews() RegionRescanViews {
+	return RegionRescanViews{
+		delivery: o.delivery,
+		lane:     o.lane,
+		width:    o.width,
+	}
+}
+
+func (f RegionFacts) length(t TrackKind) int {
+	if f.lane == nil || f.width == 0 || f.lane.Stats.ZeroSignalCertified {
+		return 0
+	}
+	switch t {
+	case TrackRaw:
+		return f.width
+	case TrackDecoded:
+		return f.lane.Stats.NormLen
+	case TrackBase64:
+		return f.lane.Stats.B64Len
+	}
+	return 0
+}
+
+func (f RegionFacts) activeRaw() []byte {
+	d := f.delivery
+	if d == nil || f.lane == nil || d.activeLane != f.lane || d.activeData == nil || f.width != len(d.activeData) {
+		return nil
+	}
+	return d.activeData
+}
+
+func (f RegionFacts) activeNorm() []byte {
+	if f.activeRaw() == nil {
+		return nil
+	}
+	if f.lane.Stats.HasDecoded && f.lane.Stats.NormLen > 0 && f.lane.Stats.NormLen <= len(f.lane.normBuf) {
+		return f.lane.normBuf[:f.lane.Stats.NormLen]
+	}
+	return nil
 }
 
 // EnsureRequest selects one or more deferred finalizers to materialize on
@@ -154,18 +260,10 @@ func EnsureSubEOFReq(t TrackKind, id SubMachineID) EnsureRequest {
 	return EnsureRequest{HasSubEOF: true, Track: t, SubEOF: id}
 }
 
-// Origin binds the exact submitted interval. Shared scan results do not
-// merge distinct submitted intervals, even when all bytes are equal.
-// B3-BATCH3-MERGE: consolidates into RegionOutput.Meta() via ReadRegionMeta.
-func (o RegionOutput) Origin() FieldOrigin { return o.origin }
-
-// B3-BATCH3-MERGE: consolidates into RegionOutput.Meta() via ReadRegionMeta.
+// Index returns the caller-supplied field index for this delivered region.
 func (o RegionOutput) Index() int { return o.index }
 
-// B3-BATCH3-MERGE: consolidates into RegionOutput.Meta() via ReadRegionMeta.
-func (o RegionOutput) Role() Role { return o.field.Role }
-
-// B3-BATCH3-MERGE: consolidates into RegionOutput.Meta() via ReadRegionMeta.
+// Width returns the committed raw byte width of this delivered region.
 func (o RegionOutput) Width() int { return o.width }
 
 func (o RegionOutput) activeRaw() []byte {
@@ -186,49 +284,7 @@ func (o RegionOutput) activeNorm() []byte {
 	return nil
 }
 
-// FastScalar reports the certified ScalarClass when the region was resolved
-// by the single-pass fast-scalar classifier without full automaton execution.
-func (o RegionOutput) FastScalar() (ScalarClass, bool) {
-	if o.fastClass != ScalarNone {
-		return o.fastClass, true
-	}
-	if o.lane == nil || !o.lane.Stats.FastScalarCertified {
-		return ScalarNone, false
-	}
-	return o.lane.Stats.ScalarClass, true
-}
-
-// Range returns a half-open interval in the submitted message. Values
-// from a virtual field, an unavailable view or outside committed coverage
-// have no wire interval.
-func (o RegionOutput) Range(track TrackKind, start, end int) (GrammarSpan, bool) {
-	if o.lane == nil || o.field.RawStart < 0 || end > o.Length(track) || start < 0 || start >= end {
-		return GrammarSpan{}, false
-	}
-	from, to, ok := o.lane.TrackRawRange(track, start, end)
-	if !ok || from < 0 || to > o.width || from >= to || o.field.RawStart > int(^uint(0)>>1)-to {
-		return GrammarSpan{}, false
-	}
-	return GrammarSpan{RawStart: o.field.RawStart + from, RawEnd: o.field.RawStart + to, Start: start, End: end}, true
-}
-
-// NormRawRange maps a half-open decoded track interval [from, to) back
-// to original raw byte offsets without exposing either slice.
-func (o RegionOutput) NormRawRange(from, to int) (int, int, bool) {
-	if o.lane == nil || !o.lane.Stats.HasDecoded || o.width != o.lane.Stats.BytesTotal || from < 0 || to < from || to > o.lane.Stats.NormLen {
-		return 0, 0, false
-	}
-	if from == to {
-		a, _ := o.lane.NormRawRange(from, from)
-		return a, a, a >= 0 && a <= o.width
-	}
-	a, z, ok := o.lane.TrackRawRange(TrackDecoded, from, to)
-	return a, z, ok && a >= 0 && z >= a && z <= o.width
-}
-
-// Length returns the committed width. Zero means no observable bytes.
-// A certified lane has pending tracks until its statistics are published.
-func (o RegionOutput) Length(t TrackKind) int {
+func (o RegionOutput) length(t TrackKind) int {
 	if o.lane == nil || o.width == 0 || o.lane.Stats.ZeroSignalCertified {
 		return 0
 	}
@@ -243,23 +299,51 @@ func (o RegionOutput) Length(t TrackKind) int {
 	return 0
 }
 
+// Range returns a half-open interval in the submitted message. Values
+// from a virtual field, an unavailable view or outside committed coverage
+// have no wire interval.
+func (f RegionFacts) Range(track TrackKind, start, end int) (GrammarSpan, bool) {
+	if f.lane == nil || f.rawStart < 0 || end > f.length(track) || start < 0 || start >= end {
+		return GrammarSpan{}, false
+	}
+	from, to, ok := f.lane.TrackRawRange(track, start, end)
+	if !ok || from < 0 || to > f.width || from >= to || f.rawStart > int(^uint(0)>>1)-to {
+		return GrammarSpan{}, false
+	}
+	return GrammarSpan{RawStart: f.rawStart + from, RawEnd: f.rawStart + to, Start: start, End: end}, true
+}
+
+// NormRawRange maps a half-open decoded track interval [from, to) back
+// to original raw byte offsets without exposing either slice.
+func (f RegionFacts) NormRawRange(from, to int) (int, int, bool) {
+	if f.lane == nil || !f.lane.Stats.HasDecoded || f.width != f.lane.Stats.BytesTotal || from < 0 || to < from || to > f.lane.Stats.NormLen {
+		return 0, 0, false
+	}
+	if from == to {
+		a, _ := f.lane.NormRawRange(from, from)
+		return a, a, a >= 0 && a <= f.width
+	}
+	a, z, ok := f.lane.TrackRawRange(TrackDecoded, from, to)
+	return a, z, ok && a >= 0 && z >= a && z <= f.width
+}
+
 func (o RegionOutput) Literals(t TrackKind) LiteralProjection {
-	return o.lane.ProjectLiterals(t, o.Length(t))
+	return o.lane.ProjectLiterals(t, o.length(t))
 }
 
 // Envelope uses the trim state accumulated by the scan. An unavailable
 // trim summary does not imply that the input consisted of whitespace.
-func (o RegionOutput) Envelope(t TrackKind) (TrackTrimStats, bool) {
-	n := o.Length(t)
+func (f RegionFacts) Envelope(t TrackKind) (TrackTrimStats, bool) {
+	n := f.length(t)
 	if n == 0 {
 		return TrackTrimStats{}, false
 	}
 	var r TrackTrimStats
 	switch t {
 	case TrackRaw:
-		r = o.lane.Stats.RawTrim
+		r = f.lane.Stats.RawTrim
 	case TrackDecoded:
-		r = o.lane.Stats.NormTrim
+		r = f.lane.Stats.NormTrim
 	default:
 		return r, false
 	}
@@ -267,20 +351,20 @@ func (o RegionOutput) Envelope(t TrackKind) (TrackTrimStats, bool) {
 }
 
 // Narrowing returns single-pass UTF-16->8-bit narrowing facts for this region.
-func (o RegionOutput) Narrowing() NarrowingFacts {
-	if o.lane == nil || o.width == 0 || o.lane.Stats.ZeroSignalCertified {
+func (f RegionFacts) Narrowing() NarrowingFacts {
+	if f.lane == nil || f.width == 0 || f.lane.Stats.ZeroSignalCertified {
 		return NarrowingFacts{}
 	}
-	return o.lane.Stats.Narrowing
+	return f.lane.Stats.Narrowing
 }
 
 // MorphemeIfReady returns the morpheme summary only if it was already
 // computed during scanning, without triggering lazy EnsureMorpheme.
-func (o RegionOutput) MorphemeIfReady() (MorphemeSummary, bool) {
-	if o.lane == nil || o.width == 0 || o.lane.Stats.ZeroSignalCertified || !o.lane.morphemeDirty {
+func (f RegionFacts) MorphemeIfReady() (MorphemeSummary, bool) {
+	if f.lane == nil || f.width == 0 || f.lane.Stats.ZeroSignalCertified || !f.lane.morphemeDirty {
 		return MorphemeSummary{}, false
 	}
-	return o.lane.Morpheme, true
+	return f.lane.Morpheme, true
 }
 
 // Ensure materializes deferred single-pass finalizers requested by req

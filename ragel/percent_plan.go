@@ -260,7 +260,7 @@ func (p *PercentPlan) EvalOn(o RegionOutput, storage []byte) PercentProjection {
 	if p == nil || raw == nil {
 		return PercentProjection{}
 	}
-	return p.ProjectBound(storage, raw, o.lane, o.Origin())
+	return p.ProjectBound(storage, raw, o.lane, o.origin)
 }
 
 // ProjectFieldLexical retains identity for form consumers in addition to

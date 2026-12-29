@@ -229,11 +229,17 @@ func decodeJSONStringBody(src, dst []byte, strictUTF8 bool) ([]byte, uint16, boo
 }
 
 func (o RegionOutput) resolveView(spec ViewSpec) (data []byte, mask [4]uint64, tags uint16, changed bool, ok bool) {
-	d := o.delivery
-	if d == nil || o.lane == nil || d.activeLane != o.lane || o.lane.Stats.ZeroSignalCertified {
+	return resolveRegionView(o.delivery, o.lane, spec)
+}
+
+func (o RegionRescanViews) resolveView(spec ViewSpec) (data []byte, mask [4]uint64, tags uint16, changed bool, ok bool) {
+	return resolveRegionView(o.delivery, o.lane, spec)
+}
+
+func resolveRegionView(d *regionDelivery, sc *Scratch, spec ViewSpec) (data []byte, mask [4]uint64, tags uint16, changed bool, ok bool) {
+	if d == nil || sc == nil || d.activeLane != sc || sc.Stats.ZeroSignalCertified {
 		return nil, [4]uint64{}, 0, false, false
 	}
-	sc := o.lane
 	switch spec.Kind {
 	case ViewRaw:
 		if len(d.activeData) == 0 || len(d.activeData) != sc.Stats.BytesTotal {
@@ -381,7 +387,7 @@ func (o RegionOutput) resolveView(spec ViewSpec) (data []byte, mask [4]uint64, t
 
 // ClassifyView runs a compiled whole-view ASCIIClassifier on the selected view.
 // HOT-RESCAN-BYTES: promote TrackRaw/TrackDecoded whole-field classifiers to single-pass observation.
-func (o RegionOutput) ClassifyView(v ViewSpec, p *ASCIIClassifier) (uint64, bool) {
+func (o RegionRescanViews) ClassifyView(v ViewSpec, p *ASCIIClassifier) (uint64, bool) {
 	if p == nil {
 		return 0, false
 	}
@@ -395,7 +401,7 @@ func (o RegionOutput) ClassifyView(v ViewSpec, p *ASCIIClassifier) (uint64, bool
 // PrefixView runs PrefixClasses on the selected view and returns the accepted
 // prefix bits, end offset, and next byte (if end < len(data)).
 // HOT-RESCAN-BYTES: promote TrackRaw/TrackDecoded prefix classifiers to single-pass anchor observation.
-func (o RegionOutput) PrefixView(v ViewSpec, p *ASCIIClassifier) (bits uint64, end int, next byte, ok bool) {
+func (o RegionRescanViews) PrefixView(v ViewSpec, p *ASCIIClassifier) (bits uint64, end int, next byte, ok bool) {
 	if p == nil {
 		return 0, 0, 0, false
 	}
@@ -412,7 +418,7 @@ func (o RegionOutput) PrefixView(v ViewSpec, p *ASCIIClassifier) (bits uint64, e
 
 // MatchViewMask runs a compiled LiteralMask over the selected view.
 // HOT-RESCAN-BYTES: promote TrackRaw/TrackDecoded masks to Program.ObserveMasks.
-func (o RegionOutput) MatchViewMask(v ViewSpec, m *LiteralMask) ([2]uint64, bool) {
+func (o RegionRescanViews) MatchViewMask(v ViewSpec, m *LiteralMask) ([2]uint64, bool) {
 	if m == nil {
 		return [2]uint64{}, false
 	}
@@ -1168,7 +1174,7 @@ func (m *referenceViewMemo) read(ref *ReferencePlan, data []byte) ReferenceFacts
 // EvalReferenceView evaluates a compiled ReferencePlan over the selected view,
 // computing RFC 3986 facts, host/domain FNV-1a hashes, and IP authority scope.
 // HOT-RESCAN-BYTES: promote RFC 3986 authority/IP classification to single-pass observation.
-func (o RegionOutput) EvalReferenceView(v ViewSpec, ref *ReferencePlan, opts ReferenceViewOptions) (ReferenceViewFacts, bool) {
+func (o RegionRescanViews) EvalReferenceView(v ViewSpec, ref *ReferencePlan, opts ReferenceViewOptions) (ReferenceViewFacts, bool) {
 	if ref == nil {
 		return ReferenceViewFacts{}, false
 	}

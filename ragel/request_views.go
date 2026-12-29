@@ -359,7 +359,7 @@ func evalScalarSlice(out *ScalarViewFacts, spec *ScalarViewSpec, b []byte, layer
 
 // EvalScalarView runs bounded transport peeling + compiled dictionary matching
 // inside ragel on demand (intended exclusively for cold candidate fields).
-func (o RegionOutput) EvalScalarView(v ViewSpec, spec ScalarViewSpec) (ScalarViewFacts, bool) {
+func (o RegionRescanViews) EvalScalarView(v ViewSpec, spec ScalarViewSpec) (ScalarViewFacts, bool) {
 	data, mask, _, _, ok := o.resolveView(v)
 	if !ok || len(data) == 0 {
 		return ScalarViewFacts{}, false

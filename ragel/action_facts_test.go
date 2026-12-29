@@ -132,7 +132,7 @@ func TestRegionChainFacts(t *testing.T) {
 	if dst[0][2] != 0 || dst[0][1] != 8 {
 		t.Fatal("stale decoded pair")
 	}
-	coords := o.Coordinates()
+	coords := o.Facts().Coordinates()
 	if l, h := coords.Original(1, 2); l != 3 || h != 6 {
 		t.Fatalf("source %d..%d", l, h)
 	}

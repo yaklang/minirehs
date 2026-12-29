@@ -11,7 +11,7 @@ func TestRegionReceipt(t *testing.T) {
 	}
 	defer p.Close()
 	var zero RegionOutput
-	if _, ok := zero.Health(); ok || zero.Activity() != (RegionActivity{}) || zero.Origin().Owns(nil) {
+	if zm := zero.Meta(); zm.HasHealth || zero.Facts().Activity() != (RegionActivity{}) || zm.Origin.Owns(nil) {
 		t.Fatal("absent")
 	}
 	for _, prog := range []*Program{p, p.PureGoView()} {
@@ -37,14 +37,14 @@ func TestRegionReceipt(t *testing.T) {
 		}
 		if err := s.ResolveFields(func(o RegionOutput) RegionDemand {
 			i := o.Index()
-			id := o.Origin()
+			meta := o.Meta()
+			id := meta.Origin
 			if !id.Owns(args[i]) || id.Owns(args[i][1:]) || id.Owns(args[i][:len(args[i])-1]) || prev.Owns(args[i]) {
 				t.Fatal("bad binding", i)
 			}
 			prev = id
-			var valid bool
-			h, valid = o.Health()
-			if !valid || o.Activity().Decoded != h.Decoded {
+			h = meta.Health
+			if !meta.HasHealth || o.Facts().Activity().Decoded != h.Decoded {
 				t.Fatal("missing status")
 			}
 			return RegionPending

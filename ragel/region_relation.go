@@ -16,11 +16,11 @@ type ViewRelation struct {
 	Active, Residual              bool
 }
 
-func (o RegionOutput) Relation() (ViewRelation, bool) {
-	if o.Length(TrackRaw) == 0 || o.width != o.lane.Stats.BytesTotal {
+func (f RegionFacts) Relation() (ViewRelation, bool) {
+	if f.length(TrackRaw) == 0 || f.width != f.lane.Stats.BytesTotal {
 		return ViewRelation{}, false
 	}
-	return o.lane.ViewRelation(), true
+	return f.lane.ViewRelation(), true
 }
 
 // ViewRelation serves non-batched users at the same completed track cut.

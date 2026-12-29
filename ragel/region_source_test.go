@@ -21,7 +21,7 @@ func TestRegionSourceOwnership(t *testing.T) {
 			if o.Index() != len(got) || o.Width() == 0 {
 				t.Fatal("bad binding", o.Index(), o.Width())
 			}
-			got = append(got, o.Source())
+			got = append(got, o.Meta().Source)
 			if o.Index() == 3 {
 				return RegionPending
 			}

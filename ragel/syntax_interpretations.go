@@ -91,6 +91,6 @@ func (sc *Scratch) ReadInterpretations(dst *Interpretations, suffix bool) {
 	}
 }
 
-func (o RegionOutput) ReadInterpretations(dst *Interpretations, suffix bool) {
-	o.lane.ReadInterpretations(dst, suffix)
+func (f RegionFacts) ReadInterpretations(dst *Interpretations, suffix bool) {
+	f.lane.ReadInterpretations(dst, suffix)
 }

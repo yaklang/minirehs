@@ -11,7 +11,7 @@ type ActionFacts struct {
 
 // Actions grants access only to a fully delivered region.
 func (o RegionOutput) Actions() ActionFacts {
-	if o.Length(TrackRaw) == 0 || o.width != o.lane.Stats.BytesTotal {
+	if o.length(TrackRaw) == 0 || o.width != o.lane.Stats.BytesTotal {
 		return ActionFacts{}
 	}
 	return o.lane.Actions()

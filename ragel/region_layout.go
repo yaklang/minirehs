@@ -105,12 +105,3 @@ func (d *shortDelivery) mark(out *[8]uint8, c byte, i int) {
 		b &= b - 1
 	}
 }
-
-// ChainFree observes pending prefixes as well as completed chains. An
-// absent track never proves that there are no chains.
-func (o RegionOutput) ChainFree(k TrackKind) bool {
-	if o.Length(k) == 0 {
-		return false
-	}
-	return o.lane.TrackActiveChainWords(k) == [DirtyChainWords]uint64{}
-}

@@ -195,7 +195,7 @@ func TestEnclosureAndNarrowingFactsParity(t *testing.T) {
 
 		var got [7]NarrowingFacts
 		if err := scanner.BeginOutputs(0, plan, RegionLimits{}, func(o RegionOutput) {
-			got[o.Index()] = o.Narrowing()
+			got[o.Index()] = o.Facts().Narrowing()
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -296,7 +296,7 @@ func TestEnclosureAndNarrowingFactsParity(t *testing.T) {
 		var gotOK bool
 		if err := scanner.BeginOutputs(0, plan, RegionLimits{}, func(o RegionOutput) {
 			o.Ensure(EnsureMorphemeReq())
-			gotMorph, gotOK = o.MorphemeIfReady()
+			gotMorph, gotOK = o.Facts().MorphemeIfReady()
 		}); err != nil {
 			t.Fatal(err)
 		}

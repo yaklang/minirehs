@@ -53,7 +53,7 @@ func TestRegionSketchOutput(t *testing.T) {
 			if st == nil {
 				t.Fatal("stats")
 			}
-			d := o.DeferredSketch()
+			d := o.Facts().DeferredSketch()
 			got := st.RawSketch12
 			if decoded {
 				got = st.NormSketch12

@@ -57,8 +57,9 @@ func TestSyntaxFactsIndependent(t *testing.T) {
 		}
 		if err = s.ResolveFields(func(o RegionOutput) RegionDemand {
 			i := o.Index()
-			active := o.ReadSyntax(&f)
-			o.ReadInterpretations(&a, false)
+			facts := o.Facts()
+			active := facts.ReadSyntax(&f)
+			facts.ReadInterpretations(&a, false)
 			if !active {
 				if f.Raw.Summary.Present() || f.Decoded.Summary.Present() || f.Field.Summary.Present() || f.Shared {
 					t.Fatal("old binding")

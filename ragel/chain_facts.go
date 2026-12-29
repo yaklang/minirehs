@@ -192,11 +192,11 @@ func (sc *Scratch) Coordinates() DecodedCoordinates {
 	}
 	return DecodedCoordinates{sc.normMap()}
 }
-func (o RegionOutput) Coordinates() DecodedCoordinates {
-	if o.Length(TrackDecoded) == 0 || o.width != o.lane.Stats.BytesTotal {
+func (f RegionFacts) Coordinates() DecodedCoordinates {
+	if f.length(TrackDecoded) == 0 || f.width != f.lane.Stats.BytesTotal {
 		return DecodedCoordinates{}
 	}
-	return o.lane.Coordinates()
+	return f.lane.Coordinates()
 }
 func (p *DecodedCoordinates) Original(from, to int) (int, int) {
 	return p.m.project(from, to)

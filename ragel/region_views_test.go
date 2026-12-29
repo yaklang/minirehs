@@ -32,43 +32,43 @@ func TestReferenceViewMemoScope(t *testing.T) {
 	o := bindViewTracks(d, sc, raw, decoded)
 	opts := ReferenceViewOptions{PathPrefixMask: prefix}
 	v := ViewSpec{Kind: ViewRaw}
-	if _, ok := o.EvalWireFormat(TrackRaw, wire, true); !ok || d.references[0].plan != ref || d.references[0].complete {
+	if _, ok := o.RescanViews().EvalWireFormat(TrackRaw, wire, true); !ok || d.references[0].plan != ref || d.references[0].complete {
 		t.Fatal("expected only the grammar result after wire evaluation")
 	}
-	first, ok := o.EvalReferenceView(v, ref, opts)
+	first, ok := o.RescanViews().EvalReferenceView(v, ref, opts)
 	if !ok || first.PathPrefixHits[0] != 1 || first.Facts != ref.Read([]byte(raw)) {
 		t.Fatal("incomplete raw projection")
 	}
-	if _, ok := o.EvalReferenceView(ViewSpec{Kind: ViewRaw, MaxBytes: len(raw) - 1}, ref, opts); ok {
+	if _, ok := o.RescanViews().EvalReferenceView(ViewSpec{Kind: ViewRaw, MaxBytes: len(raw) - 1}, ref, opts); ok {
 		t.Fatal("cached projection bypassed the size limit")
 	}
-	if got, ok := o.EvalReferenceView(v, ref, ReferenceViewOptions{}); !ok || got.PathPrefixHits[0] != 0 {
+	if got, ok := o.RescanViews().EvalReferenceView(v, ref, ReferenceViewOptions{}); !ok || got.PathPrefixHits[0] != 0 {
 		t.Fatal("cached projection leaked between options")
 	}
-	norm, ok := o.EvalReferenceView(ViewSpec{Kind: ViewDecoded}, ref, opts)
+	norm, ok := o.RescanViews().EvalReferenceView(ViewSpec{Kind: ViewDecoded}, ref, opts)
 	if !ok || norm.PathPrefixHits[0] != 0 || norm.HostHash == first.HostHash {
 		t.Fatal("decoded and raw tracks shared a projection")
 	}
-	if _, ok := o.EvalAuthorityDiff(TrackDecoded, wire); !ok || !d.references[1].complete {
+	if _, ok := o.RescanViews().EvalAuthorityDiff(TrackDecoded, wire); !ok || !d.references[1].complete {
 		t.Fatal("authority evaluation discarded the complete projection")
 	}
 	if got := testing.AllocsPerRun(100, func() {
-		if f, ok := o.EvalReferenceView(v, ref, opts); !ok || f != first {
+		if f, ok := o.RescanViews().EvalReferenceView(v, ref, opts); !ok || f != first {
 			t.Fatal("inconsistent repeated projection")
 		}
 	}); got != 0 {
 		t.Fatalf("allocations per cached projection = %g", got)
 	}
 	o = bindViewTracks(d, sc, decoded, raw)
-	if f, ok := o.EvalReferenceView(v, ref, opts); !ok || f != norm {
+	if f, ok := o.RescanViews().EvalReferenceView(v, ref, opts); !ok || f != norm {
 		t.Fatal("projection survived delivery reset")
 	}
 	other := testReferences(t)
-	if _, ok := o.EvalReferenceView(v, other, opts); !ok || d.references[0].plan != other {
+	if _, ok := o.RescanViews().EvalReferenceView(v, other, opts); !ok || d.references[0].plan != other {
 		t.Fatal("plan identity was ignored")
 	}
 	o = bindViewTracks(d, sc, " "+raw, "")
-	if _, ok := o.EvalAuthorityDiff(TrackRaw, wire); !ok || d.references[0].plan != nil {
+	if _, ok := o.RescanViews().EvalAuthorityDiff(TrackRaw, wire); !ok || d.references[0].plan != nil {
 		t.Fatal("trimmed reference populated the whole-track memo")
 	}
 }
@@ -172,13 +172,13 @@ func TestWireFormatEmbeddedRecordAndDualPrefixDecode(t *testing.T) {
 	}
 	d, sc := new(regionDelivery), new(Scratch)
 	o := bindViewTracks(d, sc, `{O:1:"a":`, "")
-	wf, ok := o.EvalWireFormat(TrackRaw, wire, false)
+	wf, ok := o.RescanViews().EvalWireFormat(TrackRaw, wire, false)
 	if !ok || wf.Formats&WireFmtSlot2 == 0 {
 		t.Fatalf("expected embedded length-prefixed record without closing brace, got ok=%v formats=%#x", ok, wf.Formats)
 	}
 	// First token decodes cleanly without matching m0; second token decodes to "alpha".
 	o = bindViewTracks(d, sc, "/wEPAAAAAAAA /wEYYWxwaGE=", "")
-	wf, ok = o.EvalWireFormat(TrackRaw, wire, false)
+	wf, ok = o.RescanViews().EvalWireFormat(TrackRaw, wire, false)
 	if !ok || wf.Formats&WireFmtSlot1 == 0 || wf.MaskHits[0][0]&1 == 0 {
 		t.Fatalf("expected dual prefix-decoded binary hits, got ok=%v formats=%#x hits=%#x", ok, wf.Formats, wf.MaskHits[0])
 	}

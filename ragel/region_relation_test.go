@@ -4,7 +4,7 @@ import "testing"
 
 func TestRegionViewRelation(t *testing.T) {
 	var empty RegionOutput
-	if _, ok := empty.Relation(); ok {
+	if _, ok := empty.Facts().Relation(); ok {
 		t.Fatal("unbound relation")
 	}
 	b := NewBuilder()
@@ -47,7 +47,7 @@ func TestRegionViewRelation(t *testing.T) {
 				t.Fatal(err)
 			}
 			if err = r.ResolveOutputs(func(o RegionOutput) RegionDemand {
-				v, ok := o.Relation()
+				v, ok := o.Facts().Relation()
 				if !ok {
 					t.Fatal("missing relation")
 				}

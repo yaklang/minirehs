@@ -23,18 +23,19 @@ func TestRegionDemandRouting(t *testing.T) {
 		var got []int
 		fn := func(o RegionOutput) RegionDemand {
 			got = append(got, o.Index())
-			raw, ok := o.Profile(TrackRaw)
+			facts := o.Facts()
+			raw, ok := facts.Profile(TrackRaw)
 			if !ok || raw.Width != 6 || !raw.UTF8 || raw.Digits != 1 || raw.Mask[0]&(1<<'%') == 0 {
 				t.Fatal("raw counters", raw)
 			}
-			dec, ok := o.Profile(TrackDecoded)
+			dec, ok := facts.Profile(TrackDecoded)
 			if !ok || dec.Width != 4 || dec.Letters != 4 || !dec.UTF8 || dec.Mask[0]&(1<<'%') != 0 {
 				t.Fatal("derived counters", dec)
 			}
-			if _, ok := o.Profile(TrackBase64); ok {
+			if _, ok := facts.Profile(TrackBase64); ok {
 				t.Fatal("unrequested stats")
 			}
-			if x, ok := o.Transforms(); !ok || !x.Decoded || x.PercentSigns != 1 || x.URLBytes != 3 {
+			if x, ok := facts.Transforms(); !ok || !x.Decoded || x.PercentSigns != 1 || x.URLBytes != 3 {
 				t.Fatal("decoding status", x)
 			}
 			acts := o.Actions()

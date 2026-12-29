@@ -144,7 +144,7 @@ func (p *EdgePlan) EvalCommittedOn(o RegionOutput) (EdgeResult, bool) {
 
 // EvalEdges evaluates any compiled EdgePlan over at most 32 leading and 32
 // trailing bytes of the committed track without exposing input slices.
-func (o RegionOutput) EvalEdges(t TrackKind, p *EdgePlan) (EdgeResult, bool) {
+func (o RegionRescanViews) EvalEdges(t TrackKind, p *EdgePlan) (EdgeResult, bool) {
 	d := o.delivery
 	if d == nil || p == nil || o.lane == nil || d.activeLane != o.lane || o.lane.Stats.ZeroSignalCertified {
 		return EdgeResult{}, false

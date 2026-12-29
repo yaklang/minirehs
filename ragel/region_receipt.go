@@ -32,23 +32,6 @@ type RegionHealth struct {
 	Percent, Decoded, InvalidRaw, InvalidDecoded, Control bool
 }
 
-// Health has no effect on lazy recognition, category or word plans.
-func (o RegionOutput) Health() (h RegionHealth, ok bool) {
-	if o.lane == nil || o.lane.Stats.ZeroSignalCertified {
-		return
-	}
-	s := &o.lane.Stats
-	h.NormValid = s.NormValidUTF8
-	h.Width, h.URLBytes = s.BytesTotal, s.URLEncBytes
-	h.Percent, h.Decoded = s.Freq['%'] != 0, s.HasDecoded
-	h.InvalidRaw, h.Control = !s.ValidUTF8, s.NullBytes != 0 || s.Ctrls != 0
-	if s.HasDecoded {
-		h.InvalidDecoded = !s.NormValidUTF8
-		h.DecodedControl = s.NormByteMask[0]&0xffffffff | s.NormByteMask[1]&(1<<63)
-	}
-	return h, true
-}
-
 // RegionActivity describes the recognizers that have already run. It may
 // be queried again after a deferred projection without forcing activation.
 type RegionActivity struct {
@@ -57,8 +40,8 @@ type RegionActivity struct {
 	Status                       uint16
 }
 
-func (o RegionOutput) Activity() RegionActivity {
-	return o.lane.RegionActivity()
+func (f RegionFacts) Activity() RegionActivity {
+	return f.lane.RegionActivity()
 }
 
 func (s *Scratch) RegionActivity() (a RegionActivity) {

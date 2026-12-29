@@ -431,6 +431,13 @@ func TestArchGate(t *testing.T) {
 	})
 
 	t.Run("ZeroRawLeak", func(t *testing.T) {
+		guarded := map[string]bool{
+			"RegionOutput":      true,
+			"RegionMeta":        true,
+			"RegionFacts":       true,
+			"RegionRescanViews": true,
+			"ActionFacts":       true,
+		}
 		for _, pf := range goFiles {
 			for _, decl := range pf.file.Decls {
 				switch d := decl.(type) {
@@ -439,7 +446,7 @@ func TestArchGate(t *testing.T) {
 						continue
 					}
 					recvName := recvTypeName(d.Recv)
-					if recvName != "RegionOutput" && recvName != "ActionFacts" {
+					if !guarded[recvName] {
 						continue
 					}
 					for _, res := range d.Type.Results.List {
@@ -451,7 +458,7 @@ func TestArchGate(t *testing.T) {
 				case *ast.GenDecl:
 					for _, sp := range d.Specs {
 						ts, ok := sp.(*ast.TypeSpec)
-						if !ok || (ts.Name.Name != "RegionOutput" && ts.Name.Name != "ActionFacts") {
+						if !ok || !guarded[ts.Name.Name] {
 							continue
 						}
 						st, ok := ts.Type.(*ast.StructType)
@@ -474,7 +481,9 @@ func TestArchGate(t *testing.T) {
 
 	t.Run("SurfaceBudgetGate", func(t *testing.T) {
 		const (
-			maxRegionOutputExportedMethods = 44
+			maxRegionOutputExportedMethods = 12
+			maxRescanViewMethods           = 9
+			maxRegionFactsMethods          = 16
 			// Monotonic ratchets blocking EvalOn/rescan surface transfer bloat:
 			//   - maxEvalOnRescanCount caps ALL exported *On methods on non-RegionOutput
 			//     receivers that accept a RegionOutput parameter (covers *Plan.*On, *Spec.*On,
@@ -484,6 +493,8 @@ func TestArchGate(t *testing.T) {
 			maxPlanOnRescanCount = 13
 		)
 		roMethods := 0
+		rescanViewMethods := 0
+		factsMethods := 0
 		evalOnRescans := 0
 		planOnRescans := 0
 		for _, pf := range goFiles {
@@ -493,8 +504,15 @@ func TestArchGate(t *testing.T) {
 					continue
 				}
 				rn := recvTypeName(fn.Recv)
-				if rn == "RegionOutput" {
+				switch rn {
+				case "RegionOutput":
 					roMethods++
+					continue
+				case "RegionRescanViews":
+					rescanViewMethods++
+					continue
+				case "RegionFacts":
+					factsMethods++
 					continue
 				}
 				if hasRegionOutputParam(fn) && strings.HasSuffix(fn.Name.Name, "On") {
@@ -509,6 +527,16 @@ func TestArchGate(t *testing.T) {
 			t.Errorf("RegionOutput exported methods = %d exceeds hard ceiling %d", roMethods, maxRegionOutputExportedMethods)
 		} else if roMethods < maxRegionOutputExportedMethods {
 			t.Logf("ratchet tightening opportunity: maxRegionOutputExportedMethods %d -> %d", maxRegionOutputExportedMethods, roMethods)
+		}
+		if rescanViewMethods > maxRescanViewMethods {
+			t.Errorf("RegionRescanViews exported methods = %d exceeds hard ceiling %d", rescanViewMethods, maxRescanViewMethods)
+		} else if rescanViewMethods < maxRescanViewMethods {
+			t.Logf("ratchet tightening opportunity: maxRescanViewMethods %d -> %d", maxRescanViewMethods, rescanViewMethods)
+		}
+		if factsMethods > maxRegionFactsMethods {
+			t.Errorf("RegionFacts exported methods = %d exceeds hard ceiling %d", factsMethods, maxRegionFactsMethods)
+		} else if factsMethods < maxRegionFactsMethods {
+			t.Logf("ratchet tightening opportunity: maxRegionFactsMethods %d -> %d", maxRegionFactsMethods, factsMethods)
 		}
 		if evalOnRescans > maxEvalOnRescanCount {
 			t.Errorf("exported *On(RegionOutput) rescan methods = %d exceeds hard ceiling %d", evalOnRescans, maxEvalOnRescanCount)

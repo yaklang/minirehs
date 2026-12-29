@@ -37,11 +37,11 @@ func (sc *Scratch) ContentStats() *ContentStats {
 }
 
 // ContentStats copies completed content statistics from a delivered region.
-func (o RegionOutput) ContentStats() (ContentStats, bool) {
-	if o.lane == nil || o.Length(TrackRaw) == 0 || o.width != o.lane.Stats.BytesTotal || o.lane.content.enabled == 0 {
+func (f RegionFacts) ContentStats() (ContentStats, bool) {
+	if f.lane == nil || f.length(TrackRaw) == 0 || f.width != f.lane.Stats.BytesTotal || f.lane.content.enabled == 0 {
 		return ContentStats{}, false
 	}
-	return o.lane.content.ContentStats, true
+	return f.lane.content.ContentStats, true
 }
 
 // ContentHistogram borrows full-width counts without the saturation of
@@ -64,11 +64,11 @@ func (sc *Scratch) ContentHistogram(track TrackKind) *[256]uint32 {
 }
 
 // ContentHistogram copies completed 256-bin byte frequencies for track into dst.
-func (o RegionOutput) ContentHistogram(track TrackKind, dst *[256]uint32) bool {
-	if dst == nil || o.lane == nil || o.Length(TrackRaw) == 0 || o.width != o.lane.Stats.BytesTotal {
+func (f RegionFacts) ContentHistogram(track TrackKind, dst *[256]uint32) bool {
+	if dst == nil || f.lane == nil || f.length(TrackRaw) == 0 || f.width != f.lane.Stats.BytesTotal {
 		return false
 	}
-	h := o.lane.ContentHistogram(track)
+	h := f.lane.ContentHistogram(track)
 	if h == nil {
 		return false
 	}

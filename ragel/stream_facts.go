@@ -323,12 +323,3 @@ func (sc *Scratch) ZeroDecisionEffects() bool {
 	}
 	return sc.zeroTrackEffectsExcept(ignore, ignoreRegs)
 }
-
-// ZeroDecisionEffects reports whether a delivered region recorded zero
-// chain, register or decision-flag effects across its tracks.
-func (o RegionOutput) ZeroDecisionEffects() bool {
-	if o.lane == nil || o.Length(TrackRaw) == 0 || o.width != o.lane.Stats.BytesTotal {
-		return false
-	}
-	return o.lane.ZeroDecisionEffects()
-}

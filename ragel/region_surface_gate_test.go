@@ -108,6 +108,43 @@ func TestRegionOutputSurfaceBudget(t *testing.T) {
 		"EvalSpanRelation":      true,
 		"EnsureSpectrum":        true,
 		"Edges":                 true,
+		// Consolidated into RegionMeta:
+		"Origin":              true,
+		"Source":              true,
+		"Role":                true,
+		"FastScalar":          true,
+		"Window":              true,
+		"Length":              true,
+		"ChainFree":           true,
+		"ZeroDecisionEffects": true,
+		"Health":              true,
+		// Consolidated into RegionFacts (non-rescan read-only handle):
+		"Profile":             true,
+		"Transforms":          true,
+		"Envelope":            true,
+		"Narrowing":           true,
+		"Activity":            true,
+		"Relation":            true,
+		"Entropy":             true,
+		"ContentStats":        true,
+		"ContentHistogram":    true,
+		"MorphemeIfReady":     true,
+		"Coordinates":         true,
+		"Range":               true,
+		"NormRawRange":        true,
+		"DeferredSketch":      true,
+		"ReadSyntax":          true,
+		"ReadInterpretations": true,
+		// Consolidated into explicit RegionRescanViews (still 100% tracked in hotRescanMethods):
+		"ClassifyView":       true,
+		"PrefixView":         true,
+		"MatchViewMask":      true,
+		"EvalReferenceView":  true,
+		"EvalScalarView":     true,
+		"EvalWireFormat":     true,
+		"EvalAuthorityDiff":  true,
+		"EvalWireFormatView": true,
+		"EvalEdges":          true,
 	}
 
 	// Cold <1% gated evaluators flipped to inverted-receiver plan.EvalOn(o, ...)
@@ -121,24 +158,32 @@ func TestRegionOutputSurfaceBudget(t *testing.T) {
 	}
 
 	// Strict downward-only ratchets:
-	//   - RegionOutput exported methods: 77 -> 76 -> 75 -> 47 (target <= 12)
-	//   - Distinct [RESCAN_BYTES] ops:   36 -> 35 -> 34 (10 HOT + 24 COLD)
-	//   - HOT [RESCAN_BYTES] ops:        10 (must stay visible on RegionOutput until promoted to single-pass)
+	//   - RegionOutput exported methods:      77 -> 76 -> 75 -> 47 -> 44 -> 12 (target <= 12)
+	//   - RegionRescanViews exported methods: 9 (explicit HOT [RESCAN_BYTES] handle, downward-only)
+	//   - RegionFacts exported methods:       16 (non-rescan read-only handle, downward-only)
+	//   - Distinct [RESCAN_BYTES] ops:        36 -> 35 -> 34 (10 HOT + 24 COLD)
+	//   - HOT [RESCAN_BYTES] ops:             10 (1 on RegionOutput + 9 on RegionRescanViews)
 	const (
-		maxRegionOutputMethods   = 44 // strict ratchet: 77 -> 76 -> 75 -> 47 -> 44 (target <= 12)
-		maxDistinctRescanMethods = 34 // strict ratchet: 36 -> 35 -> 34 (10 HOT + 24 COLD)
-		maxHotRescanMethods      = 10 // explicit hot rescan ceiling (no fake EvalOn hiding!)
-		maxRegionViewsROMethods  = 4  // was 14 -> 12 -> 5 -> 4 (4 HOT only, 0 shims!)
-		maxRegionViewsColdShims  = 0  // ALL B3/W2 merge shims physically deleted!
+		maxRegionOutputMethods      = 12 // strict ratchet: 77 -> 76 -> 75 -> 47 -> 44 -> 12
+		maxRescanViewMethods        = 9  // strict ratchet on explicit HOT rescan handle
+		maxRegionFactsMethods       = 16 // strict ratchet on non-rescan read-only facts handle
+		maxDistinctRescanMethods    = 34 // strict ratchet: 36 -> 35 -> 34 (10 HOT + 24 COLD)
+		maxHotRescanMethods         = 10 // explicit hot rescan ceiling (no fake EvalOn hiding!)
+		maxRegionViewsROMethods     = 0  // was 14 -> 12 -> 5 -> 4 -> 0
+		maxRegionViewsRescanMethods = 4  // 4 HOT methods on RegionRescanViews in region_views.go
+		maxRegionViewsColdShims     = 0  // ALL B3/W2 merge shims physically deleted!
 	)
 
 	var (
-		roTotal          int
-		rvFileROMethods  int
-		rvFileColdShims  int
-		hotPresent       = map[string]string{}
-		distinctRescans  = map[string]string{}
-		invertedEvalOns  = map[string]string{}
+		roTotal             int
+		rescanViewTotal     int
+		factsTotal          int
+		rvFileROMethods     int
+		rvFileRescanMethods int
+		rvFileColdShims     int
+		hotPresent          = map[string]string{}
+		distinctRescans     = map[string]string{}
+		invertedEvalOns     = map[string]string{}
 	)
 
 	hasTag := func(doc *ast.CommentGroup, tag string) bool {
@@ -186,6 +231,25 @@ func TestRegionOutputSurfaceBudget(t *testing.T) {
 						distinctRescans[canon] = pf.name
 					} else if strings.HasPrefix(d.Name.Name, "Eval") || d.Name.Name == "ClassifyPresence" {
 						distinctRescans["RegionOutput."+d.Name.Name] = pf.name
+					}
+					continue
+				}
+				if recv == "RegionRescanViews" {
+					rescanViewTotal++
+					if pf.name == "region_views.go" {
+						rvFileRescanMethods++
+					}
+					// Every method on RegionRescanViews is unconditionally accounted
+					// in both hotPresent and distinctRescans (zero hidden rescans!).
+					hotPresent[d.Name.Name] = pf.name
+					distinctRescans["RegionRescanViews."+d.Name.Name] = pf.name
+					continue
+				}
+				if recv == "RegionFacts" {
+					factsTotal++
+					if hotRescanMethods[d.Name.Name] || strings.HasPrefix(d.Name.Name, "Eval") {
+						t.Errorf("%s:%d: RegionFacts.%s must not carry byte-rescan evaluators; use RegionRescanViews or single-pass observation",
+							pf.name, fset.Position(d.Pos()).Line, d.Name.Name)
 					}
 					continue
 				}
@@ -238,14 +302,28 @@ func TestRegionOutputSurfaceBudget(t *testing.T) {
 		} else if roTotal < maxRegionOutputMethods {
 			t.Logf("ratchet tightening opportunity: maxRegionOutputMethods %d -> %d", maxRegionOutputMethods, roTotal)
 		}
+		if rescanViewTotal > maxRescanViewMethods {
+			t.Errorf("RegionRescanViews exported methods = %d exceeds strict ratchet ceiling %d", rescanViewTotal, maxRescanViewMethods)
+		} else if rescanViewTotal < maxRescanViewMethods {
+			t.Logf("ratchet tightening opportunity: maxRescanViewMethods %d -> %d", maxRescanViewMethods, rescanViewTotal)
+		}
+		if factsTotal > maxRegionFactsMethods {
+			t.Errorf("RegionFacts exported methods = %d exceeds strict ratchet ceiling %d", factsTotal, maxRegionFactsMethods)
+		} else if factsTotal < maxRegionFactsMethods {
+			t.Logf("ratchet tightening opportunity: maxRegionFactsMethods %d -> %d", maxRegionFactsMethods, factsTotal)
+		}
 		if rvFileROMethods > maxRegionViewsROMethods {
 			t.Errorf("region_views.go RegionOutput methods = %d exceeds ceiling %d", rvFileROMethods, maxRegionViewsROMethods)
+		}
+		if rvFileRescanMethods > maxRegionViewsRescanMethods {
+			t.Errorf("region_views.go RegionRescanViews methods = %d exceeds ceiling %d", rvFileRescanMethods, maxRegionViewsRescanMethods)
 		}
 		if rvFileColdShims > maxRegionViewsColdShims {
 			t.Errorf("region_views.go cold merge shims = %d exceeds ceiling %d", rvFileColdShims, maxRegionViewsColdShims)
 		}
-		t.Logf("RegionOutput exported methods = %d (ratchet <= %d; region_views.go = %d incl. %d cold shims)",
-			roTotal, maxRegionOutputMethods, rvFileROMethods, rvFileColdShims)
+		t.Logf("RegionOutput=%d (<= %d), RegionRescanViews=%d (<= %d), RegionFacts=%d (<= %d); region_views.go RO=%d Rescan=%d shims=%d",
+			roTotal, maxRegionOutputMethods, rescanViewTotal, maxRescanViewMethods, factsTotal, maxRegionFactsMethods,
+			rvFileROMethods, rvFileRescanMethods, rvFileColdShims)
 	})
 
 	t.Run("RescanBytesBudget", func(t *testing.T) {
@@ -270,9 +348,12 @@ func TestRegionOutputSurfaceBudget(t *testing.T) {
 
 	t.Run("ZeroRawLeakRegionMeta", func(t *testing.T) {
 		guarded := map[string]bool{
-			"RegionOutput":  true,
-			"RegionMeta":    true,
-			"EnsureRequest": true,
+			"RegionOutput":      true,
+			"RegionMeta":        true,
+			"RegionFacts":       true,
+			"RegionRescanViews": true,
+			"ActionFacts":       true,
+			"EnsureRequest":     true,
 		}
 		for _, pf := range goFiles {
 			for _, decl := range pf.file.Decls {

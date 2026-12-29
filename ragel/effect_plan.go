@@ -111,7 +111,7 @@ type EffectOutput struct {
 
 // Effects does not expose the source bytes or the execution workspace.
 func (o RegionOutput) Effects(p *EffectPlan) EffectOutput {
-	if o.Length(TrackRaw) == 0 {
+	if o.length(TrackRaw) == 0 {
 		return EffectOutput{}
 	}
 	return p.Project(o.lane)

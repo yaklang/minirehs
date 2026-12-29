@@ -28,7 +28,7 @@ func TestRegionReadOnlyDelivery(t *testing.T) {
 				i := o.Index()
 				got = append(got, i)
 				if i == 90 {
-					if o.Width() != 0 || o.Length(TrackRaw) != 0 {
+					if o.Width() != 0 || o.Meta().Length(TrackRaw) != 0 {
 						t.Fatal("empty alias")
 					}
 					if _, ok := o.Literals(TrackRaw).Bits(); ok {
@@ -37,10 +37,11 @@ func TestRegionReadOnlyDelivery(t *testing.T) {
 					return
 				}
 				meta := o.Meta()
-				if meta != ReadRegionMeta(o) || meta.Role != Role(i+3) || meta.Width != 10 || meta.RawLen != 10 || meta.Index != i || o.Role() != Role(i+3) || o.Width() != 10 || o.Length(TrackRaw) != 10 {
+				if meta != ReadRegionMeta(o) || meta.Role != Role(i+3) || meta.Width != 10 || meta.RawLen != 10 || meta.Index != i || meta.Length(TrackRaw) != 10 || o.Width() != 10 {
 					t.Fatalf("identity %s %d", mode, i)
 				}
-				trim, ok := o.Envelope(TrackRaw)
+				facts := o.Facts()
+				trim, ok := facts.Envelope(TrackRaw)
 				if !ok || trim.TrimLen != 7 || trim.FirstNonWS != 1 {
 					t.Fatalf("trim %s %d %+v", mode, i, trim)
 				}
@@ -50,11 +51,11 @@ func TestRegionReadOnlyDelivery(t *testing.T) {
 				if bits, ok := o.Literals(TrackRaw).Bits(); !ok || bits != 0 {
 					t.Fatal("views merged")
 				}
-				span, ok := o.Range(TrackDecoded, 1, 6)
+				span, ok := facts.Range(TrackDecoded, 1, 6)
 				if !ok || span.RawStart != 100*i+1 || span.RawEnd != 100*i+8 || span.Start != 1 || span.End != 6 {
 					t.Fatalf("span %s %d %+v", mode, i, span)
 				}
-				if _, ok := o.Range(TrackRaw, 1, 11); ok {
+				if _, ok := facts.Range(TrackRaw, 1, 11); ok {
 					t.Fatal("overflow position")
 				}
 			}
@@ -129,17 +130,17 @@ func TestRegionReadOnlyDelivery(t *testing.T) {
 
 func TestZeroRegionOutput(t *testing.T) {
 	var o RegionOutput
-	if _, ok := o.Envelope(TrackRaw); ok {
+	if _, ok := o.Facts().Envelope(TrackRaw); ok {
 		t.Fatal("zero trim")
 	}
 	if _, ok := o.Literals(TrackDecoded).Bits(); ok {
 		t.Fatal("zero literals")
 	}
-	if _, ok := o.Range(TrackRaw, 0, 1); ok {
+	if _, ok := o.Facts().Range(TrackRaw, 0, 1); ok {
 		t.Fatal("zero range")
 	}
 	meta := o.Meta()
-	if meta != ReadRegionMeta(o) || meta.Width != 0 || meta.HasFastScalar || meta.HasWindow {
+	if meta != ReadRegionMeta(o) || meta.Width != 0 || meta.HasFastScalar || meta.HasWindow || meta.HasHealth {
 		t.Fatalf("zero meta: %+v", meta)
 	}
 	// Ensure must be a safe zero-allocation no-op on zero RegionOutput.
@@ -149,10 +150,66 @@ func TestZeroRegionOutput(t *testing.T) {
 	if allocs := testing.AllocsPerRun(100, func() {
 		_ = o.Meta()
 		_ = ReadRegionMeta(o)
+		_ = o.Facts()
+		_ = o.RescanViews()
 		o.Ensure(EnsureSubEOFReq(TrackRaw, 0))
 		o.Ensure(EnsureSpectrumReq())
 		o.Ensure(EnsureMorphemeReq())
 	}); allocs != 0 {
-		t.Fatalf("Meta/ReadRegionMeta/Ensure allocated %g times per call", allocs)
+		t.Fatalf("Meta/ReadRegionMeta/Facts/RescanViews/Ensure allocated %g times per call", allocs)
+	}
+}
+
+func TestRegionOutputHandlesZeroAlloc(t *testing.T) {
+	b := NewBuilder()
+	b.ObserveLiterals(LiteralBit{0, "fruit"})
+	p, err := b.Compile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	plan, err := p.CompileRegionPlan(StreamOptions{CollectMorphology: true, EnableInlineDecode: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := p.NewRegionScanner()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	src := []byte(" f%72uit  ")
+	var liveAllocs float64 = -1
+	if err := r.BeginOutputs(0, plan, RegionLimits{}, func(o RegionOutput) {
+		liveAllocs = testing.AllocsPerRun(200, func() {
+			m := o.Meta()
+			_ = m.Length(TrackRaw)
+			_ = m.ChainFree(TrackRaw)
+			f := o.Facts()
+			_, _ = f.Profile(TrackRaw)
+			_, _ = f.Transforms()
+			_, _ = f.Envelope(TrackRaw)
+			_ = f.Narrowing()
+			_ = f.Activity()
+			_, _ = f.Relation()
+			_ = f.Coordinates()
+			_, _, _ = f.NormRawRange(0, 1)
+			_, _ = f.Range(TrackDecoded, 1, 5)
+			_ = f.DeferredSketch()
+			_ = o.RescanViews()
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.OutputNext(RegionIdentity{Role: 5, RawStart: 100}, true); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := r.Push(0, src); !ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	if _, err := r.Finish(); err != nil {
+		t.Fatal(err)
+	}
+	if liveAllocs != 0 {
+		t.Fatalf("live RegionOutput Meta/Facts/RescanViews allocated %g times per call", liveAllocs)
 	}
 }

@@ -373,7 +373,7 @@ func (m *wireFormatMemo) reset() {
 // RFC 7515 Compact JWS, RFC 1952/1950 compression, and RFC 4648 Base64/Hex
 // envelopes with zero steady-state heap allocations and matches caller-declared
 // LiteralMasks over unpacked payloads.
-func (o RegionOutput) EvalWireFormat(tr TrackKind, p *WireFormatPlan, checkAuthority bool) (WireFormatFacts, bool) {
+func (o RegionRescanViews) EvalWireFormat(tr TrackKind, p *WireFormatPlan, checkAuthority bool) (WireFormatFacts, bool) {
 	if p == nil || (tr != TrackRaw && tr != TrackDecoded) {
 		return WireFormatFacts{}, false
 	}
@@ -411,7 +411,7 @@ func (o RegionOutput) EvalWireFormat(tr TrackKind, p *WireFormatPlan, checkAutho
 
 // resolveView has already checked the committed width and obtained the
 // mask for this exact spelling. Keep the fallback for partial outputs.
-func (o RegionOutput) wireTrack(tr TrackKind, limit int) ([]byte, uint64, uint64) {
+func (o RegionRescanViews) wireTrack(tr TrackKind, limit int) ([]byte, uint64, uint64) {
 	vk := ViewRaw
 	if tr == TrackDecoded {
 		vk = ViewDecoded
@@ -435,7 +435,7 @@ func (o RegionOutput) wireTrack(tr TrackKind, limit int) ([]byte, uint64, uint64
 
 // EvalAuthorityDiff evaluates only the RFC 3986 authority-differential step
 // of a WireFormatPlan without running binary/serialization/dictionary probes.
-func (o RegionOutput) EvalAuthorityDiff(tr TrackKind, p *WireFormatPlan) (AuthorityDiffFacts, bool) {
+func (o RegionRescanViews) EvalAuthorityDiff(tr TrackKind, p *WireFormatPlan) (AuthorityDiffFacts, bool) {
 	if p == nil || p.spec.Reference == nil || (tr != TrackRaw && tr != TrackDecoded) {
 		return AuthorityDiffFacts{}, false
 	}
@@ -461,7 +461,7 @@ func (o RegionOutput) EvalAuthorityDiff(tr TrackKind, p *WireFormatPlan) (Author
 
 // EvalWireFormatView evaluates the WireFormatPlan over an explicit ViewSpec
 // (such as ViewJSON for JSON-escaped wire payloads) without heap allocation.
-func (o RegionOutput) EvalWireFormatView(v ViewSpec, p *WireFormatPlan, checkAuthority bool) (WireFormatFacts, bool) {
+func (o RegionRescanViews) EvalWireFormatView(v ViewSpec, p *WireFormatPlan, checkAuthority bool) (WireFormatFacts, bool) {
 	if p == nil || o.delivery == nil {
 		return WireFormatFacts{}, false
 	}

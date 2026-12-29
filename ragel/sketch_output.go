@@ -112,22 +112,22 @@ func (d DeferredSketch12) Matches(decoded bool) bool {
 
 // DeferredSketch returns an empty handle when this delivery uses eager
 // statistics, a different receiver or an incomplete field.
-func (o RegionOutput) DeferredSketch() DeferredSketch12 {
-	if o.lane == nil || o.Length(TrackRaw) == 0 {
+func (f RegionFacts) DeferredSketch() DeferredSketch12 {
+	if f.lane == nil || f.length(TrackRaw) == 0 {
 		return DeferredSketch12{}
 	}
-	if o.lane.spectrumPending&specWantSketch != 0 {
-		raw := o.activeRaw()
+	if f.lane.spectrumPending&specWantSketch != 0 {
+		raw := f.activeRaw()
 		if len(raw) == 0 {
 			return DeferredSketch12{}
 		}
 		return DeferredSketch12{
 			raw:  raw,
-			norm: o.activeNorm(),
+			norm: f.activeNorm(),
 			lazy: true,
 		}
 	}
-	return o.lane.DeferredSketch()
+	return f.lane.DeferredSketch()
 }
 
 // DeferredSketch is the corresponding standalone observer adapter.

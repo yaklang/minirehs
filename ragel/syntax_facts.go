@@ -159,4 +159,4 @@ func (sc *Scratch) ReadSyntax(dst *SyntaxFacts) bool {
 }
 
 // ReadSyntax observes only already committed grammar tracks.
-func (o RegionOutput) ReadSyntax(dst *SyntaxFacts) bool { return o.lane.ReadSyntax(dst) }
+func (f RegionFacts) ReadSyntax(dst *SyntaxFacts) bool { return f.lane.ReadSyntax(dst) }
