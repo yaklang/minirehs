@@ -9,6 +9,7 @@ import (
 // View zero is the submitted track. Later views refer to the zero-based
 // ordinal of a previous view, so a cycle cannot be expressed.
 type LanguageSpec struct {
+	Records   *RadixRecords
 	Scope     *LanguageScope
 	Terms     *LiteralMask
 	Radix     *RadixSeries
@@ -27,14 +28,15 @@ type LanguageView struct {
 	DropOpen, DropClose string
 }
 type LanguagePlan struct {
-	scope  *LanguageScope
-	terms  *LiteralMask
-	radix  *radixSeriesPlan
-	span   LanguageSpan
-	prefix *LanguageHead
-	forms  []*asciiSubset
-	nodes  []languageNode
-	heads  [2][256]uint64
+	records *radixRecordPlan
+	scope   *LanguageScope
+	terms   *LiteralMask
+	radix   *radixSeriesPlan
+	span    LanguageSpan
+	prefix  *LanguageHead
+	forms   []*asciiSubset
+	nodes   []languageNode
+	heads   [2][256]uint64
 }
 type languageNode struct {
 	LanguageView
@@ -50,6 +52,24 @@ func CompileLanguages(s LanguageSpec) (*LanguagePlan, error) {
 		return nil, errors.New("ragel: invalid language subscriptions")
 	}
 	p := &LanguagePlan{terms: s.Terms, nodes: make([]languageNode, len(s.Views)+1), heads: s.Head}
+	if s.Records != nil {
+		if s.Prefix == nil || s.Prefix.Capture != nil {
+			return nil, errors.New("ragel: records need exclusive prefix events")
+		}
+		var err error
+		p.records, err = compileRadixRecords(*s.Records, len(p.nodes))
+		if err != nil {
+			return nil, err
+		}
+	}
+	// Every active ancestor must have reduced the shared prefix.
+	if p.records != nil {
+		for j, x := range s.Views {
+			if p.records.Views&(2<<j) != 0 && (x.Parent < 0 || x.Parent > j || p.records.Views&(1<<x.Parent) == 0) {
+				return nil, errors.New("ragel: record path missing prefix subscription")
+			}
+		}
+	}
 	if s.Scope != nil {
 		if s.Terms == nil || s.Scope.Begin == [4]uint64{} || s.Scope.End == [4]uint64{} {
 			return nil, errors.New("ragel: invalid language scope")
@@ -179,6 +199,7 @@ type LanguageFacts struct {
 func (f LanguageFacts) Has(b byte) bool { return f.Mask[b>>6]&(uint64(1)<<(b&63)) != 0 }
 
 type languageState struct {
+	records            recordWindow
 	capture            radixCaptureState
 	inScope            bool
 	series             radixSeriesState
@@ -196,6 +217,7 @@ type languageFork struct {
 	links    uint16
 }
 type languageCursor struct {
+	bank   [16]*radixRecordScan
 	plan   *LanguagePlan
 	cells  []languageFork
 	active uint16
@@ -210,7 +232,7 @@ func (r *languageCursor) reset(p *LanguagePlan) {
 		cells = cells[:len(p.nodes)]
 		clear(cells)
 	}
-	*r = languageCursor{plan: p, cells: cells, active: 1}
+	*r = languageCursor{bank: r.bank, plan: p, cells: cells, active: 1}
 }
 func (r *languageCursor) push(b byte) {
 	if r != nil && !r.closed {
@@ -231,6 +253,9 @@ func (r *languageCursor) emit(i int, b byte) {
 		}
 		dst := &r.cells[k]
 		dst.languageState = z.languageState
+		if p.records != nil {
+			r.forkRecords(k, &dst.records)
+		}
 		// Reparent any already divergent children now below this fork.
 		dst.links = z.links & p.nodes[k].subtree
 		z.links = z.links&^dst.links | 1<<k
@@ -242,7 +267,8 @@ func (r *languageCursor) emit(i int, b byte) {
 		}
 	}
 	f := &z.facts
-	if x := p.prefix; x != nil && f.Prefix == 0 {
+	records := p.records != nil && p.records.Views&(1<<i) != 0
+	if x := p.prefix; x != nil && (f.Prefix == 0 || records) {
 		if f.Bytes == 0 {
 			z.prefix = 1
 		}
@@ -259,12 +285,15 @@ func (r *languageCursor) emit(i int, b byte) {
 			z.prefix = 1
 		}
 		hits := x.Starts.output[z.prefix]
+		if records {
+			r.observeRecords(i, &z.records, b, f.Bytes, hits)
+		}
 		if q := x.Capture; q != nil {
 			z.capture.put(q, &f.Embedded, b, hits)
 			hits &^= q.Open | q.Again
 		}
 		z.remain |= hits
-		f.Prefix = z.remain & 1
+		f.Prefix |= z.remain & 1
 	}
 	if p.radix != nil {
 		z.series.put(p.radix, &f.Radix, b, f.Bytes)
@@ -400,6 +429,13 @@ func (r *languageCursor) finish() {
 	for i := 1; i < len(r.cells); i++ {
 		if r.active&(1<<i) != 0 {
 			r.transform(i, 0, true)
+		}
+	}
+	if p := r.plan.records; p != nil {
+		for active := p.Views & r.active; active != 0; active &= active - 1 {
+			if q := r.cells[bits.TrailingZeros16(active)].records.scan; q != nil {
+				q.finish(p)
+			}
 		}
 	}
 	r.closed = true
