@@ -9,6 +9,7 @@ import (
 // View zero is the submitted track. Later views refer to the zero-based
 // ordinal of a previous view, so a cycle cannot be expressed.
 type LanguageSpec struct {
+	After     []AfterTerm
 	Records   *RadixRecords
 	Scope     *LanguageScope
 	Terms     *LiteralMask
@@ -28,15 +29,17 @@ type LanguageView struct {
 	DropOpen, DropClose string
 }
 type LanguagePlan struct {
-	records *radixRecordPlan
-	scope   *LanguageScope
-	terms   *LiteralMask
-	radix   *radixSeriesPlan
-	span    LanguageSpan
-	prefix  *LanguageHead
-	forms   []*asciiSubset
-	nodes   []languageNode
-	heads   [2][256]uint64
+	after    []AfterTerm
+	triggers uint64
+	records  *radixRecordPlan
+	scope    *LanguageScope
+	terms    *LiteralMask
+	radix    *radixSeriesPlan
+	span     LanguageSpan
+	prefix   *LanguageHead
+	forms    []*asciiSubset
+	nodes    []languageNode
+	heads    [2][256]uint64
 }
 type languageNode struct {
 	LanguageView
@@ -52,6 +55,21 @@ func CompileLanguages(s LanguageSpec) (*LanguagePlan, error) {
 		return nil, errors.New("ragel: invalid language subscriptions")
 	}
 	p := &LanguagePlan{terms: s.Terms, nodes: make([]languageNode, len(s.Views)+1), heads: s.Head}
+	if len(s.After) > 8 || len(s.After) != 0 && s.Terms == nil {
+		return nil, errors.New("ragel: invalid number of continuations")
+	}
+	for _, x := range s.After {
+		if x.Trigger == 0 || x.Form == nil || len(x.Form.next) < 2 || x.Form.output[1] != 0 || x.Limit < 0 || x.Offset >= 64 {
+			return nil, errors.New("ragel: invalid continuation")
+		}
+		for _, out := range x.Form.output {
+			if out>>(64-x.Offset) != 0 {
+				return nil, errors.New("ragel: continuation output truncated")
+			}
+		}
+		p.after = append(p.after, x)
+		p.triggers |= x.Trigger
+	}
 	if s.Records != nil {
 		if s.Prefix == nil || s.Prefix.Capture != nil {
 			return nil, errors.New("ragel: records need exclusive prefix events")
@@ -99,10 +117,15 @@ func CompileLanguages(s LanguageSpec) (*LanguagePlan, error) {
 		p.prefix = &copyHead
 	}
 	if s.Span != nil {
-		if s.Terms == nil || s.Span.After == 0 || s.Span.Whole == nil || len(s.Span.Whole.next) < 2 {
+		if s.Terms == nil || s.Span.After == 0 || s.Span.Whole == nil && s.Span.Values == nil || s.Span.Whole != nil && len(s.Span.Whole.next) < 2 {
 			return nil, errors.New("ragel: incomplete span")
 		}
 		p.span = *s.Span
+		q, err := compileSpanValues(s.Span.Values, &s)
+		if err != nil {
+			return nil, err
+		}
+		p.span.Values = q
 	}
 	if len(s.Forms) > 0 {
 		expr := make([]string, len(s.Forms))
@@ -185,6 +208,7 @@ func CompileLanguages(s LanguageSpec) (*LanguagePlan, error) {
 // LanguageFacts contains only declared classes. Bytes is the number of
 // committed output symbols. SourceBytes belongs to the original track.
 type LanguageFacts struct {
+	After              uint64
 	Embedded           RadixCaptureFacts
 	Scoped             [2]uint64
 	Radix              RadixSeriesFacts
@@ -198,16 +222,32 @@ type LanguageFacts struct {
 
 func (f LanguageFacts) Has(b byte) bool { return f.Mask[b>>6]&(uint64(1)<<(b&63)) != 0 }
 
+// AfterTerm activates a bounded successor machine on a shared lexical
+// output. Limit is the end of the observed spelling prefix (zero is EOF).
+// A later occurrence restarts that successor unless First is set.
+// Completed outputs survive both a failure and a later activation.
+type AfterTerm struct {
+	Trigger uint64
+	Form    *ASCIIClassifier
+	Limit   int
+	Offset  uint8
+	First   bool
+}
+
 type languageState struct {
-	records            recordWindow
-	capture            radixCaptureState
-	inScope            bool
-	series             radixSeriesState
-	facts              LanguageFacts
-	remain             uint64
-	word, span, prefix uint16
-	inSpan             bool
-	form               DFAState
+	values                   *spanValues
+	reject                   uint64
+	nextAfter                [8]uint16
+	activeAfter, openedAfter uint8
+	records                  recordWindow
+	capture                  radixCaptureState
+	inScope                  bool
+	series                   radixSeriesState
+	facts                    LanguageFacts
+	remain                   uint64
+	word, span, prefix       uint16
+	inSpan                   bool
+	form                     DFAState
 }
 type languageFork struct {
 	languageState
@@ -217,6 +257,7 @@ type languageFork struct {
 	links    uint16
 }
 type languageCursor struct {
+	spans  [16]*spanValues
 	bank   [16]*radixRecordScan
 	plan   *LanguagePlan
 	cells  []languageFork
@@ -232,7 +273,7 @@ func (r *languageCursor) reset(p *LanguagePlan) {
 		cells = cells[:len(p.nodes)]
 		clear(cells)
 	}
-	*r = languageCursor{bank: r.bank, plan: p, cells: cells, active: 1}
+	*r = languageCursor{spans: r.spans, bank: r.bank, plan: p, cells: cells, active: 1}
 }
 func (r *languageCursor) push(b byte) {
 	if r != nil && !r.closed {
@@ -255,6 +296,13 @@ func (r *languageCursor) emit(i int, b byte) {
 		dst.languageState = z.languageState
 		if p.records != nil {
 			r.forkRecords(k, &dst.records)
+		}
+		if q := dst.values; q != nil {
+			dst.values = nil
+			if p.span.Values.Views&(1<<k) != 0 {
+				dst.values = r.spanLane(k)
+				*dst.values = *q
+			}
 		}
 		// Reparent any already divergent children now below this fork.
 		dst.links = z.links & p.nodes[k].subtree
@@ -308,6 +356,9 @@ func (r *languageCursor) emit(i int, b byte) {
 		z.word = next
 		f.Terms[0] |= a
 		f.Terms[1] |= c
+		if z.activeAfter != 0 || p.triggers&a != 0 {
+			z.observeAfter(p, a, b)
+		}
 		if sc := p.scope; sc != nil {
 			if z.inScope {
 				if sc.End[b>>6]&(1<<(b&63)) != 0 {
@@ -321,7 +372,10 @@ func (r *languageCursor) emit(i int, b byte) {
 				z.inScope = true
 			}
 		}
-		if p.span.After != 0 && (z.inSpan || a&p.span.After != 0) {
+		if v := p.span.Values; v != nil && v.Views&(1<<i) != 0 {
+			r.spanSymbol(i, z, b, a)
+		}
+		if p.span.Whole != nil && (z.inSpan || a&p.span.After != 0) {
 			z.observeSpan(&p.span, a, b)
 		}
 	}
@@ -431,6 +485,14 @@ func (r *languageCursor) finish() {
 			r.transform(i, 0, true)
 		}
 	}
+	if p := r.plan.span.Values; p != nil {
+		for active := p.Views & r.active; active != 0; active &= active - 1 {
+			z := &r.cells[bits.TrailingZeros16(active)]
+			if q := z.values; q != nil && q.count > 0 {
+				q.finish(&q.rows[q.count-1], z.facts.Bytes)
+			}
+		}
+	}
 	if p := r.plan.records; p != nil {
 		for active := p.Views & r.active; active != 0; active &= active - 1 {
 			if q := r.cells[bits.TrailingZeros16(active)].records.scan; q != nil {
@@ -476,9 +538,10 @@ func (a FlowActions) Language(t TrackKind, i int) (LanguageFacts, bool) {
 // before a replacement activation or at EOF. The opener and the stop are
 // excluded. Only the selected language outcomes survive past each span.
 type LanguageSpan struct {
-	After uint64
-	Stops [4]uint64
-	Whole *ASCIIClassifier
+	Values *SpanValues
+	After  uint64
+	Stops  [4]uint64
+	Whole  *ASCIIClassifier
 	// A nonzero byte maps high input symbols to a declared ASCII class.
 	HighAs byte
 }
@@ -530,3 +593,31 @@ type LanguageHead struct {
 // condition. Consumers requiring the entire word inside the scope must
 // separately validate its start.
 type LanguageScope struct{ Begin, End [4]uint64 }
+
+func (z *languageState) observeAfter(p *LanguagePlan, hit uint64, b byte) {
+	f := &z.facts
+	for j, x := range p.after {
+		bit := uint8(1) << j
+		if x.Limit != 0 && f.Bytes > x.Limit {
+			z.activeAfter &^= bit
+			continue
+		}
+		if z.activeAfter&bit != 0 {
+			var next uint16
+			if b < 128 {
+				next = x.Form.next[z.nextAfter[j]][b]
+			}
+			z.nextAfter[j] = next
+			if next == 0 {
+				z.activeAfter &^= bit
+			} else {
+				f.After |= x.Form.output[next] << x.Offset
+			}
+		}
+		if x.Trigger&hit != 0 && (!x.First || z.openedAfter&bit == 0) {
+			z.openedAfter |= bit
+			z.activeAfter |= bit
+			z.nextAfter[j] = 1
+		}
+	}
+}
