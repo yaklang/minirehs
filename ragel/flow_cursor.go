@@ -107,6 +107,7 @@ func (f *flowRuntime) release() {
 		f.field.selection.reset(nil)
 	}
 	f.field.grams.reset(nil)
+	f.field.stride = GramStrideReader{keys: f.field.stride.keys[:0]}
 	clear(f.storage[:f.high])
 	f.high, f.maxName, f.candidates = 0, 0, 0
 	f.names.Reset(nil)
@@ -137,7 +138,19 @@ func (f *flowRuntime) open(s *GrammarStream, role Role, pos int) {
 		id.Property = f.outer
 	}
 	x := &f.field
-	x.open(s, &f.plan.fields[f.port.Part], id)
+	route := &f.plan.fields[f.port.Part]
+	x.open(s, route, id)
+	if stride := route.stride; stride != nil {
+		n := stride.Capacity()
+		keys := x.stride.keys
+		if cap(keys) < n {
+			keys = make([]uint16, n)
+		}
+		x.stride = stride.Start(f.expectedWidth, keys[:n])
+		if f.expectedWidth == 0 {
+			x.stride.status = Invalid
+		}
+	}
 	if f.expectedWidth > 0 {
 		x.grams.expect(f.expectedWidth)
 		if x.selection != nil {
@@ -229,6 +242,13 @@ func (f *flowRuntime) commit(link bool, b byte, pos int, gap bool) GrammarStatus
 		}
 		dst = nil
 		status |= Overflow
+	}
+	if v := &x.stride; v.p != nil {
+		if x.id.Discontinuous || v.consumed != v.size || v.consumed != x.stream.field.Raw.Bytes || gap || link {
+			v.status |= Invalid
+		}
+		v.done = true
+		status |= v.status
 	}
 	if x.grams.plan != nil {
 		if x.id.Discontinuous || x.grams.n != x.stream.field.Raw.Bytes {

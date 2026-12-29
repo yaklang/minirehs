@@ -118,3 +118,73 @@ func TestGramStrideClosed(t *testing.T) {
 		t.Fatal("zero plan")
 	}
 }
+
+type orderedKeySink struct {
+	keys   []uint16
+	status GrammarStatus
+	n      int
+	ok     bool
+}
+
+func (s *orderedKeySink) CommitField(o FlowOutput) {
+	s.n, s.status, s.ok = o.OrderedKeys(s.keys)
+}
+func TestOrderedKeyFlow(t *testing.T) {
+	p, e := CompileGramStride(GramStrideSpec{Min: 3, Max: 5, PrefixStep: 2, PrefixBytes: 8, TailStarts: 5, BucketBits: 11, Salts: [2]uint64{113, 919}, FoldASCII: true})
+	if e != nil {
+		t.Fatal(e)
+	}
+	spec := FlowSchema{Bindings: []FlowBinding{{Part: FlowContent, Role: 1, GramStride: p}}}
+	if _, e := fixtureFlow(spec); e == nil {
+		t.Fatal("accepted an unspecified final width")
+	}
+	spec.MaxFields = 1
+	f, e := fixtureFlow(spec)
+	if e != nil {
+		t.Fatal(e)
+	}
+	raw := bytes.Repeat([]byte("A%2b+\xffbcZ"), 13)
+	keys, ref := make([]uint16, p.Capacity()), make([]uint16, p.Capacity())
+	var r FlowCursor
+	var s orderedKeySink
+	run := func(width, cut int, dst []uint16) {
+		s = orderedKeySink{keys: dst}
+		if e := r.Reset(f, entryPlain, 0, &s); e != nil {
+			t.Fatal(e)
+		}
+		if width > 0 {
+			if e := r.ExpectSingleField(width); e != nil {
+				t.Fatal(e)
+			}
+		}
+		if _, e := r.Feed(raw[:cut], false); e != nil {
+			t.Fatal(e)
+		}
+		if _, e := r.Feed(raw[cut:], true); e != nil {
+			t.Fatal(e)
+		}
+	}
+	for _, n := range []int{0, 2, 6, len(raw) - 1, len(raw) + 1} {
+		run(n, 3, keys)
+		if s.n != 0 || s.ok && s.status&Invalid == 0 || r.Status()&Invalid == 0 {
+			t.Fatalf("bad extent %d published %d status %v flow %+v", n, s.n, s.status, r.Stats())
+		}
+	}
+	run(len(raw), 0, keys[:1])
+	if !s.ok || s.n != 0 || s.status != Overflow {
+		t.Fatalf("short output: %+v", s)
+	}
+	n, status := p.Project(raw, ref)
+	if status != 0 {
+		t.Fatal(status)
+	}
+	for i := 0; i <= len(raw); i++ {
+		run(len(raw), i, keys)
+		if !s.ok || s.status != 0 || s.n != n || !slices.Equal(keys[:s.n], ref[:n]) {
+			t.Fatalf("split %d status=%d n=%d want=%d", i, s.status, s.n, n)
+		}
+	}
+	if n := testing.AllocsPerRun(50, func() { run(len(raw), 11, keys) }); n != 0 {
+		t.Errorf("warm %.2f allocs", n)
+	}
+}

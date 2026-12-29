@@ -307,3 +307,23 @@ func (p *GramStridePlan) finishShort(data []byte, dst []uint16, n int, w uint64)
 	}
 	return n + 2
 }
+
+// OrderedKeys copies a committed product, never an input view. No partial
+// prefix is exposed on failure. A missing subscription is distinguishable
+// from a valid empty sequence or a destination that is too small.
+func (o FlowOutput) OrderedKeys(dst []uint16) (int, GrammarStatus, bool) {
+	if o.field == nil || o.field.stride.p == nil {
+		return 0, 0, false
+	}
+	q := &o.field.stride
+	if q.status != 0 {
+		return 0, q.status, true
+	}
+	if !q.done {
+		return 0, Pending, true
+	}
+	if len(dst) < q.written {
+		return 0, Overflow, true
+	}
+	return copy(dst, q.keys[:q.written]), 0, true
+}

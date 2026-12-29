@@ -357,6 +357,9 @@ func (s *GrammarStream) acceptRaw(b byte) bool {
 				v.actions.put(b)
 			}
 		}
+		if v.stride.p != nil {
+			v.stride.accept(b)
+		}
 		if v.grams.plan != nil {
 			v.grams.push(b)
 		}

@@ -1,6 +1,7 @@
 package ragel
 
 type flowField struct {
+	stride        GramStrideReader
 	selection     *actionSelection
 	actions       flowActionReader
 	grams         gramReader

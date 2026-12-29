@@ -19,6 +19,9 @@ type FlowBinding struct {
 	Actions *FlowActionPlan
 	// GramSample uses source symbols plus shared decoder events.
 	GramSample *GramSamplePlan
+	// GramStride is a signed sequence over the submitted source. It
+	// requires a single, contiguous field with an announced final extent.
+	GramStride *GramStridePlan
 	// Phrase is run by the field cursor on each distinct spelling.
 	// Scalar-only projection helpers do not request this grammar.
 	Phrase    *PhrasePlan
@@ -43,6 +46,7 @@ type FlowSchema struct {
 type flowRoute struct {
 	actions      *FlowActionPlan
 	grams        *GramSamplePlan
+	stride       *GramStridePlan
 	phrase       *PhrasePlan
 	rollup       *RollupPlan
 	distribution *DistributionPlan
@@ -85,8 +89,11 @@ func CompileFlow(spec FlowSchema) (*FlowPlan, error) {
 		if b.Actions != nil && b.Actions.prog == nil {
 			return nil, errors.New("ragel: uncompiled field actions")
 		}
+		if b.GramStride != nil && (p.maxFields != 1 || b.GramStride.Capacity() < 1) {
+			return nil, errors.New("ragel: ordered grams need a compiled single-field plan")
+		}
 		seen[b.Part] = true
-		p.fields[b.Part] = flowRoute{actions: b.Actions, grams: b.GramSample, phrase: b.Phrase, role: b.Role, forms: b.Forms, word: b.WholeWord, exact: b.Exact, rollup: b.Rollup, distribution: b.Distribution}
+		p.fields[b.Part] = flowRoute{actions: b.Actions, grams: b.GramSample, stride: b.GramStride, phrase: b.Phrase, role: b.Role, forms: b.Forms, word: b.WholeWord, exact: b.Exact, rollup: b.Rollup, distribution: b.Distribution}
 	}
 	if err := p.bindSources(spec.Sources, seen); err != nil {
 		return nil, err
