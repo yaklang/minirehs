@@ -49,23 +49,24 @@ type FormOrder struct {
 	FirstThrough int
 }
 type LanguagePlan struct {
-	counted  *LengthWord
-	orders   []FormOrder
-	openers  uint64
-	ends     uint64
-	octets   *octetSeriesPlan
-	after    []AfterTerm
-	triggers uint64
-	records  *radixRecordPlan
-	scope    *LanguageScope
-	terms    *LiteralMask
-	radix    *radixSeriesPlan
-	span     LanguageSpan
-	prefix   *LanguageHead
-	forms    []*asciiSubset
-	anchor   *ASCIIClassifier
-	nodes    []languageNode
-	heads    [2][256]uint64
+	counted   *LengthWord
+	orders    []FormOrder
+	openers   uint64
+	ends      uint64
+	octets    *octetSeriesPlan
+	after     []AfterTerm
+	triggers  uint64
+	openAfter [64]uint16
+	records   *radixRecordPlan
+	scope     *LanguageScope
+	terms     *LiteralMask
+	radix     *radixSeriesPlan
+	span      LanguageSpan
+	prefix    *LanguageHead
+	forms     []*asciiSubset
+	anchor    *ASCIIClassifier
+	nodes     []languageNode
+	heads     [2][256]uint64
 }
 type languageNode struct {
 	LanguageView
@@ -89,7 +90,7 @@ func CompileLanguages(s LanguageSpec) (*LanguagePlan, error) {
 	if p.counted, err = compileLengthWord(s.Counted, s.Terms); err != nil {
 		return nil, err
 	}
-	if len(s.After) > 8 || len(s.After) != 0 && s.Terms == nil {
+	if len(s.After) > 16 || len(s.After) != 0 && s.Terms == nil {
 		return nil, errors.New("ragel: invalid number of continuations")
 	}
 	for _, x := range s.After {
@@ -100,6 +101,9 @@ func CompileLanguages(s LanguageSpec) (*LanguagePlan, error) {
 			if out>>(64-x.Offset) != 0 {
 				return nil, errors.New("ragel: continuation output truncated")
 			}
+		}
+		for m := x.Trigger; m != 0; m &= m - 1 {
+			p.openAfter[bits.TrailingZeros64(m)] |= 1 << len(p.after)
 		}
 		p.after = append(p.after, x)
 		p.triggers |= x.Trigger
@@ -311,6 +315,9 @@ func (f LanguageFacts) Has(b byte) bool { return f.Mask[b>>6]&(uint64(1)<<(b&63)
 // A later occurrence restarts that successor unless First is set.
 // Completed outputs survive both a failure and a later activation.
 type AfterTerm struct {
+	// NonOverlapping keeps an active occurrence until its transition
+	// fails. An inner spelling of the trigger cannot erase its prefix.
+	NonOverlapping bool
 	// RequireAny binds an additional term to this activation. A term
 	// outside the continuation, or in a previous one, cannot qualify it.
 	RequireAny uint64
@@ -332,12 +339,12 @@ type AfterTerm struct {
 
 type languageState struct {
 	counted                  lengthWordState
-	qualifiedAfter           uint8
+	qualifiedAfter           uint16
 	octet                    octetPrefix
 	values                   *spanValues
 	reject                   uint64
-	nextAfter                [8]uint16
-	activeAfter, openedAfter uint8
+	nextAfter                [16]uint16
+	activeAfter, openedAfter uint16
 	records                  recordWindow
 	capture                  radixCaptureState
 	inScope                  bool
@@ -749,8 +756,17 @@ type LanguageScope struct{ Begin, End [4]uint64 }
 
 func (z *languageState) observeAfter(p *LanguagePlan, hit uint64, b byte) {
 	f := &z.facts
-	for j, x := range p.after {
-		bit := uint8(1) << j
+	// Dispatch the union of currently live and newly triggered nodes.
+	// Expressions sharing a trigger retain declaration order and receive
+	// each symbol once, including a hit on the last active transition.
+	lanes := z.activeAfter
+	for m := hit & p.triggers; m != 0; m &= m - 1 {
+		lanes |= p.openAfter[bits.TrailingZeros64(m)]
+	}
+	for ; lanes != 0; lanes &= lanes - 1 {
+		j := bits.TrailingZeros16(lanes)
+		x := &p.after[j]
+		bit := uint16(1) << j
 		if x.Limit != 0 && f.Bytes > x.Limit {
 			z.activeAfter &^= bit
 			continue
@@ -781,7 +797,7 @@ func (z *languageState) observeAfter(p *LanguagePlan, hit uint64, b byte) {
 				}
 			}
 		}
-		if x.Trigger&hit != 0 && (!x.First || z.openedAfter&bit == 0) {
+		if x.Trigger&hit != 0 && (!x.NonOverlapping || z.activeAfter&bit == 0) && (!x.First || z.openedAfter&bit == 0) {
 			z.qualifiedAfter &^= bit
 			z.openedAfter |= bit
 			z.activeAfter |= bit
