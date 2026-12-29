@@ -108,6 +108,7 @@ func (p viewTermPlan) augment(a []acItem) []acItem {
 // The prefix is not matched again. When legacy view consumers also need
 // exact spelling, one contiguous buffer represents this derived view.
 type viewTermLane struct {
+	reference           *referenceLane
 	found               uint64
 	ac, prefix, emitted int
 	active, sealed      bool
@@ -162,6 +163,9 @@ func (s *viewTermLane) byte(a *acDFA, b byte) {
 	if cap(s.data) != 0 {
 		s.data = append(s.data, b)
 	}
+	if s.reference != nil && !s.reference.closed {
+		s.reference.push(b)
+	}
 	s.emitted++
 }
 
@@ -199,6 +203,23 @@ func (s *viewTermLane) folded() [4]uint64 {
 	return mask
 }
 
+func (p *viewTermPlan) samePercent(q *PercentPlan, sc *Scratch) bool {
+	if p.percent == q {
+		return q != nil
+	}
+	if q == nil || p.percent == nil {
+		return false
+	}
+	opts := q.options
+	if opts.PlusAsSpace != p.percent.options.PlusAsSpace {
+		if !sc.statsDirtyMorph || sc.Stats.RawByteMask[0]&(1<<'+') != 0 {
+			return false
+		}
+		opts.PlusAsSpace = p.percent.options.PlusAsSpace
+	}
+	return opts == p.percent.options
+}
+
 // materialized reports a subscribed, divergent view only. A nil lane
 // leaves the identity view or an unrelated subscriber to the caller.
 func (p *viewTermPlan) materialized(sc *Scratch, v ViewSpec, n int) (lane *viewTermLane, tags uint16, ok bool) {
@@ -215,7 +236,7 @@ func (p *viewTermPlan) materialized(sc *Scratch, v ViewSpec, n int) (lane *viewT
 		return &s.viewTermLane, tags, s.sealed && !s.esc.bad && (!v.JSONStrict || tags&ViewJSONTagInvalidUnit == 0)
 	case ViewPercent:
 		s := &sc.percentTerms
-		if p.pctLimit < n || !s.active || v.Percent == nil || p.percent == nil || p.percent.options != v.Percent.options {
+		if p.pctLimit < n || !s.active || !p.samePercent(v.Percent, sc) {
 			return
 		}
 		return &s.viewTermLane, 0, s.sealed && !s.invalid && s.next == 0 && (!v.Percent.options.RequireUTF8 || s.utf8 == 0)
@@ -245,6 +266,9 @@ func (s *jsonMaskState) seal(a *acDFA) {
 		s.byte(a, b)
 	}
 	s.sealed = true
+	if s.reference != nil {
+		s.reference.finish()
+	}
 }
 
 // Terms reads a subscribed mask in constant space. A different
@@ -278,7 +302,7 @@ func (v ViewSpec) Terms(o RegionOutput, m *LiteralMask) ([2]uint64, bool) {
 			return no, false
 		}
 	case ViewPercent:
-		if n > p.pctLimit || v.Percent == nil || p.percent == nil || v.Percent.options != p.percent.options {
+		if n > p.pctLimit || !p.samePercent(v.Percent, sc) {
 			return no, false
 		}
 	default:

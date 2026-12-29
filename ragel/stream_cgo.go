@@ -2336,7 +2336,7 @@ func (p *Program) runC99RawFast(data []byte, i int, opts *StreamOptions, sc *Scr
 	sc.cgo.raw.can_fuse_dec = 0
 	sc.cgo.raw.dec_fused = 0
 	preProdMask := p.marshalC99RawIn(sc, i, opts, lv, false)
-	if opts.EnableInlineDecode && !opts.CollectDecodedLayout && len(sc.normBuf) > 0 {
+	if (sc.references == nil || sc.references.decoded.closed) && opts.EnableInlineDecode && !opts.CollectDecodedLayout && len(sc.normBuf) > 0 {
 		if !lv.decTrackReady {
 			p.prepareFusedDecC99(sc, lv.initCtx, opts, true)
 		} else if tr := sc.decTrack.trackRuntime; tr != nil &&

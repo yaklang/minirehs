@@ -1266,7 +1266,14 @@ func (o RegionRescanViews) EvalReferenceView(v ViewSpec, ref *ReferencePlan, opt
 		}
 	}
 	hasMask := !o.lane.Stats.FastScalarCertified && (mask[0]|mask[1]|mask[2]|mask[3]) != 0
-	f := memo.read(ref, data)
+	// A bound grammar has already consumed the selected spelling. Keep
+	// this compatibility evaluator for independent, unbound grammars.
+	point, subscribed := ref.ViewProjection(RegionOutput{delivery: o.delivery, lane: o.lane, width: o.width}, v)
+	f := point.Facts
+	if !subscribed {
+		f = memo.read(ref, data)
+	}
+
 	var startsHTTP, startsHTTPS bool
 	if data[0]|0x20 == 'h' {
 		startsHTTP = hasPrefixFoldASCII(data, "http://")
@@ -1305,7 +1312,11 @@ func (o RegionRescanViews) EvalReferenceView(v ViewSpec, ref *ReferencePlan, opt
 			auth = auth[1:]
 		}
 		out.HostHash, out.DomainHash = fnv1aHostDomainHashes(auth)
-		out.HostIP = classifyIPAuthorityBytes(auth)
+		if subscribed && !f.LeadingDot && f.Status&Overflow == 0 {
+			out.HostIP = point.HostIP
+		} else {
+			out.HostIP = classifyIPAuthorityBytes(auth)
+		}
 		out.HasBracketHost = len(auth) > 2 && auth[0] == '['
 		out.HasExplicitPort = f.Host.Colon >= 0 || out.HostIP.HasPort
 		hostOnly := auth

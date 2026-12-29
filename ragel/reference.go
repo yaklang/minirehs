@@ -155,6 +155,7 @@ const (
 // ReferenceReader stores at most six lookahead bytes, one label and the
 // fixed authority delimiter set. It never retains slices from a Feed.
 type ReferenceReader struct {
+	capture               *[512]byte
 	component             componentCursor
 	plan                  *ReferencePlan
 	f                     ReferenceFacts
@@ -548,6 +549,9 @@ func (s *ReferenceReader) emit(c byte, i int) {
 			if at >= s.plan.maxAuth {
 				f.Status |= Overflow
 				return
+			}
+			if s.capture != nil {
+				s.capture[at] = c
 			}
 			if c == '@' {
 				f.ats[at>>6] |= 1 << uint(at&63)

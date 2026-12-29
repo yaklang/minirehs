@@ -15,6 +15,7 @@ type scratchFixed struct {
 // Scratch holds reusable, zero-allocation per-goroutine buffers and scan results
 // for executing a compiled *Program.
 type Scratch struct {
+	references       *trackReferences
 	escaped          jsonMaskState
 	percentTerms     percentMaskState
 	decodedLanguages *languageCursor
@@ -145,6 +146,9 @@ func (p *Program) newScratch(regionLane bool) (*Scratch, error) {
 		sc.initMatchHistory(nc, ns)
 	}
 	sc.rawTrack.init(nc, ns, p, p.newSubStates(regionLane))
+	if regionLane && p.reference != nil {
+		sc.references = new(trackReferences)
+	}
 	if regionLane && len(p.viewTerms.bindings) != 0 {
 		d := make([]byte, p.viewTerms.jsonLimit+p.viewTerms.pctLimit)
 		sc.escaped.data = d[:0:p.viewTerms.jsonLimit]

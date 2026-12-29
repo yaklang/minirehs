@@ -4120,6 +4120,7 @@ func (b *Builder) compileStreaming(opts ...minirehs.Option) (*Program, error) {
 		factWord:           b.factWord,
 		factIndex:          b.factIndex,
 		observedMasks:      append([]literalBinding(nil), b.observedMasks...),
+		reference:          b.reference,
 		viewTerms:          b.viewTerms.freeze(),
 		following:          append([]followingBinding(nil), b.following...),
 		contexts:           append([]contextBinding(nil), b.contexts...),
