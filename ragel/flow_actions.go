@@ -139,6 +139,7 @@ func CompileFlowActions(p *Program, s FlowActionSpec) (*FlowActionPlan, error) {
 }
 
 type flowActionReader struct {
+	stride           *GramStrideReader
 	directory        *rangeDirectory
 	borrowed         bool
 	origin           int

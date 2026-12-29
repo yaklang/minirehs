@@ -42,6 +42,9 @@ func (a *flowActionReader) commitRange(parent *flowActionReader, plan *FlowActio
 // The language and boundary observers use the symbol already held by the
 // action loop. Standalone observers never activate on this closed route.
 func (a *flowActionReader) observeBound(b byte) {
+	if a.stride != nil {
+		a.stride.accept(b)
+	}
 	p := a.plan
 	if p.languages != nil {
 		a.lang[TrackRaw].push(b)
