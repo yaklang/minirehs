@@ -982,6 +982,12 @@ ragel_c_prog *ragel_c_prog_alloc(void);
 void ragel_c_prog_free(ragel_c_prog *p);
 
 int ragel_c_prog_set_ac16(ragel_c_prog *p, uint16_t stride, const uint8_t *alpha_map, const uint16_t *trans, uint32_t trans_len);
+static inline uint16_t ragel_ac16_at(const ragel_c_prog *p, uint32_t state, unsigned sym) {
+    if (__builtin_expect(sym < p->ac_ascii_stride, 1)) {
+        return p->ac_trans16[(size_t)state * p->ac_ascii_stride + sym];
+    }
+    return p->ac_trans_hi16[(size_t)state * p->ac_hi_stride + (sym - p->ac_ascii_stride)];
+}
 int ragel_c_prog_set_ac32(ragel_c_prog *p, uint16_t stride, const uint8_t *alpha_map, const uint32_t *trans, uint32_t trans_len);
 int ragel_c_prog_set_ac_outputs(
     ragel_c_prog *p,

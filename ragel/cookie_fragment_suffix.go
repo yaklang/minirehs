@@ -120,6 +120,7 @@ func (g *CookieGrammar) compileCookieSuffixes(specs []CookieFragmentSuffix, comp
 		h.prefixFacts |= p.Prefixes << shift
 	}
 	c.compact = &h
+	c.rebuildNative()
 	return &c, nil
 }
 

@@ -26,7 +26,7 @@ static response_run response_advance(const ragel_c_prog *p, uint16_t state,
         return r;
     while (r.next < n) {
         uint8_t b = data[r.next];
-        uint16_t v = p->ac_trans16[r.state * (uint32_t)p->ac_stride + p->ac_alpha_map[b]];
+        uint16_t v = ragel_ac16_at(p, r.state, p->ac_alpha_map[b]);
         if (observe[b] | line[b])
             r.events[r.count++] = ((uint32_t)r.next << 16) | ((uint32_t)r.last << 8) | b;
         ++r.next;

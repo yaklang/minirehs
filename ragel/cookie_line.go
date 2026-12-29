@@ -18,6 +18,7 @@ func (b *CookieBatch) startLine(raw []byte) bool {
 		return false
 	}
 	b.cursor = CookieCursor{p: g.fields, data: raw, wire: cookieWire{active: true, start: -1}}
+	b.resetNative()
 	return true
 }
 
@@ -77,6 +78,7 @@ func (h *HTTPHead) CloseCookie(data []byte, out *HeaderLine, cookies *CookieBatc
 		out.ValueStart, out.ValueEnd = value+w.start, value+w.end
 	}
 	*cur = CookieCursor{}
+	cookies.resetNative()
 	h.commitHeader(data, line, rest, out, &zeroHTTPControl)
 	return
 }

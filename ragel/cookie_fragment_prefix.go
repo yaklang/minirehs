@@ -42,6 +42,7 @@ func (g *CookieGrammar) WithFragmentPrefixFilter(spec CookiePrefixFilter) (*Cook
 	c, h := *g, *g.compact
 	h.exclude = p
 	c.compact = &h
+	c.rebuildNative()
 	return &c, nil
 }
 

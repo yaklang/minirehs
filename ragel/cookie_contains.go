@@ -77,6 +77,7 @@ func (g *CookieGrammar) WithValueContains(bit uint64, words ...string) (*CookieG
 	field := *g.fields
 	field.contains = p
 	out.fields = &field
+	out.rebuildNative()
 	return &out, nil
 }
 

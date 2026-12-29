@@ -13,6 +13,7 @@ func (g *CookieGrammar) WithValueDictionary(words *ExactWords) (*CookieGrammar, 
 	}
 	q := *g
 	q.values = words
+	q.rebuildNative()
 	return &q, nil
 }
 

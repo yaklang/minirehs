@@ -13,6 +13,7 @@ func (g *CookieGrammar) WithFragmentPhrases(plan *PhrasePlan) (*CookieGrammar, e
 	c, h := *g, *g.compact
 	h.phrase = plan
 	c.compact = &h
+	c.rebuildNative()
 	return &c, nil
 }
 

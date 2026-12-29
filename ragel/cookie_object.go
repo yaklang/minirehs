@@ -28,6 +28,7 @@ func (g *CookieGrammar) WithObjectForms(extra *ASCIIClassifier) (*CookieGrammar,
 	}
 	out := *g
 	out.object = d
+	out.rebuildNative()
 	return &out, nil
 }
 

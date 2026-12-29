@@ -28,6 +28,7 @@ func (g *CookieGrammar) WithValueWindows(p *FieldWindows) (*CookieGrammar, error
 	}
 
 	out.fields = &fields
+	out.rebuildNative()
 	return &out, nil
 }
 

@@ -67,6 +67,7 @@ func (g *CookieGrammar) WithFragmentPrefixLimit(s CookiePrefixLimit) (*CookieGra
 	}
 	h.span = w
 	c.compact = &h
+	c.rebuildNative()
 	return &c, nil
 }
 

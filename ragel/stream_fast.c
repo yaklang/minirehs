@@ -290,13 +290,6 @@ static int ragel_ac_valid_shape(uint16_t stride, const uint8_t *alpha_map, uint3
     return 1;
 }
 
-static inline RAGEL_FORCEINLINE uint16_t ragel_ac16_at(const ragel_c_prog *restrict p, uint32_t state, unsigned sym) {
-    if (RAGEL_LIKELY(sym < p->ac_ascii_stride)) {
-        return p->ac_trans16[(size_t)state * p->ac_ascii_stride + sym];
-    }
-    return p->ac_trans_hi16[(size_t)state * p->ac_hi_stride + (sym - p->ac_ascii_stride)];
-}
-
 int ragel_c_prog_set_ac16(ragel_c_prog *p, uint16_t stride, const uint8_t *alpha_map, const uint16_t *trans, uint32_t trans_len) {
     if (!p || !trans || !ragel_ac_valid_shape(stride, alpha_map, trans_len)) return -1;
 #if RAGEL_RAW_WIDTH

@@ -26,6 +26,7 @@ type CookieGrammar struct {
 	fragment   *GrammarPlan
 	extra      *ASCIIClassifier
 	extraLimit int
+	native     *cookieNative
 }
 
 // CompileCookieSchema snapshots the declarations. A fragment becomes
@@ -60,6 +61,7 @@ func compileCookieSchema(spec CookieSchema, names *TextPlan, projection cookieFr
 			return nil, errors.New("ragel: Cookie head exceeds projection budget")
 		}
 	}
+	g.rebuildNative()
 	return g, nil
 }
 
@@ -166,6 +168,7 @@ func (g *CookieGrammar) Reader(names *CookieNameStore) CookieReader {
 type CookieBatch struct {
 	cursor  CookieCursor
 	grammar *CookieGrammar
+	native  cookieBatchNative
 }
 
 func (g *CookieGrammar) Read(raw []byte) CookieBatch {
@@ -178,7 +181,15 @@ func (c *CookieBatch) Next(out *CookieEvent, names *CookieNames, extra bool) boo
 	g := c.grammar
 	extra = extra && g.extra != nil
 	if g.fragment != nil && g.compact == nil || extra && (g.fields.forms != nil || g.fields.objects != nil) {
+		c.resetNative()
 		return c.general(out, names, extra)
+	}
+	if !extra {
+		if ok, handled := c.nextNative(out, names); handled {
+			return ok
+		}
+	} else {
+		c.resetNative()
 	}
 	*out = CookieEvent{}
 	return c.cursor.next(&out.CookiePair, names, g, out, extra)
