@@ -9,6 +9,7 @@ import (
 // View zero is the submitted track. Later views refer to the zero-based
 // ordinal of a previous view, so a cycle cannot be expressed.
 type LanguageSpec struct {
+	Inline *InlineOperands
 	// WordStart restricts the selected forms to BOF or a position
 	// preceded by a byte outside the ASCII identifier alphabet.
 	WordStart uint64
@@ -53,6 +54,7 @@ type FormOrder struct {
 	FirstThrough int
 }
 type LanguagePlan struct {
+	inline     *InlineOperands
 	counted    *LengthWord
 	orders     []FormOrder
 	openers    uint64
@@ -93,6 +95,9 @@ func CompileLanguages(s LanguageSpec) (*LanguagePlan, error) {
 		return nil, err
 	}
 	p.octets = octets
+	if p.inline, err = compileInlineOperands(s.Inline, s.Views); err != nil {
+		return nil, err
+	}
 	if p.counted, err = compileLengthWord(s.Counted, s.Terms); err != nil {
 		return nil, err
 	}
@@ -303,6 +308,7 @@ func CompileLanguages(s LanguageSpec) (*LanguagePlan, error) {
 // LanguageFacts contains only declared classes. Bytes is the number of
 // committed output symbols. SourceBytes belongs to the original track.
 type LanguageFacts struct {
+	Inline InlineFacts
 	// EscapeLeads records only escape codes consumed on the incoming
 	// edge of this view. A literal escaped escape is its own code.
 	EscapeLeads [4]uint64
@@ -362,6 +368,7 @@ type AfterTerm struct {
 }
 
 type languageState struct {
+	instructions             operandPrefix
 	counted                  lengthWordState
 	qualifiedAfter           uint16
 	octet                    octetPrefix
@@ -390,13 +397,14 @@ type languageFork struct {
 	links    uint16
 }
 type languageCursor struct {
-	octets [16]*octetBody
-	spans  [16]*spanValues
-	bank   [48]*radixRecordScan
-	plan   *LanguagePlan
-	cells  []languageFork
-	active uint16
-	closed bool
+	operandBank [16]*operandScan
+	octets      [16]*octetBody
+	spans       [16]*spanValues
+	bank        [48]*radixRecordScan
+	plan        *LanguagePlan
+	cells       []languageFork
+	active      uint16
+	closed      bool
 }
 
 func (r *languageCursor) reset(p *LanguagePlan) {
@@ -407,7 +415,7 @@ func (r *languageCursor) reset(p *LanguagePlan) {
 		cells = cells[:len(p.nodes)]
 		clear(cells)
 	}
-	*r = languageCursor{octets: r.octets, spans: r.spans, bank: r.bank, plan: p, cells: cells, active: 1}
+	*r = languageCursor{operandBank: r.operandBank, octets: r.octets, spans: r.spans, bank: r.bank, plan: p, cells: cells, active: 1}
 }
 func (r *languageCursor) push(b byte) {
 	if r != nil && !r.closed {
@@ -496,6 +504,9 @@ func (r *languageCursor) emit(i int, b byte) {
 	}
 	f.Bytes++
 	f.Mask[b>>6] |= uint64(1) << (b & 63)
+	if q := p.inline; q != nil && q.Views&(1<<i) != 0 && (b >= 128 || z.instructions.run != nil || z.instructions.width != 0 || q.Start[b>>6]&(1<<(b&63)) != 0) {
+		r.observeInstruction(i, b, false)
+	}
 	if p.terms != nil {
 		next, a, c := p.terms.Step(z.word, b)
 		z.word = next
@@ -669,6 +680,11 @@ func (r *languageCursor) finish() {
 			r.transform(i, 0, true)
 		}
 	}
+	if p := r.plan.inline; p != nil {
+		for v := p.Views & r.active; v != 0; v &= v - 1 {
+			r.observeInstruction(bits.TrailingZeros16(v), 0, true)
+		}
+	}
 	if p := r.plan.span.Values; p != nil {
 		for active := p.Views & r.active; active != 0; active &= active - 1 {
 			z := &r.cells[bits.TrailingZeros16(active)]
@@ -718,6 +734,9 @@ func (r *languageCursor) facts(i int, width int) (LanguageFacts, bool) {
 	f.HexRun = z.octet.matched != nil
 	if z.inSpan {
 		f.Span.add(r.plan.span.Whole.output[z.span])
+	}
+	if r.plan.inline != nil && r.plan.inline.Views&(1<<subscribed) == 0 {
+		f.Inline = InlineFacts{}
 	}
 	f.SourceBytes = width
 	return f, true
@@ -870,6 +889,15 @@ func (z *languageState) observeAfter(p *LanguagePlan, hit uint64, b byte) {
 // shared between continuations. Neither cursor can mutate the other.
 func (r *languageCursor) bindFork(k int, dst *languageFork) {
 	p := r.plan
+	if p.inline != nil {
+		if p.inline.Views&(1<<k) == 0 {
+			dst.instructions = operandPrefix{}
+			dst.facts.Inline = InlineFacts{}
+		} else if parent := dst.instructions.run; parent != nil {
+			dst.instructions.run = r.operandSlot(k)
+			*dst.instructions.run = *parent
+		}
+	}
 	if p.records != nil {
 		r.forkRecords(k, &dst.records)
 	}
