@@ -32,7 +32,8 @@ type scopeViews struct {
 }
 type scopeLane struct {
 	plan     *scopeProgram
-	ac       *acDFA
+	scopes   []*scopeSymbols
+	idle     bool
 	width    int
 	done     bool
 	elements elementStream
@@ -47,7 +48,7 @@ func (p *scopeProgram) augment(a []acItem) []acItem {
 func newScopeViews(p *scopeProgram, ac *acDFA) *scopeViews {
 	set := new(scopeViews)
 	for _, x := range []*scopeLane{&set.raw, &set.norm, &set.escaped, &set.percent} {
-		x.ac = ac
+		x.scopes = ac.scopes
 		x.plan = p
 		if p.elements != nil {
 			x.elements.init(p.elements)
@@ -60,25 +61,33 @@ func (v *scopeViews) reset() {
 	v.norm.start()
 }
 func (x *scopeLane) start() {
-	x.width, x.done = 0, false
+	x.width, x.done, x.idle = 0, false, false
 	x.elements.reset()
 }
 func (x *scopeLane) fork(prev *scopeLane) {
-	x.width, x.done = prev.width, false
+	x.width, x.done, x.idle = 0, false, prev.idle
 	x.elements.fork(&prev.elements)
 }
-func (x *scopeLane) push(b byte, state int) {
-	i := x.width
-	x.width++
+
+// The existing cursor already owns the position. Do not maintain an
+// independent per-byte counter for dormant grammars. Before an opening
+// event, only the first non-blank byte and passive automaton outputs
+// matter. A completed cursor supplies the width even with no such output.
+func (x *scopeLane) needs(b byte, state int) bool {
+	return !x.idle || b == '<' || x.scopes != nil && x.scopes[state] != nil
+}
+func (x *scopeLane) push(b byte, state, i int) {
 	var m *scopeSymbols
-	if x.ac.scopes != nil {
-		m = x.ac.scopes[state]
+	if x.scopes != nil {
+		m = x.scopes[state]
 	}
 	if p := x.plan.elements; p != nil && i < p.spec.Limit {
 		x.elements.accept(p, b, i, m)
+		x.idle = x.elements.nonblank && !x.elements.seen
 	}
 }
-func (x *scopeLane) finish() {
+func (x *scopeLane) finish(n int) {
+	x.width = n
 	x.done = true
 	if p := x.plan.elements; p != nil && x.width <= p.spec.Limit {
 		x.elements.finish(p)

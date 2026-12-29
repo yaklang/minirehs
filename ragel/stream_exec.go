@@ -2894,8 +2894,8 @@ func (p *Program) stepTrackSlice(sc *Scratch, tr *trackRuntime, trackKind TrackK
 		if variants != nil {
 			variants.after(trackBuf[cur], tr.acState)
 		}
-		if scope != nil {
-			scope.push(trackBuf[cur], tr.acState)
+		if scope != nil && scope.needs(trackBuf[cur], tr.acState) {
+			scope.push(trackBuf[cur], tr.acState, cur)
 		}
 		if envelopes != nil && envelopes.active {
 			envelopes.push(trackBuf[cur], tr.acState)
@@ -3832,8 +3832,8 @@ func (p *Program) advanceRaw(data []byte, startI, n int, initCtx ContextFlag, op
 			if sc.variants != nil {
 				sc.variants.raw.after(b, sc.rawTrack.acState)
 			}
-			if sc.scopes != nil {
-				sc.scopes.raw.push(b, sc.rawTrack.acState)
+			if sc.scopes != nil && sc.scopes.raw.needs(b, sc.rawTrack.acState) {
+				sc.scopes.raw.push(b, sc.rawTrack.acState, i)
 			}
 			if sc.envelopes != nil && sc.envelopes.raw.active {
 				sc.envelopes.raw.push(b, sc.rawTrack.acState)
@@ -3937,12 +3937,12 @@ func (p *Program) sealRaw(data []byte, initCtx ContextFlag, opts *StreamOptions,
 	}
 	sc.percentTerms.sealed = sc.percentTerms.active
 	if u := sc.scopes; u != nil {
-		u.raw.finish()
+		u.raw.finish(n)
 		if sc.escaped.scope != nil {
-			u.escaped.finish()
+			u.escaped.finish(sc.escaped.prefix + sc.escaped.emitted)
 		}
 		if sc.percentTerms.scope != nil {
-			u.percent.finish()
+			u.percent.finish(sc.percentTerms.prefix + sc.percentTerms.emitted)
 		}
 	}
 	if col := sc.percentTerms.literal; col != nil {
@@ -4118,7 +4118,7 @@ func (p *Program) finishDecodedAndB64Stage(data []byte, initCtx ContextFlag, opt
 			sc.envelopes.decoded.finish()
 		}
 		if u := sc.scopes; u != nil {
-			u.norm.finish()
+			u.norm.finish(lv.decTrackCur)
 		}
 		p.finalizeTrackEOF(sc, sc.decTrack.trackRuntime, TrackDecoded, data, normView)
 		var normMaskPtr, rawMaskPtr *[4]uint64

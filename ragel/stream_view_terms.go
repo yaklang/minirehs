@@ -191,8 +191,8 @@ func (s *viewTermLane) publish(a *acDFA, b byte, plus bool, width int) {
 		s.follow.push(a, s.policy, s.termPoint, b, nil)
 	}
 	s.accept(a, b)
-	if s.scope != nil {
-		s.scope.push(b, s.ac)
+	if s.scope != nil && s.scope.needs(b, s.ac) {
+		s.scope.push(b, s.ac, s.prefix+s.emitted)
 	}
 	if s.envelope != nil {
 		s.envelope.push(b, s.ac)
