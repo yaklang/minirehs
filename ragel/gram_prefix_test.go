@@ -105,3 +105,22 @@ func TestGramSequenceBareComponentIsolation(t *testing.T) {
 		t.Fatal(count)
 	}
 }
+
+func TestOrderedKeySubstitution(t *testing.T) {
+	p, err := CompileGramStride(GramStrideSpec{Min: 3, Max: 5, PrefixStep: 1, TailStarts: 13, BucketBits: 14, Salts: [2]uint64{123, 323}, FoldASCII: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	subst := map[byte]byte{'z': 'A', 'A': '*', '*': 'z'}
+	q := p.WithSubstitutions(subst)
+	clear(subst)
+	raw := []byte("zA**zAbc**")
+	base := []byte("A*zzA*bczz")
+	var want, got, orig [78]uint16
+	n, a := p.Project(base, want[:])
+	count, b := q.Project(raw, got[:])
+	_, c := p.Project(raw, orig[:])
+	if a|b|c != 0 || n != count || !slices.Equal(want[:n], got[:count]) || orig == got {
+		t.Fatal("substitution composed in the wrong order or modified original")
+	}
+}

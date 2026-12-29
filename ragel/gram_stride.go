@@ -332,3 +332,17 @@ func (o FlowOutput) OrderedKeys(dst []uint16) (int, GrammarStatus, bool) {
 	}
 	return copy(dst, q.keys[:q.written]), 0, true
 }
+
+// WithSubstitutions specializes an ordered vocabulary for a one-to-one
+// input transform. Substitutions are simultaneous and precede normalization.
+// Changing the supplied map later cannot change either plan.
+func (p *GramStridePlan) WithSubstitutions(substitutions map[byte]byte) *GramStridePlan {
+	if p == nil || p.min == 0 {
+		return nil
+	}
+	q := *p
+	for from, to := range substitutions {
+		q.normalize[from] = p.normalize[to]
+	}
+	return &q
+}
