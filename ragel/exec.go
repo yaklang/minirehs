@@ -17,6 +17,7 @@ type scratchFixed struct {
 type Scratch struct {
 	references               *trackReferences
 	variantStorage, variants *variantViews
+	envelopes                *envelopeViews
 	escaped                  jsonMaskState
 	percentTerms             percentMaskState
 	followers                *percentFollowers
@@ -166,7 +167,10 @@ func (p *Program) newScratch(regionLane bool) (*Scratch, error) {
 	if regionLane && p.viewTerms.variants != nil {
 		sc.variantStorage = new(variantViews)
 	}
-	if regionLane && len(p.viewTerms.bindings) != 0 {
+	if def := p.viewTerms.envelope; regionLane && def != nil {
+		sc.envelopes = newEnvelopeViews(def, &p.machines[0].ac)
+	}
+	if regionLane && (len(p.viewTerms.bindings) != 0 || p.viewTerms.envelope != nil && p.viewTerms.envelope.escaped) {
 		d := make([]byte, p.viewTerms.jsonLimit+p.viewTerms.pctLimit)
 		if p.viewTerms.continuePlan != nil {
 			sc.followers = new(percentFollowers)

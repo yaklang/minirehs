@@ -26,6 +26,8 @@ func (f FieldOrigin) Owns(b []byte) bool {
 // DecodedControl is the union of C0 and DEL bits. A track can be active
 // even when it produced no output. Width is the committed raw extent.
 type RegionHealth struct {
+	// ContainerStatus reports exhausted active envelope budgets independently of positive evidence.
+	ContainerStatus                                       GrammarStatus
 	NormValid                                             bool
 	Width, URLBytes                                       int
 	DecodedControl                                        uint64

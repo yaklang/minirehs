@@ -132,6 +132,7 @@ type acDFA struct {
 	final     []uint64
 	viewBits  []uint64
 	variants  []*variantOutput
+	envelopes [][]uint16
 	alphaMap  [256]uint8
 	stride    int
 	numStates int
@@ -2206,6 +2207,9 @@ func (a *acDFA) compileACBoundary(items []acItem) {
 		if len(a.variants) != 0 {
 			a.variants = append(a.variants, a.variants[u])
 		}
+		if a.envelopes != nil {
+			a.envelopes = append(a.envelopes, a.envelopes[u])
+		}
 		a.outStart = append(a.outStart, a.outStart[u])
 		a.outEnd = append(a.outEnd, a.outEnd[u])
 		a.trans16 = append(a.trans16, a.trans16[u*width:(u+1)*width]...)
@@ -2263,6 +2267,7 @@ func (a *acDFA) compileACBoundary(items []acItem) {
 type acBuildNode struct {
 	final, viewBits uint64
 	variant         *variantOutput
+	envelopes       []uint16
 	first, sibling  int
 	class           byte
 	outs            []acOutEntry
@@ -2287,7 +2292,9 @@ func acBuildTrie(items []acItem, classes *[256]byte, estimate int) []acBuildNode
 			*link = u // Assign before append can move the slice.
 			nodes = append(nodes, acBuildNode{class: c, sibling: next})
 		}
-		if it.entry.viewOnly && it.entry.targetIdx >= 64 {
+		if it.entry.viewOnly && it.entry.targetIdx >= envelopeBase {
+			nodes[u].envelopes = append(nodes[u].envelopes, it.entry.targetIdx-envelopeBase)
+		} else if it.entry.viewOnly && it.entry.targetIdx >= 64 {
 			bit := int(it.entry.targetIdx - 64)
 			if nodes[u].variant == nil {
 				nodes[u].variant = new(variantOutput)
@@ -2334,6 +2341,7 @@ func acFillRowsWithOutput[T uint16 | uint32](nodes []acBuildNode, table []T, wid
 			var hasOutput bool
 			if merge == nil {
 				nodes[v].viewBits |= nodes[order[f]].viewBits
+				nodes[v].envelopes = append(nodes[v].envelopes, nodes[order[f]].envelopes...)
 				if src := nodes[order[f]].variant; src != nil {
 					if nodes[v].variant == nil {
 						nodes[v].variant = src
@@ -2436,6 +2444,12 @@ func buildACDFA(items []acItem, contiguous bool) acDFA {
 	dfa.outEnd = make([]uint32, numStates, rows)
 	for newSt := 0; newSt < numStates; newSt++ {
 		node := &nodes[newToOld[newSt]]
+		if len(node.envelopes) > 0 {
+			if dfa.envelopes == nil {
+				dfa.envelopes = make([][]uint16, numStates, rows)
+			}
+			dfa.envelopes[newSt] = node.envelopes
+		}
 		if node.variant != nil {
 			if dfa.variants == nil {
 				dfa.variants = make([]*variantOutput, numStates, rows)
@@ -3525,10 +3539,10 @@ func (b *Builder) compileStreaming(opts ...minirehs.Option) (*Program, error) {
 
 	// Attempt to compile ALL machines natively via pure-Go AC DFA + Glushkov NFAs!
 	numMachines := len(b.machines)
-	if numMachines > 1 && (len(b.endings) != 0 || len(b.viewTerms.bindings) != 0) {
+	if numMachines > 1 && (len(b.endings) != 0 || b.viewTerms.envelope != nil || len(b.viewTerms.bindings) != 0) {
 		return nil, fmt.Errorf("ragel: terminal observations require an uninterrupted track")
 	}
-	hasExtraStreamFeatures := len(b.endings) != 0 || numMachines > 1 || b.numFlags > 0 || b.numSlots > 0 || b.numRegs > 0 || len(bindTasks) > 0 || len(b.parallelDFAs) > 0 || len(b.trackStateSpecs) > 0
+	hasExtraStreamFeatures := b.viewTerms.envelope != nil || len(b.endings) != 0 || numMachines > 1 || b.numFlags > 0 || b.numSlots > 0 || b.numRegs > 0 || len(bindTasks) > 0 || len(b.parallelDFAs) > 0 || len(b.trackStateSpecs) > 0
 	for _, ms := range b.machines {
 		if ms.onAnyByte != nil || ms.onEOF != nil || len(ms.prefixes) > 0 || len(ms.lineStarts) > 0 || len(ms.suffixes) > 0 {
 			hasExtraStreamFeatures = true
@@ -3992,6 +4006,9 @@ func (b *Builder) compileStreaming(opts ...minirehs.Option) (*Program, error) {
 		acItems = b.addEndings(acItems)
 		acItems = b.viewTerms.augment(acItems)
 		cm.ac = buildACDFA(acItems, b.acLookbehind && numMachines == 1 && cm.onAnyByte == nil)
+		if b.viewTerms.envelope != nil && b.viewTerms.envelope.escaped && cm.ac.viewBits == nil {
+			cm.ac.viewBits = make([]uint64, cm.ac.numStates)
+		}
 		cm.ac.endings = append([]endingBinding(nil), b.endings...)
 		if len(cm.glushkovs) > maxGlushkov {
 			maxGlushkov = len(cm.glushkovs)

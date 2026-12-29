@@ -74,8 +74,11 @@ func TestReferenceViewMemoScope(t *testing.T) {
 	raw, decoded := "//a.example:80/blue", "//b.example:80/gold"
 	o := bindViewTracks(d, sc, raw, decoded)
 	v := ViewSpec{Kind: ViewRaw}
-	if _, ok := o.RescanViews().EvalWireFormat(TrackRaw, wire, true); !ok || d.references[0].plan != ref {
-		t.Fatal("expected only the grammar result after wire evaluation")
+	if _, ok := wire.Containers(o, v); ok {
+		t.Fatal("unsubscribed format plan was synthesized")
+	}
+	if got, ok := newContainerReader(t, wire).read([]byte(raw)); !ok || got.Authority != (AuthorityDiffFacts{}) {
+		t.Fatal("standalone format read did not retain its independent authority result")
 	}
 	if _, ok := layout.Sections(o, v); ok {
 		t.Fatal("unsubscribed observation became available")
@@ -104,7 +107,7 @@ func TestReferenceViewMemoScope(t *testing.T) {
 	if !ok || norm.Terms[0] != 0 || norm.HostHash == first.HostHash {
 		t.Fatal("decoded and raw tracks shared a projection")
 	}
-	if _, ok := o.RescanViews().EvalAuthorityDiff(TrackDecoded, wire); !ok {
+	if _, ok := wire.Authority(o, TrackDecoded); !ok {
 		t.Fatal("authority unavailable")
 	}
 	if f, ok := layout.Sections(o, ViewSpec{Kind: ViewDecoded}); !ok || f != norm {
@@ -136,8 +139,8 @@ func TestReferenceViewMemoScope(t *testing.T) {
 		t.Fatal("plan identity was ignored")
 	}
 	o = bind(" "+raw, "")
-	if _, ok := o.RescanViews().EvalAuthorityDiff(TrackRaw, wire); !ok || d.references[0].plan != nil {
-		t.Fatal("trimmed reference populated the whole-track memo")
+	if _, ok := wire.Authority(o, TrackRaw); !ok || sc.references.raw.raw.reader.plan != ref {
+		t.Fatal("trimmed reference discarded the whole-track subscription")
 	}
 }
 
@@ -238,15 +241,13 @@ func TestWireFormatEmbeddedRecordAndDualPrefixDecode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	d, sc := new(regionDelivery), new(Scratch)
-	o := bindViewTracks(d, sc, `{O:1:"a":`, "")
-	wf, ok := o.RescanViews().EvalWireFormat(TrackRaw, wire, false)
+	read := newContainerReader(t, wire).read
+	wf, ok := read([]byte(`{O:1:"a":`))
 	if !ok || wf.Formats&WireFmtSlot2 == 0 {
 		t.Fatalf("expected embedded length-prefixed record without closing brace, got ok=%v formats=%#x", ok, wf.Formats)
 	}
 	// First token decodes cleanly without matching m0; second token decodes to "alpha".
-	o = bindViewTracks(d, sc, "/wEPAAAAAAAA /wEYYWxwaGE=", "")
-	wf, ok = o.RescanViews().EvalWireFormat(TrackRaw, wire, false)
+	wf, ok = read([]byte("/wEPAAAAAAAA /wEYYWxwaGE="))
 	if !ok || wf.Formats&WireFmtSlot1 == 0 || wf.MaskHits[0][0]&1 == 0 {
 		t.Fatalf("expected dual prefix-decoded binary hits, got ok=%v formats=%#x hits=%#x", ok, wf.Formats, wf.MaskHits[0])
 	}

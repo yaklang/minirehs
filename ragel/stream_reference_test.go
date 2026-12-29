@@ -1,6 +1,7 @@
 package ragel
 
 import (
+	"bytes"
 	"math/rand"
 	"strings"
 	"testing"
@@ -114,7 +115,7 @@ func TestReferenceSubscription(t *testing.T) {
 					continue
 				}
 				old := ref.Read(data)
-				auth, aok := out.RescanViews().EvalAuthorityDiff(tr, wire)
+				auth, aok := expectedAuthority(ref, data, wire.spec.MaxBytes)
 				var ip IPAuthorityFacts
 				if old.Start >= 0 && old.Start < old.End && old.End <= len(data) {
 					ip = classifyIPAuthorityBytes(data[max(old.At+1, old.Start):old.End])
@@ -220,4 +221,31 @@ func TestReferenceSubscriptionLiteral(t *testing.T) {
 	if _, err = s.Finish(); err != nil || count != len(inputs) {
 		t.Fatal(count, err)
 	}
+}
+
+// Independent whole-input oracle, solely for checking the streaming
+// boundary recognizer. Never consume subscription output as its own oracle.
+func expectedAuthority(ref *ReferencePlan, data []byte, limit int) (x AuthorityDiffFacts, ok bool) {
+	if len(data) < 4 || len(data) > limit {
+		return x, false
+	}
+	b := trimASCIISpace(data)
+	if len(b) < 4 || bytes.IndexByte(b, ':') < 2 {
+		return x, true
+	}
+	q := ref.Read(b)
+	if q.Status != 0 || q.Dirty || q.Start < 0 || q.End <= q.Start || q.End > len(b) {
+		return x, true
+	}
+	i := q.Start
+	if q.At >= i && q.At < q.End {
+		i = q.At + 1
+		x.HasMultiAuthority = true
+	}
+	ip := classifyIPAuthorityBytes(b[i:q.End])
+	if ip.Valid {
+		x.HostIPScope = ip.Scope
+		x.HostObfuscated = ip.Obfuscated
+	}
+	return x, true
 }

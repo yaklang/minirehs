@@ -8,6 +8,7 @@ import (
 // A derived spelling needs only a state number in the same AC and a
 // packed selection of its passive outputs. No actions run on this branch.
 type viewTermPlan struct {
+	envelope                           *envelopeProgram
 	variants                           *VariantPlan
 	layout                             *ReferenceLayout
 	jsonLimit, pctLimit, continueLimit int
@@ -111,6 +112,9 @@ func (p viewTermPlan) augment(a []acItem) []acItem {
 			}
 		}
 	}
+	if p.envelope != nil {
+		a = p.envelope.augment(a)
+	}
 	return a
 }
 
@@ -118,6 +122,7 @@ func (p viewTermPlan) augment(a []acItem) []acItem {
 // The prefix is not matched again. When legacy view consumers also need
 // exact spelling, one contiguous buffer represents this derived view.
 type viewTermLane struct {
+	envelope  *envelopeColumn
 	tap       *variantNode
 	reference *referenceLane
 	termPoint
@@ -177,6 +182,9 @@ func (s *viewTermLane) publish(a *acDFA, b byte, plus bool, width int) {
 		s.follow.push(a, s.policy, s.termPoint, b, nil)
 	}
 	s.accept(a, b)
+	if s.envelope != nil {
+		s.envelope.push(b, s.ac)
+	}
 	if tap != nil && tap.enabled {
 		tap.leave(s.ac, b, width)
 	}
@@ -305,6 +313,9 @@ func (s *jsonMaskState) seal(a *acDFA) {
 		s.byte(a, b)
 	}
 	s.sealed = true
+	if s.envelope != nil {
+		s.envelope.finish()
+	}
 	if s.reference != nil {
 		s.reference.finish()
 	}

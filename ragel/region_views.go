@@ -3,13 +3,10 @@ package ragel
 import (
 	"bytes"
 	"encoding/binary"
-	"io"
 	"net/netip"
 	"unicode"
 	"unicode/utf8"
 	"unsafe"
-
-	"github.com/klauspost/compress/gzip"
 )
 
 // ViewKind selects a committed or derived byte view inside an active delivery
@@ -58,16 +55,9 @@ type regionViewCache struct {
 	entries    [viewCacheSlots]cachedViewEntry
 	count      int
 	bufs       [viewCacheSlots][]byte
-	wire       wireFormatMemo
-	hexBuf     [4096]byte
-	b64Buf     [8192]byte
-	decompBuf  [16384]byte
 	scalarBuf1 [8192]byte
 	scalarBuf2 [8192]byte
 	foldBuf    [2048]byte
-	br         bytes.Reader
-	gzipR      gzip.Reader
-	flateR     io.ReadCloser
 }
 
 func (c *regionViewCache) reset() {
@@ -75,7 +65,6 @@ func (c *regionViewCache) reset() {
 		c.entries[i] = cachedViewEntry{}
 	}
 	c.count = 0
-	c.wire.reset()
 	c.text[0].plan, c.text[1].plan = nil, nil
 }
 
@@ -1121,23 +1110,6 @@ func eqFoldASCIIBytes(b []byte, lit string) bool {
 		}
 	}
 	return true
-}
-
-// A compatibility format reader may own an independent reference. The
-// subscribed region pipeline obtains its authority from the committed lane.
-type referenceViewMemo struct {
-	plan  *ReferencePlan
-	facts ReferenceFacts
-}
-
-func (m *referenceViewMemo) read(ref *ReferencePlan, data []byte) ReferenceFacts {
-	if m == nil {
-		return ref.Read(data)
-	}
-	if m.plan != ref {
-		m.plan, m.facts = ref, ref.Read(data)
-	}
-	return m.facts
 }
 
 func hasLeadingHexNonPublicLabel(host []byte) bool {

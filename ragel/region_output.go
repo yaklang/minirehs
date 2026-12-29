@@ -137,6 +137,17 @@ func ReadRegionMeta(o RegionOutput) RegionMeta {
 			InvalidRaw: !st.ValidUTF8,
 			Control:    st.NullBytes != 0 || st.Ctrls != 0,
 		}
+		if v := sc.envelopes; v != nil {
+			if v.raw.sealed {
+				m.Health.ContainerStatus |= v.raw.values.Status
+			}
+			if v.decoded.sealed {
+				m.Health.ContainerStatus |= v.decoded.values.Status
+			}
+			if v.escaped.sealed {
+				m.Health.ContainerStatus |= v.escaped.values.Status
+			}
+		}
 		if st.HasDecoded {
 			m.Health.InvalidDecoded = !st.NormValidUTF8
 			m.Health.DecodedControl = st.NormByteMask[0]&0xffffffff | st.NormByteMask[1]&(1<<63)
@@ -446,7 +457,6 @@ type regionDelivery struct {
 	focusLane    *Scratch
 	focus        *regionDelivery
 	views        *regionViewCache
-	references   [3]referenceViewMemo
 	activeFocus  RegionOutput
 	hasFocus     bool
 	edgesState   uint8
@@ -465,9 +475,6 @@ func (d *regionDelivery) releaseOwned() {
 }
 
 func (d *regionDelivery) clearActive() {
-	for i := range d.references {
-		d.references[i].plan = nil
-	}
 	d.activeData = nil
 	d.activeLane = nil
 	d.activeEdges = nil

@@ -65,11 +65,8 @@ func TestRegionOutputSurfaceBudget(t *testing.T) {
 		"ClassifyView":  true, // region_views.go (6 prod calls)
 		"PrefixView":    true, // region_views.go (2 prod calls)
 
-		"EvalWireFormat":     true, // wire_format.go (1 prod call + memo)
-		"EvalAuthorityDiff":  true, // wire_format.go (2 prod calls)
-		"EvalWireFormatView": true, // wire_format.go (1 prod call)
-		"EvalJSONStructure":  true, // json_facts.go (1 prod call)
-		"EvalEdges":          true, // region_edges.go (3 prod calls, <=32B edge scan)
+		"EvalJSONStructure": true, // json_facts.go (1 prod call)
+		"EvalEdges":         true, // region_edges.go (3 prod calls, <=32B edge scan)
 	}
 
 	// Retired RegionOutput methods that must never be resurrected on RegionOutput.
@@ -135,14 +132,11 @@ func TestRegionOutputSurfaceBudget(t *testing.T) {
 		"ReadSyntax":          true,
 		"ReadInterpretations": true,
 		// Consolidated into explicit RegionRescanViews (still 100% tracked in hotRescanMethods):
-		"ClassifyView":       true,
-		"PrefixView":         true,
-		"MatchViewMask":      true,
-		"EvalReferenceView":  true, // retired, including the rescan handle
-		"EvalWireFormat":     true,
-		"EvalAuthorityDiff":  true,
-		"EvalWireFormatView": true,
-		"EvalEdges":          true,
+		"ClassifyView":      true,
+		"PrefixView":        true,
+		"MatchViewMask":     true,
+		"EvalReferenceView": true, // retired, including the rescan handle
+		"EvalEdges":         true,
 	}
 
 	// Cold <1% gated evaluators flipped to inverted-receiver plan.EvalOn(o, ...)
@@ -157,16 +151,16 @@ func TestRegionOutputSurfaceBudget(t *testing.T) {
 
 	// Strict downward-only ratchets:
 	//   - RegionOutput exported methods:      77 -> 76 -> 75 -> 47 -> 44 -> 12 (target <= 12)
-	//   - RegionRescanViews exported methods: 7 (explicit HOT [RESCAN_BYTES] handle, downward-only)
+	//   - RegionRescanViews exported methods: 4 (explicit HOT [RESCAN_BYTES] handle, downward-only)
 	//   - RegionFacts exported methods:       16 (non-rescan read-only handle, downward-only)
-	//   - Distinct [RESCAN_BYTES] ops:        36 -> 35 -> 34 -> 33 -> 32 (8 HOT + 24 COLD)
-	//   - HOT [RESCAN_BYTES] ops:             8 (1 on RegionOutput + 7 on RegionRescanViews)
+	//   - Distinct [RESCAN_BYTES] ops:        36 -> 35 -> 34 -> 33 -> 32 -> 29 (5 HOT + 24 COLD)
+	//   - HOT [RESCAN_BYTES] ops:             5 (1 on RegionOutput + 4 on RegionRescanViews)
 	const (
 		maxRegionOutputMethods      = 12 // strict ratchet: 77 -> 76 -> 75 -> 47 -> 44 -> 12
-		maxRescanViewMethods        = 7  // strict ratchet on explicit HOT rescan handle
+		maxRescanViewMethods        = 4  // strict ratchet on explicit HOT rescan handle
 		maxRegionFactsMethods       = 16 // strict ratchet on non-rescan read-only facts handle
-		maxDistinctRescanMethods    = 32 // strict ratchet: 36 -> 35 -> 34 -> 33 -> 32 (8 HOT + 24 COLD)
-		maxHotRescanMethods         = 8  // explicit hot rescan ceiling (no fake EvalOn hiding!)
+		maxDistinctRescanMethods    = 29 // strict ratchet: 36 -> 35 -> 34 -> 33 -> 32 -> 29 (5 HOT + 24 COLD)
+		maxHotRescanMethods         = 5  // explicit hot rescan ceiling (no fake EvalOn hiding!)
 		maxRegionViewsROMethods     = 0  // was 14 -> 12 -> 5 -> 4 -> 0
 		maxRegionViewsRescanMethods = 3  // 3 HOT methods on RegionRescanViews in region_views.go
 		maxRegionViewsColdShims     = 0  // ALL B3/W2 merge shims physically deleted!
