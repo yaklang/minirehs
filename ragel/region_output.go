@@ -25,14 +25,98 @@ type RegionOutput struct {
 	fastClass ScalarClass
 }
 
+// RegionMeta captures the O(1) read-only identity, dimensions, track lengths,
+// fast-path classification, and decision-effect metadata of a delivered region
+// in a single zero-allocation value copy (no raw slices, *Scratch, or rescans).
+type RegionMeta struct {
+	Origin              FieldOrigin
+	Source              RegionSource
+	Index               int
+	Width               int
+	Role                Role
+	FieldRole           FieldRole
+	RawLen              int
+	DecodedLen          int
+	Base64Len           int
+	FastClass           ScalarClass
+	HasFastScalar       bool
+	SyntaxWindow        SyntaxWindow
+	HasWindow           bool
+	ZeroDecisionEffects bool
+	RawChainFree        bool
+	DecodedChainFree    bool
+}
+
+// FastScalar reports the certified ScalarClass when resolved by the single-pass
+// fast-scalar classifier without full automaton execution.
+func (m RegionMeta) FastScalar() (ScalarClass, bool) {
+	return m.FastClass, m.HasFastScalar
+}
+
+// Window returns the syntax window committed for the original region.
+func (m RegionMeta) Window() (SyntaxWindow, bool) {
+	return m.SyntaxWindow, m.HasWindow
+}
+
+// ReadRegionMeta snapshots O(1) metadata from o into a RegionMeta value copy.
+func ReadRegionMeta(o RegionOutput) RegionMeta {
+	fc, hasFC := o.FastScalar()
+	win, hasWin := o.Window()
+	return RegionMeta{
+		Origin:              o.origin,
+		Source:              o.source,
+		Index:               o.index,
+		Width:               o.width,
+		Role:                o.field.Role,
+		FieldRole:           o.fieldRole,
+		RawLen:              o.Length(TrackRaw),
+		DecodedLen:          o.Length(TrackDecoded),
+		Base64Len:           o.Length(TrackBase64),
+		FastClass:           fc,
+		HasFastScalar:       hasFC,
+		SyntaxWindow:        win,
+		HasWindow:           hasWin,
+		ZeroDecisionEffects: o.ZeroDecisionEffects(),
+		RawChainFree:        o.ChainFree(TrackRaw),
+		DecodedChainFree:    o.ChainFree(TrackDecoded),
+	}
+}
+
+// EnsureRequest selects one or more deferred finalizers to materialize on
+// demand via RegionOutput.Ensure.
+type EnsureRequest struct {
+	Spectrum  bool
+	HasSubEOF bool
+	Track     TrackKind
+	SubEOF    SubMachineID
+}
+
+// EnsureSpectrumReq requests deferred spectrum finalization (window entropy,
+// role transitions, token switches) with zero allocations.
+func EnsureSpectrumReq() EnsureRequest { return EnsureRequest{Spectrum: true} }
+
+// EnsureSubEOFReq requests deferred EOF finalization for a single TrackState
+// sub-machine on track t.
+func EnsureSubEOFReq(t TrackKind, id SubMachineID) EnsureRequest {
+	return EnsureRequest{HasSubEOF: true, Track: t, SubEOF: id}
+}
+
 // Origin binds the exact submitted interval. Shared scan results do not
 // merge distinct submitted intervals, even when all bytes are equal.
+// B3-BATCH3-MERGE: consolidates into RegionOutput.Meta() via ReadRegionMeta.
 func (o RegionOutput) Origin() FieldOrigin { return o.origin }
 
-func (o RegionOutput) Index() int           { return o.index }
-func (o RegionOutput) Role() Role           { return o.field.Role }
+// B3-BATCH3-MERGE: consolidates into RegionOutput.Meta() via ReadRegionMeta.
+func (o RegionOutput) Index() int { return o.index }
+
+// B3-BATCH3-MERGE: consolidates into RegionOutput.Meta() via ReadRegionMeta.
+func (o RegionOutput) Role() Role { return o.field.Role }
+
+// B3-BATCH3-MERGE: consolidates into RegionOutput.Meta() via ReadRegionMeta.
 func (o RegionOutput) FieldRole() FieldRole { return o.fieldRole }
-func (o RegionOutput) Width() int           { return o.width }
+
+// B3-BATCH3-MERGE: consolidates into RegionOutput.Meta() via ReadRegionMeta.
+func (o RegionOutput) Width() int { return o.width }
 
 func (o RegionOutput) activeRaw() []byte {
 	d := o.delivery
@@ -149,7 +233,7 @@ func (o RegionOutput) Narrowing() NarrowingFacts {
 	return o.lane.Stats.Narrowing
 }
 
-// Morpheme returns the single-pass or lazily computed morpheme summary for this region.
+// Deprecated: B3-MERGE-RETIRE: test-only (zero production callers; only ragel/narrow_enclosure_test.go).
 func (o RegionOutput) Morpheme() (MorphemeSummary, bool) {
 	if o.lane == nil || o.width == 0 || o.lane.Stats.ZeroSignalCertified {
 		return MorphemeSummary{}, false
@@ -171,50 +255,47 @@ func (o RegionOutput) MorphemeIfReady() (MorphemeSummary, bool) {
 	return o.lane.Morpheme, true
 }
 
-// EnsureSpectrum materializes any spectrum statistics (window entropy,
-// role transitions, token switches, and 12-d N-gram sketches) deferred by
-// StreamOptions.LazySpectrum. It is an O(1) no-op if already ready.
-func (o RegionOutput) EnsureSpectrum() {
+// Ensure materializes deferred single-pass finalizers requested by req
+// (StreamOptions.LazySpectrum and/or StreamOptions.LazyEOFSubMachines).
+// Each requested component is an O(1) no-op if already ready or not deferred.
+func (o RegionOutput) Ensure(req EnsureRequest) {
 	if o.lane == nil || o.lane.Stats.ZeroSignalCertified {
 		return
 	}
-	mask := o.lane.spectrumPending &^ specWantSketch
-	if mask == 0 {
+	d := o.delivery
+	if d == nil || d.activeLane != o.lane || d.program == nil || d.activeData == nil {
 		return
 	}
-	if d := o.delivery; d != nil && d.activeLane == o.lane && d.program != nil && d.activeData != nil {
-		d.program.ensureSpectrumMask(o.lane, d.activeData, mask)
+	if req.Spectrum {
+		if mask := o.lane.spectrumPending &^ specWantSketch; mask != 0 {
+			d.program.ensureSpectrumMask(o.lane, d.activeData, mask)
+		}
+	}
+	if req.HasSubEOF && req.SubEOF < MaxSubMachines {
+		var tr *trackRuntime
+		switch req.Track {
+		case TrackRaw:
+			tr = &o.lane.rawTrack
+		case TrackDecoded:
+			if o.lane.Stats.HasDecoded {
+				tr = o.lane.decTrack.trackRuntime
+			}
+		case TrackBase64:
+			if o.lane.Stats.B64Len > 0 {
+				tr = o.lane.b64Track.trackRuntime
+			}
+		}
+		bit := uint64(1) << req.SubEOF
+		if tr != nil && tr.lazyEOFPending&bit != 0 {
+			tr.lazyEOFPending &^= bit
+			d.program.ensureSubEOF(o.lane, tr, req.Track, req.SubEOF, d.activeData)
+		}
 	}
 }
 
-// EnsureSubEOF materializes an EOF-only TrackState sub-machine deferred by
-// StreamOptions.LazyEOFSubMachines on track t. It is an O(1) no-op if
-// already finalized, skipped, or not deferred on this track.
-func (o RegionOutput) EnsureSubEOF(t TrackKind, id SubMachineID) {
-	if o.lane == nil || o.lane.Stats.ZeroSignalCertified || id >= MaxSubMachines {
-		return
-	}
-	var tr *trackRuntime
-	switch t {
-	case TrackRaw:
-		tr = &o.lane.rawTrack
-	case TrackDecoded:
-		if o.lane.Stats.HasDecoded {
-			tr = o.lane.decTrack.trackRuntime
-		}
-	case TrackBase64:
-		if o.lane.Stats.B64Len > 0 {
-			tr = o.lane.b64Track.trackRuntime
-		}
-	}
-	bit := uint64(1) << id
-	if tr == nil || tr.lazyEOFPending&bit == 0 {
-		return
-	}
-	tr.lazyEOFPending &^= bit
-	if d := o.delivery; d != nil && d.activeLane == o.lane && d.program != nil && d.activeData != nil {
-		d.program.ensureSubEOF(o.lane, tr, t, id, d.activeData)
-	}
+// Deprecated: B3-MERGE-SHIM: use o.Ensure(EnsureSpectrumReq()).
+func (o RegionOutput) EnsureSpectrum() {
+	o.Ensure(EnsureSpectrumReq())
 }
 
 type RegionReceiver func(RegionOutput)

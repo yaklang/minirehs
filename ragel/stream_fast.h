@@ -385,6 +385,9 @@ typedef struct {
     ragel_c_morph_prog morph_prog;
     uint64_t prefix_delta[256];
     uint16_t prefix_limit[256];
+    uint32_t split_prefix_len_mask;
+    uint8_t  split_prefix_count;
+    uint8_t  split_prefixes[32][16];
 } ragel_c_prog;
 
 int ragel_c_prog_set_morpheme_prog(
@@ -552,6 +555,7 @@ typedef struct {
     // Address of native, immutable program memory. No Go pointers are
     // allowed in this state, which is embedded in a Go scratch arena.
     uintptr_t prefix_program;
+    uintptr_t split_program;
     uint64_t prefix_sum;
     int32_t prefix_stop;
     uint32_t content_enabled;

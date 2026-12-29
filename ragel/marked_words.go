@@ -383,7 +383,12 @@ func (p *MarkedWordsPlan) ParseBytes(b []byte, maxBytes int) (MarkedTrackResult,
 	if maxBytes <= 0 || maxBytes > 512 {
 		maxBytes = 512
 	}
-	b = sqlTrimScalar(b)
+	for len(b) > 0 && (b[0] == ' ' || b[0] == '\t') {
+		b = b[1:]
+	}
+	for len(b) > 0 && (b[len(b)-1] == ' ' || b[len(b)-1] == '\t') {
+		b = b[:len(b)-1]
+	}
 	if len(b) < 4 || len(b) > maxBytes {
 		return out, false
 	}

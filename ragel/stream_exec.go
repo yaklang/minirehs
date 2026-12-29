@@ -3109,6 +3109,7 @@ func (p *Program) prepareLane(data []byte, initCtx ContextFlag, opts *StreamOpti
 		} else {
 			sc.sd.reset(decLimit)
 			sc.sd.prefix.table = p.prefixTally
+			sc.sd.splitPrefixes = p.splitPrefixes
 			if sc.content.enabled != 0 {
 				sc.sd.contentFreq = sc.normHistogram()
 			}

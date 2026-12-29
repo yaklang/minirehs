@@ -1,6 +1,35 @@
 package ragel
 
+import "bytes"
+
 const maxWitnessScanBytes = 1024
+
+// WitnessPrefixRule declaratively configures a leading-prefix check for the
+// caller-defined WitnessMagicLead bit.
+type WitnessPrefixRule struct {
+	Prefix    []byte
+	FoldASCII bool
+}
+
+// WitnessSpec declaratively supplies optional token, leading-word, and
+// leading-prefix matchers for caller-defined witness bits. Minirehs itself
+// embeds zero hardcoded protocol, command, or serialization magic tables.
+type WitnessSpec struct {
+	// TokenSubstrs5 are optional 5-byte lowercase ASCII substrings matched
+	// against the input (sets WitnessProtoToken).
+	TokenSubstrs5 []string
+	// DoubleUnderscore enables "__" matching for WitnessProtoToken.
+	DoubleUnderscore bool
+	// LeadWords2 are optional 2-byte lowercase ASCII words followed by space or
+	// tab at offset 0 (sets WitnessLeadSlashOrCmd).
+	LeadWords2 []string
+	// LeadWords are optional lowercase ASCII prefixes at offset 0 (sets
+	// WitnessLeadSlashOrCmd).
+	LeadWords []string
+	// PrefixLeads are optional leading prefix rules at offset 0 (sets
+	// WitnessMagicLead).
+	PrefixLeads []WitnessPrefixRule
+}
 
 func witnessLowerASCII(b byte) byte {
 	if b >= 'A' && b <= 'Z' {
@@ -9,10 +38,37 @@ func witnessLowerASCII(b byte) byte {
 	return b
 }
 
+func witnessPack5(s string) (uint64, bool) {
+	if len(s) != 5 {
+		return 0, false
+	}
+	var v uint64
+	for i := 0; i < 5; i++ {
+		v = (v << 8) | uint64(witnessLowerASCII(s[i]))
+	}
+	return v, true
+}
+
+func witnessMatchPrefix(s, pfx []byte, fold bool) bool {
+	if len(pfx) == 0 || len(s) < len(pfx) {
+		return false
+	}
+	if !fold {
+		return bytes.HasPrefix(s, pfx)
+	}
+	for i := 0; i < len(pfx); i++ {
+		if witnessLowerASCII(s[i]) != witnessLowerASCII(pfx[i]) {
+			return false
+		}
+	}
+	return true
+}
+
 // computeWitness16 computes the deterministic 16-bit lexical BehaviorWitness
 // over a single track slice s. When len(s) > maxWitnessScanBytes, it returns
-// WitnessRawAll (0xffff) conservatively in O(1).
-func computeWitness16(s []byte) uint32 {
+// WitnessRawAll (0xffff) conservatively in O(1). Optional caller-declared
+// token/word/prefix checks are evaluated only when spec is non-nil.
+func computeWitness16(s []byte, spec *WitnessSpec) uint32 {
 	n := len(s)
 	if n == 0 {
 		return 0
@@ -36,6 +92,8 @@ func computeWitness16(s []byte) uint32 {
 		b64Other             bool
 		b64Punct             bool
 		roll5                uint64
+		needRoll5            = spec != nil && len(spec.TokenSubstrs5) > 0
+		needDoubleUS         = spec != nil && spec.DoubleUnderscore
 	)
 
 	for i := 0; i < n; i++ {
@@ -57,10 +115,17 @@ func computeWitness16(s []byte) uint32 {
 			}
 			lastNonWS = i
 		}
-		lb := witnessLowerASCII(b)
-		roll5 = ((roll5 << 8) | uint64(lb)) & 0xffffffffff
-		if i >= 4 && (roll5 == 0x70726f746f || roll5 == 0x636f6e7374 || roll5 == 0x636c617373) {
-			w |= WitnessProtoToken
+		if needRoll5 {
+			lb := witnessLowerASCII(b)
+			roll5 = ((roll5 << 8) | uint64(lb)) & 0xffffffffff
+			if i >= 4 && w&WitnessProtoToken == 0 {
+				for _, tok := range spec.TokenSubstrs5 {
+					if packed, ok := witnessPack5(tok); ok && roll5 == packed {
+						w |= WitnessProtoToken
+						break
+					}
+				}
+			}
 		}
 
 		switch b {
@@ -99,7 +164,7 @@ func computeWitness16(s []byte) uint32 {
 				w |= WitnessSpaceFlag
 			}
 		case '_':
-			if next == '_' {
+			if needDoubleUS && next == '_' {
 				w |= WitnessProtoToken
 			}
 		case '[':
@@ -184,48 +249,53 @@ func computeWitness16(s []byte) uint32 {
 	if s[0] == '/' || s[0] == '\\' || s[0] == '~' {
 		w |= WitnessLeadSlashOrCmd
 	}
-	if n >= 3 && (s[2] == ' ' || s[2] == '\t') {
-		c0, c1 := witnessLowerASCII(s[0]), witnessLowerASCII(s[1])
-		if (c0 == 'm' && c1 == 'v') || (c0 == 'c' && c1 == 'p') || (c0 == 'd' && c1 == 'd') ||
-			(c0 == 'i' && c1 == 'd') || (c0 == 's' && c1 == 'h') || (c0 == 'n' && c1 == 'c') ||
-			(c0 == 'r' && c1 == 'm') || (c0 == 'l' && c1 == 's') {
-			w |= WitnessLeadSlashOrCmd
-		}
-	}
-	if n >= 4 && witnessLowerASCII(s[0]) == 'e' && witnessLowerASCII(s[1]) == 'x' &&
-		witnessLowerASCII(s[2]) == 'e' && witnessLowerASCII(s[3]) == 'c' {
-		w |= WitnessLeadSlashOrCmd
-	}
 	if n >= 2 && s[0] == '0' && witnessLowerASCII(s[1]) == 'x' {
 		w |= WitnessMagicLead
 	}
-	if n >= 2 && s[0] == '+' && (s[1] == 'A' || s[1] == 'a') {
-		w |= WitnessMagicLead
-	}
-	if n >= 3 && witnessLowerASCII(s[0]) == 'e' && witnessLowerASCII(s[1]) == 'y' && witnessLowerASCII(s[2]) == 'j' {
-		w |= WitnessMagicLead
-	}
-	if n >= 3 && s[0] == '%' && s[1] == '2' && witnessLowerASCII(s[2]) == 'b' {
-		w |= WitnessMagicLead
-	}
-	if n >= 4 {
-		p4 := uint32(witnessLowerASCII(s[0]))<<24 | uint32(witnessLowerASCII(s[1]))<<16 |
-			uint32(witnessLowerASCII(s[2]))<<8 | uint32(witnessLowerASCII(s[3]))
-		if p4 == 0x726f3061 || p4 == 0x67617376 || p4 == 0x61636564 ||
-			p4 == 0x68747470 || p4 == 0x64617461 || p4 == 0x70686172 ||
-			(s[0] == 'P' && s[1] == 'K' && s[2] == 3 && s[3] == 4) {
-			w |= WitnessMagicLead
+	if spec != nil {
+		if n >= 3 && (s[2] == ' ' || s[2] == '\t') && len(spec.LeadWords2) > 0 {
+			c0, c1 := witnessLowerASCII(s[0]), witnessLowerASCII(s[1])
+			for _, lw := range spec.LeadWords2 {
+				if len(lw) == 2 && c0 == witnessLowerASCII(lw[0]) && c1 == witnessLowerASCII(lw[1]) {
+					w |= WitnessLeadSlashOrCmd
+					break
+				}
+			}
+		}
+		if w&WitnessLeadSlashOrCmd == 0 {
+			for _, lw := range spec.LeadWords {
+				if len(lw) > 0 && witnessMatchPrefix(s, []byte(lw), true) {
+					w |= WitnessLeadSlashOrCmd
+					break
+				}
+			}
+		}
+		if w&WitnessMagicLead == 0 {
+			for i := range spec.PrefixLeads {
+				pr := &spec.PrefixLeads[i]
+				if witnessMatchPrefix(s, pr.Prefix, pr.FoldASCII) {
+					w |= WitnessMagicLead
+					break
+				}
+			}
 		}
 	}
 	return w
 }
 
-// ComputeBehaviorWitness computes the packed 32-bit BehaviorWitness for raw
-// (bits 0..15) and optional decoded norm (bits 16..31).
+// ComputeBehaviorWitness computes the packed 32-bit purely lexical
+// BehaviorWitness for raw (bits 0..15) and optional decoded norm (bits 16..31).
 func ComputeBehaviorWitness(raw, norm []byte, hasDecoded bool) uint32 {
-	bw := computeWitness16(raw)
+	return ComputeBehaviorWitnessWithSpec(raw, norm, hasDecoded, nil)
+}
+
+// ComputeBehaviorWitnessWithSpec computes the packed 32-bit BehaviorWitness
+// using optional caller-declared WitnessSpec rules in addition to the generic
+// lexical bitmask.
+func ComputeBehaviorWitnessWithSpec(raw, norm []byte, hasDecoded bool, spec *WitnessSpec) uint32 {
+	bw := computeWitness16(raw, spec)
 	if hasDecoded && len(norm) > 0 {
-		bw |= computeWitness16(norm) << WitnessNormShift
+		bw |= computeWitness16(norm, spec) << WitnessNormShift
 	}
 	return bw
 }

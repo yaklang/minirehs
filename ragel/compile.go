@@ -103,6 +103,7 @@ type Program struct {
 	subFactories       []func() TrackState
 	enclBadLinks       []string
 	enclCellPlan       *TextPlan
+	splitPrefixes      *splitPrefixTable
 
 	// Flat CSR layout for active per-chain step tracking in Scratch:
 	// step slot for (chain m, step k) is at chainStepBase[m] + uint32(k).

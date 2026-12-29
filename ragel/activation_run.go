@@ -115,7 +115,7 @@ func (words *LexemeField) activate(p *ActivationPlan, decoder *SymbolPlan, hitsO
 			case ActivationNatural, ActivationAlternate:
 				// Natural and mixed-script runs share logical lookahead.
 				sawASCII := false
-				sawConfusable := (uk == ActivationAlternate)
+				sawAlternate := (uk == ActivationAlternate)
 				for i < n {
 					peek := symbols.Peek()
 					uk2, lb2 := peek.Class, peek.Byte
@@ -125,7 +125,7 @@ func (words *LexemeField) activate(p *ActivationPlan, decoder *SymbolPlan, hitsO
 					}
 					if uk2 == ActivationNatural || uk2 == ActivationAlternate {
 						if uk2 == ActivationAlternate {
-							sawConfusable = true
+							sawAlternate = true
 						}
 						i = symbols.Next().End
 						continue
@@ -137,8 +137,8 @@ func (words *LexemeField) activate(p *ActivationPlan, decoder *SymbolPlan, hitsO
 					}
 					break
 				}
-				if sawASCII && sawConfusable {
-					recordEmit(e.Mixed, tokStart, i, "<mixed-script-homoglyph>")
+				if sawASCII && sawAlternate {
+					recordEmit(e.Mixed, tokStart, i, "<mixed-script-token>")
 				}
 				step(p.word, tokStart, i, "<Word>")
 				prevLB = 'a'
@@ -166,7 +166,7 @@ func (words *LexemeField) activate(p *ActivationPlan, decoder *SymbolPlan, hitsO
 		} else if lb == '=' && seenQMark && !inURLQueryEq {
 			inURLQueryEq = true
 		} else if inURLQueryEq && (lb == '/' || lb == '\\' || (lb == '%' && esc)) {
-			recordEmit(e.QuerySeparator, tokStart, i, "route_target_slash")
+			recordEmit(e.QuerySeparator, tokStart, i, "query_value_separator")
 			inURLQueryEq = false
 		}
 
@@ -419,8 +419,8 @@ func (words *LexemeField) activate(p *ActivationPlan, decoder *SymbolPlan, hitsO
 				classes, wHash, wLen, lastPrefix, lastTrimLB, mixed = symbols.activationWord(cur, prefix, lastTrimLB)
 				i = symbols.cursor.pos
 				if mixed {
-					recordEmit(e.Mixed, tokStart, i, "<mixed-script-homoglyph>")
-					step(p.word, tokStart, i, "<HomoglyphWord>")
+					recordEmit(e.Mixed, tokStart, i, "<mixed-script-token>")
+					step(p.word, tokStart, i, "<MixedScriptWord>")
 					prevLB = 'a'
 					prevIsWord = false
 					prevHead = false

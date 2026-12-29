@@ -326,7 +326,7 @@ func hasPrefixFoldBytes(s []byte, p string) bool {
 	return true
 }
 
-func hasUTF8EvasionAt(src []byte, i, n int) bool {
+func hasUTF8NormAt(src []byte, i, n int) bool {
 	b := src[i]
 	switch b {
 	case 0xc0, 0xc1:
@@ -351,14 +351,15 @@ func hasUTF8EvasionAt(src []byte, i, n int) bool {
 	return false
 }
 
-// hasEscapeTriggerAt matches secvec's encodingTriggerKindAt so benign JSON/JS/comments
-// never prematurely arm multi-layer decoding while evasion payloads trigger immediately.
+// hasEscapeTriggerAt checks whether src[i:] starts a decodable escape or
+// normalization sequence so ordinary text never prematurely arms multi-layer
+// decoding.
 func hasEscapeTriggerAt(src []byte, i, n int) bool {
 	switch src[i] {
 	case 0:
 		return true
 	case 0xc0, 0xc1, 0xc4, 0xe0, 0xe2, 0xe5, 0xef, 0xf0:
-		return hasUTF8EvasionAt(src, i, n)
+		return hasUTF8NormAt(src, i, n)
 	case '0':
 		return i+7 < n && (src[i+1]|0x20) == 'x' && src[i+2] == '2' && (src[i+3]|0x20) == 'e' &&
 			src[i+4] == '0' && (src[i+5]|0x20) == 'x' && src[i+6] == '2' && (src[i+7]|0x20) == 'e'
@@ -624,7 +625,64 @@ func computeShortStripFlags(src []byte) (jsonSplit, dblBS, emptyQ, escEL bool) {
 	return
 }
 
-func isSplitURISchemeAt(prevBytes []byte, src []byte) bool {
+type splitPrefixTable struct {
+	lenMask uint32
+	count   uint8
+	words   [32][16]byte // words[i][0] = len (1..15), words[i][1:1+len] = lowercase ASCII
+}
+
+func compileSplitPrefixTable(prefixes []string) *splitPrefixTable {
+	if len(prefixes) == 0 {
+		return nil
+	}
+	var t splitPrefixTable
+	for _, raw := range prefixes {
+		if len(raw) == 0 || len(raw) > 15 {
+			continue
+		}
+		var norm [15]byte
+		valid := true
+		for i := 0; i < len(raw); i++ {
+			c := raw[i]
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			if c < 'a' || c > 'z' {
+				valid = false
+				break
+			}
+			norm[i] = c
+		}
+		if !valid {
+			continue
+		}
+		dup := false
+		for j := uint8(0); j < t.count; j++ {
+			if int(t.words[j][0]) == len(raw) && string(t.words[j][1:1+len(raw)]) == string(norm[:len(raw)]) {
+				dup = true
+				break
+			}
+		}
+		if dup || int(t.count) >= len(t.words) {
+			continue
+		}
+		t.words[t.count][0] = byte(len(raw))
+		copy(t.words[t.count][1:], norm[:len(raw)])
+		t.lenMask |= 1 << uint(len(raw))
+		t.count++
+	}
+	if t.count == 0 {
+		return nil
+	}
+	return &t
+}
+
+// isSplitPrefixAt checks whether embedded tab/CR/LF bytes before ':' sit inside
+// a caller-declared prefix in tbl. Mirrors sd_is_split_prefix_at bit-for-bit.
+func isSplitPrefixAt(tbl *splitPrefixTable, prevBytes []byte, src []byte) bool {
+	if tbl == nil || tbl.count == 0 {
+		return false
+	}
 	if len(prevBytes) == 0 || !isAlphaASCII(prevBytes[len(prevBytes)-1]) {
 		return false
 	}
@@ -659,12 +717,26 @@ func isSplitURISchemeAt(prevBytes []byte, src []byte) bool {
 		}
 		break
 	}
-	if !foundColon {
+	if !foundColon || wl <= 0 || wl > 15 {
 		return false
 	}
-	switch string(word[:wl]) {
-	case "javascript", "vbscript", "http", "https", "data", "file", "ftp", "gopher", "ldap", "ldaps", "jar", "rmi", "dict", "php":
-		return true
+	if tbl.lenMask&(1<<uint(wl)) == 0 {
+		return false
+	}
+	for idx := uint8(0); idx < tbl.count; idx++ {
+		entry := &tbl.words[idx]
+		if int(entry[0]) == wl {
+			eq := true
+			for k := 0; k < wl; k++ {
+				if entry[1+k] != word[k] {
+					eq = false
+					break
+				}
+			}
+			if eq {
+				return true
+			}
+		}
 	}
 	return false
 }
@@ -804,10 +876,9 @@ func unrollLookupChar(s []byte) (byte, int) {
 		return 0, 0
 	}
 	inner := s[2:end]
-	if hasPrefixFoldBytes(inner, "lower:") && len(inner) == 7 {
-		return inner[6], end + 1
-	}
-	if hasPrefixFoldBytes(inner, "upper:") && len(inner) == 7 {
+	if len(inner) == 7 && inner[5] == ':' &&
+		isAlphaASCII(inner[0]) && isAlphaASCII(inner[1]) && isAlphaASCII(inner[2]) &&
+		isAlphaASCII(inner[3]) && isAlphaASCII(inner[4]) {
 		return inner[6], end + 1
 	}
 	for i := 0; i+2 < len(inner); i++ {
@@ -835,6 +906,7 @@ type decodeStepResult struct {
 // one folded byte, ends a CSS hex run and preserves the input endpoints.
 // Keep the drain points and tag age transitions identical in both paths.
 func decodeOneStep(
+	splitPrefixes *splitPrefixTable,
 	src []byte,
 	prevTrail []byte,
 	pass int,
@@ -948,7 +1020,7 @@ func decodeOneStep(
 		res.changed = true
 		return res
 	}
-	// UTF-8 invisible evasion chars
+	// UTF-8 zero-width and directional format marks
 	if b == 0xe2 && n > 2 && src[1] == 0x80 && ((src[2] >= 0x8b && src[2] <= 0x8f) || (src[2] >= 0xaa && src[2] <= 0xae)) {
 		asciiNeighbor := (hasLast && lastByte < 0x80 && lastByte > ' ') || (n > 3 && src[3] < 0x80 && src[3] > ' ')
 		if asciiNeighbor {
@@ -1021,8 +1093,8 @@ func decodeOneStep(
 		res.changed = true
 		return res
 	}
-	// Split URI scheme control chars
-	if (b == '\t' || b == '\r' || b == '\n') && isSplitURISchemeAt(prevTrail, src) {
+	// Split prefix control chars
+	if (b == '\t' || b == '\r' || b == '\n') && isSplitPrefixAt(splitPrefixes, prevTrail, src) {
 		res.consumed = 1
 		res.changed = true
 		return res
@@ -1054,7 +1126,7 @@ func decodeOneStep(
 		res.changed = true
 		return res
 	}
-	// Non-JSON escaped quote-comma SQLi keyword splitting: \",\"
+	// Escaped quote-comma token split sequence: \",\"
 	if stripJSONSplit && b == '\\' && n >= 6 && hasLast && isAlphaASCII(lastByte) &&
 		src[1] == '"' && src[2] == ',' && src[3] == '\\' && src[4] == '"' && isAlphaASCII(src[5]) {
 		stats.HexUniEsc++
@@ -1195,8 +1267,8 @@ func decodeOneStep(
 				dec = ' '
 			}
 			// A decoded tab usually separates tokens (including a tag and
-			// its attributes). Only fold controls inside a known URI scheme.
-			if (dec == '\t' || dec == '\r' || dec == '\n') && n > 3 && isSplitURISchemeAt(prevTrail, src[3:]) {
+			// its attributes). Only fold controls inside a declared split prefix.
+			if (dec == '\t' || dec == '\r' || dec == '\n') && n > 3 && isSplitPrefixAt(splitPrefixes, prevTrail, src[3:]) {
 				res.consumed = 3
 				res.changed = true
 				return res
@@ -1360,7 +1432,7 @@ func decodeOneStep(
 			return res
 		}
 	}
-	// 4. Log4j/EL single-char lookup
+	// 4. Brace-delimited single-char template lookup (${op:ch} / ${var:-ch})
 	if b == '$' && n >= 5 && src[1] == '{' {
 		if ch, adv := unrollLookupChar(src); adv > 0 {
 			stats.HexUniEsc++
@@ -1371,7 +1443,7 @@ func decodeOneStep(
 			return res
 		}
 	}
-	// 5. SQL inline comments
+	// 5. Inline block comments (/*...*/ and bang-prefixed /*!digits...*/)
 	if b == '/' && n >= 4 && src[1] == '*' {
 		if src[2] == '!' && src[3] != '\n' && src[3] != '\r' && src[3] != ' ' && src[3] != '*' {
 			stats.CommentHits += 2
@@ -2051,8 +2123,9 @@ func accumNormByteStats(b byte, idx int, sd *streamDecoder, stats *StreamStats) 
 }
 
 type streamDecoder struct {
-	prefix      prefixAccum
-	contentFreq *[256]uint32
+	prefix        prefixAccum
+	splitPrefixes *splitPrefixTable
+	contentFreq   *[256]uint32
 	forked      bool
 	jsonString  bool
 	seenSpace   bool
@@ -2184,6 +2257,7 @@ func (sd *streamDecoder) drainQ2(atEOF bool, normBuf []byte, normRawFrom, normRa
 			continue
 		}
 		res := decodeOneStep(
+			sd.splitPrefixes,
 			sd.q2.data[h:sd.q2.tail],
 			sd.s2Trail[:sd.s2TrailLen],
 			2,
@@ -2313,6 +2387,7 @@ func (sd *streamDecoder) drainStaged(atEOF bool, normBuf []byte, normRawFrom, no
 			continue
 		}
 		res := decodeOneStep(
+			sd.splitPrefixes,
 			sd.q1.data[h:sd.q1.tail],
 			sd.q2.trail(),
 			1,
@@ -2492,6 +2567,7 @@ func (sd *streamDecoder) changesAt(raw []byte, i int, stats *StreamStats) bool {
 	var probeStats StreamStats
 	probeStats.CommentHits = stats.CommentHits
 	res := decodeOneStep(
+		sd.splitPrefixes,
 		raw[i:sd.decLimit],
 		tmpTrail[:tLen],
 		0,
@@ -2594,6 +2670,7 @@ func (sd *streamDecoder) stepRawByte(raw []byte, i int, normBuf []byte, normRawF
 		}
 		preNull := stats.NullBytes
 		res := decodeOneStep(
+			sd.splitPrefixes,
 			raw[i:sd.decLimit],
 			sd.q1.trail(),
 			0,

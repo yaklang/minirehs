@@ -703,24 +703,3 @@ func evalPeeledSimpleForms(out *ScalarViewFacts, spec *ScalarViewSpec, b []byte)
 		}
 	}
 }
-
-func hasCRLFHeaderLine(b []byte) bool {
-	idx := bytes.IndexAny(b, "\r\n")
-	if idx < 0 || idx+4 >= len(b) {
-		return false
-	}
-	rest := b[idx+1:]
-	for len(rest) > 0 && (rest[0] == '\r' || rest[0] == '\n') {
-		rest = rest[1:]
-	}
-	colon := bytes.IndexByte(rest, ':')
-	if colon < 2 || colon > 48 {
-		return false
-	}
-	for _, c := range rest[:colon] {
-		if !(isAlphaASCII(c) || (c >= '0' && c <= '9') || c == '-') {
-			return false
-		}
-	}
-	return true
-}

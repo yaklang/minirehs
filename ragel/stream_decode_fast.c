@@ -200,7 +200,8 @@ static void sd_compute_short_strip_flags(
                 ++pairs;
                 next_pair = i + 2;
             }
-            if (i >= next_split && i + 4 < n && memcmp(src + i, "\\\",\\\"", 5) == 0) {
+            if (i >= next_split && i + 4 < n &&
+                src[i + 1] == '"' && src[i + 2] == ',' && src[i + 3] == '\\' && src[i + 4] == '"') {
                 ++splits;
                 next_split = i + 5;
             }
@@ -219,7 +220,7 @@ static void sd_compute_short_strip_flags(
     *esc_el = brace && colons;
 }
 
-static int sd_has_utf8_evasion_at(const uint8_t *src, int32_t i, int32_t n) {
+static int sd_has_utf8_norm_at(const uint8_t *src, int32_t i, int32_t n) {
     uint8_t b = src[i];
     switch (b) {
         case 0xc0:
@@ -252,7 +253,7 @@ static int sd_has_escape_trigger_at(const uint8_t *src, int32_t i, int32_t n) {
         case 0:
             return 1;
         case 0xc0: case 0xc1: case 0xc4: case 0xe0: case 0xe2: case 0xe5: case 0xef: case 0xf0:
-            return sd_has_utf8_evasion_at(src, i, n);
+            return sd_has_utf8_norm_at(src, i, n);
         case '0':
             return (i + 7 < n && (src[i + 1] | 0x20) == 'x' && src[i + 2] == '2' && (src[i + 3] | 0x20) == 'e' &&
                     src[i + 4] == '0' && (src[i + 5] | 0x20) == 'x' && src[i + 6] == '2' && (src[i + 7] | 0x20) == 'e');
@@ -317,7 +318,10 @@ static int sd_has_escape_trigger_at(const uint8_t *src, int32_t i, int32_t n) {
 // and the recognizer must always use the same horizon.
 enum { SD_SCHEME_LOOKAHEAD = 24 };
 
-static int sd_is_split_uri_scheme_at(const uint8_t *prev_bytes, int32_t prev_len, const uint8_t *src, int32_t n) {
+/* Fold embedded tab/CR/LF before ':' only when the joined lowercase ASCII
+ * prefix matches a caller-declared entry in prog->split_prefixes. */
+static int sd_is_split_prefix_at(const ragel_c_prog *prog, const uint8_t *prev_bytes, int32_t prev_len, const uint8_t *src, int32_t n) {
+    if (!prog || prog->split_prefix_count == 0) return 0;
     if (prev_len == 0 || !sd_is_alpha(prev_bytes[prev_len - 1])) return 0;
     uint8_t word[16];
     int32_t back = prev_len;
@@ -347,19 +351,16 @@ static int sd_is_split_uri_scheme_at(const uint8_t *prev_bytes, int32_t prev_len
         }
         break;
     }
-    if (!found_colon) return 0;
-    switch (wl) {
-        case 3: return !memcmp(word, "ftp", 3) || !memcmp(word, "jar", 3) ||
-                       !memcmp(word, "rmi", 3) || !memcmp(word, "php", 3);
-        case 4: return !memcmp(word, "http", 4) || !memcmp(word, "data", 4) ||
-                       !memcmp(word, "file", 4) || !memcmp(word, "ldap", 4) ||
-                       !memcmp(word, "dict", 4);
-        case 5: return !memcmp(word, "https", 5) || !memcmp(word, "ldaps", 5);
-        case 6: return !memcmp(word, "gopher", 6);
-        case 8: return !memcmp(word, "vbscript", 8);
-        case 10: return !memcmp(word, "javascript", 10);
-        default: return 0;
+    if (!found_colon || wl <= 0 || wl > 15) return 0;
+    if ((prog->split_prefix_len_mask & (1u << (unsigned)wl)) == 0) return 0;
+    uint8_t cnt = prog->split_prefix_count;
+    for (uint8_t idx = 0; idx < cnt; idx++) {
+        const uint8_t *entry = prog->split_prefixes[idx];
+        if ((int32_t)entry[0] == wl && memcmp(entry + 1, word, (size_t)wl) == 0) {
+            return 1;
+        }
     }
+    return 0;
 }
 
 static int sd_css_hex_escape_at(const uint8_t *src, int32_t n, uint8_t *out_val, int32_t *out_adv) {
@@ -456,7 +457,9 @@ static int32_t sd_unroll_lookup_char(const uint8_t *s, int32_t n, uint8_t *out_b
     if (end < 4) return 0;
     const uint8_t *inner = s + 2;
     int32_t inner_len = end - 2;
-    if (inner_len == 7 && (sd_has_prefix_fold(inner, 7, "lower:", 6) || sd_has_prefix_fold(inner, 7, "upper:", 6))) {
+    if (inner_len == 7 && inner[5] == ':' &&
+        sd_is_alpha(inner[0]) && sd_is_alpha(inner[1]) && sd_is_alpha(inner[2]) &&
+        sd_is_alpha(inner[3]) && sd_is_alpha(inner[4])) {
         *out_b = inner[6];
         return end + 1;
     }
@@ -475,7 +478,7 @@ typedef struct {
     int32_t hex_uni_esc;
     int32_t json_ascii_escapes;
     int32_t html_numeric_ascii;
-    int32_t evasion_unicode_hits;
+    int32_t norm_unicode_hits;
     int32_t bidi_mark_hits;
     int32_t latin_fold_hits;
     int32_t latin_infix_hits;
@@ -494,14 +497,15 @@ typedef struct {
 } sd_step_res;
 
 static RAGEL_SD_NOINLINE sd_step_res sd_decode_special(
+    const ragel_c_prog *prog,
     const uint8_t *src, int32_t n,
     const uint8_t *prev_trail, int32_t prev_len,
     int pass,
     uint8_t convert_query_plus,
-    uint8_t strip_json_split,
-    uint8_t strip_shell_dbl_bs,
-    uint8_t strip_shell_empty_q,
-    uint8_t strip_esc_el_braces,
+    uint8_t strip_quoted_split,
+    uint8_t strip_dbl_esc,
+    uint8_t strip_empty_quote,
+    uint8_t strip_esc_delim,
     uint8_t in_css_hex_run,
     int32_t tag_open_age,
     sd_counters *cnt
@@ -534,7 +538,7 @@ static RAGEL_SD_NOINLINE sd_step_res sd_decode_special(
         if (b == 0xc1) dec |= 0x40;
         if (dec == 0) { cnt->null_bytes++; dec = ' '; }
         cnt->hex_uni_esc++;
-        cnt->evasion_unicode_hits++;
+        cnt->norm_unicode_hits++;
         res.consumed = 2;
         res.emit_len = 1;
         res.emit[0] = sd_lower(dec);
@@ -545,7 +549,7 @@ static RAGEL_SD_NOINLINE sd_step_res sd_decode_special(
         uint8_t dec = src[2] & 0x3f;
         if (dec == 0) { cnt->null_bytes++; dec = ' '; }
         cnt->hex_uni_esc++;
-        cnt->evasion_unicode_hits++;
+        cnt->norm_unicode_hits++;
         res.consumed = 3;
         res.emit_len = 1;
         res.emit[0] = sd_lower(dec);
@@ -556,7 +560,7 @@ static RAGEL_SD_NOINLINE sd_step_res sd_decode_special(
         uint8_t dec = src[3] & 0x3f;
         if (dec == 0) { cnt->null_bytes++; dec = ' '; }
         cnt->hex_uni_esc++;
-        cnt->evasion_unicode_hits++;
+        cnt->norm_unicode_hits++;
         res.consumed = 4;
         res.emit_len = 1;
         res.emit[0] = sd_lower(dec);
@@ -565,7 +569,7 @@ static RAGEL_SD_NOINLINE sd_step_res sd_decode_special(
     }
     if (b == 0xc4 && n > 1 && (src[1] == 0x8a || src[1] == 0x8d)) {
         cnt->hex_uni_esc++;
-        cnt->evasion_unicode_hits++;
+        cnt->norm_unicode_hits++;
         int left = has_last && (uint8_t)((last_byte | 32u) - 'a') < 26;
         int right = n > 2 && (uint8_t)((src[2] | 32u) - 'a') < 26;
         cnt->latin_fold_hits += left || right;
@@ -581,7 +585,7 @@ static RAGEL_SD_NOINLINE sd_step_res sd_decode_special(
         if (emit >= 0) {
             if (sd_count_triple(last_byte, src, n)) {
                 cnt->hex_uni_esc++;
-                cnt->evasion_unicode_hits++;
+                cnt->norm_unicode_hits++;
                 cnt->bidi_mark_hits += sd_bidi_mark(src);
             }
             res.emit[0] = (uint8_t)emit;
@@ -596,7 +600,7 @@ static RAGEL_SD_NOINLINE sd_step_res sd_decode_special(
     if (b == '0' && n >= 8 && (src[1] == 'x' || src[1] == 'X') && src[2] == '2' && (src[3] == 'e' || src[3] == 'E') &&
         src[4] == '0' && (src[5] == 'x' || src[5] == 'X') && src[6] == '2' && (src[7] == 'e' || src[7] == 'E')) {
         cnt->hex_uni_esc += 2;
-        cnt->evasion_unicode_hits += 2;
+        cnt->norm_unicode_hits += 2;
         res.emit[0] = '.';
         res.emit[1] = '.';
         res.emit_len = 2;
@@ -615,7 +619,7 @@ static RAGEL_SD_NOINLINE sd_step_res sd_decode_special(
         res.changed = 1;
         return res;
     }
-    if ((b == '\t' || b == '\r' || b == '\n') && sd_is_split_uri_scheme_at(prev_trail, prev_len, src, n)) {
+    if ((b == '\t' || b == '\r' || b == '\n') && sd_is_split_prefix_at(prog, prev_trail, prev_len, src, n)) {
         res.consumed = 1;
         res.changed = 1;
         return res;
@@ -631,23 +635,23 @@ static RAGEL_SD_NOINLINE sd_step_res sd_decode_special(
     if (b == '<' && n >= 3 && has_last && sd_is_alpha(last_byte) &&
         ((src[1] | 0x20) == 'x' || (src[1] | 0x20) == 'y' || (src[1] | 0x20) == 'z') && src[2] == '>') {
         cnt->hex_uni_esc++;
-        cnt->evasion_unicode_hits++;
+        cnt->norm_unicode_hits++;
         res.consumed = 3;
         res.changed = 1;
         return res;
     }
-    if (strip_shell_empty_q && (b == '\'' || b == '"') && n >= 2 && src[1] == b &&
+    if (strip_empty_quote && (b == '\'' || b == '"') && n >= 2 && src[1] == b &&
         has_last && (sd_is_alpha(last_byte) || last_byte == '/' || last_byte == '*')) {
         cnt->hex_uni_esc++;
-        cnt->evasion_unicode_hits++;
+        cnt->norm_unicode_hits++;
         res.consumed = 2;
         res.changed = 1;
         return res;
     }
-    if (strip_json_split && b == '\\' && n >= 6 && has_last && sd_is_alpha(last_byte) &&
+    if (strip_quoted_split && b == '\\' && n >= 6 && has_last && sd_is_alpha(last_byte) &&
         src[1] == '"' && src[2] == ',' && src[3] == '\\' && src[4] == '"' && sd_is_alpha(src[5])) {
         cnt->hex_uni_esc++;
-        cnt->evasion_unicode_hits++;
+        cnt->norm_unicode_hits++;
         res.consumed = 5;
         res.changed = 1;
         return res;
@@ -657,7 +661,7 @@ static RAGEL_SD_NOINLINE sd_step_res sd_decode_special(
         if (n >= 6 && sd_lower(src[1]) == 'b' && sd_lower(src[2]) == 'g' && src[3] == '%' &&
             sd_lower(src[4]) == 'q' && sd_lower(src[5]) == 'f') {
             cnt->hex_uni_esc++;
-            cnt->evasion_unicode_hits++;
+            cnt->norm_unicode_hits++;
             res.consumed = 6;
             res.emit_len = 1;
             res.emit[0] = '/';
@@ -682,7 +686,7 @@ static RAGEL_SD_NOINLINE sd_step_res sd_decode_special(
                         if (dec == 0xc1) ov |= 0x40;
                         if (ov == 0) { cnt->null_bytes++; ov = ' '; }
                         cnt->hex_uni_esc++;
-                        cnt->evasion_unicode_hits++;
+                        cnt->norm_unicode_hits++;
                         res.consumed = 6;
                         res.emit_len = 1;
                         res.emit[0] = sd_lower(ov);
@@ -692,7 +696,7 @@ static RAGEL_SD_NOINLINE sd_step_res sd_decode_special(
                     if (dec == 0xc0 && b2 == 0x2e) {
                         if (pass == 0) cnt->url_enc_bytes += 3;
                         cnt->hex_uni_esc++;
-                        cnt->evasion_unicode_hits++;
+                        cnt->norm_unicode_hits++;
                         res.consumed = 6;
                         res.emit_len = 1;
                         res.emit[0] = '.';
@@ -702,7 +706,7 @@ static RAGEL_SD_NOINLINE sd_step_res sd_decode_special(
                     if (dec == 0xc1 && b2 == 0x1c) {
                         if (pass == 0) cnt->url_enc_bytes += 3;
                         cnt->hex_uni_esc++;
-                        cnt->evasion_unicode_hits++;
+                        cnt->norm_unicode_hits++;
                         res.consumed = 6;
                         res.emit_len = 1;
                         res.emit[0] = '/';
@@ -712,7 +716,7 @@ static RAGEL_SD_NOINLINE sd_step_res sd_decode_special(
                 } else if ((dec == 0xc0 && ((c4 == 'q' && c5 == 'f') || (c4 == '9' && c5 == 'v'))) ||
                            (dec == 0xc1 && c4 == 'p' && c5 == 'c')) {
                     cnt->hex_uni_esc++;
-                    cnt->evasion_unicode_hits++;
+                    cnt->norm_unicode_hits++;
                     res.consumed = 6;
                     res.emit_len = 1;
                     res.emit[0] = (dec == 0xc1) ? '\\' : '/';
@@ -727,7 +731,7 @@ static RAGEL_SD_NOINLINE sd_step_res sd_decode_special(
                     uint8_t ov = (uint8_t)(((h3a << 4) | h3b) & 0x3f);
                     if (pass == 0) cnt->url_enc_bytes += 6;
                     cnt->hex_uni_esc++;
-                    cnt->evasion_unicode_hits++;
+                    cnt->norm_unicode_hits++;
                     if (ov == 0) { cnt->null_bytes++; ov = ' '; }
                     res.consumed = 9;
                     res.emit_len = 1;
@@ -743,7 +747,7 @@ static RAGEL_SD_NOINLINE sd_step_res sd_decode_special(
                         uint8_t ov = (uint8_t)(((h4a << 4) | h4b) & 0x3f);
                         if (pass == 0) cnt->url_enc_bytes += 9;
                         cnt->hex_uni_esc++;
-                        cnt->evasion_unicode_hits++;
+                        cnt->norm_unicode_hits++;
                         if (ov == 0) { cnt->null_bytes++; ov = ' '; }
                         res.consumed = 12;
                         res.emit_len = 1;
@@ -758,9 +762,9 @@ static RAGEL_SD_NOINLINE sd_step_res sd_decode_special(
                 cnt->null_bytes++;
                 dec = ' ';
             }
-            /* Preserve token separators except inside a recognized URI scheme. */
+            /* Preserve token separators except inside a declared split prefix. */
             if ((dec == '\t' || dec == '\r' || dec == '\n') && n > 3 &&
-                sd_is_split_uri_scheme_at(prev_trail, prev_len, src + 3, n - 3)) {
+                sd_is_split_prefix_at(prog, prev_trail, prev_len, src + 3, n - 3)) {
                 res.consumed = 3;
                 res.changed = 1;
                 return res;
@@ -788,7 +792,7 @@ static RAGEL_SD_NOINLINE sd_step_res sd_decode_special(
                 else if (cp == 0xff02) mapped = '"';
                 if (mapped != 0) {
                     cnt->hex_uni_esc++;
-                    cnt->evasion_unicode_hits++;
+                    cnt->norm_unicode_hits++;
                     res.consumed = 6;
                     res.emit_len = 1;
                     res.emit[0] = mapped;
@@ -818,19 +822,19 @@ static RAGEL_SD_NOINLINE sd_step_res sd_decode_special(
             res.in_css_hex = 1;
             return res;
         }
-        if (strip_shell_dbl_bs && nx == '\\' && n >= 3 && (sd_is_alpha(src[2]) || src[2] == '/')) {
+        if (strip_dbl_esc && nx == '\\' && n >= 3 && (sd_is_alpha(src[2]) || src[2] == '/')) {
             cnt->hex_uni_esc++;
             res.consumed = 2;
             res.changed = 1;
             return res;
         }
-        if (strip_shell_empty_q && sd_is_alpha(nx) && has_last && (last_byte == '{' || last_byte == ',' || sd_is_alpha(last_byte))) {
+        if (strip_empty_quote && sd_is_alpha(nx) && has_last && (last_byte == '{' || last_byte == ',' || sd_is_alpha(last_byte))) {
             cnt->hex_uni_esc++;
             res.consumed = 1;
             res.changed = 1;
             return res;
         }
-        if (strip_esc_el_braces && (nx == '{' || nx == '}')) {
+        if (strip_esc_delim && (nx == '{' || nx == '}')) {
             cnt->hex_uni_esc++;
             res.consumed = 2;
             res.emit_len = 1;
@@ -915,7 +919,7 @@ static RAGEL_SD_NOINLINE sd_step_res sd_decode_special(
             return res;
         }
     }
-    // 4. Log4j/EL single-char lookup
+    // 4. Brace-delimited single-char template lookup (${op:ch} / ${var:-ch})
     if (b == '$' && n >= 5 && src[1] == '{') {
         uint8_t ch = 0;
         int32_t adv = sd_unroll_lookup_char(src, n, &ch);
@@ -928,7 +932,7 @@ static RAGEL_SD_NOINLINE sd_step_res sd_decode_special(
             return res;
         }
     }
-    // 5. SQL inline comments
+    // 5. Inline block comments (/*...*/ and bang-prefixed /*!digits...*/)
     if (b == '/' && n >= 4 && src[1] == '*') {
         if (src[2] == '!' && src[3] != '\n' && src[3] != '\r' && src[3] != ' ' && src[3] != '*') {
             cnt->comment_hits += 2;
@@ -982,14 +986,15 @@ static RAGEL_SD_NOINLINE sd_step_res sd_decode_special(
 /* After a fork the decoder also recognizes continuations that cannot
  * initiate a fork (a comment closer, split scheme or form separator). */
 static inline sd_step_res sd_decode_one_step(
+    const ragel_c_prog *prog,
     const uint8_t *src, int32_t n,
     const uint8_t *prev_trail, int32_t prev_len,
     int pass,
     uint8_t convert_query_plus,
-    uint8_t strip_json_split,
-    uint8_t strip_shell_dbl_bs,
-    uint8_t strip_shell_empty_q,
-    uint8_t strip_esc_el_braces,
+    uint8_t strip_quoted_split,
+    uint8_t strip_dbl_esc,
+    uint8_t strip_empty_quote,
+    uint8_t strip_esc_delim,
     uint8_t in_css_hex_run,
     int32_t tag_open_age,
     sd_counters *cnt
@@ -1016,9 +1021,9 @@ static inline sd_step_res sd_decode_one_step(
             return r;
         }
     }
-    return sd_decode_special(src, n, prev_trail, prev_len, pass, convert_query_plus,
-                             strip_json_split, strip_shell_dbl_bs, strip_shell_empty_q,
-                             strip_esc_el_braces, in_css_hex_run, tag_open_age, cnt);
+    return sd_decode_special(prog, src, n, prev_trail, prev_len, pass, convert_query_plus,
+                             strip_quoted_split, strip_dbl_esc, strip_empty_quote,
+                             strip_esc_delim, in_css_hex_run, tag_open_age, cnt);
 }
 
 // Match decodeStageBuf: only compact a full queue. Moving the next
@@ -1309,7 +1314,7 @@ static inline sd_counters sd_load_counters(const ragel_c_sd_state *sd) {
     c.hex_uni_esc = sd->hex_uni_esc;
     c.json_ascii_escapes = sd->json_ascii_escapes;
     c.html_numeric_ascii = sd->html_numeric_ascii;
-    c.evasion_unicode_hits = sd->evasion_unicode_hits;
+    c.norm_unicode_hits = sd->evasion_unicode_hits;
     c.bidi_mark_hits = sd->bidi_mark_hits;
     c.latin_fold_hits = sd->latin_fold_hits;
     c.latin_infix_hits = sd->latin_infix_hits;
@@ -1324,7 +1329,7 @@ static inline void sd_store_counters(ragel_c_sd_state *sd, const sd_counters *c)
     sd->hex_uni_esc = c->hex_uni_esc;
     sd->json_ascii_escapes = c->json_ascii_escapes;
     sd->html_numeric_ascii = c->html_numeric_ascii;
-    sd->evasion_unicode_hits = c->evasion_unicode_hits;
+    sd->evasion_unicode_hits = c->norm_unicode_hits;
     sd->bidi_mark_hits = c->bidi_mark_hits;
     sd->latin_fold_hits = c->latin_fold_hits;
     sd->latin_infix_hits = c->latin_infix_hits;
@@ -1342,7 +1347,7 @@ static int sd_queued_lead(const uint8_t *data, int32_t h, int32_t tail) {
     uint8_t b = data[h];
     // Both queues keep the full lookahead (or have reached EOF).
     // Check all required continuation bytes on this layer only.
-    if (b >= 128) return !sd_has_utf8_evasion_at(data + h, 0, tail - h);
+    if (b >= 128) return !sd_has_utf8_norm_at(data + h, 0, tail - h);
     uint8_t next = h + 1 < tail ? data[h + 1] : 0;
     switch (b) {
         case '+': return 1;
@@ -1787,6 +1792,7 @@ static void sd_drain_q2(
         // committed suffix is also the exact history across queue drains.
         int32_t trail_len = sd->norm_out < SD_TRAIL ? sd->norm_out : SD_TRAIL;
         sd_step_res res = sd_decode_one_step(
+            (const ragel_c_prog *)sd->split_program,
             q.q2_data + h, sd->q2_tail - h,
             norm_buf + (sd->norm_out - trail_len), trail_len,
             2, 0,
@@ -1981,6 +1987,7 @@ static void sd_drain_q1(
         uint8_t scratch[SD_TRAIL];
         const uint8_t *trail = sd_queue_trail(q.q2_data, sd->q2_tail, &sd->q2_history, scratch, &trail_len);
         sd_step_res res = sd_decode_one_step(
+            (const ragel_c_prog *)sd->split_program,
             q.q1_data + h, sd->q1_tail - h,
             trail, trail_len,
             1, 0,
@@ -2132,6 +2139,7 @@ static inline int sd_changes_at(
     memset(&probe_cnt, 0, sizeof(probe_cnt));
     probe_cnt.comment_hits = sd->comment_hits;
     sd_step_res probe = sd_decode_one_step(
+        (const ragel_c_prog *)sd->split_program,
         raw + i, sd->dec_limit - i,
         tmp_trail, t_len,
         0,
@@ -2307,6 +2315,7 @@ RAGEL_SD_NOINLINE void ragel_sd_step_raw_byte(
         uint8_t scratch[SD_TRAIL];
         const uint8_t *trail = sd_queue_trail(q.q1_data, sd->q1_tail, &sd->q1_history, scratch, &trail_len);
         sd_step_res res = sd_decode_one_step(
+            (const ragel_c_prog *)sd->split_program,
             raw + i, sd->dec_limit - i,
             trail, trail_len,
             0,

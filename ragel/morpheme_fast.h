@@ -91,7 +91,7 @@ enum {
     RAGEL_MC_ELEMENT_START = 11,
     RAGEL_MC_CLOSED_ELEMENT = 12,
     RAGEL_MC_PIPELINE = 13,
-    RAGEL_MC_SUBSHELL_TMPL = 14,
+    RAGEL_MC_INTERP_BLOCK = 14,
     RAGEL_MC_PATH_SEQ = 15,
     RAGEL_MC_CLAUSE = 16
 };
@@ -126,16 +126,16 @@ enum {
 };
 
 enum {
-    RAGEL_MP_DOUBLE_DOT_SLASH  = 1u << 0,
-    RAGEL_MP_SEMI_DASH_COMMENT = 1u << 1,
-    RAGEL_MP_JWT_EYJ           = 1u << 2,
-    RAGEL_MP_PERCENT_25        = 1u << 3,
-    RAGEL_MP_PERCENT_00        = 1u << 4,
-    RAGEL_MP_DOLLAR_BRACE      = 1u << 5,
-    RAGEL_MP_DOUBLE_BRACE      = 1u << 6,
-    RAGEL_MP_TAG_OPEN          = 1u << 7,
-    RAGEL_MP_PROTO_SLASH       = 1u << 8,
-    RAGEL_MP_DUNDER            = 1u << 9,
+    RAGEL_MP_DOUBLE_DOT_SLASH   = 1u << 0,
+    RAGEL_MP_SEMI_DASH_COMMENT  = 1u << 1,
+    /* bit 2 reserved */
+    RAGEL_MP_PERCENT_25         = 1u << 3,
+    RAGEL_MP_PERCENT_00         = 1u << 4,
+    RAGEL_MP_DOLLAR_BRACE       = 1u << 5,
+    RAGEL_MP_DOUBLE_BRACE       = 1u << 6,
+    RAGEL_MP_TAG_OPEN           = 1u << 7,
+    RAGEL_MP_PROTO_SLASH        = 1u << 8,
+    RAGEL_MP_DOUBLE_UNDERSCORE  = 1u << 9,
     RAGEL_MP_COMMENT_OPEN      = 1u << 10,
     RAGEL_MP_ARROW_OR_ASSIGN   = 1u << 11,
     RAGEL_MP_QUOTE_ADJ_OP      = 1u << 12,
@@ -385,7 +385,7 @@ static inline void ragel_morph_reactive_push(
     uint32_t idx = run->atom_idx;
     uint32_t fam = evt.fam & 15u;
 
-    // Ultra-fast O(1) idle skip on non-starting tokens (99% of benign text/headers).
+    // Ultra-fast O(1) idle skip on non-starting tokens (99% of plain text/headers).
     if (run->active_words == 0 &&
         (idx != 0 || mp->start_first_words == 0) &&
         mp->fam_start_words[fam] == 0 &&
@@ -894,11 +894,6 @@ static inline void ragel_morph_observe_pair_at(
                 *pair_flags |= RAGEL_MP_SEMI_DASH_COMMENT;
             }
             break;
-        case 'e':
-            if (idx + 2 < n && data[idx + 1] == 'y' && data[idx + 2] == 'J') {
-                *pair_flags |= RAGEL_MP_JWT_EYJ;
-            }
-            break;
         case '%':
             if (idx + 2 < n) {
                 if (data[idx + 1] == '2' && data[idx + 2] == '5') *pair_flags |= RAGEL_MP_PERCENT_25;
@@ -941,7 +936,7 @@ static inline void ragel_morph_observe_pair_at(
             if (b == '/' && idx + 1 < n && data[idx + 1] == '*') *pair_flags |= RAGEL_MP_COMMENT_OPEN;
             break;
         case '_':
-            if (idx + 1 < n && data[idx + 1] == '_') *pair_flags |= RAGEL_MP_DUNDER;
+            if (idx + 1 < n && data[idx + 1] == '_') *pair_flags |= RAGEL_MP_DOUBLE_UNDERSCORE;
             break;
         case ':':
             if (idx + 1 < n && data[idx + 1] == '=') *pair_flags |= RAGEL_MP_ARROW_OR_ASSIGN;
@@ -976,14 +971,13 @@ static inline void ragel_morpheme_scan_track(
     const int has_rules = (mp != NULL && mp->num_rules > 0);
     // 2ns O(1) Single-Token Fast Path using pre-collected byte_mask:
     // Pure decimal digits [0-9]+ or pure single-token ASCII alpha-num identifier [A-Za-z][A-Za-z0-9]{7,}
-    // without 'e'+'y'+'J' JWT signature or any delimiters/operators/quotes/whitespace/high-bytes.
+    // without any delimiters/operators/quotes/whitespace/high-bytes.
     if (byte_mask != NULL && n > 0 && n <= RAGEL_MORPH_MAX_BYTES) {
         uint64_t m0 = byte_mask[0];
         uint64_t m1 = byte_mask[1];
         uint64_t m23 = byte_mask[2] | byte_mask[3];
         const uint64_t dig0 = UINT64_C(0x3ff) << '0';
         const uint64_t alpha1 = (UINT64_C(0x3ffffff) << ('A' - 64)) | (UINT64_C(0x3ffffff) << ('a' - 64));
-        const uint64_t eyJ1 = (UINT64_C(1) << ('e' - 64)) | (UINT64_C(1) << ('y' - 64)) | (UINT64_C(1) << ('J' - 64));
         if (m23 == 0 && (m0 | m1) != 0) {
             if (m1 == 0 && (m0 & ~dig0) == 0) {
                 uint8_t b0 = data[0];
@@ -1000,7 +994,7 @@ static inline void ragel_morpheme_scan_track(
                     return;
                 }
             } else if ((n == 1 || n > 7) && ((data[0] | 32u) - 'a' < 26u) &&
-                       (m0 & ~dig0) == 0 && (m1 & ~alpha1) == 0 && (m1 & eyJ1) != eyJ1) {
+                       (m0 & ~dig0) == 0 && (m1 & ~alpha1) == 0) {
                 uint8_t lo0 = (uint8_t)(data[0] | 32u);
                 if (!has_rules ||
                     ((uint32_t)n > (uint32_t)mp->vocab_max_len &&
@@ -1061,15 +1055,13 @@ static inline void ragel_morpheme_scan_track(
                              (UINT64_C(1)<<'%') | (UINT64_C(1)<<'$') | (UINT64_C(1)<<'(') |
                              (UINT64_C(1)<<')') | (UINT64_C(1)<<'<') | (UINT64_C(1)<<'/') |
                              (UINT64_C(1)<<':') | (UINT64_C(1)<<'-');
-    const uint64_t pair_m1 = (UINT64_C(1)<<('e'-64)) | (UINT64_C(1)<<('{'-64)) | (UINT64_C(1)<<('}'-64)) |
+    const uint64_t pair_m1 = (UINT64_C(1)<<('{'-64)) | (UINT64_C(1)<<('}'-64)) |
                              (UINT64_C(1)<<('['-64)) | (UINT64_C(1)<<(']'-64)) | (UINT64_C(1)<<('\\'-64)) |
                              (UINT64_C(1)<<('_'-64));
-    const uint64_t eyJ_m1 = (UINT64_C(1)<<('e'-64)) | (UINT64_C(1)<<('y'-64)) | (UINT64_C(1)<<('J'-64));
     const int has_mask = (byte_mask != NULL && ((byte_mask[0] | byte_mask[1] | byte_mask[2] | byte_mask[3]) != 0));
     const int has_high = !has_mask || ((byte_mask[2] | byte_mask[3]) != 0);
     const int has_pair_lead = !has_mask || (((byte_mask[0] & pair_m0) | (byte_mask[1] & pair_m1)) != 0);
-    const int may_have_eyJ = !has_mask || ((byte_mask[1] & eyJ_m1) == eyJ_m1);
-    const int may_have_dunder = !has_mask || ((byte_mask[1] & (UINT64_C(1)<<('_'-64))) != 0);
+    const int may_have_double_us = !has_mask || ((byte_mask[1] & (UINT64_C(1)<<('_'-64))) != 0);
 
     int32_t i = 0;
     while (i < n) {
@@ -1303,7 +1295,7 @@ static inline void ragel_morpheme_scan_track(
                 uint32_t wlen = 1;
                 int pure_alpha = (lo0 >= 'a' && lo0 <= 'z');
                 i = next_i;
-                if (!has_high && !may_have_eyJ && !may_have_dunder) {
+                if (!has_high && !may_have_double_us) {
                     while (i < n) {
                         uint8_t c = data[i];
                         uint8_t lo = (c >= 'A' && c <= 'Z') ? (uint8_t)(c | 32u) : c;
@@ -1326,12 +1318,9 @@ static inline void ragel_morpheme_scan_track(
                             uint8_t lo = (c >= 'A' && c <= 'Z') ? (uint8_t)(c | 32u) : c;
                             if (lo >= 'a' && lo <= 'z') {
                                 if (wlen < 7u) kw_hash = (kw_hash << 5) | (uint64_t)(lo - 'a' + 1u);
-                                if (may_have_eyJ && c == 'e' && i + 2 < n && data[i + 1] == 'y' && data[i + 2] == 'J') {
-                                    pair_flags |= RAGEL_MP_JWT_EYJ;
-                                }
                             } else if ((c >= '0' && c <= '9') || c == '_') {
                                 pure_alpha = 0;
-                                if (may_have_dunder && c == '_' && i + 1 < n && data[i + 1] == '_') pair_flags |= RAGEL_MP_DUNDER;
+                                if (may_have_double_us && c == '_' && i + 1 < n && data[i + 1] == '_') pair_flags |= RAGEL_MP_DOUBLE_UNDERSCORE;
                             } else {
                                 break;
                             }

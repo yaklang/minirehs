@@ -65,6 +65,27 @@ func TestBehaviorWitnessAndZeroSignalParity(t *testing.T) {
 		"YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXo=",
 	}
 
+	// Caller-declared WitnessSpec verifies full declarative parity with the
+	// frozen reference oracle while keeping Minirehs itself domain-pure.
+	testSpec := &WitnessSpec{
+		DoubleUnderscore: true,
+		TokenSubstrs5:    []string{"proto", "const", "class"},
+		LeadWords2:       []string{"mv", "cp", "dd", "id", "sh", "nc", "rm", "ls"},
+		LeadWords:        []string{"exec"},
+		PrefixLeads: []WitnessPrefixRule{
+			{Prefix: []byte("+a"), FoldASCII: true},
+			{Prefix: []byte("eyj"), FoldASCII: true},
+			{Prefix: []byte("%2b"), FoldASCII: true},
+			{Prefix: []byte("ro0a"), FoldASCII: true},
+			{Prefix: []byte("gasv"), FoldASCII: true},
+			{Prefix: []byte("aced"), FoldASCII: true},
+			{Prefix: []byte("http"), FoldASCII: true},
+			{Prefix: []byte("data"), FoldASCII: true},
+			{Prefix: []byte("phar"), FoldASCII: true},
+			{Prefix: []byte{'P', 'K', 3, 4}, FoldASCII: false},
+		},
+	}
+
 	// Frozen while the original Go and C implementations agreed on
 	// each input. Keep this independent oracle after retiring the C copy.
 	expected := [...]uint32{
@@ -79,13 +100,22 @@ func TestBehaviorWitnessAndZeroSignalParity(t *testing.T) {
 	}
 	for i, tc := range cases {
 		raw := []byte(tc)
-		if got := ComputeBehaviorWitness(raw, nil, false); got != expected[i] {
+		if got := ComputeBehaviorWitnessWithSpec(raw, nil, false, testSpec); got != expected[i] {
 			t.Fatalf("witness16 mismatch on %q: got=%#x want=%#x", tc, got, expected[i])
 		}
 		next := (i + 1) % len(cases)
-		if got, want := ComputeBehaviorWitness(raw, []byte(cases[next]), true), expected[i]|expected[next]<<WitnessNormShift; got != want {
+		if got, want := ComputeBehaviorWitnessWithSpec(raw, []byte(cases[next]), true, testSpec), expected[i]|expected[next]<<WitnessNormShift; got != want {
 			t.Fatalf("packed witness %d: got=%#x want=%#x", i, got, want)
 		}
+	}
+	// Pure default ComputeBehaviorWitness (nil spec) must stay domain-free:
+	// "0x..." hex prefix still sets WitnessMagicLead, while unconfigured vendor
+	// prefixes do not set WitnessMagicLead.
+	if got := ComputeBehaviorWitness([]byte("0x61646d696e313233"), nil, false); got&WitnessMagicLead == 0 {
+		t.Fatalf("expected 0x prefix to set WitnessMagicLead, got %#x", got)
+	}
+	if got := ComputeBehaviorWitness([]byte("rO0ABXNyABFqYXZh"), nil, false); got&WitnessMagicLead != 0 {
+		t.Fatalf("expected nil-spec witness to omit vendor magic bit, got %#x", got)
 	}
 
 	optsRef := StreamOptions{

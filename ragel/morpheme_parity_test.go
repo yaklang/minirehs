@@ -9,6 +9,7 @@ import (
 func buildMorphemeParityProgram(t *testing.T, withCallback bool) *Program {
 	t.Helper()
 	b := NewBuilder()
+	b.DecodeSplitPrefixes("javascript", "vbscript", "http", "https", "data", "file", "ftp", "gopher", "ldap", "ldaps", "jar", "rmi", "dict", "php")
 	fSel := b.Flag("sel")
 	b.RuleFlag(fSel, b.LitI("select"))
 	if withCallback {
@@ -107,9 +108,9 @@ func TestMorphemeAndSingleLayerURLParity(t *testing.T) {
 			wantTruthTrue: true,
 		},
 		{
-			name:         "jwt_and_template_and_dunder",
-			input:        []byte(`{"tok":"eyJhbGciOiJub25lIn0.e30.","tpl":"{{__proto__.x}}","jndi":"${jndi:ldap://x}"}`),
-			wantPairMask: MorphPairJWTEyJ | MorphPairDoubleBrace | MorphPairDunder | MorphPairDollarBrace | MorphPairProtoSlash | MorphPairBracePair,
+			name:         "template_and_double_underscore",
+			input:        []byte(`{"tok":"eyJhbGciOiJub25lIn0.e30.","tpl":"{{__proto__.x}}","expr":"${ref:scheme://x}"}`),
+			wantPairMask: MorphPairDoubleBrace | MorphPairDoubleUnderscore | MorphPairDollarBrace | MorphPairProtoSlash | MorphPairBracePair,
 		},
 		{
 			name:          "callback_yield_midstream",

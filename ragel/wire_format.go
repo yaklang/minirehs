@@ -8,24 +8,42 @@ import (
 	"github.com/klauspost/compress/flate"
 )
 
-// WireFormatBits identifies generic binary/text wire serialization containers
-// detected during EvalWireFormat without making any security judgment.
+// WireFormatBits is a caller-defined bitmask of matched structural container
+// slots plus generic RFC framing flags (CompactJWS, Compressed, Base64Wrapped,
+// HexWrapped). Minirehs itself attaches no vendor or security semantics to
+// WireFmtSlot0..WireFmtSlot8; callers declare all container signatures via
+// WireContainerSpec.
 type WireFormatBits uint32
 
 const (
-	WireFmtJava WireFormatBits = 1 << iota
-	WireFmtDotNet
-	WireFmtPHP
-	WireFmtPHPArray
-	WireFmtPickle
-	WireFmtRuby
-	WireFmtHessian
-	WireFmtXML
-	WireFmtYAML
+	WireFmtSlot0 WireFormatBits = 1 << iota
+	WireFmtSlot1
+	WireFmtSlot2
+	WireFmtSlot3
+	WireFmtSlot4
+	WireFmtSlot5
+	WireFmtSlot6
+	WireFmtSlot7
+	WireFmtSlot8
 	WireFmtCompactJWS
 	WireFmtCompressed
 	WireFmtBase64Wrapped
 	WireFmtHexWrapped
+)
+
+// Compatibility bit aliases retained for existing callers migrating to
+// WireFmtSlot0..WireFmtSlot8. All container signatures are supplied by the
+// caller through WireFormatSpec.Containers or WireFormatPlan.WithContainers.
+const (
+	WireFmtJava     = WireFmtSlot0
+	WireFmtDotNet   = WireFmtSlot1
+	WireFmtPHP      = WireFmtSlot2
+	WireFmtPHPArray = WireFmtSlot3
+	WireFmtPickle   = WireFmtSlot4
+	WireFmtRuby     = WireFmtSlot5
+	WireFmtHessian  = WireFmtSlot6
+	WireFmtXML      = WireFmtSlot7
+	WireFmtYAML     = WireFmtSlot8
 )
 
 // CompactJWSFacts reports purely structural RFC 7515 Compact JWS header fields.
@@ -52,6 +70,79 @@ type AuthorityDiffFacts struct {
 // decoded/decompressed container payloads.
 const WireFormatMaxMasks = 14
 
+// WireBinaryRule declaratively matches a binary framing header in raw,
+// hex-decoded, Base64-decoded, or decompressed byte streams.
+type WireBinaryRule struct {
+	Format    WireFormatBits
+	MinLen    int
+	LeadSet   [4]uint64 // optional allowed byte-0 bitset when non-zero
+	PrefixOff int       // byte offset for Prefix (0 default; e.g. 1 with LeadSet)
+	Prefix    []byte    // exact bytes required at PrefixOff
+	ByteAt    int       // optional additional byte offset (>0) to constrain
+	ByteMin   byte      // inclusive range lower bound at ByteAt when ByteMax > 0
+	ByteMax   byte      // inclusive range upper bound at ByteAt when ByteMax > 0
+	ByteSet   [4]uint64 // optional allowed bitset at ByteAt when non-zero
+	SubOffset int       // optional secondary fixed-sequence offset (>0)
+	SubBytes  []byte    // exact bytes required at SubOffset
+}
+
+// WireHexRule declaratively matches a spaced/escaped hexadecimal prefix and
+// delegates the decoded binary payload to binary/container inspection.
+type WireHexRule struct {
+	Format        WireFormatBits
+	MinLen        int
+	LeadSet       [4]uint64 // allowed raw byte-0 set (after ASCII trim)
+	DecodedPrefix []byte    // required decoded leading bytes
+}
+
+// WireTextRuleKind selects a purely structural text-container recognizer.
+type WireTextRuleKind uint8
+
+const (
+	// WireTextColonLenQuoted matches `<lead>:<[+]digits>:"` at offset 0 (len>=8).
+	WireTextColonLenQuoted WireTextRuleKind = iota + 1
+	// WireTextColonLenBraced matches `<lead>:<digits>:{...}` at offset 0 (len>=6).
+	WireTextColonLenBraced
+	// WireTextEmbeddedColonLenQuoted scans for `<lead>:<[+]digits>:"` preceded
+	// by offset 0 or a byte in PreBoundarySet, gated by `:`, `"`, digit, and
+	// optional NeedByte presence bits.
+	WireTextEmbeddedColonLenQuoted
+	// WireTextAngleMarkup matches `<...>` (closing `>` after index 2) or `<`
+	// followed by any ASCII case-folded prefix in FoldPrefixes.
+	WireTextAngleMarkup
+	// WireTextMarkerSet matches when NeedByte is present in the ASCII mask and
+	// any literal in Markers occurs in the trimmed sample.
+	WireTextMarkerSet
+	// WireTextLeadWithByte matches when byte 0 is in LeadSet and NeedByte is
+	// present in the ASCII mask.
+	WireTextLeadWithByte
+)
+
+// WireTextRule declaratively configures one structural text container check.
+type WireTextRule struct {
+	Kind           WireTextRuleKind
+	Format         WireFormatBits
+	SkipIfFormats  WireFormatBits // skip this rule if any of these bits are already set
+	CheckUnpacked  bool           // also evaluate after hex/Base64/compression unpacking
+	AllowPlus      bool           // allow optional '+' before digits in ColonLenQuoted
+	NeedByte       byte           // required ASCII byte in presence mask (when non-zero)
+	LeadSet        [4]uint64      // allowed leading byte set
+	PreBoundarySet [4]uint64      // allowed preceding boundary byte set (embedded scan)
+	FoldPrefixes   []string       // lowercase ASCII prefixes for AngleMarkup
+	Markers        []string       // exact substring markers for MarkerSet
+}
+
+// WireContainerSpec declaratively defines all caller-supplied binary, hex,
+// Base64-embedded, and text wire container recognizers.
+type WireContainerSpec struct {
+	BinaryRules           []WireBinaryRule
+	HexRules              []WireHexRule
+	TextRules             []WireTextRule
+	EncodedPrefixes       []string       // exact-case Base64 token prefixes to probe inside text
+	SkipPureBase64Formats WireFormatBits // skip whole-buffer Base64 decode when any of these bits matched
+	EnableCompactJWS      bool           // enable RFC 7515 Compact JWS structural inspection
+}
+
 // WireFormatSpec configures purely generic wire-format container probing and
 // caller-supplied dictionary matching. Each Masks[i] is gated by MaskFormatGate[i]
 // (when non-zero, Masks[i] is only evaluated if that format bit matched, avoiding
@@ -63,14 +154,72 @@ type WireFormatSpec struct {
 	JWSURLMask     *LiteralMask
 	JWSSampleMask  *LiteralMask
 	Reference      *ReferencePlan
+	Containers     WireContainerSpec
 	MaxBytes       int
 	MaxDecompBytes int
 }
 
+type compiledBinaryRule struct {
+	format       WireFormatBits
+	minLen       int
+	hasLeadSet   bool
+	leadSet      [4]uint64
+	prefixOff    int
+	prefix       []byte
+	byteAt       int
+	hasByteRange bool
+	byteMin      byte
+	byteMax      byte
+	hasByteSet   bool
+	byteSet      [4]uint64
+	subOffset    int
+	subBytes     []byte
+}
+
+type compiledHexRule struct {
+	format        WireFormatBits
+	minLen        int
+	leadSet       [4]uint64
+	decodedPrefix []byte
+}
+
+type compiledTextRule struct {
+	kind           WireTextRuleKind
+	format         WireFormatBits
+	skipIfFormats  WireFormatBits
+	checkUnpacked  bool
+	allowPlus      bool
+	needByte       byte
+	leadSet        [4]uint64
+	preBoundarySet [4]uint64
+	foldPrefixes   []string
+	markers        [][]byte
+}
+
+type wireB64Prefix struct {
+	text []byte
+	m0   uint64
+	m1   uint64
+}
+
 // WireFormatPlan is the compiled, immutable plan for EvalWireFormat.
 type WireFormatPlan struct {
-	spec WireFormatSpec
+	spec            WireFormatSpec
+	binaryRules     []compiledBinaryRule
+	hexRules        []compiledHexRule
+	textRules       []compiledTextRule
+	unpackedText    []compiledTextRule
+	b64Prefixes     []wireB64Prefix
+	skipPureB64Mask WireFormatBits
+	jwsEnabled      bool
 }
+
+// RFC 7515 §3.1 / RFC 8259: 3-byte Base64URL opening of a JSON object whose
+// first member starts with an ASCII lowercase key (e.g. `{"alg"`).
+var (
+	rfc7515ObjPrefix                  = []byte(base64.RawURLEncoding.EncodeToString([]byte(`{"a`))[:3])
+	rfc7515ObjMask0, rfc7515ObjMask1 = asciiMask2(rfc7515ObjPrefix)
+)
 
 func CompileWireFormatPlan(spec WireFormatSpec) (*WireFormatPlan, error) {
 	if spec.MaxBytes <= 0 {
@@ -79,7 +228,124 @@ func CompileWireFormatPlan(spec WireFormatSpec) (*WireFormatPlan, error) {
 	if spec.MaxDecompBytes <= 0 || spec.MaxDecompBytes > 16384 {
 		spec.MaxDecompBytes = 16384
 	}
-	return &WireFormatPlan{spec: spec}, nil
+	p := &WireFormatPlan{
+		spec:            spec,
+		skipPureB64Mask: spec.Containers.SkipPureBase64Formats | WireFmtCompactJWS,
+		jwsEnabled:      spec.Containers.EnableCompactJWS || spec.JWSKeyIDMask != nil || spec.JWSURLMask != nil || spec.JWSSampleMask != nil,
+	}
+	if len(spec.Containers.BinaryRules) > 0 {
+		p.binaryRules = make([]compiledBinaryRule, 0, len(spec.Containers.BinaryRules))
+		for _, r := range spec.Containers.BinaryRules {
+			if r.Format == 0 {
+				continue
+			}
+			minLen := r.MinLen
+			if minLen < 4 {
+				minLen = 4
+			}
+			var pfx []byte
+			if len(r.Prefix) > 0 {
+				pfx = append([]byte(nil), r.Prefix...)
+			}
+			var sub []byte
+			if len(r.SubBytes) > 0 {
+				sub = append([]byte(nil), r.SubBytes...)
+			}
+			p.binaryRules = append(p.binaryRules, compiledBinaryRule{
+				format:       r.Format,
+				minLen:       minLen,
+				hasLeadSet:   (r.LeadSet[0] | r.LeadSet[1] | r.LeadSet[2] | r.LeadSet[3]) != 0,
+				leadSet:      r.LeadSet,
+				prefixOff:    r.PrefixOff,
+				prefix:       pfx,
+				byteAt:       r.ByteAt,
+				hasByteRange: r.ByteMax > 0 && r.ByteMin <= r.ByteMax,
+				byteMin:      r.ByteMin,
+				byteMax:      r.ByteMax,
+				hasByteSet:   (r.ByteSet[0] | r.ByteSet[1] | r.ByteSet[2] | r.ByteSet[3]) != 0,
+				byteSet:      r.ByteSet,
+				subOffset:    r.SubOffset,
+				subBytes:     sub,
+			})
+		}
+	}
+	if len(spec.Containers.HexRules) > 0 {
+		p.hexRules = make([]compiledHexRule, 0, len(spec.Containers.HexRules))
+		for _, r := range spec.Containers.HexRules {
+			if r.Format == 0 || len(r.DecodedPrefix) == 0 {
+				continue
+			}
+			minLen := r.MinLen
+			if minLen < len(r.DecodedPrefix)*2 {
+				minLen = len(r.DecodedPrefix) * 2
+			}
+			p.hexRules = append(p.hexRules, compiledHexRule{
+				format:        r.Format,
+				minLen:        minLen,
+				leadSet:       r.LeadSet,
+				decodedPrefix: append([]byte(nil), r.DecodedPrefix...),
+			})
+		}
+	}
+	if len(spec.Containers.TextRules) > 0 {
+		p.textRules = make([]compiledTextRule, 0, len(spec.Containers.TextRules))
+		for _, r := range spec.Containers.TextRules {
+			if r.Format == 0 || r.Kind == 0 {
+				continue
+			}
+			cr := compiledTextRule{
+				kind:           r.Kind,
+				format:         r.Format,
+				skipIfFormats:  r.SkipIfFormats,
+				checkUnpacked:  r.CheckUnpacked,
+				allowPlus:      r.AllowPlus,
+				needByte:       r.NeedByte,
+				leadSet:        r.LeadSet,
+				preBoundarySet: r.PreBoundarySet,
+			}
+			if len(r.FoldPrefixes) > 0 {
+				cr.foldPrefixes = append([]string(nil), r.FoldPrefixes...)
+			}
+			if len(r.Markers) > 0 {
+				cr.markers = make([][]byte, len(r.Markers))
+				for i, m := range r.Markers {
+					cr.markers[i] = []byte(m)
+				}
+			}
+			p.textRules = append(p.textRules, cr)
+			if cr.checkUnpacked {
+				p.unpackedText = append(p.unpackedText, cr)
+			}
+		}
+	}
+	if len(spec.Containers.EncodedPrefixes) > 0 {
+		p.b64Prefixes = make([]wireB64Prefix, 0, len(spec.Containers.EncodedPrefixes))
+		for _, s := range spec.Containers.EncodedPrefixes {
+			if len(s) == 0 {
+				continue
+			}
+			b := []byte(s)
+			m0, m1 := asciiMask2(b)
+			p.b64Prefixes = append(p.b64Prefixes, wireB64Prefix{text: b, m0: m0, m1: m1})
+		}
+	}
+	return p, nil
+}
+
+// WithContainers returns a new immutable WireFormatPlan keeping all masks,
+// format gates, JWS masks, reference plan, and limits from p while binding the
+// supplied declarative WireContainerSpec.
+func (p *WireFormatPlan) WithContainers(c WireContainerSpec) *WireFormatPlan {
+	var spec WireFormatSpec
+	if p != nil {
+		spec = p.spec
+	}
+	spec.Containers = c
+	next, err := CompileWireFormatPlan(spec)
+	if err != nil {
+		return p
+	}
+	return next
 }
 
 // WireFormatFacts holds purely structural wire-format findings and caller mask hits.
@@ -103,9 +369,10 @@ func (m *wireFormatMemo) reset() {
 	m.authValid = [2]bool{}
 }
 
-// EvalWireFormat probes binary/text wire serialization containers (Java/PHP/
-// Pickle/Ruby/.NET/XML/YAML/CompactJWS/Gzip/Zlib/Base64/Hex) with zero steady-state
-// heap allocations and matches caller-declared LiteralMasks over unpacked payloads.
+// EvalWireFormat probes caller-declared binary/text wire framing containers,
+// RFC 7515 Compact JWS, RFC 1952/1950 compression, and RFC 4648 Base64/Hex
+// envelopes with zero steady-state heap allocations and matches caller-declared
+// LiteralMasks over unpacked payloads.
 func (o RegionOutput) EvalWireFormat(tr TrackKind, p *WireFormatPlan, checkAuthority bool) (WireFormatFacts, bool) {
 	if p == nil || (tr != TrackRaw && tr != TrackDecoded) {
 		return WireFormatFacts{}, false
@@ -284,44 +551,90 @@ func asciiMask2(b []byte) (m0, m1 uint64) {
 	return
 }
 
+func asciiMaskHas(m0, m1 uint64, b byte) bool {
+	if b < 64 {
+		return m0&(uint64(1)<<b) != 0
+	}
+	if b < 128 {
+		return m1&(uint64(1)<<(b-64)) != 0
+	}
+	return false
+}
+
+func byteInMask4(mask *[4]uint64, b byte) bool {
+	return mask[b>>6]&(uint64(1)<<(b&63)) != 0
+}
+
+func (p *WireFormatPlan) evalTextRules(tb []byte, m0, m1 uint64, out *WireFormatFacts) {
+	for i := range p.textRules {
+		r := &p.textRules[i]
+		if r.skipIfFormats != 0 && out.Formats&r.skipIfFormats != 0 {
+			continue
+		}
+		switch r.kind {
+		case WireTextColonLenQuoted:
+			if matchColonLenQuoted(tb, &r.leadSet, r.allowPlus) {
+				out.Formats |= r.format
+			}
+		case WireTextColonLenBraced:
+			if matchColonLenBraced(tb, &r.leadSet) {
+				out.Formats |= r.format
+			}
+		case WireTextEmbeddedColonLenQuoted:
+			if matchEmbeddedColonLenQuoted(tb, m0, m1, r) {
+				out.Formats |= r.format
+			}
+		case WireTextAngleMarkup:
+			if tb[0] == '<' {
+				if m0&(uint64(1)<<'>') != 0 && bytes.IndexByte(tb, '>') > 2 {
+					out.Formats |= r.format
+				} else {
+					for _, pfx := range r.foldPrefixes {
+						if hasPrefixFoldASCII(tb, pfx) {
+							out.Formats |= r.format
+							break
+						}
+					}
+				}
+			}
+		case WireTextMarkerSet:
+			if r.needByte != 0 && !asciiMaskHas(m0, m1, r.needByte) {
+				continue
+			}
+			for _, mk := range r.markers {
+				if bytes.Index(tb, mk) >= 0 {
+					out.Formats |= r.format
+					break
+				}
+			}
+		case WireTextLeadWithByte:
+			if byteInMask4(&r.leadSet, tb[0]) && (r.needByte == 0 || asciiMaskHas(m0, m1, r.needByte)) {
+				out.Formats |= r.format
+			}
+		}
+	}
+}
+
 func (p *WireFormatPlan) evalAllMasked(sample []byte, m0, m1 uint64, cache *regionViewCache, checkAuthority bool, memo *referenceViewMemo, out *WireFormatFacts) {
 	tb := trimASCIISpace(sample)
 	if len(tb) < 4 {
 		return
 	}
 
-	// 1. Detect text/wire container formats first (O(1) prefix/delimiter checks).
-	if isPHPSerializedObject(tb) {
-		out.Formats |= WireFmtPHP
-	} else if isPHPSerializedArray(tb) {
-		out.Formats |= WireFmtPHPArray
-	} else if m0&(uint64(1)<<':'|uint64(1)<<'"') == (uint64(1)<<':'|uint64(1)<<'"') &&
-		m0&(uint64(0x3ff)<<'0') != 0 &&
-		m1&(uint64(1)<<('{'-64)) != 0 &&
-		hasEmbeddedPHPObject(tb) {
-		out.Formats |= WireFmtPHP
-	}
-	if tb[0] == '<' && m0&(uint64(1)<<'>') != 0 && bytes.IndexByte(tb, '>') > 2 {
-		out.Formats |= WireFmtXML
-	} else if tb[0] == '<' && (hasPrefixFoldASCII(tb, "<?xml") || hasPrefixFoldASCII(tb, "<!doctype")) {
-		out.Formats |= WireFmtXML
-	}
-	if m0&(uint64(1)<<'!') != 0 && (bytes.Index(tb, []byte("!!")) >= 0 || bytes.Index(tb, []byte("!ruby/")) >= 0) {
-		out.Formats |= WireFmtYAML
-	}
-	if (tb[0] == 'c' || tb[0] == '(') && m0&(uint64(1)<<'\n') != 0 {
-		out.Formats |= WireFmtPickle
-	}
+	// 1. Evaluate caller-declared text/wire container rules (O(1) prefix/delimiter checks).
+	p.evalTextRules(tb, m0, m1, out)
 
-	// 2. Compact JWS (`eyJ<hdr>.<payload>.<sig>`)
-	const eyJMask1 = (uint64(1) << ('e' - 64)) | (uint64(1) << ('y' - 64)) | (uint64(1) << ('J' - 64))
-	if m0&(uint64(1)<<'.') != 0 && m1&eyJMask1 == eyJMask1 && bytes.IndexByte(tb, '.') > 6 {
-		if pos := bytes.Index(tb, []byte("eyJ")); pos >= 0 {
+	// 2. RFC 7515 Compact JWS (`<b64url(JSON)>.<b64url(payload)>.<b64url(sig)>`).
+	if p.jwsEnabled && m0&(uint64(1)<<'.') != 0 &&
+		(m0&rfc7515ObjMask0) == rfc7515ObjMask0 &&
+		(m1&rfc7515ObjMask1) == rfc7515ObjMask1 &&
+		bytes.IndexByte(tb, '.') > 6 {
+		if pos := bytes.Index(tb, rfc7515ObjPrefix); pos >= 0 {
 			p.evalCompactJWSAt(tb, pos, cache, out)
 		}
 	}
 
-	// 3. Binary / Base64 / Hex / Gzip / Zlib containers
+	// 3. Binary / Hex / Base64 / RFC 1952 Gzip / RFC 1950 Zlib containers.
 	p.evalBinaryMasked(tb, m0, m1, cache, out)
 
 	// 4. Match ONLY masks whose format gate is satisfied (or ungated slots).
@@ -332,7 +645,7 @@ func (p *WireFormatPlan) evalAllMasked(sample []byte, m0, m1 uint64, cache *regi
 		p.matchGatedMasks(tb, out.Formats, false, out)
 	}
 
-	// 5. Optional RFC 3986 authority differential
+	// 5. Optional RFC 3986 authority differential.
 	if checkAuthority {
 		p.evalAuthorityDiff(tb, len(sample), m0, memo, out)
 	}
@@ -363,7 +676,7 @@ func (p *WireFormatPlan) evalCompactJWSAt(sample []byte, pos int, cache *regionV
 	}
 	hdrPart := tok[:dotPos[0]]
 	payloadPart := tok[dotPos[0]+1 : dotPos[1]]
-	if !bytes.HasPrefix(payloadPart, []byte("eyJ")) {
+	if !bytes.HasPrefix(payloadPart, rfc7515ObjPrefix) {
 		return
 	}
 	if len(hdrPart) > 1024 {
@@ -441,41 +754,27 @@ func (p *WireFormatPlan) evalCompactJWSBuf(sample, tok []byte, dotPos [3]int, en
 	}
 }
 
-type wireB64Prefix struct {
-	text []byte
-	m0   uint64
-	m1   uint64
-}
-
-var wireEmbeddedB64Prefixes = func() [9]wireB64Prefix {
-	raw := [9]string{"rO0AB", "H4sI", "eJx", "Tzo", "YTo", "gASV", "BAh", "/wEP", "/wEY"}
-	var out [9]wireB64Prefix
-	for i, s := range raw {
-		b := []byte(s)
-		m0, m1 := asciiMask2(b)
-		out[i] = wireB64Prefix{text: b, m0: m0, m1: m1}
-	}
-	return out
-}()
-
 func (p *WireFormatPlan) evalBinaryMasked(sample []byte, m0, m1 uint64, cache *regionViewCache, out *WireFormatFacts) {
 	p.inspectBinary(sample, 0, cache, out)
-	if len(sample) >= 8 {
-		c0 := sample[0] | 32
-		if c0 == 'a' || c0 == '\\' || c0 == ' ' || c0 == '\t' {
-			if hn := decodeSpacedHexPrefix(sample, cache.hexBuf[:]); hn >= 4 &&
-				cache.hexBuf[0] == 0xac && cache.hexBuf[1] == 0xed && cache.hexBuf[2] == 0x00 && cache.hexBuf[3] == 0x05 {
-				out.Formats |= WireFmtHexWrapped | WireFmtJava
+	if len(p.hexRules) > 0 {
+		for i := range p.hexRules {
+			hr := &p.hexRules[i]
+			if len(sample) < hr.minLen || !byteInMask4(&hr.leadSet, sample[0]) {
+				continue
+			}
+			if hn := decodeSpacedHexPrefix(sample, cache.hexBuf[:]); hn >= len(hr.decodedPrefix) &&
+				bytes.HasPrefix(cache.hexBuf[:hn], hr.decodedPrefix) {
+				out.Formats |= WireFmtHexWrapped | hr.format
 				p.inspectBinary(cache.hexBuf[:hn], 1, cache, out)
 			}
 		}
 	}
-	// Base64-encoded binary container prefixes (Java/Gzip/Zlib/PHP/Pickle/Ruby/.NET),
-	// gated in O(1) by exact-case ASCII presence bitmasks and Base64 token boundaries.
+	// Caller-declared Base64-encoded binary container prefixes, gated in O(1)
+	// by exact-case ASCII presence bitmasks and RFC 4648 token boundaries.
 	embeddedDecoded := false
-	if len(sample) >= 12 {
-		for i := range wireEmbeddedB64Prefixes {
-			pfx := &wireEmbeddedB64Prefixes[i]
+	if len(sample) >= 12 && len(p.b64Prefixes) > 0 {
+		for i := range p.b64Prefixes {
+			pfx := &p.b64Prefixes[i]
 			if (m0&pfx.m0) != pfx.m0 || (m1&pfx.m1) != pfx.m1 {
 				continue
 			}
@@ -520,7 +819,7 @@ func (p *WireFormatPlan) evalBinaryMasked(sample []byte, m0, m1 uint64, cache *r
 	}
 	const wfB64SpaceM0 = uint64(0x3ff<<'0') | (1 << '+') | (1 << '-') | (1 << '/') | (1 << '=') | (1 << ' ') | (1 << '\t') | (1 << '\r') | (1 << '\n')
 	const wfB64SpaceM1 = uint64(0x3ffffff<<('A'-64)) | uint64(0x3ffffff<<('a'-64)) | (1 << ('_' - 64))
-	if !embeddedDecoded && len(sample) >= 8 && len(sample) <= len(cache.b64Buf) && (out.Formats&(WireFmtXML|WireFmtYAML|WireFmtCompactJWS) == 0) &&
+	if !embeddedDecoded && len(sample) >= 8 && len(sample) <= len(cache.b64Buf) && (out.Formats&p.skipPureB64Mask == 0) &&
 		(m0&^wfB64SpaceM0)|(m1&^wfB64SpaceM1) == 0 {
 		if bn := decodeCleanB64Prefix(sample, cache.b64Buf[:]); bn >= 4 {
 			prevFmt := out.Formats
@@ -536,7 +835,7 @@ func (p *WireFormatPlan) inspectBinary(b []byte, layer uint8, cache *regionViewC
 	if len(b) < 4 {
 		return
 	}
-	// Decompress Gzip / Zlib using pooled readers (zero steady-state heap allocs).
+	// Decompress RFC 1952 Gzip / RFC 1950 Zlib using pooled readers (zero steady-state allocs).
 	if layer < 2 && isPlausibleCompressedHeader(b) {
 		out.Formats |= WireFmtCompressed
 		if dec := decompressBoundedPooled(b, cache, p.spec.MaxDecompBytes); len(dec) >= 4 {
@@ -547,43 +846,77 @@ func (p *WireFormatPlan) inspectBinary(b []byte, layer uint8, cache *regionViewC
 	if layer > out.Layer {
 		out.Layer = layer
 	}
-	switch {
-	case b[0] == 0xac && b[1] == 0xed && b[2] == 0x00 && b[3] == 0x05:
-		out.Formats |= WireFmtJava
-	case b[0] == 0x00 && b[1] == 0x01 && b[2] == 0x00 && b[3] == 0x00 && len(b) >= 17 && b[4] == 0xff && b[5] == 0xff && b[6] == 0xff && b[7] == 0xff:
-		out.Formats |= WireFmtDotNet
-	case b[0] == 0xff && b[1] == 0x01 && len(b) >= 8:
-		out.Formats |= WireFmtDotNet
-	case b[0] == 0x80 && b[1] >= 0x02 && b[1] <= 0x05:
-		out.Formats |= WireFmtPickle
-	case b[0] == 0x04 && b[1] == 0x08 && len(b) >= 4 && isRubyMarshalTag(b[2]):
-		out.Formats |= WireFmtRuby
-	case (b[0] == 'H' || b[0] == 'C' || b[0] == 'c') && b[1] == 0x02 && b[2] == 0x00 && len(b) >= 12:
-		out.Formats |= WireFmtHessian
-	case isPHPSerializedObject(b):
-		out.Formats |= WireFmtPHP
-	case isPHPSerializedArray(b):
-		out.Formats |= WireFmtPHPArray
+	matched := false
+	for i := range p.binaryRules {
+		if matchBinaryRule(b, &p.binaryRules[i]) {
+			out.Formats |= p.binaryRules[i].format
+			matched = true
+			break
+		}
+	}
+	if !matched {
+		for i := range p.unpackedText {
+			r := &p.unpackedText[i]
+			switch r.kind {
+			case WireTextColonLenQuoted:
+				if matchColonLenQuoted(b, &r.leadSet, r.allowPlus) {
+					out.Formats |= r.format
+					matched = true
+				}
+			case WireTextColonLenBraced:
+				if matchColonLenBraced(b, &r.leadSet) {
+					out.Formats |= r.format
+					matched = true
+				}
+			}
+			if matched {
+				break
+			}
+		}
 	}
 	if layer > 0 && out.Formats != 0 {
 		p.matchGatedMasks(b, out.Formats, false, out)
 	}
 }
 
-func isRubyMarshalTag(c byte) bool {
-	switch c {
-	case 'o', 'u', 'U', 'c', '[', '{', 'I', 'e', 'S', ':', '/', 'C', 'l', '"':
-		return true
+func matchBinaryRule(b []byte, r *compiledBinaryRule) bool {
+	if len(b) < r.minLen {
+		return false
 	}
-	return false
+	if r.hasLeadSet && !byteInMask4(&r.leadSet, b[0]) {
+		return false
+	}
+	if len(r.prefix) > 0 {
+		if r.prefixOff+len(r.prefix) > len(b) || !bytes.Equal(b[r.prefixOff:r.prefixOff+len(r.prefix)], r.prefix) {
+			return false
+		}
+	}
+	if r.byteAt > 0 {
+		if r.byteAt >= len(b) {
+			return false
+		}
+		c := b[r.byteAt]
+		if r.hasByteRange && (c < r.byteMin || c > r.byteMax) {
+			return false
+		}
+		if r.hasByteSet && !byteInMask4(&r.byteSet, c) {
+			return false
+		}
+	}
+	if len(r.subBytes) > 0 {
+		if r.subOffset+len(r.subBytes) > len(b) || !bytes.Equal(b[r.subOffset:r.subOffset+len(r.subBytes)], r.subBytes) {
+			return false
+		}
+	}
+	return true
 }
 
-func isPHPSerializedObject(b []byte) bool {
-	if len(b) < 8 || (b[0] != 'O' && b[0] != 'o' && b[0] != 'C' && b[0] != 'c') || b[1] != ':' {
+func matchColonLenQuoted(b []byte, leadSet *[4]uint64, allowPlus bool) bool {
+	if len(b) < 8 || !byteInMask4(leadSet, b[0]) || b[1] != ':' {
 		return false
 	}
 	i := 2
-	if i < len(b) && b[i] == '+' {
+	if allowPlus && i < len(b) && b[i] == '+' {
 		i++
 	}
 	dStart := i
@@ -593,7 +926,14 @@ func isPHPSerializedObject(b []byte) bool {
 	return i > dStart && i+3 < len(b) && b[i] == ':' && b[i+1] == '"'
 }
 
-func hasEmbeddedPHPObject(b []byte) bool {
+func matchEmbeddedColonLenQuoted(b []byte, m0, m1 uint64, r *compiledTextRule) bool {
+	if m0&(uint64(1)<<':'|uint64(1)<<'"') != (uint64(1)<<':'|uint64(1)<<'"') ||
+		m0&(uint64(0x3ff)<<'0') == 0 {
+		return false
+	}
+	if r.needByte != 0 && !asciiMaskHas(m0, m1, r.needByte) {
+		return false
+	}
 	for pos := 1; pos+7 <= len(b); {
 		rel := bytes.IndexByte(b[pos:], ':')
 		if rel < 0 {
@@ -605,10 +945,8 @@ func hasEmbeddedPHPObject(b []byte) bool {
 		if i+8 > len(b) {
 			return false
 		}
-		c := b[i]
-		if (c == 'O' || c == 'o' || c == 'C' || c == 'c') &&
-			(i == 0 || b[i-1] == '{' || b[i-1] == ';' || b[i-1] == '"' || b[i-1] == '\'' || b[i-1] == ' ' || b[i-1] == '=') {
-			if isPHPSerializedObject(b[i:]) {
+		if byteInMask4(&r.leadSet, b[i]) && (i == 0 || byteInMask4(&r.preBoundarySet, b[i-1])) {
+			if matchColonLenQuoted(b[i:], &r.leadSet, r.allowPlus) {
 				return true
 			}
 		}
@@ -616,8 +954,8 @@ func hasEmbeddedPHPObject(b []byte) bool {
 	return false
 }
 
-func isPHPSerializedArray(b []byte) bool {
-	if len(b) < 6 || b[0] != 'a' || b[1] != ':' {
+func matchColonLenBraced(b []byte, leadSet *[4]uint64) bool {
+	if len(b) < 6 || !byteInMask4(leadSet, b[0]) || b[1] != ':' {
 		return false
 	}
 	i := 2
@@ -757,7 +1095,7 @@ func decodeCleanB64Prefix(src, dst []byte) int {
 	if len(clean) < 8 || len(clean) > len(dst) {
 		return 0
 	}
-	// Quick alphabet validation
+	// Quick RFC 4648 alphabet validation.
 	hasURL, hasStd := false, false
 	for _, c := range clean {
 		if isAlphaASCII(c) || (c >= '0' && c <= '9') || c == '=' {

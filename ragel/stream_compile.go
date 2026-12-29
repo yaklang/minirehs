@@ -4122,6 +4122,7 @@ func (b *Builder) compileStreaming(opts ...minirehs.Option) (*Program, error) {
 		subFactories:       subFactories,
 		enclBadLinks:       append([]string(nil), b.enclBadLinks...),
 		enclCellPlan:       b.enclCellPlan,
+		splitPrefixes:      compileSplitPrefixTable(b.decodeSplitPrefixes),
 		patMeta:            cs.metas,
 		entryTable:         entryTable,
 		advanceTable:       advanceTable,

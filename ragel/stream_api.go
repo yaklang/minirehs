@@ -1582,14 +1582,14 @@ const (
 	WitnessSpaceFlag       uint32 = 1 << 3  // " -", "\t-", " /", "\t/", or leading '-' with space/'='
 	WitnessTailExt         uint32 = 1 << 4  // '.' in last 8 trimmed bytes or trailing '.'/' '/'\t'
 	WitnessColonToken      uint32 = 1 << 5  // ':' preceded by [A-Za-z0-9_-]
-	WitnessProtoToken      uint32 = 1 << 6  // "__", "proto", "const", "class", or '['+']'
-	WitnessMagicLead       uint32 = 1 << 7  // eyJ, rO0A, gASV, aced, PK\x03\x04, http, data, phar, +ADw, %2bA, 0x
+	WitnessProtoToken      uint32 = 1 << 6  // '['+']', or caller-configured token substrings in WitnessSpec
+	WitnessMagicLead       uint32 = 1 << 7  // leading "0x" hex prefix, or caller-configured prefixes in WitnessSpec
 	WitnessCallOrMacro     uint32 = 1 << 8  // "${", "$(", "{{", "{%", "<%", "<!", "</", "<alpha", or '('
 	WitnessQuoteOrComment  uint32 = 1 << 9  // '\'', '"', '`', "/*", "--", "&#"
 	WitnessMultiAssign     uint32 = 1 << 10 // '=' with '&', ';', ',', ' ', or multiple non-pad '='
 	WitnessControlOrHigh   uint32 = 1 << 11 // byte < 0x20 or >= 0x7f
 	WitnessB64OrHexRun     uint32 = 1 << 12 // 8..384B pure B64/pct token or >=16B mixed B64 candidate
-	WitnessLeadSlashOrCmd  uint32 = 1 << 13 // leading '/', '\\', '~', or "mv "/"cp "/"dd "/"id "/"sh "/"nc "/"rm "/"ls "/"exec"
+	WitnessLeadSlashOrCmd  uint32 = 1 << 13 // leading '/', '\\', '~', or caller-configured leading words in WitnessSpec
 
 	WitnessNormShift = 16
 	WitnessRawAll    = uint32(0xffff)

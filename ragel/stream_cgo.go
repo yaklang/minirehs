@@ -1033,6 +1033,15 @@ func (p *Program) initC99Fast() {
 			cp.prefix_limit[i] = C.uint16_t(t.limit[i])
 		}
 	}
+	if sp := p.splitPrefixes; sp != nil && sp.count > 0 {
+		cp.split_prefix_len_mask = C.uint32_t(sp.lenMask)
+		cp.split_prefix_count = C.uint8_t(sp.count)
+		for i := uint8(0); i < sp.count; i++ {
+			for j := 0; j < 16; j++ {
+				cp.split_prefixes[i][j] = C.uint8_t(sp.words[i][j])
+			}
+		}
+	}
 	C.ragel_c_prog_finalize(cp)
 	p.cProg = unsafe.Pointer(cp)
 	runtime.SetFinalizer(p, (*Program).freeC99Fast)
@@ -1061,6 +1070,10 @@ func (p *Program) initC99Decoder(sc *Scratch, rawTotal, decLimit, decCap int, mo
 	sd.prefix_program = 0
 	if p.prefixTally != nil {
 		sd.prefix_program = C.uintptr_t(uintptr(p.cProg))
+	}
+	sd.split_program = 0
+	if p.splitPrefixes != nil && p.splitPrefixes.count > 0 {
+		sd.split_program = C.uintptr_t(uintptr(p.cProg))
 	}
 	sd.prefix_sum, sd.prefix_stop = 0, 0
 	sd.content_enabled = C.uint32_t(sc.content.enabled)

@@ -92,6 +92,7 @@ func TestArchGate(t *testing.T) {
 			"pointer-events", "/etc/passwd", "cmd.exe", "/bin/sh",
 			"alert(", "document.cookie", "union select",
 			"invokertransformer", "objectdataprovider",
+			"homoglyph", "ro0ab", "/wep", "/wey", "!ruby/", "gopher",
 		}
 		cForbidden := []string{
 			"secvec", "snort", "yara", "mybatis", "sqlmock", "boomerang",
@@ -132,6 +133,10 @@ func TestArchGate(t *testing.T) {
 				case *ast.FuncDecl:
 					checkForbiddenIdent(t, fset, pf.name, x.Name, forbiddenWordAcronyms, forbiddenIdentSubstrs)
 				case *ast.BasicLit:
+					if x.Kind == token.INT && (strings.HasPrefix(x.Value, "0x") || strings.HasPrefix(x.Value, "0X")) {
+						checkHexASCIISmuggling(t, pf.name, fset.Position(x.Pos()).Line, x.Value[2:])
+						break
+					}
 					if x.Kind != token.STRING {
 						break
 					}
@@ -385,6 +390,302 @@ func TestArchGate(t *testing.T) {
 			return true
 		})
 	})
+}
+
+// TestC99DomainPurityGate permanently enforces domain purity across ALL C99
+// source and header files (*.c, *.h) under ragel/ and morpheme/ using a
+// channel-separated C99 lexical scanner (identifiers, comments, strict string
+// literal allowlist, and hex-ASCII smuggling detection).
+func TestC99DomainPurityGate(t *testing.T) {
+	dir, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	repoRoot := filepath.Dir(dir)
+	scanDirs := []string{
+		filepath.Join(repoRoot, "ragel"),
+		filepath.Join(repoRoot, "morpheme"),
+	}
+
+	// Temporary monotonic ratchet ONLY for pre-B1 struct ABI field identifiers
+	// declared in stream_fast.h (evasion_unicode_hits, s*_strip_*, b64_jwt*,
+	// BYTE_JWT) while Main Session completes B1 MessageSession refactor.
+	// Every other C99 file (morpheme_fast.h, morph_block.h, morpheme_tables.h,
+	// raw_block.h, and any new file) has an unconditional ceiling of 0.
+	pendingB1ABIRatchet := map[string]int{
+		"ragel/stream_fast.h":        26,
+		"ragel/stream_fast.c":        87,
+		"ragel/stream_decode_fast.c": 54,
+	}
+
+	scanned := 0
+	for _, root := range scanDirs {
+		if _, err := os.Stat(root); os.IsNotExist(err) {
+			continue
+		}
+		err := filepath.WalkDir(root, func(path string, d fs.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
+			}
+			if d.IsDir() {
+				return nil
+			}
+			name := d.Name()
+			if !strings.HasSuffix(name, ".c") && !strings.HasSuffix(name, ".h") {
+				return nil
+			}
+			scanned++
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				return err
+			}
+			rel, _ := filepath.Rel(repoRoot, path)
+			rel = filepath.ToSlash(rel)
+			abiHits := checkC99DomainPurity(t, rel, string(raw))
+			limit := pendingB1ABIRatchet[rel]
+			if abiHits > limit {
+				t.Errorf("%s: pending B1 ABI domain-identifier count = %d exceeds ratchet ceiling %d",
+					rel, abiHits, limit)
+			} else if limit > 0 && abiHits < limit {
+				t.Logf("ratchet tightening opportunity: %s pendingB1ABI %d -> %d", rel, limit, abiHits)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if scanned < 7 {
+		t.Fatalf("expected >= 7 C99 .c/.h files under ragel/ and morpheme/, scanned only %d", scanned)
+	}
+}
+
+func checkC99DomainPurity(t *testing.T, name, src string) (pendingABIHits int) {
+	t.Helper()
+	forbiddenCWords := map[string]bool{
+		"secvec": true, "snort": true, "yara": true, "suricata": true,
+		"mybatis": true, "sqlmock": true, "boomerang": true, "clickjack": true,
+		"webshell": true, "malicious": true, "attack": true, "smuggling": true,
+		"ysoserial": true, "exploit": true, "backdoor": true, "sqlinjection": true,
+		"sqli": true, "xss": true, "ssrf": true, "cmdi": true,
+		"ssti": true, "xxe": true, "csrf": true, "waf": true,
+		"log4j": true, "log4shell": true, "jndi": true, "homoglyph": true,
+		"eyj": true, "subshell": true, "dunder": true,
+		"gopher": true, "vbscript": true, "javascript": true, "fastjson": true,
+		"pickle": true, "hessian": true, "viewstate": true,
+		"mysql": true, "mssql": true, "postgres": true, "oracle": true,
+		"ldap": true, "ldaps": true, "malware": true, "trojan": true,
+		"shellcode": true, "owasp": true, "phish": true, "benign": true,
+		"threat": true, "danger": true,
+	}
+	// Pre-B1 struct ABI tokens tracked by pendingB1ABIRatchet (ceiling 0 outside stream_fast.{c,h}/stream_decode_fast.c).
+	pendingABIWords := map[string]bool{
+		"evasion": true,
+		"jwt":     true,
+	}
+	pendingABISubstrs := []string{
+		"strip_shell", "strip_esc_el", "strip_json_split", "b64_jwt", "byte_jwt",
+	}
+	forbiddenCCommentTerms := []string{
+		"log4j", "log4shell", "jndi", "sql inline", "sqli", "webshell",
+		"homoglyph", "ysoserial", "fastjson", "mybatis", "secvec",
+		"vbscript", "javascript", "gopher", "deserializ", "pickle",
+		"viewstate", "php_obj", "attack", "exploit", "malware",
+		"shellcode", "cve-", "benign",
+	}
+	pendingABICommentTerms := []string{
+		"evasion", "jwt",
+	}
+	allowedCStringLits := map[string]bool{
+		"0123456789abcdef": true, "0123456789ABCDEF": true,
+		// W3C HTML5 named character references (stream_fast.h RAGEL_SD_NAMED_ENTITIES)
+		"&lt;": true, "&gt;": true, "&amp;": true, "&quot;": true, "&apos;": true,
+		"&tab;": true, "&newline;": true, "&comma;": true, "&colon;": true,
+		"&sol;": true, "&lpar;": true, "&rpar;": true,
+	}
+	allowedISASubstrs := []string{"avx2", "avx512", "popcnt", "neon", "sve", "sse4"}
+
+	line := 1
+	n := len(src)
+	i := 0
+	for i < n {
+		c := src[i]
+		if c == '\n' {
+			line++
+			i++
+			continue
+		}
+		// 1. Preprocessor #include "..." -> skip entire line
+		if c == '#' {
+			end := i
+			for end < n && src[end] != '\n' {
+				end++
+			}
+			if strings.Contains(src[i:end], "include") {
+				i = end
+				continue
+			}
+		}
+		// 2. Line comment //
+		if c == '/' && i+1 < n && src[i+1] == '/' {
+			start := i
+			for i < n && src[i] != '\n' {
+				i++
+			}
+			low := strings.ToLower(src[start:i])
+			for _, bad := range forbiddenCCommentTerms {
+				if strings.Contains(low, bad) {
+					t.Errorf("%s:%d: forbidden domain term %q in C99 comment", name, line, bad)
+				}
+			}
+			for _, pend := range pendingABICommentTerms {
+				if strings.Contains(low, pend) {
+					pendingABIHits++
+				}
+			}
+			continue
+		}
+		// 3. Block comment /* ... */
+		if c == '/' && i+1 < n && src[i+1] == '*' {
+			startLine := line
+			start := i
+			i += 2
+			for i+1 < n && !(src[i] == '*' && src[i+1] == '/') {
+				if src[i] == '\n' {
+					line++
+				}
+				i++
+			}
+			if i+1 < n {
+				i += 2
+			}
+			low := strings.ToLower(src[start:i])
+			for _, bad := range forbiddenCCommentTerms {
+				if strings.Contains(low, bad) {
+					t.Errorf("%s:%d: forbidden domain term %q in C99 block comment", name, startLine, bad)
+				}
+			}
+			for _, pend := range pendingABICommentTerms {
+				if strings.Contains(low, pend) {
+					pendingABIHits++
+				}
+			}
+			continue
+		}
+		// 4. Char literal '...' -> skip
+		if c == '\'' {
+			i++
+			for i < n && src[i] != '\'' {
+				if src[i] == '\\' && i+1 < n {
+					i += 2
+					continue
+				}
+				i++
+			}
+			if i < n {
+				i++
+			}
+			continue
+		}
+		// 5. String literal "..." -> strict allowlist for any literal with >=2 bytes
+		if c == '"' {
+			startLine := line
+			start := i + 1
+			i++
+			for i < n && src[i] != '"' {
+				if src[i] == '\\' && i+1 < n {
+					i += 2
+					continue
+				}
+				if src[i] == '\n' {
+					line++
+				}
+				i++
+			}
+			raw := src[start:i]
+			if i < n {
+				i++
+			}
+			if len(raw) >= 2 && !allowedCStringLits[raw] {
+				isISA := false
+				low := strings.ToLower(raw)
+				for _, isa := range allowedISASubstrs {
+					if strings.Contains(low, isa) {
+						isISA = true
+						break
+					}
+				}
+				if !isISA {
+					t.Errorf("%s:%d: non-whitelisted C99 string literal %q; inject via caller Spec/table",
+						name, startLine, raw)
+				}
+			}
+			continue
+		}
+		// 6. Hex constant 0x... -> anti-smuggling ASCII check
+		if c == '0' && i+2 < n && (src[i+1] == 'x' || src[i+1] == 'X') {
+			start := i + 2
+			j := start
+			for j < n && ((src[j] >= '0' && src[j] <= '9') || (src[j] >= 'a' && src[j] <= 'f') || (src[j] >= 'A' && src[j] <= 'F')) {
+				j++
+			}
+			checkHexASCIISmuggling(t, name, line, src[start:j])
+			i = j
+			continue
+		}
+		// 7. Identifier -> split on '_' and check exact words + composite substrings
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' {
+			start := i
+			for i < n && ((src[i] >= 'a' && src[i] <= 'z') || (src[i] >= 'A' && src[i] <= 'Z') || (src[i] >= '0' && src[i] <= '9') || src[i] == '_') {
+				i++
+			}
+			ident := src[start:i]
+			low := strings.ToLower(ident)
+			for _, sub := range pendingABISubstrs {
+				if strings.Contains(low, sub) {
+					pendingABIHits++
+				}
+			}
+			for _, seg := range strings.Split(low, "_") {
+				if forbiddenCWords[seg] {
+					t.Errorf("%s:%d: forbidden domain token %q in C99 identifier %q", name, line, seg, ident)
+				}
+				if pendingABIWords[seg] {
+					pendingABIHits++
+				}
+			}
+			continue
+		}
+		i++
+	}
+	return pendingABIHits
+}
+
+func checkHexASCIISmuggling(t *testing.T, file string, line int, hexDigits string) {
+	if len(hexDigits) < 8 || len(hexDigits) > 16 || len(hexDigits)%2 != 0 {
+		return
+	}
+	var buf [8]byte
+	n := len(hexDigits) / 2
+	for k := 0; k < n; k++ {
+		v, err := strconv.ParseUint(hexDigits[2*k:2*k+2], 16, 8)
+		if err != nil || v < 0x20 || v > 0x7e {
+			return
+		}
+		buf[k] = byte(v)
+	}
+	// Ignore uniform bitmasks like 0x20202020 / 0x7f7f7f7f (<=2 distinct bytes)
+	if strings.Count(string(buf[:n]), string(buf[0])) >= n-1 {
+		return
+	}
+	decoded := strings.ToLower(string(buf[:n]))
+	for _, bad := range []string{"proto", "const", "class", "ro0a", "gasv", "aced", "phar", "jndi", "http", "data", "eyj", "exec", "ruby", "java", "ldap", "gopher"} {
+		if strings.Contains(decoded, bad) {
+			t.Errorf("%s:%d: hex-encoded ASCII domain magic 0x%s (%q); inject via caller Spec",
+				file, line, hexDigits, decoded)
+			return
+		}
+	}
 }
 
 func isArchFactOrViewFile(name string) bool {

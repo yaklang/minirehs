@@ -370,6 +370,7 @@ func (o RegionOutput) resolveView(spec ViewSpec) (data []byte, mask [4]uint64, t
 }
 
 // ClassifyView runs a compiled whole-view ASCIIClassifier on the selected view.
+// HOT-RESCAN-BYTES: promote TrackRaw/TrackDecoded whole-field classifiers to single-pass observation.
 func (o RegionOutput) ClassifyView(v ViewSpec, p *ASCIIClassifier) (uint64, bool) {
 	if p == nil {
 		return 0, false
@@ -383,6 +384,7 @@ func (o RegionOutput) ClassifyView(v ViewSpec, p *ASCIIClassifier) (uint64, bool
 
 // PrefixView runs PrefixClasses on the selected view and returns the accepted
 // prefix bits, end offset, and next byte (if end < len(data)).
+// HOT-RESCAN-BYTES: promote TrackRaw/TrackDecoded prefix classifiers to single-pass anchor observation.
 func (o RegionOutput) PrefixView(v ViewSpec, p *ASCIIClassifier) (bits uint64, end int, next byte, ok bool) {
 	if p == nil {
 		return 0, 0, 0, false
@@ -398,47 +400,8 @@ func (o RegionOutput) PrefixView(v ViewSpec, p *ASCIIClassifier) (bits uint64, e
 	return bits, end, next, true
 }
 
-// TerminalView runs LiteralMask.Terminal on the selected view (optionally skipping byte 0).
-func (o RegionOutput) TerminalView(v ViewSpec, p *LiteralMask, skipFirst bool) (uint64, bool) {
-	if p == nil {
-		return 0, false
-	}
-	data, _, _, _, ok := o.resolveView(v)
-	if !ok {
-		return 0, false
-	}
-	if skipFirst {
-		if len(data) < 2 {
-			return 0, true
-		}
-		data = data[1:]
-	}
-	lo, _ := p.Terminal(data)
-	return lo, true
-}
-
-// ClassifyPresence evaluates a compiled ASCIIPresencePlan on the committed track.
-func (o RegionOutput) ClassifyPresence(t TrackKind, p *ASCIIPresencePlan, useExact bool) (uint64, bool) {
-	if p == nil {
-		return 0, false
-	}
-	vk := ViewRaw
-	if t == TrackDecoded {
-		vk = ViewDecoded
-	}
-	data, mask, _, _, ok := o.resolveView(ViewSpec{Kind: vk})
-	if !ok {
-		return 0, false
-	}
-	var exact *[2]uint64
-	if useExact && (mask[2]|mask[3]) == 0 {
-		ex := [2]uint64{mask[0], mask[1]}
-		exact = &ex
-	}
-	return p.Classify(data, exact), true
-}
-
 // MatchViewMask runs a compiled LiteralMask over the selected view.
+// HOT-RESCAN-BYTES: promote TrackRaw/TrackDecoded masks to Program.ObserveMasks.
 func (o RegionOutput) MatchViewMask(v ViewSpec, m *LiteralMask) ([2]uint64, bool) {
 	if m == nil {
 		return [2]uint64{}, false
@@ -467,10 +430,10 @@ type TextViewFacts struct {
 	Mask       [4]uint64
 }
 
-// ClassifyFoldedScript folds Unicode Han script runs to 'H' and fullwidth
+// ClassifyFoldedScriptOn folds Unicode Han script runs to 'H' and fullwidth
 // CJK punctuation to ASCII into the reusable view scratch buffer, then matches
-// a caller-compiled ASCIIClassifier DFA with zero heap allocations.
-func (o RegionOutput) ClassifyFoldedScript(v ViewSpec, c *ASCIIClassifier, maxBytes int) (uint64, bool) {
+// c with zero heap allocations (cold <1% gated evaluator).
+func (c *ASCIIClassifier) ClassifyFoldedScriptOn(o RegionOutput, v ViewSpec, maxBytes int) (uint64, bool) {
 	if c == nil {
 		return 0, false
 	}
@@ -525,9 +488,14 @@ func (o RegionOutput) ClassifyFoldedScript(v ViewSpec, c *ASCIIClassifier, maxBy
 	return c.Classify(buf[:n]), true
 }
 
-// EvalTextView evaluates a compiled TextPlan (optionally with WordPlan prefix
-// admission) over the selected view without exposing input bytes.
-func (o RegionOutput) EvalTextView(v ViewSpec, p *TextPlan, words *WordPlan, prefixForms *ASCIIClassifier, accept func(WordFacts) bool) (TextViewFacts, bool) {
+// Deprecated: B3-COLD-SHIM: use c.ClassifyFoldedScriptOn(o, v, maxBytes).
+func (o RegionOutput) ClassifyFoldedScript(v ViewSpec, c *ASCIIClassifier, maxBytes int) (uint64, bool) {
+	return c.ClassifyFoldedScriptOn(o, v, maxBytes)
+}
+
+// EvalOn evaluates a compiled TextPlan (optionally with WordPlan prefix
+// admission) over the selected view without exposing input bytes (cold <1% gated evaluator).
+func (p *TextPlan) EvalOn(o RegionOutput, v ViewSpec, words *WordPlan, prefixForms *ASCIIClassifier, accept func(WordFacts) bool) (TextViewFacts, bool) {
 	if p == nil {
 		return TextViewFacts{}, false
 	}
@@ -567,6 +535,11 @@ func (o RegionOutput) EvalTextView(v ViewSpec, p *TextPlan, words *WordPlan, pre
 		WordReject: rej,
 		Mask:       r.Mask,
 	}, true
+}
+
+// Deprecated: B3-COLD-SHIM: use p.EvalOn(o, v, words, prefixForms, accept).
+func (o RegionOutput) EvalTextView(v ViewSpec, p *TextPlan, words *WordPlan, prefixForms *ASCIIClassifier, accept func(WordFacts) bool) (TextViewFacts, bool) {
+	return p.EvalOn(o, v, words, prefixForms, accept)
 }
 
 // FormViewOptions parameterizes generic key=value assignment analysis over a view.
@@ -646,8 +619,8 @@ func allWordRunsPassWordPlan(b []byte, wp *WordPlan) bool {
 	return true
 }
 
-// EvalFormView evaluates a compiled FormPlan over the selected view.
-func (o RegionOutput) EvalFormView(v ViewSpec, p *FormPlan, opts FormViewOptions) (FormViewFacts, bool) {
+// EvalOn evaluates a compiled FormPlan over the selected view (cold <1% gated evaluator).
+func (p *FormPlan) EvalOn(o RegionOutput, v ViewSpec, opts FormViewOptions) (FormViewFacts, bool) {
 	if p == nil {
 		return FormViewFacts{}, false
 	}
@@ -734,6 +707,11 @@ func (o RegionOutput) EvalFormView(v ViewSpec, p *FormPlan, opts FormViewOptions
 	return out, true
 }
 
+// Deprecated: B3-COLD-SHIM: use p.EvalOn(o, v, opts).
+func (o RegionOutput) EvalFormView(v ViewSpec, p *FormPlan, opts FormViewOptions) (FormViewFacts, bool) {
+	return p.EvalOn(o, v, opts)
+}
+
 // RecordViewFacts reports accepted profiles of a compiled RecordPlan.
 type RecordViewFacts struct {
 	Checked          bool
@@ -752,8 +730,8 @@ type RecordSpanRule struct {
 	RejectMask      *LiteralMask
 }
 
-// EvalRecordView evaluates a compiled RecordPlan over the selected view.
-func (o RegionOutput) EvalRecordView(v ViewSpec, p *RecordPlan, spanRule *RecordSpanRule) (RecordViewFacts, bool) {
+// EvalOn evaluates a compiled RecordPlan over the selected view (cold <1% gated evaluator).
+func (p *RecordPlan) EvalOn(o RegionOutput, v ViewSpec, spanRule *RecordSpanRule) (RecordViewFacts, bool) {
 	if p == nil {
 		return RecordViewFacts{}, false
 	}
@@ -793,6 +771,11 @@ func (o RegionOutput) EvalRecordView(v ViewSpec, p *RecordPlan, spanRule *Record
 	out.RootArray = r.RootArray()
 	out.HasRootScalar = r.HasRootScalar()
 	return out, true
+}
+
+// Deprecated: B3-COLD-SHIM: use p.EvalOn(o, v, spanRule).
+func (o RegionOutput) EvalRecordView(v ViewSpec, p *RecordPlan, spanRule *RecordSpanRule) (RecordViewFacts, bool) {
+	return p.EvalOn(o, v, spanRule)
 }
 
 // IPScope classifies a parsed IPv4/IPv6 authority address per RFC 1918/3927/4291/6598.
@@ -1140,7 +1123,6 @@ type ReferenceViewFacts struct {
 	StartsHTTPS           bool
 	StartsSlashSlash      bool
 	StartsTripleSlash     bool
-	HasDotSlashBack       bool
 	HasSocketPath         bool
 	RootKeyMatched        bool
 	RootStartsHTTP        bool
@@ -1185,6 +1167,7 @@ func (m *referenceViewMemo) read(ref *ReferencePlan, data []byte) ReferenceFacts
 
 // EvalReferenceView evaluates a compiled ReferencePlan over the selected view,
 // computing RFC 3986 facts, host/domain FNV-1a hashes, and IP authority scope.
+// HOT-RESCAN-BYTES: promote RFC 3986 authority/IP classification to single-pass observation.
 func (o RegionOutput) EvalReferenceView(v ViewSpec, ref *ReferencePlan, opts ReferenceViewOptions) (ReferenceViewFacts, bool) {
 	if ref == nil {
 		return ReferenceViewFacts{}, false
@@ -1656,37 +1639,6 @@ func checkDelegatedTail(ref *ReferencePlan, tail []byte, opts ReferenceViewOptio
 	}
 }
 
-func isExternalRefCandidate(ref *ReferencePlan, val []byte, pct *PercentPlan, origHost, origDom uint64, d *regionDelivery) bool {
-	if len(val) < 6 {
-		return false
-	}
-	b := val
-	if pct != nil && bytes.IndexByte(val, '%') >= 0 && len(val) <= 1024 && d != nil {
-		if d.views == nil {
-			d.views = new(regionViewCache)
-		}
-		if dec, ok := pct.Decode(d.views.scalarBuf1[:0], val, nil); ok && len(dec) >= 6 {
-			b = dec
-		}
-	}
-	rf := ref.Read(b)
-	if rf.Status != 0 || rf.Dirty || rf.Start < 0 || rf.End <= rf.Start || rf.End > len(b) {
-		return false
-	}
-	if !rf.Host.Qualified {
-		return false
-	}
-	auth := b[rf.Start:rf.End]
-	if rf.At >= rf.Start && rf.At < rf.End {
-		auth = b[rf.At+1 : rf.End]
-	}
-	hh, dh := fnv1aHostDomainHashes(auth)
-	if origHost != 0 && (hh == origHost || (dh != 0 && dh == origDom)) {
-		return false
-	}
-	return !rf.Relative || rf.Count >= 2 || rf.Changed
-}
-
 func evalRefFormKind(data []byte, ref *ReferencePlan, opts ReferenceViewOptions, d *regionDelivery, mask *[4]uint64) uint8 {
 	if d == nil {
 		return 0
@@ -1957,9 +1909,9 @@ func CompileKVSchemaPlan(spec KVSchemaSpec) *KVSchemaPlan {
 	return &KVSchemaPlan{spec: spec, requiredMask: req}
 }
 
-// EvalKVSchema validates the active raw/decoded pair against a caller-compiled
-// KVSchemaPlan without exposing raw or decoded slices outside package ragel.
-func (o RegionOutput) EvalKVSchema(p *KVSchemaPlan, expectedHash uint64) bool {
+// EvalOn validates the active raw/decoded pair against p without exposing
+// raw or decoded slices outside package ragel (cold <1% gated evaluator).
+func (p *KVSchemaPlan) EvalOn(o RegionOutput, expectedHash uint64) bool {
 	if p == nil || expectedHash == 0 {
 		return false
 	}
@@ -2059,6 +2011,11 @@ func (o RegionOutput) EvalKVSchema(p *KVSchemaPlan, expectedHash uint64) bool {
 	return seen&p.requiredMask == p.requiredMask && wire+len(sp.RawSuffix) == len(raw)
 }
 
+// Deprecated: B3-COLD-SHIM: use p.EvalOn(o, expectedHash).
+func (o RegionOutput) EvalKVSchema(p *KVSchemaPlan, expectedHash uint64) bool {
+	return p.EvalOn(o, expectedHash)
+}
+
 func fnv1a64ExactBytes(b []byte) uint64 {
 	const (
 		offset64 = 14695981039346656037
@@ -2147,9 +2104,9 @@ func CompileQueryURLSchemaPlan(spec QueryURLSchemaSpec) *QueryURLSchemaPlan {
 	return &QueryURLSchemaPlan{spec: spec}
 }
 
-// EvalQueryURLOrProse checks whether TrackRaw or TrackDecoded matches the
-// caller-declared URL query schema or plain prose sentence shape.
-func (o RegionOutput) EvalQueryURLOrProse(t TrackKind, p *QueryURLSchemaPlan) bool {
+// EvalOn checks whether TrackRaw or TrackDecoded matches the caller-declared
+// URL query schema or plain prose sentence shape (cold <1% gated evaluator).
+func (p *QueryURLSchemaPlan) EvalOn(o RegionOutput, t TrackKind) bool {
 	if p == nil {
 		return false
 	}
@@ -2239,6 +2196,11 @@ func (o RegionOutput) EvalQueryURLOrProse(t TrackKind, p *QueryURLSchemaPlan) bo
 	return spaces >= sp.MinProseSpaces && hasSentencePunct
 }
 
+// Deprecated: B3-COLD-SHIM: use p.EvalOn(o, t).
+func (o RegionOutput) EvalQueryURLOrProse(t TrackKind, p *QueryURLSchemaPlan) bool {
+	return p.EvalOn(o, t)
+}
+
 func (p *QueryURLSchemaPlan) matchQueryURL(rest []byte) bool {
 	sp := &p.spec
 	host, path, ok := bytes.Cut(rest, []byte("/"))
@@ -2320,9 +2282,10 @@ func CompileLineEnclosurePlan(spec LineEnclosureSpec) *LineEnclosurePlan {
 	return &LineEnclosurePlan{spec: spec}
 }
 
-// EvalLineEnclosure verifies that every occurrence of spec.Tokens outside fenced
-// blocks appears enclosed within inline delimiters, table rows, comments, or quotes.
-func (o RegionOutput) EvalLineEnclosure(t TrackKind, p *LineEnclosurePlan, allowDoc, allowCode bool) bool {
+// EvalOn verifies that every occurrence of spec.Tokens outside fenced blocks
+// appears enclosed within inline delimiters, table rows, comments, or quotes
+// (cold <1% gated evaluator).
+func (p *LineEnclosurePlan) EvalOn(o RegionOutput, t TrackKind, allowDoc, allowCode bool) bool {
 	if p == nil || (!allowDoc && !allowCode) || len(p.spec.Tokens) == 0 {
 		return false
 	}
@@ -2393,6 +2356,11 @@ func (o RegionOutput) EvalLineEnclosure(t TrackKind, p *LineEnclosurePlan, allow
 	return found
 }
 
+// Deprecated: B3-COLD-SHIM: use p.EvalOn(o, t, allowDoc, allowCode).
+func (o RegionOutput) EvalLineEnclosure(t TrackKind, p *LineEnclosurePlan, allowDoc, allowCode bool) bool {
+	return p.EvalOn(o, t, allowDoc, allowCode)
+}
+
 func indexFoldASCIIBytes(b []byte, needle string) int {
 	n := len(needle)
 	if n == 0 || len(b) < n {
@@ -2452,8 +2420,6 @@ const (
 	SpanRelLinkedCall
 	SpanRelLinkCallEnd
 	SpanRelReportKeyTail
-	SpanRelMacroProtoRelURL
-	SpanRelPrivateTail
 	SpanRelOperandPlacement
 )
 
@@ -2472,20 +2438,17 @@ type SpanRelationQuery struct {
 	ExpectedSpan   string
 	OptionalSuffix string
 	RejectRawMask  *LiteralMask
-	Literals       *LiteralMask
-	PrefixPlan     *ASCIIClassifier
 }
 
 // SpanRelationResult reports bounded geometry outcomes with zero borrowed slices.
 type SpanRelationResult struct {
 	Matched bool
 	End     int
-	Mask    uint64
 }
 
-// EvalSpanRelation executes a bounded span-boundary check over TrackRaw or TrackDecoded
-// inside package ragel without exposing raw or normalized byte slices.
-func (o RegionOutput) EvalSpanRelation(t TrackKind, q SpanRelationQuery) SpanRelationResult {
+// EvalOn executes a bounded span-boundary check over TrackRaw or TrackDecoded
+// inside package ragel without exposing raw or normalized byte slices (cold <1% gated evaluator).
+func (q SpanRelationQuery) EvalOn(o RegionOutput, t TrackKind) SpanRelationResult {
 	d := o.delivery
 	if d == nil || o.lane == nil || d.activeLane != o.lane || o.lane.Stats.ZeroSignalCertified {
 		return SpanRelationResult{}
@@ -2662,53 +2625,6 @@ func (o RegionOutput) EvalSpanRelation(t TrackKind, q SpanRelationQuery) SpanRel
 		matched := a == len(raw)-q.KeyLen-1 && z == a+1 && bytes.Equal(view[start+1:], raw[z:])
 		return SpanRelationResult{Matched: matched}
 
-	case SpanRelMacroProtoRelURL:
-		if len(view) < 6 || len(view) > 1024 || view[0] != '/' || view[1] != '/' {
-			return SpanRelationResult{}
-		}
-		// Clean protocol-relative URL containing only uppercase {MACRO} placeholders.
-		inBrace := false
-		hasMacro := false
-		for i := 2; i < len(view); i++ {
-			c := view[i]
-			if c <= ' ' || c >= 0x7f || c == '<' || c == '>' || c == '"' || c == '\'' || c == '\\' || c == '`' {
-				return SpanRelationResult{}
-			}
-			if c == '{' {
-				if inBrace {
-					return SpanRelationResult{}
-				}
-				inBrace = true
-				hasMacro = true
-				continue
-			}
-			if c == '}' {
-				if !inBrace {
-					return SpanRelationResult{}
-				}
-				inBrace = false
-				continue
-			}
-			if inBrace && !((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') {
-				return SpanRelationResult{}
-			}
-		}
-		return SpanRelationResult{Matched: hasMacro && !inBrace}
-
-	case SpanRelPrivateTail:
-		if len(view) < 3 {
-			return SpanRelationResult{}
-		}
-		tail := view
-		if q.MaxWidth > 0 && len(tail) > q.MaxWidth {
-			tail = tail[len(tail)-q.MaxWidth:]
-		}
-		if q.Literals != nil {
-			lo, hi := q.Literals.Matches(tail)
-			return SpanRelationResult{Matched: (lo | hi) != 0, Mask: lo}
-		}
-		return SpanRelationResult{}
-
 	case SpanRelOperandPlacement:
 		// Generic bounded neighbor-layout placement verification for a single
 		// separator-bounded chain span (`wordList`=1, `tagList`=2, `caption`=3).
@@ -2867,4 +2783,9 @@ func (o RegionOutput) EvalSpanRelation(t TrackKind, q SpanRelationQuery) SpanRel
 		return SpanRelationResult{}
 	}
 	return SpanRelationResult{}
+}
+
+// Deprecated: B3-COLD-SHIM: use q.EvalOn(o, t).
+func (o RegionOutput) EvalSpanRelation(t TrackKind, q SpanRelationQuery) SpanRelationResult {
+	return q.EvalOn(o, t)
 }

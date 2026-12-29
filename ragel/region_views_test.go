@@ -111,7 +111,7 @@ func TestRegionViewsTextProjection(t *testing.T) {
 		r := plan.Start(nil)
 		status := r.Feed([]byte(text), true, nil)
 		want := TextViewFacts{Bytes: r.Bytes, Words: r.Words, Forms: r.Forms, Classes: r.Classes, Mask: r.Mask, Status: status}
-		if got, ok := o.EvalTextView(ViewSpec{Kind: kind}, plan, nil, nil, nil); !ok || got != want {
+		if got, ok := plan.EvalOn(o, ViewSpec{Kind: kind}, nil, nil, nil); !ok || got != want {
 			t.Fatalf("view %d %q got %+v, want %+v", kind, text, got, want)
 		}
 	}
@@ -123,7 +123,7 @@ func TestRegionViewsTextProjection(t *testing.T) {
 		if d.views.text[ViewRaw].plan != p || d.views.text[ViewDecoded].plan != p {
 			t.Fatal("missing per-track memo")
 		}
-		if _, ok := o.EvalTextView(ViewSpec{Kind: ViewRaw, MaxBytes: len(text) - 1}, p, nil, nil, nil); ok {
+		if _, ok := p.EvalOn(o, ViewSpec{Kind: ViewRaw, MaxBytes: len(text) - 1}, nil, nil, nil); ok {
 			t.Fatal("cached view exceeded limit")
 		}
 		check(o, ViewRaw, text, other)
@@ -134,7 +134,7 @@ func TestRegionViewsTextProjection(t *testing.T) {
 	check(o, ViewJSON, "Abc", p)
 	check(o, ViewRaw, `\u0041bc`, p)
 	if n := testing.AllocsPerRun(100, func() {
-		if _, ok := o.EvalTextView(ViewSpec{Kind: ViewRaw}, p, nil, nil, nil); !ok {
+		if _, ok := p.EvalOn(o, ViewSpec{Kind: ViewRaw}, nil, nil, nil); !ok {
 			t.Fatal("unavailable text view")
 		}
 	}); n != 0 {
@@ -142,14 +142,30 @@ func TestRegionViewsTextProjection(t *testing.T) {
 	}
 }
 
-func TestWireFormatEmbeddedPHPAndDualViewState(t *testing.T) {
+func TestWireFormatEmbeddedRecordAndDualPrefixDecode(t *testing.T) {
 	m0, err := CompileLiteralMask([]LiteralBit{{Bit: 0, Text: "alpha"}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	wire, err := CompileWireFormatPlan(WireFormatSpec{
 		Masks:          [WireFormatMaxMasks]*LiteralMask{0: m0},
-		MaskFormatGate: [WireFormatMaxMasks]WireFormatBits{0: WireFmtDotNet},
+		MaskFormatGate: [WireFormatMaxMasks]WireFormatBits{0: WireFmtSlot1},
+		Containers: WireContainerSpec{
+			BinaryRules: []WireBinaryRule{
+				{Format: WireFmtSlot1, MinLen: 8, Prefix: []byte{0xff, 0x01}},
+			},
+			TextRules: []WireTextRule{
+				{
+					Kind:           WireTextEmbeddedColonLenQuoted,
+					Format:         WireFmtSlot2,
+					AllowPlus:      true,
+					NeedByte:       '{',
+					LeadSet:        BuildByteSetMask("OoCc"),
+					PreBoundarySet: BuildByteSetMask(`{;"' =`),
+				},
+			},
+			EncodedPrefixes: []string{"/wEP", "/wEY"},
+		},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -157,13 +173,13 @@ func TestWireFormatEmbeddedPHPAndDualViewState(t *testing.T) {
 	d, sc := new(regionDelivery), new(Scratch)
 	o := bindViewTracks(d, sc, `{O:1:"a":`, "")
 	wf, ok := o.EvalWireFormat(TrackRaw, wire, false)
-	if !ok || wf.Formats&WireFmtPHP == 0 {
-		t.Fatalf("expected embedded PHP prefix without closing brace, got ok=%v formats=%#x", ok, wf.Formats)
+	if !ok || wf.Formats&WireFmtSlot2 == 0 {
+		t.Fatalf("expected embedded length-prefixed record without closing brace, got ok=%v formats=%#x", ok, wf.Formats)
 	}
-	// First token `/wEP` decodes cleanly without matching m0; second token `/wEY` decodes to "alpha".
+	// First token decodes cleanly without matching m0; second token decodes to "alpha".
 	o = bindViewTracks(d, sc, "/wEPAAAAAAAA /wEYYWxwaGE=", "")
 	wf, ok = o.EvalWireFormat(TrackRaw, wire, false)
-	if !ok || wf.Formats&WireFmtDotNet == 0 || wf.MaskHits[0][0]&1 == 0 {
-		t.Fatalf("expected dual /wEP + /wEY ViewState hits, got ok=%v formats=%#x hits=%#x", ok, wf.Formats, wf.MaskHits[0])
+	if !ok || wf.Formats&WireFmtSlot1 == 0 || wf.MaskHits[0][0]&1 == 0 {
+		t.Fatalf("expected dual prefix-decoded binary hits, got ok=%v formats=%#x hits=%#x", ok, wf.Formats, wf.MaskHits[0])
 	}
 }

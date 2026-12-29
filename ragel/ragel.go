@@ -161,8 +161,21 @@ type Builder struct {
 	numMorphClasses int
 	morphClassNames []string
 	morphRules      []morphRuleSpec
-	enclBadLinks    []string
-	enclCellPlan    *TextPlan
+	enclBadLinks        []string
+	enclCellPlan        *TextPlan
+	decodeSplitPrefixes []string
+}
+
+// DecodeSplitPrefixes registers lowercase ASCII-alpha prefixes (lengths 1..15,
+// up to 32 unique entries) across which embedded tab/CR/LF control bytes before
+// a ':' delimiter are folded away during inline normalization. When empty, no
+// prefix-internal control-byte folding occurs.
+func (b *Builder) DecodeSplitPrefixes(prefixes ...string) {
+	for _, s := range prefixes {
+		if s != "" {
+			b.decodeSplitPrefixes = append(b.decodeSplitPrefixes, s)
+		}
+	}
 }
 
 // ExcludeEnclosureSchemes registers lowercase URI scheme prefixes (e.g.

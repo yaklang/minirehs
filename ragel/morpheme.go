@@ -27,16 +27,16 @@ func (s MorphemeStatus) HasOverflow() bool {
 // MorphemePairFlags records single-pass structural 2-gram and 3-gram cues observed
 // across raw and decoded tracks without requiring secondary string/byte rescans.
 const (
-	MorphPairDoubleDotSlash  uint32 = 1 << 0  // "../" or "..\"
-	MorphPairSemiDashComment uint32 = 1 << 1  // ";--" or "; --"
-	MorphPairJWTEyJ          uint32 = 1 << 2  // "eyJ" (exact case)
-	MorphPairPercent25       uint32 = 1 << 3  // "%25"
-	MorphPairPercent00       uint32 = 1 << 4  // "%00"
-	MorphPairDollarBrace     uint32 = 1 << 5  // "${" or "$("
-	MorphPairDoubleBrace     uint32 = 1 << 6  // "{{", "{%", or "<%"
-	MorphPairTagOpen         uint32 = 1 << 7  // "<a".."<z", "</", "<!", "<?"
-	MorphPairProtoSlash      uint32 = 1 << 8  // "//" or "\\"
-	MorphPairDunder          uint32 = 1 << 9  // "__"
+	MorphPairDoubleDotSlash   uint32 = 1 << 0  // "../" or "..\"
+	MorphPairSemiDashComment  uint32 = 1 << 1  // ";--" or "; --"
+	// bit 2 reserved
+	MorphPairPercent25        uint32 = 1 << 3  // "%25"
+	MorphPairPercent00        uint32 = 1 << 4  // "%00"
+	MorphPairDollarBrace      uint32 = 1 << 5  // "${" or "$("
+	MorphPairDoubleBrace      uint32 = 1 << 6  // "{{", "{%", or "<%"
+	MorphPairTagOpen          uint32 = 1 << 7  // "<a".."<z", "</", "<!", "<?"
+	MorphPairProtoSlash       uint32 = 1 << 8  // "//" or "\\"
+	MorphPairDoubleUnderscore uint32 = 1 << 9  // "__"
 	MorphPairCommentOpen     uint32 = 1 << 10 // "/*" or "<!--"
 	MorphPairArrowOrAssign   uint32 = 1 << 11 // "=>", "->", or ":="
 	MorphPairQuoteAdjOp      uint32 = 1 << 12 // quote adjacent to operator/delimiter
@@ -88,7 +88,7 @@ const (
 	MorphCompElementStart
 	MorphCompClosedElement
 	MorphCompPipeline
-	MorphCompSubshellTmpl
+	MorphCompInterpBlock
 	MorphCompPathSeq
 	MorphCompClause
 )
@@ -614,10 +614,6 @@ func morphObservePairAt(data []byte, n, idx int, seenOpenMask *uint8, eqCnt, dot
 		} else if idx+3 < n && data[idx+1] == ' ' && data[idx+2] == '-' && data[idx+3] == '-' {
 			*pairFlags |= MorphPairSemiDashComment
 		}
-	case 'e':
-		if idx+2 < n && data[idx+1] == 'y' && data[idx+2] == 'J' {
-			*pairFlags |= MorphPairJWTEyJ
-		}
 	case '%':
 		if idx+2 < n {
 			if data[idx+1] == '2' && data[idx+2] == '5' {
@@ -673,7 +669,7 @@ func morphObservePairAt(data []byte, n, idx int, seenOpenMask *uint8, eqCnt, dot
 		}
 	case '_':
 		if idx+1 < n && data[idx+1] == '_' {
-			*pairFlags |= MorphPairDunder
+			*pairFlags |= MorphPairDoubleUnderscore
 		}
 	case ':':
 		if idx+1 < n && data[idx+1] == '=' {
@@ -1023,13 +1019,10 @@ func (sum *MorphemeSummary) scanTrackGo(mp *compiledMorphemeProg, data []byte, v
 						if wlen < 7 {
 							kwHash = (kwHash << 5) | uint64(lo-'a'+1)
 						}
-						if c == 'e' && i+2 < n && data[i+1] == 'y' && data[i+2] == 'J' {
-							pairFlags |= MorphPairJWTEyJ
-						}
 					} else if (c >= '0' && c <= '9') || c == '_' {
 						pureAlpha = false
 						if c == '_' && i+1 < n && data[i+1] == '_' {
-							pairFlags |= MorphPairDunder
+							pairFlags |= MorphPairDoubleUnderscore
 						}
 					} else {
 						break

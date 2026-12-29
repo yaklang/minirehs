@@ -124,7 +124,7 @@ func TestPercentForkProbe(t *testing.T) {
 		for _, end := range []int{at + 1, at + 2, at + 3, len(raw)} {
 			sd.decLimit = end
 			var ref StreamStats
-			step := decodeOneStep(raw[at:end], raw[:at], 0, false, false, false, false, false, false, -1, &ref)
+			step := decodeOneStep(nil, raw[at:end], raw[:at], 0, false, false, false, false, false, false, -1, &ref)
 			if sd.changesAt(raw, at, &stats) != step.changed {
 				t.Fatalf("probe mismatch at %x", raw[:end])
 			}
@@ -219,7 +219,7 @@ func TestOrdinaryDecodeStep(t *testing.T) {
 		for pass := 0; pass < 3; pass++ {
 			st := StreamStats{CommentHits: 1}
 			before := st
-			got := decodeOneStep(src, []byte("a+bc&d<e\\"), pass, true, true, true, true, true, true, 2, &st)
+			got := decodeOneStep(nil, src, []byte("a+bc&d<e\\"), pass, true, true, true, true, true, true, 2, &st)
 			want := decodeStepResult{consumed: 1, emitLen: 1, emit: [3]byte{asciiLowerLUT[i]}}
 			if got != want || !reflect.DeepEqual(st, before) {
 				t.Fatalf("ordinary byte %#x changed pass %d: %+v", i, pass, got)

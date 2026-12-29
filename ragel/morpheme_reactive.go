@@ -376,7 +376,7 @@ func (b *Builder) AddMorphemeRuleTracks(name string, tracks TrackMask, steps ...
 }
 
 // ParseMorphemePhrase decomposes a multi-morpheme literal phrase (such as "$where",
-// "content-length", "class.module.classloader", "${jndi:") using the exact morpheme
+// "content-length", "a.b.c", "${expr:") using the exact morpheme
 // lexical rules into an ordered slice of MorphemeStep with adjacency constraints.
 func (b *Builder) ParseMorphemePhrase(phrase string) []MorphemeStep {
 	data := []byte(phrase)
