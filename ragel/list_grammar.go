@@ -11,6 +11,10 @@ type ListSchema struct {
 	Fragment      Schema
 	ExtraForms    *ASCIIClassifier
 	MaxExtraBytes int
+	// TrimRecordPadding excludes the outer record's final trim run from
+	// list value facts. Interior padding remains part of the spelling.
+	// A list separator is not a record boundary.
+	TrimRecordPadding bool
 }
 
 const (
@@ -19,13 +23,14 @@ const (
 )
 
 type ListProgram struct {
-	values     *ExactWords
-	fields     *listActions
-	compact    *listHeadPlan
-	object     *listPercentDFA
-	fragment   *GrammarPlan
-	extra      *ASCIIClassifier
-	extraLimit int
+	values            *ExactWords
+	fields            *listActions
+	compact           *listHeadPlan
+	object            *listPercentDFA
+	fragment          *GrammarPlan
+	extra             *ASCIIClassifier
+	extraLimit        int
+	trimRecordPadding bool
 }
 
 // CompileListSchema snapshots the declarations. A fragment becomes
@@ -43,7 +48,7 @@ func compileListSchema(spec ListSchema, names *TextPlan, projection listFragment
 	if spec.MaxExtraBytes < 0 || spec.ExtraForms != nil && len(spec.ExtraForms.next) < 2 {
 		return nil, errors.New("ragel: invalid List value grammar")
 	}
-	g := &ListProgram{fields: p, extra: spec.ExtraForms, extraLimit: spec.MaxExtraBytes}
+	g := &ListProgram{fields: p, extra: spec.ExtraForms, extraLimit: spec.MaxExtraBytes, trimRecordPadding: spec.TrimRecordPadding}
 	if len(spec.Fragment.Words) != 0 || len(spec.Fragment.Grammar.Rules) != 0 || len(spec.Fragment.Grammar.Triggers) != 0 {
 		f, err := CompileSchema(spec.Fragment)
 		if err != nil {
@@ -202,6 +207,11 @@ func (r *ListReader) consume(chunk []byte, final, extra bool, out *ListEvent, ra
 	if r.done || r.grammar == nil {
 		return 0, false
 	}
+	// An attached record is borrowed and complete. A call may yield only
+	// at a pair separator. Keep one provisional endpoint on the stack,
+	// regardless of the length of a run or the size of the field.
+	var tail listValueEnd
+	trimRecord := frame != nil && r.grammar.trimRecordPadding
 	tab := &r.grammar.fields.table
 	for _, b := range chunk {
 		at := r.pos
@@ -230,6 +240,9 @@ func (r *ListReader) consume(chunk []byte, final, extra bool, out *ListEvent, ra
 				r.projection.start(at)
 			}
 		}
+		if trimRecord && space && at == r.pair.event.End && r.pair.event.Equal >= 0 {
+			tail = r.pair.valueEnd()
+		}
 		if r.projection != nil {
 			r.projection.push(b, at, r.pair.event.Equal < 0 && actions&listAssign != 0, space)
 		}
@@ -238,7 +251,12 @@ func (r *ListReader) consume(chunk []byte, final, extra bool, out *ListEvent, ra
 	if final {
 		r.done = true
 		if r.started {
-			r.complete(r.pos, out, raw)
+			end := r.pos
+			if trimRecord && r.pair.event.Equal >= 0 && r.pair.event.End < end {
+				end = r.pair.event.End
+				r.pair.restoreEnd(tail)
+			}
+			r.complete(end, out, raw)
 			return used, true
 		}
 	}
@@ -440,6 +458,27 @@ func (s *listScan) value(g *ListProgram, b byte, i int, space bool) {
 			s.formState = p.forms.next[s.formState][b]
 		}
 	}
+}
+
+// Only state affected by tentative padding is checkpointed. Key identity,
+// quote endpoints, extraEnd and the last exact ValueID already use logical
+// positions. The scanner and the attached record still own physical offsets.
+type listValueEnd struct {
+	mask            [2]uint64
+	words           listWordState
+	marked          uint64
+	object          objectStream
+	state, extra    uint16
+	forms, mismatch bool
+}
+
+func (s *listScan) valueEnd() listValueEnd {
+	return listValueEnd{mask: s.event.Value.Mask, words: s.words, marked: s.marks.bits, object: s.obj,
+		state: s.formState, extra: s.extraState, forms: s.forms, mismatch: s.mismatch}
+}
+func (s *listScan) restoreEnd(v listValueEnd) {
+	s.event.Value.Mask, s.words, s.marks.bits, s.obj = v.mask, v.words, v.marked, v.object
+	s.formState, s.extraState, s.forms, s.mismatch = v.state, v.extra, v.forms, v.mismatch
 }
 
 func (r *ListReader) complete(end int, out *ListEvent, raw []byte) {
