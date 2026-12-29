@@ -3102,6 +3102,13 @@ func (tr *trackRuntime) resetCleanTrack(p *Program) {
 	}
 }
 
+// NeedsStreamCursor tracks subscriptions that require every committed
+// byte. Keep the inline decoder on that same cursor. Asking the native
+// decoder to advance one byte at a time would cross the ABI per action.
+func (sc *Scratch) needsStreamCursor() bool {
+	return sc.mapped != nil || sc.envelopes != nil || sc.variants != nil || sc.references != nil && !sc.references.raw.closed
+}
+
 func (p *Program) prepareLane(data []byte, initCtx ContextFlag, opts *StreamOptions, sc *Scratch, lv *scanLoopVars, forceC99 bool, mode regionMode, k *regionKernel) {
 	n := len(data)
 	sc.resetStats(n, opts)
@@ -3204,7 +3211,7 @@ func (p *Program) prepareLane(data []byte, initCtx ContextFlag, opts *StreamOpti
 	// committed byte. It shares the general Go cursor on either build.
 	certifying := mode&regionCertifyZero != 0 && opts.EnableZeroSignalFast &&
 		sc.beginZeroSignal(p, initCtx, opts, n)
-	useC99 := !certifying && k.native && (forceC99 || n >= minC99) && n >= 1 && n <= 0x7fffffff
+	useC99 := !certifying && !sc.needsStreamCursor() && k.native && (forceC99 || n >= minC99) && n >= 1 && n <= 0x7fffffff
 	if opts.EnableInlineDecode {
 		// Each canonicalization step emits at most one byte per input byte.
 		// Grow large lanes geometrically only when the actual input needs
@@ -5053,7 +5060,7 @@ func (p *Program) scanStreamArenaWS(inputs [][]byte, initCtx ContextFlag, opts S
 		ws.bFastOnly[bCount] = false
 		ws.bMode[bCount] = m
 		p.prepareLane(data, initCtx, &opts, sc, &ws.bLV[bCount], true, m, &k)
-		if sc.mapped != nil || sc.envelopes != nil || sc.variants != nil || sc.references != nil && !sc.references.raw.closed {
+		if sc.needsStreamCursor() {
 			ws.bLV[bCount].resetRaw()
 			p.finishAndTailScanStream(data, 0, initCtx, &opts, sc, &ws.bLV[bCount])
 			continue

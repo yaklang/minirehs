@@ -44,6 +44,22 @@ func TestMappedSpelling(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer r.Close()
+	// One source cursor owns both the decoder and the subscribed DFA.
+	// Reusing the same lane outside the declared budget retires the observer.
+	sc, err := p.newScratch(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sc.Close()
+	opts := StreamOptions{EnableInlineDecode: true, MaxDecodeBytes: 1024}
+	for _, n := range []int{576, 577, 11} {
+		var lv scanLoopVars
+		p.prepareScanStream(make([]byte, n), 0, &opts, sc, &lv, true, regionAuto)
+		if (sc.mapped != nil) != (n <= 576) || sc.mapped != nil && lv.useC99 {
+			t.Fatalf("width %d active %v native decoder %v", n, sc.mapped != nil, lv.useC99)
+		}
+	}
 	cases := []struct {
 		data      string
 		raw, form int
