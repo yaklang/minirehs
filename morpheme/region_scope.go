@@ -143,6 +143,9 @@ func (s *RegionScope) DeclaredOverflows(ws *Workspace, out ragel.RegionOutput, m
 		st = out.BorrowStats()
 	}
 	single, _ := SelectFieldViews(mode, len(raw), st, false, false)
+	if !form.Valid() && (mode == ModeForm || mode == ModeQuery) {
+		form = ragel.CommittedForm(out.Facts())
+	}
 	return ws.DeclaredFieldOverflowsWithForm(raw, mode, single, words, form)
 }
 
@@ -156,6 +159,9 @@ func (s *RegionScope) Reduce(ws *Workspace, out ragel.RegionOutput, mode InputMo
 		return false
 	}
 	f := out.Facts()
+	if !req.Form.Valid() && (mode == ModeForm || mode == ModeQuery) {
+		req.Form = ragel.CommittedForm(f)
+	}
 	ws.reduceField(raw, mode, req, &f)
 	return true
 }

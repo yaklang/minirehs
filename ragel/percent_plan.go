@@ -275,7 +275,12 @@ func (p *PercentPlan) ProjectFieldLexical(storage, src []byte, sc *Scratch, plan
 
 // FormSpelling is the exact, one-layer printable spelling of a single
 // immutable field. Its zero value has no authority over a decoder.
-type FormSpelling struct{ source, value []byte }
+type FormSpelling struct {
+	origin   FieldOrigin
+	value    []byte
+	delivery *regionDelivery
+	lease    uint64
+}
 
 // FormSpelling accepts a URI projection only when both plus interpretations
 // agree. Invalid escapes, controls and Unicode retain the incremental decoder
@@ -291,20 +296,32 @@ func (v *PercentProjection) FormSpelling(src []byte) FormSpelling {
 	if !opt.PlusAsSpace && v.trace.literalPlus || opt.EscapedPlusAsSpace && v.trace.escapedPlus {
 		return FormSpelling{}
 	}
-	return FormSpelling{source: src, value: v.data}
+	return FormSpelling{origin: v.source, value: v.data}
 }
 
-// FormSpellingOutput binds FormSpelling for an active delivered RegionOutput.
-func (v *PercentProjection) FormSpellingOutput(o RegionOutput) FormSpelling {
-	raw := o.activeRaw()
-	if raw == nil {
+// CommittedForm borrows a complete, printable form spelling from the
+// declared percent producer. An identity view needs no transport symbols.
+// Its origin is a capability-free interval identifier, never a byte slice.
+func CommittedForm(f RegionFacts) FormSpelling {
+	sc, d := f.lane, f.delivery
+	if sc == nil || d == nil || d.activeLane != sc || f.width != len(d.activeData) || f.width <= 0 ||
+		sc.Stats.BytesTotal != f.width || sc.rawTrack.prog == nil || sc.Stats.FastScalarCertified || sc.Stats.ZeroSignalCertified {
 		return FormSpelling{}
 	}
-	return v.FormSpelling(raw)
+	p := &sc.rawTrack.prog.viewTerms
+	z := &sc.percentTerms
+	if p.percent == nil || !p.percent.options.PlusAsSpace || p.percent.options.EscapedPlusAsSpace ||
+		p.pctLimit < f.width || !z.sealed || !z.active || z.invalid || z.next != 0 || z.utf8 != 0 || len(z.data) != z.prefix+z.emitted ||
+		z.mask[0]&0xffffffff != 0 || z.mask[1]>>63 != 0 || z.mask[2]|z.mask[3] != 0 {
+		return FormSpelling{}
+	}
+	return FormSpelling{origin: IdentifyField(d.activeData), value: z.data, delivery: d, lease: d.lease}
 }
 
-// Valid reports whether a committed layer is available.
-func (f FormSpelling) Valid() bool { return len(f.value) > 0 }
+// Valid checks the lifetime as well as the availability of a committed layer.
+func (f FormSpelling) Valid() bool {
+	return len(f.value) > 0 && (f.delivery == nil || f.lease == f.delivery.lease && f.origin.Owns(f.delivery.activeData))
+}
 
 // Read returns a read-only view, its exact mask, acceptance, and whether
 // the result is conclusive. A conclusive rejection can be shared as well.

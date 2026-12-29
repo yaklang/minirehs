@@ -436,6 +436,7 @@ type outputBinding struct {
 }
 
 type regionDelivery struct {
+	lease        uint64 // Invalidates borrows even when the same storage is delivered again.
 	work         *regionWork
 	program      *Program
 	edges        edgeDelivery
@@ -475,6 +476,7 @@ func (d *regionDelivery) releaseOwned() {
 }
 
 func (d *regionDelivery) clearActive() {
+	d.lease++
 	d.activeData = nil
 	d.activeLane = nil
 	d.activeEdges = nil

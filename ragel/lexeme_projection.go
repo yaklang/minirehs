@@ -326,7 +326,7 @@ func (f *LexemeField) HasSpans() bool { return f.live() && (f.n > 0 || f.form !=
 type LexemeCursor struct {
 	field         *LexemeField
 	begin, end, i int
-	form          FormSpelling
+	form          attachedForm
 }
 
 // Cursor rejects a copy, a different view and stale storage even when

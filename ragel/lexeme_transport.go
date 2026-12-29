@@ -78,11 +78,11 @@ var lexemeForm = CompilePercentPlan(PercentOptions{PlusAsSpace: true})
 // chunks cannot assume the same origins or decoder output coordinates.
 // Returning the cursor by value keeps its borrowed input local to the caller.
 func (c LexemeCursor) WithForm(src []byte, f FormSpelling) (LexemeCursor, bool) {
-	if !f.Valid() || len(src) != len(f.source) || &src[0] != &f.source[0] {
-		c.form = FormSpelling{}
+	if !f.Valid() || !f.origin.Owns(src) {
+		c.form = attachedForm{}
 		return c, false
 	}
-	c.form = f
+	c.form = attachedForm{src, f}
 	return c, true
 }
 
@@ -105,7 +105,7 @@ func (c *LexemeCursor) FormByte(b []byte, at, view int) (value byte, width int) 
 	if len(b) < width {
 		return 0, 0
 	}
-	if c != nil && uint(view) < uint(len(c.form.value)) && uint(at) < uint(len(c.form.source)) && &b[0] == &c.form.source[at] {
+	if c != nil && uint(view) < uint(len(c.form.value)) && uint(at) < uint(len(c.form.source)) && &b[0] == &c.form.source[at] && c.form.Valid() {
 		return c.form.value[view], width
 	}
 	if c != nil && c.field.live() && at >= c.begin && at < c.end {
@@ -147,4 +147,10 @@ func (c *LexemeCursor) FormByte(b []byte, at, view int) (value byte, width int) 
 		return 0, 0
 	}
 	return byte(x), 3
+}
+
+// The lexical cursor already owns the source when a spelling is attached.
+type attachedForm struct {
+	source []byte
+	FormSpelling
 }
