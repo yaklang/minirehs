@@ -13,26 +13,27 @@ type FlowCursor struct {
 const maxFlowNames = 4096
 
 type flowRuntime struct {
-	source      *flowSource
-	plan        *FlowPlan
-	kind        FlowKind
-	sink        FlowSink
-	stats       FlowStats
-	field       flowField
-	group       FlowPort
-	port        FlowPort
-	parent      int
-	property    PropertyLine
-	owner       Role
-	outer       PropertyIdentity
-	key         propertyKeyState
-	pair        ListReader
-	names       ListNameStore
-	storage     [maxFlowNames]byte
-	item        ListEvent
-	start, high int
-	expect      Role
-	separated   bool
+	expectedWidth int
+	source        *flowSource
+	plan          *FlowPlan
+	kind          FlowKind
+	sink          FlowSink
+	stats         FlowStats
+	field         flowField
+	group         FlowPort
+	port          FlowPort
+	parent        int
+	property      PropertyLine
+	owner         Role
+	outer         PropertyIdentity
+	key           propertyKeyState
+	pair          ListReader
+	names         ListNameStore
+	storage       [maxFlowNames]byte
+	item          ListEvent
+	start, high   int
+	expect        Role
+	separated     bool
 	// A compiled source can verify a duplicate in place, even if no room
 	// remains to store a second copy. These are live candidates, not hashes.
 	candidates uint64
@@ -52,6 +53,7 @@ func (r *FlowCursor) Reset(p *FlowPlan, kind FlowKind, base int, sink FlowSink) 
 	f.release()
 	f.plan, f.source, f.kind, f.sink = p, source, kind, sink
 	f.stats = FlowStats{}
+	f.expectedWidth = 0
 	f.owner, f.outer = 0, PropertyIdentity{}
 	f.expect, f.separated = 0, false
 	f.names.Reset(f.storage[:source.maxNames])
@@ -59,6 +61,20 @@ func (r *FlowCursor) Reset(p *FlowPlan, kind FlowKind, base int, sink FlowSink) 
 	r.machine.stream.listeners = &f.field
 	return nil
 }
+
+// ExpectSingleField gives the compiler's window consumers a final source
+// extent before the first input byte. The hint is valid only on a one-field
+// source. It does not increase the full-view observation budget. Bad extents
+// invalidate the submission and never publish a falsely complete window.
+func (r *FlowCursor) ExpectSingleField(width int) error {
+	f := &r.projection
+	if width <= 0 || f.plan == nil || f.plan.maxFields != 1 || f.expectedWidth != 0 || r.Done() || r.Work().Consumed != 0 || f.stats.Fields != 0 {
+		return errGrammarLifecycle
+	}
+	f.expectedWidth = width
+	return nil
+}
+
 func (r *FlowCursor) ObserveGrammar(fn func(GrammarEvent)) error { return r.machine.Observe(fn) }
 
 // Work returns transport and lexical counters without a cursor handle.
@@ -122,6 +138,12 @@ func (f *flowRuntime) open(s *GrammarStream, role Role, pos int) {
 	}
 	x := &f.field
 	x.open(s, &f.plan.fields[f.port.Part], id)
+	if f.expectedWidth > 0 {
+		x.grams.expect(f.expectedWidth)
+		if x.selection != nil {
+			x.selection.expect(f.expectedWidth)
+		}
+	}
 	if linked && f.group.Properties != nil && f.property.Valid {
 		x.raw.exact = f.group.Properties.actions[f.property.ID].exact
 	}
@@ -187,6 +209,15 @@ func (f *flowRuntime) commit(link bool, b byte, pos int, gap bool) GrammarStatus
 	}
 	dst := f.sink
 	var status GrammarStatus
+	if f.expectedWidth != 0 && (x.stream.field.Raw.Bytes != f.expectedWidth || gap || link) {
+		status |= Invalid
+		f.stats.Dropped++
+		f.stats.UnboundBytes += x.stream.field.Raw.Bytes
+		dst = nil
+		x.actions.status |= Invalid
+		x.grams.indexStatus |= Invalid
+		x.grams.status |= Invalid
+	}
 	if x.item != nil {
 		status |= x.item.Status
 	}

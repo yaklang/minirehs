@@ -81,7 +81,12 @@ func (r *actionSample) put(a *flowActionReader, b byte) {
 		a.put(b)
 		return
 	}
-	off := i - p.first
+	r.index(b)
+}
+
+func (r *actionSample) index(b byte) {
+	p := r.plan
+	off := len(r.suffix)
 	if off&63 == 0 {
 		r.edges = append(r.edges, [4]uint64{})
 	}

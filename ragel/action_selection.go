@@ -30,11 +30,29 @@ func compileActionSelection(s FlowActionSpec) (*actionSelectionPlan, error) {
 	return q, nil
 }
 
+// WithSplitAtMinimum specializes the choice at exactly Minimum before
+// execution. The optional partition condition distinguishes a size policy
+// applying to every document from one limited to multi-part input. All
+// transition tables and subordinate plans remain shared and immutable.
+func (p *FlowActionPlan) WithSplitAtMinimum(requireSplit bool) (*FlowActionPlan, error) {
+	if p == nil || p.selection == nil {
+		return nil, errors.New("ragel: no selection policy")
+	}
+	if p.selection.SplitAtMinimum == requireSplit {
+		return p, nil
+	}
+	variant, selection := *p, *p.selection
+	selection.SplitAtMinimum = requireSplit
+	variant.selection = &selection
+	return &variant, nil
+}
+
 // ActionSpelling is detached. The distribution of the entire field is
 // reported separately when the selected syntax view is shorter.
 type ActionSpelling struct {
 	Width, SourceWidth int
 	Reduced, Sampled   bool
+	SourceMeasured     bool
 	SourceEntropy      float64
 }
 
@@ -55,6 +73,7 @@ func (o FlowOutput) ActionSpelling() ActionSpelling {
 // If the trigger arrives, resume at the first retained suffix byte. If
 // not, submit the pending source once. Neither path restarts a matcher.
 type actionSelection struct {
+	fixed            *fixedSample
 	sampler          actionSample
 	plan             *actionSelectionPlan
 	runs             RunCursor
@@ -70,7 +89,10 @@ func (v *actionSelection) reset(p *actionSelectionPlan) {
 	if v.shadow != nil {
 		v.shadow.Reset(nil, nil)
 	}
-	*v = actionSelection{sampler: v.sampler, plan: p, pending: v.pending[:0], shadow: v.shadow, boundary: v.boundary, runs: RunCursor{gaps: v.runs.gaps[:0]}}
+	if v.fixed != nil {
+		v.fixed.reset(nil, 0)
+	}
+	*v = actionSelection{fixed: v.fixed, sampler: v.sampler, plan: p, pending: v.pending[:0], shadow: v.shadow, boundary: v.boundary, runs: RunCursor{gaps: v.runs.gaps[:0]}}
 	if p != nil {
 		v.runs.plan = p.Runs
 		v.sampler.reset(p.sample)
@@ -124,6 +146,18 @@ func (v *actionSelection) put(f *flowField, b byte) {
 	if v.reduced {
 		if !omit {
 			v.emit(f, b)
+		}
+		return
+	}
+	if z := v.fixed; z != nil && z.width != 0 {
+		if c.at == 1 {
+			v.fork(f)
+		}
+		z.put(c.at-1, b)
+		// The alternate spelling cannot be selected after maxView.
+		// Keep only its committed non-repeated symbols up to that limit.
+		if !omit && len(v.pending) < p.Runs.maxView {
+			v.pending = append(v.pending, b)
 		}
 		return
 	}
@@ -205,6 +239,30 @@ func (v *actionSelection) resolve(f *flowField, s SurfaceFacts) (int, SurfaceFac
 		return width, s
 	}
 	source := c.Finish()
+	if z := v.fixed; z != nil && z.width != 0 {
+		if z.width != width {
+			a.status |= Invalid
+			return width, s
+		}
+		if source.Overflow || !source.Matched {
+			z.finish(a)
+			v.report.Width = len(a.raw)
+			v.report.Sampled = true
+			if source.Matched {
+				v.report.SourceEntropy = source.Entropy
+			}
+			v.report.SourceMeasured = source.Matched
+			return v.report.Width, s
+		}
+		if source.ViewWidth != len(v.pending) {
+			a.status |= Overflow
+			return width, s
+		}
+		v.holding, v.reduced = false, true
+		for _, b := range v.pending {
+			v.emit(f, b)
+		}
+	}
 	if source.Overflow {
 		a.status = Overflow
 		return width, s
@@ -228,7 +286,7 @@ func (v *actionSelection) resolve(f *flowField, s SurfaceFacts) (int, SurfaceFac
 		}
 		v.commit(f, c.deleted)
 	}
-	v.report = ActionSpelling{Width: source.ViewWidth, SourceWidth: width, Reduced: true, SourceEntropy: source.Entropy}
+	v.report = ActionSpelling{Width: source.ViewWidth, SourceWidth: width, Reduced: true, SourceMeasured: true, SourceEntropy: source.Entropy}
 	if source.ViewWidth <= a.plan.parts.Short {
 		g := v.shadow
 		if g == nil || g.field.Raw.Bytes != source.ViewWidth {

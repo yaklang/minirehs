@@ -83,6 +83,10 @@ type GramSample struct {
 // storage independently of message length. At EOF only the selected
 // symbols (at most Head + Center + Tail) are reduced, without decoding.
 type gramReader struct {
+	// Fixed source coordinates let us skip unobservable positions even on
+	// very wide fields. A percent triplet consumes at most three positions.
+	extent int
+
 	plan        *GramSamplePlan
 	units       []uint16
 	local       [1024]uint16
@@ -95,6 +99,7 @@ func (r *gramReader) reset(p *GramSamplePlan) {
 	if len(r.units) > 0 {
 		clear(r.units)
 	}
+	r.extent = 0
 	r.plan, r.n, r.status, r.indexStatus = p, 0, 0, 0
 	r.units = r.units[:0]
 	if p != nil && r.units == nil {
@@ -102,18 +107,51 @@ func (r *gramReader) reset(p *GramSamplePlan) {
 	}
 }
 
+func (r *gramReader) expect(n int) {
+	p := r.plan
+	if p != nil && n > 6*(p.head+p.center+p.tail) {
+		r.extent = n
+	}
+}
+
+// slot maps only the three nonoverlapping source windows. Independent
+// offsets still count bytes, including starts in the middle of an escape.
+func (r *gramReader) slot(i int) int {
+	if r.extent == 0 {
+		return i
+	}
+	p := r.plan
+	center, tail := (r.extent-p.center)/2, r.extent-p.tail
+	switch {
+	case i < 3*p.head:
+		return i
+	case i >= center && i-center < 3*p.center:
+		return 3*p.head + i - center
+	case i >= tail && i < r.extent:
+		return 3*(p.head+p.center) + i - tail
+	default:
+		return -1
+	}
+}
 func (r *gramReader) push(b byte) {
 	p := r.plan
 	r.n++
 	if r.n > p.limit {
 		r.status |= Overflow
-		if r.n > p.indexLimit {
+		if r.extent == 0 && r.n > p.indexLimit {
 			r.indexStatus |= Overflow
 			return
 		}
 	}
+	if r.extent != 0 && r.slot(r.n-1) < 0 {
+		return
+	}
 	if len(r.units) == cap(r.units) {
-		buf := make([]uint16, len(r.units), min(p.indexLimit, cap(r.units)*2))
+		budget := p.indexLimit
+		if r.extent != 0 {
+			budget = 3*(p.head+p.center) + p.tail
+		}
+		buf := make([]uint16, len(r.units), min(budget, cap(r.units)*2))
 		copy(buf, r.units)
 		clear(r.units)
 		r.units = buf
@@ -126,7 +164,9 @@ func (r *gramReader) push(b byte) {
 // midway through an escape.
 func (r *gramReader) encoded(b byte) {
 	if r.plan.percent && r.n >= 3 && r.indexStatus == 0 {
-		r.units[r.n-3] = r.plan.normalized[b] | 2<<8
+		if j := r.slot(r.n - 3); j >= 0 {
+			r.units[j] = r.plan.normalized[b] | 2<<8
+		}
 	}
 }
 
@@ -135,6 +175,9 @@ func (r *gramReader) result() GramSample {
 }
 func (r *gramReader) sample(status GrammarStatus) GramSample {
 	p := r.plan
+	if r.extent != 0 && r.n != r.extent {
+		status |= Invalid
+	}
 	out := GramSample{Source: r.n, Status: status}
 	if status != 0 || p == nil {
 		return out
@@ -167,7 +210,7 @@ func (r *gramReader) sample(status GrammarStatus) GramSample {
 	offset := 0
 	take := func(i, n int) {
 		for i = max(i, offset); i < r.n && n > 0; n-- {
-			u := r.units[i]
+			u := r.units[r.slot(i)]
 			i += int(u>>8) + 1
 			ring[used] = byte(u)
 			used++
@@ -210,7 +253,7 @@ func (o FlowOutput) IndexedGrams() (GramSample, GrammarStatus, bool) {
 		return GramSample{}, 0, false
 	}
 	r := &o.field.grams
-	if r.plan.indexLimit == r.plan.limit {
+	if r.extent == 0 && r.plan.indexLimit == r.plan.limit {
 		return r.result(), r.status, true
 	}
 	return r.sample(r.indexStatus), r.status, true

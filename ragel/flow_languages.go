@@ -12,6 +12,7 @@ type LanguageSpec struct {
 	// WordStart restricts the selected forms to BOF or a position
 	// preceded by a byte outside the ASCII identifier alphabet.
 	WordStart uint64
+	Counted   *LengthWord
 	Orders    []FormOrder
 	Octets    *OctetSeries
 	After     []AfterTerm
@@ -42,6 +43,7 @@ type FormOrder struct {
 	Coincident  bool
 }
 type LanguagePlan struct {
+	counted  *LengthWord
 	orders   []FormOrder
 	ends     uint64
 	octets   *octetSeriesPlan
@@ -76,11 +78,14 @@ func CompileLanguages(s LanguageSpec) (*LanguagePlan, error) {
 		return nil, err
 	}
 	p.octets = octets
+	if p.counted, err = compileLengthWord(s.Counted, s.Terms); err != nil {
+		return nil, err
+	}
 	if len(s.After) > 8 || len(s.After) != 0 && s.Terms == nil {
 		return nil, errors.New("ragel: invalid number of continuations")
 	}
 	for _, x := range s.After {
-		if x.Trigger == 0 || x.Form == nil || len(x.Form.next) < 2 || x.Form.output[1] != 0 || x.Limit < 0 || x.Offset >= 64 {
+		if x.Terminal >= 128 || x.NonASCII >= 128 || x.Trigger == 0 || x.Form == nil || len(x.Form.next) < 2 || x.Form.output[1] != 0 || x.Limit < 0 || x.Offset >= 64 {
 			return nil, errors.New("ragel: invalid continuation")
 		}
 		for _, out := range x.Form.output {
@@ -245,8 +250,13 @@ func CompileLanguages(s LanguageSpec) (*LanguagePlan, error) {
 type LanguageFacts struct {
 	// EscapeLeads records only escape codes consumed on the incoming
 	// edge of this view. A literal escaped escape is its own code.
-	EscapeLeads        [4]uint64
-	Ordered            uint64
+	EscapeLeads [4]uint64
+	Ordered     uint64
+	// FinalForms includes only forms ending at the final input octet.
+	FinalForms uint64
+	// Repeated contains terms seen at two or more distinct end positions.
+	Repeated           uint64
+	Counted            CountedFacts
 	HexRun             bool
 	After              uint64
 	Embedded           RadixCaptureFacts
@@ -277,14 +287,21 @@ type AfterTerm struct {
 	// OnMatch is emitted for any accepted prefix, including one that
 	// did not meet RequireAny. It shares the same transition.
 	OnMatch uint64
-	Trigger uint64
-	Form    *ASCIIClassifier
-	Limit   int
-	Offset  uint8
-	First   bool
+	// EndClass gives a completed dictionary token its own terminal in
+	// this continuation only. Other views and subscribers retain the
+	// original byte. NonASCII optionally folds octets outside the
+	// classifier alphabet into one declared, nonzero class.
+	EndClass           uint64
+	Terminal, NonASCII byte
+	Trigger            uint64
+	Form               *ASCIIClassifier
+	Limit              int
+	Offset             uint8
+	First              bool
 }
 
 type languageState struct {
+	counted                  lengthWordState
 	qualifiedAfter           uint8
 	octet                    octetPrefix
 	values                   *spanValues
@@ -421,8 +438,12 @@ func (r *languageCursor) emit(i int, b byte) {
 	if p.terms != nil {
 		next, a, c := p.terms.Step(z.word, b)
 		z.word = next
+		f.Repeated |= f.Terms[0] & a
 		f.Terms[0] |= a
 		f.Terms[1] |= c
+		if p.counted != nil {
+			z.counted.put(p.counted, b, a, f.Bytes, &f.Counted)
+		}
 		if z.activeAfter != 0 || p.triggers&a != 0 {
 			z.observeAfter(p, a, b)
 		}
@@ -598,6 +619,9 @@ func (r *languageCursor) facts(i int, width int) (LanguageFacts, bool) {
 	if subscribed != i {
 		f.EscapeLeads = [4]uint64{}
 	}
+	if len(r.plan.forms) > 0 {
+		f.FinalForms = r.plan.forms[z.form].output
+	}
 	f.HexRun = z.octet.matched != nil
 	if z.inSpan {
 		f.Span.add(r.plan.span.Whole.output[z.span])
@@ -692,8 +716,14 @@ func (z *languageState) observeAfter(p *LanguagePlan, hit uint64, b byte) {
 		}
 		if z.activeAfter&bit != 0 {
 			var next uint16
-			if b < 128 {
-				next = x.Form.next[z.nextAfter[j]][b]
+			key := b
+			if hit&x.EndClass != 0 {
+				key = x.Terminal
+			} else if key >= 128 && x.NonASCII != 0 {
+				key = x.NonASCII
+			}
+			if key < 128 {
+				next = x.Form.next[z.nextAfter[j]][key]
 			}
 			z.nextAfter[j] = next
 			if next == 0 {
