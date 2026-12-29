@@ -126,17 +126,6 @@ func (r *JSONScalarReader) Next(chunk []byte, final bool, out *JSONScalar) (used
 	return
 }
 
-// JSONFragmentEnd returns the next raw container boundary after the first
-// invalid octet. It does not consume that boundary.
-func JSONFragmentEnd(raw []byte) int {
-	for i := 1; i < len(raw); i++ {
-		if jsonRecoveryByte(raw[i]) {
-			return i
-		}
-	}
-	return len(raw)
-}
-
 func jsonRecoveryByte(b byte) bool {
 	switch b {
 	case '"', '{', '}', '[', ']', ',':

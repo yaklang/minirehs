@@ -511,28 +511,13 @@ func collectNarrowingFacts(raw []byte, opts *StreamOptions, out *NarrowingFacts,
 						curPos += pctStep
 					}
 					if uLen == need {
-						if need == 2 {
-							low := ((b0 & 3) << 6) | (u8[1] & 0x3f)
-							hiB := (b0 & 0x1c) >> 2
-							if isNarrowCastPrintableASCII(low) {
-								ensureWin()
-								cur.pushUnit(low, hiB, true, stepStart, curPos)
-							} else if low == 0 {
-								curN, prevB := curLenAndLast()
-								if curN >= 3 && isNarrowWordDotSlash(prevB) {
-									ensureWin()
-									cur.pushUnit(0, hiB, true, stepStart, curPos)
-								} else {
-									flushCur()
-								}
+						if need == 2 || (need == 3 && ((b0 > 0xe0 && b0 != 0xed) || (b0 == 0xe0 && u8[1] >= 0xa0) || (b0 == 0xed && u8[1] < 0xa0))) {
+							var low, hiB byte
+							if need == 2 {
+								low, hiB = ((b0&3)<<6)|(u8[1]&0x3f), (b0&0x1c)>>2
 							} else {
-								flushCur()
+								low, hiB = ((u8[1]&3)<<6)|(u8[2]&0x3f), ((b0&0x0f)<<4)|((u8[1]&0x3c)>>2)
 							}
-							i = curPos
-							continue
-						} else if need == 3 && ((b0 > 0xe0 && b0 != 0xed) || (b0 == 0xe0 && u8[1] >= 0xa0) || (b0 == 0xed && u8[1] < 0xa0)) {
-							low := ((u8[1] & 3) << 6) | (u8[2] & 0x3f)
-							hiB := ((b0 & 0x0f) << 4) | ((u8[1] & 0x3c) >> 2)
 							if isNarrowCastPrintableASCII(low) {
 								ensureWin()
 								cur.pushUnit(low, hiB, true, stepStart, curPos)

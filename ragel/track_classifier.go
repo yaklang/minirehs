@@ -190,16 +190,3 @@ func (b *Builder) passiveClassifierDFA(name string, p *TrackClassifier, base int
 		}
 	})
 }
-
-func (p *Program) fastStartMask(mask uint8) uint64 {
-	switch TrackMask(mask) {
-	case TrackMaskRaw:
-		return p.standaloneAutoMask | p.trackStarts[TrackRaw]
-	case TrackMaskDecoded:
-		return p.standaloneAutoMask | p.trackStarts[TrackDecoded]
-	case TrackMaskBase64:
-		return p.standaloneAutoMask | p.trackStarts[TrackBase64]
-	default:
-		return p.standaloneAutoMask
-	}
-}

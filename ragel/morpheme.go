@@ -2,6 +2,12 @@
 
 package ragel
 
+import (
+	"fmt"
+	"sync"
+	"sync/atomic"
+)
+
 // MorphemeStatus encodes bounded resource ledger and encoding completeness flags.
 type MorphemeStatus uint16
 
@@ -152,14 +158,14 @@ const (
 	morphOpLte
 	morphOpGt
 	morphOpGte
-	morphOpIs
-	morphOpLike
-	morphOpIn
-	morphOpBetween
-	morphOpAnd
-	morphOpOr
-	morphOpXor
-	morphOpNot
+	morphOpCmpIdentity
+	morphOpCmpPattern
+	morphOpCmpSet
+	morphOpCmpRange
+	morphOpLogicAnd
+	morphOpLogicOr
+	morphOpLogicXor
+	morphOpLogicNot
 	morphOpAssign
 	morphOpColonKV
 	morphOpDot
@@ -465,28 +471,28 @@ func (sum *MorphemeSummary) reduceAbove(view uint8, stack *[morphMaxStack]morphS
 		case morphOpDot, morphOpNamespace, morphOpArrow:
 			ck = MorphCompMemberAccess
 		case morphOpEq, morphOpNeq, morphOpLt, morphOpLte, morphOpGt, morphOpGte,
-			morphOpIs, morphOpLike, morphOpIn, morphOpBetween:
+			morphOpCmpIdentity, morphOpCmpPattern, morphOpCmpSet, morphOpCmpRange:
 			if lhs.valKind == mvNumber && rhs.valKind == mvNumber {
 				ck = MorphCompNumericCmp
 			} else {
 				ck = MorphCompBinaryCmp
 			}
 			truth = morphEvalCmp(lhs, opn.op, rhs)
-		case morphOpAnd:
+		case morphOpLogicAnd:
 			ck = MorphCompLogicalExpr
 			if lhs.truth == MorphTruthFalse || rhs.truth == MorphTruthFalse {
 				truth = MorphTruthFalse
 			} else if lhs.truth == MorphTruthTrue && rhs.truth == MorphTruthTrue {
 				truth = MorphTruthTrue
 			}
-		case morphOpOr:
+		case morphOpLogicOr:
 			ck = MorphCompLogicalExpr
 			if lhs.truth == MorphTruthTrue || rhs.truth == MorphTruthTrue {
 				truth = MorphTruthTrue
 			} else if lhs.truth == MorphTruthFalse && rhs.truth == MorphTruthFalse {
 				truth = MorphTruthFalse
 			}
-		case morphOpXor:
+		case morphOpLogicXor:
 			ck = MorphCompLogicalExpr
 		case morphOpAssign:
 			ck = MorphCompAssignExpr
@@ -529,34 +535,214 @@ func (sum *MorphemeSummary) pushNode(stack *[morphMaxStack]morphStackNode, depth
 	*depth = d
 }
 
-func morphKeywordOp(foldedHash uint64, wlen uint32) (op uint8, isClause bool) {
-	if wlen < 2 || wlen > 7 {
-		return morphOpNone, false
+// MaxMorphemeKeywordOps is the maximum number of caller-supplied alphabetic
+// keyword-operator entries in the morpheme shift-reduce table.
+const MaxMorphemeKeywordOps = 64
+
+const (
+	morphOpTabSize = 128
+	morphOpTabMask = morphOpTabSize - 1
+	morphOpMaxLen  = 16
+)
+
+// MorphemeKeywordFlags configure generic shift-reduce roles for caller-supplied
+// alphabetic keyword operators.
+const (
+	MorphKeywordNone     uint8 = 0
+	MorphKeywordClause   uint8 = 1 << 0
+	MorphKeywordAfterVal uint8 = 1 << 1
+)
+
+// MorphemeKeywordOp maps one ASCII alphabetic word (1..16 letters, case-folded)
+// to a generic morpheme operator code and shift-reduce role flags.
+type MorphemeKeywordOp struct {
+	Word   string
+	OpCode uint8
+	Flags  uint8
+}
+
+type morphOpWordCompiled struct {
+	symHash uint64
+	pack8   uint64
+	wordLen uint8
+	opCode  uint8
+	flags   uint8
+}
+
+type morphOpTableGo struct {
+	lenMask   uint32
+	firstMask uint32
+	maxLen    uint32
+	specs     []MorphemeKeywordOp
+	slots     [morphOpTabSize]morphOpWordCompiled
+}
+
+var (
+	morphOpMu    sync.Mutex
+	morphOpTable atomic.Pointer[morphOpTableGo]
+)
+
+// SetMorphemeKeywordOps configures the process-wide caller-supplied alphabetic
+// keyword-operator table for both C99 and Pure-Go morpheme scanners.
+// Passing nil or an empty slice clears all alphabetic keyword operators.
+func SetMorphemeKeywordOps(ops []MorphemeKeywordOp) error {
+	if len(ops) > MaxMorphemeKeywordOps {
+		return fmt.Errorf("ragel: SetMorphemeKeywordOps count %d exceeds max %d", len(ops), MaxMorphemeKeywordOps)
 	}
-	switch foldedHash {
-	case (15 << 5) | 18:
-		return morphOpOr, false
-	case (9 << 5) | 19:
-		return morphOpIs, false
-	case (9 << 5) | 14:
-		return morphOpIn, false
-	case (1 << 10) | (14 << 5) | 4:
-		return morphOpAnd, false
-	case (24 << 10) | (15 << 5) | 18:
-		return morphOpXor, false
-	case (14 << 10) | (15 << 5) | 20:
-		return morphOpNot, false
-	case (12 << 15) | (9 << 10) | (11 << 5) | 5:
-		return morphOpLike, false
-	case (2 << 30) | (5 << 25) | (20 << 20) | (23 << 15) | (5 << 10) | (5 << 5) | 14:
-		return morphOpBetween, false
-	case (19 << 25) | (5 << 20) | (12 << 15) | (5 << 10) | (3 << 5) | 20, // select
-		(21 << 20) | (14 << 15) | (9 << 10) | (15 << 5) | 14, // union
-		(23 << 20) | (8 << 15) | (5 << 10) | (18 << 5) | 5,   // where
-		(6 << 15) | (18 << 10) | (15 << 5) | 13:              // from
-		return morphOpNone, true
+	tbl := &morphOpTableGo{
+		specs: make([]MorphemeKeywordOp, 0, len(ops)),
 	}
-	return morphOpNone, false
+	compiled := make([]morphOpWordCompiled, 0, len(ops))
+	for _, spec := range ops {
+		w := spec.Word
+		if len(w) == 0 || len(w) > morphOpMaxLen {
+			return fmt.Errorf("ragel: invalid morpheme keyword length %d for %q (want 1..%d)", len(w), w, morphOpMaxLen)
+		}
+		if int(spec.OpCode) >= len(morphOpPrec) {
+			return fmt.Errorf("ragel: invalid morpheme keyword op code %d for %q", spec.OpCode, w)
+		}
+		if spec.OpCode == morphOpNone && spec.Flags == MorphKeywordNone {
+			return fmt.Errorf("ragel: morpheme keyword %q must set OpCode or Flags", w)
+		}
+		var normBuf [morphOpMaxLen]byte
+		h := uint64(14695981039346656037)
+		var p8 uint64
+		for i := 0; i < len(w); i++ {
+			c := w[i]
+			if c >= 'A' && c <= 'Z' {
+				c |= 32
+			}
+			if c < 'a' || c > 'z' {
+				return fmt.Errorf("ragel: morpheme keyword %q must contain only ASCII letters", w)
+			}
+			normBuf[i] = c
+			h = (h ^ uint64(c)) * 1099511628211
+			if i < 8 {
+				p8 |= uint64(c) << (uint(i) * 8)
+			}
+		}
+		if h == 0 {
+			h = 1
+		}
+		entry := morphOpWordCompiled{
+			symHash: h,
+			pack8:   p8,
+			wordLen: uint8(len(w)),
+			opCode:  spec.OpCode,
+			flags:   spec.Flags,
+		}
+		slot := uint32(h^(h>>32)) & morphOpTabMask
+		placed := false
+		for probe := 0; probe < morphOpTabSize; probe++ {
+			dst := &tbl.slots[slot]
+			if dst.symHash == 0 {
+				*dst = entry
+				placed = true
+				break
+			}
+			if dst.symHash == entry.symHash && dst.wordLen == entry.wordLen && dst.pack8 == entry.pack8 {
+				return fmt.Errorf("ragel: duplicate morpheme keyword %q", w)
+			}
+			slot = (slot + 1) & morphOpTabMask
+		}
+		if !placed {
+			return fmt.Errorf("ragel: morpheme keyword table full")
+		}
+		tbl.lenMask |= uint32(1) << uint(len(w))
+		tbl.firstMask |= uint32(1) << uint(normBuf[0]-'a')
+		if uint32(len(w)) > tbl.maxLen {
+			tbl.maxLen = uint32(len(w))
+		}
+		tbl.specs = append(tbl.specs, MorphemeKeywordOp{
+			Word:   string(normBuf[:len(w)]),
+			OpCode: spec.OpCode,
+			Flags:  spec.Flags,
+		})
+		compiled = append(compiled, entry)
+	}
+
+	morphOpMu.Lock()
+	defer morphOpMu.Unlock()
+	if len(compiled) == 0 {
+		morphOpTable.Store(nil)
+	} else {
+		morphOpTable.Store(tbl)
+	}
+	syncMorphemeKeywordOpsC(compiled)
+	return nil
+}
+
+// MorphemeKeywordOps returns a copy of the currently configured caller-supplied
+// morpheme keyword-operator specifications.
+func MorphemeKeywordOps() []MorphemeKeywordOp {
+	tbl := morphOpTable.Load()
+	if tbl == nil || len(tbl.specs) == 0 {
+		return nil
+	}
+	out := make([]MorphemeKeywordOp, len(tbl.specs))
+	copy(out, tbl.specs)
+	return out
+}
+
+func morphLookupKeywordOpGo(symHash, pack8 uint64, wlen uint32, lo0 byte) (op uint8, flags uint8) {
+	if wlen == 0 || wlen > morphOpMaxLen || lo0 < 'a' || lo0 > 'z' {
+		return morphOpNone, 0
+	}
+	tbl := morphOpTable.Load()
+	if tbl == nil || (tbl.lenMask&(uint32(1)<<wlen)) == 0 || (tbl.firstMask&(uint32(1)<<(lo0-'a'))) == 0 {
+		return morphOpNone, 0
+	}
+	if symHash == 0 {
+		symHash = 1
+	}
+	slot := uint32(symHash^(symHash>>32)) & morphOpTabMask
+	wl := uint8(wlen)
+	for probe := 0; probe < morphOpTabSize; probe++ {
+		e := &tbl.slots[slot]
+		if e.symHash == 0 {
+			return morphOpNone, 0
+		}
+		if e.symHash == symHash && e.wordLen == wl && e.pack8 == pack8 {
+			return e.opCode, e.flags
+		}
+		slot = (slot + 1) & morphOpTabMask
+	}
+	return morphOpNone, 0
+}
+
+func morphDecodeUTF8(data []byte, i int) (cp uint32, width int) {
+	n := len(data)
+	c := data[i]
+	if c&0xE0 == 0xC0 && c >= 0xC2 && i+1 < n && data[i+1]&0xC0 == 0x80 {
+		return (uint32(c&0x1F) << 6) | uint32(data[i+1]&0x3F), 2
+	}
+	if c&0xF0 == 0xE0 && i+2 < n && data[i+1]&0xC0 == 0x80 && data[i+2]&0xC0 == 0x80 {
+		cp = (uint32(c&0x0F) << 12) | (uint32(data[i+1]&0x3F) << 6) | uint32(data[i+2]&0x3F)
+		if cp >= 0x0800 && !(cp >= 0xD800 && cp <= 0xDFFF) {
+			return cp, 3
+		}
+	} else if c&0xF8 == 0xF0 && c <= 0xF4 && i+3 < n &&
+		data[i+1]&0xC0 == 0x80 && data[i+2]&0xC0 == 0x80 && data[i+3]&0xC0 == 0x80 {
+		cp = (uint32(c&0x07) << 18) | (uint32(data[i+1]&0x3F) << 12) |
+			(uint32(data[i+2]&0x3F) << 6) | uint32(data[i+3]&0x3F)
+		if cp >= 0x10000 && cp <= 0x10FFFF {
+			return cp, 4
+		}
+	}
+	return 0, 0
+}
+
+func morphFeedQuoteByte(c byte, fold bool, shash, foldHash, pack8 *uint64, innerLen *uint32) {
+	*shash = (*shash ^ uint64(c)) * 1099511628211
+	lo := c
+	if fold && lo >= 'A' && lo <= 'Z' {
+		lo |= 32
+	}
+	if *innerLen < 8 {
+		*pack8 |= uint64(lo) << (*innerLen * 8)
+	}
+	*foldHash = (*foldHash ^ uint64(lo)) * 1099511628211
+	*innerLen++
 }
 
 func morphPeekASCIIOrFold(data []byte, n, pos int) (fd byte, w int, sc uint16, fb uint32, xf uint16) {
@@ -567,23 +753,7 @@ func morphPeekASCIIOrFold(data []byte, n, pos int) (fd byte, w int, sc uint16, f
 	if c < 0x80 {
 		return c, 1, 1, 0, 0
 	}
-	var cp uint32
-	if c&0xE0 == 0xC0 && c >= 0xC2 && pos+1 < n && data[pos+1]&0xC0 == 0x80 {
-		cp = (uint32(c&0x1F) << 6) | uint32(data[pos+1]&0x3F)
-		w = 2
-	} else if c&0xF0 == 0xE0 && pos+2 < n && data[pos+1]&0xC0 == 0x80 && data[pos+2]&0xC0 == 0x80 {
-		cp = (uint32(c&0x0F) << 12) | (uint32(data[pos+1]&0x3F) << 6) | uint32(data[pos+2]&0x3F)
-		if cp >= 0x0800 && !(cp >= 0xD800 && cp <= 0xDFFF) {
-			w = 3
-		}
-	} else if c&0xF8 == 0xF0 && c <= 0xF4 && pos+3 < n &&
-		data[pos+1]&0xC0 == 0x80 && data[pos+2]&0xC0 == 0x80 && data[pos+3]&0xC0 == 0x80 {
-		cp = (uint32(c&0x07) << 18) | (uint32(data[pos+1]&0x3F) << 12) |
-			(uint32(data[pos+2]&0x3F) << 6) | uint32(data[pos+3]&0x3F)
-		if cp >= 0x10000 && cp <= 0x10FFFF {
-			w = 4
-		}
-	}
+	cp, w := morphDecodeUTF8(data[:n], pos)
 	if w == 0 {
 		return 0, 0, 0, 0, 0
 	}
@@ -591,8 +761,7 @@ func morphPeekASCIIOrFold(data []byte, n, pos int) (fd byte, w int, sc uint16, f
 	if fd == 0 || fd == 0xff {
 		return 0, 0, 0, 0, 0
 	}
-	sc = morphClassifyScript(cp)
-	return fd, w, sc, fb, xf
+	return fd, w, morphClassifyScript(cp), fb, xf
 }
 
 func morphObservePairAt(data []byte, n, idx int, seenOpenMask *uint8, eqCnt, dotCnt, pairFlags *uint32) {
@@ -749,6 +918,24 @@ func (sum *MorphemeSummary) scanTrackGo(mp *compiledMorphemeProg, data []byte, v
 	var prevEnd, prevWlen, pendBound uint32
 	var eqCnt, dotCnt uint32
 	pairFlags := sum.PairFlags
+	emitSimpleAtom := func(fam, op, ch byte, tokStart, tokLen uint32) {
+		if sum.TotalAtoms >= morphMaxAtoms {
+			sum.Status |= MorphemeStatusOverflowAtoms | MorphemeStatusPartial
+			return
+		}
+		sum.TotalAtoms++
+		sum.TotalBounds++
+		if hasRules {
+			mp.pushEventGo(&run, morphAtomEvtGo{
+				preBound: pendBound,
+				tokLen:   morphClampU16(tokLen),
+				fam:      fam,
+				op:       op,
+				ch:       ch,
+				flags:    morphAtomBaseFlags(tokStart, prevEnd, pendBound, run.atomIdx),
+			})
+		}
+	}
 
 	i := 0
 	for i < n {
@@ -759,24 +946,7 @@ func (sum *MorphemeSummary) scanTrackGo(mp *compiledMorphemeProg, data []byte, v
 		stepW := 1
 		isFolded := false
 		if b >= 0x80 {
-			var cp uint32
-			width := 0
-			if b&0xE0 == 0xC0 && b >= 0xC2 && i+1 < n && data[i+1]&0xC0 == 0x80 {
-				cp = (uint32(b&0x1F) << 6) | uint32(data[i+1]&0x3F)
-				width = 2
-			} else if b&0xF0 == 0xE0 && i+2 < n && data[i+1]&0xC0 == 0x80 && data[i+2]&0xC0 == 0x80 {
-				cp = (uint32(b&0x0F) << 12) | (uint32(data[i+1]&0x3F) << 6) | uint32(data[i+2]&0x3F)
-				if cp >= 0x0800 && !(cp >= 0xD800 && cp <= 0xDFFF) {
-					width = 3
-				}
-			} else if b&0xF8 == 0xF0 && b <= 0xF4 && i+3 < n &&
-				data[i+1]&0xC0 == 0x80 && data[i+2]&0xC0 == 0x80 && data[i+3]&0xC0 == 0x80 {
-				cp = (uint32(b&0x07) << 18) | (uint32(data[i+1]&0x3F) << 12) |
-					(uint32(data[i+2]&0x3F) << 6) | uint32(data[i+3]&0x3F)
-				if cp >= 0x10000 && cp <= 0x10FFFF {
-					width = 4
-				}
-			}
+			cp, width := morphDecodeUTF8(data, i)
 			if width == 0 {
 				sum.Status |= MorphemeStatusInvalidEncoding
 				sum.BoundMask |= MorphBoundUnparseable
@@ -894,24 +1064,7 @@ func (sum *MorphemeSummary) scanTrackGo(mp *compiledMorphemeProg, data []byte, v
 				dc := data[i]
 				dw := 1
 				if dc >= 0x80 {
-					var fcp uint32
-					fw := 0
-					if dc&0xE0 == 0xC0 && dc >= 0xC2 && i+1 < n && data[i+1]&0xC0 == 0x80 {
-						fcp = (uint32(dc&0x1F) << 6) | uint32(data[i+1]&0x3F)
-						fw = 2
-					} else if dc&0xF0 == 0xE0 && i+2 < n && data[i+1]&0xC0 == 0x80 && data[i+2]&0xC0 == 0x80 {
-						fcp = (uint32(dc&0x0F) << 12) | (uint32(data[i+1]&0x3F) << 6) | uint32(data[i+2]&0x3F)
-						if fcp >= 0x0800 && !(fcp >= 0xD800 && fcp <= 0xDFFF) {
-							fw = 3
-						}
-					} else if dc&0xF8 == 0xF0 && dc <= 0xF4 && i+3 < n &&
-						data[i+1]&0xC0 == 0x80 && data[i+2]&0xC0 == 0x80 && data[i+3]&0xC0 == 0x80 {
-						fcp = (uint32(dc&0x07) << 18) | (uint32(data[i+1]&0x3F) << 12) |
-							(uint32(data[i+2]&0x3F) << 6) | uint32(data[i+3]&0x3F)
-						if fcp >= 0x10000 && fcp <= 0x10FFFF {
-							fw = 4
-						}
-					}
+					fcp, fw := morphDecodeUTF8(data, i)
 					if fw == 0 {
 						break
 					}
@@ -999,10 +1152,6 @@ func (sum *MorphemeSummary) scanTrackGo(mp *compiledMorphemeProg, data []byte, v
 			if lo0 >= 'A' && lo0 <= 'Z' {
 				lo0 |= 32
 			}
-			var kwHash uint64
-			if lo0 >= 'a' && lo0 <= 'z' {
-				kwHash = uint64(lo0 - 'a' + 1)
-			}
 			symHash := (uint64(14695981039346656037) ^ uint64(lo0)) * 1099511628211
 			pack8 := uint64(lo0)
 			wlen := uint32(1)
@@ -1016,9 +1165,7 @@ func (sum *MorphemeSummary) scanTrackGo(mp *compiledMorphemeProg, data []byte, v
 						lo |= 32
 					}
 					if lo >= 'a' && lo <= 'z' {
-						if wlen < 7 {
-							kwHash = (kwHash << 5) | uint64(lo-'a'+1)
-						}
+						// pure ASCII letter
 					} else if (c >= '0' && c <= '9') || c == '_' {
 						pureAlpha = false
 						if c == '_' && i+1 < n && data[i+1] == '_' {
@@ -1037,25 +1184,7 @@ func (sum *MorphemeSummary) scanTrackGo(mp *compiledMorphemeProg, data []byte, v
 				if i >= n || data[i] < 0x80 {
 					break
 				}
-				c := data[i]
-				var fcp uint32
-				fw := 0
-				if c&0xE0 == 0xC0 && c >= 0xC2 && i+1 < n && data[i+1]&0xC0 == 0x80 {
-					fcp = (uint32(c&0x1F) << 6) | uint32(data[i+1]&0x3F)
-					fw = 2
-				} else if c&0xF0 == 0xE0 && i+2 < n && data[i+1]&0xC0 == 0x80 && data[i+2]&0xC0 == 0x80 {
-					fcp = (uint32(c&0x0F) << 12) | (uint32(data[i+1]&0x3F) << 6) | uint32(data[i+2]&0x3F)
-					if fcp >= 0x0800 && !(fcp >= 0xD800 && fcp <= 0xDFFF) {
-						fw = 3
-					}
-				} else if c&0xF8 == 0xF0 && c <= 0xF4 && i+3 < n &&
-					data[i+1]&0xC0 == 0x80 && data[i+2]&0xC0 == 0x80 && data[i+3]&0xC0 == 0x80 {
-					fcp = (uint32(c&0x07) << 18) | (uint32(data[i+1]&0x3F) << 12) |
-						(uint32(data[i+2]&0x3F) << 6) | uint32(data[i+3]&0x3F)
-					if fcp >= 0x10000 && fcp <= 0x10FFFF {
-						fw = 4
-					}
-				}
+				fcp, fw := morphDecodeUTF8(data, i)
 				if fw == 0 {
 					break
 				}
@@ -1078,11 +1207,7 @@ func (sum *MorphemeSummary) scanTrackGo(mp *compiledMorphemeProg, data []byte, v
 				if lo >= 'A' && lo <= 'Z' {
 					lo |= 32
 				}
-				if lo >= 'a' && lo <= 'z' {
-					if wlen < 7 {
-						kwHash = (kwHash << 5) | uint64(lo-'a'+1)
-					}
-				} else {
+				if !(lo >= 'a' && lo <= 'z') {
 					pureAlpha = false
 				}
 				if wlen < 8 {
@@ -1103,11 +1228,11 @@ func (sum *MorphemeSummary) scanTrackGo(mp *compiledMorphemeProg, data []byte, v
 			sum.TotalBounds++
 			sum.AtomFamMask |= 1 << morphFamIdentifier
 
-			var kwOp uint8
-			var isClause bool
+			var kwOp, kwFlags uint8
 			if pureAlpha {
-				kwOp, isClause = morphKeywordOp(kwHash, wlen)
+				kwOp, kwFlags = morphLookupKeywordOpGo(symHash, pack8, wlen, lo0)
 			}
+			isClause := kwFlags&MorphKeywordClause != 0
 			var callee uint8
 			if i < n && (data[i] == '(' ||
 				(i+2 < n && data[i] == 0xEF &&
@@ -1149,7 +1274,7 @@ func (sum *MorphemeSummary) scanTrackGo(mp *compiledMorphemeProg, data []byte, v
 			if kwOp != morphOpNone {
 				prec := morphOpPrec[kwOp]
 				sum.reduceAbove(view, &stack, &depth, prec)
-				if kwOp != morphOpNot {
+				if kwOp != morphOpLogicNot {
 					sum.pushNode(&stack, &depth, morphStackNode{
 						start:    tokStart,
 						end:      uint32(i),
@@ -1158,7 +1283,7 @@ func (sum *MorphemeSummary) scanTrackGo(mp *compiledMorphemeProg, data []byte, v
 						prec:     prec,
 					})
 				}
-				afterValOp = kwOp == morphOpLike || kwOp == morphOpIn
+				afterValOp = kwFlags&MorphKeywordAfterVal != 0
 				pendBound = 0
 				continue
 			}
@@ -1201,21 +1326,7 @@ func (sum *MorphemeSummary) scanTrackGo(mp *compiledMorphemeProg, data []byte, v
 					sum.OpenQuotes++
 					sum.FragMask |= 1 << 9
 				}
-				if sum.TotalAtoms < morphMaxAtoms {
-					sum.TotalAtoms++
-					sum.TotalBounds++
-					if hasRules {
-						mp.pushEventGo(&run, morphAtomEvtGo{
-							preBound: pendBound,
-							tokLen:   morphClampU16(uint32(nextI) - tokStart),
-							fam:      morphFamQuoteString,
-							ch:       b,
-							flags:    morphAtomBaseFlags(tokStart, prevEnd, pendBound, run.atomIdx),
-						})
-					}
-				} else {
-					sum.Status |= MorphemeStatusOverflowAtoms | MorphemeStatusPartial
-				}
+				emitSimpleAtom(morphFamQuoteString, 0, b, tokStart, uint32(nextI)-tokStart)
 				i = nextI
 				prevFam = morphFamQuoteString
 				prevEnd = uint32(nextI)
@@ -1242,17 +1353,7 @@ func (sum *MorphemeSummary) scanTrackGo(mp *compiledMorphemeProg, data []byte, v
 				if c == '\\' && scanI < n {
 					qBmask |= MorphBoundEncEscape
 					qXf |= morphXfJSONEscape
-					eb := data[scanI]
-					shash = (shash ^ uint64(eb)) * 1099511628211
-					elo := eb
-					if elo >= 'A' && elo <= 'Z' {
-						elo |= 32
-					}
-					if innerLen < 8 {
-						innerPack8 |= uint64(elo) << (innerLen * 8)
-					}
-					innerFoldHash = (innerFoldHash ^ uint64(elo)) * 1099511628211
-					innerLen++
+					morphFeedQuoteByte(data[scanI], true, &shash, &innerFoldHash, &innerPack8, &innerLen)
 					scanI++
 					continue
 				}
@@ -1266,28 +1367,14 @@ func (sum *MorphemeSummary) scanTrackGo(mp *compiledMorphemeProg, data []byte, v
 				}
 				if c == q {
 					if scanI < n && data[scanI] == q {
-						shash = (shash ^ uint64(q)) * 1099511628211
-						if innerLen < 8 {
-							innerPack8 |= uint64(q) << (innerLen * 8)
-						}
-						innerFoldHash = (innerFoldHash ^ uint64(q)) * 1099511628211
-						innerLen++
+						morphFeedQuoteByte(q, false, &shash, &innerFoldHash, &innerPack8, &innerLen)
 						scanI++
 						continue
 					}
 					closed = true
 					break
 				}
-				shash = (shash ^ uint64(c)) * 1099511628211
-				clo := c
-				if clo >= 'A' && clo <= 'Z' {
-					clo |= 32
-				}
-				if innerLen < 8 {
-					innerPack8 |= uint64(clo) << (innerLen * 8)
-				}
-				innerFoldHash = (innerFoldHash ^ uint64(clo)) * 1099511628211
-				innerLen++
+				morphFeedQuoteByte(c, true, &shash, &innerFoldHash, &innerPack8, &innerLen)
 			}
 			if !closed && !afterValOp {
 				if nextI < n && morphASCIIKind[data[nextI]&0x7f] >= morphKindBracketOpen {
@@ -1297,21 +1384,7 @@ func (sum *MorphemeSummary) scanTrackGo(mp *compiledMorphemeProg, data []byte, v
 				sum.AtomFamMask |= 1 << morphFamQuoteString
 				sum.OpenQuotes++
 				sum.FragMask |= 1 << 9
-				if sum.TotalAtoms < morphMaxAtoms {
-					sum.TotalAtoms++
-					sum.TotalBounds++
-					if hasRules {
-						mp.pushEventGo(&run, morphAtomEvtGo{
-							preBound: pendBound,
-							tokLen:   morphClampU16(uint32(nextI) - tokStart),
-							fam:      morphFamQuoteString,
-							ch:       b,
-							flags:    morphAtomBaseFlags(tokStart, prevEnd, pendBound, run.atomIdx),
-						})
-					}
-				} else {
-					sum.Status |= MorphemeStatusOverflowAtoms | MorphemeStatusPartial
-				}
+				emitSimpleAtom(morphFamQuoteString, 0, b, tokStart, uint32(nextI)-tokStart)
 				i = nextI
 				prevFam = morphFamQuoteString
 				prevEnd = uint32(nextI)
@@ -1385,21 +1458,7 @@ func (sum *MorphemeSummary) scanTrackGo(mp *compiledMorphemeProg, data []byte, v
 		case morphKindBracketOpen:
 			sum.BoundMask |= morphASCIIBound[b]
 			sum.AtomFamMask |= 1 << morphFamDelimiter
-			if sum.TotalAtoms < morphMaxAtoms {
-				sum.TotalAtoms++
-				sum.TotalBounds++
-				if hasRules {
-					mp.pushEventGo(&run, morphAtomEvtGo{
-						preBound: pendBound,
-						tokLen:   morphClampU16(uint32(nextI) - tokStart),
-						fam:      morphFamDelimiter,
-						ch:       b,
-						flags:    morphAtomBaseFlags(tokStart, prevEnd, pendBound, run.atomIdx),
-					})
-				}
-			} else {
-				sum.Status |= MorphemeStatusOverflowAtoms | MorphemeStatusPartial
-			}
+			emitSimpleAtom(morphFamDelimiter, 0, b, tokStart, uint32(nextI)-tokStart)
 			if brDepth < 255 {
 				brDepth++
 			}
@@ -1427,21 +1486,7 @@ func (sum *MorphemeSummary) scanTrackGo(mp *compiledMorphemeProg, data []byte, v
 		case morphKindBracketClose:
 			sum.BoundMask |= morphASCIIBound[b]
 			sum.AtomFamMask |= 1 << morphFamDelimiter
-			if sum.TotalAtoms < morphMaxAtoms {
-				sum.TotalAtoms++
-				sum.TotalBounds++
-				if hasRules {
-					mp.pushEventGo(&run, morphAtomEvtGo{
-						preBound: pendBound,
-						tokLen:   morphClampU16(uint32(nextI) - tokStart),
-						fam:      morphFamDelimiter,
-						ch:       b,
-						flags:    morphAtomBaseFlags(tokStart, prevEnd, pendBound, run.atomIdx),
-					})
-				}
-			} else {
-				sum.Status |= MorphemeStatusOverflowAtoms | MorphemeStatusPartial
-			}
+			emitSimpleAtom(morphFamDelimiter, 0, b, tokStart, uint32(nextI)-tokStart)
 			if brDepth > 0 {
 				brDepth--
 			}
@@ -1500,22 +1545,7 @@ func (sum *MorphemeSummary) scanTrackGo(mp *compiledMorphemeProg, data []byte, v
 		case morphKindStmtBound, morphKindComma:
 			sum.BoundMask |= morphASCIIBound[b]
 			sum.AtomFamMask |= 1 << morphFamDelimiter
-			if sum.TotalAtoms < morphMaxAtoms {
-				sum.TotalAtoms++
-				sum.TotalBounds++
-				if hasRules {
-					mp.pushEventGo(&run, morphAtomEvtGo{
-						preBound: pendBound,
-						tokLen:   morphClampU16(uint32(nextI) - tokStart),
-						fam:      morphFamDelimiter,
-						op:       morphASCIIOp[b],
-						ch:       b,
-						flags:    morphAtomBaseFlags(tokStart, prevEnd, pendBound, run.atomIdx),
-					})
-				}
-			} else {
-				sum.Status |= MorphemeStatusOverflowAtoms | MorphemeStatusPartial
-			}
+			emitSimpleAtom(morphFamDelimiter, morphASCIIOp[b], b, tokStart, uint32(nextI)-tokStart)
 			sum.reduceAbove(view, &stack, &depth, 1)
 			if kind == morphKindStmtBound {
 				depth = 0
@@ -1617,9 +1647,9 @@ func (sum *MorphemeSummary) scanTrackGo(mp *compiledMorphemeProg, data []byte, v
 					case b == '>' && nx == '>':
 						op, adv = morphOpBitShift, stepW+nxW
 					case b == '&' && nx == '&':
-						op, adv = morphOpAnd, stepW+nxW
+						op, adv = morphOpLogicAnd, stepW+nxW
 					case b == '|' && nx == '|':
-						op, adv = morphOpOr, stepW+nxW
+						op, adv = morphOpLogicOr, stepW+nxW
 					case b == ':' && nx == '=':
 						op, adv = morphOpAssign, stepW+nxW
 					case b == ':' && nx == ':':
@@ -1661,7 +1691,7 @@ func (sum *MorphemeSummary) scanTrackGo(mp *compiledMorphemeProg, data []byte, v
 				prec := morphOpPrec[op]
 				if prec > 0 {
 					sum.reduceAbove(view, &stack, &depth, prec)
-					if op != morphOpNot {
+					if op != morphOpLogicNot {
 						sum.pushNode(&stack, &depth, morphStackNode{
 							start:    tokStart,
 							end:      uint32(i + adv),
@@ -1708,64 +1738,37 @@ func (sum *MorphemeSummary) scanTrackGo(mp *compiledMorphemeProg, data []byte, v
 	}
 }
 
-func scanMorphemeDualGo(sum *MorphemeSummary, raw, norm []byte, st *StreamStats) {
-	scanMorphemeDualProgGo(nil, sum, raw, norm, st)
-}
-
 func scanMorphemeDualProgGo(mp *compiledMorphemeProg, sum *MorphemeSummary, raw, norm []byte, st *StreamStats) {
 	*sum = MorphemeSummary{}
 	sum.scanTrackGo(mp, raw, 0)
-	if st.HasDecoded && len(norm) > 0 {
-		if st.URLEncBytes > 0 {
-			sum.TransformMask |= morphXfURLPercent
-		}
-		if st.QueryPlusDecoded {
-			sum.TransformMask |= morphXfFormPlus
-		}
-		if st.HTMLEntCount > 0 {
-			sum.TransformMask |= morphXfHTMLEntity
-		}
-		if st.HexUniEsc > 0 {
-			sum.TransformMask |= morphXfJSONEscape
-		}
-		rawBounds := sum.BoundMask
-		savedAtoms := sum.TotalAtoms
-		savedBounds := sum.TotalBounds
-		savedComps := sum.TotalComps
-		savedFences := sum.FenceCount
-		savedEq := sum.EqCount
-		savedDot := sum.DotCount
-		savedQuotes := sum.OpenQuotes
-
-		sum.TotalAtoms = 0
-		sum.TotalBounds = 0
-		sum.TotalComps = 0
-		sum.OpenQuotes = 0
-		sum.scanTrackGo(mp, norm, 1)
-
-		if savedAtoms > sum.TotalAtoms {
-			sum.TotalAtoms = savedAtoms
-		}
-		if savedBounds > sum.TotalBounds {
-			sum.TotalBounds = savedBounds
-		}
-		if savedComps > sum.TotalComps {
-			sum.TotalComps = savedComps
-		}
-		if savedFences > sum.FenceCount {
-			sum.FenceCount = savedFences
-		}
-		if savedEq > sum.EqCount {
-			sum.EqCount = savedEq
-		}
-		if savedDot > sum.DotCount {
-			sum.DotCount = savedDot
-		}
-		if savedQuotes > sum.OpenQuotes {
-			sum.OpenQuotes = savedQuotes
-		}
-		if (sum.BoundMask^rawBounds)&^MorphBoundEOF != 0 {
-			sum.BoundMask |= MorphBoundDecodeDelta | MorphBoundEncEscape
-		}
+	if !st.HasDecoded || len(norm) == 0 {
+		return
+	}
+	if st.URLEncBytes > 0 {
+		sum.TransformMask |= morphXfURLPercent
+	}
+	if st.QueryPlusDecoded {
+		sum.TransformMask |= morphXfFormPlus
+	}
+	if st.HTMLEntCount > 0 {
+		sum.TransformMask |= morphXfHTMLEntity
+	}
+	if st.HexUniEsc > 0 {
+		sum.TransformMask |= morphXfJSONEscape
+	}
+	rawBounds := sum.BoundMask
+	savedAtoms, savedBounds, savedComps, savedFences := sum.TotalAtoms, sum.TotalBounds, sum.TotalComps, sum.FenceCount
+	savedEq, savedDot, savedQuotes := sum.EqCount, sum.DotCount, sum.OpenQuotes
+	sum.TotalAtoms, sum.TotalBounds, sum.TotalComps, sum.OpenQuotes = 0, 0, 0, 0
+	sum.scanTrackGo(mp, norm, 1)
+	sum.TotalAtoms = max(sum.TotalAtoms, savedAtoms)
+	sum.TotalBounds = max(sum.TotalBounds, savedBounds)
+	sum.TotalComps = max(sum.TotalComps, savedComps)
+	sum.FenceCount = max(sum.FenceCount, savedFences)
+	sum.EqCount = max(sum.EqCount, savedEq)
+	sum.DotCount = max(sum.DotCount, savedDot)
+	sum.OpenQuotes = max(sum.OpenQuotes, savedQuotes)
+	if (sum.BoundMask^rawBounds)&^MorphBoundEOF != 0 {
+		sum.BoundMask |= MorphBoundDecodeDelta | MorphBoundEncEscape
 	}
 }

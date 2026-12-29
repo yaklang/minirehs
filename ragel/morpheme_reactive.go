@@ -55,14 +55,14 @@ const (
 	MorphOpLte       uint8 = morphOpLte
 	MorphOpGt        uint8 = morphOpGt
 	MorphOpGte       uint8 = morphOpGte
-	MorphOpIs        uint8 = morphOpIs
-	MorphOpLike      uint8 = morphOpLike
-	MorphOpIn        uint8 = morphOpIn
-	MorphOpBetween   uint8 = morphOpBetween
-	MorphOpAnd       uint8 = morphOpAnd
-	MorphOpOr        uint8 = morphOpOr
-	MorphOpXor       uint8 = morphOpXor
-	MorphOpNot       uint8 = morphOpNot
+	MorphOpCmpIdentity uint8 = morphOpCmpIdentity
+	MorphOpCmpPattern  uint8 = morphOpCmpPattern
+	MorphOpCmpSet      uint8 = morphOpCmpSet
+	MorphOpCmpRange    uint8 = morphOpCmpRange
+	MorphOpLogicAnd    uint8 = morphOpLogicAnd
+	MorphOpLogicOr     uint8 = morphOpLogicOr
+	MorphOpLogicXor    uint8 = morphOpLogicXor
+	MorphOpLogicNot    uint8 = morphOpLogicNot
 	MorphOpAssign    uint8 = morphOpAssign
 	MorphOpColonKV   uint8 = morphOpColonKV
 	MorphOpDot       uint8 = morphOpDot
@@ -461,9 +461,9 @@ func (b *Builder) ParseMorphemePhrase(phrase string) []MorphemeStep {
 				case ch == '>' && nx == '>':
 					op, adv = morphOpBitShift, 2
 				case ch == '&' && nx == '&':
-					op, adv = morphOpAnd, 2
+					op, adv = morphOpLogicAnd, 2
 				case ch == '|' && nx == '|':
-					op, adv = morphOpOr, 2
+					op, adv = morphOpLogicOr, 2
 				case ch == ':' && nx == '=':
 					op, adv = morphOpAssign, 2
 				case ch == ':' && nx == ':':

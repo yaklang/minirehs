@@ -73,11 +73,6 @@ func (r ReductionFacts) EditChanges() (uint32, bool) {
 	return r.field.Changes, true
 }
 
-// HasError reports whether the field decoder stopped on an invalid or truncated escape.
-func (r ReductionFacts) HasError() bool {
-	return r.field != nil && r.field.ErrorAt >= 0
-}
-
 // ReductionCoverage describes the exact interval covered by the processed
 // prefix. Successful mapping alone implies neither complete syntax
 // nor successful reduction. The summary retains all status bits.

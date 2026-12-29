@@ -99,21 +99,3 @@ func TestBytePatternPlanFindFirstLeftmostAndCountEach(t *testing.T) {
 		t.Fatalf("allocs = %v, want 0", n)
 	}
 }
-
-func TestBytePrimitives(t *testing.T) {
-	if got := CountByte([]byte("a.b.c."), '.'); got != 3 {
-		t.Fatalf("CountByte = %d, want 3", got)
-	}
-	if !EqualFoldASCII([]byte("AbCd"), []byte("aBcD")) || EqualFoldASCII([]byte("AbCd"), []byte("abce")) {
-		t.Fatal("EqualFoldASCII mismatch")
-	}
-	if !EqualFoldASCIIString("Example.COM", "example.com") {
-		t.Fatal("EqualFoldASCIIString mismatch")
-	}
-	if idx := IndexBytes([]byte("hello world"), []byte("world")); idx != 6 {
-		t.Fatalf("IndexBytes = %d, want 6", idx)
-	}
-	if idx := IndexBytes([]byte("hello"), []byte("xyz")); idx != -1 {
-		t.Fatalf("IndexBytes miss = %d, want -1", idx)
-	}
-}

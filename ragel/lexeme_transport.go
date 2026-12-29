@@ -59,17 +59,6 @@ func (s *LexemeSymbols) Next() Symbol {
 	return v
 }
 
-// BorrowForm admits only an exact, case-preserving single layer. It
-// borrows the existing track, never performs a speculative decode, and
-// does not authorize any different treatment of plus or escaped plus.
-func (f *LexemeField) BorrowForm(p *PercentPlan) bool {
-	if !f.live() || f.mapping == nil || p == nil || !p.options.PlusAsSpace || p.options.EscapedPlusAsSpace {
-		return false
-	}
-	f.form, _ = p.Borrow(f.mapping)
-	return f.form != nil
-}
-
 // BindFormUnits lets a form consumer reuse individual committed
 // transitions even if the complete normalized spelling has lost case.
 // This does not authorize borrowing the whole view. FormByte checks

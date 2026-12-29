@@ -669,15 +669,6 @@ func (p *JSONStringPlan) Read(b []byte, dst []byte) (v JSONString) {
 	return
 }
 
-// Boundaries omits raw tags and can skip entire words of plain ASCII.
-// It preserves escape, validity and decoded output facts. A requested
-// name projection still runs and therefore disables the ASCII shortcut.
-func (p *JSONStringPlan) Boundaries(b []byte, dst []byte) JSONString {
-	var v JSONString
-	p.BoundariesInto(b, dst, &v)
-	return v
-}
-
 // ReadInto writes directly to a reusable result. A non-nil spelling
 // also requests the comparison projections declared by the schema.
 // The output cannot overlap the input or the decoded destination.

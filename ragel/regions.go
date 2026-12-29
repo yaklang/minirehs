@@ -163,14 +163,6 @@ func (s *RegionScanner) EnableArena() bool {
 	return true
 }
 
-// ArenaPending returns the number of regions currently queued in arena mode.
-func (s *RegionScanner) ArenaPending() int {
-	if s == nil || !s.arenaOn || s.arena == nil {
-		return 0
-	}
-	return s.arena.pending
-}
-
 // MaterializeCurrent upgrades a certified lane during its RegionVisitor
 // callback. The scan already committed the current region's tracks, spans,
 // decoding mode and effects. Publish the deferred statistics from those
@@ -223,12 +215,6 @@ func (s *RegionScanner) PushLiteralPlus(index int, data []byte) (bool, error) {
 // PushLiteralPlusZeroSignal combines PushLiteralPlus with inline zero-signal certification.
 func (s *RegionScanner) PushLiteralPlusZeroSignal(index int, data []byte) (bool, error) {
 	return s.push(index, data, regionLiteralPlus|regionCertifyZero)
-}
-
-// PushLiteralPlusNoMorpheme is PushLiteralPlus with per-region MorphemeSummary
-// tokenization suppressed even when StreamOptions.EnableMorpheme is active.
-func (s *RegionScanner) PushLiteralPlusNoMorpheme(index int, data []byte) (bool, error) {
-	return s.push(index, data, regionLiteralPlus|regionNoMorpheme)
 }
 
 // PushLiteralPlusNoMorphemeZeroSignal combines PushLiteralPlusNoMorpheme with inline zero-signal certification.

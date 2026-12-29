@@ -118,14 +118,6 @@ type Program struct {
 	morphProg    *compiledMorphemeProg
 }
 
-// NumMorphemeRules returns the number of precompiled reactive morpheme rules in Program.
-func (p *Program) NumMorphemeRules() int {
-	if p == nil || p.morphProg == nil {
-		return 0
-	}
-	return p.morphProg.numRules
-}
-
 // NumPatterns returns the number of unique deduplicated patterns compiled into minirehs.Database.
 func (p *Program) NumPatterns() int { return p.numPatterns }
 
@@ -174,22 +166,6 @@ func (p *Program) ChainName(id ChainID) string {
 		return p.chainNames[id]
 	}
 	return ""
-}
-
-// ChainGroup returns the primary CategoryID associated with ChainID.
-func (p *Program) ChainGroup(id ChainID) CategoryID {
-	if int(id) < len(p.chainGroups) {
-		return p.chainGroups[id]
-	}
-	return 0
-}
-
-// TotalSteps returns the number of progression checkpoints L_m in ChainID.
-func (p *Program) TotalSteps(id ChainID) int {
-	if int(id) < len(p.totalSteps) {
-		return int(p.totalSteps[id])
-	}
-	return 0
 }
 
 // Info returns the underlying minirehs.DatabaseInfo (SIMD status, backend tier, literal stats).
@@ -265,56 +241,6 @@ func appendUniqueEntry(slice []entryEdge, edge entryEdge) []entryEdge {
 	return append(slice, edge)
 }
 
-// expandChainSteps flattens top-level items of a Chain into an ordered slice of checkpoints.
-func (cs *compilerState) expandChainSteps(items []Expr) ([]compiledStep, error) {
-	var rawItems []Expr
-	flattenTopSeq(items, &rawItems)
-
-	var out []compiledStep
-	pendingGap := int32(DefaultMaxGap)
-	hasExplicitGap := false
-
-	for _, it := range rawItems {
-		if g, ok := it.(*gapCombExpr); ok {
-			pendingGap = int32(g.maxBytes)
-			hasExplicitGap = true
-			continue
-		}
-		isOpt := false
-		target := it
-		if st, ok := target.(*stepCombExpr); ok {
-			target = st.inner
-		}
-		if op, ok := target.(*optCombExpr); ok {
-			isOpt = true
-			target = op.inner
-			if st, ok := target.(*stepCombExpr); ok {
-				target = st.inner
-			}
-		}
-
-		pids, err := cs.compileTriggerSet(target, -1, gateNone, 0)
-		if err != nil {
-			return nil, err
-		}
-		if len(pids) == 0 {
-			continue
-		}
-		gap := pendingGap
-		if len(out) == 0 && !hasExplicitGap {
-			gap = 0
-		}
-		out = append(out, compiledStep{
-			pids:     pids,
-			maxGap:   gap,
-			optional: isOpt,
-		})
-		pendingGap = DefaultMaxGap
-		hasExplicitGap = false
-	}
-	return out, nil
-}
-
 // flattenTopSeq unwraps nested Seq expressions ONLY when they contain explicit Step/Gap boundaries
 // that cannot be locally fused into a single regex in Pass 2.
 func flattenTopSeq(items []Expr, dst *[]Expr) {
@@ -354,80 +280,6 @@ func containsStepNode(e Expr) bool {
 		}
 	}
 	return false
-}
-
-// compileTriggerSet compiles a single checkpoint expression into one or more shared PatternIDs.
-// Note: Alt(b1, b2, ...) expands into the union of PatternIDs for b1, b2, ... so atomic operators
-// shared across multiple chains are compiled only ONCE in minirehs.Database!
-func (cs *compilerState) compileTriggerSet(e Expr, inheritedCat int, gOp gateOp, gFlag ContextFlag) ([]minirehs.PatternID, error) {
-	if e == nil {
-		return nil, nil
-	}
-	switch x := e.(type) {
-	case *catWrapExpr:
-		return cs.compileTriggerSet(x.inner, int(x.cat), gOp, gFlag)
-	case *stepCombExpr:
-		return cs.compileTriggerSet(x.inner, inheritedCat, gOp, gFlag)
-	case *altCombExpr:
-		var out []minirehs.PatternID
-		seen := make(map[minirehs.PatternID]bool, len(x.branches))
-		for _, br := range x.branches {
-			sub, err := cs.compileTriggerSet(br, inheritedCat, gOp, gFlag)
-			if err != nil {
-				return nil, err
-			}
-			for _, pid := range sub {
-				if !seen[pid] {
-					seen[pid] = true
-					out = append(out, pid)
-				}
-			}
-		}
-		return out, nil
-	case *litAtomExpr:
-		expr, err := buildFactoredLiteralRegex(x.lits)
-		if err != nil {
-			return nil, err
-		}
-		var fl minirehs.Flag
-		if x.caseless {
-			fl |= minirehs.FlagCaseless
-		}
-		pid, err := cs.intern(expr, fl, inheritedCat, gOp, gFlag)
-		if err != nil {
-			return nil, err
-		}
-		return []minirehs.PatternID{pid}, nil
-	case *regexAtomExpr:
-		pid, err := cs.intern(x.expr, x.flags, inheritedCat, gOp, gFlag)
-		if err != nil {
-			return nil, err
-		}
-		return []minirehs.PatternID{pid}, nil
-	case *seqCombExpr:
-		// Pass 2: Local step-free sub-graph regex fusion!
-		fused, fl, fusedCat, ok := fuseSubgraphRegex(x, inheritedCat)
-		if ok && canCompileStreamingPattern(fused, fl) {
-			pid, err := cs.intern(fused, fl, fusedCat, gOp, gFlag)
-			if err != nil {
-				return nil, err
-			}
-			return []minirehs.PatternID{pid}, nil
-		}
-		if leftSeq, rightSeq, splitOK := splitSeqBranch(x); splitOK {
-			return cs.compileTriggerSet(&altCombExpr{branches: []Expr{leftSeq, rightSeq}}, inheritedCat, gOp, gFlag)
-		}
-		if !ok {
-			return nil, errors.New("ragel: unfusible Seq inside single step (wrap inner items with Step or keep Gap <= 48)")
-		}
-		pid, err := cs.intern(fused, fl, fusedCat, gOp, gFlag)
-		if err != nil {
-			return nil, err
-		}
-		return []minirehs.PatternID{pid}, nil
-	default:
-		return nil, fmt.Errorf("ragel: unsupported checkpoint expression %T", e)
-	}
 }
 
 func countSeqSplitBranches(e Expr) int {

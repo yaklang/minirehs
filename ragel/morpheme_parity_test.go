@@ -27,6 +27,27 @@ func buildMorphemeParityProgram(t *testing.T, withCallback bool) *Program {
 }
 
 func TestMorphemeAndSingleLayerURLParity(t *testing.T) {
+	prevOps := MorphemeKeywordOps()
+	t.Cleanup(func() {
+		_ = SetMorphemeKeywordOps(prevOps)
+	})
+	if err := SetMorphemeKeywordOps([]MorphemeKeywordOp{
+		{Word: "or", OpCode: MorphOpLogicOr},
+		{Word: "is", OpCode: MorphOpCmpIdentity},
+		{Word: "in", OpCode: MorphOpCmpSet, Flags: MorphKeywordAfterVal},
+		{Word: "and", OpCode: MorphOpLogicAnd},
+		{Word: "xor", OpCode: MorphOpLogicXor},
+		{Word: "not", OpCode: MorphOpLogicNot},
+		{Word: "like", OpCode: MorphOpCmpPattern, Flags: MorphKeywordAfterVal},
+		{Word: "between", OpCode: MorphOpCmpRange},
+		{Word: "select", Flags: MorphKeywordClause},
+		{Word: "union", Flags: MorphKeywordClause},
+		{Word: "where", Flags: MorphKeywordClause},
+		{Word: "from", Flags: MorphKeywordClause},
+	}); err != nil {
+		t.Fatalf("SetMorphemeKeywordOps: %v", err)
+	}
+
 	cases := []struct {
 		name          string
 		input         []byte
@@ -176,7 +197,7 @@ func TestMorphemeAndSingleLayerURLParity(t *testing.T) {
 			}
 
 			var goMorph MorphemeSummary
-			scanMorphemeDualGo(&goMorph, tc.input, sc1.NormBytes(), &sc1.Stats)
+			scanMorphemeDualProgGo(nil, &goMorph, tc.input, sc1.NormBytes(), &sc1.Stats)
 
 			if sc1.Morpheme != goMorph {
 				t.Fatalf("%s (withCB=%v): ScanStream Morpheme != PureGo:\n got: %+v\nwant: %+v", tc.name, withCB, sc1.Morpheme, goMorph)
@@ -447,5 +468,113 @@ func TestPrecompiledReactiveMorphemeParity(t *testing.T) {
 		_, _ = p.ScanStream(sample, 0, opts, scC)
 	}); allocs != 0 {
 		t.Fatalf("expected 0 allocs/op, got %v", allocs)
+	}
+}
+
+func TestMorphemeCallerKeywordOpTableParity(t *testing.T) {
+	prevOps := MorphemeKeywordOps()
+	t.Cleanup(func() {
+		_ = SetMorphemeKeywordOps(prevOps)
+	})
+
+	p := buildMorphemeParityProgram(t, false)
+	pureGo := p.PureGoView()
+	scC, err := p.NewScratch()
+	if err != nil {
+		t.Fatal(err)
+	}
+	scGo, err := pureGo.NewScratch()
+	if err != nil {
+		t.Fatal(err)
+	}
+	scBatch := make([]*Scratch, 3)
+	for i := range scBatch {
+		scBatch[i], err = p.NewScratch()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	opts := StreamOptions{
+		EnableInlineDecode: true,
+		MaxDecodeBytes:     32768,
+		CollectMorphology:  true,
+		EnableMorpheme:     true,
+	}
+
+	// 1. Default cleared table must have ZERO built-in alphabetic keyword ops.
+	if err := SetMorphemeKeywordOps(nil); err != nil {
+		t.Fatalf("clear keyword ops: %v", err)
+	}
+	sqlLike := []byte("1 OR 2 = 2")
+	if _, err := p.ScanStream(sqlLike, 0, opts, scC); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pureGo.ScanStream(sqlLike, 0, opts, scGo); err != nil {
+		t.Fatal(err)
+	}
+	if scC.Morpheme != scGo.Morpheme {
+		t.Fatalf("empty table C99 != Go:\nC99: %+v\n Go: %+v", scC.Morpheme, scGo.Morpheme)
+	}
+	if scC.Morpheme.CompMask&(1<<MorphCompLogicalExpr) != 0 {
+		t.Fatalf("empty keyword table must not emit MorphCompLogicalExpr for alphabetic 'OR': CompMask=%#x", scC.Morpheme.CompMask)
+	}
+
+	// 2. Caller-supplied arbitrary non-SQL keyword operators must match across C99, Batch, and PureGo.
+	if err := SetMorphemeKeywordOps([]MorphemeKeywordOp{
+		{Word: "disj", OpCode: MorphOpLogicOr},
+		{Word: "conj", OpCode: MorphOpLogicAnd},
+		{Word: "matches", OpCode: MorphOpCmpPattern, Flags: MorphKeywordAfterVal},
+		{Word: "within", OpCode: MorphOpCmpRange},
+		{Word: "negate", OpCode: MorphOpLogicNot},
+		{Word: "beginclause", Flags: MorphKeywordClause},
+	}); err != nil {
+		t.Fatalf("set custom keyword ops: %v", err)
+	}
+	inputs := [][]byte{
+		[]byte("1 DISJ 42 = 42"),
+		[]byte("BEGINCLAUSE target MATCHES 'pattern_value' CONJ x WITHIN y"),
+		[]byte("NEGATE 1 = 1"),
+	}
+	if err := p.ScanStreamBatch(inputs, 0, opts, scBatch); err != nil {
+		t.Fatalf("ScanStreamBatch: %v", err)
+	}
+	for i, in := range inputs {
+		if _, err := p.ScanStream(in, 0, opts, scC); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pureGo.ScanStream(in, 0, opts, scGo); err != nil {
+			t.Fatal(err)
+		}
+		if scC.Morpheme != scGo.Morpheme || scBatch[i].Morpheme != scGo.Morpheme {
+			t.Fatalf("case %d C99/Batch/Go mismatch:\n  C99: %+v\nBatch: %+v\n   Go: %+v",
+				i, scC.Morpheme, scBatch[i].Morpheme, scGo.Morpheme)
+		}
+	}
+	if scBatch[0].Morpheme.CompMask&(1<<MorphCompLogicalExpr) == 0 || scBatch[0].Morpheme.TruthMask&(1<<MorphTruthTrue) == 0 {
+		t.Fatalf("expected LogicalExpr + TruthTrue for caller 'DISJ', got %+v", scBatch[0].Morpheme)
+	}
+	if scBatch[1].Morpheme.CompMask&((1<<MorphCompClause)|(1<<MorphCompBinaryCmp)|(1<<MorphCompLogicalExpr)) !=
+		((1 << MorphCompClause) | (1 << MorphCompBinaryCmp) | (1 << MorphCompLogicalExpr)) {
+		t.Fatalf("expected Clause+BinaryCmp+LogicalExpr for caller custom ops, got CompMask=%#x", scBatch[1].Morpheme.CompMask)
+	}
+
+	// 3. Single-token fast path respects caller-configured keyword lengths (>7 letters).
+	singleClause := []byte("BEGINCLAUSE")
+	if _, err := p.ScanStream(singleClause, 0, opts, scC); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pureGo.ScanStream(singleClause, 0, opts, scGo); err != nil {
+		t.Fatal(err)
+	}
+	if scC.Morpheme != scGo.Morpheme {
+		t.Fatalf("single-token fast-path mismatch:\nC99: %+v\n Go: %+v", scC.Morpheme, scGo.Morpheme)
+	}
+
+	// 4. Validation errors on invalid entries.
+	if err := SetMorphemeKeywordOps([]MorphemeKeywordOp{{Word: "bad_1", OpCode: MorphOpLogicOr}}); err == nil {
+		t.Fatal("expected error for non-alpha keyword")
+	}
+	if err := SetMorphemeKeywordOps([]MorphemeKeywordOp{{Word: "dup", OpCode: MorphOpLogicOr}, {Word: "DUP", OpCode: MorphOpLogicAnd}}); err == nil {
+		t.Fatal("expected error for duplicate keyword")
 	}
 }

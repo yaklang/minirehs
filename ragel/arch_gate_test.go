@@ -114,6 +114,13 @@ func TestArchGate(t *testing.T) {
 		}
 
 		for _, pf := range goFiles {
+			if pf.name == "morpheme.go" {
+				raw, err := os.ReadFile(filepath.Join(dir, pf.name))
+				if err != nil {
+					t.Fatal(err)
+				}
+				checkPackedKeywordTableSmuggling(t, pf.name, string(raw))
+			}
 			isFactOrView := isArchFactOrViewFile(pf.name)
 			ast.Inspect(pf.file, func(n ast.Node) bool {
 				switch x := n.(type) {
@@ -190,6 +197,13 @@ func TestArchGate(t *testing.T) {
 		}
 
 		for _, pf := range goFiles {
+			if pf.name == "morpheme.go" {
+				raw, err := os.ReadFile(filepath.Join(dir, pf.name))
+				if err != nil {
+					t.Fatal(err)
+				}
+				checkPackedKeywordTableSmuggling(t, pf.name, string(raw))
+			}
 			isFactOrView := isArchFactOrViewFile(pf.name)
 			fileScans := 0
 			fileAllocCase := 0
@@ -460,8 +474,44 @@ func TestC99DomainPurityGate(t *testing.T) {
 	}
 }
 
+func checkPackedKeywordTableSmuggling(t *testing.T, name, src string) {
+	t.Helper()
+	// Forbid 5-bit/6-bit packed ASCII keyword encoding chains (e.g. "(19u << 25) | (5u << 20)")
+	// and hardcoded SQL keyword-op literals/comments in morpheme engines.
+	for i, line := range strings.Split(src, "\n") {
+		low := strings.ToLower(line)
+		has5BitChain := (strings.Contains(low, "<< 15") || strings.Contains(low, "<< 20") || strings.Contains(low, "<< 25") || strings.Contains(low, "<< 30")) &&
+			(strings.Contains(low, "<< 5") || strings.Contains(low, "<< 10")) &&
+			strings.Contains(low, "|")
+		has6BitChain := (strings.Contains(low, "<< 18") || strings.Contains(low, "<< 24") || strings.Contains(low, "<< 30")) &&
+			(strings.Contains(low, "<< 6") || strings.Contains(low, "<< 12")) &&
+			strings.Contains(low, "|") && strings.Contains(low, "case ")
+		if has5BitChain || has6BitChain {
+			t.Errorf("%s:%d: forbidden 5-bit/6-bit packed keyword table smuggling; inject via caller SetMorphemeKeywordOps",
+				name, i+1)
+		}
+		if strings.Contains(low, "5-bit") || strings.Contains(low, "6-bit") {
+			if strings.Contains(low, "letter") || strings.Contains(low, "keyword") || strings.Contains(low, "ascii") {
+				t.Errorf("%s:%d: forbidden packed keyword encoding comment/logic in morpheme engine", name, i+1)
+			}
+		}
+	}
+}
+
 func checkC99DomainPurity(t *testing.T, name, src string) (pendingABIHits int) {
 	t.Helper()
+	isMorphemeC := name == "ragel/morpheme_fast.h" || name == "ragel/morpheme_ops.c"
+	if isMorphemeC {
+		checkPackedKeywordTableSmuggling(t, name, src)
+	}
+	forbiddenMorphemeSQLWords := map[string]bool{
+		"select": true, "union": true, "where": true, "from": true,
+		"between": true, "like": true, "rlike": true, "ilike": true, "regexp": true,
+	}
+	forbiddenMorphemeSQLIdents := map[string]bool{
+		"RAGEL_MO_IS": true, "RAGEL_MO_LIKE": true, "RAGEL_MO_IN": true, "RAGEL_MO_BETWEEN": true,
+		"RAGEL_MO_AND": true, "RAGEL_MO_OR": true, "RAGEL_MO_XOR": true, "RAGEL_MO_NOT": true,
+	}
 	forbiddenCWords := map[string]bool{
 		"secvec": true, "snort": true, "yara": true, "suricata": true,
 		"mybatis": true, "sqlmock": true, "boomerang": true, "clickjack": true,
@@ -536,6 +586,13 @@ func checkC99DomainPurity(t *testing.T, name, src string) (pendingABIHits int) {
 			for _, bad := range forbiddenCCommentTerms {
 				if strings.Contains(low, bad) {
 					t.Errorf("%s:%d: forbidden domain term %q in C99 comment", name, line, bad)
+				}
+			}
+			if isMorphemeC {
+				for _, tok := range strings.FieldsFunc(low, func(r rune) bool { return r < 'a' || r > 'z' }) {
+					if forbiddenMorphemeSQLWords[tok] {
+						t.Errorf("%s:%d: forbidden SQL keyword %q in %s comment", name, line, tok, name)
+					}
 				}
 			}
 			for _, pend := range pendingABICommentTerms {
@@ -640,6 +697,10 @@ func checkC99DomainPurity(t *testing.T, name, src string) (pendingABIHits int) {
 				i++
 			}
 			ident := src[start:i]
+			if isMorphemeC && forbiddenMorphemeSQLIdents[ident] {
+				t.Errorf("%s:%d: forbidden hardcoded SQL operator enum %q in %s; use generic RAGEL_MO_CMP_*/RAGEL_MO_LOGIC_*",
+					name, line, ident, name)
+			}
 			low := strings.ToLower(ident)
 			for _, sub := range pendingABISubstrs {
 				if strings.Contains(low, sub) {
@@ -649,6 +710,9 @@ func checkC99DomainPurity(t *testing.T, name, src string) (pendingABIHits int) {
 			for _, seg := range strings.Split(low, "_") {
 				if forbiddenCWords[seg] {
 					t.Errorf("%s:%d: forbidden domain token %q in C99 identifier %q", name, line, seg, ident)
+				}
+				if isMorphemeC && forbiddenMorphemeSQLWords[seg] {
+					t.Errorf("%s:%d: forbidden SQL keyword token %q in %s identifier %q", name, line, seg, name, ident)
 				}
 				if pendingABIWords[seg] {
 					pendingABIHits++
