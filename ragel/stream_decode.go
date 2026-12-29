@@ -121,11 +121,6 @@ func (sa *sketchAccum) push(rawByte byte) {
 // range even regrouping two contributions can affect the result.
 const exactSketchBytes = (1 << 24) / 7
 
-func sketchLane(q *[12]int32, h, h4 uint64) {
-	q[h%12] += 4 - int32((h>>5)&1)*8
-	q[h4%12] += 3 - int32((h4>>6)&1)*6
-}
-
 func (sa *sketchAccum) pushSlice(src []byte) {
 	if len(src) >= 12 && sa.cnt <= exactSketchBytes-len(src) {
 		for sa.cnt < 3 {
@@ -133,36 +128,100 @@ func (sa *sketchAccum) pushSlice(src []byte) {
 			src = src[1:]
 		}
 		g := sa.g3
-		sa.cnt += len(src) &^ 3
-		if len(src) < 96 {
-			var q [12]int32
-			for ; len(src) >= 4; src = src[4:] {
-				g = g<<32 | uint64(asciiLowerLUT[src[0]])<<24 | uint64(asciiLowerLUT[src[1]])<<16 |
-					uint64(asciiLowerLUT[src[2]])<<8 | uint64(asciiLowerLUT[src[3]])
-				sketchLane(&q, sketchHash3(g>>32&0xffffff), sketchHash4(g>>24&0xffffffff))
-				sketchLane(&q, sketchHash3(g>>24&0xffffff), sketchHash4(g>>16&0xffffffff))
-				sketchLane(&q, sketchHash3(g>>16&0xffffff), sketchHash4(g>>8&0xffffffff))
-				sketchLane(&q, sketchHash3(g>>8&0xffffff), sketchHash4(g&0xffffffff))
-			}
-			sa.g3 = g & 0xffffff
-			for i := range sa.acc {
-				sa.acc[i] += float32(q[i]) * .25
-			}
-		} else {
-			var q [4][12]int32
-			for ; len(src) >= 4; src = src[4:] {
-				g = g<<32 | uint64(asciiLowerLUT[src[0]])<<24 | uint64(asciiLowerLUT[src[1]])<<16 |
-					uint64(asciiLowerLUT[src[2]])<<8 | uint64(asciiLowerLUT[src[3]])
-				sketchLane(&q[0], sketchHash3(g>>32&0xffffff), sketchHash4(g>>24&0xffffffff))
-				sketchLane(&q[1], sketchHash3(g>>24&0xffffff), sketchHash4(g>>16&0xffffffff))
-				sketchLane(&q[2], sketchHash3(g>>16&0xffffff), sketchHash4(g>>8&0xffffffff))
-				sketchLane(&q[3], sketchHash3(g>>8&0xffffff), sketchHash4(g&0xffffffff))
-			}
-			sa.g3 = g & 0xffffff
-			for i := range sa.acc {
-				sa.acc[i] += float32(q[0][i]+q[1][i]+q[2][i]+q[3][i]) * .25
-			}
+		n := len(src)
+		sa.cnt += n &^ 3
+		// Separate 3-gram and 4-gram unit accumulators avoid store-forwarding
+		// stalls and replace per-gram weighted multiplies with +-1 deltas.
+		var q3a, q4a, q3b, q4b [12]int32
+		i := 0
+		for ; i+8 <= n; i += 8 {
+			b := src[i : i+8 : i+8]
+			w := uint64(b[0])<<56 | uint64(b[1])<<48 | uint64(b[2])<<40 | uint64(b[3])<<32 |
+				uint64(b[4])<<24 | uint64(b[5])<<16 | uint64(b[6])<<8 | uint64(b[7])
+			lo := w & 0x7f7f7f7f7f7f7f7f
+			up := (^w & 0x8080808080808080) & (lo + 0x3f3f3f3f3f3f3f3f) &^ (lo + 0x2525252525252525)
+			w |= up >> 2
+
+			hi := g<<32 | (w >> 32)
+			h0 := sketchHash3(hi >> 32 & 0xffffff)
+			k0 := sketchHash4(hi >> 24 & 0xffffffff)
+			q3a[h0%12] += 1 - int32((h0>>4)&2)
+			q4a[k0%12] += 1 - int32((k0>>5)&2)
+
+			h1 := sketchHash3(hi >> 24 & 0xffffff)
+			k1 := sketchHash4(hi >> 16 & 0xffffffff)
+			q3b[h1%12] += 1 - int32((h1>>4)&2)
+			q4b[k1%12] += 1 - int32((k1>>5)&2)
+
+			h2 := sketchHash3(hi >> 16 & 0xffffff)
+			k2 := sketchHash4(hi >> 8 & 0xffffffff)
+			q3a[h2%12] += 1 - int32((h2>>4)&2)
+			q4a[k2%12] += 1 - int32((k2>>5)&2)
+
+			h3 := sketchHash3(hi >> 8 & 0xffffff)
+			k3 := sketchHash4(hi & 0xffffffff)
+			q3b[h3%12] += 1 - int32((h3>>4)&2)
+			q4b[k3%12] += 1 - int32((k3>>5)&2)
+
+			lo64 := hi<<32 | (w & 0xffffffff)
+			h4 := sketchHash3(lo64 >> 32 & 0xffffff)
+			k4 := sketchHash4(lo64 >> 24 & 0xffffffff)
+			q3a[h4%12] += 1 - int32((h4>>4)&2)
+			q4a[k4%12] += 1 - int32((k4>>5)&2)
+
+			h5 := sketchHash3(lo64 >> 24 & 0xffffff)
+			k5 := sketchHash4(lo64 >> 16 & 0xffffffff)
+			q3b[h5%12] += 1 - int32((h5>>4)&2)
+			q4b[k5%12] += 1 - int32((k5>>5)&2)
+
+			h6 := sketchHash3(lo64 >> 16 & 0xffffff)
+			k6 := sketchHash4(lo64 >> 8 & 0xffffffff)
+			q3a[h6%12] += 1 - int32((h6>>4)&2)
+			q4a[k6%12] += 1 - int32((k6>>5)&2)
+
+			h7 := sketchHash3(lo64 >> 8 & 0xffffff)
+			k7 := sketchHash4(lo64 & 0xffffffff)
+			q3b[h7%12] += 1 - int32((h7>>4)&2)
+			q4b[k7%12] += 1 - int32((k7>>5)&2)
+
+			g = lo64 & 0xffffff
 		}
+		if i+4 <= n {
+			b := src[i : i+4 : i+4]
+			w := uint32(b[0])<<24 | uint32(b[1])<<16 | uint32(b[2])<<8 | uint32(b[3])
+			lo := w & 0x7f7f7f7f
+			up := (^w & 0x80808080) & (lo + 0x3f3f3f3f) &^ (lo + 0x25252525)
+			w |= up >> 2
+
+			hi := g<<32 | uint64(w)
+			h0 := sketchHash3(hi >> 32 & 0xffffff)
+			k0 := sketchHash4(hi >> 24 & 0xffffffff)
+			q3a[h0%12] += 1 - int32((h0>>4)&2)
+			q4a[k0%12] += 1 - int32((k0>>5)&2)
+
+			h1 := sketchHash3(hi >> 24 & 0xffffff)
+			k1 := sketchHash4(hi >> 16 & 0xffffffff)
+			q3b[h1%12] += 1 - int32((h1>>4)&2)
+			q4b[k1%12] += 1 - int32((k1>>5)&2)
+
+			h2 := sketchHash3(hi >> 16 & 0xffffff)
+			k2 := sketchHash4(hi >> 8 & 0xffffffff)
+			q3a[h2%12] += 1 - int32((h2>>4)&2)
+			q4a[k2%12] += 1 - int32((k2>>5)&2)
+
+			h3 := sketchHash3(hi >> 8 & 0xffffff)
+			k3 := sketchHash4(hi & 0xffffffff)
+			q3b[h3%12] += 1 - int32((h3>>4)&2)
+			q4b[k3%12] += 1 - int32((k3>>5)&2)
+
+			g = hi & 0xffffff
+			i += 4
+		}
+		sa.g3 = g & 0xffffff
+		for j := range sa.acc {
+			sa.acc[j] += float32((q3a[j]+q3b[j])*4+(q4a[j]+q4b[j])*3) * .25
+		}
+		src = src[i:]
 	}
 	for _, b := range src {
 		sa.push(b)

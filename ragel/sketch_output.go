@@ -188,9 +188,7 @@ func (s *KeptSketch12) Write(dst *[12]float32) bool {
 	if s.packed&0x8000 != 0 {
 		n := int(s.packed & 0x7fff)
 		src := unsafe.Slice((*byte)(unsafe.Pointer(&s.keys[0])), n)
-		var a sketchAccum
-		a.pushSlice(src)
-		a.finish(dst)
+		writeSketch12Fast(dst, src)
 		return true
 	}
 	reduceSketch12(dst, s.keys[:s.count], s.packed)
@@ -206,9 +204,7 @@ func (d DeferredSketch12) Write(dst *[12]float32, decoded bool) bool {
 		if decoded {
 			src = d.norm
 		}
-		var a sketchAccum
-		a.pushSlice(src)
-		a.finish(dst)
+		writeSketch12Fast(dst, src)
 		return true
 	}
 	reduceSketch12(dst, d.keys, d.packed)
