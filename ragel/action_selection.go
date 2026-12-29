@@ -108,12 +108,11 @@ func (v *actionSelection) reset(p *actionSelectionPlan) {
 	}
 }
 
-func (v *actionSelection) fork(f *flowField) {
+func (v *actionSelection) fork(f *flowField, s *GrammarStream) {
 	v.holding = true
 	// Only short-view partition selection needs the prefix's lexical
 	// state. The separate expression and token subscriptions remain on
 	// the physical field. No event may escape this private fork.
-	s := f.stream
 	if s.field.Raw.Bytes >= f.actions.plan.parts.Short {
 		return
 	}
@@ -138,6 +137,12 @@ func (v *actionSelection) emit(f *flowField, b byte) {
 }
 
 func (v *actionSelection) put(f *flowField, b byte) {
+	v.submit(f, f.stream, b)
+}
+
+// A borrowed lexical prefix is needed only when a reduction actually
+// branches. It is never stored in the action workspace.
+func (v *actionSelection) submit(f *flowField, src *GrammarStream, b byte) {
 	c, p := &v.runs, v.plan
 	if c.at != 0 && c.last != b {
 		c.closeRun(c.last, c.at)
@@ -158,7 +163,7 @@ func (v *actionSelection) put(f *flowField, b byte) {
 	}
 	if z := v.fixed; z != nil && z.width != 0 {
 		if c.at == 1 {
-			v.fork(f)
+			v.fork(f, src)
 		}
 		z.put(c.at-1, b)
 		// The alternate spelling cannot be selected after maxView.
@@ -173,7 +178,7 @@ func (v *actionSelection) put(f *flowField, b byte) {
 			v.send(&f.actions, b)
 			return
 		}
-		v.fork(f)
+		v.fork(f, src)
 	}
 	if len(v.pending) == p.MaxPending {
 		f.actions.status = Overflow

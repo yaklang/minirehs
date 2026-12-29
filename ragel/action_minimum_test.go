@@ -22,6 +22,11 @@ func (z *pairedWitness) CommitField(o FlowOutput) {
 	if b, yes := o.MinimumSource(); yes {
 		z.both = true
 		z.other = b.Statistics()
+		// Both spellings have the same escape and plus in their
+		// common prefix, before the run that forks the lane.
+		if b.state.decode.hasHex != a.state.decode.hasHex || b.state.decode.plus != a.state.decode.plus {
+			z.invalid = true
+		}
 		if b.Status() != 0 || a.Statistics().BytesTotal != z.main.BytesTotal {
 			z.invalid = true
 		}
@@ -65,6 +70,9 @@ func TestActionMinimumSubscription(t *testing.T) {
 			for _, width := range []int{128, 129, 128, 127, 128} {
 				for _, offset := range []int{0, 74, -1} {
 					input := bytes.Repeat([]byte("abcde"), 26)[:width]
+					if offset > 0 {
+						copy(input, "%30+a")
+					}
 					if offset >= 0 {
 						copy(input[offset:], "zzzzzzzzzzzz")
 					}

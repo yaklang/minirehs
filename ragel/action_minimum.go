@@ -43,7 +43,7 @@ func (dst *flowActionReader) forkPending(src *flowActionReader) bool {
 		copy(dst.windows[:len(src.raw)], src.windows[:len(src.raw)])
 	}
 	dst.lane.Stats.HeadRoles = src.lane.Stats.HeadRoles
-	dst.run, dst.runHit, dst.short = src.run, src.runHit, src.short
+	dst.run, dst.runHit, dst.short, dst.decode = src.run, src.runHit, src.short, src.decode
 	a, b := dst.intervals, src.intervals
 	a.envelope, a.lead, a.significant, a.pending = b.envelope, b.lead, b.significant, b.pending
 	dst.parts.at, dst.parts.forked = src.parts.at, src.parts.forked
