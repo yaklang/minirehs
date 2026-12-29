@@ -87,11 +87,52 @@ func (c *MachineCursor) Feed(src []byte, final bool) (used int, err error) {
 	defer func() { c.running = false }()
 	for used < len(src) && !c.done {
 		b := src[used]
+		row := &c.plan.rows[c.state]
+		id := row.table[b]
+		edge := &c.plan.edges[id]
 		bounded := c.counted
 		if c.envelope.open && c.resume == 0 {
 			c.envelope.put(b, c.pos)
+		} else if edge.take != 0 && edge.next == c.state && c.padding.n == 0 {
+			s := &c.stream
+			if s.active && s.field.Role == edge.take && s.field.RawEnd == c.pos {
+				// A pure take self-loop has no transition effects. Keep the
+				// last bounded byte on the regular path to perform the end
+				// action. A changed edge is dispatched with its original byte.
+				f := c.flow
+				if f != nil && f.group.List == nil && f.port.Properties == nil {
+					f = nil
+				}
+				stop := len(src)
+				if bounded && c.remaining <= stop-used {
+					stop = used + c.remaining - 1
+				}
+				start := used
+				for used < stop {
+					if f != nil {
+						f.put(b, c.pos, c.gap)
+					}
+					s.acceptByte(b)
+					s.stats.RawBytes++
+					c.pos++
+					used++
+					if used == len(src) {
+						break
+					}
+					b = src[used]
+					if next := row.table[b]; next != id {
+						edge = &c.plan.edges[next]
+						break
+					}
+				}
+				if bounded {
+					c.remaining -= used - start
+				}
+				if used == len(src) {
+					break
+				}
+			}
 		}
-		edge := &c.plan.edges[c.plan.rows[c.state].table[b]]
 		c.state = edge.next
 		if edge.take != 0 {
 			s := &c.stream

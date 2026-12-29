@@ -703,16 +703,30 @@ func (l *grammarLane) consume(s *GrammarStream, v *ViewFacts, b byte, start, end
 		// Skip structural transitions only for an identifier start or
 		// continuation free of pending grammar or encoding actions.
 		st := &l.surfaceState
-		if t != nil && t.plain[b] && (l.haveIdent || (b < '0' || b > '9') && s.field.Active&(ProjectGroups|ProjectIslands) != 0 && (v.Expr.State == Unsubscribed || s.plan.expr.numeric[b] != numDigit)) && l.quote == 0 && !st.pending && !st.line && !st.block && !st.infix && st.utf8 == 0 && !l.expr.pending && !l.expr.number.active && s.escape.n != 2 {
-			if !l.haveIdent {
-				if s.field.Active&ProjectIslands != 0 {
-					l.candidate = grammarHead{valid: true}
+		// Inside a quoted span an ordinary byte updates only surface
+		// counters. Infix, escaping and UTF-8 transitions still need the
+		// full automaton. Outside it the same fold extends an identifier.
+		plain := t != nil && t.plain[b] && !st.pending && !st.line && !st.block && !st.infix && st.utf8 == 0
+		if plain && l.quote != 0 {
+			plain = !l.escape && t.Escape != b
+		} else if plain {
+			plain = !l.expr.pending && !l.expr.number.active && s.escape.n != 2
+			if plain && !l.haveIdent {
+				plain = (b < '0' || b > '9') && s.field.Active&(ProjectGroups|ProjectIslands) != 0 && (v.Expr.State == Unsubscribed || s.plan.expr.numeric[b] != numDigit)
+				if plain {
+					if s.field.Active&ProjectIslands != 0 {
+						l.candidate = grammarHead{valid: true}
+					}
+					l.haveIdent = true
+					l.identStart, l.identRaw = i, start
 				}
-				l.haveIdent = true
-				l.identStart, l.identRaw = i, start
 			}
+		}
+		if plain {
 			st.previous = l.last
-			st.maybeLine = false
+			if l.quote == 0 {
+				st.maybeLine = false
+			}
 			v.Surface.Flags |= t.Flags[b]
 			if t.Syntax {
 				st.window.push(i, b)

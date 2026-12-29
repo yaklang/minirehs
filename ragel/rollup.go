@@ -239,14 +239,22 @@ func (r *rollupState) put(b byte) {
 	if p == nil {
 		return
 	}
-	if i >= p.limit {
+	// Promotion commits the compact prefix once. The rest of the
+	// field only extends the full-width histogram.
+	if i > p.limit {
+		r.wide[b]++
+		return
+	}
+	r.compactByte(p, i, b)
+}
+
+func (r *rollupState) compactByte(p *RollupPlan, i int, b byte) {
+	if i == p.limit {
 		if !p.wideEntropy {
 			r.plan = nil
 			return
 		}
-		if i == p.limit {
-			r.promote()
-		}
+		r.promote()
 		r.wide[b]++
 		return
 	}
