@@ -87,6 +87,9 @@ func (r *FlowCursor) Feed(src []byte, final bool) (int, error) {
 
 func (f *flowRuntime) release() {
 	f.field.actions.reset(nil)
+	if f.field.selection != nil {
+		f.field.selection.reset(nil)
+	}
 	f.field.grams.reset(nil)
 	clear(f.storage[:f.high])
 	f.high, f.maxName, f.candidates = 0, 0, 0
@@ -199,6 +202,7 @@ func (f *flowRuntime) commit(link bool, b byte, pos int, gap bool) GrammarStatus
 	if x.grams.plan != nil {
 		if x.id.Discontinuous || x.grams.n != x.stream.field.Raw.Bytes {
 			x.grams.status |= Invalid
+			x.grams.indexStatus = Invalid
 		}
 		if x.stream.field.Derived.Transform&(Overflow|Truncated) != 0 {
 			x.grams.status |= Overflow

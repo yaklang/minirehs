@@ -1,6 +1,7 @@
 package ragel
 
 type flowField struct {
+	selection     *actionSelection
 	actions       flowActionReader
 	grams         gramReader
 	phrases       [2]flowPhrase
@@ -18,9 +19,18 @@ type flowField struct {
 func (f *flowField) open(s *GrammarStream, rec *flowRoute, id FlowIdentity) {
 	f.stream, f.id, f.role, f.item = s, id, rec.role, nil
 	f.actions.reset(rec.actions)
+	if rec.actions != nil && rec.actions.selection != nil {
+		if f.selection == nil {
+			f.selection = new(actionSelection)
+		}
+		f.selection.reset(rec.actions.selection)
+	} else if f.selection != nil {
+		f.selection.reset(nil)
+	}
 	f.grams.reset(rec.grams)
 	if rec.grams != nil && rec.grams.percent && s.field.Derived.View != PercentView {
 		f.grams.status = Invalid
+		f.grams.indexStatus = Invalid
 	}
 	f.raw.reset(rec, &f.rolls[0], &f.distributions[0])
 	if rec.phrase != nil {
@@ -55,20 +65,28 @@ func (f *flowField) fork() {
 func (f *flowField) close(sink FlowSink, a *FlowStats) {
 	facts := &f.stream.field
 	if f.actions.plan != nil {
+		width, surface := facts.Raw.Bytes, facts.Raw.Surface
+		if f.actions.plan.selection != nil {
+			width, surface = f.selection.finish(f, surface)
+			if f.selection.report.Reduced {
+				a.ReducedFields++
+				a.ReducedBytes += width
+			}
+		}
 		if f.actions.plan.parts != nil && f.actions.status == 0 {
-			f.actions.parts.finish(f.actions.raw, facts.Raw.Surface)
+			f.actions.parts.finish(f.actions.raw, surface)
 		}
 		// A column with multiple committed intervals has no implicit
 		// whole-field action consumer. Diagnostic subscriptions are explicit.
 		wantWhole := false
-		if f.actions.plan.intervals != nil && f.actions.parts.facts.Count() > 1 && f.actions.status == 0 && !f.id.Discontinuous && facts.Raw.Bytes == len(f.actions.raw) {
+		if f.actions.plan.intervals != nil && f.actions.parts.facts.Count() > 1 && f.actions.status == 0 && !f.id.Discontinuous && width == len(f.actions.raw) {
 			if s, ok := sink.(interface{ ObserveWholeActions() bool }); ok {
 				wantWhole = s.ObserveWholeActions()
 			}
 			f.actions.partitioned = !wantWhole
 		}
 		if !f.actions.partitioned {
-			f.actions.close(f.id.Discontinuous, facts.Raw.Bytes)
+			f.actions.close(f.id.Discontinuous, width)
 			a.ActionStarts++
 		}
 		a.ActionBytes += f.actions.cursor

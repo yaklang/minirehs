@@ -63,7 +63,7 @@ type intervalReader struct {
 	envelope                         PartitionEnvelope
 	lead, significant, index         int
 	pending                          uint64
-	segment, short, long             *flowActionReader
+	segment, short, long, tail       *flowActionReader
 	count, bytes, locals, localBytes int
 	bound                            *FlowStats
 }
@@ -75,10 +75,13 @@ func (v *intervalReader) reset(p *partitionActionsPlan) {
 	if v.short != nil {
 		v.short.reset(nil)
 	}
+	if v.tail != nil {
+		v.tail.reset(nil)
+	}
 	if v.long != nil {
 		v.long.reset(nil)
 	}
-	*v = intervalReader{limits: p, segment: v.segment, short: v.short, long: v.long}
+	*v = intervalReader{limits: p, segment: v.segment, short: v.short, long: v.long, tail: v.tail}
 }
 func (v *intervalReader) put(b byte, n int) {
 	p, e := v.limits, &v.envelope
@@ -140,6 +143,9 @@ func (a FlowActions) NextPartition(i int, ctx ContextFlag) (FlowActions, bool) {
 	seg := r.segment
 	seg.resetContext(r.limits.segment, ctx)
 	seg.local = r
+	if r.tail != nil {
+		r.tail.reset(nil)
+	}
 	if r.short != nil {
 		r.short.reset(nil)
 	}
@@ -208,4 +214,33 @@ func (a FlowActions) PartitionPrefix(short bool) (FlowActions, bool) {
 	r.locals++
 	r.localBytes += q.cursor
 	return FlowActions{q}, true
+}
+
+// PartitionTail selects the declared short suffix with independent
+// boundaries. The same request within an ordinal shares the reduction.
+// The offset is relative to the interval, including when it aliases it.
+func (a FlowActions) PartitionTail() (FlowActions, int, bool) {
+	if a.Status() != 0 || a.state.local == nil {
+		return FlowActions{}, 0, false
+	}
+	x := a.state
+	r := x.local
+	start := len(x.raw) - r.limits.prefix
+	if start <= 0 {
+		return a, 0, true
+	}
+	if r.tail == nil {
+		r.tail = new(flowActionReader)
+	}
+	q := r.tail
+	if q.plan == nil {
+		q.resetContext(r.limits.segment, x.init)
+		for _, b := range x.raw[start:] {
+			q.put(b)
+		}
+		q.close(false, len(x.raw)-start)
+		r.locals++
+		r.localBytes += q.cursor
+	}
+	return FlowActions{q}, start, true
 }

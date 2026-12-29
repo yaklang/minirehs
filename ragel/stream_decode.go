@@ -1553,7 +1553,7 @@ func decodeOneStep(
 			return res
 		}
 		end := -1
-		limit := 1026
+		limit := inlineBlockCommentBytes
 		if limit > n {
 			limit = n
 		}
@@ -2231,16 +2231,16 @@ type streamDecoder struct {
 	prefix        prefixAccum
 	splitPrefixes *splitPrefixTable
 	contentFreq   *[256]uint32
-	forked      bool
-	jsonString  bool
-	seenSpace   bool
-	seenPlus    bool
-	s0Changed   bool
-	urlHasUpper bool
-	s0NonURL    bool
-	q1MayDecode uint8
-	s0NextIdx   int
-	decLimit    int
+	forked        bool
+	jsonString    bool
+	seenSpace     bool
+	seenPlus      bool
+	s0Changed     bool
+	urlHasUpper   bool
+	s0NonURL      bool
+	q1MayDecode   uint8
+	s0NextIdx     int
+	decLimit      int
 
 	s0 stage0State
 	q1 decodeStageBuf
@@ -2899,3 +2899,7 @@ func (sd *streamDecoder) finish(normBuf []byte, normRawFrom, normRawTo []int32, 
 		(stats.NormByteMask[0]&(uint64(1)<<'%')) == 0
 	stats.URLDecodedUpper = stats.SingleLayerURL && sd.urlHasUpper
 }
+
+// Includes both delimiters. The stream front end derives the minimum
+// pending window from the same bound as the decoder.
+const inlineBlockCommentBytes = 1026

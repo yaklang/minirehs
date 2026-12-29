@@ -22,6 +22,9 @@ type GramTap struct {
 type GramSampleSpec struct {
 	Head, Center, Tail int
 	MaxSource          int
+	// IndexLimit is optional. It extends only the source-aligned sample,
+	// not the advertised budget of the complete grammar observation.
+	IndexLimit         int
 	FoldASCII, Percent bool
 	Taps               []GramTap
 }
@@ -34,17 +37,20 @@ type gramTap struct {
 }
 
 type GramSamplePlan struct {
-	head, center, tail, limit int
-	normalized                [256]uint16
-	percent                   bool
-	taps                      []gramTap
+	head, center, tail, limit, indexLimit int
+	normalized                            [256]uint16
+	percent                               bool
+	taps                                  []gramTap
 }
 
 func CompileGramSample(s GramSampleSpec) (*GramSamplePlan, error) {
-	if s.Head < 1 || s.Center < 1 || s.Tail < 1 || s.Head > 4096 || s.Center > 4096 || s.Tail > 4096 || s.Head+s.Center+s.Tail > 4096 || s.MaxSource < s.Head+s.Center+s.Tail || s.MaxSource > 1<<24 || len(s.Taps) == 0 || len(s.Taps) > 64 {
+	if s.IndexLimit == 0 {
+		s.IndexLimit = s.MaxSource
+	}
+	if s.IndexLimit < s.MaxSource || s.IndexLimit > 1<<24 || s.Head < 1 || s.Center < 1 || s.Tail < 1 || s.Head > 4096 || s.Center > 4096 || s.Tail > 4096 || s.Head+s.Center+s.Tail > 4096 || s.MaxSource < s.Head+s.Center+s.Tail || s.MaxSource > 1<<24 || len(s.Taps) == 0 || len(s.Taps) > 64 {
 		return nil, errors.New("ragel: invalid gram sample budget")
 	}
-	p := &GramSamplePlan{head: s.Head, center: s.Center, tail: s.Tail, limit: s.MaxSource, percent: s.Percent}
+	p := &GramSamplePlan{head: s.Head, center: s.Center, tail: s.Tail, limit: s.MaxSource, indexLimit: s.IndexLimit, percent: s.Percent}
 	for i := range p.normalized {
 		p.normalized[i] = uint16(i)
 		if s.FoldASCII {
@@ -77,18 +83,19 @@ type GramSample struct {
 // storage independently of message length. At EOF only the selected
 // symbols (at most Head + Center + Tail) are reduced, without decoding.
 type gramReader struct {
-	plan   *GramSamplePlan
-	units  []uint16
-	local  [1024]uint16
-	n      int
-	status GrammarStatus
+	plan        *GramSamplePlan
+	units       []uint16
+	local       [1024]uint16
+	n           int
+	status      GrammarStatus
+	indexStatus GrammarStatus
 }
 
 func (r *gramReader) reset(p *GramSamplePlan) {
 	if len(r.units) > 0 {
 		clear(r.units)
 	}
-	r.plan, r.n, r.status = p, 0, 0
+	r.plan, r.n, r.status, r.indexStatus = p, 0, 0, 0
 	r.units = r.units[:0]
 	if p != nil && r.units == nil {
 		r.units = r.local[:0]
@@ -100,10 +107,13 @@ func (r *gramReader) push(b byte) {
 	r.n++
 	if r.n > p.limit {
 		r.status |= Overflow
-		return
+		if r.n > p.indexLimit {
+			r.indexStatus |= Overflow
+			return
+		}
 	}
 	if len(r.units) == cap(r.units) {
-		buf := make([]uint16, len(r.units), min(p.limit, cap(r.units)*2))
+		buf := make([]uint16, len(r.units), min(p.indexLimit, cap(r.units)*2))
 		copy(buf, r.units)
 		clear(r.units)
 		r.units = buf
@@ -115,15 +125,18 @@ func (r *gramReader) push(b byte) {
 // every source boundary also preserves an interior window which starts
 // midway through an escape.
 func (r *gramReader) encoded(b byte) {
-	if r.plan.percent && r.n >= 3 && r.status == 0 {
+	if r.plan.percent && r.n >= 3 && r.indexStatus == 0 {
 		r.units[r.n-3] = r.plan.normalized[b] | 2<<8
 	}
 }
 
 func (r *gramReader) result() GramSample {
+	return r.sample(r.status)
+}
+func (r *gramReader) sample(status GrammarStatus) GramSample {
 	p := r.plan
-	out := GramSample{Source: r.n, Status: r.status}
-	if r.status != 0 || p == nil {
+	out := GramSample{Source: r.n, Status: status}
+	if status != 0 || p == nil {
 		return out
 	}
 	var ring [8]byte
@@ -186,4 +199,19 @@ func (o FlowOutput) GramSample() (GramSample, bool) {
 	}
 	r := &o.field.grams
 	return r.result(), true
+}
+
+// IndexedGrams is the independently bounded head/centre/tail reduction.
+// It shares the decoder and symbol index with GramSample. The second
+// return value is the full-view status, which may report exhaustion even
+// when all requested windows were observed.
+func (o FlowOutput) IndexedGrams() (GramSample, GrammarStatus, bool) {
+	if o.field == nil || o.field.grams.plan == nil {
+		return GramSample{}, 0, false
+	}
+	r := &o.field.grams
+	if r.plan.indexLimit == r.plan.limit {
+		return r.result(), r.status, true
+	}
+	return r.sample(r.indexStatus), r.status, true
 }

@@ -7,6 +7,9 @@ import "errors"
 // MaxBytes bounds all per-field state including action history. Programs
 // whose actions depend on whole-input length must use an EOF action.
 type FlowActionSpec struct {
+	// Selection narrows only the action spelling. The source stream and
+	// independent sketches retain their entire physical extent.
+	Selection  *ActionSelectionSpec
 	Languages  *LanguagePlan
 	Intervals  *PartitionActionsSpec
 	Partitions *PartitionPlan
@@ -21,6 +24,7 @@ type FlowActionSpec struct {
 // FlowActionPlan is immutable. Only transitions, counters and evidence
 // are exposed to the subscriber. The field is never delivered as a slice.
 type FlowActionPlan struct {
+	selection *actionSelectionPlan
 	languages *LanguagePlan
 	intervals *partitionActionsPlan
 	parts     *PartitionPlan
@@ -46,15 +50,27 @@ func CompileFlowActions(p *Program, s FlowActionSpec) (*FlowActionPlan, error) {
 		o.RoleLUT = &lut
 	}
 	a := &FlowActionPlan{languages: s.Languages, parts: s.Partitions, runs: s.Runs, prog: p, max: s.MaxBytes, lag: s.Lookahead}
+	if s.Selection != nil {
+		sel, err := compileActionSelection(s)
+		if err != nil {
+			return nil, err
+		}
+		a.selection = sel
+		if sel.sample != nil {
+			a.max += sel.sample.extra
+		}
+		// A derived interval is already inside the chosen spelling.
+		s.Selection = nil
+	}
 	// The length-dependent entropy stride is selected at commit. Retain
 	// only the candidate window values, never enumerate the input at EOF.
 	if o.EnableWindowEntropy {
-		a.windows = make([]bool, s.MaxBytes)
+		a.windows = make([]bool, a.max)
 		for end := 23; end < min(s.MaxBytes, 512); end += 12 {
 			a.windows[end] = true
 		}
-		for stride := 16; stride <= s.MaxBytes/32; stride++ {
-			for end := 23; end < min(s.MaxBytes, (stride+1)*32); end += stride {
+		for stride := 16; stride <= a.max/32; stride++ {
+			for end := 23; end < min(a.max, (stride+1)*32); end += stride {
 				a.windows[end] = true
 			}
 		}
@@ -62,6 +78,9 @@ func CompileFlowActions(p *Program, s FlowActionSpec) (*FlowActionPlan, error) {
 	}
 	o.SkipLegacyMaterialize = true
 	a.options = o
+	if o.EnableInlineDecode {
+		a.lag = max(a.lag, min(inlineBlockCommentBytes, s.MaxBytes)-1)
+	}
 	a.loop = p.laneKernel(&o)
 	// Only the portable lane accepts an open, growing input. Closed native
 	// batches retain their own start/continuation protocol.

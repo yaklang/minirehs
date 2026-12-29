@@ -1,0 +1,248 @@
+package ragel
+
+import "errors"
+
+// ActionSelectionSpec controls a length-dependent spelling before
+// partition and action execution. A late trigger can select earlier runs.
+// MaxPending bounds the uncommitted suffix, never the source statistics.
+type ActionSelectionSpec struct {
+	Sample              *ActionSampleSpec
+	Runs                *RunPlan
+	Minimum, MaxPending int
+	SplitAtMinimum      bool
+}
+type actionSelectionPlan struct {
+	ActionSelectionSpec
+	sample *actionSamplePlan
+}
+
+func compileActionSelection(s FlowActionSpec) (*actionSelectionPlan, error) {
+	p := s.Selection
+	if p.Runs == nil || p.Runs.keep < 1 || p.Minimum < 1 || p.Minimum > s.MaxBytes || p.MaxPending < p.Minimum || p.MaxPending > 16<<20 || s.Partitions == nil || s.Intervals == nil {
+		return nil, errors.New("ragel: invalid action selection")
+	}
+	sample, err := compileActionSample(p.Sample, s)
+	if err != nil {
+		return nil, err
+	}
+	q := &actionSelectionPlan{*p, sample}
+	q.Sample = nil
+	return q, nil
+}
+
+// ActionSpelling is detached. The distribution of the entire field is
+// reported separately when the selected syntax view is shorter.
+type ActionSpelling struct {
+	Width, SourceWidth int
+	Reduced, Sampled   bool
+	SourceEntropy      float64
+}
+
+func (o FlowOutput) ActionSpelling() ActionSpelling {
+	f := o.field
+	if f == nil || f.actions.plan == nil {
+		return ActionSpelling{}
+	}
+	if f.actions.plan.selection != nil {
+		return f.selection.report
+	}
+	n := f.stream.field.Raw.Bytes
+	return ActionSpelling{Width: n, SourceWidth: n}
+}
+
+// Before the first deletion the source and the candidate have identical
+// states. Freeze that action frontier, including its pending lookahead.
+// If the trigger arrives, resume at the first retained suffix byte. If
+// not, submit the pending source once. Neither path restarts a matcher.
+type actionSelection struct {
+	sampler          actionSample
+	plan             *actionSelectionPlan
+	runs             RunCursor
+	pending          []byte
+	reduced, holding bool
+	shadow           *GrammarStream
+	boundary         *partitionCursor
+	report           ActionSpelling
+}
+
+func (v *actionSelection) reset(p *actionSelectionPlan) {
+	clear(v.pending)
+	if v.shadow != nil {
+		v.shadow.Reset(nil, nil)
+	}
+	*v = actionSelection{sampler: v.sampler, plan: p, pending: v.pending[:0], shadow: v.shadow, boundary: v.boundary, runs: RunCursor{gaps: v.runs.gaps[:0]}}
+	if p != nil {
+		v.runs.plan = p.Runs
+		v.sampler.reset(p.sample)
+	} else {
+		v.sampler.reset(nil)
+	}
+}
+
+func (v *actionSelection) fork(f *flowField) {
+	v.holding = true
+	// Only short-view partition selection needs the prefix's lexical
+	// state. The separate expression and token subscriptions remain on
+	// the physical field. No event may escape this private fork.
+	s := f.stream
+	if s.field.Raw.Bytes >= f.actions.plan.parts.Short {
+		return
+	}
+	if v.shadow == nil {
+		v.shadow = new(GrammarStream)
+	}
+	g := v.shadow
+	g.Reset(s.plan, nil)
+	g.raw = s.raw
+	g.field.Raw = s.field.Raw
+	g.field.Raw.Expr = ExpressionFacts{}
+	g.listeners = f
+}
+
+func (v *actionSelection) emit(f *flowField, b byte) {
+	a := &f.actions
+	if g := v.shadow; g != nil && g.plan != nil && len(a.raw) < a.plan.parts.Short {
+		n := g.field.Raw.Bytes
+		g.raw.consume(g, &g.field.Raw, b, n, n+1)
+	}
+	v.send(a, b)
+}
+
+func (v *actionSelection) put(f *flowField, b byte) {
+	c, p := &v.runs, v.plan
+	if c.at != 0 && c.last != b {
+		c.closeRun(c.last, c.at)
+	}
+	c.last = b
+	c.at++
+	length := c.at - c.start
+	omit := length > p.Runs.keep && !p.Runs.skip[b]
+	if f.actions.status != 0 {
+		f.actions.dropped++
+		return
+	}
+	if v.reduced {
+		if !omit {
+			v.emit(f, b)
+		}
+		return
+	}
+	if !v.holding {
+		if !omit {
+			v.send(&f.actions, b)
+			return
+		}
+		v.fork(f)
+	}
+	if len(v.pending) == p.MaxPending {
+		f.actions.status = Overflow
+		f.actions.dropped += len(v.pending) + 1
+		return
+	}
+	v.pending = append(v.pending, b)
+	if c.at > p.Minimum && (c.hit || omit && length >= p.Runs.threshold) {
+		if c.overflow {
+			f.actions.status = Overflow
+			return
+		}
+		deleted := c.deleted
+		if omit {
+			deleted += length - p.Runs.keep
+		}
+		v.commit(f, deleted)
+	}
+}
+
+// The open run is absent from gaps. deleted already includes its tail.
+func (v *actionSelection) commit(f *flowField, deleted int) {
+	v.reduced, v.holding = true, false
+	base := len(f.actions.raw)
+	if v.sampler.plan != nil {
+		base = v.sampler.n
+	}
+	from := 0
+	last := 0
+	for _, gap := range v.runs.gaps {
+		until := gap.end + last - base
+		for _, b := range v.pending[from:until] {
+			v.emit(f, b)
+		}
+		from = gap.end + gap.skip - base
+		last = gap.skip
+	}
+	end := len(v.pending) - (deleted - last)
+	for _, b := range v.pending[from:end] {
+		v.emit(f, b)
+	}
+	clear(v.pending)
+	v.pending = v.pending[:0]
+}
+
+func (v *actionSelection) send(a *flowActionReader, b byte) {
+	if v.sampler.plan != nil {
+		v.sampler.put(a, b)
+	} else {
+		a.put(b)
+	}
+}
+func (v *actionSelection) finish(f *flowField, s SurfaceFacts) (int, SurfaceFacts) {
+	width, surface := v.resolve(f, s)
+	if f.actions.status == 0 && v.sampler.plan != nil {
+		if v.sampler.finish(&f.actions) {
+			v.report.Sampled = true
+			width = len(f.actions.raw)
+			v.report.Width = width
+		}
+	}
+	return width, surface
+}
+func (v *actionSelection) resolve(f *flowField, s SurfaceFacts) (int, SurfaceFacts) {
+	c := &v.runs
+	a := &f.actions
+	width := c.at
+	v.report = ActionSpelling{Width: width, SourceWidth: width}
+	if a.status != 0 || !v.holding && !v.reduced {
+		return width, s
+	}
+	source := c.Finish()
+	if source.Overflow {
+		a.status = Overflow
+		return width, s
+	}
+	if v.holding {
+		choose := source.Matched && width >= v.plan.Minimum
+		if choose && v.plan.SplitAtMinimum && width == v.plan.Minimum {
+			// At this one width, the original split itself is a condition.
+			if v.boundary == nil {
+				v.boundary = new(partitionCursor)
+			}
+			v.boundary.reset(a.plan.parts)
+			v.boundary.finish(append(a.raw, v.pending...), s)
+			choose = v.boundary.facts.Count() > 1
+		}
+		if !choose {
+			for _, b := range v.pending {
+				v.send(a, b)
+			}
+			return width, s
+		}
+		v.commit(f, c.deleted)
+	}
+	v.report = ActionSpelling{Width: source.ViewWidth, SourceWidth: width, Reduced: true, SourceEntropy: source.Entropy}
+	if source.ViewWidth <= a.plan.parts.Short {
+		g := v.shadow
+		if g == nil || g.field.Raw.Bytes != source.ViewWidth {
+			a.status = Invalid
+			return width, s
+		}
+		l, w := &g.raw, &g.field.Raw
+		if pending := l.right | l.suffix; pending != 0 {
+			l.accept(g, w, pending, w.Bytes)
+		}
+		if t := g.plan.surface; t != nil {
+			l.finishSurface(t, w)
+		}
+		s = w.Surface
+	}
+	return source.ViewWidth, s
+}

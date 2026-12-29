@@ -177,6 +177,8 @@ func (o FlowOutput) track(view GrammarView) *flowFold {
 // WireBytes includes framing. An identity or shared prefix is charged
 // once to the raw lane and never counted as a second lexical pass.
 type FlowStats struct {
+	// ReducedBytes counts symbols after run selection, before action dispatch.
+	ReducedFields, ReducedBytes int
 	// Intervals partition the parent, locals carry a distinct lexical
 	// boundary. Neither is included in whole-column action counts.
 	IntervalStarts, IntervalBytes, LocalStarts, LocalBytes int

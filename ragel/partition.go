@@ -349,6 +349,20 @@ func (c *boundaryState) step(i int, src []byte) {
 		}
 		if c.escaped {
 			c.escaped = false
+			// The escape and its follower are indivisible. Reaching
+			// the width here closes before the next symbol. Deferring
+			// to that symbol would charge it to the previous interval.
+			if i+1-v.start >= 2*v.target && i+1 < len(src) {
+				k := PartStatement
+				if c.marker != 0 {
+					k = PartRun
+				}
+				end := i + 1
+				if end-c.safe <= p.Backtrack && c.safe > v.start {
+					end = c.safe
+				}
+				v.emit(p.MaxParts, end, k, c.marker != 0 || c.enclosed)
+			}
 			return
 		}
 		if b == t.Escape {

@@ -344,7 +344,11 @@ func (s *GrammarStream) acceptRaw(b byte) bool {
 	pos := s.field.RawEnd
 	if v := s.listeners; v != nil {
 		if v.actions.plan != nil {
-			v.actions.put(b)
+			if v.actions.plan.selection != nil {
+				v.selection.put(v, b)
+			} else {
+				v.actions.put(b)
+			}
 		}
 		if v.grams.plan != nil {
 			v.grams.push(b)
@@ -380,7 +384,18 @@ func (s *GrammarStream) acceptRaw(b byte) bool {
 		s.escape.digit = int8(unhexByte(b))
 	}
 	s.raw.consume(s, &s.field.Raw, b, pos, pos+1)
-	return s.field.Derived.View != RawView && !s.derived.stopped
+	return s.field.Derived.View != RawView && (!s.derived.stopped || s.gramDecoderActive())
+}
+
+// Ending a full derived lane does not retire a live position-index
+// subscriber. Continue the same two-symbol decoder without emitting
+// grammar events or charging an unobserved byte to the derived lane.
+func (s *GrammarStream) gramDecoderActive() bool {
+	if s.listeners == nil || s.field.Derived.View != PercentView {
+		return false
+	}
+	g := &s.listeners.grams
+	return g.plan != nil && g.plan.percent && g.plan.indexLimit > g.plan.limit && g.indexStatus == 0
 }
 
 // Literal code points have the same byte spelling in both views. Keep
@@ -441,15 +456,21 @@ func (s *GrammarStream) decode(b byte, pos int) {
 				return
 			}
 			e.n = 0
-			s.field.Derived.Boundaries |= MorphBoundDecodeDelta | MorphBoundEncEscape
+			if !s.derived.stopped {
+				s.field.Derived.Boundaries |= MorphBoundDecodeDelta | MorphBoundEncEscape
+			}
 			if s.listeners != nil && s.listeners.grams.plan != nil {
 				s.listeners.grams.encoded(e.high | byte(h))
 			}
 			s.derive(e.high|byte(h), e.start, pos+1)
 			return
 		}
-		s.flushEscape()
 		if s.derived.stopped {
+			e.n = 0
+		} else {
+			s.flushEscape()
+		}
+		if s.derived.stopped && !s.gramDecoderActive() {
 			return
 		}
 	}
