@@ -18,6 +18,7 @@ type Scratch struct {
 	references       *trackReferences
 	escaped          jsonMaskState
 	percentTerms     percentMaskState
+	followers        *percentFollowers
 	decodedLanguages *languageCursor
 	work             workLane
 	rehsScratch      minirehs.Scratch
@@ -151,6 +152,9 @@ func (p *Program) newScratch(regionLane bool) (*Scratch, error) {
 	}
 	if regionLane && len(p.viewTerms.bindings) != 0 {
 		d := make([]byte, p.viewTerms.jsonLimit+p.viewTerms.pctLimit)
+		if p.viewTerms.continuePlan != nil {
+			sc.followers = new(percentFollowers)
+		}
 		sc.escaped.data = d[:0:p.viewTerms.jsonLimit]
 		sc.percentTerms.data = d[p.viewTerms.jsonLimit:p.viewTerms.jsonLimit]
 	}

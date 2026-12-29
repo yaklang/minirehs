@@ -3089,6 +3089,13 @@ func (p *Program) prepareLane(data []byte, initCtx ContextFlag, opts *StreamOpti
 	sc.escaped.reset()
 	sc.escaped.esc = jsonUnitStream{}
 	sc.percentTerms = percentMaskState{viewTermLane: viewTermLane{data: sc.percentTerms.data[:0]}}
+	if z := sc.followers; z != nil {
+		if len(data) <= p.viewTerms.continueLimit {
+			*z = percentFollowers{plan: p.viewTerms.continuePlan}
+		} else {
+			z.plan = nil
+		}
+	}
 	tr := &sc.rawTrack
 	fastClean := sc.rawTrackClean && forceC99 && k.start != nil && tr.prog == p &&
 		(tr.grammar == nil || tr.grammar.opts.Languages == 0) &&
@@ -3432,6 +3439,10 @@ func (p *Program) advanceRaw(data []byte, startI, n int, initCtx ContextFlag, op
 			if fork && (b == '\\' || sc.escaped.active) {
 				if !sc.escaped.active {
 					sc.escaped.begin(sc, data, i, lv.utf8State)
+					if z := sc.followers; z != nil && z.plan != nil {
+						z.escaped = z.copyPrimary(&sc.percentTerms)
+						sc.escaped.policy, sc.escaped.follow = z.plan, &z.escaped
+					}
 					if sc.references != nil {
 						sc.references.escaped.fork(&sc.references.raw)
 						sc.escaped.reference = &sc.references.escaped
@@ -3443,11 +3454,17 @@ func (p *Program) advanceRaw(data []byte, startI, n int, initCtx ContextFlag, op
 			if pctFork && (b == '%' || b == '+' && pct.options.PlusAsSpace || sc.percentTerms.active) {
 				if !sc.percentTerms.active {
 					sc.percentTerms.begin(sc, data, i, lv.utf8State)
+					if z := sc.followers; z != nil && z.plan != nil {
+						sc.percentTerms.policy, sc.percentTerms.follow = z.plan, &z.strict
+					}
 					if sc.references != nil {
 						sc.references.percent.fork(&sc.references.raw)
 						sc.percentTerms.reference = &sc.references.percent
 					}
 					plain = false
+				}
+				if z := sc.followers; z != nil && z.plan != nil {
+					z.advance(&cm.ac, &sc.percentTerms, b)
 				}
 				sc.percentTerms.advance(&cm.ac, pct, b)
 			}
@@ -3751,6 +3768,9 @@ func (p *Program) sealRaw(data []byte, initCtx ContextFlag, opts *StreamOptions,
 	}
 	if sc.escaped.active {
 		sc.escaped.seal(&p.machines[0].ac)
+	}
+	if z := sc.followers; z != nil && z.plan != nil {
+		z.finish(&p.machines[0].ac, &sc.percentTerms)
 	}
 	sc.percentTerms.sealed = sc.percentTerms.active
 	if col := sc.percentTerms.reference; col != nil {

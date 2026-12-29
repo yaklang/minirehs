@@ -8,9 +8,10 @@ import (
 // A derived spelling needs only a state number in the same AC and a
 // packed selection of its passive outputs. No actions run on this branch.
 type viewTermPlan struct {
-	jsonLimit, pctLimit int
-	percent             *PercentPlan
-	bindings            []viewTermBinding
+	jsonLimit, pctLimit, continueLimit int
+	continuePlan                       *PercentPlan
+	percent                            *PercentPlan
+	bindings                           []viewTermBinding
 }
 type viewTermBinding struct {
 	mask         *LiteralMask
@@ -108,13 +109,15 @@ func (p viewTermPlan) augment(a []acItem) []acItem {
 // The prefix is not matched again. When legacy view consumers also need
 // exact spelling, one contiguous buffer represents this derived view.
 type viewTermLane struct {
-	reference           *referenceLane
-	found               uint64
-	ac, prefix, emitted int
-	active, sealed      bool
-	data                []byte
-	mask                [4]uint64
-	utf8                uint8
+	reference *referenceLane
+	termPoint
+	follow          *percentTail
+	policy          *PercentPlan
+	prefix, emitted int
+	active, sealed  bool
+	data            []byte
+	mask            [4]uint64
+	utf8            uint8
 }
 type jsonMaskState struct {
 	viewTermLane
@@ -122,8 +125,9 @@ type jsonMaskState struct {
 }
 type percentMaskState struct {
 	viewTermLane
-	next, hi byte
-	invalid  bool
+	next, hi, first byte
+	shorter         bool
+	invalid         bool
 }
 
 func (s *viewTermLane) reset() {
@@ -149,13 +153,10 @@ func (s *viewTermLane) begin(sc *Scratch, raw []byte, pos int, state uint8) {
 }
 
 func (s *viewTermLane) byte(a *acDFA, b byte) {
-	at := s.ac*a.stride + int(a.alphaMap[b])
-	if a.use32 {
-		s.ac = int(a.trans32[at] & 0x7fffffff)
-	} else {
-		s.ac = int(a.trans16[at] & 0x7fff)
+	if s.follow != nil {
+		s.follow.push(a, s.policy, s.termPoint, b, nil)
 	}
-	s.found |= a.viewBits[s.ac]
+	s.accept(a, b)
 	if b >= 128 || s.utf8 != 0 {
 		s.utf8 = stepUTF8State(s.utf8, b)
 	}
@@ -189,10 +190,12 @@ func (s *percentMaskState) advance(a *acDFA, p *PercentPlan, b byte) {
 	}
 	if s.next == 1 {
 		s.hi = x << 4
+		s.first = b
 		s.next = 2
 		return
 	}
 	s.next = 0
+	s.shorter = true
 	s.byte(a, byte(p.escaped[s.hi|x]))
 }
 
