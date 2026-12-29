@@ -6,6 +6,7 @@ import "errors"
 // Column width can choose either of two spacing policies, without
 // restarting the lexer when the longer threshold is reached.
 type PartitionSpec struct {
+	SafePrefix                                               int // minimum retained width before backing up a hard cut
 	PlainStop                                                uint16
 	Surface                                                  SurfaceSpec
 	Target, WideTarget, WideAfter, Short, MaxParts           int
@@ -38,7 +39,7 @@ const (
 func CompilePartitions(s PartitionSpec) (*PartitionPlan, error) {
 	if s.Target <= 0 || s.Short < 0 || s.Short > s.Target || s.WideTarget < s.Target || s.WideAfter < s.Target ||
 		s.WideTarget > 65536 || s.MaxParts <= 0 || s.MaxParts > 65536 || s.ParagraphMin <= 0 ||
-		s.Backtrack < 0 || s.Backtrack >= s.Target || s.DepthLimit < 0 || s.MinRun < 2 || s.MaxIndent < 0 ||
+		s.SafePrefix < 0 || s.SafePrefix > s.Target || s.Backtrack < 0 || s.Backtrack >= s.Target || s.DepthLimit < 0 || s.MinRun < 2 || s.MaxIndent < 0 ||
 		s.MaxIndent > 32 || s.MinRun > 32-s.MaxIndent || len(s.Close) > 32 || len(s.Open) > 31 ||
 		(len(s.Close) == 0) != (len(s.Open) == 0) {
 		return nil, errors.New("ragel: invalid partition bounds")
@@ -88,6 +89,7 @@ func (s PartitionFacts) At(i int) (Partition, bool) {
 }
 
 type partitionCuts struct {
+	explicit            bool
 	parts               []Partition
 	target, start, skip int
 	overflow            bool
@@ -97,7 +99,7 @@ func (v *partitionCuts) emit(limit, end int, kind PartitionKind, enclosed bool) 
 	if end <= v.start {
 		return
 	}
-	if len(v.parts) < limit {
+	if v.explicit || len(v.parts) < limit {
 		v.parts = append(v.parts, Partition{v.start, end, kind, enclosed})
 	} else {
 		v.overflow = true
@@ -110,6 +112,8 @@ func (v *partitionCuts) emit(limit, end int, kind PartitionKind, enclosed bool) 
 // closing run records a checkpoint of the *cuts* only. A non-padding tail
 // invalidates that close without replaying either the run or its prefix.
 type boundaryState struct {
+	escapeCut                                 int
+	skipped                                   bool
 	plain                                     bool
 	plan                                      *PartitionPlan
 	cuts, checkpoint                          partitionCuts
@@ -245,6 +249,7 @@ func (c *boundaryState) run(i int, src []byte) bool {
 		}
 		if c.marker == 0 {
 			c.emit(i, PartParagraph, false)
+			c.skipped = true
 			c.opening, c.marker = true, src[j]
 			c.quote, c.escaped = 0, false
 		} else if c.marker == src[j] {
@@ -325,13 +330,19 @@ func (c *boundaryState) step(i int, src []byte) {
 	plain := c.plain
 	c.plain = false
 	if !plain && c.run(i, src) {
+		c.escapeCut = 0
 		return
+	}
+	if c.escapeCut != 0 {
+		v.emit(p.MaxParts, c.escapeCut, PartStatement, false)
+		c.escapeCut = 0
 	}
 	if !plain && c.marker == 0 && c.quote == 0 && p.Open != "" && len(src)-i >= max(len(p.Open)+1, len(p.Close)) {
 		if !c.enclosed && partFold(src[i:], p.Open) && p.flags[src[i+len(p.Open)]]&partOpenTail != 0 {
 			c.emit(i, PartParagraph, false)
 			c.enclosed = true
 		} else if c.enclosed && partFold(src[i:], p.Close) {
+			c.skipped = true
 			c.skip = i + len(p.Close)
 			c.emit(c.skip, PartBlock, true)
 			c.enclosed = false
@@ -359,10 +370,16 @@ func (c *boundaryState) step(i int, src []byte) {
 					k = PartRun
 				}
 				end := i + 1
-				if end-c.safe <= p.Backtrack && c.safe > v.start {
+				if (p.SafePrefix == 0 || end-v.start > p.Backtrack+p.SafePrefix) && end-c.safe <= p.Backtrack && c.safe > v.start {
 					end = c.safe
 				}
-				v.emit(p.MaxParts, end, k, c.marker != 0 || c.enclosed)
+				// A following run opener owns the boundary at this
+				// position. Keep the width tentative for one symbol.
+				if c.marker == 0 && !c.enclosed && c.lineStart && c.quote == p.Inline {
+					c.escapeCut = end
+				} else {
+					v.emit(p.MaxParts, end, k, c.marker != 0 || c.enclosed)
+				}
 			}
 			return
 		}
@@ -370,6 +387,10 @@ func (c *boundaryState) step(i int, src []byte) {
 			c.escaped = true
 			return
 		}
+		// A candidate run at the end of ordinary quoted text cannot
+		// begin a fresh line, even if an earlier escaped newline left
+		// the start-of-line state pending.
+		c.plain = !lf && t.flags[b]&surfaceQuote == 0
 		if b == c.quote || lf && (c.marker == 0 || c.quote != p.Inline) {
 			c.quote = 0
 		}
@@ -455,8 +476,13 @@ func (c *boundaryState) step(i int, src []byte) {
 			return
 		}
 		end := i + 1
-		if n >= 2*v.target && end < len(src) && end-c.safe <= p.Backtrack && c.safe > v.start {
+		if n >= 2*v.target && end < len(src) && (p.SafePrefix == 0 || end-v.start > p.Backtrack+p.SafePrefix) && end-c.safe <= p.Backtrack && c.safe > v.start {
 			end = c.safe
+			// A protected suffix already consumed after the chosen cut
+			// continues an ordinary token in the next section.
+			if !quoted && end < i+1 {
+				c.plain = true
+			}
 		}
 		v.emit(p.MaxParts, end, k, fenced)
 	}

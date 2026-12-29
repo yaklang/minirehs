@@ -33,6 +33,23 @@ func compilePartitionActions(p *Program, s FlowActionSpec) (*partitionActionsPla
 	if d.ShortEscapeScale < 0 || d.ShortEscapeScale > d.ShortLimit || s.Partitions == nil || d.ShortLimit <= 0 || d.LongLimit < d.ShortLimit || d.LongLimit > s.MaxBytes || d.EncodingWidth < 0 || d.EncodingWidth > 8 || len(d.Prefixes) > 64 {
 		return nil, errors.New("ragel: invalid interval subscription")
 	}
+	v, err := compileIntervalIndex(d)
+	if err != nil {
+		return nil, err
+	}
+	s.Partitions, s.Intervals = nil, nil
+	seg, err := CompileFlowActions(p, s)
+	if err != nil {
+		return nil, err
+	}
+	v.segment = seg.boundVariant()
+	return v, nil
+}
+
+func compileIntervalIndex(d *PartitionActionsSpec) (*partitionActionsPlan, error) {
+	if len(d.Prefixes) > 64 {
+		return nil, errors.New("ragel: too many leading literals")
+	}
 	v := &partitionActionsPlan{scale: d.ShortEscapeScale, prefix: d.ShortLimit, extended: d.LongLimit, continued: d.Continuation, width: d.EncodingWidth, utf8: d.TrimUTF8}
 	for i := range d.Trim {
 		v.trim[d.Trim[i]] = true
@@ -46,12 +63,6 @@ func compilePartitionActions(p *Program, s FlowActionSpec) (*partitionActionsPla
 		}
 		v.literals = append(v.literals, lit)
 	}
-	s.Partitions, s.Intervals = nil, nil
-	seg, err := CompileFlowActions(p, s)
-	if err != nil {
-		return nil, err
-	}
-	v.segment = seg.boundVariant()
 	return v, nil
 }
 
