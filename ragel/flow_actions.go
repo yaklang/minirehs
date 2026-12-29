@@ -7,6 +7,9 @@ import "errors"
 // MaxBytes bounds all per-field state including action history. Programs
 // whose actions depend on whole-input length must use an EOF action.
 type FlowActionSpec struct {
+	// Through configures a short-column subscription. The matcher waits
+	// until the size is decided, without starting either branch speculatively.
+	Through ActionLimit
 	// Selection narrows only the action spelling. The source stream and
 	// independent sketches retain their entire physical extent.
 	Selection  *ActionSelectionSpec
@@ -21,10 +24,19 @@ type FlowActionSpec struct {
 	MaxBytes, Lookahead int
 }
 
+// ActionLimit binds a group of submachines to a maximum local spelling
+// width. The zero value leaves every configured subscription unchanged.
+type ActionLimit struct {
+	Width int
+	Mask  uint64
+}
+
 // FlowActionPlan is immutable. Only transitions, counters and evidence
 // are exposed to the subscriber. The field is never delivered as a slice.
 type FlowActionPlan struct {
 	selection *actionSelectionPlan
+	limit     int
+	long      *FlowActionPlan
 	languages *LanguagePlan
 	intervals *partitionActionsPlan
 	parts     *PartitionPlan
@@ -99,6 +111,18 @@ func CompileFlowActions(p *Program, s FlowActionSpec) (*FlowActionPlan, error) {
 			return nil, err
 		}
 	}
+	if d := s.Through; d.Mask != 0 {
+		if d.Width < 1 || d.Width > 4096 || d.Mask>>uint(p.numSubMachines) != 0 {
+			return nil, errors.New("ragel: invalid action size condition")
+		}
+		if d.Width < a.max && d.Mask&^a.options.SkipSubMachines != 0 {
+			other := *a
+			other.options.SkipSubMachines |= d.Mask
+			other.loop = p.laneKernel(&other.options)
+			other.loop.native = false
+			a.limit, a.long = d.Width, &other
+		}
+	}
 	return a, nil
 }
 
@@ -110,6 +134,7 @@ type flowActionReader struct {
 	parts            *partitionCursor
 	index            *flowWindowIndex
 	short            shortDecisions
+	decode           flowDecodePolicy
 	run              int
 	runHit           bool
 	plan             *FlowActionPlan
@@ -127,6 +152,7 @@ func (a *flowActionReader) reset(plan *FlowActionPlan) {
 }
 func (a *flowActionReader) resetContext(plan *FlowActionPlan, ctx ContextFlag) {
 	a.init, a.local, a.partitioned = ctx, nil, false
+	a.decode = flowDecodePolicy{}
 	if plan != nil && plan.intervals != nil {
 		if a.intervals == nil {
 			a.intervals = new(intervalReader)
@@ -227,6 +253,7 @@ func (a *flowActionReader) put(b byte) {
 	}
 	if p.options.EnableInlineDecode && n <= p.loop.decodeCap {
 		a.short.push(b, n)
+		a.decode.put(a.local, b, n)
 	}
 	if p.options.RoleLUT != nil && p.options.CollectMorphology {
 		a.roles = append(a.roles, p.options.RoleLUT[b])
@@ -240,7 +267,7 @@ func (a *flowActionReader) put(b byte) {
 	// A short escape is conditioned on the completed column being
 	// shorter than 512 symbols. The finite production resolves on the
 	// 512th byte or at field close. No earlier decoder guesses that fact.
-	if p.intervals == nil && n-a.cursor >= p.lag+16 && (!p.options.EnableInlineDecode || n >= min(512, p.loop.decodeCap)) {
+	if p.intervals == nil && n > p.limit && n-a.cursor >= p.lag+16 && (!p.options.EnableInlineDecode || a.decode.ready(n, p.loop.decodeCap)) {
 		a.advance(n - p.lag)
 	}
 }
@@ -250,11 +277,20 @@ func (a *flowActionReader) advance(end int) {
 		return
 	}
 	p, sc, lv := a.plan, a.lane, &a.state
+	if a.cursor == 0 && p.long != nil && len(a.raw) > p.limit {
+		p = p.long
+		a.plan = p
+		tr := &sc.rawTrack
+		tr.skipSubMask = p.options.SkipSubMachines
+		tr.activateSubs(p.loop.autoSubs, p.loop.liveSubs)
+	}
 	lv.n = len(a.raw)
-	lv.decLimit = min(p.loop.decodeCap, lv.n)
+	lv.decLimit = min(a.decode.limit(p.loop.decodeCap), lv.n)
 	sc.Stats.BytesTotal = lv.n
 	if p.options.EnableInlineDecode {
 		sc.sd.decLimit = lv.decLimit
+		sc.sd.s0.queryPlusChecked = true
+		sc.sd.s0.convertQueryPlus = a.decode.hasHex && !a.decode.space
 		if a.cursor == 0 {
 			sc.sd.s0.shortFlagsChecked = true
 			sc.sd.s0.stripDelimSplit, sc.sd.s0.stripDoubledBS, sc.sd.s0.stripEmptyQuotes, sc.sd.s0.stripEscBraces = a.short.flags(lv.decLimit)
@@ -278,6 +314,7 @@ func (a *flowActionReader) close(gap bool, n int) {
 		return
 	}
 	a.advance(n)
+	p = a.plan
 	for j, x := range sc.Stats.HeadRoles {
 		sc.Stats.TailRoles[j] -= x
 	}

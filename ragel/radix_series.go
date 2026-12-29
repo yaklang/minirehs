@@ -19,10 +19,16 @@ type RadixSeries struct {
 	Forms                    *ASCIIClassifier
 }
 type RadixSeriesFacts struct {
-	BodyTerms          [2]uint64
-	BodyStatus         GrammarStatus
-	InvalidTail        bool
-	Forms              uint64
+	BodyTerms   [2]uint64
+	BodyStatus  GrammarStatus
+	InvalidTail bool
+	Forms       uint64
+	// FinalForms reports exact terminal membership of the complete first
+	// decoded part. Searches reported in Forms remain independently visible.
+	FinalForms uint64
+	// Repeated is the subset of Terms[0] with multiple terminal positions.
+	Repeated           uint64
+	NonASCII           bool
 	Terms              [2]uint64
 	Decoded, Body      int
 	Found, Valid, Tail bool
@@ -94,6 +100,7 @@ func (r *radixSeriesState) digit(p *radixSeriesPlan, f *RadixSeriesFacts, c byte
 		if p.Forms != nil {
 			if sym >= 128 {
 				r.form = 1
+				f.NonASCII = true
 			} else {
 				r.form = p.Forms.next[r.form][sym]
 				f.Forms |= p.Forms.output[r.form]
@@ -101,6 +108,7 @@ func (r *radixSeriesState) digit(p *radixSeriesPlan, f *RadixSeriesFacts, c byte
 		}
 		r2, a, b := p.Classes.Step(r.word, sym)
 		r.word = r2
+		f.Repeated |= f.Terms[0] & a
 		f.Terms[0] |= a
 		f.Terms[1] |= b
 		f.Decoded++
@@ -128,6 +136,9 @@ func (r *radixSeriesState) put(p *radixSeriesPlan, f *RadixSeriesFacts, c byte, 
 			if r.width < p.Min || r.width%4 == 1 {
 				r.phase = donePart
 				return
+			}
+			if p.Forms != nil && !f.NonASCII {
+				f.FinalForms = p.Forms.output[r.form]
 			}
 			r.word, r.count, r.carry = 0, 0, 0
 			r.phase = opaquePart

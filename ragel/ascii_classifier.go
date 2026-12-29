@@ -11,8 +11,8 @@ import (
 // for framing or choosing a scan plan before allocating a full Scratch.
 type ASCIIClassifier struct {
 	// State zero absorbs all input. High bytes always transition to zero.
-	next   [][256]uint16
-	output []uint64
+	next        [][256]uint16
+	output      []uint64
 	blocks      *classifierBlocks
 	maxLenLimit int // 0 = unbounded/cyclic; >0 = rejects len(input) >= maxLenLimit
 }
@@ -31,16 +31,28 @@ func CompileASCIIClassifier(exprs []string, maxStates int) (*ASCIIClassifier, er
 }
 
 func classifierSubsets(exprs []string, maxStates int) ([]*asciiSubset, error) {
+	budget := asciiBudget{bytes: 8192, inst: 2048}
+	return budget.compile(exprs, ^uint64(0), maxStates)
+}
+
+// A split plan shares its source and instruction budgets and retains the
+// original bit positions. It never forms a product just to distribute IDs.
+type asciiBudget struct{ bytes, inst int }
+
+func (budget *asciiBudget) compile(exprs []string, mask uint64, maxStates int) ([]*asciiSubset, error) {
 	if len(exprs) == 0 || len(exprs) > 64 || maxStates < 1 || maxStates > 1024 {
 		return nil, errors.New("ragel: invalid ASCII classifier size or state budget")
 	}
 	var prog syntax.Prog
-	left := 8192
+	started := false
 	for i, expr := range exprs {
-		if len(expr) > left {
+		if mask&(1<<i) == 0 {
+			continue
+		}
+		if len(expr) > budget.bytes {
 			return nil, errors.New("ragel: ASCII classifier source budget exceeded")
 		}
-		left -= len(expr)
+		budget.bytes -= len(expr)
 		sub, err := parseASCIIExpression(expr)
 		if err != nil {
 			return nil, fmt.Errorf("ragel: ASCII classifier expression %d: %w", i, err)
@@ -62,17 +74,22 @@ func classifierSubsets(exprs []string, maxStates int) ([]*asciiSubset, error) {
 			prog.Inst = append(prog.Inst, op)
 		}
 		start := sub.Start + int(offset)
-		if i == 0 {
+		if !started {
+			started = true
 			prog.Start = start
 		} else {
 			alt := syntax.Inst{Op: syntax.InstAlt, Out: uint32(prog.Start), Arg: uint32(start)}
 			prog.Start = len(prog.Inst)
 			prog.Inst = append(prog.Inst, alt)
 		}
-		if len(prog.Inst) > 2048 {
+		if len(prog.Inst) > budget.inst {
 			return nil, errors.New("ragel: ASCII classifier instruction budget exceeded")
 		}
 	}
+	if !started {
+		return nil, nil
+	}
+	budget.inst -= len(prog.Inst)
 	return asciiSubsets(&prog, maxStates, false)
 }
 

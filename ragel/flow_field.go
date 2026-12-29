@@ -91,6 +91,11 @@ func (f *flowField) close(sink FlowSink, a *FlowStats) {
 		}
 		a.ActionBytes += f.actions.cursor
 		a.ActionDropped += f.actions.dropped
+		if v := f.selection; v != nil && v.minimumAvailable {
+			a.ActionStarts++
+			a.ActionBytes += v.minimum.cursor
+			a.ActionDropped += v.minimum.dropped
+		}
 	}
 	a.Fields++
 	a.FieldBytes += facts.Raw.Bytes

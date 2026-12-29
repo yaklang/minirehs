@@ -21,6 +21,9 @@ type SpanValues struct {
 	Classes                  *ASCIIClassifier
 	RuneClasses              []HostRuneRange
 	Max                      int
+	// Prefix subscribes to a second end boundary on every selected view.
+	// It does not truncate the full stream. Zero disables the snapshot.
+	Prefix int
 }
 
 type SpanComponent struct {
@@ -43,9 +46,10 @@ type SpanValue struct {
 	Fragment              bool
 }
 type spanValues struct {
-	rows  [5]SpanValue
-	count int
-	state spanNumber
+	rows   [5]SpanValue
+	prefix spanCut
+	count  int
+	state  spanNumber
 }
 
 type spanNumber struct {
@@ -60,7 +64,7 @@ func compileSpanValues(s *SpanValues, spec *LanguageSpec) (*SpanValues, error) {
 	if s == nil {
 		return nil, nil
 	}
-	if s.Max <= 0 || s.Max > 5 || s.Classes == nil || len(s.Classes.next) < 2 || s.Views&1 == 0 || s.Views>>(len(spec.Views)+1) != 0 || len(s.RuneClasses) > 32 {
+	if s.Prefix < 0 || s.Max <= 0 || s.Max > 5 || s.Classes == nil || len(s.Classes.next) < 2 || s.Views&1 == 0 || s.Views>>(len(spec.Views)+1) != 0 || len(s.RuneClasses) > 32 {
 		return nil, errors.New("ragel: invalid span value subscription")
 	}
 	for j, x := range spec.Views {
@@ -98,6 +102,18 @@ func (r *languageCursor) spanSymbol(i int, z *languageFork, b byte, hits uint64)
 	s := &r.plan.span
 	p := s.Values
 	q := z.values
+	// The first symbol beyond the prefix resolves its EOF. Snapshot only
+	// the open span before the symbol changes the accumulator. Later view
+	// forks inherit this cut even when the fork falls after the boundary.
+	if q != nil && p.Prefix > 0 && z.facts.Bytes-1 == p.Prefix && q.count > 0 {
+		q.prefix.count = q.count
+		q.prefix.last = q.rows[q.count-1]
+		if q.prefix.last.End == 0 {
+			v := &q.prefix.last
+			v.End = p.Prefix
+			q.state.close(&v.Parts[v.Count-1])
+		}
+	}
 	open := hits & s.After
 	if open != 0 && z.reject&(uint64(1)<<(p.Widths[bits.TrailingZeros64(open)]-1)) != 0 {
 		open = 0
@@ -240,11 +256,30 @@ func (t *spanNumber) close(f *SpanComponent) {
 // SpanValue returns a detached result. Positions are offsets in the
 // selected spelling. No matching or decoding is performed on access.
 func (a FlowActions) SpanValue(tr TrackKind, view, index int) (SpanValue, int, bool) {
+	return a.spanAt(tr, view, index, false)
+}
+
+// PrefixSpanValue reads the independently terminated observation declared
+// by SpanValues.Prefix. False denotes an unavailable or unbound observation.
+func (a FlowActions) PrefixSpanValue(tr TrackKind, view, index int) (SpanValue, int, bool) {
+	return a.spanAt(tr, view, index, true)
+}
+
+type spanCut struct {
+	last  SpanValue
+	count int
+}
+
+func (a FlowActions) spanAt(tr TrackKind, view, index int, prefix bool) (SpanValue, int, bool) {
 	if a.Status() != 0 || a.state.partitioned || tr > TrackDecoded || view < 0 || index < 0 {
 		return SpanValue{}, 0, false
 	}
 	r := a.state.lang[tr]
 	if r == nil || !r.closed || view >= len(r.cells) || r.plan.span.Values == nil || r.plan.span.Values.Views&(1<<view) == 0 {
+		return SpanValue{}, 0, false
+	}
+	limit := r.plan.span.Values.Prefix
+	if prefix && limit == 0 {
 		return SpanValue{}, 0, false
 	}
 	for r.active&(1<<view) == 0 {
@@ -253,6 +288,16 @@ func (a FlowActions) SpanValue(tr TrackKind, view, index int) (SpanValue, int, b
 	q := r.cells[view].values
 	if q == nil {
 		return SpanValue{}, 0, true
+	}
+	if prefix && r.cells[view].facts.Bytes > limit {
+		n := q.prefix.count
+		if index >= n {
+			return SpanValue{}, n, true
+		}
+		if index == n-1 {
+			return q.prefix.last, n, true
+		}
+		return q.rows[index], n, true
 	}
 	if index >= q.count {
 		return SpanValue{}, q.count, true

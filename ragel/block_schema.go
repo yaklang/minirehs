@@ -817,7 +817,7 @@ func (m *MultiFormDocSchema) EvalTrack(ctx *ActionCtx) MultiFormDocFacts {
 			if len(buf) < m.spec.MinBytes {
 				return MultiFormDocFacts{RejectCode: DocRejectLen}
 			}
-			if m.spec.RejectNUL && st.NullBytes != 0 {
+			if m.spec.RejectNUL && st.ActiveNUL(dec) {
 				return MultiFormDocFacts{RejectCode: DocRejectNUL}
 			}
 			if m.spec.ValidateUTF8 {

@@ -1916,6 +1916,15 @@ func (st *StreamStats) HasAnyRawByte(mask *[4]uint64) bool {
 		(st.RawByteMask[3]&mask[3]) != 0
 }
 
+// ActiveNUL answers for one spelling only. NullBytes counts decoder
+// events too, including removed bytes that reached neither spelling.
+func (st *StreamStats) ActiveNUL(normal bool) bool {
+	if normal && st.HasDecoded {
+		return st.NormByteMask[0]&1 != 0
+	}
+	return st.RawByteMask[0]&1 != 0
+}
+
 // HasAnyActiveByte tests in O(1) against NormByteMask when useNorm && st.HasDecoded, else RawByteMask.
 func (st *StreamStats) HasAnyActiveByte(useNorm bool, mask *[4]uint64) bool {
 	if st == nil || mask == nil {

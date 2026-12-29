@@ -9,27 +9,31 @@ type PartitionActionsSpec struct {
 	Trim, EscapeSet       string
 	Prefixes              []string
 	ShortLimit, LongLimit int
-	Continuation          byte
-	EncodingWidth         int
-	TrimUTF8              bool
+	// ShortEscapeScale applies an optional density test over the short
+	// prefix. With scale k, at least ceil(ShortLimit/k) escape symbols
+	// select the short decoding budget on a constrained interval.
+	ShortEscapeScale int
+	Continuation     byte
+	EncodingWidth    int
+	TrimUTF8         bool
 }
 
 type partitionActionsPlan struct {
-	trim, escapes    [256]bool
-	literals         []string
-	prefix, extended int
-	continued        byte
-	width            int
-	utf8             bool
-	segment          *FlowActionPlan
+	trim, escapes           [256]bool
+	literals                []string
+	prefix, extended, scale int
+	continued               byte
+	width                   int
+	utf8                    bool
+	segment                 *FlowActionPlan
 }
 
 func compilePartitionActions(p *Program, s FlowActionSpec) (*partitionActionsPlan, error) {
 	d := s.Intervals
-	if s.Partitions == nil || d.ShortLimit <= 0 || d.LongLimit < d.ShortLimit || d.LongLimit > s.MaxBytes || d.EncodingWidth < 0 || d.EncodingWidth > 8 || len(d.Prefixes) > 64 {
+	if d.ShortEscapeScale < 0 || d.ShortEscapeScale > d.ShortLimit || s.Partitions == nil || d.ShortLimit <= 0 || d.LongLimit < d.ShortLimit || d.LongLimit > s.MaxBytes || d.EncodingWidth < 0 || d.EncodingWidth > 8 || len(d.Prefixes) > 64 {
 		return nil, errors.New("ragel: invalid interval subscription")
 	}
-	v := &partitionActionsPlan{prefix: d.ShortLimit, extended: d.LongLimit, continued: d.Continuation, width: d.EncodingWidth, utf8: d.TrimUTF8}
+	v := &partitionActionsPlan{scale: d.ShortEscapeScale, prefix: d.ShortLimit, extended: d.LongLimit, continued: d.Continuation, width: d.EncodingWidth, utf8: d.TrimUTF8}
 	for i := range d.Trim {
 		v.trim[d.Trim[i]] = true
 	}
@@ -126,6 +130,12 @@ func (a FlowActions) Envelope() (PartitionEnvelope, bool) {
 // the next interval. A repeated request for the same ordinal is rejected.
 // Context is the selected predecessor state, never a borrowed input.
 func (a FlowActions) NextPartition(i int, ctx ContextFlag) (FlowActions, bool) {
+	return a.NextPartitionWithLimit(i, ctx, false)
+}
+
+// NextPartitionWithLimit allows a predecessor to request the compiled
+// prefix density check. It never changes the physical interval.
+func (a FlowActions) NextPartitionWithLimit(i int, ctx ContextFlag, constrained bool) (FlowActions, bool) {
 	if a.Status() != 0 || a.state.plan.intervals == nil {
 		return FlowActions{}, false
 	}
@@ -143,6 +153,10 @@ func (a FlowActions) NextPartition(i int, ctx ContextFlag) (FlowActions, bool) {
 	seg := r.segment
 	seg.resetContext(r.limits.segment, ctx)
 	seg.local = r
+	if constrained && r.limits.scale > 0 && part.End-part.Start > r.limits.prefix && r.limits.prefix < seg.plan.loop.decodeCap {
+		seg.decode.probe = r.limits.prefix
+		seg.decode.target = 1 + (r.limits.prefix-1)/r.limits.scale
+	}
 	if r.tail != nil {
 		r.tail.reset(nil)
 	}

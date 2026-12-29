@@ -12,6 +12,9 @@ type LanguageSpec struct {
 	// WordStart restricts the selected forms to BOF or a position
 	// preceded by a byte outside the ASCII identifier alphabet.
 	WordStart uint64
+	// AtStart anchors selected forms to the beginning of each spelling.
+	// It is disjoint from WordStart, which also permits interior words.
+	AtStart   uint64
 	Counted   *LengthWord
 	Orders    []FormOrder
 	Octets    *OctetSeries
@@ -41,10 +44,14 @@ type LanguageView struct {
 type FormOrder struct {
 	First, Last uint64
 	Coincident  bool
+	// FirstThrough is the inclusive end boundary for an eligible
+	// predecessor. Later terminals remain visible in Forms.
+	FirstThrough int
 }
 type LanguagePlan struct {
 	counted  *LengthWord
 	orders   []FormOrder
+	openers  uint64
 	ends     uint64
 	octets   *octetSeriesPlan
 	after    []AfterTerm
@@ -56,6 +63,7 @@ type LanguagePlan struct {
 	span     LanguageSpan
 	prefix   *LanguageHead
 	forms    []*asciiSubset
+	anchor   *ASCIIClassifier
 	nodes    []languageNode
 	heads    [2][256]uint64
 }
@@ -153,33 +161,55 @@ func CompileLanguages(s LanguageSpec) (*LanguagePlan, error) {
 		}
 		p.span.Values = q
 	}
-	if len(s.Orders) > 64 || len(s.Forms) > 64 || s.WordStart>>len(s.Forms) != 0 {
+	if len(s.Orders) > 64 || len(s.Forms) > 64 || (s.WordStart|s.AtStart)>>len(s.Forms) != 0 || s.WordStart&s.AtStart != 0 {
 		return nil, errors.New("ragel: too many form outputs")
 	}
 	for _, x := range s.Orders {
+		if x.FirstThrough < 0 {
+			return nil, errors.New("ragel: negative ordered form bound")
+		}
 		if x.First == 0 || x.Last == 0 || (x.First|x.Last)>>len(s.Forms) != 0 {
 			return nil, errors.New("ragel: missing ordered form")
 		}
 		p.ends |= x.Last
 		p.orders = append(p.orders, x)
+		if x.FirstThrough > 0 {
+			p.openers |= x.First
+		}
 	}
 	if len(s.Forms) > 0 {
 		expr := make([]string, len(s.Forms))
 		for i, term := range s.Forms {
 			start := "(?s:.*)"
-			if s.WordStart&(1<<i) != 0 {
+			if s.AtStart&(1<<i) != 0 {
+				start = ""
+			} else if s.WordStart&(1<<i) != 0 {
 				start = "(?s:.*[^A-Za-z0-9_])?"
 			}
 			expr[i] = start + "(?:" + term + ")"
 		}
-		q, err := classifierSubsets(expr, s.MaxStates)
+		// Anchored forms have an absorbing dead state. Keep them
+		// separate from restarting searches so divergent tails cannot
+		// multiply the search table or restart an anchor on high bytes.
+		budget := asciiBudget{bytes: 8192, inst: 2048}
+		q, err := budget.compile(expr, ^s.AtStart, s.MaxStates)
 		if err != nil {
 			return nil, err
 		}
-		if len(q) == 0 || q[0].accept {
+		if len(q) > 0 && q[0].accept {
 			return nil, errors.New("ragel: language search accepts empty")
 		}
 		p.forms = q
+		if s.AtStart != 0 {
+			a, err := budget.compile(expr, s.AtStart, s.MaxStates-len(q))
+			if err != nil {
+				return nil, err
+			}
+			if a[0].accept {
+				return nil, errors.New("ragel: anchored language accepts empty")
+			}
+			p.anchor = compileClassifier(a)
+		}
 	}
 	for i, v := range s.Views {
 		if v.Parent < 0 || v.Parent > i {
@@ -315,8 +345,10 @@ type languageState struct {
 	facts                    LanguageFacts
 	remain                   uint64
 	word, span, prefix       uint16
+	prior                    uint64
 	inSpan                   bool
 	form                     DFAState
+	anchor                   uint16
 }
 type languageFork struct {
 	languageState
@@ -328,7 +360,7 @@ type languageFork struct {
 type languageCursor struct {
 	octets [16]*octetBody
 	spans  [16]*spanValues
-	bank   [32]*radixRecordScan
+	bank   [48]*radixRecordScan
 	plan   *LanguagePlan
 	cells  []languageFork
 	active uint16
@@ -365,23 +397,7 @@ func (r *languageCursor) emit(i int, b byte) {
 		dst := &r.cells[k]
 		dst.languageState = z.languageState
 		dst.facts.EscapeLeads = [4]uint64{}
-		if p.records != nil {
-			r.forkRecords(k, &dst.records)
-		}
-		if q := dst.octet.matched; q != nil {
-			dst.octet.matched = nil
-			if p.octets.Views&(1<<k) != 0 {
-				dst.octet.matched = r.octetLane(k)
-				*dst.octet.matched = *q
-			}
-		}
-		if q := dst.values; q != nil {
-			dst.values = nil
-			if p.span.Values.Views&(1<<k) != 0 {
-				dst.values = r.spanLane(k)
-				*dst.values = *q
-			}
-		}
+		r.bindFork(k, dst)
 		// Reparent any already divergent children now below this fork.
 		dst.links = z.links & p.nodes[k].subtree
 		z.links = z.links&^dst.links | 1<<k
@@ -467,16 +483,35 @@ func (r *languageCursor) emit(i int, b byte) {
 			z.observeSpan(&p.span, a, b)
 		}
 	}
-	if len(p.forms) > 0 {
-		if b < 128 {
-			z.form = p.forms[z.form].next[b]
-		} else {
-			z.form = 0
+	if len(p.forms) > 0 || p.anchor != nil {
+		var out uint64
+		if len(p.forms) > 0 {
+			if b < 128 {
+				z.form = p.forms[z.form].next[b]
+			} else {
+				z.form = 0
+			}
+			out = p.forms[z.form].output
 		}
-		out := p.forms[z.form].output
-		if out&p.ends != 0 {
+		if q := p.anchor; q != nil && (f.Bytes == 1 || z.anchor != 0) {
+			if f.Bytes == 1 {
+				z.anchor = 1
+			}
+			z.anchor = q.next[z.anchor][b]
+			out |= q.output[z.anchor]
+		}
+		if out&(p.ends|p.openers) != 0 {
 			for k, x := range p.orders {
-				if out&x.Last != 0 && (f.Forms&x.First != 0 || x.Coincident && out&x.First != 0) {
+				ready := f.Forms&x.First != 0
+				current := out&x.First != 0
+				if x.FirstThrough != 0 {
+					ready = z.prior&(1<<k) != 0
+					current = current && f.Bytes <= x.FirstThrough
+					if current {
+						z.prior |= 1 << k
+					}
+				}
+				if out&x.Last != 0 && (ready || x.Coincident && current) {
 					f.Ordered |= 1 << k
 				}
 			}
@@ -599,6 +634,9 @@ func (r *languageCursor) finish() {
 			if q := z.direct; q != nil {
 				q.finish(p)
 			}
+			if q := z.alias; q != nil {
+				q.finish(p)
+			}
 			if q := z.scan; q != nil {
 				q.finish(p)
 			}
@@ -621,6 +659,9 @@ func (r *languageCursor) facts(i int, width int) (LanguageFacts, bool) {
 	}
 	if len(r.plan.forms) > 0 {
 		f.FinalForms = r.plan.forms[z.form].output
+	}
+	if q := r.plan.anchor; q != nil {
+		f.FinalForms |= q.output[z.anchor]
 	}
 	f.HexRun = z.octet.matched != nil
 	if z.inSpan {
@@ -747,4 +788,28 @@ func (z *languageState) observeAfter(p *LanguagePlan, hit uint64, b byte) {
 			z.nextAfter[j] = 1
 		}
 	}
+}
+
+// bindFork detaches mutable subordinate state. Immutable declarations are
+// shared between continuations. Neither cursor can mutate the other.
+func (r *languageCursor) bindFork(k int, dst *languageFork) {
+	p := r.plan
+	if p.records != nil {
+		r.forkRecords(k, &dst.records)
+	}
+	if q := dst.octet.matched; q != nil {
+		dst.octet.matched = nil
+		if p.octets.Views&(1<<k) != 0 {
+			dst.octet.matched = r.octetLane(k)
+			*dst.octet.matched = *q
+		}
+	}
+	if q := dst.values; q != nil {
+		dst.values = nil
+		if p.span.Values.Views&(1<<k) != 0 {
+			dst.values = r.spanLane(k)
+			*dst.values = *q
+		}
+	}
+
 }

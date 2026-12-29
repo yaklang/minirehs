@@ -13,7 +13,8 @@ type ActionSelectionSpec struct {
 }
 type actionSelectionPlan struct {
 	ActionSelectionSpec
-	sample *actionSamplePlan
+	sample            *actionSamplePlan
+	originalAtMinimum bool
 }
 
 func compileActionSelection(s FlowActionSpec) (*actionSelectionPlan, error) {
@@ -25,7 +26,7 @@ func compileActionSelection(s FlowActionSpec) (*actionSelectionPlan, error) {
 	if err != nil {
 		return nil, err
 	}
-	q := &actionSelectionPlan{*p, sample}
+	q := &actionSelectionPlan{ActionSelectionSpec: *p, sample: sample}
 	q.Sample = nil
 	return q, nil
 }
@@ -38,11 +39,12 @@ func (p *FlowActionPlan) WithSplitAtMinimum(requireSplit bool) (*FlowActionPlan,
 	if p == nil || p.selection == nil {
 		return nil, errors.New("ragel: no selection policy")
 	}
-	if p.selection.SplitAtMinimum == requireSplit {
+	if !p.selection.originalAtMinimum && p.selection.SplitAtMinimum == requireSplit {
 		return p, nil
 	}
 	variant, selection := *p, *p.selection
 	selection.SplitAtMinimum = requireSplit
+	selection.originalAtMinimum = false
 	variant.selection = &selection
 	return &variant, nil
 }
@@ -81,18 +83,23 @@ type actionSelection struct {
 	reduced, holding bool
 	shadow           *GrammarStream
 	boundary         *partitionCursor
+	minimum          *flowActionReader
+	minimumAvailable bool
 	report           ActionSpelling
 }
 
 func (v *actionSelection) reset(p *actionSelectionPlan) {
 	clear(v.pending)
+	if v.minimum != nil {
+		v.minimum.reset(nil)
+	}
 	if v.shadow != nil {
 		v.shadow.Reset(nil, nil)
 	}
 	if v.fixed != nil {
 		v.fixed.reset(nil, 0)
 	}
-	*v = actionSelection{fixed: v.fixed, sampler: v.sampler, plan: p, pending: v.pending[:0], shadow: v.shadow, boundary: v.boundary, runs: RunCursor{gaps: v.runs.gaps[:0]}}
+	*v = actionSelection{fixed: v.fixed, sampler: v.sampler, plan: p, pending: v.pending[:0], shadow: v.shadow, boundary: v.boundary, minimum: v.minimum, runs: RunCursor{gaps: v.runs.gaps[:0]}}
 	if p != nil {
 		v.runs.plan = p.Runs
 		v.sampler.reset(p.sample)
@@ -183,12 +190,12 @@ func (v *actionSelection) put(f *flowField, b byte) {
 		if omit {
 			deleted += length - p.Runs.keep
 		}
-		v.commit(f, deleted)
+		v.commit(f, deleted, nil)
 	}
 }
 
 // The open run is absent from gaps. deleted already includes its tail.
-func (v *actionSelection) commit(f *flowField, deleted int) {
+func (v *actionSelection) commit(f *flowField, deleted int, source *flowActionReader) {
 	v.reduced, v.holding = true, false
 	base := len(f.actions.raw)
 	if v.sampler.plan != nil {
@@ -199,14 +206,30 @@ func (v *actionSelection) commit(f *flowField, deleted int) {
 	for _, gap := range v.runs.gaps {
 		until := gap.end + last - base
 		for _, b := range v.pending[from:until] {
+			if source != nil {
+				source.put(b)
+			}
 			v.emit(f, b)
 		}
 		from = gap.end + gap.skip - base
+		if source != nil {
+			for _, b := range v.pending[until:from] {
+				source.put(b)
+			}
+		}
 		last = gap.skip
 	}
 	end := len(v.pending) - (deleted - last)
 	for _, b := range v.pending[from:end] {
+		if source != nil {
+			source.put(b)
+		}
 		v.emit(f, b)
+	}
+	if source != nil {
+		for _, b := range v.pending[end:] {
+			source.put(b)
+		}
 	}
 	clear(v.pending)
 	v.pending = v.pending[:0]
@@ -284,7 +307,29 @@ func (v *actionSelection) resolve(f *flowField, s SurfaceFacts) (int, SurfaceFac
 			}
 			return width, s
 		}
-		v.commit(f, c.deleted)
+		var alternate *flowActionReader
+		if v.plan.originalAtMinimum && width == v.plan.Minimum {
+			if v.minimum == nil {
+				v.minimum = new(flowActionReader)
+			}
+			alternate = v.minimum
+			if !alternate.forkPending(a) {
+				a.status |= Invalid
+				return width, s
+			}
+		}
+		v.commit(f, c.deleted, alternate)
+		if alternate != nil {
+			alternate.parts.finish(alternate.raw, s)
+			if alternate.parts.facts.Status != 0 {
+				a.status |= alternate.parts.facts.Status
+				return width, s
+			}
+			if alternate.parts.facts.Count() == 1 {
+				alternate.close(false, width)
+				v.minimumAvailable = true
+			}
+		}
 	}
 	v.report = ActionSpelling{Width: source.ViewWidth, SourceWidth: width, Reduced: true, SourceMeasured: true, SourceEntropy: source.Entropy}
 	if source.ViewWidth <= a.plan.parts.Short {

@@ -40,3 +40,12 @@ func (sc *Scratch) ViewRelation() (v ViewRelation) {
 	v.Shared, v.Union, _ = sc.categoryOverlap(TrackRaw, TrackDecoded)
 	return
 }
+
+// Relation copies an already completed pair of category ledgers. A
+// partitioned input has no single ledger covering the submitted spelling.
+func (a FlowActions) Relation() (ViewRelation, bool) {
+	if a.Status() != 0 || a.state.partitioned || a.state.lane == nil {
+		return ViewRelation{}, false
+	}
+	return a.state.lane.ViewRelation(), true
+}

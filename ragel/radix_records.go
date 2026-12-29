@@ -15,6 +15,13 @@ import (
 // output k. The triggering prefix lives in a fixed lookbehind. Symbols
 // after it are consumed as they arrive. No observer receives body bytes.
 type RadixRecords struct {
+	// AliasFrom, when present, is ignored in the primary spelling
+	// but may stand for AliasTo inside a record. The optional lane
+	// shares the entire prefix up to the first ambiguous symbol.
+	AliasFrom, AliasTo byte
+	// StopPair denotes a digit which, when doubled, ends the record
+	// before either digit. A single occurrence retains its value.
+	StopPair byte
 	// Direct activates on the intersection of the first two LanguageSpec
 	// Head classes. The direct and decoded spellings share the reducer.
 	Direct                           uint32
@@ -32,6 +39,17 @@ type radixRecordPlan struct {
 }
 
 func compileRadixRecords(s RadixRecords, n int) (*radixRecordPlan, error) {
+	if s.AliasFrom != 0 {
+		if s.Ignore[s.AliasFrom>>6]&(1<<(s.AliasFrom&63)) == 0 || pathSextet(s.AliasTo) >= 64 ||
+			s.Ignore[s.AliasTo>>6]&(1<<(s.AliasTo&63)) != 0 || s.AliasTo == s.StopPair {
+			return nil, errors.New("ragel: invalid radix alias")
+		}
+	} else if s.AliasTo != 0 {
+		return nil, errors.New("ragel: alias requires an ignored symbol")
+	}
+	if s.StopPair != 0 && (pathSextet(s.StopPair) >= 64 || s.Ignore[s.StopPair>>6]&(1<<(s.StopPair&63)) != 0) {
+		return nil, errors.New("ragel: invalid radix terminator")
+	}
 	if s.Direct != 0 && (s.MaxDirect < 2 || s.MaxDirect > 16384) {
 		return nil, errors.New("ragel: invalid direct record limit")
 	}
@@ -59,20 +77,24 @@ type RadixRecord struct {
 	Status              GrammarStatus
 }
 type recordWindow struct {
-	direct *radixRecordScan
-	prefix [32]byte
-	scan   *radixRecordScan
+	direct      *radixRecordScan
+	prefix      [32]byte
+	scan, alias *radixRecordScan
 }
 type radixRecordScan struct {
 	entries    [3]RadixRecord
 	used       int
 	active     bool
+	deferred   int
+	shared     [3]recordShare
 	body       binaryObserver
 	rem, carry byte
 	magic      [3]byte
 	codec      byte
 	packed     []byte
 }
+
+type recordShare struct{ symbols, decoded int }
 
 func (q *radixRecordScan) reset() {
 	clear(q.packed)
@@ -92,6 +114,7 @@ func (s *languageCursor) forkRecords(i int, z *recordWindow) {
 	p := s.plan.records
 	if p == nil || p.Views&(1<<i) == 0 {
 		z.scan = nil
+		z.alias = nil
 		z.direct = nil
 		return
 	}
@@ -101,6 +124,13 @@ func (s *languageCursor) forkRecords(i int, z *recordWindow) {
 		*q = *src
 		q.packed = append(buf, src.packed...)
 		z.direct = q
+	}
+	if src := z.alias; src != nil {
+		q := s.recordLane(i + 32)
+		buf := q.packed
+		*q = *src
+		q.packed = append(buf, src.packed...)
+		z.alias = q
 	}
 	if src := z.scan; src != nil {
 		q := s.recordLane(i)
@@ -115,6 +145,9 @@ func (s *languageCursor) observeRecords(i int, w *recordWindow, b byte, at int, 
 	w.prefix[at&31] = b
 	q := w.scan
 	if q != nil && q.active {
+		if p.AliasFrom != 0 {
+			s.aliasStep(i, w, b, at)
+		}
 		if q.step(p, b, at) {
 			return
 		}
@@ -151,7 +184,49 @@ func (s *languageCursor) observeRecords(i int, w *recordWindow, b byte, at int, 
 	}
 }
 
+// aliasStep advances the alternative only on a real divergence. The
+// decoder, term and framing cursors are copied at the fork. No prefix is
+// re-fed. A later record cannot inherit the previous record's matches.
+func (s *languageCursor) aliasStep(i int, w *recordWindow, b byte, at int) {
+	p, q, a := s.plan.records, w.scan, w.alias
+	if b == p.AliasFrom {
+		if a == nil || a.used != q.used {
+			if a == nil {
+				a = s.recordLane(i + 32)
+				w.alias = a
+			}
+			k := q.used - 1
+			a.used, a.active = q.used, true
+			a.entries[k] = q.entries[k]
+			a.body, a.rem, a.carry, a.magic, a.codec, a.deferred = q.body, q.rem, q.carry, q.magic, q.codec, q.deferred
+			clear(a.packed)
+			a.packed = append(a.packed[:0], q.packed...)
+			a.shared[k] = recordShare{q.entries[k].Symbols, q.body.facts.Bytes}
+		}
+		b = p.AliasTo
+	}
+	if a != nil && a.active && !a.step(p, b, at) {
+		a.finish(p)
+	}
+}
+
 func (q *radixRecordScan) step(p *radixRecordPlan, b byte, at int) bool {
+	if p.StopPair != 0 {
+		if q.deferred != 0 {
+			pos := q.deferred - 1
+			q.deferred = 0
+			if b == p.StopPair || !q.digit(p, p.StopPair, pos) {
+				return false
+			}
+		}
+		if b == p.StopPair {
+			q.deferred = at + 1
+			return true
+		}
+	}
+	return q.digit(p, b, at)
+}
+func (q *radixRecordScan) digit(p *radixRecordPlan, b byte, at int) bool {
 	f := &q.entries[q.used-1]
 	if p.Ignore[b>>6]&(1<<(b&63)) != 0 {
 		return true
@@ -185,6 +260,10 @@ func (q *radixRecordScan) finish(p *radixRecordPlan) {
 		return
 	}
 	f := &q.entries[q.used-1]
+	if q.deferred != 0 {
+		q.digit(p, p.StopPair, q.deferred-1)
+		q.deferred = 0
+	}
 	f.Decoded = q.body.facts
 	if q.codec != 0 && f.Decoded.Bytes >= 8 {
 		f.Expanded = expandRecord(p, q.codec, q.packed, &f.Status)
@@ -267,12 +346,25 @@ func (a FlowActions) RecordEvidence(t TrackKind, view, ordinal int) (RadixRecord
 	return c.entries[ordinal], c.used, true
 }
 
+// AlternateRecord returns a distinct committed spelling only when the
+// declared ambiguity was observed inside this exact record.
+func (a FlowActions) AlternateRecord(t TrackKind, view, ordinal int) (RadixRecord, bool) {
+	if a.Status() != 0 || a.state.partitioned || t > TrackDecoded || view < 0 || ordinal < 0 {
+		return RadixRecord{}, false
+	}
+	z, ok := a.recordView(t, view)
+	if !ok || z.alias == nil || ordinal >= z.alias.used || z.alias.entries[ordinal].Symbols == 0 {
+		return RadixRecord{}, false
+	}
+	return z.alias.entries[ordinal], true
+}
+
 // RecordStats accounts only once for aliased lexical views. A short
 // analytical prefix, a rejected codec and a missing field are distinct.
 // These facts describe optional views and never grant a complete verdict.
 type RecordStats struct {
-	Records, Symbols, Decoded, Expanded int
-	Status                              GrammarStatus
+	Records, Alternates, Symbols, Decoded, Expanded int
+	Status                                          GrammarStatus
 }
 
 func (a FlowActions) RecordStats() (stats RecordStats) {
@@ -285,15 +377,22 @@ func (a FlowActions) RecordStats() (stats RecordStats) {
 		}
 		for active := r.active & r.plan.records.Views; active != 0; active &= active - 1 {
 			z := &r.cells[bits.TrailingZeros16(active)].records
-			for _, q := range [...]*radixRecordScan{z.direct, z.scan} {
+			for _, q := range [...]*radixRecordScan{z.direct, z.scan, z.alias} {
 				if q == nil {
 					continue
 				}
 				for k := 0; k < q.used; k++ {
 					f := &q.entries[k]
-					stats.Records++
-					stats.Symbols += f.Symbols
-					stats.Decoded += f.Decoded.Bytes
+					if q == z.alias {
+						if f.Symbols == 0 {
+							continue
+						}
+						stats.Alternates++
+					} else {
+						stats.Records++
+					}
+					stats.Symbols += f.Symbols - q.shared[k].symbols
+					stats.Decoded += f.Decoded.Bytes - q.shared[k].decoded
 					stats.Expanded += f.Expanded.Bytes
 					stats.Status |= f.Status | f.Decoded.Operands.Status | f.Expanded.Operands.Status
 				}
