@@ -249,6 +249,20 @@ func resolveRegionView(d *regionDelivery, sc *Scratch, spec ViewSpec) (data []by
 	if d == nil || sc == nil || d.activeLane != sc || sc.Stats.ZeroSignalCertified {
 		return nil, [4]uint64{}, 0, false, false
 	}
+	if (spec.Kind == ViewJSON || spec.Kind == ViewPercent) && sc.rawTrack.prog != nil {
+		n := len(d.activeData)
+		if n > 0 && n == sc.Stats.BytesTotal && (spec.MaxBytes <= 0 || n <= spec.MaxBytes) {
+			if lane, tags, ok := sc.rawTrack.prog.viewTerms.materialized(sc, spec, n); lane != nil && cap(lane.data) != 0 {
+				if WorkEnabled {
+					d.record(WorkViewShared, spec, len(lane.data))
+				}
+				if !ok {
+					return nil, [4]uint64{}, tags, false, false
+				}
+				return lane.data, lane.folded(), tags, true, true
+			}
+		}
+	}
 	switch spec.Kind {
 	case ViewRaw:
 		if len(d.activeData) == 0 || len(d.activeData) != sc.Stats.BytesTotal {

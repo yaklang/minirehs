@@ -1643,6 +1643,9 @@ func (p *Program) fireACOutputs(
 	oe := cm.ac.outEnd[tr.acState]
 	for oi := os; oi < oe; oi++ {
 		ent := &cm.ac.outFlat[oi]
+		if ent.viewFork {
+			continue
+		}
 		mFrom := i + 1 - int(ent.litLen)
 		if mFrom < 0 {
 			continue
@@ -2661,6 +2664,9 @@ func (p *Program) collectAllMatchesStream(data []byte, sc *Scratch) {
 			oe := cm.ac.outEnd[tr.acState]
 			for oi := os; oi < oe; oi++ {
 				ent := &cm.ac.outFlat[oi]
+				if ent.viewFork {
+					continue
+				}
 				mFrom := i + 1 - int(ent.litLen)
 				if mFrom < 0 {
 					continue
@@ -3061,6 +3067,9 @@ func (tr *trackRuntime) resetCleanTrack(p *Program) {
 func (p *Program) prepareLane(data []byte, initCtx ContextFlag, opts *StreamOptions, sc *Scratch, lv *scanLoopVars, forceC99 bool, mode regionMode, k *regionKernel) {
 	n := len(data)
 	sc.resetStats(n, opts)
+	sc.escaped.reset()
+	sc.escaped.esc = jsonUnitStream{}
+	sc.percentTerms = percentMaskState{viewTermLane: viewTermLane{data: sc.percentTerms.data[:0]}}
 	tr := &sc.rawTrack
 	fastClean := sc.rawTrackClean && forceC99 && k.start != nil && tr.prog == p &&
 		(tr.grammar == nil || tr.grammar.opts.Languages == 0) &&
@@ -3158,7 +3167,9 @@ func (p *Program) prepareLane(data []byte, initCtx ContextFlag, opts *StreamOpti
 	sc.rawSketchKeys = nil
 	sc.packedRawKeys = false
 	sc.preferNormSketch = false
-	collectMorph := opts.CollectMorphology || sc.content.enabled != 0
+	// A derived spelling inherits its source prefix mask and UTF-8 DFA.
+	// These are producer dependencies even for a terms-only subscriber.
+	collectMorph := opts.CollectMorphology || sc.content.enabled != 0 || len(p.viewTerms.bindings) != 0 && n <= max(p.viewTerms.jsonLimit, p.viewTerms.pctLimit)
 	// The identity view can share the final statistics when the raw
 	// scan and syntax cover the same bytes. Alternatives still need a
 	// running prefix until their last possible fork.
@@ -3292,6 +3303,9 @@ func (p *Program) advanceRaw(data []byte, startI, n int, initCtx ContextFlag, op
 		winStep := lv.winStep
 		collectMorph := lv.collectMorph
 		needQuoteBracket := lv.needQB
+		fork := n <= p.viewTerms.jsonLimit
+		pctFork := n <= p.viewTerms.pctLimit
+		pct := p.viewTerms.percent
 		useC99 := lv.useC99
 		c99SkipUntil := startI
 		// A batch may have stopped for a Go action, even at position
@@ -3317,11 +3331,11 @@ func (p *Program) advanceRaw(data []byte, startI, n int, initCtx ContextFlag, op
 		var sketchBytes [128]byte
 		buffered := 0
 		batchSketch := !useC99 && n >= 12
-		plain := lv.bound == nil && n == len(data) && z == nil && batchSketch && p.plain != nil && opts.EnableInlineDecode == opts.EnableBase64Peek &&
+		plain := !sc.escaped.active && !sc.percentTerms.active && lv.bound == nil && n == len(data) && z == nil && batchSketch && p.plain != nil && opts.EnableInlineDecode == opts.EnableBase64Peek &&
 			collectMorph && sc.rawTrack.lexer.limit == 0 &&
 			sc.rawTrack.layout.limit == 0 && sc.content.enabled == 0
 		for i := startI; i < n; i++ {
-			if useC99 && i >= c99SkipUntil && n-i >= c99MinChunk &&
+			if useC99 && !sc.escaped.active && !sc.percentTerms.active && i >= c99SkipUntil && n-i >= c99MinChunk &&
 				sc.rawTrack.curMachine == MachineMain && len(sc.rawTrack.runners) <= c99RunnerCapacity &&
 				(sc.rawTrack.activeDFAMask&^p.cPureDFAMask) == 0 && sc.rawTrack.activeSubMask == 0 {
 				newI := p.runC99RawFast(data, i, opts, sc, lv)
@@ -3392,6 +3406,20 @@ func (p *Program) advanceRaw(data []byte, startI, n int, initCtx ContextFlag, op
 				}
 			}
 			b := data[i]
+			if fork && (b == '\\' || sc.escaped.active) {
+				if !sc.escaped.active {
+					sc.escaped.begin(sc, data, i, lv.utf8State)
+					plain = false
+				}
+				sc.escaped.advance(&cm.ac, b)
+			}
+			if pctFork && (b == '%' || b == '+' && pct.options.PlusAsSpace || sc.percentTerms.active) {
+				if !sc.percentTerms.active {
+					sc.percentTerms.begin(sc, data, i, lv.utf8State)
+					plain = false
+				}
+				sc.percentTerms.advance(&cm.ac, pct, b)
+			}
 			lv.rawTrimAcc.step(i, b)
 			if observers {
 				if lv.bound != nil {
@@ -3681,6 +3709,10 @@ func (p *Program) advanceRaw(data []byte, startI, n int, initCtx ContextFlag, op
 func (p *Program) sealRaw(data []byte, initCtx ContextFlag, opts *StreamOptions, sc *Scratch, lv *scanLoopVars) {
 	n := lv.n
 	eagerSketch := opts.EnableSketch12 && sc.spectrumPending&specWantSketch == 0
+	if sc.escaped.active {
+		sc.escaped.seal(&p.machines[0].ac)
+	}
+	sc.percentTerms.sealed = sc.percentTerms.active
 	sc.Stats.RawTrim = lv.rawTrimAcc.finish(n)
 	if n >= 256 {
 		sc.Stats.RawTrim.LeadIdent64 = hasLeadIdent64(data)
@@ -3902,6 +3934,9 @@ func (sc *Scratch) updateQuoteBracket(b byte) {
 // output dispatcher as the general loop. Do not bypass a pending
 // suffix, an anchored trie or an independent runner starter.
 func (p *Program) rawACMachine(opts StreamOptions) bool {
+	if len(p.viewTerms.bindings) != 0 {
+		return false
+	}
 	if len(p.machines) != 1 || p.numSubMachines != 0 || p.numParallelDFAs != 0 ||
 		opts.EnableInlineDecode || opts.EnableBase64Peek || opts.CollectMorphology || opts.EnableMorpheme ||
 		opts.EnableSketch12 || opts.EnableWindowEntropy || opts.EnableSyntaxWindow || opts.ContentMinBytes > 0 || opts.CollectRawLayout {

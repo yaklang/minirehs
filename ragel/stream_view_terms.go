@@ -1,0 +1,404 @@
+package ragel
+
+import (
+	"errors"
+	"unicode/utf8"
+)
+
+// A derived spelling needs only a state number in the same AC and a
+// packed selection of its passive outputs. No actions run on this branch.
+type viewTermPlan struct {
+	jsonLimit, pctLimit int
+	percent             *PercentPlan
+	bindings            []viewTermBinding
+}
+type viewTermBinding struct {
+	mask         *LiteralMask
+	shift, width uint8
+}
+
+// ObserveJSONMasks binds ASCII-folded terms to an unquoted JSON string
+// body as well as the physical and normalized tracks. Strict consumers
+// and tolerant consumers share one transition stream. Width is the budget
+// in source bytes. This compact projection has one word of output bits.
+func (b *Builder) ObserveJSONMasks(limit int, masks ...*LiteralMask) error {
+	return b.observeViewTerms(nil, limit, masks)
+}
+
+// ObservePercentMasks requests the same passive, ASCII-folded outputs
+// for one exact transport layer. The declaration is bounded by source
+// bytes. Equal decoder definitions share one output lane.
+func (b *Builder) ObservePercentMasks(p *PercentPlan, limit int, masks ...*LiteralMask) error {
+	if p == nil || p.options.AllowMalformed || p.options.PreserveEscapedNUL || p.options.Reject != ([4]uint64{}) {
+		return errors.New("ragel: unsupported percent mask decoder")
+	}
+	return b.observeViewTerms(p, limit, masks)
+}
+func (b *Builder) observeViewTerms(percent *PercentPlan, limit int, masks []*LiteralMask) error {
+	if limit <= 0 || limit > viewScratchCap || len(masks) == 0 {
+		return errors.New("ragel: invalid view mask budget")
+	}
+	plan := b.viewTerms.freeze()
+	if percent == nil {
+		if plan.jsonLimit != 0 && plan.jsonLimit != limit {
+			return errors.New("ragel: inconsistent escaped view budget")
+		}
+		plan.jsonLimit = limit
+	} else {
+		if plan.percent != nil && (plan.percent.options != percent.options || plan.pctLimit != limit) {
+			return errors.New("ragel: conflicting percent view")
+		}
+		plan.percent = percent
+		plan.pctLimit = limit
+	}
+	var shift int
+	for _, v := range plan.bindings {
+		shift += int(v.width)
+	}
+more:
+	for _, m := range masks {
+		if m == nil || len(m.terms) == 0 {
+			return errors.New("ragel: missing escaped view dictionary")
+		}
+		for _, v := range plan.bindings {
+			if v.mask == m {
+				continue more
+			}
+		}
+		width := 0
+		for _, t := range m.terms {
+			width = max(width, t.Bit+1)
+		}
+		if shift+width > 64 {
+			return errors.New("ragel: escaped dictionary outputs exceed 64 bits")
+		}
+		plan.bindings = append(plan.bindings, viewTermBinding{mask: m, shift: uint8(shift), width: uint8(width)})
+		shift += width
+	}
+	b.ObserveMasks(masks...)
+	b.viewTerms = plan
+	return nil
+}
+func (p viewTermPlan) freeze() viewTermPlan {
+	p.bindings = append([]viewTermBinding(nil), p.bindings...)
+	return p
+}
+func (p viewTermPlan) augment(a []acItem) []acItem {
+	// An accelerator yields before the first byte that can change a
+	// spelling. The marker itself never becomes a decision output.
+	add := func(b byte) { a = append(a, acItem{keyBytes: []byte{b}, entry: acOutEntry{viewFork: true, litLen: 1}}) }
+	if p.jsonLimit != 0 {
+		add('\\')
+	}
+	if p.percent != nil {
+		add('%')
+		if p.percent.options.PlusAsSpace {
+			add('+')
+		}
+	}
+	for _, v := range p.bindings {
+		for _, t := range v.mask.terms {
+			a = append(a, acItem{keyBytes: []byte(t.Text), entry: acOutEntry{viewOnly: true, targetIdx: uint16(t.Bit) + uint16(v.shift)}})
+		}
+	}
+	return a
+}
+
+// viewTermLane shares the source DFA up to its first divergent byte.
+// The prefix is not matched again. When legacy view consumers also need
+// exact spelling, one contiguous buffer represents this derived view.
+type viewTermLane struct {
+	found               uint64
+	ac, prefix, emitted int
+	active, sealed      bool
+	data                []byte
+	mask                [4]uint64
+	utf8                uint8
+}
+type jsonMaskState struct {
+	viewTermLane
+	esc jsonUnitStream
+}
+type percentMaskState struct {
+	viewTermLane
+	next, hi byte
+	invalid  bool
+}
+
+func (s *viewTermLane) reset() {
+	*s = viewTermLane{data: s.data[:0]}
+}
+
+func (s *viewTermLane) begin(sc *Scratch, raw []byte, pos int, state uint8) {
+	tr := &sc.rawTrack
+	s.active = true
+	s.ac = tr.acState
+	s.prefix = pos
+	s.utf8 = state
+	s.mask = sc.Stats.RawByteMask
+	if cap(s.data) != 0 {
+		s.data = s.data[:pos]
+		copy(s.data, raw[:pos])
+	}
+	prefix := LiteralProjection{track: tr}
+	for _, v := range tr.prog.viewTerms.bindings {
+		word, _ := prefix.Mask(v.mask)
+		s.found |= word[0] << v.shift
+	}
+}
+
+func (s *viewTermLane) byte(a *acDFA, b byte) {
+	at := s.ac*a.stride + int(a.alphaMap[b])
+	if a.use32 {
+		s.ac = int(a.trans32[at] & 0x7fffffff)
+	} else {
+		s.ac = int(a.trans16[at] & 0x7fff)
+	}
+	s.found |= a.viewBits[s.ac]
+	if b >= 128 || s.utf8 != 0 {
+		s.utf8 = stepUTF8State(s.utf8, b)
+	}
+	s.mask[b>>6] |= 1 << (b & 63)
+	if cap(s.data) != 0 {
+		s.data = append(s.data, b)
+	}
+	s.emitted++
+}
+
+func (s *percentMaskState) advance(a *acDFA, p *PercentPlan, b byte) {
+	if s.invalid {
+		return
+	}
+	if s.next == 0 {
+		v := p.literal[b]
+		if v == percentEscape {
+			s.next = 1
+			return
+		}
+		s.byte(a, byte(v))
+		return
+	}
+	x := syntaxBytes[b].hex
+	if x >= 16 {
+		s.invalid = true
+		return
+	}
+	if s.next == 1 {
+		s.hi = x << 4
+		s.next = 2
+		return
+	}
+	s.next = 0
+	s.byte(a, byte(p.escaped[s.hi|x]))
+}
+
+func (s *viewTermLane) folded() [4]uint64 {
+	mask := s.mask
+	const upper = uint64(1<<26-1) << ('A' - 64)
+	mask[1] = mask[1]&^upper | (mask[1]&upper)<<32
+	return mask
+}
+
+// materialized reports a subscribed, divergent view only. A nil lane
+// leaves the identity view or an unrelated subscriber to the caller.
+func (p *viewTermPlan) materialized(sc *Scratch, v ViewSpec, n int) (lane *viewTermLane, tags uint16, ok bool) {
+	switch v.Kind {
+	case ViewJSON:
+		s := &sc.escaped
+		if p.jsonLimit < n || !s.active {
+			return
+		}
+		tags = s.esc.tags
+		if v.JSONStrict && s.utf8 != 0 {
+			tags |= ViewJSONTagInvalidUnit
+		}
+		return &s.viewTermLane, tags, s.sealed && !s.esc.bad && (!v.JSONStrict || tags&ViewJSONTagInvalidUnit == 0)
+	case ViewPercent:
+		s := &sc.percentTerms
+		if p.pctLimit < n || !s.active || v.Percent == nil || p.percent == nil || p.percent.options != v.Percent.options {
+			return
+		}
+		return &s.viewTermLane, 0, s.sealed && !s.invalid && s.next == 0 && (!v.Percent.options.RequireUTF8 || s.utf8 == 0)
+	}
+	return
+}
+
+func (s *jsonMaskState) advance(a *acDFA, b byte) {
+	q := &s.esc
+	if q.bad {
+		return
+	}
+	if b != '\\' && q.state == 0 && q.high == 0 {
+		s.byte(a, b)
+		return
+	}
+	var buf [8]byte
+	n := q.push(b, &buf)
+	for _, v := range buf[:n] {
+		s.byte(a, v)
+	}
+}
+func (s *jsonMaskState) seal(a *acDFA) {
+	var buf [8]byte
+	n := s.esc.end(&buf)
+	for _, b := range buf[:n] {
+		s.byte(a, b)
+	}
+	s.sealed = true
+}
+
+// Terms reads a subscribed mask in constant space. A different
+// decoder, an incomplete track or an exhausted budget is unavailable;
+// none of them starts a reader in the delivery callback.
+func (v ViewSpec) Terms(o RegionOutput, m *LiteralMask) ([2]uint64, bool) {
+	var no [2]uint64
+	sc := o.lane
+	if sc == nil || o.delivery == nil || o.delivery.activeLane != sc || m == nil || sc.Stats.ZeroSignalCertified || sc.rawTrack.prog == nil || o.width != sc.Stats.BytesTotal {
+		return no, false
+	}
+	if v.Kind == ViewRaw || v.Kind == ViewDecoded {
+		t := TrackRaw
+		if v.Kind == ViewDecoded {
+			t = TrackDecoded
+		}
+		n := o.length(t)
+		if n <= 0 || v.MaxBytes > 0 && n > v.MaxBytes {
+			return no, false
+		}
+		return o.Literals(t).Mask(m)
+	}
+	p := &sc.rawTrack.prog.viewTerms
+	n := o.length(TrackRaw)
+	if n <= 0 || v.MaxBytes > 0 && n > v.MaxBytes {
+		return no, false
+	}
+	switch v.Kind {
+	case ViewJSON:
+		if n > p.jsonLimit {
+			return no, false
+		}
+	case ViewPercent:
+		if n > p.pctLimit || v.Percent == nil || p.percent == nil || v.Percent.options != p.percent.options {
+			return no, false
+		}
+	default:
+		return no, false
+	}
+	s, _, ok := p.materialized(sc, v, n)
+	for _, binding := range p.bindings {
+		if binding.mask != m {
+			continue
+		}
+		if s == nil {
+			if v.Kind == ViewJSON {
+				if sc.Stats.Backslashes != 0 || v.JSONStrict && !sc.Stats.ValidUTF8 {
+					return no, false
+				}
+			} else if sc.Stats.RawByteMask[0]&(1<<'%') != 0 ||
+				v.Percent.options.PlusAsSpace && sc.Stats.RawByteMask[0]&(1<<'+') != 0 ||
+				v.Percent.options.RequireUTF8 && !sc.Stats.ValidUTF8 {
+				return no, false
+			}
+			return o.Literals(TrackRaw).Mask(m)
+		}
+		if !ok {
+			return no, false
+		}
+		return [2]uint64{s.found >> binding.shift & (uint64(1)<<binding.width - 1)}, true
+	}
+	return no, false
+}
+
+// A high surrogate costs at most one pending unit. The next non-pair
+// produces one replacement followed by its own output. Invalid hex and
+// truncation terminate this view without affecting the parent track.
+type jsonUnitStream struct {
+	high, unit uint16
+	tags       uint16
+	state      uint8
+	bad        bool
+}
+
+func (u *jsonUnitStream) replacement(dst []byte) int {
+	u.high = 0
+	u.tags |= ViewJSONTagInvalidUnit
+	return utf8.EncodeRune(dst, utf8.RuneError)
+}
+func (u *jsonUnitStream) end(dst *[8]byte) int {
+	if u.state != 0 {
+		u.tags |= ViewJSONTagInvalidUnit
+		u.bad = true
+	}
+	if u.high != 0 {
+		return u.replacement(dst[:])
+	}
+	return 0
+}
+func (u *jsonUnitStream) push(b byte, dst *[8]byte) int {
+	n := 0
+	switch u.state {
+	case 0:
+		if b == '\\' {
+			u.state = 1
+			return 0
+		}
+	case 1:
+		u.state = 0
+		switch b {
+		case 'u':
+			u.state = 2
+			u.unit = 0
+			return 0
+		case '"', '\\', '/':
+		case 'r':
+			b = '\r'
+			u.tags |= ViewJSONTagEscapedLF
+		case 'n':
+			b = '\n'
+			u.tags |= ViewJSONTagEscapedLF
+		case 'b':
+			b = '\b'
+		case 't':
+			b = '\t'
+		case 'f':
+			b = '\f'
+		default:
+			u.tags |= ViewJSONTagInvalidUnit
+		}
+	default:
+		v := ASCIIHexValue(b)
+		if v < 0 {
+			u.tags |= ViewJSONTagInvalidUnit
+			u.bad = true
+			return 0
+		}
+		u.unit = u.unit<<4 | uint16(v)
+		u.state++
+		if u.state < 6 {
+			return 0
+		}
+		u.state = 0
+		scalar := rune(u.unit)
+		if u.high != 0 {
+			if scalar >= 0xdc00 && scalar <= 0xdfff {
+				scalar = 0x10000 + (rune(u.high)-0xd800)*1024 + scalar - 0xdc00
+				u.high = 0
+			} else {
+				n = u.replacement(dst[:])
+			}
+		}
+		if scalar >= 0xd800 && scalar <= 0xdbff {
+			u.high = uint16(scalar)
+			return n
+		}
+		if scalar >= 0xdc00 && scalar <= 0xdfff {
+			return n + u.replacement(dst[n:])
+		}
+		return n + utf8.EncodeRune(dst[n:], scalar)
+	}
+	if u.high != 0 {
+		n = u.replacement(dst[:])
+	}
+	dst[n] = b
+	return n + 1
+}

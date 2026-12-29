@@ -692,6 +692,10 @@ func (p *Program) initC99Fast() {
 					co.raw_off = addRaw(ent.rawBytes)
 				}
 				switch {
+				case ent.viewFork:
+					// The source and the derived spelling share the parent AC
+					// state up to this uncommitted byte.
+					co.kind = C.RAGEL_AC_YIELD
 				case ent.isTrimSuffix:
 					co.kind = C.RAGEL_AC_TRIM_SUFFIX
 					co.suffix_bit = C.uint8_t(ent.suffixBit)

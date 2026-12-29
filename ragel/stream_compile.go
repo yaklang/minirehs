@@ -105,22 +105,23 @@ func orderCheckpointBindings(binds []patBinding, table []advanceEdge) []patBindi
 
 // acOutEntry describes a leaf match, a TrimSuffixFlag match, or a dormant Glushkov prefix wake-up stored in acDFA.outFlat.
 type acOutEntry struct {
-	eofOnly       bool
-	isGlushkov    bool
-	isTrimSuffix  bool
-	caseExact     bool
-	hasPreClass   bool
-	instantAccept bool
-	hasCondAccept bool
-	canContinue   bool
-	leadZW        uint8
-	nword         uint8
-	suffixBit     uint8
-	litLen        uint16
-	targetIdx     uint16 // local pattern idx if !isGlushkov; glushkov idx if isGlushkov
-	rawBytes      []byte // non-nil iff caseExact
-	preClass      [4]uint64
-	initWords     [8]uint64
+	eofOnly            bool
+	viewOnly, viewFork bool
+	isGlushkov         bool
+	isTrimSuffix       bool
+	caseExact          bool
+	hasPreClass        bool
+	instantAccept      bool
+	hasCondAccept      bool
+	canContinue        bool
+	leadZW             uint8
+	nword              uint8
+	suffixBit          uint8
+	litLen             uint16
+	targetIdx          uint16 // local pattern idx if !isGlushkov; glushkov idx if isGlushkov
+	rawBytes           []byte // non-nil iff caseExact
+	preClass           [4]uint64
+	initWords          [8]uint64
 }
 
 // acDFA is a flat, case-folded, alphabet-compressed Aho-Corasick DFA.
@@ -129,6 +130,7 @@ type acOutEntry struct {
 type acDFA struct {
 	endings   []endingBinding
 	final     []uint64
+	viewBits  []uint64
 	alphaMap  [256]uint8
 	stride    int
 	numStates int
@@ -2197,6 +2199,9 @@ func (a *acDFA) compileACBoundary(items []acItem) {
 		if len(a.final) != 0 {
 			a.final = append(a.final, a.final[u])
 		}
+		if len(a.viewBits) != 0 {
+			a.viewBits = append(a.viewBits, a.viewBits[u])
+		}
 		a.outStart = append(a.outStart, a.outStart[u])
 		a.outEnd = append(a.outEnd, a.outEnd[u])
 		a.trans16 = append(a.trans16, a.trans16[u*width:(u+1)*width]...)
@@ -2252,10 +2257,10 @@ func (a *acDFA) compileACBoundary(items []acItem) {
 // The trie is sparse until the final failure rows are known. Keep siblings
 // ordered by class so breadth-first row IDs do not depend on insertion order.
 type acBuildNode struct {
-	final          uint64
-	first, sibling int
-	class          byte
-	outs           []acOutEntry
+	final, viewBits uint64
+	first, sibling  int
+	class           byte
+	outs            []acOutEntry
 }
 
 func acBuildTrie(items []acItem, classes *[256]byte, estimate int) []acBuildNode {
@@ -2277,7 +2282,9 @@ func acBuildTrie(items []acItem, classes *[256]byte, estimate int) []acBuildNode
 			*link = u // Assign before append can move the slice.
 			nodes = append(nodes, acBuildNode{class: c, sibling: next})
 		}
-		if it.entry.eofOnly {
+		if it.entry.viewOnly {
+			nodes[u].viewBits |= uint64(1) << it.entry.targetIdx
+		} else if it.entry.eofOnly {
 			nodes[u].final |= uint64(1) << it.entry.targetIdx
 		} else {
 			nodes[u].outs = append(nodes[u].outs, it.entry)
@@ -2315,6 +2322,7 @@ func acFillRowsWithOutput[T uint16 | uint32](nodes []acBuildNode, table []T, wid
 			order[next], failure[next] = v, f
 			var hasOutput bool
 			if merge == nil {
+				nodes[v].viewBits |= nodes[order[f]].viewBits
 				nodes[v].final |= nodes[order[f]].final
 				nodes[v].outs = append(nodes[v].outs, nodes[order[f]].outs...)
 				hasOutput = len(nodes[v].outs) > 0
@@ -2410,6 +2418,12 @@ func buildACDFA(items []acItem, contiguous bool) acDFA {
 	dfa.outEnd = make([]uint32, numStates, rows)
 	for newSt := 0; newSt < numStates; newSt++ {
 		node := &nodes[newToOld[newSt]]
+		if node.viewBits != 0 {
+			if dfa.viewBits == nil {
+				dfa.viewBits = make([]uint64, numStates, rows)
+			}
+			dfa.viewBits[newSt] = node.viewBits
+		}
 		if node.final != 0 {
 			if dfa.final == nil {
 				dfa.final = make([]uint64, numStates, rows)
@@ -3487,7 +3501,7 @@ func (b *Builder) compileStreaming(opts ...minirehs.Option) (*Program, error) {
 
 	// Attempt to compile ALL machines natively via pure-Go AC DFA + Glushkov NFAs!
 	numMachines := len(b.machines)
-	if numMachines > 1 && len(b.endings) != 0 {
+	if numMachines > 1 && (len(b.endings) != 0 || len(b.viewTerms.bindings) != 0) {
 		return nil, fmt.Errorf("ragel: terminal observations require an uninterrupted track")
 	}
 	hasExtraStreamFeatures := len(b.endings) != 0 || numMachines > 1 || b.numFlags > 0 || b.numSlots > 0 || b.numRegs > 0 || len(bindTasks) > 0 || len(b.parallelDFAs) > 0 || len(b.trackStateSpecs) > 0
@@ -3952,6 +3966,7 @@ func (b *Builder) compileStreaming(opts ...minirehs.Option) (*Program, error) {
 		}
 
 		acItems = b.addEndings(acItems)
+		acItems = b.viewTerms.augment(acItems)
 		cm.ac = buildACDFA(acItems, b.acLookbehind && numMachines == 1 && cm.onAnyByte == nil)
 		cm.ac.endings = append([]endingBinding(nil), b.endings...)
 		if len(cm.glushkovs) > maxGlushkov {
@@ -4105,6 +4120,7 @@ func (b *Builder) compileStreaming(opts ...minirehs.Option) (*Program, error) {
 		factWord:           b.factWord,
 		factIndex:          b.factIndex,
 		observedMasks:      append([]literalBinding(nil), b.observedMasks...),
+		viewTerms:          b.viewTerms.freeze(),
 		following:          append([]followingBinding(nil), b.following...),
 		contexts:           append([]contextBinding(nil), b.contexts...),
 		anchors:            append([]anchorBinding(nil), b.anchors...),

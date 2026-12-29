@@ -15,6 +15,8 @@ type scratchFixed struct {
 // Scratch holds reusable, zero-allocation per-goroutine buffers and scan results
 // for executing a compiled *Program.
 type Scratch struct {
+	escaped          jsonMaskState
+	percentTerms     percentMaskState
 	decodedLanguages *languageCursor
 	work             workLane
 	rehsScratch      minirehs.Scratch
@@ -143,6 +145,11 @@ func (p *Program) newScratch(regionLane bool) (*Scratch, error) {
 		sc.initMatchHistory(nc, ns)
 	}
 	sc.rawTrack.init(nc, ns, p, p.newSubStates(regionLane))
+	if regionLane && len(p.viewTerms.bindings) != 0 {
+		d := make([]byte, p.viewTerms.jsonLimit+p.viewTerms.pctLimit)
+		sc.escaped.data = d[:0:p.viewTerms.jsonLimit]
+		sc.percentTerms.data = d[p.viewTerms.jsonLimit:p.viewTerms.jsonLimit]
+	}
 	// Keep user factories in the same lane and call order, even if the
 	// corresponding transform is never taken.
 	sc.decTrack.dormant = p.newSubStates(regionLane)
