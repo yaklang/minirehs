@@ -304,7 +304,7 @@ func TestArchGate(t *testing.T) {
 	})
 
 	t.Run("SurfaceBudgetGate", func(t *testing.T) {
-		const maxRegionOutputExportedMethods = 77
+		const maxRegionOutputExportedMethods = 44
 		roMethods := 0
 		for _, pf := range goFiles {
 			for _, decl := range pf.file.Decls {

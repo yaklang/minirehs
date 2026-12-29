@@ -134,7 +134,7 @@ func TestSharedArenaGenerationReuse(t *testing.T) {
 			t.Fatalf("unexpected delivery at %d", o.Index())
 		}
 		sources = append(sources, o.Source())
-		o.EnsureSpectrum()
+		o.Ensure(EnsureSpectrumReq())
 		if o.Width() > 1 && o.BorrowStats().HeadRoles == [6]int{} {
 			t.Fatalf("missing materialized roles at %d", o.Index())
 		}

@@ -132,7 +132,9 @@ func TestEnclosureAndNarrowingFactsParity(t *testing.T) {
 		var rawEncl, decEncl, mixedRawEncl uint16
 		var rawClasses, mixedRawClasses uint64
 		if err := scanner.BeginOutputs(0, plan, RegionLimits{}, func(o RegionOutput) {
-			_ = o.Statistics().Read(&gotRegion)
+			if st := o.BorrowStats(); st != nil {
+				gotRegion = *st
+			}
 			a := o.Actions()
 			switch o.Index() {
 			case 0:
@@ -293,7 +295,8 @@ func TestEnclosureAndNarrowingFactsParity(t *testing.T) {
 		var gotMorph MorphemeSummary
 		var gotOK bool
 		if err := scanner.BeginOutputs(0, plan, RegionLimits{}, func(o RegionOutput) {
-			gotMorph, gotOK = o.Morpheme()
+			o.Ensure(EnsureMorphemeReq())
+			gotMorph, gotOK = o.MorphemeIfReady()
 		}); err != nil {
 			t.Fatal(err)
 		}

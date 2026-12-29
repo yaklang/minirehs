@@ -488,11 +488,6 @@ func (c *ASCIIClassifier) ClassifyFoldedScriptOn(o RegionOutput, v ViewSpec, max
 	return c.Classify(buf[:n]), true
 }
 
-// Deprecated: B3-COLD-SHIM: use c.ClassifyFoldedScriptOn(o, v, maxBytes).
-func (o RegionOutput) ClassifyFoldedScript(v ViewSpec, c *ASCIIClassifier, maxBytes int) (uint64, bool) {
-	return c.ClassifyFoldedScriptOn(o, v, maxBytes)
-}
-
 // EvalOn evaluates a compiled TextPlan (optionally with WordPlan prefix
 // admission) over the selected view without exposing input bytes (cold <1% gated evaluator).
 func (p *TextPlan) EvalOn(o RegionOutput, v ViewSpec, words *WordPlan, prefixForms *ASCIIClassifier, accept func(WordFacts) bool) (TextViewFacts, bool) {
@@ -535,11 +530,6 @@ func (p *TextPlan) EvalOn(o RegionOutput, v ViewSpec, words *WordPlan, prefixFor
 		WordReject: rej,
 		Mask:       r.Mask,
 	}, true
-}
-
-// Deprecated: B3-COLD-SHIM: use p.EvalOn(o, v, words, prefixForms, accept).
-func (o RegionOutput) EvalTextView(v ViewSpec, p *TextPlan, words *WordPlan, prefixForms *ASCIIClassifier, accept func(WordFacts) bool) (TextViewFacts, bool) {
-	return p.EvalOn(o, v, words, prefixForms, accept)
 }
 
 // FormViewOptions parameterizes generic key=value assignment analysis over a view.
@@ -707,11 +697,6 @@ func (p *FormPlan) EvalOn(o RegionOutput, v ViewSpec, opts FormViewOptions) (For
 	return out, true
 }
 
-// Deprecated: B3-COLD-SHIM: use p.EvalOn(o, v, opts).
-func (o RegionOutput) EvalFormView(v ViewSpec, p *FormPlan, opts FormViewOptions) (FormViewFacts, bool) {
-	return p.EvalOn(o, v, opts)
-}
-
 // RecordViewFacts reports accepted profiles of a compiled RecordPlan.
 type RecordViewFacts struct {
 	Checked          bool
@@ -771,11 +756,6 @@ func (p *RecordPlan) EvalOn(o RegionOutput, v ViewSpec, spanRule *RecordSpanRule
 	out.RootArray = r.RootArray()
 	out.HasRootScalar = r.HasRootScalar()
 	return out, true
-}
-
-// Deprecated: B3-COLD-SHIM: use p.EvalOn(o, v, spanRule).
-func (o RegionOutput) EvalRecordView(v ViewSpec, p *RecordPlan, spanRule *RecordSpanRule) (RecordViewFacts, bool) {
-	return p.EvalOn(o, v, spanRule)
 }
 
 // IPScope classifies a parsed IPv4/IPv6 authority address per RFC 1918/3927/4291/6598.
@@ -2011,11 +1991,6 @@ func (p *KVSchemaPlan) EvalOn(o RegionOutput, expectedHash uint64) bool {
 	return seen&p.requiredMask == p.requiredMask && wire+len(sp.RawSuffix) == len(raw)
 }
 
-// Deprecated: B3-COLD-SHIM: use p.EvalOn(o, expectedHash).
-func (o RegionOutput) EvalKVSchema(p *KVSchemaPlan, expectedHash uint64) bool {
-	return p.EvalOn(o, expectedHash)
-}
-
 func fnv1a64ExactBytes(b []byte) uint64 {
 	const (
 		offset64 = 14695981039346656037
@@ -2196,11 +2171,6 @@ func (p *QueryURLSchemaPlan) EvalOn(o RegionOutput, t TrackKind) bool {
 	return spaces >= sp.MinProseSpaces && hasSentencePunct
 }
 
-// Deprecated: B3-COLD-SHIM: use p.EvalOn(o, t).
-func (o RegionOutput) EvalQueryURLOrProse(t TrackKind, p *QueryURLSchemaPlan) bool {
-	return p.EvalOn(o, t)
-}
-
 func (p *QueryURLSchemaPlan) matchQueryURL(rest []byte) bool {
 	sp := &p.spec
 	host, path, ok := bytes.Cut(rest, []byte("/"))
@@ -2354,11 +2324,6 @@ func (p *LineEnclosurePlan) EvalOn(o RegionOutput, t TrackKind, allowDoc, allowC
 		lineStart = lineEnd + 1
 	}
 	return found
-}
-
-// Deprecated: B3-COLD-SHIM: use p.EvalOn(o, t, allowDoc, allowCode).
-func (o RegionOutput) EvalLineEnclosure(t TrackKind, p *LineEnclosurePlan, allowDoc, allowCode bool) bool {
-	return p.EvalOn(o, t, allowDoc, allowCode)
 }
 
 func indexFoldASCIIBytes(b []byte, needle string) int {
@@ -2783,9 +2748,4 @@ func (q SpanRelationQuery) EvalOn(o RegionOutput, t TrackKind) SpanRelationResul
 		return SpanRelationResult{}
 	}
 	return SpanRelationResult{}
-}
-
-// Deprecated: B3-COLD-SHIM: use q.EvalOn(o, t).
-func (o RegionOutput) EvalSpanRelation(t TrackKind, q SpanRelationQuery) SpanRelationResult {
-	return q.EvalOn(o, t)
 }

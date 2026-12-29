@@ -96,20 +96,20 @@ func TestRegionEdgeEvidence(t *testing.T) {
 		}
 		if err = scanner.ResolveFields(func(o RegionOutput) RegionDemand {
 			x := []byte(cases[o.Index()])
-			v, ok := o.Edges(plan)
+			v, ok := plan.EvalCommittedOn(o)
 			if ok != (len(x) >= 2 && bytes.IndexByte(x, '=') < 0) {
 				t.Fatalf("bad completeness %d %t %#v", o.Index(), ok, o.lane.Stats.RawByteMask)
 			}
 			if ok {
 				validate(t, x, v)
 			}
-			if _, ok := o.Edges(nil); ok {
+			if _, ok := (*EdgePlan)(nil).EvalCommittedOn(o); ok {
 				t.Fatal("unbound facts")
 			}
-			var a, b StreamStats
-			if o.Statistics().Read(&a) != nil {
+			if st := o.BorrowStats(); st != nil {
+				a := *st
 				a.BytesTotal = -1
-				if o.Statistics().Read(&b) == nil || b.BytesTotal != len(x) {
+				if b := o.BorrowStats(); b == nil || b.BytesTotal != len(x) || a.BytesTotal != -1 {
 					t.Fatal("mutable result")
 				}
 			}

@@ -53,8 +53,8 @@ func TestShortLayoutDelivery(t *testing.T) {
 				t.Fatal(err)
 			}
 			if err := s.ResolveFields(func(o RegionOutput) RegionDemand {
-				last, have = o.ShortLayout(plan)
-				if _, ok := o.ShortLayout(CompileShortLayout(groups, false)); ok {
+				last, have = plan.EvalOn(o)
+				if _, ok := CompileShortLayout(groups, false).EvalOn(o); ok {
 					t.Fatal("foreign binding")
 				}
 				return RegionPending

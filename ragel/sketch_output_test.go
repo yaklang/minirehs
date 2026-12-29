@@ -49,8 +49,8 @@ func TestRegionSketchOutput(t *testing.T) {
 			var a sketchAccum
 			a.pushSlice(norm)
 			a.finish(&want)
-			var st StreamStats
-			if o.Statistics().Read(&st) == nil {
+			st := o.BorrowStats()
+			if st == nil {
 				t.Fatal("stats")
 			}
 			d := o.DeferredSketch()

@@ -48,7 +48,8 @@ func (s *RegionScanner) SelectShortLayout(p *ShortLayoutPlan) error {
 	return nil
 }
 
-func (o RegionOutput) ShortLayout(p *ShortLayoutPlan) (ShortLayout, bool) {
+// EvalOn evaluates a committed ShortLayoutPlan over an active RegionOutput (bounded <=8B).
+func (p *ShortLayoutPlan) EvalOn(o RegionOutput) (ShortLayout, bool) {
 	d := o.delivery
 	if p == nil || d == nil || o.lane == nil || d.activeLane != o.lane || d.short.plan != p {
 		return ShortLayout{}, false

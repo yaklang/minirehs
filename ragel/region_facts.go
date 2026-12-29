@@ -84,15 +84,6 @@ func (o RegionOutput) Transforms() (TransformProfile, bool) {
 		s.HasDecoded, s.QueryPlusDecoded, s.SingleLayerURL, s.HasFences}, true
 }
 
-// CategoryOverlap counts distinct categories rather than events. Both
-// tracks have to be present. No borrowed category array escapes.
-func (o RegionOutput) CategoryOverlap(a, b TrackKind) (both, either int, ok bool) {
-	if o.Length(a) == 0 || o.Length(b) == 0 {
-		return
-	}
-	return o.lane.categoryOverlap(a, b)
-}
-
 func (sc *Scratch) categoryOverlap(a, b TrackKind) (both, either int, ok bool) {
 	both, lost, gained, ok := compareCategories(sc.TrackCatHits(a), sc.TrackCatHits(b))
 	return both, both + lost + gained, ok
@@ -134,15 +125,6 @@ func (o RegionOutput) Window() (SyntaxWindow, bool) {
 		return SyntaxWindow{}, false
 	}
 	return o.lane.Stats.SyntaxWindow, true
-}
-
-// Statistics borrows the complete field's numeric counters. Reading
-// into caller storage never grants access to bytes or to live state.
-func (o RegionOutput) Statistics() Observation[StreamStats] {
-	if o.lane == nil || o.lane.Stats.ZeroSignalCertified || o.lane.Stats.BytesTotal != o.width {
-		return Observation[StreamStats]{}
-	}
-	return Observation[StreamStats]{&o.lane.Stats}
 }
 
 // BorrowStats borrows the active region's read-only StreamStats pointer

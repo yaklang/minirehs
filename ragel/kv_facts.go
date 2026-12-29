@@ -45,9 +45,9 @@ type KVListFacts struct {
 	RuleHits                  uint64
 }
 
-// EvalKVList parses a delimited key=value list (`&`, `;`, `,`, or percent-escaped
-// separators) and evaluates caller-declared KVPairRules with zero heap allocations.
-func (o RegionOutput) EvalKVList(v ViewSpec, spec *KVListSpec) (KVListFacts, bool) {
+// EvalOn parses a delimited key=value list (`&`, `;`, `,`, or percent-escaped
+// separators) and evaluates caller-declared KVPairRules with zero heap allocations (cold <1% gated evaluator).
+func (spec *KVListSpec) EvalOn(o RegionOutput, v ViewSpec) (KVListFacts, bool) {
 	if spec == nil {
 		return KVListFacts{}, false
 	}
@@ -407,8 +407,8 @@ type DeclBlockFacts struct {
 	MatchedPairBits     uint64
 }
 
-// EvalDeclBlock parses CSS/header/directive declaration blocks in one zero-alloc pass.
-func (o RegionOutput) EvalDeclBlock(v ViewSpec, spec *DeclBlockSpec) (DeclBlockFacts, bool) {
+// EvalOn parses CSS/header/directive declaration blocks in one zero-alloc pass (cold <1% gated evaluator).
+func (spec *DeclBlockSpec) EvalOn(o RegionOutput, v ViewSpec) (DeclBlockFacts, bool) {
 	if spec == nil {
 		return DeclBlockFacts{}, false
 	}

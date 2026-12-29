@@ -53,8 +53,8 @@ type TagMarkupFacts struct {
 	InlineStyleBits   uint64
 }
 
-// EvalTagMarkupDoc performs zero-alloc single-pass balanced tag & attribute inspection.
-func (o RegionOutput) EvalTagMarkupDoc(v ViewSpec, p *TagMarkupPlan) (TagMarkupFacts, bool) {
+// EvalOn performs zero-alloc single-pass balanced tag & attribute inspection (cold <1% gated evaluator).
+func (p *TagMarkupPlan) EvalOn(o RegionOutput, v ViewSpec) (TagMarkupFacts, bool) {
 	if p == nil {
 		return TagMarkupFacts{}, false
 	}
@@ -376,8 +376,8 @@ type FilterExprFacts struct {
 	ClosedRFC4515        bool
 }
 
-// EvalFilterExpr evaluates RFC 4515 filter balance & JSON `$op` structure in a single pass.
-func (o RegionOutput) EvalFilterExpr(v ViewSpec, fold *FoldPlan, checkFolded bool, spec *FilterExprSpec) (FilterExprFacts, bool) {
+// EvalOn evaluates RFC 4515 filter balance & JSON `$op` structure in a single pass (cold <1% gated evaluator).
+func (spec *FilterExprSpec) EvalOn(o RegionOutput, v ViewSpec, fold *FoldPlan, checkFolded bool) (FilterExprFacts, bool) {
 	data, mask, _, _, ok := o.resolveView(v)
 	if !ok || len(data) < 4 {
 		return FilterExprFacts{}, false
@@ -623,8 +623,8 @@ type SQLStmtFacts struct {
 	HasWildcard     bool
 }
 
-// EvalSQLStmtTokens validates single-statement SQL token structure in one pass.
-func (o RegionOutput) EvalSQLStmtTokens(v ViewSpec, p *SQLStmtPlan) (SQLStmtFacts, bool) {
+// EvalOn validates single-statement SQL token structure in one pass (cold <1% gated evaluator).
+func (p *SQLStmtPlan) EvalOn(o RegionOutput, v ViewSpec) (SQLStmtFacts, bool) {
 	if p == nil {
 		return SQLStmtFacts{}, false
 	}
@@ -1161,9 +1161,9 @@ type DelimTemplateFacts struct {
 	DelimCount       uint16
 }
 
-// EvalDelimTemplate checks balanced delimiter syntax in a single pass with zero
-// hardcoded domain or security literals.
-func (o RegionOutput) EvalDelimTemplate(v ViewSpec, p *DelimTemplatePlan) (DelimTemplateFacts, bool) {
+// EvalOn checks balanced delimiter syntax in a single pass with zero
+// hardcoded domain or security literals (cold <1% gated evaluator).
+func (p *DelimTemplatePlan) EvalOn(o RegionOutput, v ViewSpec) (DelimTemplateFacts, bool) {
 	if p == nil {
 		return DelimTemplateFacts{}, false
 	}
@@ -1428,8 +1428,8 @@ type LineDocFacts struct {
 	HasForbidden    bool
 }
 
-// EvalLineDoc classifies generic line-oriented document shapes in a single pass.
-func (o RegionOutput) EvalLineDoc(v ViewSpec, forbidden *LiteralMask) (LineDocFacts, bool) {
+// EvalLineDocOn classifies generic line-oriented document shapes in a single pass (cold <1% gated evaluator).
+func EvalLineDocOn(o RegionOutput, v ViewSpec, forbidden *LiteralMask) (LineDocFacts, bool) {
 	raw, mask, _, _, ok := o.resolveView(v)
 	if !ok || len(raw) < 4 || len(raw) > 32768 {
 		return LineDocFacts{}, false

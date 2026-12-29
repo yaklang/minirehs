@@ -120,7 +120,7 @@ func TestRegionChainFacts(t *testing.T) {
 	if _, _, _, ok := a.CategoryDelta(TrackRaw, TrackBase64); ok {
 		t.Fatal("unavailable categories")
 	}
-	if both, either, ok := o.CategoryOverlap(TrackRaw, TrackDecoded); !ok || both != 1 || either != 4 {
+	if both, either, ok := o.lane.categoryOverlap(TrackRaw, TrackDecoded); !ok || both != 1 || either != 4 {
 		t.Fatal("category overlap")
 	}
 	var dst [MaxCategories][MaxCategories]uint16

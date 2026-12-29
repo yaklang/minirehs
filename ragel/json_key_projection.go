@@ -362,9 +362,9 @@ func (f *LexemeField) OutputJSONKeys(plan *JSONKeyPlan, o RegionOutput, useNorma
 	return plan.Project(view, layout), true
 }
 
-// EvalJSONKeys projects JSON key facts from an active RegionOutput without exposing bytes.
-func (o RegionOutput) EvalJSONKeys(plan *JSONKeyPlan, useNormalized, layout bool) (JSONKeyFacts, bool) {
-	return (*LexemeField)(nil).OutputJSONKeys(plan, o, useNormalized, layout)
+// EvalOn projects JSON key facts from an active RegionOutput without exposing bytes (cold <1% gated evaluator).
+func (p *JSONKeyPlan) EvalOn(o RegionOutput, useNormalized, layout bool) (JSONKeyFacts, bool) {
+	return (*LexemeField)(nil).OutputJSONKeys(p, o, useNormalized, layout)
 }
 
 func (f *LexemeField) activateKeys(p *ActivationPlan, decoder *SymbolPlan, hits *[]ActivationHit) (uint32, bool) {

@@ -71,9 +71,9 @@ func TestPathNameSpecCallerInjectedSyntaxMask(t *testing.T) {
 			t.Fatal(err)
 		}
 		if err := rs.BeginOptionsOutputs(0, StreamOptions{CollectMorphology: true, SkipLegacyMaterialize: true}, RegionLimits{}, func(out RegionOutput) {
-			f, ok := out.EvalPathName(ViewSpec{Kind: ViewRaw, MaxBytes: 512}, spec)
+			f, ok := spec.EvalOn(out, ViewSpec{Kind: ViewRaw, MaxBytes: 512})
 			if !ok {
-				t.Fatalf("EvalPathName failed on %q", s)
+				t.Fatalf("PathNameSpec.EvalOn failed on %q", s)
 			}
 			got = f
 		}); err != nil {

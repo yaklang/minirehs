@@ -58,6 +58,12 @@ func (m RegionMeta) Window() (SyntaxWindow, bool) {
 	return m.SyntaxWindow, m.HasWindow
 }
 
+// Meta snapshots O(1) read-only identity, dimensions, track lengths, fast-path
+// classification, and decision-effect metadata in a single zero-allocation copy.
+func (o RegionOutput) Meta() RegionMeta {
+	return ReadRegionMeta(o)
+}
+
 // ReadRegionMeta snapshots O(1) metadata from o into a RegionMeta value copy.
 func ReadRegionMeta(o RegionOutput) RegionMeta {
 	fc, hasFC := o.FastScalar()
@@ -86,6 +92,7 @@ func ReadRegionMeta(o RegionOutput) RegionMeta {
 // demand via RegionOutput.Ensure.
 type EnsureRequest struct {
 	Spectrum  bool
+	Morpheme  bool
 	HasSubEOF bool
 	Track     TrackKind
 	SubEOF    SubMachineID
@@ -94,6 +101,10 @@ type EnsureRequest struct {
 // EnsureSpectrumReq requests deferred spectrum finalization (window entropy,
 // role transitions, token switches) with zero allocations.
 func EnsureSpectrumReq() EnsureRequest { return EnsureRequest{Spectrum: true} }
+
+// EnsureMorphemeReq requests deferred morpheme summary materialization when
+// StreamOptions.LazyMorpheme deferred it during scanning.
+func EnsureMorphemeReq() EnsureRequest { return EnsureRequest{Morpheme: true} }
 
 // EnsureSubEOFReq requests deferred EOF finalization for a single TrackState
 // sub-machine on track t.
@@ -111,9 +122,6 @@ func (o RegionOutput) Index() int { return o.index }
 
 // B3-BATCH3-MERGE: consolidates into RegionOutput.Meta() via ReadRegionMeta.
 func (o RegionOutput) Role() Role { return o.field.Role }
-
-// B3-BATCH3-MERGE: consolidates into RegionOutput.Meta() via ReadRegionMeta.
-func (o RegionOutput) FieldRole() FieldRole { return o.fieldRole }
 
 // B3-BATCH3-MERGE: consolidates into RegionOutput.Meta() via ReadRegionMeta.
 func (o RegionOutput) Width() int { return o.width }
@@ -197,15 +205,6 @@ func (o RegionOutput) Literals(t TrackKind) LiteralProjection {
 	return o.lane.ProjectLiterals(t, o.Length(t))
 }
 
-// ObservedMask returns the passive LiteralMask hit bitmap recorded during
-// the single-pass scan of track t without exposing Scratch or input bytes.
-func (o RegionOutput) ObservedMask(t TrackKind, m *LiteralMask) ([2]uint64, bool) {
-	if o.lane == nil || m == nil || o.width == 0 || o.lane.Stats.ZeroSignalCertified {
-		return [2]uint64{}, false
-	}
-	return o.lane.ObservedMask(t, m)
-}
-
 // Envelope uses the trim state accumulated by the scan. An unavailable
 // trim summary does not imply that the input consisted of whitespace.
 func (o RegionOutput) Envelope(t TrackKind) (TrackTrimStats, bool) {
@@ -233,19 +232,6 @@ func (o RegionOutput) Narrowing() NarrowingFacts {
 	return o.lane.Stats.Narrowing
 }
 
-// Deprecated: B3-MERGE-RETIRE: test-only (zero production callers; only ragel/narrow_enclosure_test.go).
-func (o RegionOutput) Morpheme() (MorphemeSummary, bool) {
-	if o.lane == nil || o.width == 0 || o.lane.Stats.ZeroSignalCertified {
-		return MorphemeSummary{}, false
-	}
-	if !o.lane.morphemeDirty {
-		if d := o.delivery; d != nil && d.activeLane == o.lane && d.program != nil && d.activeData != nil {
-			d.program.EnsureMorpheme(o.lane, d.activeData)
-		}
-	}
-	return o.lane.Morpheme, o.lane.morphemeDirty
-}
-
 // MorphemeIfReady returns the morpheme summary only if it was already
 // computed during scanning, without triggering lazy EnsureMorpheme.
 func (o RegionOutput) MorphemeIfReady() (MorphemeSummary, bool) {
@@ -256,8 +242,9 @@ func (o RegionOutput) MorphemeIfReady() (MorphemeSummary, bool) {
 }
 
 // Ensure materializes deferred single-pass finalizers requested by req
-// (StreamOptions.LazySpectrum and/or StreamOptions.LazyEOFSubMachines).
-// Each requested component is an O(1) no-op if already ready or not deferred.
+// (StreamOptions.LazySpectrum, StreamOptions.LazyMorpheme, and/or
+// StreamOptions.LazyEOFSubMachines). Each requested component is an O(1)
+// no-op if already ready or not deferred.
 func (o RegionOutput) Ensure(req EnsureRequest) {
 	if o.lane == nil || o.lane.Stats.ZeroSignalCertified {
 		return
@@ -270,6 +257,9 @@ func (o RegionOutput) Ensure(req EnsureRequest) {
 		if mask := o.lane.spectrumPending &^ specWantSketch; mask != 0 {
 			d.program.ensureSpectrumMask(o.lane, d.activeData, mask)
 		}
+	}
+	if req.Morpheme && o.width > 0 && !o.lane.morphemeDirty {
+		d.program.EnsureMorpheme(o.lane, d.activeData)
 	}
 	if req.HasSubEOF && req.SubEOF < MaxSubMachines {
 		var tr *trackRuntime
@@ -291,11 +281,6 @@ func (o RegionOutput) Ensure(req EnsureRequest) {
 			d.program.ensureSubEOF(o.lane, tr, req.Track, req.SubEOF, d.activeData)
 		}
 	}
-}
-
-// Deprecated: B3-MERGE-SHIM: use o.Ensure(EnsureSpectrumReq()).
-func (o RegionOutput) EnsureSpectrum() {
-	o.Ensure(EnsureSpectrumReq())
 }
 
 type RegionReceiver func(RegionOutput)

@@ -36,7 +36,7 @@ func (f *IdentifierField) JSONKeys(plan *ragel.JSONKeyPlan, view []byte, layout 
 // OutputJSONKeys resolves JSON key facts from f or directly from an active RegionOutput.
 func (f *IdentifierField) OutputJSONKeys(plan *ragel.JSONKeyPlan, out ragel.RegionOutput, useNormalized, layout bool) (ragel.JSONKeyFacts, bool) {
 	if f == nil {
-		return out.EvalJSONKeys(plan, useNormalized, layout)
+		return plan.EvalOn(out, useNormalized, layout)
 	}
 	return f.field.OutputJSONKeys(plan, out, useNormalized, layout)
 }

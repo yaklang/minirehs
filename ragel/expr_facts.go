@@ -14,9 +14,9 @@ type BracketExprFacts struct {
 	PunctDensityPct uint8
 }
 
-// EvalBracketExpr inspects `[...]` subscript expressions over the requested view
-// and classifies the folded identifier against words with zero heap allocations.
-func (o RegionOutput) EvalBracketExpr(v ViewSpec, words *ASCIIClassifier) (BracketExprFacts, bool) {
+// EvalBracketExprOn inspects `[...]` subscript expressions over the requested view
+// and classifies the folded identifier against words with zero heap allocations (cold <1% gated evaluator).
+func EvalBracketExprOn(o RegionOutput, v ViewSpec, words *ASCIIClassifier) (BracketExprFacts, bool) {
 	raw, _, _, _, ok := o.resolveView(v)
 	if !ok || len(raw) < 4 || len(raw) > 4096 {
 		return BracketExprFacts{}, false
@@ -197,8 +197,8 @@ type SplitTailFacts struct {
 	TailMaskBits      uint64
 }
 
-// EvalSplitTail inspects control-delimited tokens and identifier-padded tails.
-func (o RegionOutput) EvalSplitTail(v ViewSpec, spec *SplitTailSpec) (SplitTailFacts, bool) {
+// EvalOn inspects control-delimited tokens and identifier-padded tails (cold <1% gated evaluator).
+func (spec *SplitTailSpec) EvalOn(o RegionOutput, v ViewSpec) (SplitTailFacts, bool) {
 	if spec == nil {
 		return SplitTailFacts{}, false
 	}
@@ -337,8 +337,8 @@ type NumericRelationFacts struct {
 	BoolWordBits     uint64
 }
 
-// EvalNumericRelation scans a view for `<predecessor> <boolWord> <num> <op> <num>`.
-func (o RegionOutput) EvalNumericRelation(v ViewSpec, boolWords *ASCIIClassifier, fold *FoldPlan) (NumericRelationFacts, bool) {
+// EvalNumericRelationOn scans a view for `<predecessor> <boolWord> <num> <op> <num>` (cold <1% gated evaluator).
+func EvalNumericRelationOn(o RegionOutput, v ViewSpec, boolWords *ASCIIClassifier, fold *FoldPlan) (NumericRelationFacts, bool) {
 	if boolWords == nil {
 		return NumericRelationFacts{}, false
 	}
@@ -550,9 +550,9 @@ type ArrowBindingFacts struct {
 	BoundParamToSink bool
 }
 
-// EvalArrowBinding checks exact-case arrow parameter binding into a caller-specified
-// sink call (`sink(`) inside a view containing caller-specified outer calls.
-func (o RegionOutput) EvalArrowBinding(v ViewSpec, outerMask, sinkMask *LiteralMask, sinkCallPrefix []byte) (ArrowBindingFacts, bool) {
+// EvalArrowBindingOn checks exact-case arrow parameter binding into a caller-specified
+// sink call (`sink(`) inside a view containing caller-specified outer calls (cold <1% gated evaluator).
+func EvalArrowBindingOn(o RegionOutput, v ViewSpec, outerMask, sinkMask *LiteralMask, sinkCallPrefix []byte) (ArrowBindingFacts, bool) {
 	raw, _, _, _, ok := o.resolveView(v)
 	if !ok || len(raw) < 12 || len(raw) > 2048 {
 		return ArrowBindingFacts{}, false

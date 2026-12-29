@@ -102,9 +102,9 @@ type PathNameFacts struct {
 	SafeStemChars         bool
 }
 
-// EvalPathName inspects filename/path structural invariants over the requested view
-// using O(1) CharMask checks and one single-pass AC syntax mask.
-func (o RegionOutput) EvalPathName(v ViewSpec, spec *PathNameSpec) (PathNameFacts, bool) {
+// EvalOn inspects filename/path structural invariants over the requested view
+// using O(1) CharMask checks and one single-pass AC syntax mask (cold <1% gated evaluator).
+func (spec *PathNameSpec) EvalOn(o RegionOutput, v ViewSpec) (PathNameFacts, bool) {
 	if spec == nil {
 		return PathNameFacts{}, false
 	}
@@ -512,9 +512,9 @@ type ArchiveContainerFacts struct {
 	MaskBits          [4]uint64
 }
 
-// EvalArchiveContainer inspects binary POSIX ustar headers, binary ZIP LFH/CDH/EOCD
-// geometry, and caller-provided literal masks in one single pass.
-func (o RegionOutput) EvalArchiveContainer(v ViewSpec, spec *ArchiveContainerSpec) (ArchiveContainerFacts, bool) {
+// EvalOn inspects binary POSIX ustar headers, binary ZIP LFH/CDH/EOCD
+// geometry, and caller-provided literal masks in one single pass (cold <1% gated evaluator).
+func (spec *ArchiveContainerSpec) EvalOn(o RegionOutput, v ViewSpec) (ArchiveContainerFacts, bool) {
 	maxB := 8192
 	if spec != nil && spec.MaxBytes > 0 {
 		maxB = spec.MaxBytes

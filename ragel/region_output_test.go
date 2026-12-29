@@ -36,8 +36,8 @@ func TestRegionReadOnlyDelivery(t *testing.T) {
 					}
 					return
 				}
-				meta := ReadRegionMeta(o)
-				if meta.Role != Role(i+3) || meta.Width != 10 || meta.RawLen != 10 || meta.Index != i || o.Role() != Role(i+3) || o.Width() != 10 || o.Length(TrackRaw) != 10 {
+				meta := o.Meta()
+				if meta != ReadRegionMeta(o) || meta.Role != Role(i+3) || meta.Width != 10 || meta.RawLen != 10 || meta.Index != i || o.Role() != Role(i+3) || o.Width() != 10 || o.Length(TrackRaw) != 10 {
 					t.Fatalf("identity %s %d", mode, i)
 				}
 				trim, ok := o.Envelope(TrackRaw)
@@ -138,18 +138,21 @@ func TestZeroRegionOutput(t *testing.T) {
 	if _, ok := o.Range(TrackRaw, 0, 1); ok {
 		t.Fatal("zero range")
 	}
-	meta := ReadRegionMeta(o)
-	if meta.Width != 0 || meta.HasFastScalar || meta.HasWindow {
+	meta := o.Meta()
+	if meta != ReadRegionMeta(o) || meta.Width != 0 || meta.HasFastScalar || meta.HasWindow {
 		t.Fatalf("zero meta: %+v", meta)
 	}
 	// Ensure must be a safe zero-allocation no-op on zero RegionOutput.
 	o.Ensure(EnsureSubEOFReq(TrackRaw, 0))
 	o.Ensure(EnsureSpectrumReq())
+	o.Ensure(EnsureMorphemeReq())
 	if allocs := testing.AllocsPerRun(100, func() {
+		_ = o.Meta()
 		_ = ReadRegionMeta(o)
 		o.Ensure(EnsureSubEOFReq(TrackRaw, 0))
 		o.Ensure(EnsureSpectrumReq())
+		o.Ensure(EnsureMorphemeReq())
 	}); allocs != 0 {
-		t.Fatalf("ReadRegionMeta/Ensure allocated %g times per call", allocs)
+		t.Fatalf("Meta/ReadRegionMeta/Ensure allocated %g times per call", allocs)
 	}
 }

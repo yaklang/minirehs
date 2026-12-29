@@ -121,7 +121,8 @@ func (s *RegionScanner) SelectEdges(p *EdgePlan) error {
 	return nil
 }
 
-func (o RegionOutput) Edges(p *EdgePlan) (EdgeResult, bool) {
+// EvalCommittedOn evaluates a subscribed EdgePlan over an active RegionOutput (bounded <=32B).
+func (p *EdgePlan) EvalCommittedOn(o RegionOutput) (EdgeResult, bool) {
 	d := o.delivery
 	if d == nil || p == nil || o.lane == nil || d.activeLane != o.lane || d.edges.plan != p {
 		return EdgeResult{}, false

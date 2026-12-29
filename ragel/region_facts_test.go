@@ -37,8 +37,9 @@ func TestRegionDemandRouting(t *testing.T) {
 			if x, ok := o.Transforms(); !ok || !x.Decoded || x.PercentSigns != 1 || x.URLBytes != 3 {
 				t.Fatal("decoding status", x)
 			}
-			if both, either, ok := o.CategoryOverlap(TrackRaw, TrackDecoded); !ok || both > either {
-				t.Fatal("category overlap")
+			acts := o.Actions()
+			if both, lost, gained, ok := acts.CategoryDelta(TrackRaw, TrackDecoded); !ok || both > both+lost+gained {
+				t.Fatal("category delta")
 			}
 			if o.Index()%2 == 1 {
 				return RegionResolved

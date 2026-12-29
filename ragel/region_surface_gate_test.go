@@ -73,30 +73,63 @@ func TestRegionOutputSurfaceBudget(t *testing.T) {
 		"EvalEdges":          true, // region_edges.go (3 prod calls, <=32B edge scan)
 	}
 
+	// Retired RegionOutput methods that must never be resurrected on RegionOutput.
+	retiredROMethods := map[string]bool{
+		"EnsureSubEOF":          true,
+		"Morpheme":              true,
+		"CategoryOverlap":       true,
+		"Statistics":            true,
+		"FieldRole":             true,
+		"ObservedMask":          true,
+		"ShortLayout":           true,
+		"ClassifyFoldedScript":  true,
+		"EvalTextView":          true,
+		"EvalFormView":          true,
+		"EvalRecordView":        true,
+		"EvalKVSchema":          true,
+		"EvalQueryURLOrProse":   true,
+		"EvalLineEnclosure":     true,
+		"EvalJSONKeys":          true,
+		"EvalTagMarkupDoc":      true,
+		"EvalFilterExpr":        true,
+		"EvalSQLStmtTokens":     true,
+		"EvalDelimTemplate":     true,
+		"EvalLineDoc":           true,
+		"EvalBracketExpr":       true,
+		"EvalSplitTail":         true,
+		"EvalNumericRelation":   true,
+		"EvalArrowBinding":      true,
+		"EvalKVList":            true,
+		"EvalDeclBlock":         true,
+		"EvalPathName":          true,
+		"EvalArchiveContainer":  true,
+		"EvalPercent":           true,
+		"EvalRequestRecordView": true,
+		"EvalSpanRelation":      true,
+		"EnsureSpectrum":        true,
+		"Edges":                 true,
+	}
+
 	// Cold <1% gated evaluators flipped to inverted-receiver plan.EvalOn(o, ...)
-	// in region_views.go. Maps RegionOutput shim name -> canonical inverted key
-	// so distinct [RESCAN_BYTES] accounting counts each operation exactly once.
-	coldShimToCanonical := map[string]string{
-		"ClassifyFoldedScript": "ASCIIClassifier.ClassifyFoldedScriptOn",
-		"EvalTextView":         "TextPlan.EvalOn",
-		"EvalFormView":         "FormPlan.EvalOn",
-		"EvalRecordView":       "RecordPlan.EvalOn",
-		"EvalKVSchema":         "KVSchemaPlan.EvalOn",
-		"EvalQueryURLOrProse":  "QueryURLSchemaPlan.EvalOn",
-		"EvalLineEnclosure":    "LineEnclosurePlan.EvalOn",
-		"EvalSpanRelation":     "SpanRelationQuery.EvalOn",
+	// that still have a merge shim on RegionOutput for forbidden callers.
+	coldShimToCanonical := map[string]string{}
+
+	// Bounded <=8B/<=32B committed layout/edge readers (not full-field rescans).
+	boundedCommittedEvalOn := map[string]bool{
+		"ShortLayoutPlan.EvalOn":   true,
+		"EdgePlan.EvalCommittedOn": true,
 	}
 
 	// Strict downward-only ratchets:
-	//   - RegionOutput exported methods: 77 -> 76 (deleted TerminalView + EnsureSubEOF, added Ensure)
-	//   - Distinct [RESCAN_BYTES] ops:   36 -> 35 (deleted TerminalView; 10 HOT + 1 dead-transitive + 24 COLD)
+	//   - RegionOutput exported methods: 77 -> 76 -> 75 -> 47 (target <= 12)
+	//   - Distinct [RESCAN_BYTES] ops:   36 -> 35 -> 34 (10 HOT + 24 COLD)
 	//   - HOT [RESCAN_BYTES] ops:        10 (must stay visible on RegionOutput until promoted to single-pass)
 	const (
-		maxRegionOutputMethods   = 75 // strict ratchet: 77 -> 76 -> 75 (deleted ClassifyPresence; target <= 12)
+		maxRegionOutputMethods   = 44 // strict ratchet: 77 -> 76 -> 75 -> 47 -> 44 (target <= 12)
 		maxDistinctRescanMethods = 34 // strict ratchet: 36 -> 35 -> 34 (10 HOT + 24 COLD)
 		maxHotRescanMethods      = 10 // explicit hot rescan ceiling (no fake EvalOn hiding!)
-		maxRegionViewsROMethods  = 12 // was 14 in region_views.go (TerminalView + ClassifyPresence deleted)
-		maxRegionViewsColdShims  = 8  // 8 cold <1% shims waiting on unowned/forbidden s/ callers
+		maxRegionViewsROMethods  = 4  // was 14 -> 12 -> 5 -> 4 (4 HOT only, 0 shims!)
+		maxRegionViewsColdShims  = 0  // ALL B3/W2 merge shims physically deleted!
 	)
 
 	var (
@@ -120,15 +153,25 @@ func TestRegionOutputSurfaceBudget(t *testing.T) {
 					t.Errorf("%s:%d: retired symbol %s must never be resurrected",
 						pf.name, fset.Position(d.Pos()).Line, d.Name.Name)
 				}
-				if d.Recv == nil || !d.Name.IsExported() {
+				if !d.Name.IsExported() {
+					continue
+				}
+				if d.Recv == nil {
+					// Track package-level cold Eval*On(o RegionOutput, ...) evaluators
+					// so flipping a method to a package function NEVER hides rescans.
+					if strings.HasPrefix(d.Name.Name, "Eval") && strings.HasSuffix(d.Name.Name, "On") && takesRegionOutputParam(d.Type.Params) {
+						key := "ragel." + d.Name.Name
+						invertedEvalOns[key] = pf.name
+						distinctRescans[key] = pf.name
+					}
 					continue
 				}
 				recv := recvTypeName(d.Recv)
 				if recv == "RegionOutput" {
 					roTotal++
-					if d.Name.Name == "EnsureSubEOF" {
-						t.Errorf("%s:%d: RegionOutput.EnsureSubEOF was retired to RegionOutput.Ensure(EnsureSubEOFReq(...))",
-							pf.name, fset.Position(d.Pos()).Line)
+					if retiredROMethods[d.Name.Name] {
+						t.Errorf("%s:%d: retired RegionOutput.%s must never be resurrected",
+							pf.name, fset.Position(d.Pos()).Line, d.Name.Name)
 					}
 					if pf.name == "region_views.go" {
 						rvFileROMethods++
@@ -151,12 +194,14 @@ func TestRegionOutputSurfaceBudget(t *testing.T) {
 				if strings.HasSuffix(d.Name.Name, "EvalOn") || strings.HasSuffix(d.Name.Name, "On") {
 					if takesRegionOutputParam(d.Type.Params) {
 						key := recv + "." + d.Name.Name
-						invertedEvalOns[key] = pf.name
-						distinctRescans[key] = pf.name
 						// Enforce NO fake slimming of hot rescan types!
-						if recv == "LiteralMask" || recv == "ReferencePlan" || recv == "WireFormatPlan" || recv == "JSONStructureSpec" {
+						if recv == "LiteralMask" || recv == "ReferencePlan" || recv == "WireFormatPlan" || recv == "JSONStructureSpec" || recv == "ScalarViewSpec" {
 							t.Errorf("%s:%d: forbidden fake slimming of hot rescan %s.%s; promote to single-pass ObserveMasks/facts instead",
 								pf.name, fset.Position(d.Pos()).Line, recv, d.Name.Name)
+						}
+						if !boundedCommittedEvalOn[key] {
+							invertedEvalOns[key] = pf.name
+							distinctRescans[key] = pf.name
 						}
 					}
 				}
