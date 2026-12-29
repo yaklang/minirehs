@@ -204,11 +204,12 @@ type GrammarStream struct {
 	listeners *flowField
 	stats     GrammarStats
 
-	raw, derived grammarLane
-	escape       grammarEscape
-	json         jsonDecoder
-	active       bool
-	joined       bool
+	raw, derived   grammarLane
+	escape         grammarEscape
+	json           jsonDecoder
+	active         bool
+	joined         bool
+	terminalActive bool
 }
 
 type grammarEval struct {
@@ -248,6 +249,8 @@ func (s *GrammarStream) Begin(role Role, rawStart int) error {
 	s.truncated = false
 	s.joined = false
 	s.field = FieldFacts{Role: role, RawStart: rawStart, RawEnd: rawStart, Active: s.plan.start.forRole(role)}
+	sel := s.plan.selection
+	s.terminalActive = s.listeners == nil && s.plan.terminal != nil && (sel == nil || sel.role == role)
 	s.raw.begin(s)
 	s.escape = grammarEscape{}
 	s.json = jsonDecoder{}
@@ -292,7 +295,7 @@ func (s *GrammarStream) Begin(role Role, rawStart int) error {
 // begin only clears live state. No inactive history or group can be
 // accessed before it is overwritten in the current field.
 func (l *grammarLane) begin(s *GrammarStream) {
-	if t := s.plan.terminal; t != nil && s.listeners == nil {
+	if t := s.plan.terminal; s.terminalActive {
 		l.terminal.resetProjection(t)
 		l.aggregate.reset(t.rollup)
 	}
@@ -655,9 +658,13 @@ var identClass = func() (a [256]bool) {
 func grammarIdent(b byte) bool { return identClass[b] }
 
 func (l *grammarLane) consume(s *GrammarStream, v *ViewFacts, b byte, start, end int) {
-	if s.plan.terminal != nil && s.listeners == nil {
+	if s.terminalActive {
 		l.terminal.put(b)
-		if l.aggregate.plan != nil {
+		// A derived spelling may diverge first. Only the raw DFA can
+		// prove that neither fold has a consumer for any suffix.
+		if d := s.plan.selection; d != nil && l == &s.raw && !d.live[l.terminal.state] {
+			s.terminalActive = false
+		} else if l.aggregate.plan != nil {
 			l.aggregate.put(b)
 		}
 	}
@@ -899,7 +906,7 @@ func (l *grammarLane) finish(s *GrammarStream, v *ViewFacts, end int) {
 				fold = &f.decoded
 			}
 			v.Terminal, v.HasTerminal = fold.terminal(v.Bytes)
-		} else {
+		} else if d := s.plan.selection; s.terminalActive && (d == nil || s.raw.terminal.forms.output[s.raw.terminal.state]&d.forms != 0) {
 			v.Terminal, v.HasTerminal = l.terminal.snapshot(v.Bytes, &l.aggregate)
 		}
 	}

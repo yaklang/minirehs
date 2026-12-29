@@ -194,19 +194,20 @@ type grammarActivation struct {
 // GrammarPlan is immutable. Each distinct condition is evaluated at most
 // once per field and only one branch of a choice is visited.
 type GrammarPlan struct {
-	framing  bool
-	terminal *flowRoute
-	media    *MediaPlan
-	lex      grammarLexicon
-	islands  *islandProgram
-	surface  *surfaceTable
-	expr     *expressionPlan
-	limits   GrammarLimits
-	nodes    []grammarOp
-	rules    []grammarResult
-	triggers []grammarActivation
-	start    grammarStart
-	exports  uint64
+	framing   bool
+	terminal  *flowRoute
+	selection *terminalSelection
+	media     *MediaPlan
+	lex       grammarLexicon
+	islands   *islandProgram
+	surface   *surfaceTable
+	expr      *expressionPlan
+	limits    GrammarLimits
+	nodes     []grammarOp
+	rules     []grammarResult
+	triggers  []grammarActivation
+	start     grammarStart
+	exports   uint64
 }
 
 type grammarLexicon struct {
