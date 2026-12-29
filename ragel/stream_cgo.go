@@ -1964,9 +1964,6 @@ func (p *Program) finishArenaCleanC99(data []byte, opts *StreamOptions, sc *Scra
 		return false
 	}
 	st := &cgo.st
-	if uint64(st.active_dfa_mask) != sc.rawTrack.activeDFAMask || uint64(st.active_prod_mask) != sc.rawTrack.activeProdMask {
-		return false
-	}
 	n := lv.n
 	jwt := opts.EnableBase64Peek && (st.b64_jwt_matched != 0 ||
 		(st.b64_jwt_active != 0 && st.b64_jwt_end-st.b64_jwt_start >= 12))
@@ -1977,8 +1974,6 @@ func (p *Program) finishArenaCleanC99(data []byte, opts *StreamOptions, sc *Scra
 	if mode == 2 && (!opts.EnableInlineDecode || opts.CollectDecodedLayout ||
 		len(p.windows[TrackDecoded]) != 0 || sc.decTrack.trackRuntime == nil ||
 		(sc.decTrack.grammar != nil && sc.decTrack.grammar.opts.Languages != 0) ||
-		uint64(cgo.dec_st.active_dfa_mask) != sc.decTrack.trackRuntime.activeDFAMask ||
-		uint64(cgo.dec_st.active_prod_mask) != sc.decTrack.trackRuntime.activeProdMask ||
 		jwt || (hasUpper && b64Run)) {
 		return false
 	}
@@ -2090,7 +2085,9 @@ func (p *Program) finishArenaCleanC99(data []byte, opts *StreamOptions, sc *Scra
 		sc.b64State.bestInFence = st.b64_best_in_fence != 0
 		lv.batchStarted = true
 		p.prepareB64Stage(data, opts, sc, lv)
-		sc.rawTrackClean = false
+		if sc.Stats.B64Len > 0 {
+			sc.rawTrackClean = false
+		}
 	}
 	return true
 }
@@ -2099,6 +2096,8 @@ func (p *Program) finishArenaCleanC99(data []byte, opts *StreamOptions, sc *Scra
 func (p *Program) finishArenaTrackC99(sc *Scratch, tr *trackRuntime, st *C.ragel_c_scan_state, raw, trackBuf []byte) bool {
 	tr.c99EOFDone = true
 	unmarshalC99TrackResults(st, tr, c99AutoMasks{prod: tr.activeProdMask, dfa: tr.activeDFAMask})
+	tr.activeProdMask = uint64(st.active_prod_mask)
+	tr.activeDFAMask = uint64(st.active_dfa_mask)
 	if p.machines[0].onEOF != nil {
 		p.finalizeTrackEOF(sc, tr, tr.trackKind, raw, trackBuf)
 		return false
@@ -2173,7 +2172,7 @@ func (p *Program) prepareFusedDecC99(sc *Scratch, initCtx ContextFlag, opts *Str
 		cgo.can_fuse_dec = 1
 		return
 	}
-	tr.resetCleanTrack()
+	tr.resetCleanTrack(p)
 	if tr.ctx != initCtx || cgo.dec_ctx != C.uint16_t(initCtx) {
 		tr.ctx = initCtx
 		cgo.dec_ctx = C.uint16_t(initCtx)

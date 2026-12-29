@@ -2985,14 +2985,31 @@ const (
 	specWantB64Sketch uint8 = 1 << 2
 )
 
-func (tr *trackRuntime) resetCleanTrack() {
+func (tr *trackRuntime) resetCleanTrack(p *Program) {
 	tr.lazyEOFPending = 0
 	if tr.c99EOFDone {
 		tr.c99EOFDone = false
 		// The next native scan can yield to Go before consuming a byte.
 		clear(tr.prodStates)
-		if tr.activeDFAMask != 0 {
+		if (tr.dfaEnteredMask | tr.activeDFAMask) != 0 {
 			clear(tr.dfaStates[:])
+		}
+		if p != nil && len(p.prodDFAs) > 0 {
+			if len(p.prodDFAs) == 64 {
+				tr.activeProdMask = ^uint64(0)
+			} else {
+				tr.activeProdMask = (uint64(1) << len(p.prodDFAs)) - 1
+			}
+		} else {
+			tr.activeProdMask = 0
+		}
+		if p != nil && p.numParallelDFAs > 0 {
+			starts := p.trackStarts[tr.trackKind]
+			tr.activeDFAMask = p.standaloneAutoMask | starts
+			tr.dfaEnteredMask = p.dfaAutoStartMask | starts
+		} else {
+			tr.activeDFAMask = 0
+			tr.dfaEnteredMask = 0
 		}
 	}
 	if fw := tr.dirtyFlagWords; fw != 0 {
@@ -3055,7 +3072,7 @@ func (p *Program) prepareLane(data []byte, initCtx ContextFlag, opts *StreamOpti
 	tr.trackKind = TrackRaw
 	tr.skipSubMask = opts.SkipSubMachines | sc.roleSkipSubs
 	if fastClean {
-		tr.resetCleanTrack()
+		tr.resetCleanTrack(p)
 		tr.ctx = initCtx
 		if tr.subAccessMask != 0 || tr.subEnteredMask != k.autoSubs || tr.activeSubMask != k.liveSubs ||
 			tr.freshSubs != k.autoSubs {
