@@ -1629,7 +1629,7 @@ const (
 	SpanRelDelimitedExact
 	_ // linked ends use committed spans
 	SpanRelLinkCallEnd
-	SpanRelReportKeyTail
+	_ // aligned terminal projection
 	SpanRelOperandPlacement
 )
 
@@ -1639,7 +1639,6 @@ type SpanRelationQuery struct {
 	ChainA         ChainID
 	ChainB         ChainID
 	Offset         int
-	KeyLen         int
 	LeadByte       byte
 	SepByte        byte
 	OptTailByte    byte
@@ -1769,18 +1768,6 @@ func (q SpanRelationQuery) EvalOn(o RegionOutput, t TrackKind) SpanRelationResul
 			i++
 		}
 		return SpanRelationResult{Matched: i == len(view), End: i}
-
-	case SpanRelReportKeyTail:
-		if t != TrackDecoded || q.KeyLen < 1 || q.KeyLen > 5 || len(view) <= q.KeyLen+1 || len(raw) <= q.KeyLen+1 {
-			return SpanRelationResult{}
-		}
-		start := len(view) - q.KeyLen - 1
-		if view[start] != '=' {
-			return SpanRelationResult{}
-		}
-		a, z := sc.NormRawRange(start, start+1)
-		matched := a == len(raw)-q.KeyLen-1 && z == a+1 && bytes.Equal(view[start+1:], raw[z:])
-		return SpanRelationResult{Matched: matched}
 
 	case SpanRelOperandPlacement:
 		// Generic bounded neighbor-layout placement verification for a single
