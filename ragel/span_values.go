@@ -11,6 +11,12 @@ import (
 // value component without changing its parent span. Numeric labels, an
 // anchored classifier and Unicode classes advance on the same input.
 type SpanValues struct {
+	// PackedAddress subscribes to the value and shape in the same lexical
+	// transitions. NumberLabels selects suffix classes whose preceding
+	// numeric labels are collected with the declared separators.
+	PackedAddress bool
+	NumberLabels  uint64
+	LabelBreaks   [4]uint64
 	// SplitOnce denotes an alternative split whose later occurrences
 	// belong to the component. A repeated Split retains the last suffix.
 	SplitOnce, ASCII [4]uint64
@@ -27,6 +33,7 @@ type SpanValues struct {
 }
 
 type SpanComponent struct {
+	Address                  AddressValue
 	OutsideASCIIClass        bool
 	LeadingZeroPort, Percent bool
 	Width, Colons            int
@@ -44,6 +51,10 @@ type SpanValue struct {
 	Parts                 [3]SpanComponent
 	Status                GrammarStatus
 	Fragment              bool
+	// FollowedBySplit records an immediate separator after the terminal.
+	// No subsequent component inherits a pre-terminator address or label.
+	FollowedBySplit bool
+	afterTerminal   bool
 }
 type spanValues struct {
 	rows   [5]SpanValue
@@ -53,11 +64,14 @@ type spanValues struct {
 }
 
 type spanNumber struct {
-	num   IPv4NumberReader
-	shape AddressReader
-	form  uint16
-	point [4]byte
-	used  uint8
+	host   spanHost
+	packed bool
+	labels uint64
+	num    IPv4NumberReader
+	shape  AddressReader
+	form   uint16
+	point  [4]byte
+	used   uint8
 }
 
 func compileSpanValues(s *SpanValues, spec *LanguageSpec) (*SpanValues, error) {
@@ -111,6 +125,7 @@ func (r *languageCursor) spanSymbol(i int, z *languageFork, b byte, hits uint64)
 		if q.prefix.last.End == 0 {
 			v := &q.prefix.last
 			v.End = p.Prefix
+			v.afterTerminal = false
 			q.state.close(&v.Parts[v.Count-1])
 		}
 	}
@@ -152,15 +167,24 @@ func (q *spanValues) finish(v *SpanValue, end int) {
 		return
 	}
 	v.End = end
+	v.afterTerminal = false
 	q.state.close(&v.Parts[v.Count-1])
 }
 func (q *spanValues) put(p *SpanValues, v *SpanValue, b byte) {
-	if v.Fragment || v.Status&Overflow != 0 {
+	if v.Fragment {
+		if v.afterTerminal {
+			v.FollowedBySplit = p.Split[b>>6]&(uint64(1)<<(b&63)) != 0
+			v.afterTerminal = false
+		}
+		return
+	}
+	if v.Status&Overflow != 0 {
 		return
 	}
 	bit := uint64(1) << (b & 63)
 	if p.Terminate[b>>6]&bit != 0 {
 		v.Fragment = true
+		v.afterTerminal = true
 		return
 	}
 	f := &v.Parts[v.Count-1]
@@ -192,7 +216,13 @@ func (q *spanValues) put(p *SpanValues, v *SpanValue, b byte) {
 		f.Percent = true
 	}
 	f.Last = b
-	t.shape.put(b)
+	if p.PackedAddress {
+		t.packed = true
+		t.labels = p.NumberLabels
+		t.host.step(p, &t.shape, b, f.Width)
+	} else {
+		t.shape.put(b)
+	}
 	if b < 128 && p.ASCII[b>>6]&bit == 0 {
 		f.OutsideASCIIClass = true
 	}
@@ -248,6 +278,17 @@ func (q *spanValues) put(p *SpanValues, v *SpanValue, b byte) {
 func (t *spanNumber) close(f *SpanComponent) {
 	f.Number = t.num.Facts()
 	f.Shape = t.shape.Facts()
+	if t.packed {
+		f.Address = t.host.complete(t.shape)
+		if f.Address.Bracketed {
+			f.Shape = 0
+		}
+		if t.labels&f.Classes == 0 {
+			f.Address.HasLabels = false
+			f.Address.LabelEnd = 0
+			f.Address.LabelValue = 0
+		}
+	}
 	if t.used != 0 {
 		f.Status |= Partial
 	}

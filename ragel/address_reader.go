@@ -55,7 +55,9 @@ func (r *AddressReader) Feed(data []byte) {
 	}
 }
 
-func (r *AddressReader) put(b byte) {
+func (r *AddressReader) put(b byte) { r.putValue(b, nil) }
+
+func (r *AddressReader) putValue(b byte, v *groupValues) {
 	if r.n >= 254 {
 		return
 	}
@@ -85,7 +87,14 @@ func (r *AddressReader) put(b byte) {
 				return
 			}
 			r.compressed = true
+			if v != nil {
+				v.gap = r.groups
+			}
 		} else if r.digits != 0 {
+			if v != nil && r.groups < 8 {
+				v.words[r.groups] = v.word
+				v.word = 0
+			}
 			r.groups++
 		}
 		r.clearGroup()
@@ -93,6 +102,9 @@ func (r *AddressReader) put(b byte) {
 		if !r.octet() || r.dots == 3 {
 			r.ipBad = true
 			return
+		}
+		if v != nil {
+			v.dotted = v.dotted<<8 | uint32(r.value)
 		}
 		r.dots++
 		r.clearGroup()
@@ -106,6 +118,9 @@ func (r *AddressReader) put(b byte) {
 		}
 		if !r.notDecimal {
 			r.value = r.value*10 + uint16(b-'0')
+		}
+		if v != nil {
+			v.word = v.word<<4 | uint16(ASCIIHexValue(b))
 		}
 		r.digits++
 		r.nonzero = r.nonzero || b != '0'
