@@ -6,6 +6,9 @@ package ragel
 // SkipOther permits a different entry type to terminate the typed
 // prefix and waits for End without interpreting that suffix.
 type LengthSequence struct {
+	// ShareOpaqueEnd permits a nested sequence to supply the pending
+	// terminal of an opaque suffix. It does not repair a typed item.
+	ShareOpaqueEnd           bool
 	Begin, Item, Open, Close string
 	Digits                   int
 	End                      byte

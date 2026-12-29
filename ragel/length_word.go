@@ -115,7 +115,7 @@ func (w *lengthWordState) put(p *LengthWord, b byte, hit uint64, end int, out *C
 			if int(w.closed) == len(p.Close) {
 				out.add(w.begin-p.Width, end)
 				if p.Body != nil {
-					if out.BodyStatus&Partial != 0 {
+					if out.BodyStatus&Partial != 0 && !(p.Body.ShareOpaqueEnd && w.body.phase == sequenceOther) {
 						out.BodyStatus |= Truncated
 					}
 					out.BodyStatus |= Partial

@@ -140,7 +140,7 @@ func (r *binaryObserver) put(p *BinaryLexicon, b byte) {
 	}
 	if q := p.operands; q != nil && f.Prefix&q.prefix != 0 {
 		ended := f.Operands.End
-		r.ops.put(q, &f.Operands, b)
+		r.ops.put(q, &f.Operands, b, f.Terms)
 		if !ended && f.Operands.End {
 			f.Operands.BeforeEnd = f.Terms
 		}

@@ -7,10 +7,11 @@ import "errors"
 // instructions inside values. String IDs are terminal states of a compiled
 // trie. We retain at most two IDs on the stack, plus a fixed register file.
 type OperandSpec struct {
-	Prefix   uint64
-	Alphabet string
-	Pairs    [][2]string
-	Codes    []OperandCode
+	CaptureUnbound bool
+	Prefix         uint64
+	Alphabet       string
+	Pairs          [][2]string
+	Codes          []OperandCode
 }
 
 type OperandCode struct {
@@ -36,6 +37,10 @@ const (
 )
 
 type OperandFacts struct {
+	// BeforeUnbound captures only terms preceding an instruction
+	// whose two operands are absent. Later matches cannot qualify it.
+	BeforeUnbound                [2]uint64
+	Unbound                      bool
 	BeforeEnd                    [2]uint64
 	Matched, Other, Invoked, End bool
 	Status                       GrammarStatus
@@ -50,10 +55,11 @@ type operandNode struct {
 	first, second uint64
 }
 type operandPlan struct {
-	prefix  uint64
-	codes   [256]operandOp
-	allowed [256]bool
-	nodes   []operandNode
+	captureUnbound bool
+	prefix         uint64
+	codes          [256]operandOp
+	allowed        [256]bool
+	nodes          []operandNode
 }
 
 func compileOperands(s *OperandSpec, prefixes int) (*operandPlan, error) {
@@ -63,7 +69,7 @@ func compileOperands(s *OperandSpec, prefixes int) (*operandPlan, error) {
 	if s.Prefix == 0 || s.Prefix>>prefixes != 0 || len(s.Pairs) > 64 || s.Alphabet == "" {
 		return nil, errors.New("ragel: invalid operand plan")
 	}
-	p := &operandPlan{prefix: s.Prefix, nodes: make([]operandNode, 2)}
+	p := &operandPlan{captureUnbound: s.CaptureUnbound, prefix: s.Prefix, nodes: make([]operandNode, 2)}
 	for j := 0; j < len(s.Alphabet); j++ {
 		b := s.Alphabet[j]
 		if b >= 128 {
@@ -123,7 +129,7 @@ type operandScan struct {
 // Index 0 means no value. Index 1 also represents identifiers not in
 // the dictionary. Their spelling is never retained or reconstructed.
 func (s *operandScan) push(v uint16) { s.first, s.last = s.last, v }
-func (s *operandScan) put(p *operandPlan, f *OperandFacts, b byte) {
+func (s *operandScan) put(p *operandPlan, f *OperandFacts, b byte, terms [2]uint64) {
 	if f.End {
 		return
 	}
@@ -201,6 +207,9 @@ func (s *operandScan) put(p *operandPlan, f *OperandFacts, b byte) {
 			} else {
 				f.Other = true
 			}
+		} else if p.captureUnbound && !f.Matched && !f.Other {
+			f.Unbound = true
+			f.BeforeUnbound = terms
 		}
 		s.first, s.last = 0, 0
 	case OperandInvoke:

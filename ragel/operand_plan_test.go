@@ -40,3 +40,32 @@ func TestBoundedOperandPairs(t *testing.T) {
 		t.Fatal("accepted duplicate reduction")
 	}
 }
+
+func TestOperandUnboundPosition(t *testing.T) {
+	m, err := CompileLiteralMask([]LiteralBit{{Bit: 0, Text: "ab"}, {Bit: 3, Text: "cd"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := CompileBinaryLexicon(BinarySpec{Terms: m, Prefixes: [][]string{{"!"}}, Operands: &OperandSpec{
+		Prefix: 1, CaptureUnbound: true, Alphabet: "abcd",
+		Codes: []OperandCode{{Bytes: "p", Kind: OperandPair}, {Bytes: "r", Kind: OperandBlock, Width: 1}, {Bytes: ".", Kind: OperandStop}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		in      string
+		unbound bool
+		tags    uint64
+	}{
+		{"!abpcd", true, 1}, {"!cdpab", true, 8}, {"!pabcd", true, 0}, {"!r\x03abpcd", false, 0}, {"!ab.p", false, 0},
+	} {
+		var o binaryObserver
+		for j := range tc.in {
+			o.put(p, tc.in[j])
+		}
+		if v := o.facts.Operands; v.Unbound != tc.unbound || v.BeforeUnbound[0] != tc.tags {
+			t.Errorf("%q %+v", tc.in, v)
+		}
+	}
+}

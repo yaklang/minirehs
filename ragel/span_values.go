@@ -11,6 +11,14 @@ import (
 // value component without changing its parent span. Numeric labels, an
 // anchored classifier and Unicode classes advance on the same input.
 type SpanValues struct {
+	// PercentLayers decodes a bounded component after its delimiters
+	// have been assigned. Emitted separators have no structural role.
+	// Zero retains the literal spelling. PercentLimit caps input on
+	// components that actually contain an escape.
+	PercentLayers, PercentLimit int
+	// Padding is ignored at component edges. Inside the component
+	// it marks an invalid token and cannot join two distinct values.
+	Padding [4]uint64
 	// PackedAddress subscribes to the value and shape in the same lexical
 	// transitions. NumberLabels selects suffix classes whose preceding
 	// numeric labels are collected with the declared separators.
@@ -33,6 +41,9 @@ type SpanValues struct {
 }
 
 type SpanComponent struct {
+	// SourceWidth belongs to this spelling, Width to the local view.
+	SourceWidth              int
+	Layers                   uint8
 	Address                  AddressValue
 	OutsideASCIIClass        bool
 	LeadingZeroPort, Percent bool
@@ -64,19 +75,24 @@ type spanValues struct {
 }
 
 type spanNumber struct {
-	host   spanHost
-	packed bool
-	labels uint64
-	num    IPv4NumberReader
-	shape  AddressReader
-	form   uint16
-	point  [4]byte
-	used   uint8
+	escapes componentEscapes
+	padding bool
+	host    spanHost
+	packed  bool
+	labels  uint64
+	num     IPv4NumberReader
+	shape   AddressReader
+	form    uint16
+	point   [4]byte
+	used    uint8
 }
 
 func compileSpanValues(s *SpanValues, spec *LanguageSpec) (*SpanValues, error) {
 	if s == nil {
 		return nil, nil
+	}
+	if s.PercentLayers < 0 || s.PercentLayers > 48 || s.PercentLimit < 0 || s.PercentLimit > 1<<20 || (s.PercentLayers == 0) != (s.PercentLimit == 0) {
+		return nil, errors.New("ragel: invalid component escape budget")
 	}
 	if s.Prefix < 0 || s.Max <= 0 || s.Max > 5 || s.Classes == nil || len(s.Classes.next) < 2 || s.Views&1 == 0 || s.Views>>(len(spec.Views)+1) != 0 || len(s.RuneClasses) > 32 {
 		return nil, errors.New("ragel: invalid span value subscription")
@@ -208,13 +224,38 @@ func (q *spanValues) put(p *SpanValues, v *SpanValue, b byte) {
 		return
 	}
 	t := &q.state
+	f.SourceWidth++
+	if b == '%' {
+		f.Percent = true
+	}
+	if p.PercentLayers != 0 && f.Percent {
+		if f.Status&(Invalid|Overflow) != 0 {
+			return
+		}
+		if f.SourceWidth > p.PercentLimit {
+			f.Status |= Overflow
+			return
+		}
+		var emit bool
+		b, emit = t.escapes.put(b, f, p.PercentLayers)
+		if !emit {
+			return
+		}
+		bit = uint64(1) << (b & 63)
+	}
+	if p.Padding[b>>6]&bit != 0 {
+		t.padding = f.Width != 0
+		return
+	}
+	if t.padding {
+		f.Status |= Invalid
+		f.Classes = 0
+		return
+	}
 	if f.Width == 0 {
 		f.First = b
 	}
 	f.Width++
-	if b == '%' {
-		f.Percent = true
-	}
 	f.Last = b
 	if p.PackedAddress {
 		t.packed = true
@@ -276,6 +317,9 @@ func (q *spanValues) put(p *SpanValues, v *SpanValue, b byte) {
 	}
 }
 func (t *spanNumber) close(f *SpanComponent) {
+	if t.escapes.pending != 0 && f.Status&(Invalid|Overflow) == 0 {
+		f.Status |= Partial
+	}
 	f.Number = t.num.Facts()
 	f.Shape = t.shape.Facts()
 	if t.packed {

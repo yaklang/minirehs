@@ -112,3 +112,37 @@ func TestBoundedLengthSequence(t *testing.T) {
 		}
 	}
 }
+
+func TestLengthSequenceSharedTerminal(t *testing.T) {
+	for _, share := range []bool{false, true} {
+		body := LengthSequence{Begin: "{", Item: "k:", Open: "[", Close: "]", Digits: 2, End: '}', SkipOther: true, ShareOpaqueEnd: share}
+		spec := LengthWord{Body: &body, Trigger: 1 << 4, Width: 6, Digits: 1, Min: 1, Max: 2, Start: BuildByteSetMask("a"), Continue: BuildByteSetMask("a"), Open: "(", Close: ")"}
+		p, e := CompileLanguages(LanguageSpec{Terms: languageWords(t), Counted: &spec})
+		if e != nil {
+			t.Fatal(e)
+		}
+		var r languageCursor
+		for _, q := range []struct {
+			text   string
+			status GrammarStatus
+		}{
+			{"start:1(a)1{start:1(a)0{}", 0},
+			{"start:1(a)1{start:1(a)0{", Partial},
+			{"start:1(a)1{k:99[start:1(a)0{}", Truncated},
+		} {
+			r.reset(p)
+			for j := range q.text {
+				r.push(q.text[j])
+			}
+			r.finish()
+			f, ok := r.facts(0, len(q.text))
+			want := q.status
+			if !share {
+				want |= Truncated
+			}
+			if !ok || f.Counted.BodyStatus != want {
+				t.Errorf("%q share=%v got %d want %d", q.text, share, f.Counted.BodyStatus, want)
+			}
+		}
+	}
+}

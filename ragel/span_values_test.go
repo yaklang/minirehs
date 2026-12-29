@@ -129,3 +129,46 @@ func TestRadixSeriesSeparateSubscriptions(t *testing.T) {
 		}
 	}
 }
+
+func TestSpanComponentEscapesDoNotCreateBoundaries(t *testing.T) {
+	c, e := CompileASCIIClassifier([]string{"node", "a@b"}, 32)
+	if e != nil {
+		t.Fatal(e)
+	}
+	q := &SpanValues{Classes: c, Max: 2, Views: 1, Widths: [64]uint8{4: 6}, PercentLayers: 2, PercentLimit: 12, Padding: BuildByteSetMask(" "), Split: BuildByteSetMask("@")}
+	d := LanguageSpec{Terms: languageWords(t), Span: &LanguageSpan{After: 1 << 4, Values: q, Stops: BuildByteSetMask(" ")}}
+	p, e := CompileLanguages(d)
+	if e != nil {
+		t.Fatal(e)
+	}
+	q.PercentLayers = 49
+	if _, e = CompileLanguages(d); e == nil {
+		t.Fatal("accepted unbounded expansion")
+	}
+	var r languageCursor
+	st := flowActionReader{plan: &FlowActionPlan{languages: p}}
+	st.lang[0] = &r
+	a := FlowActions{state: &st}
+	for _, tc := range []struct {
+		part   string
+		bits   uint64
+		layers uint8
+		status GrammarStatus
+	}{
+		{"node", 1, 0, 0}, {"n%6fde", 1, 1, 0}, {"n%256fde", 1, 2, 0}, {"n%25%36%66de", 1, 2, 0},
+		{"a%40b", 2, 1, 0}, {"n%25256fde", 0, 2, Overflow}, {"%20node%20", 1, 1, 0}, {"n%20ode", 0, 1, Invalid}, {"node%20bad", 0, 1, Invalid}, {"n%6", 0, 1, Partial},
+		{"n%2x", 0, 1, Invalid}, {"n%6fdeeeeeeee", 0, 1, Overflow},
+	} {
+		text := "start:" + tc.part + "@node "
+		r.reset(p)
+		for i := range text {
+			r.push(text[i])
+		}
+		r.finish()
+		v, n, ok := a.SpanValue(0, 0, 0)
+		f := v.Parts[0]
+		if !ok || n != 1 || v.Count != 2 || f.SourceWidth != len(tc.part) || f.Classes != tc.bits || f.Layers != tc.layers || f.Status != tc.status || v.Parts[1].Classes != 1 || v.Parts[1].Percent {
+			t.Errorf("%q count=%d classes=%x width=%d layers=%d status=%d", tc.part, v.Count, f.Classes, f.SourceWidth, f.Layers, f.Status)
+		}
+	}
+}
