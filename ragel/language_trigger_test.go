@@ -50,3 +50,32 @@ func TestContinuationTriggerUnion(t *testing.T) {
 		t.Fatal("accepted too many independent continuations")
 	}
 }
+
+func TestContinuationOrderedAcceptances(t *testing.T) {
+	a, err := CompileASCIIClassifier([]string{"x", "x|y", "x|z"}, 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sub := AfterTerm{Trigger: 1, Form: a}
+	p, err := CompileLanguages(LanguageSpec{Terms: languageWords(t), After: []AfterTerm{sub, sub}, FirstAfter: 6})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var c languageCursor
+	for _, test := range []struct {
+		text                 string
+		all, first, repeated uint64
+	}{
+		{"abx", 7, 6, 0}, {"abyabxabx", 7, 2, 7}, {"abzaby", 6, 4, 0}, {"abzabz", 4, 4, 4}, {"ab", 0, 0, 0},
+	} {
+		c.reset(p)
+		for i := range test.text {
+			c.push(test.text[i])
+		}
+		c.finish()
+		f, ok := c.facts(0, len(test.text))
+		if !ok || f.After != test.all || f.FirstAfter != test.first || f.RepeatedAfter != test.repeated {
+			t.Errorf("%q: outputs %d first %d repeated %d", test.text, f.After, f.FirstAfter, f.RepeatedAfter)
+		}
+	}
+}

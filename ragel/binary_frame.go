@@ -29,9 +29,12 @@ type FrameNode struct {
 	Op              FrameOp
 	Next, Empty     uint8
 	Width, Min, Max int
-	Advance         bool
-	Choices         []FrameChoice
-	Whole           *ASCIIClassifier
+	// Bias is subtracted from a blob or count size before checking
+	// its bounds. A size below the bias fails without wrapping.
+	Bias    uint64
+	Advance bool
+	Choices []FrameChoice
+	Whole   *ASCIIClassifier
 }
 type FrameChoice struct {
 	Bytes string
@@ -58,6 +61,7 @@ func compileBinaryFrame(s *BinaryFrame, prefixes int) (*binaryFramePlan, error) 
 	p := &binaryFramePlan{prefix: s.Prefix, nodes: make([]compiledFrameNode, n+1)}
 	for k, x := range s.Nodes {
 		if int(x.Next) > n || int(x.Empty) > n || x.Min < 0 || x.Max < 0 || x.Max != 0 && x.Max < x.Min ||
+			x.Bias != 0 && x.Op != FrameBlob && x.Op != FrameCount ||
 			x.Op < FrameSelect || x.Op > FrameCount || x.Whole != nil && (x.Op != FrameBlob || len(x.Whole.next) < 2) ||
 			x.Op != FrameSelect && (x.Width <= 0 || x.Width > 65536 || x.Op != FrameSkip && x.Width > 8 || len(x.Choices) != 0) ||
 			x.Op == FrameCount && (x.Advance || x.Max == 0) {
@@ -92,6 +96,9 @@ func compileBinaryFrame(s *BinaryFrame, prefixes int) (*binaryFramePlan, error) 
 type FrameFacts struct {
 	Status  GrammarStatus
 	Started bool
+	// Size is the last validated operand size, even if only part of
+	// its body has arrived. End commits only after the complete frame.
+	Size    uint64
 	End     int
 	Classes uint64
 }
@@ -131,11 +138,18 @@ func (s *frameState) put(p *binaryFramePlan, f *FrameFacts, at int, b byte) {
 			if s.read < x.Width {
 				return
 			}
+			if s.size < x.Bias {
+				f.Status = Invalid
+				s.node = 0
+				return
+			}
+			s.size -= x.Bias
 			if s.size < uint64(x.Min) || x.Max != 0 && s.size > uint64(x.Max) {
 				f.Status = Invalid
 				s.node = 0
 				return
 			}
+			f.Size = s.size
 			if x.Op == FrameCount {
 				if s.remaining != 0 {
 					f.Status = Invalid

@@ -1,38 +1,42 @@
 package ragel
 
-import "errors"
+import (
+	"errors"
+	"math/bits"
+)
 
 // BinarySpec declares position classes and lexical events for arbitrary
 // binary records. Each entry in Prefixes is a sequence of byte sets.
 // An empty set at a position is a wildcard. The bit of a prefix commits
 // only at its final position. High bytes use HighAs for Forms only.
 type BinarySpec struct {
-	Layout   *BinaryFrame
-	Prefixes [][]string
-	Terms    *LiteralMask
-	Forms    *ASCIIClassifier
-	HighAs   byte
-	Operands *OperandSpec
+	Layout *BinaryFrame
+	// Alternatives start at disjoint prefixes. Only one frame state
+	// is ever active. Competing activations are rejected at compile time.
+	Alternatives []BinaryFrame
+	Prefixes     [][]string
+	Terms        *LiteralMask
+	Forms        *ASCIIClassifier
+	HighAs       byte
+	Operands     *OperandSpec
 }
 
 type BinaryLexicon struct {
-	layout   *binaryFramePlan
-	allow    [][256]uint64
-	end      []uint64
-	terms    *LiteralMask
-	forms    *ASCIIClassifier
-	highAs   byte
-	operands *operandPlan
+	layouts     [64]*binaryFramePlan
+	frameStarts uint64
+	allow       [][256]uint64
+	end         []uint64
+	terms       *LiteralMask
+	forms       *ASCIIClassifier
+	highAs      byte
+	operands    *operandPlan
 }
 
 func CompileBinaryLexicon(s BinarySpec) (*BinaryLexicon, error) {
 	if len(s.Prefixes) > 64 || s.HighAs >= 128 || s.Forms != nil && len(s.Forms.next) < 2 {
 		return nil, errors.New("ragel: invalid octet classifier")
 	}
-	layout, err := compileBinaryFrame(s.Layout, len(s.Prefixes))
-	if err != nil {
-		return nil, err
-	}
+
 	ops, err := compileOperands(s.Operands, len(s.Prefixes))
 	if err != nil {
 		return nil, err
@@ -44,7 +48,7 @@ func CompileBinaryLexicon(s BinarySpec) (*BinaryLexicon, error) {
 		}
 		n = max(n, len(v))
 	}
-	p := &BinaryLexicon{layout: layout, operands: ops, allow: make([][256]uint64, n), end: make([]uint64, n), terms: s.Terms, forms: s.Forms, highAs: s.HighAs}
+	p := &BinaryLexicon{operands: ops, allow: make([][256]uint64, n), end: make([]uint64, n), terms: s.Terms, forms: s.Forms, highAs: s.HighAs}
 	for i, v := range s.Prefixes {
 		bit := uint64(1) << i
 		p.end[len(v)-1] |= bit
@@ -60,7 +64,54 @@ func CompileBinaryLexicon(s BinarySpec) (*BinaryLexicon, error) {
 			}
 		}
 	}
+	if s.Layout != nil {
+		if err := p.addLayout(s.Layout, s.Prefixes); err != nil {
+			return nil, err
+		}
+	}
+	for i := range s.Alternatives {
+		if err := p.addLayout(&s.Alternatives[i], s.Prefixes); err != nil {
+			return nil, err
+		}
+	}
 	return p, nil
+}
+
+// Compare character classes in the shared prefix. Different terminal
+// offsets still conflict if the shorter activation can be a prefix
+// of the longer one. The runtime never has to speculate or restart.
+func (p *BinaryLexicon) possibleTogether(x, y int, prefixes [][]string) bool {
+	both := uint64(1)<<x | uint64(1)<<y
+	for i := 0; i < min(len(prefixes[x]), len(prefixes[y])); i++ {
+		common := false
+		for b := 0; b < 256; b++ {
+			if p.allow[i][b]&both == both {
+				common = true
+				break
+			}
+		}
+		if !common {
+			return false
+		}
+	}
+	return true
+}
+func (p *BinaryLexicon) addLayout(spec *BinaryFrame, prefixes [][]string) error {
+	q, err := compileBinaryFrame(spec, len(prefixes))
+	if err != nil {
+		return err
+	}
+	for m := q.prefix; m != 0; m &= m - 1 {
+		id := bits.TrailingZeros64(m)
+		for v := p.frameStarts; v != 0; v &= v - 1 {
+			if p.possibleTogether(id, bits.TrailingZeros64(v), prefixes) {
+				return errors.New("ragel: overlapping frame activations")
+			}
+		}
+		p.layouts[id] = q
+	}
+	p.frameStarts |= q.prefix
+	return nil
 }
 
 // BinaryFacts is a detached summary, not access to record contents.
@@ -73,6 +124,7 @@ type BinaryFacts struct {
 }
 type binaryObserver struct {
 	frame       frameState
+	layout      uint8
 	facts       BinaryFacts
 	ops         operandScan
 	alive       uint64
@@ -97,14 +149,15 @@ func (r *binaryObserver) put(p *BinaryLexicon, b byte) {
 		r.alive &= p.allow[i][b]
 		f.Prefix |= r.alive & p.end[i]
 	}
-	if q := p.layout; q != nil {
-		if f.Layout.Started {
-			r.frame.put(q, &f.Layout, i, b)
-		} else if f.Prefix&q.prefix != 0 {
-			f.Layout.Started = true
-			f.Layout.Status = Partial
-			r.frame.node = 1
+	if f.Layout.Started {
+		if r.frame.node != 0 {
+			r.frame.put(p.layouts[r.layout], &f.Layout, i, b)
 		}
+	} else if start := f.Prefix & p.frameStarts; start != 0 {
+		r.layout = uint8(bits.TrailingZeros64(start))
+		f.Layout.Started = true
+		f.Layout.Status = Partial
+		r.frame.node = 1
 	}
 	if p.terms != nil {
 		next, lo, hi := p.terms.Step(r.state, b)

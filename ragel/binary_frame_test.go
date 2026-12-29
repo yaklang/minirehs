@@ -93,3 +93,45 @@ func TestOctetSeriesSpellingBoundaries(t *testing.T) {
 		}
 	}
 }
+
+func TestBinaryFrameAlternativesAndBias(t *testing.T) {
+	sizes := []FrameNode{{Op: FrameBlob, Width: 1, Bias: 5, Min: 1, Max: 6}}
+	spec := BinarySpec{
+		Prefixes:     [][]string{{"xy"}, {"q", "y"}},
+		Layout:       &BinaryFrame{Prefix: 1, Nodes: []FrameNode{{Op: FrameSkip, Width: 2}}},
+		Alternatives: []BinaryFrame{{Prefix: 2, Nodes: sizes}},
+	}
+	p, err := CompileBinaryLexicon(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sizes[0].Bias = 0
+	for _, tt := range []struct {
+		value  string
+		status GrammarStatus
+		end    int
+		size   uint64
+	}{
+		{"x01", 0, 3, 0}, {"y0", Partial, 0, 0}, {"qx", 0, 0, 0},
+		{"qy\x07ab.", 0, 5, 2}, {"qy\x07a", Partial, 0, 2}, {"qy\x05", Invalid, 0, 0},
+		{"qy\x04", Invalid, 0, 0}, {"qy\x0c", Invalid, 0, 0},
+	} {
+		var b binaryObserver
+		for j := range tt.value {
+			b.put(p, tt.value[j])
+		}
+		f := b.facts.Layout
+		if f.Status != tt.status || f.End != tt.end || f.Size != tt.size || f.Started != (tt.value != "qx") {
+			t.Fatalf("%q: %+v", tt.value, f)
+		}
+	}
+	for _, v := range [][]string{{"x"}, {"y", " "}, {"", "b"}} {
+		spec.Prefixes[1] = v
+		if _, err := CompileBinaryLexicon(spec); err == nil {
+			t.Errorf("accepted competing activations %q", v)
+		}
+	}
+	if _, err := compileBinaryFrame(&BinaryFrame{Prefix: 1, Nodes: []FrameNode{{Op: FrameSkip, Bias: 1, Width: 1}}}, 1); err == nil {
+		t.Fatal("accepted skip bias")
+	}
+}

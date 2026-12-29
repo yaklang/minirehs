@@ -14,21 +14,24 @@ type LanguageSpec struct {
 	WordStart uint64
 	// AtStart anchors selected forms to the beginning of each spelling.
 	// It is disjoint from WordStart, which also permits interior words.
-	AtStart   uint64
-	Counted   *LengthWord
-	Orders    []FormOrder
-	Octets    *OctetSeries
-	After     []AfterTerm
-	Records   *RadixRecords
-	Scope     *LanguageScope
-	Terms     *LiteralMask
-	Radix     *RadixSeries
-	Span      *LanguageSpan
-	Prefix    *LanguageHead
-	Forms     []string
-	MaxStates int
-	Views     []LanguageView
-	Head      [2][256]uint64
+	AtStart uint64
+	Counted *LengthWord
+	Orders  []FormOrder
+	Octets  *OctetSeries
+	After   []AfterTerm
+	// FirstAfter selects outputs for which the first accepting position
+	// matters. Co-terminal acceptances are committed as one set.
+	FirstAfter uint64
+	Records    *RadixRecords
+	Scope      *LanguageScope
+	Terms      *LiteralMask
+	Radix      *RadixSeries
+	Span       *LanguageSpan
+	Prefix     *LanguageHead
+	Forms      []string
+	MaxStates  int
+	Views      []LanguageView
+	Head       [2][256]uint64
 }
 type LanguageView struct {
 	Omit                [4]uint64
@@ -49,24 +52,25 @@ type FormOrder struct {
 	FirstThrough int
 }
 type LanguagePlan struct {
-	counted   *LengthWord
-	orders    []FormOrder
-	openers   uint64
-	ends      uint64
-	octets    *octetSeriesPlan
-	after     []AfterTerm
-	triggers  uint64
-	openAfter [64]uint16
-	records   *radixRecordPlan
-	scope     *LanguageScope
-	terms     *LiteralMask
-	radix     *radixSeriesPlan
-	span      LanguageSpan
-	prefix    *LanguageHead
-	forms     []*asciiSubset
-	anchor    *ASCIIClassifier
-	nodes     []languageNode
-	heads     [2][256]uint64
+	counted    *LengthWord
+	orders     []FormOrder
+	openers    uint64
+	ends       uint64
+	octets     *octetSeriesPlan
+	after      []AfterTerm
+	triggers   uint64
+	firstAfter uint64
+	openAfter  [64]uint16
+	records    *radixRecordPlan
+	scope      *LanguageScope
+	terms      *LiteralMask
+	radix      *radixSeriesPlan
+	span       LanguageSpan
+	prefix     *LanguageHead
+	forms      []*asciiSubset
+	anchor     *ASCIIClassifier
+	nodes      []languageNode
+	heads      [2][256]uint64
 }
 type languageNode struct {
 	LanguageView
@@ -81,7 +85,7 @@ func CompileLanguages(s LanguageSpec) (*LanguagePlan, error) {
 	if len(s.Views) > 15 || s.Terms == nil && len(s.Forms) == 0 {
 		return nil, errors.New("ragel: invalid language subscriptions")
 	}
-	p := &LanguagePlan{terms: s.Terms, nodes: make([]languageNode, len(s.Views)+1), heads: s.Head}
+	p := &LanguagePlan{firstAfter: s.FirstAfter, terms: s.Terms, nodes: make([]languageNode, len(s.Views)+1), heads: s.Head}
 	octets, err := compileOctetSeries(s.Octets, s.Views)
 	if err != nil {
 		return nil, err
@@ -289,19 +293,22 @@ type LanguageFacts struct {
 	// FinalForms includes only forms ending at the final input octet.
 	FinalForms uint64
 	// Repeated contains terms seen at two or more distinct end positions.
-	Repeated           uint64
-	Counted            CountedFacts
-	HexRun             bool
-	After              uint64
-	Embedded           RadixCaptureFacts
-	Scoped             [2]uint64
-	Radix              RadixSeriesFacts
-	Span               LanguageSpanFacts
-	Mask               [4]uint64
-	Terms              [2]uint64
-	Prefix             uint64
-	Head, Forms        uint64
-	Bytes, SourceBytes int
+	Repeated uint64
+	Counted  CountedFacts
+	HexRun   bool
+	After    uint64
+	// FirstAfter is the first selected output set. RepeatedAfter marks
+	// continuations that succeeded at more than one distinct position.
+	FirstAfter, RepeatedAfter uint64
+	Embedded                  RadixCaptureFacts
+	Scoped                    [2]uint64
+	Radix                     RadixSeriesFacts
+	Span                      LanguageSpanFacts
+	Mask                      [4]uint64
+	Terms                     [2]uint64
+	Prefix                    uint64
+	Head, Forms               uint64
+	Bytes, SourceBytes        int
 }
 
 func (f LanguageFacts) Escaped(code byte) bool {
@@ -759,6 +766,7 @@ func (z *languageState) observeAfter(p *LanguagePlan, hit uint64, b byte) {
 	// Dispatch the union of currently live and newly triggered nodes.
 	// Expressions sharing a trigger retain declaration order and receive
 	// each symbol once, including a hit on the last active transition.
+	var out uint64
 	lanes := z.activeAfter
 	for m := hit & p.triggers; m != 0; m &= m - 1 {
 		lanes |= p.openAfter[bits.TrailingZeros64(m)]
@@ -787,13 +795,13 @@ func (z *languageState) observeAfter(p *LanguagePlan, hit uint64, b byte) {
 				z.activeAfter &^= bit
 			} else {
 				if x.Form.output[next] != 0 {
-					f.After |= x.OnMatch
+					out |= x.OnMatch
 				}
 				if hit&x.RequireAny != 0 {
 					z.qualifiedAfter |= bit
 				}
 				if x.RequireAny == 0 || z.qualifiedAfter&bit != 0 {
-					f.After |= x.Form.output[next] << x.Offset
+					out |= x.Form.output[next] << x.Offset
 				}
 			}
 		}
@@ -803,6 +811,13 @@ func (z *languageState) observeAfter(p *LanguagePlan, hit uint64, b byte) {
 			z.activeAfter |= bit
 			z.nextAfter[j] = 1
 		}
+	}
+	if out != 0 {
+		if f.FirstAfter == 0 {
+			f.FirstAfter = out & p.firstAfter
+		}
+		f.RepeatedAfter |= f.After & out
+		f.After |= out
 	}
 }
 
