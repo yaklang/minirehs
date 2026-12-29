@@ -3,6 +3,8 @@ package ragel
 import (
 	"errors"
 	"math/bits"
+	"sort"
+	"unicode"
 	"unicode/utf16"
 	"unicode/utf8"
 )
@@ -313,4 +315,38 @@ func symbolEscape(b []byte) (rune, int) {
 		}
 	}
 	return 0, 0
+}
+
+// CompileScriptMap extends the supplied non-ASCII intervals with the
+// non-ASCII members of one Unicode script from the toolchain. ASCII still
+// passes through. Overlapping declarations are rejected, never reordered
+// into an implicit priority.
+func CompileScriptMap(other, invalid SymbolValue, ranges []SymbolRange, script string, symbol SymbolValue) (*SymbolMap, error) {
+	table := unicode.Scripts[script]
+	if table == nil {
+		return nil, errors.New("ragel: unknown Unicode script")
+	}
+	all := append([]SymbolRange(nil), ranges...)
+	value := string([]byte{symbol.Byte})
+	add := func(lo, hi, stride rune) {
+		for lo < 128 && lo <= hi {
+			lo += stride
+		}
+		for lo <= hi {
+			end := lo
+			if stride == 1 {
+				end = hi
+			}
+			all = append(all, SymbolRange{First: lo, Last: end, Class: symbol.Class, Tags: symbol.Tags, Bytes: value})
+			lo = end + stride
+		}
+	}
+	for _, t := range table.R16 {
+		add(rune(t.Lo), rune(t.Hi), rune(t.Stride))
+	}
+	for _, t := range table.R32 {
+		add(rune(t.Lo), rune(t.Hi), rune(t.Stride))
+	}
+	sort.Slice(all, func(i, j int) bool { return all[i].First < all[j].First })
+	return CompileSymbolMap(other, invalid, all)
 }

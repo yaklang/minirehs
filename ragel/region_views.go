@@ -470,64 +470,6 @@ type TextViewFacts struct {
 	Mask       [4]uint64
 }
 
-// ClassifyFoldedScriptOn folds Unicode Han script runs to 'H' and fullwidth
-// CJK punctuation to ASCII into the reusable view scratch buffer, then matches
-// c with zero heap allocations (cold <1% gated evaluator).
-func (c *ASCIIClassifier) ClassifyFoldedScriptOn(o RegionOutput, v ViewSpec, maxBytes int) (uint64, bool) {
-	if c == nil {
-		return 0, false
-	}
-	data, _, _, _, ok := o.resolveView(v)
-	if !ok || len(data) == 0 || (maxBytes > 0 && len(data) > maxBytes) {
-		return 0, false
-	}
-	d := o.delivery
-	if d == nil {
-		return 0, false
-	}
-	if d.views == nil {
-		d.views = new(regionViewCache)
-	}
-	buf := d.views.foldBuf[:]
-	n := 0
-	for rest := data; len(rest) > 0; {
-		if rest[0] < utf8.RuneSelf {
-			if n >= len(buf) {
-				return 0, false
-			}
-			buf[n] = rest[0]
-			n++
-			rest = rest[1:]
-			continue
-		}
-		r, sz := utf8.DecodeRune(rest)
-		rest = rest[sz:]
-		switch {
-		case unicode.Is(unicode.Han, r):
-			if n >= len(buf) {
-				return 0, false
-			}
-			buf[n] = 'H'
-			n++
-		case r == '：':
-			if n >= len(buf) {
-				return 0, false
-			}
-			buf[n] = ':'
-			n++
-		case r == '。' || r == '！' || r == '？':
-			if n >= len(buf) {
-				return 0, false
-			}
-			buf[n] = '.'
-			n++
-		default:
-			return 0, false
-		}
-	}
-	return c.Classify(buf[:n]), true
-}
-
 // EvalOn evaluates a compiled TextPlan (optionally with WordPlan prefix
 // admission) over the selected view without exposing input bytes (cold <1% gated evaluator).
 func (p *TextPlan) EvalOn(o RegionOutput, v ViewSpec, words *WordPlan, prefixForms *ASCIIClassifier, accept func(WordFacts) bool) (TextViewFacts, bool) {

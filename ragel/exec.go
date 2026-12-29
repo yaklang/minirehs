@@ -17,6 +17,7 @@ type scratchFixed struct {
 type Scratch struct {
 	references               *trackReferences
 	variantStorage, variants *variantViews
+	mappedStorage, mapped    *mappedPair
 	envelopes                *envelopeViews
 	escaped                  jsonMaskState
 	percentTerms             percentMaskState
@@ -163,6 +164,9 @@ func (p *Program) newScratch(regionLane bool) (*Scratch, error) {
 				}
 			}
 		}
+	}
+	if regionLane && p.viewTerms.mapped != nil {
+		sc.mappedStorage = new(mappedPair)
 	}
 	if regionLane && p.viewTerms.variants != nil {
 		sc.variantStorage = new(variantViews)

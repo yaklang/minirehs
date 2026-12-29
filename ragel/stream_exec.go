@@ -3105,6 +3105,13 @@ func (tr *trackRuntime) resetCleanTrack(p *Program) {
 func (p *Program) prepareLane(data []byte, initCtx ContextFlag, opts *StreamOptions, sc *Scratch, lv *scanLoopVars, forceC99 bool, mode regionMode, k *regionKernel) {
 	n := len(data)
 	sc.resetStats(n, opts)
+	if sc.mappedStorage != nil {
+		sc.mapped = nil
+		if m := p.viewTerms.mapped; n > 0 && n <= 3*m.limit {
+			sc.mapped = sc.mappedStorage
+			*sc.mapped = mappedPair{raw: mappedRun{plan: m, state: 1}}
+		}
+	}
 	if store := sc.variantStorage; store != nil {
 		sc.variants = store
 		if limit := p.viewTerms.variants.spec.SourceLimit[sc.fieldRole]; limit != 0 && n > limit {
@@ -3409,11 +3416,11 @@ func (p *Program) advanceRaw(data []byte, startI, n int, initCtx ContextFlag, op
 		if sc.references != nil && !sc.references.raw.closed {
 			ref = &sc.references.raw
 		}
-		plain := sc.envelopes == nil && sc.variants == nil && ref == nil && !sc.escaped.active && !sc.percentTerms.active && lv.bound == nil && n == len(data) && z == nil && batchSketch && p.plain != nil && opts.EnableInlineDecode == opts.EnableBase64Peek &&
+		plain := sc.mapped == nil && sc.envelopes == nil && sc.variants == nil && ref == nil && !sc.escaped.active && !sc.percentTerms.active && lv.bound == nil && n == len(data) && z == nil && batchSketch && p.plain != nil && opts.EnableInlineDecode == opts.EnableBase64Peek &&
 			collectMorph && sc.rawTrack.lexer.limit == 0 &&
 			sc.rawTrack.layout.limit == 0 && sc.content.enabled == 0
 		for i := startI; i < n; i++ {
-			if useC99 && sc.envelopes == nil && sc.variants == nil && ref == nil && !sc.escaped.active && !sc.percentTerms.active && i >= c99SkipUntil && n-i >= c99MinChunk &&
+			if useC99 && sc.mapped == nil && sc.envelopes == nil && sc.variants == nil && ref == nil && !sc.escaped.active && !sc.percentTerms.active && i >= c99SkipUntil && n-i >= c99MinChunk &&
 				sc.rawTrack.curMachine == MachineMain && len(sc.rawTrack.runners) <= c99RunnerCapacity &&
 				(sc.rawTrack.activeDFAMask&^p.cPureDFAMask) == 0 && sc.rawTrack.activeSubMask == 0 {
 				newI := p.runC99RawFast(data, i, opts, sc, lv)
@@ -3513,6 +3520,10 @@ func (p *Program) advanceRaw(data []byte, startI, n int, initCtx ContextFlag, op
 			if pctFork && (b == '%' || b == '+' && pct.options.PlusAsSpace || sc.percentTerms.active) {
 				if !sc.percentTerms.active {
 					sc.percentTerms.begin(sc, data, i, lv.utf8State)
+					if x := sc.mapped; x != nil && i < p.viewTerms.mapped.limit {
+						x.percent = x.raw
+						sc.percentTerms.mapped = &x.percent
+					}
 					if z := sc.followers; z != nil && z.plan != nil {
 						sc.percentTerms.policy, sc.percentTerms.follow = z.plan, &z.strict
 					}
@@ -3591,6 +3602,9 @@ func (p *Program) advanceRaw(data []byte, startI, n int, initCtx ContextFlag, op
 						lv.asciiStart = i + 1
 					}
 					lv.utf8State = stepUTF8State(lv.utf8State, b)
+				}
+				if x := sc.mapped; x != nil && i < p.viewTerms.mapped.limit {
+					x.raw.push(b, lv.utf8State)
 				}
 				mb := morphByteLUT[b]
 				if mb <= 2 {
@@ -5039,7 +5053,7 @@ func (p *Program) scanStreamArenaWS(inputs [][]byte, initCtx ContextFlag, opts S
 		ws.bFastOnly[bCount] = false
 		ws.bMode[bCount] = m
 		p.prepareLane(data, initCtx, &opts, sc, &ws.bLV[bCount], true, m, &k)
-		if sc.envelopes != nil || sc.variants != nil || sc.references != nil && !sc.references.raw.closed {
+		if sc.mapped != nil || sc.envelopes != nil || sc.variants != nil || sc.references != nil && !sc.references.raw.closed {
 			ws.bLV[bCount].resetRaw()
 			p.finishAndTailScanStream(data, 0, initCtx, &opts, sc, &ws.bLV[bCount])
 			continue
