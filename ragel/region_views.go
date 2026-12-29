@@ -269,6 +269,16 @@ func (o RegionOutput) resolveView(spec ViewSpec) (data []byte, mask [4]uint64, t
 		if b, borrowed := spec.Percent.Borrow(sc); borrowed {
 			return b, sc.Stats.NormByteMask, 0, true, true
 		}
+		if rm := sc.Stats.RawByteMask; rm != [4]uint64{} && !sc.Stats.FastScalarCertified {
+			po := &spec.Percent.options
+			if rm[0]&(1<<'%') == 0 && (!po.PlusAsSpace || rm[0]&(1<<'+') == 0) &&
+				(rm[0]&po.Reject[0]|rm[1]&po.Reject[1]|rm[2]&po.Reject[2]|rm[3]&po.Reject[3]) == 0 &&
+				(!po.RequireUTF8 || rm[2]|rm[3] == 0 || sc.Stats.ValidUTF8) {
+				const upper uint64 = (1<<26 - 1) << ('A' - 64)
+				rm[1] = rm[1]&^upper | (rm[1]&upper)<<32
+				return d.activeData, rm, 0, false, true
+			}
+		}
 		if d.views == nil {
 			d.views = new(regionViewCache)
 		}
@@ -1014,14 +1024,23 @@ func classifyIPAuthorityBytes(auth []byte) IPAuthorityFacts {
 			host = auth[:colon]
 		}
 	}
-	if len(host) > 4 && host[len(host)-1] == '.' && host[len(host)-2] != '.' && host[0] >= '0' && host[0] <= '9' {
+	if len(host) == 0 {
+		return out
+	}
+	c0 := host[0]
+	if (c0 < '0' || c0 > '9') && (c0|0x20) != 'l' {
+		return out
+	}
+	if len(host) > 4 && host[len(host)-1] == '.' && host[len(host)-2] != '.' && c0 >= '0' && c0 <= '9' {
 		host = host[:len(host)-1]
 	}
-	if eqFoldASCIIBytes(host, "localhost") || eqFoldASCIIBytes(host, "localhost.") ||
-		eqFoldASCIIBytes(host, "localhost.localdomain") || eqFoldASCIIBytes(host, "localhost.localdomain.") {
-		out.Valid = true
-		out.Scope = IPScopeLoopback
-		out.LiteralLoopback = true
+	if (c0|0x20) == 'l' {
+		if eqFoldASCIIBytes(host, "localhost") || eqFoldASCIIBytes(host, "localhost.") ||
+			eqFoldASCIIBytes(host, "localhost.localdomain") || eqFoldASCIIBytes(host, "localhost.localdomain.") {
+			out.Valid = true
+			out.Scope = IPScopeLoopback
+			out.LiteralLoopback = true
+		}
 		return out
 	}
 	if addr, obf, ok := parseObfuscatedIPv4(host); ok {
@@ -1129,6 +1148,7 @@ type ReferenceViewFacts struct {
 // of options can reuse the grammar result but needs its own projections.
 type referenceViewMemo struct {
 	plan     *ReferencePlan
+	percent  *PercentPlan
 	options  ReferenceViewOptions
 	complete bool
 	facts    ReferenceViewFacts
@@ -1152,7 +1172,34 @@ func (o RegionOutput) EvalReferenceView(v ViewSpec, ref *ReferencePlan, opts Ref
 	if ref == nil {
 		return ReferenceViewFacts{}, false
 	}
-	data, mask, _, _, ok := o.resolveView(v)
+	if d := o.delivery; d != nil && o.lane != nil && d.activeLane == o.lane && !o.lane.Stats.ZeroSignalCertified {
+		sc := o.lane
+		switch v.Kind {
+		case ViewRaw:
+			if len(d.activeData) > 0 && len(d.activeData) == sc.Stats.BytesTotal && (v.MaxBytes == 0 || len(d.activeData) <= v.MaxBytes) {
+				memo := &d.references[ViewRaw]
+				if memo.plan == ref && memo.complete && memo.options == opts {
+					return memo.facts, true
+				}
+			}
+		case ViewDecoded:
+			if sc.Stats.HasDecoded && sc.Stats.NormLen > 0 && (v.MaxBytes == 0 || sc.Stats.NormLen <= v.MaxBytes) {
+				memo := &d.references[ViewDecoded]
+				if memo.plan == ref && memo.complete && memo.options == opts {
+					return memo.facts, true
+				}
+			}
+		case ViewPercent:
+			if v.Percent != nil && len(d.activeData) > 0 && len(d.activeData) == sc.Stats.BytesTotal &&
+				len(d.activeData) <= viewScratchCap && (v.MaxBytes == 0 || len(d.activeData) <= v.MaxBytes) {
+				memo := &d.references[2]
+				if memo.percent == v.Percent && memo.plan == ref && memo.complete && memo.options == opts {
+					return memo.facts, true
+				}
+			}
+		}
+	}
+	data, mask, _, changed, ok := o.resolveView(v)
 	if !ok || len(data) == 0 {
 		return ReferenceViewFacts{}, false
 	}
@@ -1162,13 +1209,35 @@ func (o RegionOutput) EvalReferenceView(v ViewSpec, ref *ReferencePlan, opts Ref
 		if memo.plan == ref && memo.complete && memo.options == opts {
 			return memo.facts, true
 		}
+	} else if v.Kind == ViewPercent && v.Percent != nil {
+		if !changed && len(data) == len(o.delivery.activeData) {
+			memo = &o.delivery.references[ViewRaw]
+			if memo.plan == ref && memo.complete && memo.options == opts {
+				return memo.facts, true
+			}
+		} else {
+			memo = &o.delivery.references[2]
+			if memo.percent != v.Percent {
+				memo.plan, memo.percent, memo.complete = nil, v.Percent, false
+			} else if memo.plan == ref && memo.complete && memo.options == opts {
+				return memo.facts, true
+			}
+		}
 	}
+	hasMask := !o.lane.Stats.FastScalarCertified && (mask[0]|mask[1]|mask[2]|mask[3]) != 0
 	f := memo.read(ref, data)
+	var startsHTTP, startsHTTPS bool
+	if data[0]|0x20 == 'h' {
+		startsHTTP = hasPrefixFoldASCII(data, "http://")
+		if !startsHTTP {
+			startsHTTPS = hasPrefixFoldASCII(data, "https://")
+		}
+	}
 	out := ReferenceViewFacts{
 		Facts:             f,
 		ViewLen:           len(data),
-		StartsHTTP:        hasPrefixFoldASCII(data, "http://"),
-		StartsHTTPS:       hasPrefixFoldASCII(data, "https://"),
+		StartsHTTP:        startsHTTP,
+		StartsHTTPS:       startsHTTPS,
 		StartsSlashSlash:  len(data) >= 2 && data[0] == '/' && data[1] == '/',
 		StartsTripleSlash: len(data) >= 3 && data[0] == '/' && data[1] == '/' && data[2] == '/',
 	}
@@ -1202,7 +1271,9 @@ func (o RegionOutput) EvalReferenceView(v ViewSpec, ref *ReferencePlan, opts Ref
 		if f.Host.Colon >= 0 && f.Host.Colon < len(auth) {
 			hostOnly = auth[:f.Host.Colon]
 		}
-		out.HostIsLocalDomain = eqFoldASCIIBytes(hostOnly, "localhost.localdomain") || eqFoldASCIIBytes(hostOnly, "localhost.localdomain.")
+		if len(hostOnly) >= 21 && (hostOnly[0]|0x20) == 'l' {
+			out.HostIsLocalDomain = eqFoldASCIIBytes(hostOnly, "localhost.localdomain") || eqFoldASCIIBytes(hostOnly, "localhost.localdomain.")
+		}
 		if opts.HostSuffixClass != nil && len(hostOnly) >= 4 {
 			out.HostSuffixBits = opts.HostSuffixClass.Classify(hostOnly)
 		}
@@ -1215,15 +1286,43 @@ func (o RegionOutput) EvalReferenceView(v ViewSpec, ref *ReferencePlan, opts Ref
 			out.TailFirstByte = tail[0]
 		}
 		path := tail
-		if q := bytes.IndexAny(path, "?#"); q >= 0 {
-			path = path[:q]
+		if f.Status == 0 {
+			q := f.Tail.Query
+			if f.Tail.Fragment >= 0 && (q < 0 || f.Tail.Fragment < q) {
+				q = f.Tail.Fragment
+			}
+			if q >= 0 {
+				path = path[:q]
+			}
+		} else if !hasMask || mask[0]&(1<<'?'|1<<'#') != 0 {
+			q := -1
+			if !hasMask || mask[0]&(1<<'?') != 0 {
+				q = bytes.IndexByte(path, '?')
+			}
+			if !hasMask || mask[0]&(1<<'#') != 0 {
+				search := path
+				if q >= 0 {
+					search = path[:q]
+				}
+				if h := bytes.IndexByte(search, '#'); h >= 0 {
+					q = h
+				}
+			}
+			if q >= 0 {
+				path = path[:q]
+			}
 		}
-		out.PathStartsV1 = hasPrefixFoldASCII(path, "/v1/")
+		out.PathStartsV1 = len(path) >= 4 && path[0] == '/' && (path[1]|0x20) == 'v' && path[2] == '1' && path[3] == '/'
 		if opts.TailExtMask != nil && len(path) >= 2 {
 			out.TailExtBits, _ = opts.TailExtMask.Terminal(path)
 		}
 		if opts.PathPrefixMask != nil && len(tail) > 0 {
-			lo, hi := opts.PathPrefixMask.Matches(tail)
+			var lo, hi uint64
+			if hasMask {
+				lo, hi = opts.PathPrefixMask.MatchesMasked(tail, &mask)
+			} else {
+				lo, hi = opts.PathPrefixMask.Matches(tail)
+			}
 			out.PathPrefixHits = [2]uint64{lo, hi}
 		}
 		if opts.PathFirstSegWords != nil && len(path) >= 2 && path[0] == '/' {
@@ -1239,18 +1338,23 @@ func (o RegionOutput) EvalReferenceView(v ViewSpec, ref *ReferencePlan, opts Ref
 	if f.Direct >= 0 && f.Direct < len(data) {
 		path := data[f.Direct:]
 		if opts.PathPrefixMask != nil {
-			lo, hi := opts.PathPrefixMask.Matches(path)
+			var lo, hi uint64
+			if hasMask {
+				lo, hi = opts.PathPrefixMask.MatchesMasked(path, &mask)
+			} else {
+				lo, hi = opts.PathPrefixMask.Matches(path)
+			}
 			out.PathPrefixHits[0] |= lo
 			out.PathPrefixHits[1] |= hi
 		}
-		if hasPrefixFoldASCII(path, "/run/") || hasPrefixFoldASCII(path, "/var/run/") {
-			if bytes.Contains(path, []byte(".sock")) {
+		if len(path) >= 10 && path[0] == '/' && (hasPrefixFoldASCII(path, "/run/") || hasPrefixFoldASCII(path, "/var/run/")) {
+			if (!hasMask || mask[0]&(1<<'.') != 0) && bytes.Contains(path, []byte(".sock")) {
 				out.HasSocketPath = true
 			}
 		}
 	}
 	// Check key=http(s)://... root dispatch parameter form.
-	if opts.RootKeyWords != nil {
+	if opts.RootKeyWords != nil && (!hasMask || mask[0]&(1<<'=') != 0) {
 		if eq := bytes.IndexByte(data, '='); eq >= 2 && eq <= 16 && eq+8 < len(data) {
 			if opts.RootKeyWords.Classify(data[:eq]) != 0 {
 				rhs := data[eq+1:]
@@ -1277,7 +1381,8 @@ func (o RegionOutput) EvalReferenceView(v ViewSpec, ref *ReferencePlan, opts Ref
 		}
 	}
 	if !out.WrapperMatched && len(data) >= 14 {
-		if hasPrefixFoldASCII(data, "mailto:") || hasPrefixFoldASCII(data, "sms:") {
+		c0 := data[0] | 0x20
+		if (c0 == 'm' && hasPrefixFoldASCII(data, "mailto:")) || (c0 == 's' && hasPrefixFoldASCII(data, "sms:")) {
 			if qIdx := bytes.IndexByte(data, '?'); qIdx > 4 {
 				rem := data[qIdx+1:]
 				for len(rem) > 0 {
@@ -1300,7 +1405,7 @@ func (o RegionOutput) EvalReferenceView(v ViewSpec, ref *ReferencePlan, opts Ref
 					}
 				}
 			}
-		} else if hasPrefixFoldASCII(data, "tel:") {
+		} else if c0 == 't' && hasPrefixFoldASCII(data, "tel:") {
 			if semi := bytes.IndexByte(data[4:], ';'); semi >= 3 {
 				rem := data[4+semi+1:]
 				for len(rem) > 0 {
@@ -1322,7 +1427,7 @@ func (o RegionOutput) EvalReferenceView(v ViewSpec, ref *ReferencePlan, opts Ref
 		}
 	}
 	// Header-split navigation edge (`<hdr>: ... \r\n<hdr>: <url>`).
-	if len(opts.HeaderSplitPrefix) > 0 && hasPrefixFoldASCII(data, opts.HeaderSplitPrefix) {
+	if len(opts.HeaderSplitPrefix) > 0 && (data[0]|0x20) == (opts.HeaderSplitPrefix[0]|0x20) && hasPrefixFoldASCII(data, opts.HeaderSplitPrefix) {
 		val := trimASCIISpace(data[len(opts.HeaderSplitPrefix):])
 		if len(val) >= 5 {
 			var second []byte
@@ -1403,7 +1508,17 @@ func (o RegionOutput) EvalReferenceView(v ViewSpec, ref *ReferencePlan, opts Ref
 		}
 		// Full-URL delegated target in path or query (`https://host/redirect?url=https://other` or `https://host/go/https://other`)
 		if opts.DispatchSegments != nil && len(tail) > 6 && (f.Scheme&1 != 0 || f.Relative) {
-			checkDelegatedTail(ref, tail, opts, out.HostHash, out.DomainHash, o.delivery, false, &out)
+			mayDelegated := true
+			if f.Status == 0 {
+				if f.Tail.Query >= 0 {
+					mayDelegated = f.Tail.Query+6 < len(tail) && f.Tail.Equal >= 0
+				} else {
+					mayDelegated = len(tail) > 8 && tail[0] == '/' && tail[1] != '/' && f.Tail.LastSlash > 0
+				}
+			}
+			if mayDelegated {
+				checkDelegatedTail(ref, tail, opts, out.HostHash, out.DomainHash, o.delivery, false, &out)
+			}
 		}
 	}
 	// Delegated relative target (`/go/https://...`, `/redirect?url=https://...`, single path segment only).
@@ -1461,11 +1576,13 @@ func isStrictDomainBytes(b []byte) bool {
 }
 
 func hasLeadingHexNonPublicLabel(host []byte) bool {
-	dot1 := bytes.IndexByte(host, '.')
-	if dot1 != 8 || dot1+4 >= len(host) {
+	if len(host) < 13 || host[8] != '.' {
 		return false
 	}
-	rest := host[dot1+1:]
+	if bytes.IndexByte(host[:8], '.') >= 0 {
+		return false
+	}
+	rest := host[9:]
 	dot2 := bytes.IndexByte(rest, '.')
 	if dot2 < 2 || dot2+2 >= len(rest) || bytes.IndexByte(rest[dot2+1:], '.') >= 0 {
 		return false
@@ -1523,6 +1640,9 @@ func checkDelegatedTail(ref *ReferencePlan, tail []byte, opts ReferenceViewOptio
 				}
 			}
 		}
+		if !hasRefDelimBytes(b) {
+			return false, false
+		}
 		rf := ref.Read(b)
 		if rf.Status != 0 || rf.Dirty || rf.Start < 0 || rf.End <= rf.Start || rf.End > len(b) {
 			return false, false
@@ -1552,20 +1672,30 @@ func checkDelegatedTail(ref *ReferencePlan, tail []byte, opts ReferenceViewOptio
 		if relativeSingleSeg && len(path) > 1 && bytes.IndexByte(path[1:], '/') >= 0 {
 			return
 		}
-		seg := path
-		if len(seg) > 1 && seg[len(seg)-1] == '/' {
-			seg = seg[:len(seg)-1]
-		}
-		if sl := bytes.LastIndexByte(seg, '/'); sl >= 0 {
-			seg = seg[sl+1:]
-		}
-		if dot := bytes.LastIndexByte(seg, '.'); dot > 0 {
-			seg = seg[:dot]
-		}
-		isDispatch := len(seg) > 0 && opts.DispatchSegments.Classify(seg) != 0
 		qPart := tail[qIdx+1:]
 		if hash := bytes.IndexByte(qPart, '#'); hash >= 0 {
 			qPart = qPart[:hash]
+		}
+		if len(qPart) < 8 || bytes.IndexByte(qPart, '=') < 0 {
+			return
+		}
+		var isDispatch, dispatchChecked bool
+		checkDispatch := func() bool {
+			if !dispatchChecked {
+				dispatchChecked = true
+				seg := path
+				if len(seg) > 1 && seg[len(seg)-1] == '/' {
+					seg = seg[:len(seg)-1]
+				}
+				if sl := bytes.LastIndexByte(seg, '/'); sl >= 0 {
+					seg = seg[sl+1:]
+				}
+				if dot := bytes.LastIndexByte(seg, '.'); dot > 0 {
+					seg = seg[:dot]
+				}
+				isDispatch = len(seg) > 0 && opts.DispatchSegments.Classify(seg) != 0
+			}
+			return isDispatch
 		}
 		rem := qPart
 		pairs := 0
@@ -1583,10 +1713,11 @@ func checkDelegatedTail(ref *ReferencePlan, tail []byte, opts ReferenceViewOptio
 			}
 			k, v := pair[:eq], pair[eq+1:]
 			keyMatch := opts.RootKeyWords != nil && opts.RootKeyWords.Classify(k) != 0
-			if !isDispatch && !keyMatch {
+			disp := checkDispatch()
+			if !disp && !keyMatch {
 				continue
 			}
-			if !isDispatch && pairs > 1 && len(path) > 1 {
+			if !disp && pairs > 1 && len(path) > 1 {
 				continue
 			}
 			ext, intIP := inspectVal(v)
@@ -1594,7 +1725,7 @@ func checkDelegatedTail(ref *ReferencePlan, tail []byte, opts ReferenceViewOptio
 				out.DelegatedInternalIP = true
 				return
 			}
-			if ext && (isDispatch || keyMatch) {
+			if ext && (disp || keyMatch) {
 				if !eqFoldASCIIBytes(k, "redirect_uri") && !eqFoldASCIIBytes(k, "callback") {
 					out.DelegatedMatched = true
 					return
@@ -1604,10 +1735,10 @@ func checkDelegatedTail(ref *ReferencePlan, tail []byte, opts ReferenceViewOptio
 		return
 	}
 	if len(tail) > 8 && tail[0] == '/' && tail[1] != '/' {
-		if sl := bytes.IndexByte(tail[1:], '/'); sl > 0 {
+		if sl := bytes.IndexByte(tail[1:], '/'); sl > 0 && len(tail)-(2+sl) >= 8 {
 			seg := tail[1 : 1+sl]
 			target := tail[2+sl:]
-			if opts.DispatchSegments.Classify(seg) != 0 && len(target) >= 8 {
+			if (opts.WrapperPrefixes != nil || hasRefOrPctDelimBytes(target)) && opts.DispatchSegments.Classify(seg) != 0 {
 				ext, intIP := inspectVal(target)
 				if intIP {
 					out.DelegatedInternalIP = true
@@ -1739,7 +1870,7 @@ func evalRefFormKind(data []byte, ref *ReferencePlan, opts ReferenceViewOptions,
 
 	// 5. `%00` NUL-encoded navigation (`%00https://...`, `ht%00tp://...`)
 	pctZero := pct && len(data) <= 256 && mask[0]&(1<<'0') != 0
-	if pctZero {
+	if pctZero && hasPct00Bytes(data) {
 		n, sawNul := 0, false
 		okN := true
 		for i := 0; i < len(data); i++ {
@@ -1777,7 +1908,7 @@ func evalRefFormKind(data []byte, ref *ReferencePlan, opts ReferenceViewOptions,
 	}
 
 	// 6. Overlong UTF-8 `%c0%af` slash (`%c0%af%c0%afremote.invalid`)
-	if pctZero && containsFoldASCIIBytes(data, "%c0%af") {
+	if pctZero && mask[1]&(1<<('c'-64)|1<<('C'-64)) != 0 && mask[1]&(1<<('a'-64)|1<<('A'-64)) != 0 && mask[1]&(1<<('f'-64)|1<<('F'-64)) != 0 && containsFoldASCIIBytes(data, "%c0%af") {
 		n := 0
 		for i := 0; i < len(data) && n < len(cache.scalarBuf1); i++ {
 			if i+5 < len(data) && hasPrefixFoldASCII(data[i:], "%c0%af") {
@@ -1796,17 +1927,24 @@ func evalRefFormKind(data []byte, ref *ReferencePlan, opts ReferenceViewOptions,
 
 	// 7. Obscured percent-encoded delimiters (`%2f%2f`, `%5c%5c`, `http:%2f%2f`, `%68%74%74%70`, `%2f@`, `%2f%40`)
 	if opts.Percent != nil && pct && len(data) <= len(cache.scalarBuf1) {
-		if hasPctSlashAtBytes(data) {
-			if hasPrefixFoldASCII(data, "http://") || hasPrefixFoldASCII(data, "https://") || (len(data) >= 2 && data[0] == '/' && data[1] == '/') {
-				return 1
-			}
+		if mask[0]&(1<<'2') != 0 && mask[1]&(1<<('f'-64)|1<<('F'-64)) != 0 &&
+			(mask[1]&(1<<('@'-64)) != 0 || (mask[0]&(1<<'4') != 0 && mask[0]&(1<<'0') != 0)) &&
+			((len(data) >= 2 && data[0] == '/' && data[1] == '/') ||
+				((data[0]|0x20) == 'h' && (hasPrefixFoldASCII(data, "http://") || hasPrefixFoldASCII(data, "https://")))) &&
+			hasPctSlashAtBytes(data) {
+			return 1
 		}
-		obscuredPfx := hasPrefixFoldASCII(data, "http:%2f%2f") || hasPrefixFoldASCII(data, "https:%2f%2f") ||
-			hasPrefixFoldASCII(data, "%68%74%74%70") || hasPrefixFoldASCII(data, "%252f%252f") ||
-			hasPrefixFoldASCII(data, "%255c%255c") || hasPrefixFoldASCII(data, "/%5c") || hasPrefixFoldASCII(data, "%5c/")
-		if !opts.IsURLCarrier {
-			obscuredPfx = obscuredPfx || hasPrefixFoldASCII(data, "http%3a%2f%2f") ||
-				hasPrefixFoldASCII(data, "%2f%2f") || hasPrefixFoldASCII(data, "%5c%5c")
+		var obscuredPfx bool
+		switch data[0] {
+		case 'h', 'H':
+			obscuredPfx = hasPrefixFoldASCII(data, "http:%2f%2f") || hasPrefixFoldASCII(data, "https:%2f%2f") ||
+				(!opts.IsURLCarrier && hasPrefixFoldASCII(data, "http%3a%2f%2f"))
+		case '%':
+			obscuredPfx = hasPrefixFoldASCII(data, "%68%74%74%70") || hasPrefixFoldASCII(data, "%252f%252f") ||
+				hasPrefixFoldASCII(data, "%255c%255c") || hasPrefixFoldASCII(data, "%5c/") ||
+				(!opts.IsURLCarrier && (hasPrefixFoldASCII(data, "%2f%2f") || hasPrefixFoldASCII(data, "%5c%5c")))
+		case '/':
+			obscuredPfx = hasPrefixFoldASCII(data, "/%5c")
 		}
 		if obscuredPfx {
 			if dec, ok := opts.Percent.Decode(cache.scalarBuf1[:0], data, nil); ok && len(dec) < len(data) {
@@ -1826,13 +1964,60 @@ func evalRefFormKind(data []byte, ref *ReferencePlan, opts ReferenceViewOptions,
 	return 0
 }
 
+func hasRefDelimBytes(b []byte) bool {
+	for i := 0; i < len(b); i++ {
+		c := b[i]
+		if c == ':' || c == '/' || c == '\\' {
+			return true
+		}
+	}
+	return false
+}
+
+func hasRefOrPctDelimBytes(b []byte) bool {
+	for i := 0; i < len(b); i++ {
+		c := b[i]
+		if c == ':' || c == '/' || c == '\\' || c == '%' {
+			return true
+		}
+	}
+	return false
+}
+
+func hasPct00Bytes(b []byte) bool {
+	for i := 0; i+2 < len(b); {
+		rel := bytes.IndexByte(b[i:], '%')
+		if rel < 0 {
+			return false
+		}
+		idx := i + rel
+		if idx+2 >= len(b) {
+			return false
+		}
+		if b[idx+1] == '0' && b[idx+2] == '0' {
+			return true
+		}
+		i = idx + 1
+	}
+	return false
+}
+
 func hasPctSlashAtBytes(b []byte) bool {
-	for i := 0; i+3 < len(b); i++ {
-		if b[i] == '%' && b[i+1] == '2' && (b[i+2] == 'f' || b[i+2] == 'F') {
-			if b[i+3] == '@' || (i+5 < len(b) && b[i+3] == '%' && b[i+4] == '4' && b[i+5] == '0') {
+	for i := 0; i+3 < len(b); {
+		rel := bytes.IndexByte(b[i:], '%')
+		if rel < 0 {
+			return false
+		}
+		idx := i + rel
+		if idx+3 >= len(b) {
+			return false
+		}
+		if b[idx+1] == '2' && (b[idx+2] == 'f' || b[idx+2] == 'F') {
+			if b[idx+3] == '@' || (idx+5 < len(b) && b[idx+3] == '%' && b[idx+4] == '4' && b[idx+5] == '0') {
 				return true
 			}
 		}
+		i = idx + 1
 	}
 	return false
 }

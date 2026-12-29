@@ -33,6 +33,7 @@ type RegionMeta struct {
 	Source              RegionSource
 	Index               int
 	Width               int
+	RawStart            int
 	Role                Role
 	FieldRole           FieldRole
 	RawLen              int
@@ -58,6 +59,30 @@ func (m RegionMeta) Window() (SyntaxWindow, bool) {
 	return m.SyntaxWindow, m.HasWindow
 }
 
+// Length returns the committed track length captured in m.
+func (m RegionMeta) Length(t TrackKind) int {
+	switch t {
+	case TrackRaw:
+		return m.RawLen
+	case TrackDecoded:
+		return m.DecodedLen
+	case TrackBase64:
+		return m.Base64Len
+	}
+	return 0
+}
+
+// ChainFree reports whether track t had zero chain hits in m.
+func (m RegionMeta) ChainFree(t TrackKind) bool {
+	switch t {
+	case TrackRaw:
+		return m.RawChainFree
+	case TrackDecoded:
+		return m.DecodedChainFree
+	}
+	return false
+}
+
 // Meta snapshots O(1) read-only identity, dimensions, track lengths, fast-path
 // classification, and decision-effect metadata in a single zero-allocation copy.
 func (o RegionOutput) Meta() RegionMeta {
@@ -66,26 +91,43 @@ func (o RegionOutput) Meta() RegionMeta {
 
 // ReadRegionMeta snapshots O(1) metadata from o into a RegionMeta value copy.
 func ReadRegionMeta(o RegionOutput) RegionMeta {
-	fc, hasFC := o.FastScalar()
-	win, hasWin := o.Window()
-	return RegionMeta{
-		Origin:              o.origin,
-		Source:              o.source,
-		Index:               o.index,
-		Width:               o.width,
-		Role:                o.field.Role,
-		FieldRole:           o.fieldRole,
-		RawLen:              o.Length(TrackRaw),
-		DecodedLen:          o.Length(TrackDecoded),
-		Base64Len:           o.Length(TrackBase64),
-		FastClass:           fc,
-		HasFastScalar:       hasFC,
-		SyntaxWindow:        win,
-		HasWindow:           hasWin,
-		ZeroDecisionEffects: o.ZeroDecisionEffects(),
-		RawChainFree:        o.ChainFree(TrackRaw),
-		DecodedChainFree:    o.ChainFree(TrackDecoded),
+	m := RegionMeta{
+		Origin:    o.origin,
+		Source:    o.source,
+		Index:     o.index,
+		Width:     o.width,
+		RawStart:  o.field.RawStart,
+		Role:      o.field.Role,
+		FieldRole: o.fieldRole,
 	}
+	if o.fastClass != ScalarNone {
+		m.FastClass = o.fastClass
+		m.HasFastScalar = true
+		m.SyntaxWindow = o.fastWin
+		m.HasWindow = true
+	}
+	sc := o.lane
+	if sc == nil {
+		return m
+	}
+	st := &sc.Stats
+	if !m.HasFastScalar && st.FastScalarCertified {
+		m.FastClass = st.ScalarClass
+		m.HasFastScalar = true
+	}
+	if !m.HasWindow && st.BytesTotal == o.width {
+		m.SyntaxWindow = st.SyntaxWindow
+		m.HasWindow = true
+	}
+	if o.width > 0 && !st.ZeroSignalCertified {
+		m.RawLen = o.width
+		m.DecodedLen = st.NormLen
+		m.Base64Len = st.B64Len
+		m.ZeroDecisionEffects = o.ZeroDecisionEffects()
+		m.RawChainFree = o.ChainFree(TrackRaw)
+		m.DecodedChainFree = o.ChainFree(TrackDecoded)
+	}
+	return m
 }
 
 // EnsureRequest selects one or more deferred finalizers to materialize on
@@ -315,7 +357,7 @@ type regionDelivery struct {
 	focusLane    *Scratch
 	focus        *regionDelivery
 	views        *regionViewCache
-	references   [2]referenceViewMemo
+	references   [3]referenceViewMemo
 	activeFocus  RegionOutput
 	hasFocus     bool
 	edgesState   uint8
@@ -337,6 +379,8 @@ func (d *regionDelivery) clearActive() {
 	for i := range d.references {
 		if m := &d.references[i]; m.plan != nil {
 			m.plan = nil
+			m.percent = nil
+			m.complete = false
 			m.options = ReferenceViewOptions{}
 		}
 	}
