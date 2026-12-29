@@ -221,3 +221,83 @@ func TestLanguagePlanRejectsAmbiguousDefinitions(t *testing.T) {
 		}
 	}
 }
+
+func TestFormOrderAndPerViewEscapeLeads(t *testing.T) {
+	e, err := CompileEscapePlan(EscapeOptions{Hex8: "xX", ByteOnly: true, KeepUnknown: true, Codes: []EscapeCode{{'n', '\n', 0}, {'\\', '\\', 0}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec := LanguageSpec{
+		Forms: []string{"ab", "b", "z"}, MaxStates: 32,
+		Orders: []FormOrder{{First: 1, Last: 2}, {First: 1, Last: 2, Coincident: true}, {First: 1, Last: 4}},
+		Views:  []LanguageView{{Escape: e}, {Parent: 1, Escape: e}},
+	}
+	p, err := CompileLanguages(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec.Orders[0].First = 8
+	if _, err = CompileLanguages(spec); err == nil {
+		t.Fatal("accepted undeclared predecessor")
+	}
+	var r languageCursor
+	for _, tc := range []struct {
+		input    string
+		order    [3]uint64
+		one, two byte
+	}{
+		{"zab", [3]uint64{2, 2, 2}, 0, 0},
+		{"abz", [3]uint64{6, 6, 6}, 0, 0},
+		{"abbz", [3]uint64{7, 7, 7}, 0, 0},
+		{"a\\x62z", [3]uint64{0, 6, 6}, 'x', 0},
+		{"a\\\\x62z", [3]uint64{0, 0, 6}, '\\', 'x'},
+		{"ab\\\\n", [3]uint64{2, 2, 2}, '\\', 'n'},
+		{"\\n", [3]uint64{}, 'n', 0},
+		{"a\\", [3]uint64{}, 0, 0},
+		{"ab", [3]uint64{2, 2, 2}, 0, 0},
+	} {
+		r.reset(p)
+		for i := 0; i < len(tc.input); i++ {
+			r.push(tc.input[i])
+		}
+		r.finish()
+		for i, code := range [3]byte{0, tc.one, tc.two} {
+			f, ok := r.facts(i, len(tc.input))
+			var want [4]uint64
+			if code != 0 {
+				want[code>>6] |= 1 << (code & 63)
+			}
+			if !ok || f.Ordered != tc.order[i] || f.EscapeLeads != want || code != 0 && !f.Escaped(code) {
+				t.Fatalf("%q view %d, ordered %d leads %x", tc.input, i, f.Ordered, f.EscapeLeads)
+			}
+		}
+	}
+}
+
+func TestLanguageWordStart(t *testing.T) {
+	spec := LanguageSpec{Forms: []string{"ab", "ab"}, WordStart: 1, MaxStates: 24}
+	p, err := CompileLanguages(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec.WordStart = 4
+	if _, err := CompileLanguages(spec); err == nil {
+		t.Fatal("out-of-range word mask")
+	}
+	var r languageCursor
+	for _, tc := range []struct {
+		value string
+		want  uint64
+	}{
+		{"ab", 3}, {"~ab", 3}, {"_ab", 2}, {"fab", 2}, {"7ab", 2}, {"🫖ab", 3}, {"ab ab", 3}, {"a_ab ab", 3}, {"a_ab", 2},
+	} {
+		r.reset(p)
+		for j := 0; j < len(tc.value); j++ {
+			r.push(tc.value[j])
+		}
+		r.finish()
+		if f, ok := r.facts(0, len(tc.value)); !ok || f.Forms != tc.want {
+			t.Errorf("%q forms=%d ok=%v", tc.value, f.Forms, ok)
+		}
+	}
+}

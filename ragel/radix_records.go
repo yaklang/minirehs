@@ -15,6 +15,10 @@ import (
 // output k. The triggering prefix lives in a fixed lookbehind. Symbols
 // after it are consumed as they arrive. No observer receives body bytes.
 type RadixRecords struct {
+	// Direct activates on the intersection of the first two LanguageSpec
+	// Head classes. The direct and decoded spellings share the reducer.
+	Direct                           uint32
+	MaxDirect                        int
 	Views                            uint16
 	Widths                           [64]uint8
 	Records, MaxEncoded, MaxExpanded int
@@ -28,6 +32,9 @@ type radixRecordPlan struct {
 }
 
 func compileRadixRecords(s RadixRecords, n int) (*radixRecordPlan, error) {
+	if s.Direct != 0 && (s.MaxDirect < 2 || s.MaxDirect > 16384) {
+		return nil, errors.New("ragel: invalid direct record limit")
+	}
 	if s.Views == 0 || s.Views>>n != 0 || s.Records <= 0 || s.Records > 3 || s.MaxEncoded < 4 || s.MaxEncoded > 5464 || s.MaxExpanded < 0 || s.MaxExpanded > 8192 || s.Decode == nil || (s.Gzip || s.Zlib) && s.MaxExpanded == 0 {
 		return nil, errors.New("ragel: invalid radix record limits")
 	}
@@ -52,6 +59,7 @@ type RadixRecord struct {
 	Status              GrammarStatus
 }
 type recordWindow struct {
+	direct *radixRecordScan
 	prefix [32]byte
 	scan   *radixRecordScan
 }
@@ -84,7 +92,15 @@ func (s *languageCursor) forkRecords(i int, z *recordWindow) {
 	p := s.plan.records
 	if p == nil || p.Views&(1<<i) == 0 {
 		z.scan = nil
+		z.direct = nil
 		return
+	}
+	if src := z.direct; src != nil {
+		q := s.recordLane(i + 16)
+		buf := q.packed
+		*q = *src
+		q.packed = append(buf, src.packed...)
+		z.direct = q
 	}
 	if src := z.scan; src != nil {
 		q := s.recordLane(i)
@@ -159,23 +175,7 @@ func (q *radixRecordScan) step(p *radixRecordPlan, b byte, at int) bool {
 	if n >= 8 {
 		n -= 8
 		c := byte(v >> n)
-		q.body.put(p.Decode, c)
-		idx := q.body.facts.Bytes - 1
-		if idx < 3 {
-			q.magic[idx] = c
-		}
-		if idx == 2 {
-			x, y := q.magic[0], q.magic[1]
-			if p.Gzip && x == 31 && y == 139 && c == 8 {
-				q.codec = 1
-				q.packed = append(q.packed, q.magic[:]...)
-			} else if p.Zlib && x&15 == 8 && x <= 120 && y&32 == 0 && (int(x)*256+int(y))%31 == 0 {
-				q.codec = 2
-				q.packed = append(q.packed, c)
-			}
-		} else if q.codec != 0 {
-			q.packed = append(q.packed, c)
-		}
+		q.putDecoded(p, c)
 	}
 	q.rem, q.carry = n, byte(v)
 	return true
@@ -253,14 +253,11 @@ func (a FlowActions) RecordEvidence(t TrackKind, view, ordinal int) (RadixRecord
 	if a.Status() != 0 || a.state.partitioned || t > TrackDecoded || view < 0 || ordinal < 0 {
 		return RadixRecord{}, 0, false
 	}
-	r := a.state.lang[t]
-	if r == nil || !r.closed || r.plan.records == nil || view >= len(r.cells) || r.plan.records.Views&(1<<view) == 0 {
+	z, ok := a.recordView(t, view)
+	if !ok {
 		return RadixRecord{}, 0, false
 	}
-	for r.active&(1<<view) == 0 {
-		view = r.plan.nodes[view].Parent
-	}
-	c := r.cells[view].records.scan
+	c := z.scan
 	if c == nil {
 		return RadixRecord{}, 0, true
 	}
@@ -287,19 +284,86 @@ func (a FlowActions) RecordStats() (stats RecordStats) {
 			continue
 		}
 		for active := r.active & r.plan.records.Views; active != 0; active &= active - 1 {
-			q := r.cells[bits.TrailingZeros16(active)].records.scan
-			if q == nil {
-				continue
-			}
-			for k := 0; k < q.used; k++ {
-				f := &q.entries[k]
-				stats.Records++
-				stats.Symbols += f.Symbols
-				stats.Decoded += f.Decoded.Bytes
-				stats.Expanded += f.Expanded.Bytes
-				stats.Status |= f.Status | f.Decoded.Operands.Status | f.Expanded.Operands.Status
+			z := &r.cells[bits.TrailingZeros16(active)].records
+			for _, q := range [...]*radixRecordScan{z.direct, z.scan} {
+				if q == nil {
+					continue
+				}
+				for k := 0; k < q.used; k++ {
+					f := &q.entries[k]
+					stats.Records++
+					stats.Symbols += f.Symbols
+					stats.Decoded += f.Decoded.Bytes
+					stats.Expanded += f.Expanded.Bytes
+					stats.Status |= f.Status | f.Decoded.Operands.Status | f.Expanded.Operands.Status
+				}
 			}
 		}
 	}
 	return
+}
+
+func (q *radixRecordScan) putDecoded(p *radixRecordPlan, c byte) {
+	q.body.put(p.Decode, c)
+	idx := q.body.facts.Bytes - 1
+	if idx < 3 {
+		q.magic[idx] = c
+	}
+	if idx == 2 {
+		x, y := q.magic[0], q.magic[1]
+		if p.Gzip && x == 31 && y == 139 && c == 8 {
+			q.codec = 1
+			q.packed = append(q.packed, q.magic[:]...)
+		} else if p.Zlib && x&15 == 8 && x <= 120 && y&32 == 0 && (int(x)*256+int(y))%31 == 0 {
+			q.codec = 2
+			q.packed = append(q.packed, c)
+		}
+	} else if q.codec != 0 {
+		q.packed = append(q.packed, c)
+	}
+}
+func (s *languageCursor) directRecord(i int, z *recordWindow, at int, head uint64, b byte) {
+	p := s.plan.records
+	if at == 1 && uint32(head&(head>>32))&p.Direct != 0 {
+		q := s.recordLane(i + 16)
+		q.used = 1
+		q.active = true
+		q.putDecoded(p, z.prefix[0])
+		z.direct = q
+	}
+	if q := z.direct; q != nil {
+		f := &q.entries[0]
+		if at >= p.MaxDirect {
+			f.Status |= Truncated
+			return
+		}
+		f.Symbols, f.End = at+1, at+1
+		q.putDecoded(p, b)
+	}
+}
+
+// DirectRecord reports whether the requested view was subscribed and
+// whether its prefix started a direct record.
+func (a FlowActions) DirectRecord(t TrackKind, view int) (RadixRecord, bool, bool) {
+	z, ok := a.recordView(t, view)
+	if !ok || a.state.lang[t].plan.records.Direct == 0 {
+		return RadixRecord{}, false, false
+	}
+	if z.direct == nil {
+		return RadixRecord{}, false, true
+	}
+	return z.direct.entries[0], true, true
+}
+func (a FlowActions) recordView(t TrackKind, view int) (*recordWindow, bool) {
+	if a.Status() != 0 || a.state.partitioned || t > TrackDecoded || view < 0 {
+		return nil, false
+	}
+	r := a.state.lang[t]
+	if r == nil || !r.closed || r.plan.records == nil || view >= len(r.cells) || r.plan.records.Views&(1<<view) == 0 {
+		return nil, false
+	}
+	for r.active&(1<<view) == 0 {
+		view = r.plan.nodes[view].Parent
+	}
+	return &r.cells[view].records, true
 }

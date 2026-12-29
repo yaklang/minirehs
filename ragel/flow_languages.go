@@ -9,6 +9,11 @@ import (
 // View zero is the submitted track. Later views refer to the zero-based
 // ordinal of a previous view, so a cycle cannot be expressed.
 type LanguageSpec struct {
+	// WordStart restricts the selected forms to BOF or a position
+	// preceded by a byte outside the ASCII identifier alphabet.
+	WordStart uint64
+	Orders    []FormOrder
+	Octets    *OctetSeries
 	After     []AfterTerm
 	Records   *RadixRecords
 	Scope     *LanguageScope
@@ -28,7 +33,18 @@ type LanguageView struct {
 	Percent             *PercentPlan
 	DropOpen, DropClose string
 }
+
+// FormOrder subscribes to the end positions of two forms. Any form
+// in First must finish before a form in Last, in the same spelling.
+// Coincident permits a shared terminal. No input or hit list is saved.
+type FormOrder struct {
+	First, Last uint64
+	Coincident  bool
+}
 type LanguagePlan struct {
+	orders   []FormOrder
+	ends     uint64
+	octets   *octetSeriesPlan
 	after    []AfterTerm
 	triggers uint64
 	records  *radixRecordPlan
@@ -55,6 +71,11 @@ func CompileLanguages(s LanguageSpec) (*LanguagePlan, error) {
 		return nil, errors.New("ragel: invalid language subscriptions")
 	}
 	p := &LanguagePlan{terms: s.Terms, nodes: make([]languageNode, len(s.Views)+1), heads: s.Head}
+	octets, err := compileOctetSeries(s.Octets, s.Views)
+	if err != nil {
+		return nil, err
+	}
+	p.octets = octets
 	if len(s.After) > 8 || len(s.After) != 0 && s.Terms == nil {
 		return nil, errors.New("ragel: invalid number of continuations")
 	}
@@ -127,10 +148,24 @@ func CompileLanguages(s LanguageSpec) (*LanguagePlan, error) {
 		}
 		p.span.Values = q
 	}
+	if len(s.Orders) > 64 || len(s.Forms) > 64 || s.WordStart>>len(s.Forms) != 0 {
+		return nil, errors.New("ragel: too many form outputs")
+	}
+	for _, x := range s.Orders {
+		if x.First == 0 || x.Last == 0 || (x.First|x.Last)>>len(s.Forms) != 0 {
+			return nil, errors.New("ragel: missing ordered form")
+		}
+		p.ends |= x.Last
+		p.orders = append(p.orders, x)
+	}
 	if len(s.Forms) > 0 {
 		expr := make([]string, len(s.Forms))
 		for i, term := range s.Forms {
-			expr[i] = "(?s:.*)(?:" + term + ")"
+			start := "(?s:.*)"
+			if s.WordStart&(1<<i) != 0 {
+				start = "(?s:.*[^A-Za-z0-9_])?"
+			}
+			expr[i] = start + "(?:" + term + ")"
 		}
 		q, err := classifierSubsets(expr, s.MaxStates)
 		if err != nil {
@@ -208,6 +243,11 @@ func CompileLanguages(s LanguageSpec) (*LanguagePlan, error) {
 // LanguageFacts contains only declared classes. Bytes is the number of
 // committed output symbols. SourceBytes belongs to the original track.
 type LanguageFacts struct {
+	// EscapeLeads records only escape codes consumed on the incoming
+	// edge of this view. A literal escaped escape is its own code.
+	EscapeLeads        [4]uint64
+	Ordered            uint64
+	HexRun             bool
 	After              uint64
 	Embedded           RadixCaptureFacts
 	Scoped             [2]uint64
@@ -220,6 +260,10 @@ type LanguageFacts struct {
 	Bytes, SourceBytes int
 }
 
+func (f LanguageFacts) Escaped(code byte) bool {
+	return f.EscapeLeads[code>>6]&(uint64(1)<<(code&63)) != 0
+}
+
 func (f LanguageFacts) Has(b byte) bool { return f.Mask[b>>6]&(uint64(1)<<(b&63)) != 0 }
 
 // AfterTerm activates a bounded successor machine on a shared lexical
@@ -227,6 +271,12 @@ func (f LanguageFacts) Has(b byte) bool { return f.Mask[b>>6]&(uint64(1)<<(b&63)
 // A later occurrence restarts that successor unless First is set.
 // Completed outputs survive both a failure and a later activation.
 type AfterTerm struct {
+	// RequireAny binds an additional term to this activation. A term
+	// outside the continuation, or in a previous one, cannot qualify it.
+	RequireAny uint64
+	// OnMatch is emitted for any accepted prefix, including one that
+	// did not meet RequireAny. It shares the same transition.
+	OnMatch uint64
 	Trigger uint64
 	Form    *ASCIIClassifier
 	Limit   int
@@ -235,6 +285,8 @@ type AfterTerm struct {
 }
 
 type languageState struct {
+	qualifiedAfter           uint8
+	octet                    octetPrefix
 	values                   *spanValues
 	reject                   uint64
 	nextAfter                [8]uint16
@@ -257,8 +309,9 @@ type languageFork struct {
 	links    uint16
 }
 type languageCursor struct {
+	octets [16]*octetBody
 	spans  [16]*spanValues
-	bank   [16]*radixRecordScan
+	bank   [32]*radixRecordScan
 	plan   *LanguagePlan
 	cells  []languageFork
 	active uint16
@@ -273,7 +326,7 @@ func (r *languageCursor) reset(p *LanguagePlan) {
 		cells = cells[:len(p.nodes)]
 		clear(cells)
 	}
-	*r = languageCursor{spans: r.spans, bank: r.bank, plan: p, cells: cells, active: 1}
+	*r = languageCursor{octets: r.octets, spans: r.spans, bank: r.bank, plan: p, cells: cells, active: 1}
 }
 func (r *languageCursor) push(b byte) {
 	if r != nil && !r.closed {
@@ -294,8 +347,16 @@ func (r *languageCursor) emit(i int, b byte) {
 		}
 		dst := &r.cells[k]
 		dst.languageState = z.languageState
+		dst.facts.EscapeLeads = [4]uint64{}
 		if p.records != nil {
 			r.forkRecords(k, &dst.records)
+		}
+		if q := dst.octet.matched; q != nil {
+			dst.octet.matched = nil
+			if p.octets.Views&(1<<k) != 0 {
+				dst.octet.matched = r.octetLane(k)
+				*dst.octet.matched = *q
+			}
 		}
 		if q := dst.values; q != nil {
 			dst.values = nil
@@ -315,6 +376,9 @@ func (r *languageCursor) emit(i int, b byte) {
 		}
 	}
 	f := &z.facts
+	if p.octets != nil && p.octets.Views&(1<<i) != 0 {
+		r.octet(i, &z.octet, f.Bytes, b)
+	}
 	records := p.records != nil && p.records.Views&(1<<i) != 0
 	if x := p.prefix; x != nil && (f.Prefix == 0 || records) {
 		if f.Bytes == 0 {
@@ -348,6 +412,9 @@ func (r *languageCursor) emit(i int, b byte) {
 	}
 	if f.Bytes < 2 {
 		f.Head |= p.heads[f.Bytes][b]
+	}
+	if records && p.records.Direct != 0 && (f.Bytes == 1 || z.records.direct != nil) {
+		r.directRecord(i, &z.records, f.Bytes, f.Head, b)
 	}
 	f.Bytes++
 	f.Mask[b>>6] |= uint64(1) << (b & 63)
@@ -385,7 +452,15 @@ func (r *languageCursor) emit(i int, b byte) {
 		} else {
 			z.form = 0
 		}
-		f.Forms |= p.forms[z.form].output
+		out := p.forms[z.form].output
+		if out&p.ends != 0 {
+			for k, x := range p.orders {
+				if out&x.Last != 0 && (f.Forms&x.First != 0 || x.Coincident && out&x.First != 0) {
+					f.Ordered |= 1 << k
+				}
+			}
+		}
+		f.Forms |= out
 	}
 }
 func (r *languageCursor) transform(i int, b byte, end bool) {
@@ -443,6 +518,10 @@ func (r *languageCursor) transform(i int, b byte, end bool) {
 			var dst [1]byte
 			_, _, _, used := n.Escape.decode(dst[:0], a, nil, nil, 0)
 			out, take = dst[0], used
+			if used > 1 {
+				k := a[1]
+				s.facts.EscapeLeads[k>>6] |= 1 << (k & 63)
+			}
 		case n.Percent != nil:
 			if a[0] == '%' {
 				if !end && len(a) < 3 {
@@ -495,7 +574,11 @@ func (r *languageCursor) finish() {
 	}
 	if p := r.plan.records; p != nil {
 		for active := p.Views & r.active; active != 0; active &= active - 1 {
-			if q := r.cells[bits.TrailingZeros16(active)].records.scan; q != nil {
+			z := &r.cells[bits.TrailingZeros16(active)].records
+			if q := z.direct; q != nil {
+				q.finish(p)
+			}
+			if q := z.scan; q != nil {
 				q.finish(p)
 			}
 		}
@@ -506,11 +589,16 @@ func (r *languageCursor) facts(i int, width int) (LanguageFacts, bool) {
 	if r == nil || !r.closed || i < 0 || i >= len(r.cells) || r.cells[0].facts.Bytes != width {
 		return LanguageFacts{}, false
 	}
+	subscribed := i
 	for r.active&(1<<i) == 0 {
 		i = r.plan.nodes[i].Parent
 	}
 	z := &r.cells[i]
 	f := z.facts
+	if subscribed != i {
+		f.EscapeLeads = [4]uint64{}
+	}
+	f.HexRun = z.octet.matched != nil
 	if z.inSpan {
 		f.Span.add(r.plan.span.Whole.output[z.span])
 	}
@@ -611,10 +699,19 @@ func (z *languageState) observeAfter(p *LanguagePlan, hit uint64, b byte) {
 			if next == 0 {
 				z.activeAfter &^= bit
 			} else {
-				f.After |= x.Form.output[next] << x.Offset
+				if x.Form.output[next] != 0 {
+					f.After |= x.OnMatch
+				}
+				if hit&x.RequireAny != 0 {
+					z.qualifiedAfter |= bit
+				}
+				if x.RequireAny == 0 || z.qualifiedAfter&bit != 0 {
+					f.After |= x.Form.output[next] << x.Offset
+				}
 			}
 		}
 		if x.Trigger&hit != 0 && (!x.First || z.openedAfter&bit == 0) {
+			z.qualifiedAfter &^= bit
 			z.openedAfter |= bit
 			z.activeAfter |= bit
 			z.nextAfter[j] = 1

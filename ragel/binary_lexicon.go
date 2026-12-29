@@ -7,6 +7,7 @@ import "errors"
 // An empty set at a position is a wildcard. The bit of a prefix commits
 // only at its final position. High bytes use HighAs for Forms only.
 type BinarySpec struct {
+	Layout   *BinaryFrame
 	Prefixes [][]string
 	Terms    *LiteralMask
 	Forms    *ASCIIClassifier
@@ -15,6 +16,7 @@ type BinarySpec struct {
 }
 
 type BinaryLexicon struct {
+	layout   *binaryFramePlan
 	allow    [][256]uint64
 	end      []uint64
 	terms    *LiteralMask
@@ -27,6 +29,10 @@ func CompileBinaryLexicon(s BinarySpec) (*BinaryLexicon, error) {
 	if len(s.Prefixes) > 64 || s.HighAs >= 128 || s.Forms != nil && len(s.Forms.next) < 2 {
 		return nil, errors.New("ragel: invalid octet classifier")
 	}
+	layout, err := compileBinaryFrame(s.Layout, len(s.Prefixes))
+	if err != nil {
+		return nil, err
+	}
 	ops, err := compileOperands(s.Operands, len(s.Prefixes))
 	if err != nil {
 		return nil, err
@@ -38,7 +44,7 @@ func CompileBinaryLexicon(s BinarySpec) (*BinaryLexicon, error) {
 		}
 		n = max(n, len(v))
 	}
-	p := &BinaryLexicon{operands: ops, allow: make([][256]uint64, n), end: make([]uint64, n), terms: s.Terms, forms: s.Forms, highAs: s.HighAs}
+	p := &BinaryLexicon{layout: layout, operands: ops, allow: make([][256]uint64, n), end: make([]uint64, n), terms: s.Terms, forms: s.Forms, highAs: s.HighAs}
 	for i, v := range s.Prefixes {
 		bit := uint64(1) << i
 		p.end[len(v)-1] |= bit
@@ -59,12 +65,14 @@ func CompileBinaryLexicon(s BinarySpec) (*BinaryLexicon, error) {
 
 // BinaryFacts is a detached summary, not access to record contents.
 type BinaryFacts struct {
+	Layout        FrameFacts
 	Terms         [2]uint64
 	Operands      OperandFacts
 	Prefix, Forms uint64
 	Bytes         int
 }
 type binaryObserver struct {
+	frame       frameState
 	facts       BinaryFacts
 	ops         operandScan
 	alive       uint64
@@ -88,6 +96,15 @@ func (r *binaryObserver) put(p *BinaryLexicon, b byte) {
 	if i < len(p.allow) {
 		r.alive &= p.allow[i][b]
 		f.Prefix |= r.alive & p.end[i]
+	}
+	if q := p.layout; q != nil {
+		if f.Layout.Started {
+			r.frame.put(q, &f.Layout, i, b)
+		} else if f.Prefix&q.prefix != 0 {
+			f.Layout.Started = true
+			f.Layout.Status = Partial
+			r.frame.node = 1
+		}
 	}
 	if p.terms != nil {
 		next, lo, hi := p.terms.Step(r.state, b)
