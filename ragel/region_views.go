@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/binary"
 	"net/netip"
-	"unicode"
 	"unicode/utf8"
 	"unsafe"
 )
@@ -1625,10 +1624,10 @@ func isLineSpanEnclosed(line []byte, pos, end int, sp *LineEnclosureSpec, allowD
 type SpanRelationKind uint8
 
 const (
-	SpanRelScriptTail SpanRelationKind = iota + 1
+	_ SpanRelationKind = iota + 1 // retired deferred tail reader
 	SpanRelDigitEqBound
 	SpanRelDelimitedExact
-	SpanRelLinkedCall
+	_ // linked ends use committed spans
 	SpanRelLinkCallEnd
 	SpanRelReportKeyTail
 	SpanRelOperandPlacement
@@ -1640,7 +1639,6 @@ type SpanRelationQuery struct {
 	ChainA         ChainID
 	ChainB         ChainID
 	Offset         int
-	MaxWidth       int
 	KeyLen         int
 	LeadByte       byte
 	SepByte        byte
@@ -1680,30 +1678,6 @@ func (q SpanRelationQuery) EvalOn(o RegionOutput, t TrackKind) SpanRelationResul
 	}
 	acts := o.Actions()
 	switch q.Kind {
-	case SpanRelScriptTail:
-		n := q.Offset
-		if n <= 0 || n > len(view) || (q.MaxWidth > 0 && len(view) > q.MaxWidth) {
-			return SpanRelationResult{}
-		}
-		tail := view[n:]
-		for len(tail) > 0 {
-			c := tail[0]
-			if c < utf8.RuneSelf {
-				if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' ||
-					c == ' ' || c == '\t' || c == '.' || c == ',' || c == '!' || c == '?' || c == '-') {
-					return SpanRelationResult{}
-				}
-				tail = tail[1:]
-			} else {
-				r, size := utf8.DecodeRune(tail)
-				if !unicode.IsLetter(r) && !unicode.IsNumber(r) {
-					return SpanRelationResult{}
-				}
-				tail = tail[size:]
-			}
-		}
-		return SpanRelationResult{Matched: true, End: n}
-
 	case SpanRelDigitEqBound:
 		_, end := acts.UnfencedSpan(t, q.ChainA)
 		pos := int(end)
@@ -1753,21 +1727,6 @@ func (q SpanRelationQuery) EvalOn(o RegionOutput, t TrackKind) SpanRelationResul
 			tail = tail[1:]
 		}
 		return SpanRelationResult{Matched: len(tail) == 0 || (q.SepByte != 0 && tail[0] == q.SepByte)}
-
-	case SpanRelLinkedCall:
-		lf, lt := acts.UnfencedSpan(t, q.ChainA)
-		cf, ct := acts.UnfencedSpan(t, q.ChainB)
-		if lf < 0 || cf < 0 || lt != ct || lf >= cf || int(lt) > len(view) {
-			return SpanRelationResult{}
-		}
-		trim := sc.Stats.RawTrim
-		if t == TrackDecoded {
-			trim = sc.Stats.NormTrim
-		}
-		if int(lf) != trim.LeadWS || int(lt) != len(view)-trim.TrailWS {
-			return SpanRelationResult{}
-		}
-		return SpanRelationResult{Matched: true}
 
 	case SpanRelLinkCallEnd:
 		a, z := acts.UnfencedSpan(t, q.ChainA)

@@ -3,8 +3,6 @@ package ragel
 import (
 	"errors"
 	"math/bits"
-	"unicode"
-	"unicode/utf8"
 )
 
 // FlowWindowSpec selects at most one independent, bounded local view. A
@@ -138,13 +136,12 @@ const (
 type boundaryWord [5]uint64
 
 type flowWindowIndex struct {
-	p                       *windowEdges
-	words                   []boundaryWord
-	n, lastOuter            int
+	p     *windowEdges
+	words []boundaryWord
+	n     int
+	trailingAlphabet
 	prev                    byte
 	maybeQuote, watchesTail bool
-	incomplete              [utf8.UTFMax]byte
-	held                    int
 	request                 WindowRequest
 	current                 LocalWindow
 	work                    WindowWork
@@ -193,24 +190,8 @@ func (r *flowWindowIndex) put(b byte, run int, repeated bool) {
 	if r.watchesTail {
 		if i >= p.Prefix.MaxInput {
 			r.watchesTail = false
-		} else if b < utf8.RuneSelf {
-			if r.held > 0 {
-				r.lastOuter = i
-				r.held = 0
-			}
-			if kind&edgeTail == 0 {
-				r.lastOuter = i + 1
-			}
 		} else {
-			r.incomplete[r.held] = b
-			r.held++
-			if utf8.FullRune(r.incomplete[:r.held]) {
-				c, n := utf8.DecodeRune(r.incomplete[:r.held])
-				if n != r.held || !(p.Prefix.Letters && unicode.IsLetter(c) || p.Prefix.Numbers && unicode.IsNumber(c)) {
-					r.lastOuter = i + 1
-				}
-				r.held = 0
-			}
+			r.trailingAlphabet.push(p.Prefix, i, b, kind&edgeTail != 0)
 		}
 	}
 	r.prev = b

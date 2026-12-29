@@ -90,6 +90,7 @@ type trackFixed struct {
 }
 
 type trackRuntime struct {
+	trailing   trailingCursor
 	prog       *Program
 	ctx        ContextFlag
 	trackKind  TrackKind
@@ -355,6 +356,7 @@ func (tr *trackRuntime) activateSubs(autoSubs, live uint64) {
 }
 
 func (tr *trackRuntime) resetCore(nc, ns int, initCtx ContextFlag, p *Program) {
+	tr.trailing.plan = nil
 	if len(tr.bounds) != 0 {
 		tr.bounds = tr.bounds[:0]
 	}
@@ -2787,6 +2789,9 @@ func (p *Program) stepTrackSlice(sc *Scratch, tr *trackRuntime, trackKind TrackK
 	var lang *languageCursor
 	if trackKind == TrackDecoded {
 		lang = sc.decodedLanguages
+		if cur == 0 {
+			tr.trailing.begin(sc.rawTrack.trailing.plan)
+		}
 	}
 	// The C decoder can hand off a prefix before finishC99Decoder publishes
 	// its final statistics. Callbacks already need NormRawRange on it.
@@ -2817,10 +2822,10 @@ func (p *Program) stepTrackSlice(sc *Scratch, tr *trackRuntime, trackKind TrackK
 			envelopes.start()
 		}
 	}
-	useC99 := envelopes == nil && variants == nil && lang == nil && z == nil && p.hasC99Fast() && limit-cur >= c99MinChunk && len(trackBuf) <= 0x7fffffff
+	useC99 := tr.trailing.plan == nil && envelopes == nil && variants == nil && lang == nil && z == nil && p.hasC99Fast() && limit-cur >= c99MinChunk && len(trackBuf) <= 0x7fffffff
 	skipUntil := cur
 	end := min(limit, len(trackBuf)-1)
-	plain := envelopes == nil && variants == nil && ref == nil && lang == nil && z == nil && !useC99 && p.plain != nil && tr.lexer.limit == 0 && tr.layout.limit == 0 && end-cur >= 6
+	plain := tr.trailing.plan == nil && envelopes == nil && variants == nil && ref == nil && lang == nil && z == nil && !useC99 && p.plain != nil && tr.lexer.limit == 0 && tr.layout.limit == 0 && end-cur >= 6
 	for cur < limit {
 		if plain && cur > 0 && end-cur >= 6 && !tr.livePrefix() && tr.activeProdMask <= 3 && tr.activeDFAMask|tr.activeSubMask == 0 && len(tr.runners) == 0 && !tr.hasPendingTrim {
 			cur = p.advancePlain(trackBuf, cur, end, plainLine, tr, nil)
@@ -2852,6 +2857,9 @@ func (p *Program) stepTrackSlice(sc *Scratch, tr *trackRuntime, trackKind TrackK
 		}
 		if z != nil && z.active && trackKind == TrackDecoded && !z.decoded(trackBuf[cur], cur) {
 			sc.cancelZeroSignal()
+		}
+		if tr.trailing.plan != nil {
+			tr.trailing.put(trackBuf[cur], cur)
 		}
 		if lang != nil {
 			lang.push(trackBuf[cur])
@@ -3106,7 +3114,7 @@ func (tr *trackRuntime) resetCleanTrack(p *Program) {
 // byte. Keep the inline decoder on that same cursor. Asking the native
 // decoder to advance one byte at a time would cross the ABI per action.
 func (sc *Scratch) needsStreamCursor() bool {
-	return sc.printable != nil || sc.mapped != nil || sc.envelopes != nil || sc.variants != nil || sc.references != nil && !sc.references.raw.closed
+	return sc.rawTrack.trailing.plan != nil || sc.printable != nil || sc.mapped != nil || sc.envelopes != nil || sc.variants != nil || sc.references != nil && !sc.references.raw.closed
 }
 
 func (p *Program) prepareLane(data []byte, initCtx ContextFlag, opts *StreamOptions, sc *Scratch, lv *scanLoopVars, forceC99 bool, mode regionMode, k *regionKernel) {
@@ -3200,6 +3208,10 @@ func (p *Program) prepareLane(data []byte, initCtx ContextFlag, opts *StreamOpti
 		tr.activateSubs(k.autoSubs, k.liveSubs)
 	}
 	tr.positions.reset(opts.CollectChainPositions)
+	tr.trailing.plan = nil
+	if q := opts.Trailing; q != nil && n > 0 && q.initial[data[0]] {
+		tr.trailing.begin(q)
+	}
 
 	decCap := k.decodeCap
 	decLimit := n
@@ -3365,7 +3377,7 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 			}
 			normView := sc.normBuf[:normOut]
 			decLim := normOut - decLookaheadLag
-			if sc.envelopes == nil && sc.variants == nil && sc.references == nil && sc.decodedLanguages == nil && decLim-lv.decTrackCur >= c99MinChunk &&
+			if sc.envelopes == nil && sc.variants == nil && sc.references == nil && sc.decodedLanguages == nil && sc.rawTrack.trailing.plan == nil && decLim-lv.decTrackCur >= c99MinChunk &&
 				sc.decTrack.curMachine == MachineMain && len(sc.decTrack.runners) <= c99RunnerCapacity &&
 				(sc.decTrack.activeDFAMask&^p.cPureDFAMask) == 0 && sc.decTrack.activeSubMask == 0 &&
 				sc.decTrack.layout.limit == 0 {
@@ -3426,7 +3438,7 @@ func (p *Program) advanceRaw(data []byte, startI, n int, initCtx ContextFlag, op
 		if sc.references != nil && !sc.references.raw.closed {
 			ref = &sc.references.raw
 		}
-		plain := sc.printable == nil && sc.mapped == nil && sc.envelopes == nil && sc.variants == nil && ref == nil && !sc.escaped.active && !sc.percentTerms.active && lv.bound == nil && n == len(data) && z == nil && batchSketch && p.plain != nil && opts.EnableInlineDecode == opts.EnableBase64Peek &&
+		plain := sc.rawTrack.trailing.plan == nil && sc.printable == nil && sc.mapped == nil && sc.envelopes == nil && sc.variants == nil && ref == nil && !sc.escaped.active && !sc.percentTerms.active && lv.bound == nil && n == len(data) && z == nil && batchSketch && p.plain != nil && opts.EnableInlineDecode == opts.EnableBase64Peek &&
 			collectMorph && sc.rawTrack.lexer.limit == 0 &&
 			sc.rawTrack.layout.limit == 0 && sc.content.enabled == 0
 		for i := startI; i < n; i++ {
@@ -3457,7 +3469,7 @@ func (p *Program) advanceRaw(data []byte, startI, n int, initCtx ContextFlag, op
 							}
 							normView := sc.normBuf[:normOut]
 							decLim := normOut - decLookaheadLag
-							if sc.envelopes == nil && sc.variants == nil && sc.references == nil && sc.decodedLanguages == nil && decLim-lv.decTrackCur >= c99MinChunk &&
+							if sc.envelopes == nil && sc.variants == nil && sc.references == nil && sc.decodedLanguages == nil && sc.rawTrack.trailing.plan == nil && decLim-lv.decTrackCur >= c99MinChunk &&
 								sc.decTrack.curMachine == MachineMain && len(sc.decTrack.runners) <= c99RunnerCapacity &&
 								(sc.decTrack.activeDFAMask&^p.cPureDFAMask) == 0 && sc.decTrack.activeSubMask == 0 &&
 								sc.decTrack.layout.limit == 0 {
@@ -3501,6 +3513,9 @@ func (p *Program) advanceRaw(data []byte, startI, n int, initCtx ContextFlag, op
 				}
 			}
 			b := data[i]
+			if sc.rawTrack.trailing.plan != nil {
+				sc.rawTrack.trailing.put(b, i)
+			}
 			if sc.variants != nil {
 				sc.variants.raw.before(b)
 			}
@@ -4119,7 +4134,7 @@ func (sc *Scratch) updateQuoteBracket(b byte) {
 // output dispatcher as the general loop. Do not bypass a pending
 // suffix, an anchored trie or an independent runner starter.
 func (p *Program) rawACMachine(opts StreamOptions) bool {
-	if len(p.viewTerms.bindings) != 0 || p.reference != nil || p.viewTerms.envelope != nil {
+	if opts.Trailing != nil || len(p.viewTerms.bindings) != 0 || p.reference != nil || p.viewTerms.envelope != nil {
 		return false
 	}
 	if len(p.machines) != 1 || p.numSubMachines != 0 || p.numParallelDFAs != 0 ||
@@ -4647,6 +4662,7 @@ func (p *Program) scanColumn(data []byte, initCtx ContextFlag, opts StreamOption
 	if sc != nil && sc.fastPolicy != 0 {
 		if cls := tryFastScalarGo(data, sc.fastPolicy, opts.FastIdentVetoMasks, opts.FastPrefix4Veto); cls != ScalarNone {
 			sc.Stats.BytesTotal = len(data)
+			sc.omitTrailing()
 			sc.Stats.FastScalarCertified = true
 			sc.Stats.ScalarClass = cls
 			sc.Stats.ZeroSignalCertified = false
@@ -4975,6 +4991,7 @@ func (p *Program) scanStreamArenaWS(inputs [][]byte, initCtx ContextFlag, opts S
 			sc := ws.bSc[k]
 			if cls, ok := p.checkC99FastCertified(sc, opts.EnableSyntaxWindow); ok {
 				sc.Stats.BytesTotal = len(ws.bData[k])
+				sc.omitTrailing()
 				sc.Stats.FastScalarCertified = true
 				sc.Stats.ScalarClass = cls
 				sc.Stats.ZeroSignalCertified = false
@@ -5049,6 +5066,7 @@ func (p *Program) scanStreamArenaWS(inputs [][]byte, initCtx ContextFlag, opts S
 		m := modeAt(idx)
 		if len(data) == 0 && sc.fastPolicy&FastScalarEmpty != 0 {
 			sc.Stats.BytesTotal = 0
+			sc.omitTrailing()
 			sc.Stats.FastScalarCertified = true
 			sc.Stats.ScalarClass = ScalarEmpty
 			sc.Stats.ZeroSignalCertified = false
@@ -5071,6 +5089,7 @@ func (p *Program) scanStreamArenaWS(inputs [][]byte, initCtx ContextFlag, opts S
 		if sc.fastPolicy != 0 && mayBeFastScalarO1(data, sc.fastPolicy) {
 			if cls := tryFastScalarGo(data, sc.fastPolicy, opts.FastIdentVetoMasks, opts.FastPrefix4Veto); cls != ScalarNone {
 				sc.Stats.BytesTotal = len(data)
+				sc.omitTrailing()
 				sc.Stats.FastScalarCertified = true
 				sc.Stats.ScalarClass = cls
 				sc.Stats.ZeroSignalCertified = false

@@ -1554,6 +1554,9 @@ func (mb *MachineBuilder) OnEOF(fn ActionFunc) {
 // StreamOptions configures optional inline decoding, morphology statistics, window entropy,
 // and N-gram sketch collection during a single-pass Program.ScanStream execution.
 type StreamOptions struct {
+	// Trailing subscribes to the ending alphabet on raw and decoded
+	// tracks, gated by the first byte of the original field.
+	Trailing              *TrailingClass
 	EnableInlineDecode    bool
 	MaxDecodeBytes        int
 	EnableBase64Peek      bool
