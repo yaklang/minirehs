@@ -73,9 +73,6 @@ func compileListSchema(spec ListSchema, names *TextPlan, projection listFragment
 // offsets are relative to the field, irrespective of chunk boundaries.
 // ExtraKnown distinguishes a zero classification from an inactive path.
 type ListEvent struct {
-	// Only WithMemberForms publishes these. The key and selected
-	// spelling can have different bounds, including across chunk cuts.
-	KeySpelling, SelectedSpelling ListFormEvidence
 	// FragmentPhrase and SpanPhrase are scoped separately. Only an
 	// opted-in, later, unassigned fragment may publish these outputs.
 	FragmentPhrase, SpanPhrase PhraseFacts
@@ -123,6 +120,7 @@ func (n *ListNameStore) Reset(storage []byte) {
 // ListReader can be resumed after any byte. Only a ListCursor borrows
 // the input slice. A reader created with Reader retains no chunk bytes.
 type ListReader struct {
+	memberReady                   bool
 	proof                         listCheckpoint
 	grammar                       *ListProgram
 	names                         *ListNameStore
@@ -135,10 +133,11 @@ type ListReader struct {
 }
 
 type listScan struct {
-	ledger   *ListValues
-	slot     uint8
-	mismatch bool
-	literal  uint16
+	keySpelling, selectedSpelling ListFormEvidence
+	ledger                        *ListValues
+	slot                          uint8
+	mismatch                      bool
+	literal                       uint16
 	listSpelling
 	memberStart       int
 	nameSideState     uint16
@@ -196,6 +195,7 @@ func (r *ListReader) Next(chunk []byte, final, extra bool, out *ListEvent) (used
 
 func (r *ListReader) next(chunk []byte, final, extra bool, out *ListEvent, raw []byte, names *ListNames) (used int, ok bool) {
 	if r.done {
+		r.memberReady = false
 		return 0, false
 	}
 	return r.consume(chunk, final, extra, out, raw, names, nil)
@@ -204,6 +204,7 @@ func (r *ListReader) next(chunk []byte, final, extra bool, out *ListEvent, raw [
 // consume is the sole list transition path for borrowed and chunked data.
 // An optional outer boundary stops the cursor before any following field.
 func (r *ListReader) consume(chunk []byte, final, extra bool, out *ListEvent, raw []byte, names *ListNames, frame *listBoundary) (used int, ok bool) {
+	r.memberReady = false
 	if r.projection != nil && len(chunk) > int(^uint(0)>>1)-r.projection.origin-r.pos {
 		r.done = true
 		r.last = Overflow
@@ -288,11 +289,11 @@ func (r *ListReader) acceptPairByte(b byte, at int, space bool, raw []byte, name
 		if space && at == item.End {
 			// This might be the last non-padding offset. A later symbol
 			// supersedes the checkpoint, even in a different chunk.
-			item.SelectedSpelling = s.result(m, at-s.memberStart)
+			s.selectedSpelling = s.result(m, at-s.memberStart)
 		}
 		if item.Equal < 0 && g.fields.table[b]&listAssign != 0 {
 			if at > item.Start {
-				item.KeySpelling = s.result(m, at-item.Start)
+				s.keySpelling = s.result(m, at-item.Start)
 			}
 		} else if i := at - s.memberStart; i < m.limit {
 			s.step(m.terms, i, b)
@@ -524,8 +525,9 @@ func (r *ListReader) complete(end int, out *ListEvent, raw []byte) {
 	g := r.grammar
 	e := &s.event
 	r.started = false
+	r.memberReady = g.members != nil
 	if m := g.members; m != nil && end == e.End {
-		e.SelectedSpelling = s.result(m, e.End-s.memberStart)
+		s.selectedSpelling = s.result(m, e.End-s.memberStart)
 	}
 	if e.Equal < 0 {
 		e.BadName = true

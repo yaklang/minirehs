@@ -68,3 +68,21 @@ func (s *listSpelling) result(m *memberProjection, n int) ListFormEvidence {
 	s.words.publish(p.contains, &v)
 	return ListFormEvidence{Flags: v.Forms, Known: true}
 }
+
+// MemberForms returns detached results for the last successful Next.
+// It is independent of ListEvent so consumers that do not subscribe
+// keep the same event schema and pay no additional delivery copy.
+func (r *ListReader) MemberForms() (key, selected ListFormEvidence) {
+	if r == nil || !r.memberReady {
+		return
+	}
+	return r.pair.keySpelling, r.pair.selectedSpelling
+}
+
+// MemberForms has the same lifetime and selection as ListReader.MemberForms.
+func (c *ListCursor) MemberForms() (key, selected ListFormEvidence) {
+	if c == nil {
+		return
+	}
+	return c.r.MemberForms()
+}

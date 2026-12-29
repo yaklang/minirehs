@@ -47,16 +47,59 @@ func TestListMemberSinglePass(t *testing.T) {
 				flags, _ := base.ProjectSpelling(v)
 				return ListFormEvidence{Flags: flags, Known: true}
 			}
-			for i := range want {
-				a := &want[i]
+			check := func(i int, key, selected ListFormEvidence) {
+				if i >= len(want) {
+					t.Fatalf("unexpected event %d", i)
+				}
+				a := want[i]
 				lo := a.Start
+				var k ListFormEvidence
 				if a.Equal > a.Start {
-					a.KeySpelling = project(src[lo:a.Equal])
+					k = project(src[lo:a.Equal])
 					if !a.NameMatch {
 						lo = a.Equal + 1
 					}
 				}
-				a.SelectedSpelling = project(src[lo:a.End])
+				if key != k || selected != project(src[lo:a.End]) {
+					t.Fatalf("event %d key %+v selected %+v", i, key, selected)
+				}
+			}
+			var ev ListEvent
+			c := p.Read(src)
+			i := 0
+			for c.Next(&ev, nil, false) {
+				k, v := c.MemberForms()
+				check(i, k, v)
+				i++
+			}
+			if i != len(want) {
+				t.Fatal("cursor missing event", i)
+			}
+			empty := func(k, v ListFormEvidence) {
+				if k != (ListFormEvidence{}) || v != (ListFormEvidence{}) {
+					t.Fatal("stale role result")
+				}
+			}
+			empty(c.MemberForms())
+			for cut := 0; cut <= len(src); cut++ {
+				r := p.Reader(nil)
+				i := 0
+				for j, b := range [][]byte{src[:cut], src[cut:]} {
+					for {
+						used, ok := r.Next(b, j == 1, false, &ev)
+						b = b[used:]
+						if !ok {
+							empty(r.MemberForms())
+							break
+						}
+						k, v := r.MemberForms()
+						check(i, k, v)
+						i++
+					}
+				}
+				if i != len(want) {
+					t.Fatal("stream missing event", cut, i)
+				}
 			}
 			contractCuts(t, p, src, want)
 			contractNoAllocs(t, p, src)
