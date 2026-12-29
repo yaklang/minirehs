@@ -107,10 +107,13 @@ func (s *RegionScope) current(out ragel.RegionOutput) ([]byte, bool) {
 	return raw, true
 }
 
-// HasTextTransferASCII checks MayHaveTextTransferASCII on the active region's raw spelling.
+// HasTextTransferASCII checks the raw printable subscription without fetching its source.
 func (s *RegionScope) HasTextTransferASCII(out ragel.RegionOutput) bool {
-	raw, ok := s.current(out)
-	return ok && len(raw) > 0 && MayHaveTextTransferASCII(raw)
+	if !s.inCallback || s.activeIdx != out.Index() || s.activeWidth != out.Width() {
+		return false
+	}
+	x, ok := ragel.ReadPrintable(out.Facts(), ragel.RawView)
+	return ok && x.Candidate
 }
 
 // ProveLimits runs bounded limit proof on the active delivered region.
@@ -152,6 +155,7 @@ func (s *RegionScope) Reduce(ws *Workspace, out ragel.RegionOutput, mode InputMo
 	if !ok {
 		return false
 	}
-	ws.ReduceField(raw, mode, req)
+	f := out.Facts()
+	ws.reduceField(raw, mode, req, &f)
 	return true
 }

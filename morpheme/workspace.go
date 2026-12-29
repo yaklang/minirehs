@@ -25,7 +25,7 @@ type laneState struct {
 	fences      fenceState
 	sequences   sequenceState
 	method      MemberCall
-	text        textTransfer
+	text        ragel.PrintableToken
 
 	// Rolling O(1) ring buffers + prefix/salient retained evidence arrays
 	atomRing    [AtomRingSize]Atom
@@ -87,6 +87,7 @@ type Workspace struct {
 	Ledger         ResourceLedger
 	finished       bool
 	transfer       bool
+	committedText  bool
 	observeOperand bool
 	observeColumns bool
 	observeLayout  bool
@@ -131,7 +132,7 @@ func (w *Workspace) Reset(cfg Config) {
 	w.Status = 0
 	w.Ledger = ResourceLedger{}
 	w.finished = false
-	w.transfer = false
+	w.transfer, w.committedText = false, false
 	w.observeOperand = false
 	w.observeColumns = false
 	w.observeLayout = false
@@ -640,7 +641,7 @@ func (w *Workspace) feedChunk(chunk []byte, tokens *ragel.LexemeCursor) {
 				continue
 			}
 		}
-		if wire && !w.observeColumns && !liveOperand && (!w.transfer || !w.lanes[1].active && w.lanes[0].text.invalid) &&
+		if wire && !w.observeColumns && !liveOperand && (!w.transfer || !w.lanes[1].active && w.lanes[0].text.Rejected()) &&
 			(!w.observeLayout || w.layout.invalid) && w.rawUTF8.bufLen == 0 {
 			if !w.lanes[1].active {
 				if n := w.feedASCIIFast(chunk[i:], tokens); n > 0 {

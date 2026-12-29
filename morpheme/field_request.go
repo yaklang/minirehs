@@ -24,6 +24,10 @@ type FieldRequest struct {
 // transport boundary and finish sequence. It never retains the field,
 // request or word cursor. For incremental input use Reset and FeedProjected.
 func (w *Workspace) ReduceField(raw []byte, mode InputMode, view FieldRequest) {
+	w.reduceField(raw, mode, view, nil)
+}
+
+func (w *Workspace) reduceField(raw []byte, mode InputMode, view FieldRequest, bound *ragel.RegionFacts) {
 	cfg := DefaultConfig()
 	cfg.Mode = mode
 	cfg.ActiveGrammars = view.ActiveGrammars
@@ -58,6 +62,7 @@ func (w *Workspace) ReduceField(raw []byte, mode InputMode, view FieldRequest) {
 	}
 	if view.Transfer && !view.Hypothesis {
 		w.ObserveTextTransfer()
+		w.committedText = bound != nil && w.transfer
 	}
 	if view.Compact && !view.Hypothesis {
 		w.ObserveEscapedFormValue()
@@ -67,6 +72,30 @@ func (w *Workspace) ReduceField(raw []byte, mode InputMode, view FieldRequest) {
 		w.ObserveEscapedLinePair()
 	}
 	w.feedField(raw, view.Words, view.Form)
+	if w.committedText {
+		k, spelling := 0, ragel.RawView
+		if w.DerivedChanged() {
+			k = 1
+			switch mode {
+			case ModeQuery, ModeForm:
+				spelling = ragel.FormView
+			case ModeJSON:
+				spelling = ragel.JSONView
+			default:
+				w.transfer = false
+			}
+		}
+		if w.transfer {
+			t := &w.lanes[k].text
+			if !t.Capture(*bound, spelling) {
+				w.transfer = false
+			}
+			if maxBytes := w.cfg.Budget.MaxDecodeBytes; maxBytes != 0 && t.DecodedBytes() > maxBytes {
+				w.transfer = false
+				w.Status |= StatusOverflowViews | StatusPartial
+			}
+		}
+	}
 	if cfg.DeclaredOnly {
 		w.InsertTransportBoundary()
 	}

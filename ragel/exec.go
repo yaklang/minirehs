@@ -15,18 +15,19 @@ type scratchFixed struct {
 // Scratch holds reusable, zero-allocation per-goroutine buffers and scan results
 // for executing a compiled *Program.
 type Scratch struct {
-	references               *trackReferences
-	variantStorage, variants *variantViews
-	mappedStorage, mapped    *mappedPair
-	envelopes                *envelopeViews
-	escaped                  jsonMaskState
-	percentTerms             percentMaskState
-	followers                *percentFollowers
-	decodedLanguages         *languageCursor
-	work                     workLane
-	rehsScratch              minirehs.Scratch
-	onMatch                  minirehs.MatchHandler
-	hitBuf                   []minirehs.Match
+	printableStore, printable *printableViews
+	references                *trackReferences
+	variantStorage, variants  *variantViews
+	mappedStorage, mapped     *mappedPair
+	envelopes                 *envelopeViews
+	escaped                   jsonMaskState
+	percentTerms              percentMaskState
+	followers                 *percentFollowers
+	decodedLanguages          *languageCursor
+	work                      workLane
+	rehsScratch               minirehs.Scratch
+	onMatch                   minirehs.MatchHandler
+	hitBuf                    []minirehs.Match
 
 	// Per-(chain, step) frontier tracking the latest match.To byte offset (-1 = unreached):
 	stepLastTo      []int32
@@ -164,6 +165,9 @@ func (p *Program) newScratch(regionLane bool) (*Scratch, error) {
 				}
 			}
 		}
+	}
+	if regionLane && p.viewTerms.printable != 0 {
+		sc.printableStore = new(printableViews)
 	}
 	if regionLane && p.viewTerms.mapped != nil {
 		sc.mappedStorage = new(mappedPair)

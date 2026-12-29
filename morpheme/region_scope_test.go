@@ -8,6 +8,9 @@ import (
 
 func TestRegionScopeEval(t *testing.T) {
 	b := ragel.NewBuilder()
+	if err := b.ObservePrintableTokens(ragel.RawView); err != nil {
+		t.Fatal(err)
+	}
 	f := b.Flag("eval")
 	b.OnMatch(b.Lit("eval"), func(c *ragel.ActionCtx) { c.SetFlag(f) })
 	prog, err := b.Compile()

@@ -3106,12 +3106,15 @@ func (tr *trackRuntime) resetCleanTrack(p *Program) {
 // byte. Keep the inline decoder on that same cursor. Asking the native
 // decoder to advance one byte at a time would cross the ABI per action.
 func (sc *Scratch) needsStreamCursor() bool {
-	return sc.mapped != nil || sc.envelopes != nil || sc.variants != nil || sc.references != nil && !sc.references.raw.closed
+	return sc.printable != nil || sc.mapped != nil || sc.envelopes != nil || sc.variants != nil || sc.references != nil && !sc.references.raw.closed
 }
 
 func (p *Program) prepareLane(data []byte, initCtx ContextFlag, opts *StreamOptions, sc *Scratch, lv *scanLoopVars, forceC99 bool, mode regionMode, k *regionKernel) {
 	n := len(data)
 	sc.resetStats(n, opts)
+	if sc.printableStore != nil {
+		sc.beginPrintable(p.viewTerms.printable, n)
+	}
 	if sc.mappedStorage != nil {
 		sc.mapped = nil
 		if m := p.viewTerms.mapped; n > 0 && n <= 3*m.limit {
@@ -3257,7 +3260,7 @@ func (p *Program) prepareLane(data []byte, initCtx ContextFlag, opts *StreamOpti
 	sc.preferNormSketch = false
 	// A derived spelling inherits its source prefix mask and UTF-8 DFA.
 	// These are producer dependencies even for a terms-only subscriber.
-	collectMorph := opts.CollectMorphology || sc.content.enabled != 0 || (len(p.viewTerms.bindings) != 0 || p.viewTerms.envelope != nil) && n <= max(p.viewTerms.jsonLimit, p.viewTerms.pctLimit)
+	collectMorph := opts.CollectMorphology || sc.content.enabled != 0 || sc.printable != nil || (len(p.viewTerms.bindings) != 0 || p.viewTerms.envelope != nil) && n <= max(p.viewTerms.jsonLimit, p.viewTerms.pctLimit)
 	// The identity view can share the final statistics when the raw
 	// scan and syntax cover the same bytes. Alternatives still need a
 	// running prefix until their last possible fork.
@@ -3423,11 +3426,11 @@ func (p *Program) advanceRaw(data []byte, startI, n int, initCtx ContextFlag, op
 		if sc.references != nil && !sc.references.raw.closed {
 			ref = &sc.references.raw
 		}
-		plain := sc.mapped == nil && sc.envelopes == nil && sc.variants == nil && ref == nil && !sc.escaped.active && !sc.percentTerms.active && lv.bound == nil && n == len(data) && z == nil && batchSketch && p.plain != nil && opts.EnableInlineDecode == opts.EnableBase64Peek &&
+		plain := sc.printable == nil && sc.mapped == nil && sc.envelopes == nil && sc.variants == nil && ref == nil && !sc.escaped.active && !sc.percentTerms.active && lv.bound == nil && n == len(data) && z == nil && batchSketch && p.plain != nil && opts.EnableInlineDecode == opts.EnableBase64Peek &&
 			collectMorph && sc.rawTrack.lexer.limit == 0 &&
 			sc.rawTrack.layout.limit == 0 && sc.content.enabled == 0
 		for i := startI; i < n; i++ {
-			if useC99 && sc.mapped == nil && sc.envelopes == nil && sc.variants == nil && ref == nil && !sc.escaped.active && !sc.percentTerms.active && i >= c99SkipUntil && n-i >= c99MinChunk &&
+			if useC99 && sc.printable == nil && sc.mapped == nil && sc.envelopes == nil && sc.variants == nil && ref == nil && !sc.escaped.active && !sc.percentTerms.active && i >= c99SkipUntil && n-i >= c99MinChunk &&
 				sc.rawTrack.curMachine == MachineMain && len(sc.rawTrack.runners) <= c99RunnerCapacity &&
 				(sc.rawTrack.activeDFAMask&^p.cPureDFAMask) == 0 && sc.rawTrack.activeSubMask == 0 {
 				newI := p.runC99RawFast(data, i, opts, sc, lv)
@@ -3504,6 +3507,10 @@ func (p *Program) advanceRaw(data []byte, startI, n int, initCtx ContextFlag, op
 			if fork && (b == '\\' || sc.escaped.active) {
 				if !sc.escaped.active {
 					sc.escaped.begin(sc, data, i, lv.utf8State)
+					if x := sc.printable; x != nil && i < MaxPrintableToken && p.viewTerms.printable&(1<<JSONView) != 0 {
+						x.escaped.fork(&x.raw)
+						sc.escaped.printable = &x.escaped
+					}
 					if e := sc.envelopes; e != nil && e.raw.def.escaped {
 						e.escaped.fork(&e.raw)
 						sc.escaped.envelope = &e.escaped
@@ -3527,6 +3534,10 @@ func (p *Program) advanceRaw(data []byte, startI, n int, initCtx ContextFlag, op
 			if pctFork && (b == '%' || b == '+' && pct.options.PlusAsSpace || sc.percentTerms.active) {
 				if !sc.percentTerms.active {
 					sc.percentTerms.begin(sc, data, i, lv.utf8State)
+					if x := sc.printable; x != nil && i < MaxPrintableToken && p.viewTerms.printable&(1<<FormView) != 0 {
+						x.form.fork(&x.raw)
+						sc.percentTerms.printable = &x.form
+					}
 					if x := sc.mapped; x != nil && i < p.viewTerms.mapped.limit {
 						x.percent = x.raw
 						sc.percentTerms.mapped = &x.percent
@@ -3609,6 +3620,9 @@ func (p *Program) advanceRaw(data []byte, startI, n int, initCtx ContextFlag, op
 						lv.asciiStart = i + 1
 					}
 					lv.utf8State = stepUTF8State(lv.utf8State, b)
+				}
+				if x := sc.printable; x != nil && !x.raw.invalid {
+					x.raw.Push(b)
 				}
 				if x := sc.mapped; x != nil && i < p.viewTerms.mapped.limit {
 					x.raw.push(b, lv.utf8State)
