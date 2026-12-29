@@ -12,14 +12,6 @@ func (g *CookieGrammar) WithFragmentPhrases(plan *PhrasePlan) (*CookieGrammar, e
 	}
 	c, h := *g, *g.compact
 	h.phrase = plan
-	var startMask [4]uint64
-	for b := 0; b < 256; b++ {
-		var probe cookiePhrases
-		if probe.outer(plan, byte(b), cookieSpace(byte(b))) || probe.whole.facts(plan) != (PhraseFacts{}) {
-			startMask[b>>6] |= uint64(1) << (b & 63)
-		}
-	}
-	h.phraseStart = startMask
 	c.compact = &h
 	return &c, nil
 }
@@ -35,6 +27,16 @@ type cookiePhrases struct {
 	previous, selected cookiePhraseEnd
 	beforeSpace        PhraseFacts
 	pendingSpace       bool
+}
+
+// Return the observer only while a suffix can still affect it.
+func (s *cookiePhrases) replay(p *PhrasePlan, raw []byte) *PhrasePlan {
+	for _, b := range raw {
+		if !s.outer(p, b, cookieSpace(b)) {
+			return nil
+		}
+	}
+	return p
 }
 
 // A dead DFA may still have a pending shorter endpoint during trailing

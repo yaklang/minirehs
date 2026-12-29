@@ -75,8 +75,11 @@ func (p *TextPlan) ClassifyString(text string) (uint64, Class, uint64) {
 
 func (p *TextPlan) classifyString(text string, forms *ASCIIClassifier) (uint64, Class, uint64) {
 	var ids, accepted uint64
+	if forms != nil && forms.maxLenLimit > 0 && len(text) >= forms.maxLenLimit {
+		forms = nil
+	}
 	if forms != nil && (len(text) == 0 || p.lex.ids == 0) {
-		return 0, 0, forms.Classify([]byte(text))
+		return 0, 0, forms.ClassifyString(text)
 	}
 	if forms != nil && p.fields == nil {
 		// The ordinary text reducer handles boundary lookahead and the
@@ -165,4 +168,36 @@ func (s *TextReader) stepFieldWords(c byte) {
 	}
 	s.positions, s.positions2 = x, y
 	s.Words |= a.wordBits(x&^a.terminal) | b.wordBits(y&^b.terminal)
+}
+
+// A complete prefix/substring view needs neither boundary history nor
+// end-of-field lookahead. Keep the exact byte mask even on folded views.
+func (l *grammarLexicon) prefixContainsView(data []byte) TextViewFacts {
+	f := TextViewFacts{Bytes: len(data)}
+	exact, folded := l.ac[0], l.ac[1]
+	var a, b uint16
+	for i, c := range data {
+		f.Mask[c>>6] |= uint64(1) << (c & 63)
+		var hits uint64
+		if exact != nil {
+			a, hits, _ = exact.Step(a, c)
+		}
+		if folded != nil {
+			var more uint64
+			b, more, _ = folded.Step(b, c)
+			hits |= more
+		}
+		if hits == 0 {
+			continue
+		}
+		f.Words |= hits & l.modes[WordContains]
+		for q := hits & l.modes[WordPrefix]; q != 0; q &= q - 1 {
+			k := bits.TrailingZeros64(q)
+			if int(l.size[k]) == i+1 {
+				f.Words |= 1 << k
+			}
+		}
+	}
+	f.Classes = l.classify(f.Words)
+	return f
 }

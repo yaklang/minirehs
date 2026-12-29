@@ -1,6 +1,9 @@
 package ragel
 
-import "errors"
+import (
+	"encoding/binary"
+	"errors"
+)
 
 // JSONRecords controls recognition of a second root. JSONTextLines also
 // emits intervening plain text until a line boundary or an object opener.
@@ -175,8 +178,8 @@ type JSONEvent struct {
 // SyntaxError records lexical and ordering errors. Complete applies to
 // strict framing only and becomes true only after final input. Fields
 // counts committed keys, string values, scalars and recovery runs. Events
-// also counts delimiters. DerivedBytes counts bytes copied by this reader,
-// independently of any component grammar's own budgets and statistics.
+// also counts delimiters. DerivedBytes charges the bounded decoded view
+// even when a cursor defers copying it until Decoded is called.
 type JSONSummary struct {
 	GrammarStats
 	Status                        GrammarStatus
@@ -222,7 +225,8 @@ type jsonContainerState struct {
 	str                                      JSONStringReader
 	num                                      JSONScalarReader
 	lex                                      *GrammarStream
-	key, copied                              bool
+	data                                     []byte
+	key, copied, deferredCopy                bool
 	capacity, pendingUTF                     int
 	plainUTF                                 uint32
 }
@@ -251,7 +255,7 @@ func (r *JSONContainerReader) ResetFields(p *JSONContainerPlan, start int, scrat
 		return errGrammarOffset
 	}
 	r.jsonContainerState = jsonContainerState{p: p, start: start, pos: start, lex: scratch}
-	r.spelling = JSONSpelling{}
+	r.spelling.Exact = ""
 	r.delimiters.active = p.spec.CheckDelimiters
 	if scratch != nil {
 		scratch.Reset(p.components.Plan, observe)
@@ -298,8 +302,22 @@ func (r *JSONContainerReader) KeyView() JSONKeyView {
 	}
 }
 
-func (r *JSONContainerReader) Scalar() JSONScalar     { return r.num.token }
-func (r *JSONContainerReader) Spelling() JSONSpelling { return r.spelling }
+func (r *JSONContainerReader) Scalar() JSONScalar { return r.num.token }
+func (r *JSONContainerReader) Spelling() JSONSpelling {
+	if r.str.plan == nil || r.str.plan.mapping == nil {
+		return JSONSpelling{}
+	}
+	// The inline buffer is reused. Keep the returned value independent
+	// of previous tokens, including when compared as a whole struct.
+	v := r.spelling
+	// A chunked reader may have buffered a provisional prefix before
+	// discovering that the spelling is unavailable. A cursor can skip it.
+	if !v.Available {
+		v.n = 0
+	}
+	clear(v.data[v.n:])
+	return v
+}
 func (r *JSONContainerReader) Field() FieldFacts {
 	if r.lex == nil || r.lex.active {
 		return FieldFacts{}
@@ -311,6 +329,12 @@ func (r *JSONContainerReader) Decoded() []byte {
 		return nil
 	}
 	n := min(r.capacity, r.str.facts.Bytes)
+	if r.deferredCopy {
+		r.deferredCopy = false
+		if start := r.str.facts.Start; n > 0 && start >= 0 && start+n <= len(r.data) {
+			copy(r.buf[:n], r.data[start:start+n])
+		}
+	}
 	return r.buf[:n:n]
 }
 
@@ -416,9 +440,21 @@ func (r *JSONContainerReader) finish() {
 	}
 }
 
+// Keep the normal transition inline. A false result requires commitSlow
+// to account for recovery or the event limit before reading another byte.
 func (r *JSONContainerReader) commit(out *JSONEvent) bool {
 	e, s := &r.event, &r.summary
 	r.phase = jsonBetween
+	if !r.recovering && e.Status == 0 && s.Events < r.p.spec.Limits.Events {
+		s.Events++
+		*out = *e
+		return true
+	}
+	return false
+}
+
+func (r *JSONContainerReader) commitSlow(out *JSONEvent) bool {
+	e, s := &r.event, &r.summary
 	if e.Status&Invalid != 0 {
 		r.recovering = true
 	}
@@ -547,7 +583,6 @@ func (r *JSONContainerReader) newRoot(c byte) bool {
 // and drains the same EOF transitions as Next(chunk, true, out).
 type JSONCursor struct {
 	JSONContainerReader
-	data []byte
 	// ProbeContainers yields JSONPrefix before a value starting with
 	// '{' or '[' inside a double-quoted string. ProbeNext requests a
 	// handoff for any double-quoted value at the next token. Neither
@@ -612,7 +647,7 @@ func (c *JSONCursor) nextEvent(out *JSONEvent, end int, escaped bool) bool {
 	if c.p == nil || out == nil || c.pos > len(c.data) {
 		return false
 	}
-	probe := jsonProbe{containers: c.ProbeContainers, any: c.ProbeNext, end: end, escaped: escaped}
+	probe := jsonProbe{containers: c.ProbeContainers, any: c.ProbeNext, end: end, escaped: escaped, deferCopy: c.phase == jsonBetween}
 	c.ProbeNext, c.probing = false, false
 	ok := c.next(c.data[c.pos:], true, out, &probe)
 	c.probing = ok && out.Kind == JSONPrefix
@@ -631,7 +666,7 @@ func (c *JSONCursor) AdvancePrefix(end int) error {
 	if end < c.pos || end > len(c.data) {
 		return errGrammarOffset
 	}
-	c.probing = false
+	c.probing, c.deferredCopy = false, false
 	if end != c.pos {
 		c.pos = end
 		c.str.facts.Start, c.str.facts.End = end, end
@@ -641,8 +676,8 @@ func (c *JSONCursor) AdvancePrefix(end int) error {
 }
 
 type jsonProbe struct {
-	containers, any, escaped bool
-	end                      int
+	containers, any, escaped, deferCopy bool
+	end                                 int
 }
 
 func (r *JSONContainerReader) next(b []byte, final bool, out *JSONEvent, probe *jsonProbe) bool {
@@ -650,13 +685,22 @@ func (r *JSONContainerReader) next(b []byte, final bool, out *JSONEvent, probe *
 	for !r.done {
 		i := r.pos - base
 		if r.phase == jsonBetween {
-			for i < len(b) && jsonSpace(b[i]) && (r.p.spec.Records != JSONQuotedRecord || b[i] == ' ') {
-				if b[i] == '\n' || b[i] == '\r' {
-					r.newline = true
+			if i < len(b) && b[i] <= ' ' {
+				for i < len(b) {
+					if b[i] == ' ' {
+						if len(b)-i >= 8 && binary.LittleEndian.Uint64(b[i:]) == 0x2020202020202020 {
+							i += 8
+							continue
+						}
+					} else if r.p.spec.Records == JSONQuotedRecord || !jsonSpace(b[i]) {
+						break
+					} else if b[i] == '\n' || b[i] == '\r' {
+						r.newline = true
+					}
+					i++
 				}
-				i++
+				r.pos = base + i
 			}
-			r.pos = base + i
 			if i == len(b) {
 				if final {
 					r.finish()
@@ -677,25 +721,19 @@ func (r *JSONContainerReader) next(b []byte, final bool, out *JSONEvent, probe *
 				switch c {
 				case '{', '[', '}', ']', ',', ':':
 					r.punctuation(c)
-					if r.commit(out) {
-						return true
-					}
-					continue
+					goto commit
 				case '"':
 					if spec.Records == JSONQuotedRecord {
 						r.unknownByte()
-						if r.commit(out) {
-							return true
-						}
-						continue
+						goto commit
 					}
 					r.pos++
-					r.startString(jsonStringBody)
+					handoff := probe != nil && (probe.any || probe.containers && i+1 < len(b) && (b[i+1] == '{' || b[i+1] == '['))
+					r.startString(jsonStringBody, final && !handoff && (probe == nil || probe.end == 0))
 					if probe != nil && probe.end != 0 && r.borrowQuote(probe, b, base) {
 						break
 					}
-					if probe != nil && !r.key && r.lex == nil && r.summary.Events < spec.Limits.Events &&
-						(probe.any || probe.containers && i+1 < len(b) && (b[i+1] == '{' || b[i+1] == '[')) {
+					if handoff && !r.key && r.lex == nil && r.summary.Events < spec.Limits.Events {
 						*out = r.event
 						out.Kind, out.End, out.Status = JSONPrefix, r.pos, Partial|Pending
 						return true
@@ -708,9 +746,9 @@ func (r *JSONContainerReader) next(b []byte, final bool, out *JSONEvent, probe *
 						r.phase = jsonQuotedBegin
 					case extensions && spec.SingleQuotes && c == '\'':
 						r.pos++
-						r.startString(jsonSingleBody)
+						r.startString(jsonSingleBody, false)
 					case extensions && spec.BareKeys && r.state.WantsKey() && jsonBareStart(c):
-						r.startString(jsonBare)
+						r.startString(jsonBare, false)
 					case (r.expect || !spec.Loose && r.state == 0) && jsonPrimitiveStart(c):
 						r.phase = jsonPrimitive
 						if spec.Loose {
@@ -720,10 +758,7 @@ func (r *JSONContainerReader) next(b []byte, final bool, out *JSONEvent, probe *
 						r.beginField(r.p.components.Scalar, r.pos)
 					case spec.Records == JSONQuotedRecord:
 						r.unknownByte()
-						if r.commit(out) {
-							return true
-						}
-						continue
+						goto commit
 					case spec.Loose:
 						r.pos++
 						continue
@@ -746,17 +781,14 @@ func (r *JSONContainerReader) next(b []byte, final bool, out *JSONEvent, probe *
 			}
 			if i == len(b) || b[i] != '"' {
 				r.unknownByte()
-				if r.commit(out) {
-					return true
-				}
-				continue
+				goto commit
 			}
 			r.pos++
 			i++
-			r.startString(jsonQuotedBody)
+			r.startString(jsonQuotedBody, false)
 			fallthrough
 		case jsonStringBody, jsonSingleBody, jsonBare, jsonDecide, jsonQuotedBody, jsonQuotedEnd:
-			if !r.continueString(b[i:], final) {
+			if !r.continueString(b[i:], final, probe) {
 				return false
 			}
 		case jsonPrimitive:
@@ -770,7 +802,8 @@ func (r *JSONContainerReader) next(b []byte, final bool, out *JSONEvent, probe *
 				return false
 			}
 		}
-		if r.commit(out) {
+	commit:
+		if r.commit(out) || r.commitSlow(out) {
 			return true
 		}
 	}

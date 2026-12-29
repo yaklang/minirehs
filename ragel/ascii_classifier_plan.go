@@ -35,7 +35,61 @@ func compileClassifier(states []*asciiSubset) *ASCIIClassifier {
 		}
 	}
 	m.blocks = compileClassifierBlocks(m.next, class, reps, len(states)+1-len(roots))
+	if ml := classifierMaxAcceptLen(m.next, m.output, reps[1:]); ml >= 0 {
+		m.maxLenLimit = ml + 1
+	}
 	return m
+}
+
+// classifierMaxAcceptLen computes the exact maximum length accepted by a minimized
+// ASCII DFA when it is acyclic from state 1, or -1 if any cycle is reachable.
+func classifierMaxAcceptLen(next [][256]uint16, output []uint64, alphabet []byte) int {
+	n := len(next)
+	if n < 2 {
+		return -1
+	}
+	color := make([]uint8, n) // 0 unvisited, 1 visiting, 2 done
+	memo := make([]int, n)
+	cyclic := false
+	var dfs func(u uint16) int
+	dfs = func(u uint16) int {
+		if color[u] == 1 {
+			cyclic = true
+			return -1
+		}
+		if color[u] == 2 {
+			return memo[u]
+		}
+		color[u] = 1
+		best := -2 // no accepting state reachable
+		if output[u] != 0 {
+			best = 0
+		}
+		for _, c := range alphabet {
+			v := next[u][c]
+			if v == 0 {
+				continue
+			}
+			d := dfs(v)
+			if cyclic {
+				return -1
+			}
+			if d >= 0 && d+1 > best {
+				best = d + 1
+			}
+		}
+		color[u] = 2
+		memo[u] = best
+		return best
+	}
+	best := dfs(1)
+	if cyclic {
+		return -1
+	}
+	if best < 0 {
+		return 0
+	}
+	return best
 }
 
 // DeadDFAState is 0xffff. The remaining subset IDs are zero-based.

@@ -220,3 +220,28 @@ func TestJSONStringRunBoundaries(t *testing.T) {
 		}
 	}
 }
+
+func TestJSONStringRawPrefixLanes(t *testing.T) {
+	var spec JSONStringSpec
+	for i := range spec.RawTags {
+		spec.RawTags[i] = 1 << (i & 15)
+	}
+	p, err := CompileJSONStrings(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for lane := 0; lane < 8; lane++ {
+		for c := 0; c < 256; c++ {
+			b := []byte("12345678abcdefgh\"tail")
+			b[8+lane] = byte(c)
+			var tags uint32
+			end := 0
+			for ; end < len(b) && p.raw[b[end]]&jsonTextStop == 0; end++ {
+				tags |= p.raw[b[end]]
+			}
+			if got, mask := p.rawPrefix(b); got != end || mask != tags {
+				t.Fatalf("lane %d byte %x got %d/%x want %d/%x", lane, c, got, mask, end, tags)
+			}
+		}
+	}
+}

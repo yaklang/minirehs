@@ -290,7 +290,7 @@ func (s *cookieScan) name(g *CookieGrammar, b byte, at int, space bool, proof *c
 		}
 		// The same register is reinitialized at '=' for the value.
 		if d.nameSide != nil && s.formState != 0 {
-			s.formState = d.nameSide.next[s.formState][b]
+			s.formState = d.nameSideNext[int(s.formState)<<d.nameSideShift|int(d.nameSideClass[b])]
 		}
 		s.actions |= s.head
 		out := &d.out[s.head&headRow]
@@ -358,7 +358,7 @@ func (s *cookieScan) equal(g *CookieGrammar, at int, raw []byte, names *CookieNa
 		e.NameKnown = d.names
 		e.NameClasses, e.NameForms = s.pendingClasses|last.nameEnd, last.forms
 		if d.nameSide != nil {
-			e.NameForms = d.nameSide.output[s.formState]
+			e.NameForms = d.nameSideOut[s.formState]
 		}
 		e.NameMatch = s.actions&headContains != 0 || last.exact
 		e.BadName = s.actions&headInvalid != 0 || e.Start == at
@@ -410,7 +410,7 @@ func (s *cookieScan) value(g *CookieGrammar, b byte, i int, space bool) {
 		s.obj.step(p.objects, b, i)
 		if g.object != nil && s.forms && s.obj.candidate&1 != 0 {
 			d := g.object
-			s.extraState = d.lex[int(s.extraState)*d.width+int(d.class[b])]
+			s.extraState = d.lex[int(s.extraState)<<d.shift|int(d.class[b])]
 		}
 	}
 	if s.extra && (g.extraLimit == 0 || i < g.extraLimit) {

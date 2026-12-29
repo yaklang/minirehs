@@ -31,6 +31,9 @@ func (g *CookieGrammar) WithValueContains(bit uint64, words ...string) (*CookieG
 			return nil, errors.New("ragel: value word position limit")
 		}
 		p.begin |= 1 << pos
+		if len(term) == 1 {
+			p.hasLen1 = true
+		}
 		src := bits.TrailingZeros64(names.words[i]) - len(term) + 1
 		for n := range len(term) {
 			c := term[n]
@@ -41,8 +44,11 @@ func (g *CookieGrammar) WithValueContains(bit uint64, words ...string) (*CookieG
 			for x := range p.byteStep {
 				if names.key[x].positions&(1<<(src+n)) != 0 {
 					p.byteStep[x] |= 1 << (pos + n)
-					if n == 0 {
+					switch n {
+					case 0:
 						p.first[x>>6] |= 1 << (x & 63)
+					case 1:
+						p.second[x>>6] |= 1 << (x & 63)
 					}
 				}
 			}
@@ -76,7 +82,8 @@ func (g *CookieGrammar) WithValueContains(bit uint64, words ...string) (*CookieG
 
 type cookieContains struct {
 	begin, both, last, end, output uint64
-	first                          [2]uint64
+	first, second                  [2]uint64
+	hasLen1                        bool
 	head                           [2]cookieWordState
 	byteStep                       [128]uint64
 }
@@ -93,6 +100,23 @@ func (x *cookieWordState) pair(p *cookieContains, w uint64) {
 	a = (a<<1 | begin) & p.byteStep[byte(w>>8)&127]
 	x.active = a
 	x.seen = s | a
+}
+
+// startBlock returns true when the block needs ordered transitions.
+// Without an incoming prefix, a one-byte term or any second symbol,
+// only the final byte can leave a prefix for the next block.
+func (x *cookieWordState) startBlock(p *cookieContains, w, lo, hi uint64) bool {
+	if x.active != 0 {
+		return true
+	}
+	if p.first[0]&lo|p.first[1]&hi == 0 {
+		return false
+	}
+	if p.hasLen1 || p.second[0]&lo|p.second[1]&hi != 0 {
+		return true
+	}
+	x.active = p.begin & p.byteStep[byte(w>>56)&127]
+	return false
 }
 
 func (x *cookieWordState) block(p *cookieContains, w uint64) {

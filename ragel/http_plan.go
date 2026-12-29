@@ -1,6 +1,9 @@
 package ragel
 
-import "errors"
+import (
+	"encoding/binary"
+	"errors"
+)
 
 // HTTPSpec binds one direction of a message. Role zero disables that
 // control. A field has one value grammar. Terms maps other roles to
@@ -268,21 +271,7 @@ func (v *httpValue) put(c *HTTPControl, b byte, pos int) {
 			v.zero = b == '0'
 		}
 		v.end = pos + 1
-		if v.gap || b < '0' || b > '9' {
-			c.InvalidLength = true
-			return
-		}
-		if c.InvalidLength || c.TooLarge {
-			return
-		}
-		const maxInt = int(^uint(0) >> 1)
-		d := int(b - '0')
-		if c.Length > (maxInt-d)/10 {
-			c.TooLarge, c.Length = true, maxInt
-		} else {
-			c.Length = c.Length*10 + d
-			c.TooLarge = v.limit >= 0 && c.Length > v.limit
-		}
+		c.lengthDigit(b, v.gap, v.limit)
 		return
 	}
 	if padding {
@@ -325,13 +314,7 @@ func (v *httpValue) finish(c *HTTPControl, lineEnd int) (start, end int) {
 	case HTTPSetCookie:
 		c.SetCookie.commit(&v.set, v.end)
 	case HTTPLength:
-		c.LeadingZero = n > 1 && v.zero
-		if n == 0 || c.InvalidLength {
-			c.Status |= Invalid | Recovered
-		}
-		if c.TooLarge {
-			c.Status |= Overflow
-		}
+		c.finishLength(n, v.zero)
 	case HTTPMedia:
 		if n == 0 {
 			v.startMedia(v.start)
@@ -367,18 +350,48 @@ func (v *httpValue) finish(c *HTTPControl, lineEnd int) (start, end int) {
 // Header grammar, presence masks, length and lexical observations share
 // a single cursor. CR padding never requires a backwards scan.
 func (p *HTTPPlan) controlLine(data []byte, n, limit int, f *HeaderLine, c *HTTPControl, columns *HeaderColumns) (line, rest []byte) {
-	if p.actions[f.ID].kind == HTTPPlain && (columns == nil || columns.action == nil) {
-		c.Kind = HTTPPlain
-		var exact *ExactWords
-		if p.values != nil {
-			exact = p.values.byID[f.ID]
-			c.ExactKnown = exact != nil
+	switch p.actions[f.ID].kind {
+	case HTTPPlain:
+		if columns != nil && columns.action != nil {
+			return p.plainColumnLine(data, n, f, c, columns)
 		}
-		valTab := &p.headers.value
-		end, vStart, vEnd := n, n, n
-		var seen uint32
-		i := n
-		for i < len(data) {
+	case HTTPLength:
+		if columns == nil || columns.action == nil {
+			return p.lengthLine(data, n, limit, f, c)
+		}
+		fallthrough
+	default:
+		return p.typedLine(data, n, limit, f, c, columns)
+	}
+	c.Kind = HTTPPlain
+	var exact *ExactWords
+	var exactID, miss uint16
+	if p.values != nil {
+		exact = p.values.byID[f.ID]
+		c.ExactKnown = exact != nil
+	}
+	valTab := &p.headers.value
+	end, vStart, vEnd := n, n, n
+	var seen uint32
+	i := n
+	// Leading OWS is outside the dictionary.
+	for i < len(data) && cookieSpace(data[i]) {
+		b := data[i]
+		if b == '\n' {
+			rest = data[i+1:]
+			goto plainDone
+		}
+		seen |= valTab[b]
+		if b != '\r' {
+			end = i + 1
+		}
+		i++
+		vStart, vEnd = i, i
+	}
+	if exact != nil {
+		miss = exact.out[0]
+		node := uint16(1)
+		for i < len(data) && node != 0 {
 			b := data[i]
 			if b == '\n' {
 				rest = data[i+1:]
@@ -388,101 +401,159 @@ func (p *HTTPPlan) controlLine(data []byte, n, limit int, f *HeaderLine, c *HTTP
 			if b != '\r' {
 				end = i + 1
 			}
+			node = exact.next[int(node)*exact.width+int(exact.class[b])]
 			if !cookieSpace(b) {
-				break
+				exactID = exact.out[node]
+				vEnd = i + 1
 			}
-			vStart, vEnd = i+1, i+1
 			i++
 		}
-		if exact != nil {
-			node := uint16(1)
-			for i < len(data) && node != 0 {
-				b := data[i]
-				if b == '\n' {
-					rest = data[i+1:]
-					goto plainDone
-				}
-				seen |= valTab[b]
-				if b != '\r' {
-					end = i + 1
-				}
-				node = exact.next[int(node)*exact.width+int(exact.class[b])]
-				if !cookieSpace(b) {
-					c.ExactID = exact.out[node]
-					vEnd = i + 1
-				}
-				i++
-			}
-			if i < len(data) {
-				out0 := exact.out[0]
-				for i < len(data) {
-					if len(data)-i >= 4 {
-						b0, b1, b2, b3 := data[i], data[i+1], data[i+2], data[i+3]
-						if b0 > ' ' && b1 > ' ' && b2 > ' ' && b3 > ' ' {
-							seen |= valTab[b0] | valTab[b1] | valTab[b2] | valTab[b3]
-							end = i + 4
-							vEnd = i + 4
-							c.ExactID = out0
-							i += 4
-							continue
-						}
-					}
-					b := data[i]
-					if b == '\n' {
-						rest = data[i+1:]
-						break
-					}
-					seen |= valTab[b]
-					if b != '\r' {
-						end = i + 1
-					}
-					if !cookieSpace(b) {
-						c.ExactID = out0
-						vEnd = i + 1
-					}
-					i++
-				}
-			}
-		} else {
-			for i < len(data) {
-				if len(data)-i >= 4 {
-					b0, b1, b2, b3 := data[i], data[i+1], data[i+2], data[i+3]
-					if b0 > ' ' && b1 > ' ' && b2 > ' ' && b3 > ' ' {
-						seen |= valTab[b0] | valTab[b1] | valTab[b2] | valTab[b3]
-						end = i + 4
-						vEnd = i + 4
-						i += 4
-						continue
-					}
-				}
-				b := data[i]
-				if b == '\n' {
-					rest = data[i+1:]
-					break
-				}
-				seen |= valTab[b]
-				if b != '\r' {
-					end = i + 1
-				}
-				if !cookieSpace(b) {
-					vEnd = i + 1
-				}
-				i++
+	}
+	for i < len(data) {
+		if len(data)-i >= 8 {
+			const ones = 0x0101010101010101
+			word := binary.LittleEndian.Uint64(data[i:])
+			if (word|(word-'!'*ones))&(0x80*ones) == 0 {
+				seen |= valTab[byte(word)] | valTab[byte(word>>8)] | valTab[byte(word>>16)] | valTab[byte(word>>24)] |
+					valTab[byte(word>>32)] | valTab[byte(word>>40)] | valTab[byte(word>>48)] | valTab[byte(word>>56)]
+				i += 8
+				end, vEnd, exactID = i, i, miss
+				continue
 			}
 		}
-	plainDone:
-		if vStart > end {
-			vStart, vEnd = end, end
+		b := data[i]
+		if b == '\n' {
+			rest = data[i+1:]
+			break
+		}
+		seen |= valTab[b]
+		if b != '\r' {
+			end = i + 1
+		}
+		if !cookieSpace(b) {
+			vEnd, exactID = i+1, miss
+		}
+		i++
+	}
+plainDone:
+	if vStart > end {
+		vStart, vEnd = end, end
+	}
+	c.ExactID = exactID
+	f.HasNUL = f.HasNUL || seen&headerNUL != 0
+	f.ValueTags = uint16(seen) & f.ValueMask
+	f.ValueStart, f.ValueEnd = vStart, vEnd
+	return data[:end], rest
+}
+
+// Column projections carry their own per-byte state. Keep the word
+// scanner and its live registers out of this loop.
+func (p *HTTPPlan) plainColumnLine(data []byte, n int, f *HeaderLine, c *HTTPControl, columns *HeaderColumns) (line, rest []byte) {
+	c.Kind = HTTPPlain
+	var exact *ExactWords
+	if p.values != nil {
+		exact = p.values.byID[f.ID]
+		c.ExactKnown = exact != nil
+	}
+	i, end := n, n
+	if exact == nil && f.ValueMask == 0 {
+		f.ValueTags = 0
+		for ; i < len(data); i++ {
+			b := data[i]
+			if b == '\n' {
+				rest = data[i+1:]
+				break
+			}
+			if b == 0 {
+				f.HasNUL = true
+			}
+			if b != '\r' {
+				end = i + 1
+			}
+			columns.step(b)
+		}
+	} else {
+		node := uint16(1)
+		valTab := &p.headers.value
+		var seen uint32
+		for ; i < len(data); i++ {
+			b := data[i]
+			if b == '\n' {
+				rest = data[i+1:]
+				break
+			}
+			seen |= valTab[b]
+			if b != '\r' {
+				end = i + 1
+			}
+			if exact != nil {
+				padding := cookieSpace(b)
+				if padding && columns.live.n == 0 {
+					continue
+				}
+				if node != 0 {
+					node = exact.next[int(node)*exact.width+int(exact.class[b])]
+				}
+				if !padding {
+					c.ExactID = exact.out[node]
+				}
+			}
+			columns.step(b)
 		}
 		f.HasNUL = f.HasNUL || seen&headerNUL != 0
 		f.ValueTags = uint16(seen) & f.ValueMask
-		f.ValueStart, f.ValueEnd = vStart, vEnd
-		return data[:end], rest
 	}
-	var v httpValue
-	v.begin(p, f.ID, n, limit, c)
-	end := n
+	// The live column excludes leading padding. Its checkpoint also
+	// excludes the final gap, including CRs outside the physical line.
+	f.ValueStart = min(end, i-columns.live.n)
+	f.ValueEnd = f.ValueStart + columns.live.n
+	if columns.gap {
+		f.ValueEnd = f.ValueStart + columns.checkpoint.n
+	}
+	return data[:end], rest
+}
+
+func (c *HTTPControl) lengthDigit(b byte, gap bool, limit int) {
+	if gap || b < '0' || b > '9' {
+		c.InvalidLength = true
+		return
+	}
+	if c.InvalidLength || c.TooLarge {
+		return
+	}
+	const maxInt = int(^uint(0) >> 1)
+	d := int(b - '0')
+	if c.Length > (maxInt-d)/10 {
+		c.TooLarge, c.Length = true, maxInt
+	} else {
+		c.Length = c.Length*10 + d
+		c.TooLarge = limit >= 0 && c.Length > limit
+	}
+}
+
+func (c *HTTPControl) finishLength(n int, zero bool) {
+	c.LeadingZero = n > 1 && zero
+	if n == 0 || c.InvalidLength {
+		c.Status |= Invalid | Recovered
+	}
+	if c.TooLarge {
+		c.Status |= Overflow
+	}
+}
+
+// A decimal field needs only the trim points and two flags in addition
+// to its output. Share the numeric rules with the incremental reader.
+func (p *HTTPPlan) lengthLine(data []byte, n, limit int, f *HeaderLine, c *HTTPControl) (line, rest []byte) {
+	c.Kind = HTTPLength
+	var exact *ExactWords
+	if p.values != nil {
+		exact = p.values.byID[f.ID]
+		c.ExactKnown = exact != nil
+	}
+	node := uint16(1)
+	end, start, last := n, n, n
 	var seen uint32
+	var gap, zero bool
 	for i := n; i < len(data); i++ {
 		b := data[i]
 		if b == '\n' {
@@ -493,8 +564,65 @@ func (p *HTTPPlan) controlLine(data []byte, n, limit int, f *HeaderLine, c *HTTP
 			end = i + 1
 		}
 		seen |= p.headers.value[b]
-		v.put(c, b, i)
-		if columns != nil && columns.action != nil {
+		padding := cookieSpace(b)
+		if padding && i == start {
+			start, last = i+1, i+1
+			continue
+		}
+		if exact != nil && node != 0 {
+			node = exact.next[int(node)*exact.width+int(exact.class[b])]
+		}
+		if padding {
+			gap = true
+			continue
+		}
+		if exact != nil {
+			c.ExactID = exact.out[node]
+		}
+		if i == start {
+			zero = b == '0'
+		}
+		last = i + 1
+		c.lengthDigit(b, gap, limit)
+	}
+	c.finishLength(last-start, zero)
+	f.HasNUL = f.HasNUL || seen&headerNUL != 0
+	f.ValueTags = uint16(seen) & f.ValueMask
+	f.ValueStart, f.ValueEnd = min(start, end), min(last, end)
+	return data[:end], rest
+}
+
+// Only typed controls need the full incremental value state.
+func (p *HTTPPlan) typedLine(data []byte, n, limit int, f *HeaderLine, c *HTTPControl, columns *HeaderColumns) (line, rest []byte) {
+	var v httpValue
+	v.begin(p, f.ID, n, limit, c)
+	end := n
+	var seen uint32
+	if columns == nil || columns.action == nil {
+		for i := n; i < len(data); i++ {
+			b := data[i]
+			if b == '\n' {
+				rest = data[i+1:]
+				break
+			}
+			if b != '\r' {
+				end = i + 1
+			}
+			seen |= p.headers.value[b]
+			v.put(c, b, i)
+		}
+	} else {
+		for i := n; i < len(data); i++ {
+			b := data[i]
+			if b == '\n' {
+				rest = data[i+1:]
+				break
+			}
+			if b != '\r' {
+				end = i + 1
+			}
+			seen |= p.headers.value[b]
+			v.put(c, b, i)
 			columns.step(b)
 		}
 	}

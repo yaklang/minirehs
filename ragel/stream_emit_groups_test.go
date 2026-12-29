@@ -77,6 +77,61 @@ func TestForkEmissionGroups(t *testing.T) {
 	}
 }
 
+func TestStreamFastParityCleanReuse(t *testing.T) {
+	p := contentProgram(t)
+	opts := contentOptions()
+	opts.ContentMinBytes = 0
+	opts.SkipLegacyMaterialize = true
+	opts.CollectChainPositions = true
+	plan, err := p.CompileRegionPlan(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan.kernel.start == nil {
+		t.Skip("requires compiled native startup")
+	}
+	sc := newContentScratch(t, p)
+	ws := &arenaExecWorkspace{plan: plan}
+	run := func(s string) {
+		t.Helper()
+		if err := p.scanStreamArenaWS([][]byte{[]byte(s)}, 0, opts, []*Scratch{sc}, nil, ws); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := sc.SetSyntax(SyntaxOptions{Languages: SyntaxTokens}); err != nil {
+		t.Fatal(err)
+	}
+	run("blue%20green field")
+	if err := sc.SetSyntax(SyntaxOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if sc.rawTrack.grammar == nil || sc.decTrack.grammar == nil {
+		t.Fatal("expected retained raw and decoded grammars")
+	}
+	run("plain field/01")
+	if !sc.rawTrackClean || sc.cgo.raw.arena_clean_eof != 1 {
+		t.Fatalf("expected clean raw EOF after syntax, mode=%d tokens=%d", sc.cgo.raw.arena_clean_eof, sc.cgo.raw.token_count)
+	}
+	// A clean lane can carry position observations until its next start.
+	sc.rawTrack.positions.add(1, 3)
+	run("abcdefghijklmnopqrst%2fblue")
+	if !sc.rawTrackClean || !sc.decTrackClean || sc.cgo.raw.arena_clean_eof != 2 {
+		t.Fatal("lowercase run prevented clean fused EOF")
+	}
+	if string(sc.NormBytes()) != "abcdefghijklmnopqrst/blue" {
+		t.Fatalf("unexpected norm bytes: %q", string(sc.NormBytes()))
+	}
+	for _, tr := range []TrackKind{TrackRaw, TrackDecoded} {
+		if pos, ok := sc.TrackChainPositions(tr); !ok || pos.Count != 0 {
+			t.Fatalf("track %d retained positions", tr)
+		}
+	}
+	run("Abcdefghijklmnopqrst%2fblue")
+	if sc.rawTrackClean {
+		t.Fatal("uppercase run bypassed the extra track check")
+	}
+}
+
 var emitGroupFields = []struct {
 	name   string
 	part   string

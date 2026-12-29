@@ -68,10 +68,12 @@ func (o RegionOutput) EvalTagMarkupDoc(v ViewSpec, p *TagMarkupPlan) (TagMarkupF
 		return out, true
 	}
 	if p.spec.DisallowedDocMask != nil {
-		if lo, hi := p.spec.DisallowedDocMask.Matches(tb); (lo | hi) != 0 {
+		if lo, hi := p.spec.DisallowedDocMask.MatchesMasked(tb, &mask); (lo | hi) != 0 {
 			out.HasDisallowedDoc = true
 		}
 	}
+	mayUnsafeAttr := p.spec.DisallowedAttrValues != nil && p.spec.DisallowedAttrValues.Possible(&mask)
+	mayActiveBody := p.spec.ActiveBodyMask == nil || p.spec.ActiveBodyMask.Possible(&mask)
 	// Single-pass tag/attribute/XML-balance walker
 	var stack [32][]byte
 	depth, elems := 0, 0
@@ -167,7 +169,7 @@ func (o RegionOutput) EvalTagMarkupDoc(v ViewSpec, p *TagMarkupPlan) (TagMarkupF
 			if selfClose {
 				attrs = tb[tEnd : j-1]
 			}
-			hasEv, hasEvActive, hasJSXEv, hasJSXCallNoArrow, hasPlainClass, hasBind, hasUnsafe, nonJSScript, styleBits := p.inspectAttrs(attrs)
+			hasEv, hasEvActive, hasJSXEv, hasJSXCallNoArrow, hasPlainClass, hasBind, hasUnsafe, nonJSScript, styleBits := p.inspectAttrs(attrs, mayUnsafeAttr, mayActiveBody)
 			out.InlineStyleBits |= styleBits
 			if hasEv {
 				out.HasEventAttr = true
@@ -209,8 +211,10 @@ func (o RegionOutput) EvalTagMarkupDoc(v ViewSpec, p *TagMarkupPlan) (TagMarkupF
 			if !activeHit && isFlagged && !nonJSScript {
 				if p.spec.ActiveBodyMask == nil {
 					activeHit = true
-				} else if lo, hi := p.spec.ActiveBodyMask.Matches(tb[pos:]); (lo | hi) != 0 {
-					activeHit = true
+				} else if mayActiveBody {
+					if lo, hi := p.spec.ActiveBodyMask.Matches(tb[pos:]); (lo | hi) != 0 {
+						activeHit = true
+					}
 				}
 			}
 			if activeHit && out.ActiveRegionStart < 0 {
@@ -249,8 +253,8 @@ func (o RegionOutput) EvalTagMarkupDoc(v ViewSpec, p *TagMarkupPlan) (TagMarkupF
 	return out, true
 }
 
-func (p *TagMarkupPlan) inspectAttrs(attrs []byte) (hasEvent, hasEventActive, hasJSXEvent, hasJSXCallNoArrow, hasPlainClass, hasBind, hasUnsafe, nonJSScript bool, styleBits uint64) {
-	if p.spec.DisallowedAttrValues != nil && len(attrs) > 0 {
+func (p *TagMarkupPlan) inspectAttrs(attrs []byte, mayUnsafeAttr, mayActiveBody bool) (hasEvent, hasEventActive, hasJSXEvent, hasJSXCallNoArrow, hasPlainClass, hasBind, hasUnsafe, nonJSScript bool, styleBits uint64) {
+	if mayUnsafeAttr && len(attrs) > 0 {
 		if lo, hi := p.spec.DisallowedAttrValues.Matches(attrs); (lo | hi) != 0 {
 			hasUnsafe = true
 		}
@@ -326,8 +330,10 @@ func (p *TagMarkupPlan) inspectAttrs(attrs []byte) (hasEvent, hasEventActive, ha
 				hasEvent = true
 				if p.spec.ActiveBodyMask == nil {
 					hasEventActive = true
-				} else if lo, hi := p.spec.ActiveBodyMask.Matches(val); (lo | hi) != 0 {
-					hasEventActive = true
+				} else if mayActiveBody {
+					if lo, hi := p.spec.ActiveBodyMask.Matches(val); (lo | hi) != 0 {
+						hasEventActive = true
+					}
 				}
 			}
 		}
@@ -387,14 +393,15 @@ func (o RegionOutput) EvalFilterExpr(v ViewSpec, fold *FoldPlan, checkFolded boo
 			walkJSONDollarKeys(tb, safeOps, flagOps, parentKeys)
 	}
 	if spec != nil && spec.ScalarMask != nil && len(tb) >= 8 {
-		if lo, hi := spec.ScalarMask.Matches(tb); (lo | hi) != 0 {
+		if lo, hi := spec.ScalarMask.MatchesMasked(tb, &mask); (lo | hi) != 0 {
 			out.HasScalarMaskHit = true
 		}
 	}
 	if mask[0]&(1<<'('|1<<')'|1<<'=') == (1<<'(' | 1<<')' | 1<<'=') {
 		out.HasUnbalancedParen, out.ClosedRFC4515 = scanRFC4515Parens(tb)
 	}
-	if !out.HasUnbalancedParen && checkFolded && fold != nil && len(tb) <= 2048 && o.delivery != nil {
+	if !out.HasUnbalancedParen && checkFolded && fold != nil && len(tb) <= 2048 && o.delivery != nil &&
+		(mask[2]|mask[3] != 0 || mask[0]&(1<<'('|1<<')') == (1<<'('|1<<')')) {
 		if o.delivery.views == nil {
 			o.delivery.views = new(regionViewCache)
 		}

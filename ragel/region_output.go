@@ -249,6 +249,7 @@ type regionDelivery struct {
 	focusLane    *Scratch
 	focus        *regionDelivery
 	views        *regionViewCache
+	references   [2]referenceViewMemo
 	activeFocus  RegionOutput
 	hasFocus     bool
 	edgesState   uint8
@@ -267,6 +268,12 @@ func (d *regionDelivery) releaseOwned() {
 }
 
 func (d *regionDelivery) clearActive() {
+	for i := range d.references {
+		if m := &d.references[i]; m.plan != nil {
+			m.plan = nil
+			m.options = ReferenceViewOptions{}
+		}
+	}
 	d.activeData = nil
 	d.activeLane = nil
 	d.activeEdges = nil
@@ -442,7 +449,7 @@ func (s *RegionScanner) prepareRefocus(d *regionDelivery, index int, field Regio
 		}
 		fLo, fHi = tightenWindowBoundsBytes(data, relFrom, relTo)
 	}
-	if fLo < 0 || fHi > len(data) || fHi-fLo < minWidth || fHi-fLo >= len(data) {
+	if minWidth < 0 || fLo < 0 || fHi < fLo || fHi > len(data) || fHi-fLo < minWidth || fHi-fLo >= len(data) {
 		return
 	}
 	if d.focusLane == nil {

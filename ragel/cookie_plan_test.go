@@ -165,6 +165,60 @@ func TestCookieCursorNoAlloc(t *testing.T) {
 	}
 }
 
+func cookieLoopGrammar(t testing.TB) *CookieGrammar {
+	t.Helper()
+	forms, err := CompileASCIIClassifier([]string{"[a-z]+", "[a-z]+[.][a-z]+", "[a-z0-9]+"}, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	windows, err := CompileFieldWindows(FieldWindow{0, 8, forms, 8}, FieldWindow{257, 5, forms, 16})
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, err := CompileCookieSchema(CookieSchema{Fields: CookieSpec{Forms: forms, MaxFormBytes: 277}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, err = g.WithValueWindows(windows)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, err = g.WithValueContains(1<<32, "blue", "green")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return g
+}
+
+func TestCookieLoopWindowAndBreaks(t *testing.T) {
+	g := cookieLoopGrammar(t)
+	for _, initial := range []string{"a", "!"} {
+		for _, n := range []int{15, 16, 23, 31, 247, 255, 256, 257, 261, 269, 276, 277} {
+			prefix := initial + strings.Repeat("a", n-1)
+			for _, tail := range []string{"blue", ".blue", "2green", "!", ";k=v", " \t", "\x00", "\x7f", "\xff"} {
+				raw := []byte("k=" + prefix + tail + "aaaaaaa; next=ab")
+				cut := 2 + n
+				checkCookieEquivalence(t, g, raw, [][]byte{raw[:cut], raw[cut : cut+1], raw[cut+1:]})
+			}
+		}
+	}
+}
+
+func BenchmarkCookieLoop(b *testing.B) {
+	p := cookieLoopGrammar(b).fields
+	for _, size := range []int{8, 64, 256} {
+		b.Run(strconv.Itoa(size), func(b *testing.B) {
+			raw := bytes.Repeat([]byte("abcd"), size/4)
+			b.ReportAllocs()
+			b.SetBytes(int64(size))
+			var out CookieValue
+			for i := 0; i < b.N; i++ {
+				p.projectValue(raw, &out, nil)
+			}
+		})
+	}
+}
+
 func FuzzCookieBoundary(f *testing.F) {
 	p := testCookiePlan(f)
 	for _, s := range []string{"", "key=1==; value=a%3bb", "x; =0; y=+", "v=%7B%22item=1;z=2", "abc=\x00\xff;\r\n ", "; ; xx = 3"} {

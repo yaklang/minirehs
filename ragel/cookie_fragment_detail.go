@@ -16,7 +16,7 @@ func selectCookieOutputs(src *ASCIIClassifier, anyOf uint64) *ASCIIClassifier {
 			n++
 		}
 	}
-	out := &ASCIIClassifier{next: make([][256]uint16, n), output: make([]uint64, n)}
+	out := &ASCIIClassifier{next: make([][256]uint16, n), output: make([]uint64, n), maxLenLimit: src.maxLenLimit}
 	for q, i := range ids {
 		if i == 0 {
 			continue

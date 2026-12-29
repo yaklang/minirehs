@@ -235,6 +235,63 @@ func FuzzFormChunkProjection(f *testing.F) {
 	})
 }
 
+func TestFormAssignmentObjectCuts(t *testing.T) {
+	base := newFormProjection(t)
+	spec := FormSpec{Names: base.names, Objects: base.objects, Root: '%'}
+	spec.ValueFlags['%'], spec.ValueFlags[' '], spec.ValueFlags['+'] = 1, 2, 4
+	var padding [256]bool
+	padding[' '], padding['\t'] = true, true
+	a := tripleAssignments(t).WithKeyMap(asciiLowerLUT)
+	lex := testFormComponents(t)
+	for _, compile := range []func(FormSpec) (*FormPlan, error){CompileFormPlan, CompileQueryPlan} {
+		p, err := compile(spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p, err = p.WithAssignments(a).WithAssignmentPadding(padding)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, s := range []string{
+			"  CoLoR=%7B%22tag%3D%2B+%2&?TeSt+%2=%2b12345678&bare%2 \t",
+			"Type=%257b%2522tag%253D%2b%2 \t",
+			"a=%&b=%7b%2&c=+12345678%2B&d=abcdefg+%2b+12345678&=&&color=",
+		} {
+			raw := []byte(s)
+			for cut := 0; cut <= len(raw); cut++ {
+				// A component lexer forces ordered transitions for both fields.
+				var fast, ordered FormReader
+				if err := fast.Reset(p, 13, FormComponents{}, nil); err != nil {
+					t.Fatal(err)
+				}
+				if err := ordered.Reset(p, 13, lex, nil); err != nil {
+					t.Fatal(err)
+				}
+				for j, part := range [][]byte{raw[:cut], raw[cut:]} {
+					for {
+						var got, want FormEvent
+						n, ok, err := fast.Next(part, j == 1, &got)
+						m, more, refErr := ordered.Next(part, j == 1, &want)
+						if err != nil || refErr != nil || n != m || ok != more || got.FormPair != want.FormPair ||
+							got.FormDetails != want.FormDetails || fast.Assignment() != ordered.Assignment() ||
+							fast.AssignmentEdges() != ordered.AssignmentEdges() {
+							t.Fatalf("%q cut %d part %d: %+v/%+v want %+v/%+v", s, cut, j,
+								got.FormPair, fast.Assignment(), want.FormPair, ordered.Assignment())
+						}
+						if n == len(part) {
+							break
+						}
+						if n <= 0 {
+							t.Fatal("reader stalled")
+						}
+						part = part[n:]
+					}
+				}
+			}
+		}
+	}
+}
+
 func TestFormReaderNoAlloc(t *testing.T) {
 	p := newFormProjection(t)
 	data := []byte("query=book%28red+fox%29&x=y&v[a]=ab+c")

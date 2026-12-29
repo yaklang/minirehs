@@ -1,6 +1,10 @@
 package ragel
 
-import "errors"
+import (
+	"encoding/binary"
+	"errors"
+	"math/bits"
+)
 
 // WithObjectForms returns a new grammar which also publishes Value and
 // ExtraForms for complete ASCII values with a single encoded object opener.
@@ -28,11 +32,12 @@ func (g *CookieGrammar) WithObjectForms(extra *ASCIIClassifier) (*CookieGrammar,
 }
 
 type cookieObjectPlan struct {
-	class          [256]byte
-	width          int
-	initial, begin [2]uint16
-	next, lex      []uint16
-	rows, outputs  []cookieObjectRow
+	class             [256]byte
+	shift             uint8
+	blocks, lexBlocks []cookieBlockStep
+	initial, begin    [2]uint16
+	next, lex         []uint16
+	rows, outputs     []cookieObjectRow
 }
 
 type cookieObjectRow struct {
@@ -99,6 +104,21 @@ func compileCookieObject(p *CookiePlan, extra *cookiePercentDFA) (*cookieObjectP
 	return d, nil
 }
 
+// Both machines use the same alphabet, but only the lexical machine
+// has an absorbing zero. Always follow all eight edges on a mask miss.
+func (d *cookieObjectPlan) advanceBlock(table []uint16, state uint16, word uint64) uint16 {
+	class, shift := &d.class, d.shift&15
+	state = table[int(state)<<shift|int(class[byte(word)])]
+	state = table[int(state)<<shift|int(class[byte(word>>8)])]
+	state = table[int(state)<<shift|int(class[byte(word>>16)])]
+	state = table[int(state)<<shift|int(class[byte(word>>24)])]
+	state = table[int(state)<<shift|int(class[byte(word>>32)])]
+	state = table[int(state)<<shift|int(class[byte(word>>40)])]
+	state = table[int(state)<<shift|int(class[byte(word>>48)])]
+	state = table[int(state)<<shift|int(class[byte(word>>56)])]
+	return state
+}
+
 // The fixed prefix has already been consumed by objectHead. Continue
 // directly after it, retaining just the state before pending physical OWS.
 func (d *cookieObjectPlan) read(b []byte, p *CookiePlan, e *CookieEvent, wire *cookieWire) int {
@@ -119,7 +139,60 @@ func (d *cookieObjectPlan) read(b []byte, p *CookiePlan, e *CookieEvent, wire *c
 	space := -1
 	var prev, aux uint16
 	var left, right, flags uint64
+	terms, windows := p.contains, p.windows
+	stop := min(len(b), p.limit)
+	shift := d.shift & 15
 	for i < len(b) {
+		if stop-i >= 8 {
+			word := binary.LittleEndian.Uint64(b[i:])
+			bad := cookieBreaks(word)
+			if bad == 0 {
+				a, z := cookieBlockMasks(word)
+				if marks.next < i+8 {
+					marks.packed(windows, i, 8, word)
+				}
+				if terms != nil && words.seen&terms.end == 0 && words.startBlock(terms, word, a, z) {
+					words.block(terms, word)
+				}
+				if step := &d.blocks[state]; a&^step.mask[0]|z&^step.mask[1] == 0 {
+					state = step.next
+				} else {
+					state = d.advanceBlock(d.next, state, word)
+				}
+				if step := &d.lexBlocks[extra]; a&^step.mask[0]|z&^step.mask[1] == 0 {
+					extra = step.next
+				} else {
+					extra = d.advanceBlock(d.lex, extra, word)
+				}
+				lo, hi = lo|a, hi|z
+				i, space = i+8, -1
+				continue
+			}
+			// Preserve an earlier whitespace checkpoint if the first
+			// byte itself is a delimiter or another space.
+			if n := bits.TrailingZeros64(bad) >> 3; n != 0 {
+				space = -1
+				if marks.next < i+n {
+					marks.packed(windows, i, n, word)
+				}
+				i += n
+				for ; n > 0; n-- {
+					c := byte(word) & 127
+					if terms != nil && words.seen&terms.end == 0 {
+						words.step(terms, c)
+					}
+					col := int(d.class[c])
+					state = d.next[int(state)<<shift|col]
+					extra = d.lex[int(extra)<<shift|col]
+					lo |= cookieMasks[c][0]
+					hi |= cookieMasks[c][1]
+					word >>= 8
+				}
+			}
+			if byte(word) == ';' {
+				break
+			}
+		}
 		c := b[i]
 		if c == ';' || wire != nil && c == '\n' {
 			break
@@ -143,13 +216,13 @@ func (d *cookieObjectPlan) read(b []byte, p *CookiePlan, e *CookieEvent, wire *c
 				return i + 1 + cookieStop(b[i+1:], wire)
 			}
 		}
-		marks.step(p.windows, i, c)
-		if p.contains != nil {
-			words.step(p.contains, c)
+		marks.step(windows, i, c)
+		if terms != nil && words.seen&terms.end == 0 {
+			words.step(terms, c)
 		}
 		col := int(d.class[c])
-		state = d.next[int(state)*d.width+col]
-		extra = d.lex[int(extra)*d.width+col]
+		state = d.next[int(state)<<shift|col]
+		extra = d.lex[int(extra)<<shift|col]
 		high |= c
 		m := &cookieMasks[c&127]
 		lo |= m[0]

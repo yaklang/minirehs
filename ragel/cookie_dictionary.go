@@ -27,53 +27,92 @@ func (s *cookieScan) exactValue(d *ExactWords, b byte, space bool) {
 	}
 }
 
-// Use the same value transducer as the chunked reader when the first
-// byte activates a declared spelling. Other values retain the compiled
-// multi-byte transition table. Physical line padding has a distinct
-// commit point from whitespace immediately before a pair separator.
-func (g *CookieGrammar) dictionaryValue(b []byte, event *CookieEvent, wire *cookieWire) (end, trim int) {
-	s := cookieScan{forms: true, formState: 1, literal: 1, marks: g.fields.windows.start()}
+// Keep the exact spelling live through pending whitespace. Once an
+// ordinary prefix misses, the block reader owns the remaining input.
+// The enclosing cursor trims pair padding and commits both quote flags.
+func (g *CookieGrammar) dictionaryValue(b []byte, event *CookieEvent, wire *cookieWire) int {
+	p, d := g.fields, g.values
+	literal, state := uint16(1), uint16(1)
+	var lo, hi uint64
+	var words cookieWordState
+	marks := p.windows.start()
 	var prior CookieValue
+	end, trim := 0, 0
+	forms, ordinary := true, true
 	for ; end < len(b); end++ {
 		c := b[end]
 		if c == ';' || wire != nil && c == '\n' {
 			break
 		}
-		gap := cookieSpace(c)
-		if wire != nil {
-			if c == 0 {
-				wire.nul = true
-			}
-			if gap && trim == end {
-				prior = s.projectValue(g.fields, end)
-			}
+		if literal != 0 {
+			literal = d.next[int(literal)*d.width+int(d.class[c])]
 		}
-		s.value(g, c, end, gap)
-		if !gap {
+		if cookieSpace(c) {
+			ordinary = false
+			if wire != nil && trim == end {
+				if forms {
+					prior = p.valueFacts(end, state, lo, hi, words, marks.bits)
+				} else {
+					prior = CookieValue{}
+				}
+			}
+		} else {
 			trim = end + 1
+			event.ValueID = d.out[literal]
+			if c == 0 {
+				ordinary = false
+				if wire != nil {
+					wire.nul = true
+				}
+			}
+		}
+		if !forms || c >= 128 || p.limit != 0 && end >= p.limit {
+			forms = false
+			continue
+		}
+		if p.formLimit == 0 || end < p.formLimit {
+			if state != 0 {
+				state = p.steps.one(state, c)
+			}
+		} else {
+			ordinary = false
+		}
+		lo |= cookieMasks[c][0]
+		hi |= cookieMasks[c][1]
+		marks.step(p.windows, end, c)
+		if terms := p.contains; terms != nil && words.seen&terms.end == 0 {
+			words.step(terms, c)
+		}
+		if ordinary && literal == 0 && event.ValueID == 0 {
+			return p.projectValueFrom(b, &event.Value, wire, end+1, state, lo, hi, words, marks)
 		}
 	}
-	event.ValueID = s.event.ValueID
 	if trim == end {
-		event.Value = s.projectValue(g.fields, end)
+		if forms {
+			event.Value = p.valueFacts(end, state, lo, hi, words, marks.bits)
+		}
 	} else if wire != nil && (end == len(b) || b[end] == '\n') {
+		wire.skip = end - trim
 		event.Value = prior
+		return trim
 	}
-	event.Quoted = s.left && s.right && trim >= 2
-	event.Unbalanced = !event.Quoted && (s.left || s.right)
-	return end, trim
+	return end
 }
 
 func (s *cookieScan) projectValue(p *CookiePlan, n int) CookieValue {
 	if !s.forms {
 		return CookieValue{}
 	}
-	v := s.event.Value
-	v.Known = true
-	if s.formState == 0 || p.formLimit == 0 || n <= p.formLimit {
+	mask := s.event.Value.Mask
+	return p.valueFacts(n, s.formState, mask[0], mask[1], s.words, s.marks.bits)
+}
+
+func (p *CookiePlan) valueFacts(n int, state uint16, lo, hi uint64, words cookieWordState, flags uint64) CookieValue {
+	v := CookieValue{Known: true, Mask: [2]uint64{lo, hi}}
+	if state == 0 || p.formLimit == 0 || n <= p.formLimit {
 		v.FormsKnown = true
-		v.Forms = p.forms.output[s.formState] | s.marks.bits
+		v.Forms = p.forms.output[state] | flags
+		words.publish(p.contains, &v)
 	}
-	s.words.publish(p.contains, &v)
 	return v
 }

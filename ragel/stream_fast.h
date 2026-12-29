@@ -299,6 +299,8 @@ typedef struct {
 typedef struct {
     uint8_t  ac_use32;
     uint16_t ac_stride;
+    uint16_t ac_ascii_stride;
+    uint16_t ac_hi_stride;
     uint8_t  has_on_any_byte;
     uint8_t  num_prods;
     uint8_t  any_trie_enabled;
@@ -308,6 +310,7 @@ typedef struct {
     uint8_t  raw_starts[16], raw_qb[16], raw_dense, vector_stats, raw_nonascii_starts;
     uint8_t  raw_first_lo[16], raw_first_hi[16], raw_next_lo[16], raw_next_hi[16];
     uint16_t *ac_trans16;
+    uint16_t *ac_trans_hi16;
     uint32_t *ac_trans32;
     uint32_t *ac_out_start;
     uint32_t *ac_out_end;
@@ -1228,9 +1231,6 @@ void ragel_ensure_morpheme_fast(
 
 void ragel_ensure_spectrum_fast(
     const uint8_t *raw, int32_t raw_n,
-    const uint8_t *role_lut,
-    int64_t *roles48,
-    int32_t *out_token_switches,
     uint8_t want_win,
     ragel_c_scan_state *st,
     uint8_t *win24_freq256,

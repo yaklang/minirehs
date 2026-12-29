@@ -159,17 +159,20 @@ func (c *formScan) begin(p *FormPlan, out *FormPair, index *FormIndex) {
 		c.edge.AssignmentEdges = AssignmentEdges{}
 		c.edge.hi = 0
 	}
-	if p.assignment != nil {
-		c.assignment = assignmentState{
-			facts:         Assignment{KeyHash: 2166136261},
-			keyCandidates: p.assignment.keys.ids,
+	if a := p.assignment; a != nil {
+		x := &c.assignment
+		x.facts.KeyTokens, x.facts.ValueTokens, x.facts.KeyClass = 0, 0, 0
+		x.facts.KeyHash = 2166136261
+		// A cursor keeps the same map for its lifetime. Reset clears
+		// the assignment when a reader switches plans.
+		if a.keyMap != nil {
+			x.facts.MappedHash = 2166136261
 		}
-		if p.assignment.keyMap != nil {
-			c.assignment.facts.MappedHash = 2166136261
-		}
+		x.facts.KeyTags, x.facts.ValueTags = 0, 0
+		x.keyCandidates, x.deferred, x.ac = a.keys.ids, 0, 0
 	}
 	c.start = c.pos
-	*out = FormPair{Start: c.pos, Equal: -1}
+	*out = FormPair{Start: c.start, Equal: -1}
 	if index != nil {
 		index.reset(p.maxDepth == 0)
 	}
@@ -198,8 +201,10 @@ func (c *formScan) read(p *FormPlan, raw []byte, final bool, out *FormPair, inde
 		c.begin(p, out, index)
 	}
 	base, i := c.pos, 0
+	valTab := &p.value
 	if out.Equal < 0 {
 		names, a := p.names, p.assignment
+		keyTab := &names.key
 		starts, state, classes := names.starts|names.anchored, uint64(0), byte(0)
 		if resume {
 			starts, state, classes = c.starts, c.state, c.classes
@@ -210,9 +215,74 @@ func (c *formScan) read(p *FormPlan, raw []byte, final bool, out *FormPair, inde
 		if track && resume {
 			indexed = index.open || index.afterJoin
 		}
+		if lex == nil && a != nil && !track {
+			x := &c.assignment
+			keyHash, mappedHash := x.facts.KeyHash, x.facts.MappedHash
+			keyTags, keyCandidates := x.facts.KeyTags, x.keyCandidates
+			keyAccept, keyMap := a.keys.accept, a.keyMap
+			anchored, hit, startsMask := names.anchored, names.hit, names.starts
+			offset := base - c.start - c.edge.Leading
+			for i < len(raw) {
+				ch := raw[i]
+				op := valTab[ch]
+				if op&(formKeyBoundary|formActionPadding) != 0 {
+					if op&formKeyBoundary != 0 {
+						break
+					}
+					at := base + i
+					if at == c.origin+c.edge.Leading {
+						c.edge.Leading++
+						c.edge.Tags |= uint16(op >> 16)
+						offset--
+						goto nameByte
+					}
+					c.notePadding(at, 0)
+					// Complete the saved prefix with the pending key facts.
+					if c.edge.lo == at {
+						saved := &c.edge.saved
+						saved.facts.KeyHash, saved.facts.MappedHash = keyHash, mappedHash
+						saved.facts.KeyTags, saved.keyCandidates = keyTags, keyCandidates
+					}
+				}
+				keyHash = (keyHash ^ uint32(byte(op>>formKeyFoldShift))) * 16777619
+				if keyMap != nil {
+					mappedHash = (mappedHash ^ uint32(keyMap[ch])) * 16777619
+				}
+				keyTags |= uint16(op >> 16)
+				if keyCandidates != 0 {
+					keyCandidates &= keyAccept[int(op>>formKeyRowShift)+offset+i]
+				}
+				if x.ac != 0 || x.deferred != 0 || op&formActionWord != 0 {
+					x.facts.KeyTokens |= x.fragment(a, ch)
+				}
+			nameByte:
+				sym := &keyTab[ch]
+				classes |= sym.alphabet
+				if op&formKeyQuestion != 0 && base+i == c.start {
+					c.details.Introduced = true
+				}
+				if op&formActionPlus != 0 {
+					c.details.KeyPlus = true
+					c.notePlus(base + i)
+					if !p.literalPlus {
+						sym = &keyTab[' ']
+					}
+				}
+				shape += sym.shape
+				state = (state<<1&^anchored | starts) & sym.positions
+				starts = startsMask
+				if bits := state & hit; bits != 0 && out.Name.first == 0 {
+					out.Name.first, out.Name.FirstShape = bits, shape
+				}
+				i++
+			}
+			x.facts.KeyHash, x.facts.MappedHash = keyHash, mappedHash
+			x.facts.KeyTags, x.keyCandidates = keyTags, keyCandidates
+			goto keyEnd
+		}
 		for i < len(raw) {
 			ch := raw[i]
-			op := p.value[ch]
+			op := valTab[ch]
 			if op&formKeyBoundary != 0 {
 				break
 			}
@@ -245,7 +315,7 @@ func (c *formScan) read(p *FormPlan, raw []byte, final bool, out *FormPair, inde
 					}
 				}
 			}
-			sym := &names.key[ch]
+			sym := &keyTab[ch]
 			classes |= sym.alphabet
 			if op&formKeyEvents != 0 || indexed {
 				if op&formKeyQuestion != 0 && base+i == c.start {
@@ -256,7 +326,7 @@ func (c *formScan) read(p *FormPlan, raw []byte, final bool, out *FormPair, inde
 					c.notePlus(base + i)
 					if !p.literalPlus {
 						ch = ' '
-						sym = &names.key[' ']
+						sym = &keyTab[' ']
 					}
 				}
 				if track && (indexed || op&formKeyIndex != 0) {
@@ -273,6 +343,7 @@ func (c *formScan) read(p *FormPlan, raw []byte, final bool, out *FormPair, inde
 			}
 			i++
 		}
+	keyEnd:
 		out.Name.Shape = shape
 		if i == len(raw) && !final {
 			c.starts, c.state, c.classes = starts, state, classes
@@ -305,15 +376,19 @@ func (c *formScan) read(p *FormPlan, raw []byte, final bool, out *FormPair, inde
 	}
 
 	if out.Equal >= 0 {
+		a, objs := p.assignment, p.objects
 		first := out.Equal + 1
 		flags, last := uint32(out.ValueFlags)|uint32(c.assignment.facts.ValueTags)<<16, c.last
-		if lex == nil && final && base+i == first && p.assignment == nil {
-			if i < len(raw) {
+		if lex == nil && final && base+i == first {
+			if i == len(raw) || raw[i] == '&' {
+				goto valueEnd
+			}
+			last = raw[i]
+			if a == nil {
 				// The finite prefix either selects a compiled object
 				// continuation or excludes it for this entire value.
-				last = raw[i]
-				if last == '%' && p.objects != nil {
-					if n, plus, depth := p.objects.fieldEnd(raw[i:], '&'); n >= 0 {
+				if last == '%' && objs != nil {
+					if n, plus, depth := objs.fieldEnd(raw[i:], '&'); n >= 0 {
 						out.AssignmentDepth = depth
 						out.Observed = false
 						if plus {
@@ -330,13 +405,24 @@ func (c *formScan) read(p *FormPlan, raw []byte, final bool, out *FormPair, inde
 					out.Rooted = true
 					i++
 				}
+				goto tags
 			}
-			goto tags
+			// finishKey cleared the fragment state. A plain first byte
+			// contributes both tag lanes except for the translated root.
+			if op := valTab[last]; last != '%' && op&formActionMask == 0 {
+				if last == p.root && p.root != 0 {
+					out.Rooted = true
+					flags |= uint32(op) & 0xffff0000
+				} else {
+					flags |= uint32(op)
+				}
+				i++
+				goto tags
+			}
 		}
-		// Once the first byte rules out an object and no component
-		// grammar is active, only delimiter, plus and tag facts remain.
-		// Continue from the precise offset of the last transition.
-		for i < len(raw) && (lex != nil || c.object.candidate != 0 || base+i == first) {
+		// Share the first byte, including the root and the object opener.
+		// Without a lexer, assignment candidates continue separately below.
+		for i < len(raw) && (lex != nil || base+i == first || a == nil && c.object.candidate != 0) {
 			ch := raw[i]
 			if ch == '&' {
 				goto valueEnd
@@ -344,11 +430,11 @@ func (c *formScan) read(p *FormPlan, raw []byte, final bool, out *FormPair, inde
 			if lex != nil {
 				lex.stream.acceptByte(ch)
 			}
-			op := p.value[ch]
+			op := valTab[ch]
 			if op&formActionPadding != 0 {
 				c.notePadding(base+i, uint16(flags>>16))
 			}
-			if a := p.assignment; a != nil && (c.assignment.ac != 0 || c.assignment.deferred != 0 || op&formActionWord != 0) {
+			if a != nil && (c.assignment.ac != 0 || c.assignment.deferred != 0 || op&formActionWord != 0) {
 				c.assignment.facts.ValueTokens |= c.assignment.fragment(a, ch)
 			}
 			at := base + i
@@ -356,11 +442,11 @@ func (c *formScan) read(p *FormPlan, raw []byte, final bool, out *FormPair, inde
 				c.details.ValuePlus = true
 				c.notePlus(at)
 			}
-			if p.objects != nil && (c.object.candidate != 0 || at == first && ch == '%') {
+			if objs != nil && (c.object.candidate != 0 || at == first && ch == '%') {
 				if at == first {
 					c.object = objectStream{}
 				}
-				c.object.step(p.objects, ch, at-first)
+				c.object.step(objs, ch, at-first)
 			}
 			if at == first && ch == p.root && p.root != 0 {
 				flags |= uint32(op) & 0xffff0000
@@ -370,6 +456,38 @@ func (c *formScan) read(p *FormPlan, raw []byte, final bool, out *FormPair, inde
 			}
 			last = ch
 			i++
+		}
+		if lex == nil && a != nil && objs != nil && c.object.candidate != 0 {
+			x := &c.assignment
+			live := x.ac != 0 || x.deferred != 0
+			valTokens := x.facts.ValueTokens
+			for i < len(raw) && c.object.candidate != 0 {
+				ch := raw[i]
+				if ch == '&' {
+					break
+				}
+				op := valTab[ch]
+				if op&formActionPadding != 0 {
+					x.facts.ValueTokens = valTokens
+					c.notePadding(base+i, uint16(flags>>16))
+				}
+				if live || op&formActionWord != 0 {
+					valTokens |= x.fragment(a, ch)
+					live = x.ac != 0 || x.deferred != 0
+				}
+				if op&formActionPlus != 0 {
+					c.details.ValuePlus = true
+					c.notePlus(base + i)
+				}
+				c.object.step(objs, ch, base+i-first)
+				flags |= uint32(op)
+				last = ch
+				i++
+			}
+			x.facts.ValueTokens = valTokens
+			if c.object.candidate != 0 {
+				goto valueEnd
+			}
 		}
 	tags:
 		{
@@ -381,67 +499,71 @@ func (c *formScan) read(p *FormPlan, raw []byte, final bool, out *FormPair, inde
 			if c.extraAt != 0 && c.details.ValuePlus {
 				mask &^= formActionPlus
 			}
-			// The low two lanes are OR reductions. A live fragment or a
-			// deferred match requires ordered input. Otherwise a single
-			// test can commit four bytes when no action is pending.
-			var ops [4]uint64
+			// A live fragment requires ordered input. Otherwise the
+			// two tag lanes reduce independently up to the first action.
 			for i < len(raw) {
-				count := 1
-				if !live && len(raw)-i >= len(ops) {
-					r := raw[i : i+len(ops)]
-					q0, q1, q2 := p.value[r[0]], p.value[r[1]], p.value[r[2]]
-					// At the root a common trigger and two following symbols
-					// form a compiled transition. Padding and boundaries
-					// stay in the ordered path, even inside a triple.
-					if q0&formActionWord != 0 && (q0|q1|q2)&(formActionMask&^formActionWord) == 0 && p.assignment.triples != nil {
-						live = c.assignment.acceptTriple(p.assignment, r[1], r[2])
-						flags |= uint32(q0 | q1 | q2)
-						i += 3
-						continue
-					}
-					q3 := p.value[r[3]]
-					group := q0 | q1 | q2 | q3
+				r := raw[i:]
+				op := valTab[r[0]]
+				if !live && op&mask == 0 && len(r) >= 8 {
+					q0, q1, q2, q3 := op, valTab[r[1]], valTab[r[2]], valTab[r[3]]
+					q4, q5, q6, q7 := valTab[r[4]], valTab[r[5]], valTab[r[6]], valTab[r[7]]
+					firstTwo := q0 | q1
+					firstFour := firstTwo | (q2 | q3)
+					group := firstFour | ((q4 | q5) | (q6 | q7))
 					if group&mask == 0 {
 						flags |= uint32(group)
-						i += len(ops)
+						i += 8
 						continue
 					}
-					if q1&formActionWord != 0 && q0&formActionWord == 0 && group&(formActionMask&^formActionWord) == 0 && p.assignment.triples != nil {
-						live = c.assignment.acceptTriple(p.assignment, r[2], r[3])
-						flags |= uint32(group)
-						i += len(ops)
-						continue
+					// Commit a known action-free prefix directly. Never
+					// use a tag beyond a pending separator or padding.
+					if firstFour&mask == 0 {
+						flags |= uint32(firstFour)
+						i += 4
+						op = q4
+					} else if firstTwo&mask == 0 {
+						flags |= uint32(firstTwo)
+						i += 2
+						op = q2
+					} else {
+						flags |= uint32(q0)
+						i++
+						op = q1
 					}
-					// Consume these same actions in order. Nothing beyond
-					// the first delimiter may affect this field.
-					ops = [len(ops)]uint64{q0, q1, q2, q3}
-					count = len(ops)
-				} else {
-					ops[0] = p.value[raw[i]]
 				}
-				for _, op := range ops[:count] {
-					if live || op&mask != 0 {
-						if op&formActionEnd != 0 {
-							goto valueEnd
-						}
-						if op&formActionPadding != 0 {
-							c.notePadding(base+i, uint16(flags>>16))
-						}
-						if live || op&formActionWord != 0 {
-							c.assignment.facts.ValueTokens |= c.assignment.fragment(p.assignment, raw[i])
-							live = c.assignment.ac != 0 || c.assignment.deferred != 0
-						}
-						if op&mask&formActionPlus != 0 {
-							c.details.ValuePlus = true
-							c.notePlus(base + i)
-							if c.extraAt != 0 {
-								mask &^= formActionPlus
-							}
+				if live || op&mask != 0 {
+					if op&formActionEnd != 0 {
+						goto valueEnd
+					}
+					// A triple starts only at the root and cannot consume
+					// a delimiter, padding or a plus-ledger action.
+					if !live && op&formActionWord != 0 && a.triples != nil && len(raw)-i >= 3 {
+						b, d := raw[i+1], raw[i+2]
+						group := op | valTab[b] | valTab[d]
+						if group&(formActionMask&^formActionWord) == 0 {
+							live = c.assignment.acceptTriple(a, b, d)
+							flags |= uint32(group)
+							i += 3
+							continue
 						}
 					}
-					flags |= uint32(op)
-					i++
+					if op&formActionPadding != 0 {
+						c.notePadding(base+i, uint16(flags>>16))
+					}
+					if live || op&formActionWord != 0 {
+						c.assignment.facts.ValueTokens |= c.assignment.fragment(a, raw[i])
+						live = c.assignment.ac != 0 || c.assignment.deferred != 0
+					}
+					if op&mask&formActionPlus != 0 {
+						c.details.ValuePlus = true
+						c.notePlus(base + i)
+						if c.extraAt != 0 {
+							mask &^= formActionPlus
+						}
+					}
 				}
+				flags |= uint32(op)
+				i++
 			}
 		}
 	valueEnd:
@@ -452,7 +574,7 @@ func (c *formScan) read(p *FormPlan, raw []byte, final bool, out *FormPair, inde
 			c.pos = base + i
 			return false
 		}
-		if p.assignment != nil && i < len(raw) {
+		if a != nil && i < len(raw) {
 			c.assignment.facts.ValueTokens |= c.assignment.deferred
 		}
 		n := base + i - first
@@ -461,7 +583,7 @@ func (c *formScan) read(p *FormPlan, raw []byte, final bool, out *FormPair, inde
 			// An encoded object prefix owns the hint even if a later byte
 			// invalidates it. A partial prefix remains an ordinary value.
 			out.Rooted, out.Observed, out.ValueFlags = false, false, 0
-			out.AssignmentDepth = c.object.finish(p.objects, n)
+			out.AssignmentDepth = c.object.finish(objs, n)
 		}
 		if lex != nil {
 			lex.commit(&lex.value)

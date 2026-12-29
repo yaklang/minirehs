@@ -41,6 +41,9 @@ func (h *HTTPHead) OpenHeader(data, scratch []byte, hash bool, out *HeaderLine, 
 	return
 }
 
+// commitHeader only reads its control argument.
+var zeroHTTPControl HTTPControl
+
 // CloseCookie commits framing even when the caller stopped consuming
 // events early. Skipped pairs cannot become a prefix of the next field.
 // For full duplicate accounting the caller must drain all pair events.
@@ -74,7 +77,7 @@ func (h *HTTPHead) CloseCookie(data []byte, out *HeaderLine, cookies *CookieBatc
 		out.ValueStart, out.ValueEnd = value+w.start, value+w.end
 	}
 	*cur = CookieCursor{}
-	h.commitHeader(data, line, rest, out, &HTTPControl{})
+	h.commitHeader(data, line, rest, out, &zeroHTTPControl)
 	return
 }
 
@@ -149,11 +152,11 @@ func (w *cookieWire) spaced(b []byte, i int, state uint16, lo, hi uint64, p *Coo
 				}
 			}
 			marks.step(p.windows, i, c)
-			if p.contains != nil {
+			if p.contains != nil && words.seen&p.contains.end == 0 {
 				words.step(p.contains, c)
 			}
-			if p.formLimit == 0 || i < p.formLimit {
-				state = p.forms.next[state][c]
+			if state != 0 && (p.formLimit == 0 || i < p.formLimit) {
+				state = p.steps.one(state, c)
 			}
 			lo |= uint64(1) << c
 			hi |= uint64(1) << (c - 64)

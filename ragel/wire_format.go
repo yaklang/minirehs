@@ -107,7 +107,7 @@ func (m *wireFormatMemo) reset() {
 // Pickle/Ruby/.NET/XML/YAML/CompactJWS/Gzip/Zlib/Base64/Hex) with zero steady-state
 // heap allocations and matches caller-declared LiteralMasks over unpacked payloads.
 func (o RegionOutput) EvalWireFormat(tr TrackKind, p *WireFormatPlan, checkAuthority bool) (WireFormatFacts, bool) {
-	if p == nil {
+	if p == nil || (tr != TrackRaw && tr != TrackDecoded) {
 		return WireFormatFacts{}, false
 	}
 	d := o.delivery
@@ -121,69 +121,55 @@ func (o RegionOutput) EvalWireFormat(tr TrackKind, p *WireFormatPlan, checkAutho
 	if tr == TrackDecoded {
 		slot = 1
 	}
-	if d.views.wire.valid[slot] && d.views.wire.plan[slot] == p {
-		if !checkAuthority || d.views.wire.authValid[slot] {
-			return d.views.wire.facts[slot], true
-		}
-		vk := ViewRaw
-		if tr == TrackDecoded {
-			vk = ViewDecoded
-		}
-		data, _, _, _, ok := o.resolveView(ViewSpec{Kind: vk, MaxBytes: p.spec.MaxBytes})
-		if !ok || len(data) < 4 {
-			return WireFormatFacts{}, false
-		}
-		if len(data) > p.spec.MaxBytes {
-			data = data[:p.spec.MaxBytes]
-		}
-		var m0 uint64
-		if st := o.BorrowStats(); st != nil {
-			if tr == TrackRaw {
-				m0 = st.RawByteMask[0]
-			} else {
-				m0 = st.NormByteMask[0]
-			}
-		} else {
-			m0, _ = asciiMask2(data)
-		}
-		p.evalAuthorityDiff(trimASCIISpace(data), m0, &d.views.wire.facts[slot])
-		d.views.wire.authValid[slot] = true
-		return d.views.wire.facts[slot], true
+	m := &d.views.wire
+	hit := m.valid[slot] && m.plan[slot] == p
+	if hit && (!checkAuthority || m.authValid[slot]) {
+		return m.facts[slot], true
 	}
+	data, m0, m1 := o.wireTrack(tr, p.spec.MaxBytes)
+	if data == nil {
+		return WireFormatFacts{}, false
+	}
+	if hit {
+		p.evalAuthorityDiff(trimASCIISpace(data), len(data), m0, &d.references[slot], &m.facts[slot])
+		m.authValid[slot] = true
+		return m.facts[slot], true
+	}
+	var out WireFormatFacts
+	p.evalAllMasked(data, m0, m1, d.views, checkAuthority, &d.references[slot], &out)
+	m.valid[slot], m.authValid[slot], m.plan[slot] = true, checkAuthority, p
+	m.facts[slot] = out
+	return out, true
+}
+
+// resolveView has already checked the committed width and obtained the
+// mask for this exact spelling. Keep the fallback for partial outputs.
+func (o RegionOutput) wireTrack(tr TrackKind, limit int) ([]byte, uint64, uint64) {
 	vk := ViewRaw
 	if tr == TrackDecoded {
 		vk = ViewDecoded
 	}
-	data, _, _, _, ok := o.resolveView(ViewSpec{Kind: vk, MaxBytes: p.spec.MaxBytes})
+	data, mask, _, _, ok := o.resolveView(ViewSpec{Kind: vk, MaxBytes: limit})
 	if !ok || len(data) < 4 {
-		return WireFormatFacts{}, false
+		return nil, 0, 0
 	}
-	if len(data) > p.spec.MaxBytes {
-		data = data[:p.spec.MaxBytes]
+	if limit == 0 { // A zero-value (uncompiled) plan inspects an empty prefix.
+		return data[:0], 0, 0
 	}
-	var out WireFormatFacts
-	var m0, m1 uint64
-	if st := o.BorrowStats(); st != nil {
-		if tr == TrackRaw {
-			m0, m1 = st.RawByteMask[0], st.RawByteMask[1]
-		} else {
-			m0, m1 = st.NormByteMask[0], st.NormByteMask[1]
-		}
-	} else {
-		m0, m1 = asciiMask2(data)
+	if o.lane.Stats.BytesTotal != o.width {
+		m0, m1 := asciiMask2(data)
+		return data, m0, m1
 	}
-	p.evalAllMasked(data, m0, m1, d.views, checkAuthority, &out)
-	d.views.wire.valid[slot] = true
-	d.views.wire.authValid[slot] = checkAuthority
-	d.views.wire.plan[slot] = p
-	d.views.wire.facts[slot] = out
-	return out, true
+	if tr != TrackRaw && tr != TrackDecoded {
+		mask = o.lane.Stats.NormByteMask
+	}
+	return data, mask[0], mask[1]
 }
 
 // EvalAuthorityDiff evaluates only the RFC 3986 authority-differential step
 // of a WireFormatPlan without running binary/serialization/dictionary probes.
 func (o RegionOutput) EvalAuthorityDiff(tr TrackKind, p *WireFormatPlan) (AuthorityDiffFacts, bool) {
-	if p == nil || p.spec.Reference == nil {
+	if p == nil || p.spec.Reference == nil || (tr != TrackRaw && tr != TrackDecoded) {
 		return AuthorityDiffFacts{}, false
 	}
 	d := o.delivery
@@ -197,29 +183,12 @@ func (o RegionOutput) EvalAuthorityDiff(tr TrackKind, p *WireFormatPlan) (Author
 	if d.views != nil && d.views.wire.valid[slot] && d.views.wire.authValid[slot] && d.views.wire.plan[slot] == p {
 		return d.views.wire.facts[slot].Authority, true
 	}
-	vk := ViewRaw
-	if tr == TrackDecoded {
-		vk = ViewDecoded
-	}
-	data, _, _, _, ok := o.resolveView(ViewSpec{Kind: vk, MaxBytes: p.spec.MaxBytes})
-	if !ok || len(data) < 4 {
+	data, m0, _ := o.wireTrack(tr, p.spec.MaxBytes)
+	if data == nil {
 		return AuthorityDiffFacts{}, false
 	}
-	if len(data) > p.spec.MaxBytes {
-		data = data[:p.spec.MaxBytes]
-	}
-	var m0 uint64
-	if st := o.BorrowStats(); st != nil {
-		if tr == TrackRaw {
-			m0 = st.RawByteMask[0]
-		} else {
-			m0 = st.NormByteMask[0]
-		}
-	} else {
-		m0, _ = asciiMask2(data)
-	}
 	var out WireFormatFacts
-	p.evalAuthorityDiff(trimASCIISpace(data), m0, &out)
+	p.evalAuthorityDiff(trimASCIISpace(data), len(data), m0, &d.references[slot], &out)
 	return out.Authority, true
 }
 
@@ -241,13 +210,16 @@ func (o RegionOutput) EvalWireFormatView(v ViewSpec, p *WireFormatPlan, checkAut
 	}
 	var out WireFormatFacts
 	m0, m1 := asciiMask2(data)
-	p.evalAllMasked(data, m0, m1, o.delivery.views, checkAuthority, &out)
+	p.evalAllMasked(data, m0, m1, o.delivery.views, checkAuthority, nil, &out)
 	return out, true
 }
 
-func (p *WireFormatPlan) evalAuthorityDiff(tb []byte, m0 uint64, out *WireFormatFacts) {
+func (p *WireFormatPlan) evalAuthorityDiff(tb []byte, width int, m0 uint64, memo *referenceViewMemo, out *WireFormatFacts) {
+	if len(tb) != width {
+		memo = nil
+	}
 	if p.spec.Reference != nil && len(tb) >= 4 && m0&(uint64(1)<<':') != 0 && bytes.IndexByte(tb, ':') >= 2 {
-		rf := p.spec.Reference.Read(tb)
+		rf := memo.read(p.spec.Reference, tb)
 		if rf.Status == 0 && !rf.Dirty && rf.Start >= 0 && rf.End > rf.Start && rf.End <= len(tb) {
 			auth := tb[rf.Start:rf.End]
 			if rf.At >= rf.Start && rf.At < rf.End {
@@ -312,7 +284,7 @@ func asciiMask2(b []byte) (m0, m1 uint64) {
 	return
 }
 
-func (p *WireFormatPlan) evalAllMasked(sample []byte, m0, m1 uint64, cache *regionViewCache, checkAuthority bool, out *WireFormatFacts) {
+func (p *WireFormatPlan) evalAllMasked(sample []byte, m0, m1 uint64, cache *regionViewCache, checkAuthority bool, memo *referenceViewMemo, out *WireFormatFacts) {
 	tb := trimASCIISpace(sample)
 	if len(tb) < 4 {
 		return
@@ -323,7 +295,10 @@ func (p *WireFormatPlan) evalAllMasked(sample []byte, m0, m1 uint64, cache *regi
 		out.Formats |= WireFmtPHP
 	} else if isPHPSerializedArray(tb) {
 		out.Formats |= WireFmtPHPArray
-	} else if m0&(uint64(1)<<':'|uint64(1)<<'"') == (uint64(1)<<':'|uint64(1)<<'"') && m1&(uint64(1)<<('{'-64)) != 0 && hasEmbeddedPHPObject(tb) {
+	} else if m0&(uint64(1)<<':'|uint64(1)<<'"') == (uint64(1)<<':'|uint64(1)<<'"') &&
+		m0&(uint64(0x3ff)<<'0') != 0 &&
+		m1&(uint64(1)<<('{'-64)) != 0 &&
+		hasEmbeddedPHPObject(tb) {
 		out.Formats |= WireFmtPHP
 	}
 	if tb[0] == '<' && m0&(uint64(1)<<'>') != 0 && bytes.IndexByte(tb, '>') > 2 {
@@ -340,8 +315,10 @@ func (p *WireFormatPlan) evalAllMasked(sample []byte, m0, m1 uint64, cache *regi
 
 	// 2. Compact JWS (`eyJ<hdr>.<payload>.<sig>`)
 	const eyJMask1 = (uint64(1) << ('e' - 64)) | (uint64(1) << ('y' - 64)) | (uint64(1) << ('J' - 64))
-	if m0&(uint64(1)<<'.') != 0 && m1&eyJMask1 == eyJMask1 && bytes.IndexByte(tb, '.') > 6 && bytes.Index(tb, []byte("eyJ")) >= 0 {
-		p.evalCompactJWS(tb, out)
+	if m0&(uint64(1)<<'.') != 0 && m1&eyJMask1 == eyJMask1 && bytes.IndexByte(tb, '.') > 6 {
+		if pos := bytes.Index(tb, []byte("eyJ")); pos >= 0 {
+			p.evalCompactJWSAt(tb, pos, cache, out)
+		}
 	}
 
 	// 3. Binary / Base64 / Hex / Gzip / Zlib containers
@@ -357,15 +334,11 @@ func (p *WireFormatPlan) evalAllMasked(sample []byte, m0, m1 uint64, cache *regi
 
 	// 5. Optional RFC 3986 authority differential
 	if checkAuthority {
-		p.evalAuthorityDiff(tb, m0, out)
+		p.evalAuthorityDiff(tb, len(sample), m0, memo, out)
 	}
 }
 
-func (p *WireFormatPlan) evalCompactJWS(sample []byte, out *WireFormatFacts) {
-	pos := bytes.Index(sample, []byte("eyJ"))
-	if pos < 0 {
-		return
-	}
+func (p *WireFormatPlan) evalCompactJWSAt(sample []byte, pos int, cache *regionViewCache, out *WireFormatFacts) {
 	tok := sample[pos:]
 	var dotPos [3]int
 	dots, end := 0, 0
@@ -393,12 +366,23 @@ func (p *WireFormatPlan) evalCompactJWS(sample []byte, out *WireFormatFacts) {
 	if !bytes.HasPrefix(payloadPart, []byte("eyJ")) {
 		return
 	}
-	sigPart := tok[dotPos[1]+1 : end]
 	if len(hdrPart) > 1024 {
 		return
 	}
+	if cache != nil {
+		p.evalCompactJWSBuf(sample, tok, dotPos, end, cache.b64Buf[:1024], cache.b64Buf[1024:2048], cache.b64Buf[2048:3072], out)
+		return
+	}
 	var decBuf [1024]byte
-	n, err := base64.RawURLEncoding.Decode(decBuf[:], bytes.TrimRight(hdrPart, "="))
+	var lowerBuf [1024]byte
+	var payBuf [1024]byte
+	p.evalCompactJWSBuf(sample, tok, dotPos, end, decBuf[:], lowerBuf[:], payBuf[:], out)
+}
+
+func (p *WireFormatPlan) evalCompactJWSBuf(sample, tok []byte, dotPos [3]int, end int, decBuf, lowerBuf, payBuf []byte, out *WireFormatFacts) {
+	hdrPart := tok[:dotPos[0]]
+	sigPart := tok[dotPos[1]+1 : end]
+	n, err := base64.RawURLEncoding.Decode(decBuf, bytes.TrimRight(hdrPart, "="))
 	if err != nil || n < 6 {
 		return
 	}
@@ -406,7 +390,6 @@ func (p *WireFormatPlan) evalCompactJWS(sample []byte, out *WireFormatFacts) {
 	if hdr[0] != '{' || hdr[n-1] != '}' {
 		return
 	}
-	var lowerBuf [1024]byte
 	for i := 0; i < n; i++ {
 		c := hdr[i]
 		if c >= 'A' && c <= 'Z' {
@@ -445,13 +428,12 @@ func (p *WireFormatPlan) evalCompactJWS(sample []byte, out *WireFormatFacts) {
 			}
 		}
 	}
-	if p.spec.JWSSampleMask != nil {
+	if p.spec.JWSSampleMask != nil && (out.JWS.EmptySignature || out.JWS.AlgIsNone || out.JWS.HasKeyID || out.JWS.HasRemoteKeyURL) {
 		lo, _ := p.spec.JWSSampleMask.Matches(sample)
 		out.JWS.SampleMaskBits |= lo
 		payPart := tok[dotPos[0]+1 : dotPos[1]]
 		if len(payPart) >= 4 && len(payPart) <= 1024 {
-			var payBuf [1024]byte
-			if pn, err := base64.RawURLEncoding.Decode(payBuf[:], bytes.TrimRight(payPart, "=")); err == nil && pn > 0 {
+			if pn, err := base64.RawURLEncoding.Decode(payBuf, bytes.TrimRight(payPart, "=")); err == nil && pn > 0 {
 				plo, _ := p.spec.JWSSampleMask.Matches(payBuf[:pn])
 				out.JWS.SampleMaskBits |= plo
 			}

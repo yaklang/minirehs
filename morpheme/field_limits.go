@@ -1,99 +1,111 @@
 package morpheme
 
-import "github.com/yaklang/minirehs/ragel"
+import (
+	"math/bits"
+
+	"github.com/yaklang/minirehs/ragel"
+)
+
+// At most one atom per input byte in either lane. Each reduction
+// consumes an operator or delimiter, with at most one additional
+// composite per atom. This also fits the byte and derived-view budgets.
+const maxLimitProofBytes = 16384
+
+// Count possible word operators without assuming whitespace tokenization.
+// Every occurrence needs all of its letters. Summing the rarest letter
+// count per spelling can only overestimate, even across different scopes.
+func limitWordOperators(st *ragel.StreamStats, room int) bool {
+	for k := range identifierClasses {
+		spec := &identifierClasses[k]
+		if spec.op == OpNone {
+			continue
+		}
+		count := room + 1
+		for i := 0; i < len(spec.words); i++ {
+			b := spec.words[i]
+			if b == '|' {
+				room -= count
+				count = room + 1
+			} else {
+				count = min(count, int(st.Freq[b])+int(st.Freq[b-'a'+'A']))
+			}
+		}
+		room -= count
+		if room < 0 {
+			return false
+		}
+	}
+	return true
+}
 
 // StatsProveLimits uses only a complete physical field's existing byte
 // masks, counts and delimiters. False is inconclusive, not an overflow.
 // This proof applies only to the default declared transport budget.
 func StatsProveLimits(size int, mode InputMode, st *ragel.StreamStats) bool {
-	if mode != ModeQuery && mode != ModeForm && mode != ModeJSON && mode != ModeHTTPField {
+	if mode < ModeQuery || mode > ModeHTTPField || st == nil || size < 0 ||
+		st.BytesTotal != size || size > maxLimitProofBytes || st.HighBytes != 0 ||
+		st.NullBytes != 0 || st.LexUnclosedQuote || st.RawBracketImb != 0 ||
+		st.ZeroSignalCertified || st.FastScalarCertified {
 		return false
 	}
-	if st == nil || size < 0 || st.BytesTotal != size || size > 262144 {
+	m0, m1 := st.RawByteMask[0], st.RawByteMask[1]
+	const ctrl = (uint64(1)<<32 - 1) &^ (1<<'\t' | 1<<'\n' | 1<<'\r')
+	if size != 0 && m0|m1 == 0 || st.RawByteMask[2]|st.RawByteMask[3] != 0 ||
+		m0&(1<<'/') != 0 && (m0&(1<<'*') != 0 || st.Freq['/'] == 0) ||
+		m0&(ctrl|1<<'\''|1<<'"') != 0 ||
+		m1&(1<<(127-64)|1<<('`'-64)|1<<('~'-64)) != 0 ||
+		mode == ModeJSON && m1&(1<<('\\'-64)) != 0 ||
+		(mode == ModeQuery || mode == ModeForm) && m0&(1<<'%'|1<<'+') != 0 {
 		return false
 	}
-	if size-st.Alphas-st.Digits < 7 {
+
+	// RawMaxBracketNest is a per-kind maximum. Counts cannot establish
+	// the order of mixed kinds, or which delimiters a comment would hide.
+	round := m0&(1<<'('|1<<')') != 0
+	square := m1&(1<<('['-64)|1<<(']'-64)) != 0
+	brace := m1&(1<<('{'-64)|1<<('}'-64)) != 0
+	depth := st.RawMaxBracketNest
+	if round || square || brace {
+		if depth <= 0 || depth > 4 || round && square || brace && (round || square || depth > 1) ||
+			m0&(1<<'<'|1<<';') != 0 || st.Freq['/'] > 1 {
+			return false
+		}
+	} else if depth != 0 {
+		return false
+	}
+	// One word per alphanumeric run, including a possible numeric
+	// prefix. Each other byte can contribute at most one more shift.
+	separators := size - st.Alphas - st.Digits
+	if separators >= 0 && 2*separators+1 < MaxExprStackDepth/2 {
 		return true
 	}
-	const riskyUTF8Lead3 = uint64(1)<<(0xc2-192) | uint64(1)<<(0xc5-192) |
-		uint64(1)<<(0xce-192) | uint64(1)<<(0xcf-192) | uint64(1)<<(0xd0-192) | uint64(1)<<(0xd1-192) |
-		uint64(1)<<(0xe2-192) | uint64(1)<<(0xe3-192) | uint64(1)<<(0xef-192) | uint64(1)<<(0xf3-192)
-	cleanUTF8 := st.HighBytes == 0 || (st.ValidUTF8 && st.EvasionUnicodeHits == 0 && st.LatinFoldHits == 0 && st.RawByteMask[3]&riskyUTF8Lead3 == 0)
-	if cleanUTF8 && st.URLEncBytes == 0 && st.Backslashes == 0 && st.HTMLEntCount == 0 {
-		const unaryOrDot0 = 1<<'+' | 1<<'-' | 1<<'!' | 1<<'.'
-		const notLetters1 = (uint64(1) << ('n' - 64)) | (uint64(1) << ('o' - 64)) | (uint64(1) << ('t' - 64))
-		const ctrl0 = (uint64(1)<<32 - 1) &^ (1<<'\t' | 1<<'\n' | 1<<'\r')
-		noEscForMode := (mode != ModeQuery && mode != ModeForm || st.RawByteMask[0]&(1<<'%'|1<<'+') == 0) &&
-			(mode != ModeJSON || st.RawByteMask[1]&(1<<('\\'-64)) == 0)
-		if st.RawByteMask[0]&(1<<'('|1<<'<') == 0 && st.RawByteMask[1]&(1<<('['-64)|1<<('{'-64)) == 0 {
-			if st.Symbols+st.Slashes < 8 {
-				return true
-			}
-			if st.RawByteMask[0]&(unaryOrDot0|ctrl0) == 0 && st.RawByteMask[1]&(1<<(127-64)) == 0 &&
-				noEscForMode &&
-				((st.RawByteMask[1]|(st.RawByteMask[1]>>32))&notLetters1) != notLetters1 &&
-				st.RawByteMask[0]&(1<<':'|1<<'&'|1<<'>') == 0 &&
-				st.RawByteMask[1]&(1<<('|'-64)|1<<('^'-64)) == 0 {
-				return true
-			}
-		} else if size <= 32768 && st.NullBytes == 0 && noEscForMode &&
-			st.RawMaxBracketNest <= 4 && st.RawBracketImb == 0 && !st.LexUnclosedQuote &&
-			st.QuotesSingle == 0 &&
-			st.RawByteMask[0]&(1<<'('|1<<'<'|1<<'+'|1<<'-'|1<<'!'|1<<'*'|1<<'&'|1<<'>'|1<<';'|ctrl0) == 0 &&
-			st.RawByteMask[1]&(1<<('|'-64)|1<<('^'-64)|1<<('~'-64)|1<<(127-64)) == 0 &&
-			((st.RawByteMask[1]|(st.RawByteMask[1]>>32))&notLetters1) != notLetters1 {
-			return true
-		}
-		if size <= 16384 && st.NullBytes == 0 && noEscForMode &&
-			st.RawByteMask[0]&ctrl0 == 0 && st.RawByteMask[1]&(1<<(127-64)) == 0 {
-			// Bound total stack-pushing punctuation bytes (delimiters + unary/binary ops)
-			// plus possible keyword-operator tokens. Harmless symbols (@,$,#,?,,,;,_,",',~)
-			// never push operators onto the shift-reduce stack.
-			stackPunc := int(st.Freq['(']) + int(st.Freq['[']) + int(st.Freq['{']) + int(st.Freq['<']) +
-				int(st.Freq['!']) + int(st.Freq['.']) + int(st.Freq['+']) + int(st.Freq['-']) +
-				int(st.Freq['*']) + int(st.Freq['/']) + int(st.Freq['%']) + int(st.Freq['=']) +
-				int(st.Freq['>']) + int(st.Freq['^']) + int(st.Freq['&']) + int(st.Freq['|']) +
-				int(st.Freq[':'])
-			if stackPunc < 8 && (st.Spaces+st.WeirdSpaces == 0 || ((st.RawByteMask[1]|(st.RawByteMask[1]>>32))&notLetters1) != notLetters1 && stackPunc+st.Spaces+st.WeirdSpaces < 8) {
-				return true
-			}
+
+	// Some upstream modes defer the histogram. A missing frequency
+	// cannot be used as evidence that an operator is absent.
+	total := 0
+	for i, mask := range st.RawByteMask[:2] {
+		for ; mask != 0; mask &= mask - 1 {
+			total += int(st.Freq[i*64+bits.TrailingZeros64(mask)])
 		}
 	}
-	if st.SingleLayerURL && st.NullBytes == 0 && st.HighBytes == 0 && st.NormHighBytes == 0 &&
-		st.Backslashes == 0 && st.HTMLEntCount == 0 && st.NormByteMask[0]&(1<<'%') == 0 &&
-		st.NormByteMask[0]&(1<<'('|1<<'<') == 0 && st.NormByteMask[1]&(1<<('['-64)|1<<('{'-64)) == 0 &&
-		st.NormSymbols+st.NormSlashes < 8 && st.Symbols+st.Slashes-int(st.Freq['%']) < 8 &&
-		st.RawByteMask[0]&(1<<'('|1<<'<') == 0 && st.RawByteMask[1]&(1<<('['-64)|1<<('{'-64)) == 0 {
-		return true
+	if total != size {
+		return false
 	}
-	return false
+
+	// A group can retain its owner plus one opener. Completed siblings
+	// collapse into a single value. Charge every possible operator (even
+	// a compound's second byte) and its left value across all groups.
+	punc := int(st.Freq['<']) + int(st.Freq['!']) + int(st.Freq['.']) +
+		int(st.Freq['+']) + int(st.Freq['-']) + int(st.Freq['*']) + int(st.Freq['/']) +
+		int(st.Freq['%']) + int(st.Freq['=']) + int(st.Freq['>']) + int(st.Freq['^']) +
+		int(st.Freq['&']) + int(st.Freq['|']) + int(st.Freq[':'])
+	room := MaxExprStackDepth/2 - 1 - depth - punc
+	return room >= 0 && (st.Alphas/2 <= room || limitWordOperators(st, room))
 }
 
-// ProveFieldLimits selects a compatible normalized spelling, otherwise
-// the declared transport. If the caller will run the exact reducer on
-// failure, do not run a second speculative proof over the wire. Callers
-// that need the full admission mask may request both independent proofs.
-func ProveFieldLimits(raw []byte, mode InputMode, st *ragel.StreamStats, sc *ragel.Scratch, words *IdentifierField, exactNext bool) bool {
-	if st == nil || st.BytesTotal != len(raw) {
-		return false
-	}
-	if sc != nil && sc.Stats.BytesTotal == len(raw) && st.HasDecoded && st.NullBytes == 0 {
-		form := (mode == ModeQuery || mode == ModeForm) &&
-			(st.URLEncBytes > 0 || st.QueryPlusDecoded) &&
-			(st.SingleLayerURL || st.URLEncBytes == 0 && st.QueryPlusDecoded) &&
-			st.Backslashes == 0 && len(raw)-st.NormLen == 2*(st.URLEncBytes/3) && st.NormByteMask[0]&(1<<'%') == 0
-		record := mode == ModeJSON && st.Backslashes > 0 && st.URLEncBytes == 0 && st.HexUniEsc == 0 &&
-			st.HTMLEntCount == 0 && st.HighBytes == 0 && st.NormHighBytes == 0 && st.NormByteMask[1]&(1<<('\\'-64)) == 0
-		if form || record {
-			if norm := sc.NormBytes(); len(norm) == st.NormLen {
-				if DeclaredFieldCannotOverflowASCII(norm, ModeHTTPField) {
-					return true
-				}
-				if exactNext {
-					return false
-				}
-			}
-		}
-	}
-	return words.ProveLimits(raw, mode, st)
+// ProveFieldLimits checks the original transport once. Normalized bytes
+// alone do not bound the raw prefix before the first committed escape.
+// Keep the scratch and fallback parameters for existing callers.
+func ProveFieldLimits(raw []byte, mode InputMode, st *ragel.StreamStats, _ *ragel.Scratch, words *IdentifierField, _ bool) bool {
+	return st != nil && st.BytesTotal == len(raw) && words.ProveLimits(raw, mode, st)
 }

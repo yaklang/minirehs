@@ -81,16 +81,22 @@ func TestArchGate(t *testing.T) {
 			"sqlmock", "boomerang", "jsfuck", "mako", "serverscript",
 			"transparentoverlay", "obfuscatedscript", "multiparttraversal",
 			"tutorialexcerpt", "inertcookielink", "plainproseorsearch",
+			"sqlinjection", "commandinjection", "pathtraversal",
+			"prototypepollution", "ysoserial", "invokertransformer",
+			"objectdataprovider", "backdoor", "exploit",
 		}
 		forbiddenStringLits := []string{
 			"<script", "javascript:", "onerror", "onload", "<iframe",
 			"void(0)", "# snort", "# threat intelligence", "alert tcp ",
 			"selectkey", "<selectkey", "%2e%2e", "%e2%80%8b", `\u200b`,
-			"pointer-events",
+			"pointer-events", "/etc/passwd", "cmd.exe", "/bin/sh",
+			"alert(", "document.cookie", "union select",
+			"invokertransformer", "objectdataprovider",
 		}
 		cForbidden := []string{
 			"secvec", "snort", "yara", "mybatis", "sqlmock", "boomerang",
 			"clickjack", "webshell", "malicious", "attack", "smuggling",
+			"ysoserial", "exploit", "backdoor", "sqlinjection",
 		}
 
 		for _, name := range cFiles {
@@ -253,20 +259,68 @@ func TestArchGate(t *testing.T) {
 	t.Run("ZeroRawLeak", func(t *testing.T) {
 		for _, pf := range goFiles {
 			for _, decl := range pf.file.Decls {
-				fn, ok := decl.(*ast.FuncDecl)
-				if !ok || fn.Recv == nil || !fn.Name.IsExported() || fn.Type.Results == nil {
-					continue
-				}
-				recvName := recvTypeName(fn.Recv)
-				if recvName != "RegionOutput" && recvName != "ActionFacts" {
-					continue
-				}
-				for _, res := range fn.Type.Results.List {
-					if isForbiddenReturnType(res.Type) {
-						t.Errorf("%s:%d: %s.%s leaks raw []byte, *Scratch, or *RegionScanner in return signature",
-							pf.name, fset.Position(fn.Pos()).Line, recvName, fn.Name.Name)
+				switch d := decl.(type) {
+				case *ast.FuncDecl:
+					if d.Recv == nil || !d.Name.IsExported() || d.Type.Results == nil {
+						continue
+					}
+					recvName := recvTypeName(d.Recv)
+					if recvName != "RegionOutput" && recvName != "ActionFacts" {
+						continue
+					}
+					for _, res := range d.Type.Results.List {
+						if isForbiddenReturnType(res.Type) {
+							t.Errorf("%s:%d: %s.%s leaks raw []byte, *Scratch, or *RegionScanner in return signature",
+								pf.name, fset.Position(d.Pos()).Line, recvName, d.Name.Name)
+						}
+					}
+				case *ast.GenDecl:
+					for _, sp := range d.Specs {
+						ts, ok := sp.(*ast.TypeSpec)
+						if !ok || (ts.Name.Name != "RegionOutput" && ts.Name.Name != "ActionFacts") {
+							continue
+						}
+						st, ok := ts.Type.(*ast.StructType)
+						if !ok || st.Fields == nil {
+							continue
+						}
+						for _, fld := range st.Fields.List {
+							for _, fn := range fld.Names {
+								if fn.IsExported() && isForbiddenReturnType(fld.Type) {
+									t.Errorf("%s:%d: exported field %s.%s leaks raw []byte, *Scratch, or *RegionScanner",
+										pf.name, fset.Position(fn.Pos()).Line, ts.Name.Name, fn.Name)
+								}
+							}
+						}
 					}
 				}
+			}
+		}
+	})
+
+	t.Run("SurfaceBudgetGate", func(t *testing.T) {
+		const maxRegionOutputExportedMethods = 77
+		roMethods := 0
+		for _, pf := range goFiles {
+			for _, decl := range pf.file.Decls {
+				fn, ok := decl.(*ast.FuncDecl)
+				if ok && fn.Recv != nil && fn.Name.IsExported() && recvTypeName(fn.Recv) == "RegionOutput" {
+					roMethods++
+				}
+			}
+		}
+		if roMethods > maxRegionOutputExportedMethods {
+			t.Errorf("RegionOutput exported methods = %d exceeds hard ceiling %d", roMethods, maxRegionOutputExportedMethods)
+		}
+		repoRoot := filepath.Dir(dir)
+		goMod, err := os.ReadFile(filepath.Join(repoRoot, "go.mod"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i, line := range strings.Split(string(goMod), "\n") {
+			trimmed := strings.TrimSpace(line)
+			if strings.HasPrefix(trimmed, "replace ") || strings.HasPrefix(trimmed, "replace\t") || trimmed == "replace" || trimmed == "replace (" || strings.HasPrefix(trimmed, "replace(") {
+				t.Errorf("go.mod:%d: forbidden replace directive in repository go.mod: %s", i+1, trimmed)
 			}
 		}
 	})
@@ -415,16 +469,27 @@ func recvTypeName(fl *ast.FieldList) string {
 	return ""
 }
 
+func unwrapParenExpr(expr ast.Expr) ast.Expr {
+	for {
+		p, ok := expr.(*ast.ParenExpr)
+		if !ok {
+			return expr
+		}
+		expr = p.X
+	}
+}
+
 func isForbiddenReturnType(expr ast.Expr) bool {
+	expr = unwrapParenExpr(expr)
 	switch e := expr.(type) {
 	case *ast.ArrayType:
 		if e.Len == nil {
-			if id, ok := e.Elt.(*ast.Ident); ok && (id.Name == "byte" || id.Name == "uint8") {
+			if id, ok := unwrapParenExpr(e.Elt).(*ast.Ident); ok && (id.Name == "byte" || id.Name == "uint8") {
 				return true
 			}
 		}
 	case *ast.StarExpr:
-		if id, ok := e.X.(*ast.Ident); ok && (id.Name == "Scratch" || id.Name == "RegionScanner") {
+		if id, ok := unwrapParenExpr(e.X).(*ast.Ident); ok && (id.Name == "Scratch" || id.Name == "RegionScanner") {
 			return true
 		}
 	}
@@ -432,11 +497,12 @@ func isForbiddenReturnType(expr ast.Expr) bool {
 }
 
 func callExprName(fun ast.Expr) string {
+	fun = unwrapParenExpr(fun)
 	switch f := fun.(type) {
 	case *ast.Ident:
 		return f.Name
 	case *ast.SelectorExpr:
-		if id, ok := f.X.(*ast.Ident); ok {
+		if id, ok := unwrapParenExpr(f.X).(*ast.Ident); ok {
 			return id.Name + "." + f.Sel.Name
 		}
 	}

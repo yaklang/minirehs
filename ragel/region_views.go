@@ -48,7 +48,13 @@ type cachedViewEntry struct {
 	data    []byte
 }
 
+type textViewMemo struct {
+	plan  *TextPlan
+	facts TextViewFacts
+}
+
 type regionViewCache struct {
+	text       [2]textViewMemo
 	entries    [viewCacheSlots]cachedViewEntry
 	count      int
 	bufs       [viewCacheSlots][]byte
@@ -70,6 +76,7 @@ func (c *regionViewCache) reset() {
 	}
 	c.count = 0
 	c.wire.reset()
+	c.text[0].plan, c.text[1].plan = nil, nil
 }
 
 func computeFoldedViewMask(b []byte) (m [4]uint64) {
@@ -311,6 +318,17 @@ func (o RegionOutput) resolveView(spec ViewSpec) (data []byte, mask [4]uint64, t
 		if len(d.activeData) > limit {
 			return nil, [4]uint64{}, 0, false, false
 		}
+		// An unescaped body is already the requested spelling. Preserve
+		// the folded mask contract, even on a case-sensitive raw track.
+		raw := sc.Stats.RawByteMask
+		if raw != [4]uint64{} && raw[1]&(1<<('\\'-64)) == 0 && !sc.Stats.FastScalarCertified {
+			if spec.JSONStrict && raw[2]|raw[3] != 0 && !utf8.Valid(d.activeData) {
+				return d.activeData, [4]uint64{}, ViewJSONTagInvalidUnit, false, false
+			}
+			const upper = (uint64(1)<<26 - 1) << ('A' - 64)
+			raw[1] = raw[1]&^upper | (raw[1]&upper)<<32
+			return d.activeData, raw, 0, false, true
+		}
 		if d.views == nil {
 			d.views = new(regionViewCache)
 		}
@@ -516,6 +534,21 @@ func (o RegionOutput) EvalTextView(v ViewSpec, p *TextPlan, words *WordPlan, pre
 	data, _, _, _, ok := o.resolveView(v)
 	if !ok {
 		return TextViewFacts{}, false
+	}
+	// Only complete, callback-free projections have no consumer state.
+	// Check the view limit before reuse and never allocate a scratch cache
+	// just for a text projection.
+	if words == nil && prefixForms == nil && p.forms == nil && p.fields == nil && p.contains == nil &&
+		p.lex.ids == p.lex.modes[WordPrefix]|p.lex.modes[WordContains] {
+		if cache := o.delivery.views; cache != nil && v.Kind <= ViewDecoded {
+			m := &cache.text[v.Kind]
+			if m.plan != p {
+				m.facts = p.lex.prefixContainsView(data)
+				m.plan = p
+			}
+			return m.facts, true
+		}
+		return p.lex.prefixContainsView(data), true
 	}
 	r := p.Start(words)
 	var rej bool
@@ -733,9 +766,10 @@ func (o RegionOutput) EvalRecordView(v ViewSpec, p *RecordPlan, spanRule *Record
 	}
 	r := p.Read(data)
 	var sv RecordString
-	var x RecordTextFacts
 	out := RecordViewFacts{Checked: true}
-	for r.NextText(&sv, &x) {
+	// Span rules consume only the bounds and mask produced by Next.
+	// Do not drive optional per-string text reductions for this view.
+	for r.Next(&sv) {
 		out.SubspanCount++
 		if spanRule != nil {
 			if (sv.Mask[0]&spanRule.TriggerMask[0])|(sv.Mask[1]&spanRule.TriggerMask[1]) != 0 {
@@ -1128,17 +1162,45 @@ type ReferenceViewFacts struct {
 	RefFormKind           uint8 // 0=none, 1=external_authority, 2=non_public_ip, 3=scheme_colon
 }
 
+// Only whole committed tracks have a stable spelling until clearActive.
+// A trimmed or derived slice must not populate this memo. A different set
+// of options can reuse the grammar result but needs its own projections.
+type referenceViewMemo struct {
+	plan     *ReferencePlan
+	options  ReferenceViewOptions
+	complete bool
+	facts    ReferenceViewFacts
+}
+
+func (m *referenceViewMemo) read(ref *ReferencePlan, data []byte) ReferenceFacts {
+	if m == nil {
+		return ref.Read(data)
+	}
+	if m.plan != ref {
+		m.plan, m.complete = ref, false
+		m.facts.Facts = ref.Read(data)
+	}
+	return m.facts.Facts
+}
+
 // EvalReferenceView evaluates a compiled ReferencePlan over the selected view,
 // computing RFC 3986 facts, host/domain FNV-1a hashes, and IP authority scope.
 func (o RegionOutput) EvalReferenceView(v ViewSpec, ref *ReferencePlan, opts ReferenceViewOptions) (ReferenceViewFacts, bool) {
 	if ref == nil {
 		return ReferenceViewFacts{}, false
 	}
-	data, _, _, _, ok := o.resolveView(v)
+	data, mask, _, _, ok := o.resolveView(v)
 	if !ok || len(data) == 0 {
 		return ReferenceViewFacts{}, false
 	}
-	f := ref.Read(data)
+	var memo *referenceViewMemo
+	if v.Kind == ViewRaw || v.Kind == ViewDecoded {
+		memo = &o.delivery.references[v.Kind]
+		if memo.plan == ref && memo.complete && memo.options == opts {
+			return memo.facts, true
+		}
+	}
+	f := memo.read(ref, data)
 	out := ReferenceViewFacts{
 		Facts:             f,
 		ViewLen:           len(data),
@@ -1387,7 +1449,17 @@ func (o RegionOutput) EvalReferenceView(v ViewSpec, ref *ReferencePlan, opts Ref
 	}
 	// Optional obscured / folded / %u / %00 / %c0%af / double-percent normalization.
 	if opts.AllowObscured && len(data) >= 6 && len(data) <= 1024 {
-		out.RefFormKind = evalRefFormKind(data, ref, opts, o.delivery)
+		// Every transform requires a high byte, a leading escape or a
+		// percent marker. An unavailable alphabet still needs inspection.
+		if mask == [4]uint64{} || o.lane.Stats.FastScalarCertified {
+			mask = computeFoldedViewMask(data)
+		}
+		if mask[2]|mask[3] != 0 || mask[0]&(1<<'%') != 0 || data[0] == '\\' {
+			out.RefFormKind = evalRefFormKind(data, ref, opts, o.delivery, &mask)
+		}
+	}
+	if memo != nil {
+		memo.options, memo.facts, memo.complete = opts, out, true
 	}
 	return out, true
 }
@@ -1615,7 +1687,7 @@ func isExternalRefCandidate(ref *ReferencePlan, val []byte, pct *PercentPlan, or
 	return !rf.Relative || rf.Count >= 2 || rf.Changed
 }
 
-func evalRefFormKind(data []byte, ref *ReferencePlan, opts ReferenceViewOptions, d *regionDelivery) uint8 {
+func evalRefFormKind(data []byte, ref *ReferencePlan, opts ReferenceViewOptions, d *regionDelivery, mask *[4]uint64) uint8 {
 	if d == nil {
 		return 0
 	}
@@ -1673,20 +1745,11 @@ func evalRefFormKind(data []byte, ref *ReferencePlan, opts ReferenceViewOptions,
 	}
 
 	// 2. FoldPlan (fullwidth `／／remote.invalid`, `ｈｔｔｐ://...`)
-	if opts.Fold != nil && len(data) <= len(cache.foldBuf) {
-		hasHigh := false
-		for _, c := range data {
-			if c >= 0x80 {
-				hasHigh = true
-				break
-			}
-		}
-		if hasHigh {
-			fr := opts.Fold.Apply(cache.foldBuf[:], data, nil)
-			if fr.Status == 0 && fr.Bytes >= 6 {
-				if k := checkCandidate(cache.foldBuf[:fr.Bytes], false); k != 0 {
-					return k
-				}
+	if mask[2]|mask[3] != 0 && opts.Fold != nil && len(data) <= len(cache.foldBuf) {
+		fr := opts.Fold.Apply(cache.foldBuf[:], data, nil)
+		if fr.Status == 0 && fr.Bytes >= 6 {
+			if k := checkCandidate(cache.foldBuf[:fr.Bytes], false); k != 0 {
+				return k
 			}
 		}
 	}
@@ -1701,7 +1764,8 @@ func evalRefFormKind(data []byte, ref *ReferencePlan, opts ReferenceViewOptions,
 	}
 
 	// 4. `%uXXXX` IIS Unicode percent escape
-	if bytes.IndexByte(data, '%') >= 0 && len(data) <= 256 {
+	pct := mask[0]&(1<<'%') != 0
+	if pct && len(data) <= 256 && mask[1]&(1<<('U'-64)|1<<('u'-64)) != 0 {
 		n, sawPctU := 0, false
 		okU := true
 		for i := 0; i < len(data); i++ {
@@ -1742,7 +1806,8 @@ func evalRefFormKind(data []byte, ref *ReferencePlan, opts ReferenceViewOptions,
 	}
 
 	// 5. `%00` NUL-encoded navigation (`%00https://...`, `ht%00tp://...`)
-	if bytes.IndexByte(data, '%') >= 0 && len(data) <= 256 {
+	pctZero := pct && len(data) <= 256 && mask[0]&(1<<'0') != 0
+	if pctZero {
 		n, sawNul := 0, false
 		okN := true
 		for i := 0; i < len(data); i++ {
@@ -1780,7 +1845,7 @@ func evalRefFormKind(data []byte, ref *ReferencePlan, opts ReferenceViewOptions,
 	}
 
 	// 6. Overlong UTF-8 `%c0%af` slash (`%c0%af%c0%afremote.invalid`)
-	if bytes.IndexByte(data, '%') >= 0 && len(data) <= 256 && containsFoldASCIIBytes(data, "%c0%af") {
+	if pctZero && containsFoldASCIIBytes(data, "%c0%af") {
 		n := 0
 		for i := 0; i < len(data) && n < len(cache.scalarBuf1); i++ {
 			if i+5 < len(data) && hasPrefixFoldASCII(data[i:], "%c0%af") {
@@ -1798,7 +1863,7 @@ func evalRefFormKind(data []byte, ref *ReferencePlan, opts ReferenceViewOptions,
 	}
 
 	// 7. Obscured percent-encoded delimiters (`%2f%2f`, `%5c%5c`, `http:%2f%2f`, `%68%74%74%70`, `%2f@`, `%2f%40`)
-	if opts.Percent != nil && bytes.IndexByte(data, '%') >= 0 && len(data) <= len(cache.scalarBuf1) {
+	if opts.Percent != nil && pct && len(data) <= len(cache.scalarBuf1) {
 		if hasPctSlashAtBytes(data) {
 			if hasPrefixFoldASCII(data, "http://") || hasPrefixFoldASCII(data, "https://") || (len(data) >= 2 && data[0] == '/' && data[1] == '/') {
 				return 1

@@ -35,7 +35,7 @@ func TestASCIIClassifierParity(t *testing.T) {
 			}
 		}
 		flags, seen := m.ClassifyWithMask(b)
-		if v := m.Classify(b); v != bits || flags != bits || seen != mask {
+		if v := m.Classify(b); v != bits || m.ClassifyString(string(b)) != bits || flags != bits || seen != mask {
 			t.Fatalf("input %x: got %x/%x mask %x, want %x mask %x", b, v, flags, seen, bits, mask)
 		}
 	}
@@ -187,5 +187,32 @@ func TestASCIIClassifierPrefixClasses(t *testing.T) {
 		if v, n := p.LongestPrefix(b); v != last || n != cut {
 			t.Fatalf("%q: terminal %#x @%d", text, v, n)
 		}
+	}
+}
+
+func BenchmarkASCIIClassifierShort(b *testing.B) {
+	m, err := CompileASCIIClassifier([]string{"(?i:alpha|beta|alphabet|many-parts|z)", "[ab][a-z0-9]{1,15}"}, 128)
+	if err != nil {
+		b.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		text string
+	}{
+		{"root-miss", "xylophone"},
+		{"late-miss", "many-pair"},
+		{"one", "Z"},
+		{"short", "beta"},
+		{"long", "abcde4321abcde45"},
+	} {
+		data := []byte(tc.text)
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			var sum uint64
+			for i := 0; i < b.N; i++ {
+				sum ^= m.Classify(data)
+			}
+			classifierPlanSink = sum
+		})
 	}
 }

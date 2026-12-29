@@ -243,3 +243,70 @@ func TestHTTPSetCookieControl(t *testing.T) {
 		}
 	}
 }
+
+func TestHTTPPlainDictionaryWithColumns(t *testing.T) {
+	p := sampleHTTP(t)
+	d, err := CompileExactIDs([]string{"one", "one two", "abcdefghijklmnop"}, []uint16{3, 5, 7})
+	if err != nil {
+		t.Fatal(err)
+	}
+	values, err := p.headers.CompileValues(map[string]*ExactWords{"other": d})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err = p.WithValues(values)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q, err := CompileASCIIClassifier([]string{"[a-z]+", "one two", "one.*"}, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, err := p.CompileHeaderColumns(HeaderSelection{Role: 5, Form: q, Prefix: q})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, text := range []string{"", "one", "one two", "one  two", "abcdefghijklmnop", "one  abcdefghijk", "one\x00two", "ab\xffcd"} {
+		raw := []byte("Other: \t" + text + " \t\r\nNext: more\n")
+		var h HTTPHead
+		h.plan, h.maxLength = p, len(raw)
+		var cols HeaderColumns
+		cols.Reset(plan)
+		if err := h.UseColumns(&cols); err != nil {
+			t.Fatal(err)
+		}
+		var line HeaderLine
+		var ctrl HTTPControl
+		body, rest, _ := h.OpenHeader(raw, nil, false, &line, &ctrl, nil)
+		v, ok := cols.Result()
+		want := []byte(text)
+		prefix, _ := q.LongestPrefix(want)
+		if !ok || !ctrl.ExactKnown || int(ctrl.ExactID) != d.Lookup(want) ||
+			v.Forms != q.Classify(want) || v.Prefix != prefix || v.Start != line.ValueStart || v.End != line.ValueEnd ||
+			!bytes.Equal(line.Value(body), want) || string(rest) != "Next: more\n" {
+			t.Fatalf("plain projection for %q: %+v, exact %d", text, v, ctrl.ExactID)
+		}
+	}
+}
+
+func TestHTTPLengthDictionary(t *testing.T) {
+	p := sampleHTTP(t)
+	d, err := CompileExactIDs([]string{"0", "012", "1 2", "12"}, []uint16{1, 2, 3, 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	values, err := p.headers.CompileValues(map[string]*ExactWords{"content-length": d})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err = p.WithValues(values)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, text := range []string{"", "0", "012", "1 2", "12", "12 3", "1\x002", "999999999999999999999999999999"} {
+		raw := []byte("Content-Length: \t" + text + " \t\r\nNext: 42\n")
+		for _, limit := range []int{-1, 9} {
+			checkHTTPControl(t, p, raw, len(raw)/2, limit)
+		}
+	}
+}

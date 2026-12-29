@@ -158,6 +158,7 @@ type trackRuntime struct {
 	runners []glushkovRunner
 
 	initialized    bool
+	narrowDirty    bool // Only the raw track owns the lane's Narrowing facts.
 	dirtyFlagWords uint32
 	dirtySlotMask  [2]uint64
 	dirtyRegMask   [2]uint64
@@ -356,7 +357,7 @@ func (tr *trackRuntime) resetCore(nc, ns int, initCtx ContextFlag, p *Program) {
 			tr.octets.release()
 		}
 	}
-	if tr.grammar != nil {
+	if tr.grammar != nil && tr.grammar.opts.Languages != 0 {
 		tr.beginSyntax()
 	}
 	tr.prog = p
@@ -368,6 +369,7 @@ func (tr *trackRuntime) resetCore(nc, ns int, initCtx ContextFlag, p *Program) {
 
 	if !tr.initialized {
 		tr.initialized = true
+		clear(tr.dfaStates[:])
 		tr.flags = [FlagWords]uint64{}
 		tr.unfFlags = [FlagWords]uint64{}
 		tr.slots = [MaxSlots]int32{}
@@ -405,6 +407,10 @@ func (tr *trackRuntime) resetCore(nc, ns int, initCtx ContextFlag, p *Program) {
 		tr.catHits = [MaxCategories]uint16{}
 		tr.bigram = [MaxCategories][MaxCategories]uint16{}
 	} else {
+		// Include previously entered DFAs even if they retired before EOF.
+		for m := tr.dfaEnteredMask | tr.activeDFAMask; m != 0; m &= m - 1 {
+			tr.dfaStates[bits.TrailingZeros64(m)] = 0
+		}
 		if fw := tr.dirtyFlagWords; fw != 0 {
 			for fw != 0 {
 				w := bits.TrailingZeros32(fw)
@@ -535,11 +541,6 @@ func (tr *trackRuntime) resetCore(nc, ns int, initCtx ContextFlag, p *Program) {
 		tr.activeProdMask = 0
 	}
 	if p != nil && p.numParallelDFAs > 0 {
-		if len(p.standaloneDFAs) != 0 {
-			for i := range p.standaloneDFAs {
-				tr.dfaStates[p.standaloneDFAs[i].id] = 0
-			}
-		}
 		starts := p.trackStarts[tr.trackKind]
 		tr.activeDFAMask = p.standaloneAutoMask | starts
 		tr.dfaEnteredMask = p.dfaAutoStartMask | starts
@@ -2723,6 +2724,9 @@ func (p *Program) collectAllMatchesStream(data []byte, sc *Scratch) {
 const regionDecodeMin = 256
 
 func ensureStreamDecodeBufs(sc *Scratch, decCap int, compact bool) {
+	if len(sc.normBuf) == decCap && !sc.bitmapNorm && decCap <= denseNormLimit && len(sc.normRawFrom) == decCap {
+		return
+	}
 	// Each decoder stage emits at most one byte per byte consumed.
 	// A short queue can therefore hold its entire input plus the four
 	// reserved emission slots without triggering any early drains. Longer
@@ -2979,16 +2983,57 @@ func (p *Program) prepareScanStream(data []byte, initCtx ContextFlag, opts *Stre
 
 const (
 	specWantWin       uint8 = 1 << 0
-	specWantRoles     uint8 = 1 << 1
-	specWantSketch    uint8 = 1 << 2
-	specWantB64Sketch uint8 = 1 << 3
+	specWantSketch    uint8 = 1 << 1
+	specWantB64Sketch uint8 = 1 << 2
 )
+
+func (tr *trackRuntime) resetCleanTrack() {
+	tr.lazyEOFPending = 0
+	if tr.c99EOFDone {
+		tr.c99EOFDone = false
+		// The next native scan can yield to Go before consuming a byte.
+		clear(tr.prodStates)
+		if tr.activeDFAMask != 0 {
+			clear(tr.dfaStates[:])
+		}
+	}
+	if fw := tr.dirtyFlagWords; fw != 0 {
+		for fw != 0 {
+			w := bits.TrailingZeros32(fw)
+			fw &= fw - 1
+			tr.flags[w] = 0
+			tr.unfFlags[w] = 0
+		}
+		tr.dirtyFlagWords = 0
+	}
+	if tr.dirtySlotMask[0]|tr.dirtySlotMask[1] != 0 {
+		for w := 0; w < 2; w++ {
+			for sm := tr.dirtySlotMask[w]; sm != 0; {
+				bit := bits.TrailingZeros64(sm)
+				sm &= sm - 1
+				tr.slots[w*64+bit] = 0
+			}
+			tr.dirtySlotMask[w] = 0
+		}
+	}
+	if tr.dirtyRegMask[0]|tr.dirtyRegMask[1] != 0 {
+		for w := 0; w < 2; w++ {
+			for rm := tr.dirtyRegMask[w]; rm != 0; {
+				bit := bits.TrailingZeros64(rm)
+				rm &= rm - 1
+				tr.regs[w*64+bit] = 0
+			}
+			tr.dirtyRegMask[w] = 0
+		}
+	}
+}
 
 func (p *Program) prepareLane(data []byte, initCtx ContextFlag, opts *StreamOptions, sc *Scratch, lv *scanLoopVars, forceC99 bool, mode regionMode, k *regionKernel) {
 	n := len(data)
 	sc.resetStats(n, opts)
 	tr := &sc.rawTrack
-	fastClean := sc.rawTrackClean && forceC99 && k.start != nil && tr.prog == p && tr.grammar == nil &&
+	fastClean := sc.rawTrackClean && forceC99 && k.start != nil && tr.prog == p &&
+		(tr.grammar == nil || tr.grammar.opts.Languages == 0) &&
 		len(tr.bounds) == 0 && !tr.octetsCommitted && tr.layout.limit == 0 && !opts.CollectRawLayout
 	sc.rawTrackClean = false
 	if !fastClean {
@@ -3012,40 +3057,10 @@ func (p *Program) prepareLane(data []byte, initCtx ContextFlag, opts *StreamOpti
 	tr.trackKind = TrackRaw
 	tr.skipSubMask = opts.SkipSubMachines | sc.roleSkipSubs
 	if fastClean {
-		if fw := tr.dirtyFlagWords; fw != 0 {
-			for fw != 0 {
-				w := bits.TrailingZeros32(fw)
-				fw &= fw - 1
-				tr.flags[w] = 0
-				tr.unfFlags[w] = 0
-			}
-			tr.dirtyFlagWords = 0
-		}
-		if tr.dirtySlotMask[0]|tr.dirtySlotMask[1] != 0 {
-			for w := 0; w < 2; w++ {
-				for sm := tr.dirtySlotMask[w]; sm != 0; {
-					bit := bits.TrailingZeros64(sm)
-					sm &= sm - 1
-					tr.slots[w*64+bit] = 0
-				}
-				tr.dirtySlotMask[w] = 0
-			}
-		}
-		if tr.dirtyRegMask[0]|tr.dirtyRegMask[1] != 0 {
-			for w := 0; w < 2; w++ {
-				for rm := tr.dirtyRegMask[w]; rm != 0; {
-					bit := bits.TrailingZeros64(rm)
-					rm &= rm - 1
-					tr.regs[w*64+bit] = 0
-				}
-				tr.dirtyRegMask[w] = 0
-			}
-		}
+		tr.resetCleanTrack()
 		tr.ctx = initCtx
-		tr.lazyEOFPending = 0
-		tr.c99EOFDone = false
 		if tr.subAccessMask != 0 || tr.subEnteredMask != k.autoSubs || tr.activeSubMask != k.liveSubs ||
-			tr.freshSubs != k.autoSubs&tr.reuseResetMask {
+			tr.freshSubs != k.autoSubs {
 			tr.activateSubs(k.autoSubs, k.liveSubs)
 		}
 	} else {
@@ -3053,8 +3068,8 @@ func (p *Program) prepareLane(data []byte, initCtx ContextFlag, opts *StreamOpti
 		ns := p.totalStepSlots
 		tr.resetCore(nc, ns, initCtx, p)
 		tr.activateSubs(k.autoSubs, k.liveSubs)
-		tr.positions.reset(opts.CollectChainPositions)
 	}
+	tr.positions.reset(opts.CollectChainPositions)
 
 	decCap := k.decodeCap
 	decLimit := n
@@ -3102,13 +3117,12 @@ func (p *Program) prepareLane(data []byte, initCtx ContextFlag, opts *StreamOpti
 			sc.sd.jsonString = decMode == regionJSONString
 		}
 	}
-	if opts.EnableBase64Peek && !fastClean {
+	if opts.EnableBase64Peek {
 		sc.b64State.reset()
 	}
 	lazyWin := opts.LazySpectrum && sc.content.enabled == 0
 	lazySpec := lazyWin && !opts.EnableZeroSignalFast
 	sc.spectrumPending = 0
-	sc.spectrumRoleLUT = nil
 	sc.rawSketchKeys = nil
 	sc.packedRawKeys = false
 	sc.preferNormSketch = false
@@ -3201,9 +3215,6 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 	n := lv.n
 	freq := &sc.rawFreq
 	roleLUT := opts.RoleLUT
-	if sc.spectrumPending&specWantRoles != 0 {
-		roleLUT = nil
-	}
 	eagerSketch := opts.EnableSketch12 && sc.spectrumPending&specWantSketch == 0
 
 	resumeBatch := lv.syntaxYield
@@ -3672,6 +3683,7 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 		((!lv.collectMorph && (opts.NarrowingText != nil || opts.NarrowingMask != nil)) ||
 			(lv.collectMorph && mayHaveNarrowingCandidate(sc.Stats.RawByteMask))) {
 		collectNarrowingFacts(data, opts, &sc.Stats.Narrowing, &sc.narrowWinBuf, &sc.narrowHiBuf)
+		sc.rawTrack.narrowDirty = true
 	}
 
 	// Drain remaining inline decoder stages & execute TrackDecoded through NormLen
@@ -4467,12 +4479,15 @@ func (p *Program) ensureSubEOF(sc *Scratch, tr *trackRuntime, trackKind TrackKin
 	}
 	if trackKind == TrackRaw {
 		sc.rawTrackClean = false
+	} else if trackKind == TrackDecoded {
+		sc.decTrackClean = false
 	}
 	tr.subs[id].OnEOF(&sc.actx)
 }
 
 // EnsureSpectrum materializes any spectrum statistics deferred via StreamOptions.LazySpectrum
-// (24B window entropy, RoleLUT transitions/head-tail counts/token switches, and 12-d N-gram sketches).
+// (24B window entropy and 12-d N-gram sketches).
+// Role counts and TokenSwitches are available immediately after scanning.
 func (p *Program) EnsureSpectrum(sc *Scratch, raw []byte) {
 	if p == nil || sc == nil || sc.spectrumPending == 0 {
 		return
@@ -4489,10 +4504,14 @@ func (p *Program) ensureSpectrumMask(sc *Scratch, raw []byte, mask uint8) {
 	if len(raw) > sc.Stats.BytesTotal {
 		raw = raw[:sc.Stats.BytesTotal]
 	}
-	if pending == specWantB64Sketch && sc.Stats.B64Len == 0 {
-		return
+	if sc.Stats.B64Len == 0 {
+		pending &^= specWantB64Sketch
+		if pending == 0 {
+			return
+		}
 	}
-	if p.hasC99Fast() && len(raw) <= 0x7fffffff && len(raw) >= 2048 {
+	if p.hasC99Fast() && len(raw) <= 0x7fffffff && len(raw) >= 2048 &&
+		(pending&specWantSketch != 0 || (pending&specWantB64Sketch != 0 && sc.Stats.B64Len >= 512)) {
 		p.ensureSpectrumC99(sc, raw, pending)
 		return
 	}
@@ -4513,34 +4532,6 @@ func (p *Program) ensureSpectrumGo(sc *Scratch, raw []byte, pending uint8) {
 			h := computeWin24EntropyBuf(raw[wi-23:wi+1], &sc.win24Freq)
 			st.observeWindowEntropy(h)
 		}
-	}
-	if pending&specWantRoles != 0 && sc.spectrumRoleLUT != nil && n > 0 {
-		lut := sc.spectrumRoleLUT
-		half := n / 2
-		prev := int(lut[raw[0]])
-		if 0 < half {
-			st.HeadRoles[prev]++
-		} else {
-			st.TailRoles[prev]++
-		}
-		switches := 0
-		i := 1
-		for ; i < half; i++ {
-			r := int(lut[raw[i]])
-			st.HeadRoles[r]++
-			st.Trans[prev*6+r]++
-			switches += ((r ^ prev) + 7) >> 3
-			prev = r
-		}
-		for ; i < n; i++ {
-			r := int(lut[raw[i]])
-			st.TailRoles[r]++
-			st.Trans[prev*6+r]++
-			switches += ((r ^ prev) + 7) >> 3
-			prev = r
-		}
-		st.TokenSwitches = switches
-		sc.statsDirtyRoles = true
 	}
 	if pending&specWantSketch != 0 {
 		if n > 0 {
@@ -4672,6 +4663,7 @@ func (p *Program) scanStreamArenaWS(inputs [][]byte, initCtx ContextFlag, opts S
 			return
 		}
 		p.runC99ArenaFast(ws.bData[:bCount], ws.bSc[:bCount], ws.bLV[:bCount], ws.bFastOnly[:bCount], &opts)
+		var cleanDoneMask uint64
 		tCount := 0
 		for k := 0; k < bCount; k++ {
 			sc := ws.bSc[k]
@@ -4691,6 +4683,9 @@ func (p *Program) scanStreamArenaWS(inputs [][]byte, initCtx ContextFlag, opts S
 			}
 			lv := &ws.bLV[k]
 			if p.finishArenaCleanC99(ws.bData[k], &opts, sc, lv) {
+				if sc.Stats.B64Len == 0 {
+					cleanDoneMask |= uint64(1) << k
+				}
 				continue
 			}
 			newI := p.unmarshalC99RawOut(ws.bData[k], sc, 0, &opts, lv, ws.bProdM[k])
@@ -4720,6 +4715,9 @@ func (p *Program) scanStreamArenaWS(inputs [][]byte, initCtx ContextFlag, opts S
 			p.runC99TracksBatchFast(ws.bSc[:bCount], ws.bLV[:bCount], ws.trackJobs[:tCount])
 		}
 		for k := 0; k < bCount; k++ {
+			if cleanDoneMask&(uint64(1)<<k) != 0 {
+				continue
+			}
 			sc := ws.bSc[k]
 			if sc.Stats.FastScalarCertified || ws.bFastOnly[k] {
 				continue
@@ -4815,7 +4813,10 @@ func (sc *Scratch) resetStats(bytesTotal int, opts *StreamOptions) {
 	sc.cgoNarrowDone = false
 	sc.cachedRawEntropy = 0
 	sc.longestASCII = 0
-	st.Narrowing = NarrowingFacts{}
+	if sc.rawTrack.narrowDirty {
+		st.Narrowing = NarrowingFacts{}
+		sc.rawTrack.narrowDirty = false
+	}
 	st.QueryPlusDecoded = false
 	st.SingleLayerURL = false
 	st.URLDecodedUpper = false
@@ -4824,7 +4825,6 @@ func (sc *Scratch) resetStats(bytesTotal int, opts *StreamOptions) {
 		sc.morphemeDirty = false
 	}
 	sc.spectrumPending = 0
-	sc.spectrumRoleLUT = nil
 	st.SyntaxWindow = SyntaxWindow{}
 	if sc.statsDirtyMorph {
 		// Keep full-width counts through the callback. On reuse clear
@@ -4871,9 +4871,7 @@ func (sc *Scratch) resetStats(bytesTotal int, opts *StreamOptions) {
 		st.HeadRoles = [6]int{}
 		st.TailRoles = [6]int{}
 		st.Trans = [36]int{}
-		if !opts.CollectMorphology || opts.RoleLUT == nil {
-			sc.statsDirtyRoles = false
-		}
+		sc.statsDirtyRoles = false
 	}
 	if sc.statsDirtyNorm || st.URLEncBytes != 0 || st.HTMLEntCount != 0 || st.HexUniEsc != 0 || st.EvasionUnicodeHits != 0 || st.CommentHits != 0 || st.NullBytes != 0 || st.NestedLayers != 0 {
 		st.HasDecoded = false
@@ -4910,22 +4908,12 @@ func (sc *Scratch) resetStats(bytesTotal int, opts *StreamOptions) {
 		st.Q1NulCount = 0
 		st.Q1ByteMask = [4]uint64{}
 		sc.statsDirtyNorm = false
-	} else {
-		st.HasDecoded = false
-		st.NormLen = 0
+	} else if st.NormTrim.FirstNonWS != -1 {
 		st.NormTrim = TrackTrimStats{FirstNonWS: -1, LastNonWS: -1}
-		st.NormMaxWSRun = 0
-		st.NormIndentedLines = 0
-		st.Q1Changed = false
-		st.Q1Len = 0
-		st.Q1NulCount = 0
-		st.Q1ByteMask = [4]uint64{}
 	}
 	if sc.statsDirtySketch {
 		st.RawSketch12 = [12]float32{}
-		if !opts.EnableSketch12 {
-			sc.statsDirtySketch = false
-		}
+		sc.statsDirtySketch = false
 	}
 	if sc.statsDirtyNormSketch {
 		st.NormSketch12 = [12]float32{}

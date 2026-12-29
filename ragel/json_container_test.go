@@ -599,3 +599,129 @@ func TestJSONContainerEventScopeReset(t *testing.T) {
 		t.Fatalf("values=%d summary=%+v", values, s)
 	}
 }
+
+func TestJSONCursorDeferredCopies(t *testing.T) {
+	keys := projectedText(t)
+	keys.mapping.changedOnly = true
+	p := jsonTestPlan(t, JSONContainerSpec{
+		Keys: keys, Paths: true, FoldedKeySeed: 31, RecoverKeys: true,
+		MaxKeyBytes: 4, MaxStringBytes: 3, Limits: GrammarLimits{DerivedBytes: 9},
+	})
+	raw := []byte(`{"Name":"green","book":"last"}`)
+	var e JSONEvent
+	c := p.Read(raw, 0)
+	c.buf[0], c.spelling.data[0] = '!', '?'
+	if !c.Next(&e) || !c.Next(&e) || e.Kind != JSONKey || !c.deferredCopy ||
+		c.buf[0] != '!' || c.spelling.data[0] != '?' || c.spelling.Available || c.spelling.Overflow {
+		t.Fatal("plain key was materialized", e)
+	}
+	// Leave the first key unread. Its charge must survive the next token.
+	for _, want := range []string{"gre", "bo", ""} {
+		if !c.Next(&e) || !c.Next(&e) || !c.deferredCopy || e.Status&Overflow == 0 {
+			t.Fatal("missing clipped token", e)
+		}
+		got := c.Decoded()
+		if string(got) != want || len(got) != cap(got) || c.deferredCopy {
+			t.Fatalf("decoded %q, want %q", got, want)
+		}
+		if len(got) > 0 {
+			got[0] = '!'
+			if c.Decoded()[0] != '!' || raw[c.Text().Start] == '!' {
+				t.Fatal("decoded copy aliases input or was rematerialized")
+			}
+		}
+	}
+	for c.Next(&e) {
+	}
+	if s := c.Summary(); s.DerivedBytes != 9 || s != jsonTestRead(t, p, 0, raw, len(raw)).summary {
+		t.Fatal("deferred budget changed", s)
+	}
+	p.ReadInto(raw, 0, &c)
+	c.Next(&e)
+	c.Next(&e)
+	if !c.deferredCopy {
+		t.Fatal("expected deferred key")
+	}
+	p.ReadInto(nil, 0, &c)
+	if c.deferredCopy || c.Decoded() != nil {
+		t.Fatal("reset retained a deferred copy")
+	}
+
+	// Embedded JSONContainerReader.Decoded() must materialize deferred copies
+	// across reused cursor documents instead of returning stale buf bytes.
+	readDecoded := func(r *JSONContainerReader) string { return string(r.Decoded()) }
+	p2 := jsonTestPlan(t, JSONContainerSpec{
+		Keys: keys, MaxKeyBytes: 16, MaxStringBytes: 16,
+	})
+	doc1 := []byte(`{"first":"alpha"}`)
+	doc2 := []byte(`{"second":"beta"}`)
+	p2.ReadInto(doc1, 0, &c)
+	for c.Next(&e) {
+		if e.Kind == JSONKey || e.Kind == JSONStringValue {
+			_ = c.Decoded()
+		}
+	}
+	p2.ReadInto(doc2, 0, &c)
+	var seen []string
+	for c.Next(&e) {
+		if e.Kind == JSONKey || e.Kind == JSONStringValue {
+			if !c.deferredCopy {
+				t.Fatalf("expected deferred copy for %v", e.Kind)
+			}
+			got := string(c.JSONContainerReader.Decoded())
+			if c.deferredCopy || readDecoded(&c.JSONContainerReader) != got {
+				t.Fatalf("embedded reader decoded %q failed to materialize cleanly", got)
+			}
+			seen = append(seen, got)
+		}
+	}
+	if len(seen) != 2 || seen[0] != "second" || seen[1] != "beta" {
+		t.Fatalf("embedded Decoded() across docs = %v, want [second beta]", seen)
+	}
+}
+
+func TestJSONCursorKeyAndEscapeParity(t *testing.T) {
+	keys := projectedText(t)
+	keys.mapping.changedOnly = true
+	spec := JSONStringSpec{BeforeEscapedQuote: `\n`}
+	spec.RawTags['\\'], spec.RawTags['"'], spec.RawTags['n'] = 1, 2, 4
+	values, err := CompileJSONStrings(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := []byte(`{"book":{"Name":"a\n\"\\\/\t\r\b\f"},"a\u0062":"é", "Bůok":"\ud800\n","` +
+		strings.Repeat("n", 65) + `":"end","a\x42":"done"}`)
+	for _, seed := range []uint64{0, 31} {
+		for _, paths := range []bool{false, true} {
+			p := jsonTestPlan(t, JSONContainerSpec{
+				Keys: keys, Strings: values, Paths: paths, FoldedKeySeed: seed, RecoverKeys: true,
+				MaxKeyBytes: 80, MaxStringBytes: 8, TextMarks: true,
+			})
+			// Deliver all content before EOF to force the resumable reader.
+			var stream JSONContainerReader
+			if err := stream.Reset(p, 0); err != nil {
+				t.Fatal(err)
+			}
+			c := p.Read(raw, 0)
+			var e, want JSONEvent
+			pos := 0
+			for c.Next(&e) {
+				n, ok, err := stream.Next(raw[pos:], false, &want)
+				pos += n
+				if err != nil || !ok || e != want || stream.deferredCopy || stream.data != nil {
+					t.Fatalf("at %d: %+v want %+v, err %v", pos, e, want, err)
+				}
+				if e.Kind != JSONKey && e.Kind != JSONStringValue {
+					continue
+				}
+				if c.Text() != stream.Text() || c.KeyView() != stream.KeyView() || c.TextMarks() != stream.TextMarks() ||
+					c.Spelling() != stream.Spelling() || string(c.Decoded()) != string(stream.Decoded()) {
+					t.Fatalf("at %d, seed %d, paths %t: %+v want %+v", pos, seed, paths, c.Text(), stream.Text())
+				}
+			}
+			if _, ok, err := stream.Next(raw[pos:], true, &want); err != nil || ok || c.Summary() != stream.Summary() {
+				t.Fatalf("summary %+v, want %+v", c.Summary(), stream.Summary())
+			}
+		}
+	}
+}

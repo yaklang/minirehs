@@ -78,8 +78,7 @@ func CompileCookiePlan(spec CookieSpec) (*CookiePlan, error) {
 			return nil, err
 		}
 	}
-	// Zero limits mean unlimited. A one-byte projection never takes two steps.
-	if p.forms != nil && p.limit != 1 && p.formLimit != 1 {
+	if p.forms != nil {
 		p.steps = p.compileValueSteps()
 	}
 	return p, nil
@@ -124,15 +123,27 @@ type CookiePair struct {
 type CookieNames struct {
 	hashes [64]uint32
 	keys   [64][]byte
+	used   uint64
 }
 
-func (n *CookieNames) Reset() { *n = CookieNames{} }
+func (n *CookieNames) Reset() {
+	if n.used == 0 {
+		return
+	}
+	for used := n.used; used != 0; used &= used - 1 {
+		slot := bits.TrailingZeros64(used)
+		n.keys[slot] = nil
+		n.hashes[slot] = 0
+	}
+	n.used = 0
+}
 
 func (n *CookieNames) observe(k []byte, h uint32) (bool, bool) {
 	for i := uint32(0); i < 64; i++ {
 		slot := (h + i) & 63
 		v := n.keys[slot]
 		if v == nil {
+			n.used |= uint64(1) << slot
 			n.keys[slot] = k
 			n.hashes[slot] = h
 			return false, false
@@ -166,42 +177,53 @@ func (c *CookieCursor) Next(out *CookiePair, names *CookieNames) bool {
 
 func (c *CookieCursor) next(out *CookiePair, names *CookieNames, g *CookieGrammar, event *CookieEvent, extra bool) bool {
 	p, raw := c.p, c.data
+	i, n := c.pos, len(raw)
+	first := i == 0
+	if i < n && raw[i] == ' ' {
+		i++
+	}
 	var wire *cookieWire
 	if c.wire.active {
-		if c.wire.done {
-			return false
-		}
 		wire = &c.wire
-	}
-	first := c.pos == 0
-	i := c.pos
-	for i < len(raw) {
-		if wire != nil && raw[i] == '\n' {
-			c.pos = i
-			wire.done = true
+		if wire.done {
 			return false
 		}
-		if cookieSpace(raw[i]) {
+		for i < n {
+			ch := raw[i]
+			if ch == ' ' || ch == '\t' || ch == '\r' {
+				i++
+				continue
+			}
+			if ch == '\n' {
+				c.pos, wire.done = i, true
+				return false
+			}
+			if wire.start < 0 {
+				wire.start = i
+			}
+			if ch != ';' {
+				break
+			}
 			i++
-			continue
-		}
-		if wire != nil && wire.start < 0 {
-			wire.start = i
-		}
-		if raw[i] != ';' {
-			break
-		}
-		i++
-		first = false
-		if wire != nil {
+			first = false
 			wire.end = i
 		}
-	}
-	if i >= len(raw) {
-		if wire != nil {
+		if i == n {
 			wire.done = true
 		}
-		c.pos = len(raw)
+	} else {
+		for i < n && raw[i] <= ';' {
+			ch := raw[i]
+			if ch == ';' {
+				first = false
+			} else if !cookieSpace(ch) {
+				break
+			}
+			i++
+		}
+	}
+	if i == n {
+		c.pos = n
 		return false
 	}
 	a := i
@@ -216,7 +238,7 @@ func (c *CookieCursor) next(out *CookiePair, names *CookieNames, g *CookieGramma
 	} else {
 		i, h = p.readName(raw, a, out, wire)
 	}
-	if i < len(raw) && raw[i] == '=' {
+	if i < n && raw[i] == '=' {
 		out.Equal = i
 		if a < i && names != nil {
 			out.Duplicate, out.DuplicateUnknown = names.observe(raw[a:i], h)
@@ -235,18 +257,14 @@ func (c *CookieCursor) next(out *CookiePair, names *CookieNames, g *CookieGramma
 			event.setStatus()
 			return true
 		}
+		end := -1
 		if g != nil && g.values != nil && !out.NameMatch && out.Equal > a {
 			event.ValueIndexed = true
 			if len(b) > 0 && g.values.next[g.values.width+int(g.values.class[b[0]])] != 0 {
-				end, trim := g.dictionaryValue(b, event, wire)
-				out.End = i + trim
-				c.advance(i+end, out.End)
-				event.setStatus()
-				return true
+				end = g.dictionaryValue(b, event, wire)
 			}
 		}
-		end := -1
-		if p.objects != nil && len(b) > 0 && b[0] == '%' {
+		if end < 0 && p.objects != nil && len(b) > 0 && b[0] == '%' {
 			if g != nil && g.object != nil && !out.NameMatch && out.Equal > a && len(b) > 1 && b[1] == '7' {
 				if objectHead(b) == 6 {
 					end = g.object.read(b, p, event, wire)
@@ -384,76 +402,166 @@ type cookieBlockStep struct {
 	next uint16
 }
 
+type cookieBlockPair struct {
+	primary, alt cookieBlockStep
+}
+
 type cookieValueSteps struct {
-	*cookieSteps
-	blocks []cookieBlockStep
+	*cookieSteps           // optional composed pairs
+	class        [256]byte // Index a full byte without a mask after cookieBreaks.
+	shift        uint8
+	single       []uint16
+	blocks       []cookieBlockPair
 }
 
 func (p *CookiePlan) compileValueSteps() *cookieValueSteps {
-	q := p.forms
-	pairs := compileCookieSteps(q)
-	if pairs == nil {
-		return nil
+	s := new(cookieValueSteps)
+	s.shift, s.single = compactCookieDFA(p.forms, s.class[:128])
+	if p.limit != 1 && p.formLimit != 1 {
+		s.cookieSteps = compileCookieSteps(p.forms)
 	}
-	s := &cookieValueSteps{cookieSteps: pairs}
-	// Short limits can still use pairs, but cannot reach a full block.
-	if p.limit > 0 && p.limit < 8 || p.formLimit > 0 && p.formLimit < 8 {
-		return s
+	if (p.limit == 0 || p.limit >= 8) && (p.formLimit == 0 || p.formLimit >= 8) {
+		edges := cookieBlockEdges(s.single, s.class[:], s.shift, false)
+		s.blocks = make([]cookieBlockPair, len(edges))
+		for k := range edges {
+			s.blocks[k].primary = edges[k].primary.block(edges, false)
+			s.blocks[k].alt = edges[k].alt.block(edges, true)
+		}
 	}
-	// Use a temporary count per destination while building a row.
-	// The counts share storage with the edge table during compilation.
-	type edge struct {
-		mask  [2]uint64
-		next  uint16
-		count byte
+	return s
+}
+
+// Object rows use the primary path alone and may have a live row zero.
+func compileCookieBlocks(table []uint16, class []byte, shift uint8, liveZero bool) []cookieBlockStep {
+	edges := cookieBlockEdges(table, class, shift, liveZero)
+	blocks := make([]cookieBlockStep, len(edges))
+	for k := range edges {
+		blocks[k] = edges[k].primary.block(edges, false)
 	}
-	edges := make([]edge, len(q.next))
-	// Prefer a self-loop. Where none exists, take the broadest live
-	// transition. Only symbols reaching that destination can enter its mask.
-	// At most 93 non-delimiter symbols can enter one destination.
-	for k := 1; k < len(q.next); k++ {
-		row := &q.next[k]
+	return blocks
+}
+
+type cookieEdgeRow struct {
+	cookieBlockPair
+	count byte // temporary destination histogram, cleared after each row
+}
+
+func cookieBlockEdges(table []uint16, class []byte, shift uint8, liveZero bool) []cookieEdgeRow {
+	edges := make([]cookieEdgeRow, len(table)>>shift)
+	for k := range edges {
+		if k == 0 && !liveZero {
+			continue
+		}
+		row := table[k<<shift:]
 		var dst uint16
+		var best byte
 		for b := byte('!'); b < 127; b++ {
-			next := row[b]
-			if b == ';' || next == 0 {
+			next := row[class[b]]
+			if b == ';' || next == 0 && !liveZero {
 				continue
 			}
 			edges[next].count++
-			if edges[next].count > edges[dst].count {
-				dst = next
+			if edges[next].count > best {
+				dst, best = next, edges[next].count
 			}
 		}
-		if dst == 0 {
+		if best == 0 {
 			continue
 		}
 		if edges[k].count != 0 {
 			dst = uint16(k)
 		}
-		step := edge{next: dst}
-		for b := byte('!'); b < 127; b++ {
-			next := row[b]
-			edges[next].count = 0
-			if b != ';' && next == dst {
-				step.mask[b>>6] |= uint64(1) << (b & 63)
+		// Prefer a self-loop, then the broadest other live destination.
+		pair := &edges[k].cookieBlockPair
+		pair.primary.next = dst
+		if !liveZero {
+			best = 0
+			for b := byte('!'); b < 127; b++ {
+				next := row[class[b]]
+				if next != dst && edges[next].count > best {
+					pair.alt.next, best = next, edges[next].count
+				}
 			}
 		}
-		edges[k] = step
-	}
-	// Intersect the edge labels along eight transitions. This is also
-	// valid for cycles, where the eighth state can differ from the first.
-	s.blocks = make([]cookieBlockStep, len(edges))
-	for k, first := range edges {
-		step := cookieBlockStep{mask: first.mask, next: first.next}
-		for i := 1; i < 8; i++ {
-			next := edges[step.next]
-			step.mask[0] &= next.mask[0]
-			step.mask[1] &= next.mask[1]
-			step.next = next.next
+		for b := byte('!'); b < 127; b++ {
+			next := row[class[b]]
+			edges[next].count = 0
+			if b == ';' {
+				continue
+			}
+			if next == dst {
+				pair.primary.mask[b>>6] |= uint64(1) << (b & 63)
+			} else if next != 0 && next == pair.alt.next {
+				pair.alt.mask[b>>6] |= uint64(1) << (b & 63)
+			}
 		}
-		s.blocks[k] = step
+	}
+	return edges
+}
+
+// Intersect a single edge per position, never a union of destinations.
+// Thus every permutation of the surviving alphabet takes this exact path.
+func (s cookieBlockStep) block(edges []cookieEdgeRow, alternate bool) cookieBlockStep {
+	for i := 1; i < 8 && s.mask[0]|s.mask[1] != 0; i++ {
+		row := &edges[s.next]
+		next := &row.primary
+		if alternate && row.alt.overlap(s.mask) > next.overlap(s.mask) {
+			next = &row.alt
+		}
+		s.mask[0] &= next.mask[0]
+		s.mask[1] &= next.mask[1]
+		s.next = next.next
 	}
 	return s
+}
+
+func (s *cookieBlockStep) overlap(mask [2]uint64) int {
+	return bits.OnesCount64(mask[0]&s.mask[0]) + bits.OnesCount64(mask[1]&s.mask[1])
+}
+
+func (s *cookieValueSteps) one(state uint16, c byte) uint16 {
+	return s.single[int(state)<<(s.shift&7)|int(s.class[c&127])]
+}
+
+func (s *cookieValueSteps) advanceBlockSingle(word uint64, state uint16) uint16 {
+	single, class, shift := s.single, &s.class, s.shift&7
+	state = single[int(state)<<shift|int(class[byte(word)])]
+	if state == 0 {
+		return 0
+	}
+	state = single[int(state)<<shift|int(class[byte(word>>8)])]
+	if state == 0 {
+		return 0
+	}
+	state = single[int(state)<<shift|int(class[byte(word>>16)])]
+	if state == 0 {
+		return 0
+	}
+	state = single[int(state)<<shift|int(class[byte(word>>24)])]
+	if state == 0 {
+		return 0
+	}
+	state = single[int(state)<<shift|int(class[byte(word>>32)])]
+	if state == 0 {
+		return 0
+	}
+	state = single[int(state)<<shift|int(class[byte(word>>40)])]
+	if state == 0 {
+		return 0
+	}
+	state = single[int(state)<<shift|int(class[byte(word>>48)])]
+	if state == 0 {
+		return 0
+	}
+	return single[int(state)<<shift|int(class[byte(word>>56)])]
+}
+
+func cookieBlockMasks(word uint64) (uint64, uint64) {
+	l0, h0 := cookieMaskPair(word)
+	l1, h1 := cookieMaskPair(word >> 16)
+	l2, h2 := cookieMaskPair(word >> 32)
+	l3, h3 := cookieMaskPair(word >> 48)
+	return l0 | l1 | l2 | l3, h0 | h1 | h2 | h3
 }
 
 func cookieMaskPair(word uint64) (lo, hi uint64) {
@@ -509,6 +617,12 @@ func cookieMaskRun(b []byte, lo, hi uint64) (int, uint64, uint64) {
 }
 
 func (p *CookiePlan) projectValue(b []byte, out *CookieValue, wire *cookieWire) int {
+	return p.projectValueFrom(b, out, wire, 0, 1, 0, 0, cookieWordState{}, p.windows.start())
+}
+
+// The exact dictionary can relinquish a live prefix without replaying it.
+// end is the absolute offset in b, including for field-window observers.
+func (p *CookiePlan) projectValueFrom(b []byte, out *CookieValue, wire *cookieWire, end int, state uint16, lo, hi uint64, words cookieWordState, marks windowCursor) int {
 	stop := len(b)
 	if p.limit > 0 && p.limit < stop {
 		stop = p.limit
@@ -517,16 +631,10 @@ func (p *CookiePlan) projectValue(b []byte, out *CookieValue, wire *cookieWire) 
 	if p.formLimit > 0 && p.formLimit < formEnd {
 		formEnd = p.formLimit
 	}
-	q := p.forms
-	state := uint16(1)
-	var lo, hi uint64
-	end := 0
 	maskEnd := stop
-	var words cookieWordState
-	terms := p.contains
-	windows := p.windows
-	marks := windows.start()
-	if s := p.steps; s != nil {
+	terms, windows := p.contains, p.windows
+	s := p.steps
+	if s != nil && len(s.blocks) != 0 {
 		pairs := s.cookieSteps
 		data := b[:formEnd]
 		for len(data)-end >= 8 {
@@ -540,12 +648,19 @@ func (p *CookiePlan) projectValue(b []byte, out *CookieValue, wire *cookieWire) 
 				}
 				end += count
 				for count >= 2 {
-					if terms != nil {
+					if terms != nil && words.seen&terms.end == 0 {
 						words.pair(terms, word)
 					}
 					a, z := cookieMaskPair(word)
 					if state != 0 {
-						state = pairs.pair(state, word)
+						if pairs != nil {
+							state = pairs.pair(state, word)
+						} else {
+							state = s.one(state, byte(word))
+							if state != 0 {
+								state = s.one(state, byte(word>>8))
+							}
+						}
 					}
 					lo |= a
 					hi |= z
@@ -554,11 +669,11 @@ func (p *CookiePlan) projectValue(b []byte, out *CookieValue, wire *cookieWire) 
 				}
 				if count == 1 {
 					x := byte(word) & 127
-					if terms != nil {
+					if terms != nil && words.seen&terms.end == 0 {
 						words.step(terms, x)
 					}
 					if state != 0 {
-						state = q.next[state][x]
+						state = s.one(state, x)
 					}
 					lo |= cookieMasks[x][0]
 					hi |= cookieMasks[x][1]
@@ -573,28 +688,31 @@ func (p *CookiePlan) projectValue(b []byte, out *CookieValue, wire *cookieWire) 
 				marks.packed(windows, end, 8, word)
 			}
 			// Share the exact raw presence mask with the form DFA.
-			l0, h0 := cookieMaskPair(word)
-			l1, h1 := cookieMaskPair(word >> 16)
-			l2, h2 := cookieMaskPair(word >> 32)
-			l3, h3 := cookieMaskPair(word >> 48)
-			a, z := l0|l1|l2|l3, h0|h1|h2|h3
-			if terms != nil && (words.active|(terms.first[0]&a)|(terms.first[1]&z)) != 0 {
+			a, z := cookieBlockMasks(word)
+			if terms != nil && words.seen&terms.end == 0 && words.startBlock(terms, word, a, z) {
 				words.block(terms, word)
 			}
 			if state != 0 {
-				step := &s.blocks[state]
-				if a&^step.mask[0]|z&^step.mask[1] == 0 {
-					state = step.next
-				} else {
+				block := &s.blocks[state]
+				if a&^block.primary.mask[0]|z&^block.primary.mask[1] == 0 {
+					state = block.primary.next
+				} else if alt := &block.alt; alt.mask[0]|alt.mask[1] != 0 && a&^alt.mask[0]|z&^alt.mask[1] == 0 {
+					state = alt.next
+				} else if pairs != nil {
 					state = pairs.advanceBlock(word, state)
+				} else {
+					state = s.advanceBlockSingle(word, state)
 				}
 			}
 			lo |= a
 			hi |= z
 			end += 8
 		}
-		// Keep complete pairs at a short budget or buffer tail.
-		tail := data[end:]
+	}
+	// Keep complete pairs at a short budget or buffer tail.
+	if s != nil && s.cookieSteps != nil {
+		pairs := s.cookieSteps
+		tail := b[end:formEnd]
 		for len(tail) >= 2 {
 			ab := binary.LittleEndian.Uint16(tail)
 			if ab&0x8080 != 0 {
@@ -611,7 +729,7 @@ func (p *CookiePlan) projectValue(b []byte, out *CookieValue, wire *cookieWire) 
 			if marks.next < formEnd-len(tail)+2 {
 				marks.packed(windows, formEnd-len(tail), 2, uint64(ab))
 			}
-			if terms != nil {
+			if terms != nil && words.seen&terms.end == 0 {
 				words.pair(terms, uint64(ab))
 			}
 			lo |= cookieMasks[x][0] | cookieMasks[y][0]
@@ -624,7 +742,7 @@ scalar:
 	for end < stop {
 		// A scalar DFA may also stop early. Once no transitions are
 		// needed, handle the mask-only run up to its first special byte.
-		if terms == nil && windows == nil && maskEnd-end >= 8 && (end >= formEnd || state == 0 && p.steps == nil) {
+		if terms == nil && windows == nil && maskEnd-end >= 8 && (end >= formEnd || state == 0) {
 			var n int
 			n, lo, hi = cookieMaskRun(b[end:stop], lo, hi)
 			end += n
@@ -649,11 +767,11 @@ scalar:
 			}
 		}
 		marks.step(windows, end, c)
-		if terms != nil {
+		if terms != nil && words.seen&terms.end == 0 {
 			words.step(terms, c)
 		}
 		if state != 0 && end < formEnd {
-			state = q.next[state][c]
+			state = s.one(state, c)
 		}
 		lo |= cookieMasks[c][0]
 		hi |= cookieMasks[c][1]
@@ -676,12 +794,6 @@ scalar:
 		}
 	}
 known:
-	out.Known = true
-	out.Mask = [2]uint64{lo, hi}
-	if state == 0 || end <= formEnd {
-		out.FormsKnown = true
-		out.Forms = q.output[state] | marks.bits
-	}
-	words.publish(terms, out)
+	*out = p.valueFacts(end, state, lo, hi, words, marks.bits)
 	return end
 }

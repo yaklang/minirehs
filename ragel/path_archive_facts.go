@@ -2,35 +2,45 @@ package ragel
 
 import "bytes"
 
-// Purely syntactic filesystem/URI marker bits compiled into one AC LiteralMask
-// so EvalPathName never runs multi-pass bytes.Contains scans over the view.
+// Syntax marker bit indices for caller-compiled PathNameSpec.SyntaxMask.
 const (
-	pnBitSchemeSep = iota
-	pnBitDotDot
-	pnBitZWSP
-	pnBitDataStream
-	pnBitNulEsc
-	pnBitAttrSplit
-	pnBitMultibyteQuote
-	pnBitPaddedDot
+	PathSyntaxBitSchemeSep = iota
+	PathSyntaxBitDotDot
+	PathSyntaxBitZWSP
+	PathSyntaxBitDataStream
+	PathSyntaxBitNulEsc
+	PathSyntaxBitAttrSplit
+	PathSyntaxBitMultibyteQuote
+	PathSyntaxBitPaddedDot
 )
 
-var pathSyntaxMask = func() *LiteralMask {
-	m, err := CompileLiteralMask([]LiteralBit{
-		{Bit: pnBitSchemeSep, Text: "://"},
-		{Bit: pnBitDotDot, Text: "../"}, {Bit: pnBitDotDot, Text: `..\`},
-		{Bit: pnBitZWSP, Text: "\xe2\x80\x8b"},
-		{Bit: pnBitDataStream, Text: "::$data"}, {Bit: pnBitDataStream, Text: ":$data"}, {Bit: pnBitDataStream, Text: "::$index_allocation"},
-		{Bit: pnBitNulEsc, Text: "%00"}, {Bit: pnBitNulEsc, Text: "%2500"}, {Bit: pnBitNulEsc, Text: `\u0000`},
-		{Bit: pnBitAttrSplit, Text: `"; filename=`}, {Bit: pnBitAttrSplit, Text: `'; filename=`},
-		{Bit: pnBitAttrSplit, Text: `";filename=`}, {Bit: pnBitAttrSplit, Text: `';filename=`},
-		{Bit: pnBitAttrSplit, Text: "%22%3b%20filename%3d"}, {Bit: pnBitAttrSplit, Text: "%22%3bfilename%3d"},
-		{Bit: pnBitMultibyteQuote, Text: "%bf%27"}, {Bit: pnBitMultibyteQuote, Text: "%df%27"},
-		{Bit: pnBitMultibyteQuote, Text: "%aa%27"}, {Bit: pnBitMultibyteQuote, Text: "%bf'"},
-		{Bit: pnBitMultibyteQuote, Text: "%df'"}, {Bit: pnBitMultibyteQuote, Text: "\xbf'"}, {Bit: pnBitMultibyteQuote, Text: "\xdf'"},
-		{Bit: pnBitPaddedDot, Text: " ."}, {Bit: pnBitPaddedDot, Text: "\t."},
-		{Bit: pnBitPaddedDot, Text: "%20."}, {Bit: pnBitPaddedDot, Text: "%09."},
-	})
+// CompilePathSyntaxMask builds a single-pass LiteralMask combining universal
+// RFC path delimiters (`://`, `../`, `..\`, UTF-8 ZWSP) with caller-supplied
+// syntax token lists for PathNameSpec.SyntaxMask.
+func CompilePathSyntaxMask(dataStream, nulEsc, attrSplit, multibyteQuote, paddedDot []string) (*LiteralMask, error) {
+	spec := []LiteralBit{
+		{Bit: PathSyntaxBitSchemeSep, Text: "://"},
+		{Bit: PathSyntaxBitDotDot, Text: "../"},
+		{Bit: PathSyntaxBitDotDot, Text: `..\`},
+		{Bit: PathSyntaxBitZWSP, Text: "\xe2\x80\x8b"},
+	}
+	add := func(bit int, toks []string) {
+		for _, t := range toks {
+			if t != "" {
+				spec = append(spec, LiteralBit{Bit: bit, Text: t})
+			}
+		}
+	}
+	add(PathSyntaxBitDataStream, dataStream)
+	add(PathSyntaxBitNulEsc, nulEsc)
+	add(PathSyntaxBitAttrSplit, attrSplit)
+	add(PathSyntaxBitMultibyteQuote, multibyteQuote)
+	add(PathSyntaxBitPaddedDot, paddedDot)
+	return CompileLiteralMask(spec)
+}
+
+var pathRFCBasicMask = func() *LiteralMask {
+	m, err := CompilePathSyntaxMask(nil, nil, nil, nil, nil)
 	if err != nil {
 		panic(err)
 	}
@@ -50,6 +60,11 @@ type PathNameSpec struct {
 	StripTokens           []string         // caller-defined zero-width / invisible sequences to strip
 	PrefixMask            *LiteralMask     // caller-defined path prefix literals
 	SubExprWordClassifier *ASCIIClassifier // caller-defined $(word)/`word` token classes
+	SyntaxMask            *LiteralMask     // optional caller-compiled CompilePathSyntaxMask
+	AttrSplitTokens       []string         // optional caller-supplied attribute-split delimiter tokens
+	MultibyteQuoteTokens  []string         // optional caller-supplied multibyte quote delimiter tokens
+	PaddedDotTokens       []string         // optional caller-supplied padded-dot delimiter tokens
+	NulEscTokens          []string         // optional caller-supplied escaped-NUL delimiter tokens
 	MaxBytes              int
 }
 
@@ -116,16 +131,21 @@ func (o RegionOutput) EvalPathName(v ViewSpec, spec *PathNameSpec) (PathNameFact
 
 	// Single-pass AC scan for multi-byte syntactic markers, skipped in O(1)
 	// when no trigger byte exists in the already-computed CharMask.
+	synMask := spec.SyntaxMask
+	if synMask == nil {
+		synMask = pathRFCBasicMask
+	}
 	var synLo uint64
 	mayPathSyntax := (hasColon && (hasSlash || mask[0]&(1<<'$') != 0)) ||
 		(hasDot && (hasSlash || out.HasSpace)) ||
 		out.HasPercent || mask[1]&(1<<('\\'-64)) != 0 ||
-		mask[0]&(1<<'\''|1<<'"') != 0 || mask[3]&(1<<(0xe2-192)) != 0
+		mask[0]&(1<<'\''|1<<'"') != 0 || mask[3]&(1<<(0xe2-192)) != 0 ||
+		spec.SyntaxMask != nil
 	if mayPathSyntax {
-		synLo, _ = pathSyntaxMask.MatchesMasked(raw, &mask)
+		synLo, _ = synMask.MatchesMasked(raw, &mask)
 	}
-	out.HasSchemeSep = synLo&(1<<pnBitSchemeSep) != 0
-	out.HasDotDot = synLo&(1<<pnBitDotDot) != 0
+	out.HasSchemeSep = synLo&(1<<PathSyntaxBitSchemeSep) != 0
+	out.HasDotDot = synLo&(1<<PathSyntaxBitDotDot) != 0
 	if !out.HasDotDot && spec.TraversalMask != nil && (out.HasPercent || mask[1]&(1<<('\\'-64)) != 0) {
 		if lo, hi := spec.TraversalMask.MatchesMasked(raw, &mask); (lo | hi) != 0 {
 			out.HasDotDot = true
@@ -210,7 +230,7 @@ func (o RegionOutput) EvalPathName(v ViewSpec, spec *PathNameSpec) (PathNameFact
 				}
 			}
 		}
-		if hasDot && (synLo&(1<<pnBitZWSP) != 0 || (len(spec.StripTokens) > 0 && (out.HasPercent || mask[1]&(1<<('\\'-64)) != 0))) {
+		if hasDot && (synLo&(1<<PathSyntaxBitZWSP) != 0 || (len(spec.StripTokens) > 0 && (out.HasPercent || mask[1]&(1<<('\\'-64)) != 0))) {
 			var stripped [512]byte
 			n, removed := stripFoldTokens(raw, stripped[:], spec.StripTokens)
 			if removed {
@@ -221,9 +241,9 @@ func (o RegionOutput) EvalPathName(v ViewSpec, spec *PathNameSpec) (PathNameFact
 		}
 	}
 
-	// 3. Embedded `filename=` attribute split (only when AC hit pnBitAttrSplit)
-	if synLo&(1<<pnBitAttrSplit) != 0 {
-		if idx, slen := findFirstFoldToken(raw, pathAttrSplitTokens[:]); idx > 2 && bytes.IndexByte(raw[:idx], ' ') < 0 {
+	// 3. Embedded attribute split (only when AC hit PathSyntaxBitAttrSplit)
+	if synLo&(1<<PathSyntaxBitAttrSplit) != 0 && len(spec.AttrSplitTokens) > 0 {
+		if idx, slen := findFirstFoldToken(raw, spec.AttrSplitTokens); idx > 2 && bytes.IndexByte(raw[:idx], ' ') < 0 {
 			first := stripOuterQuoteBytes(raw[:idx])
 			second := stripOuterQuoteBytes(trimASCIISpace(raw[idx+slen:]))
 			if d1 := bytes.LastIndexByte(first, '.'); d1 > 0 {
@@ -246,9 +266,9 @@ func (o RegionOutput) EvalPathName(v ViewSpec, spec *PathNameSpec) (PathNameFact
 		}
 	}
 
-	// 5. Multibyte quote separator (only when AC hit pnBitMultibyteQuote)
-	if !out.HasSpace && hasDot && synLo&(1<<pnBitMultibyteQuote) != 0 {
-		if idx, slen := findFirstFoldToken(raw, pathMultibyteQuoteTokens[:]); idx > 3 {
+	// 5. Multibyte quote separator (only when AC hit PathSyntaxBitMultibyteQuote)
+	if !out.HasSpace && hasDot && synLo&(1<<PathSyntaxBitMultibyteQuote) != 0 && len(spec.MultibyteQuoteTokens) > 0 {
+		if idx, slen := findFirstFoldToken(raw, spec.MultibyteQuoteTokens); idx > 3 {
 			prefix, suffix := raw[:idx], raw[idx+slen:]
 			if d := bytes.LastIndexByte(prefix, '.'); d > 0 && len(suffix) >= 3 && suffix[0] == '.' {
 				out.MultibyteQuoteExtBits = clsExt(prefix[d+1:])
@@ -257,9 +277,9 @@ func (o RegionOutput) EvalPathName(v ViewSpec, spec *PathNameSpec) (PathNameFact
 		}
 	}
 
-	// 6. Space/tab-padded dot (only when AC hit pnBitPaddedDot)
-	if hasDot && !out.HasSchemeSep && synLo&(1<<pnBitPaddedDot) != 0 {
-		if sidx, slen := findFirstFoldToken(raw, pathPaddedDotTokens[:]); sidx > 3 {
+	// 6. Space/tab-padded dot (only when AC hit PathSyntaxBitPaddedDot)
+	if hasDot && !out.HasSchemeSep && synLo&(1<<PathSyntaxBitPaddedDot) != 0 && len(spec.PaddedDotTokens) > 0 {
+		if sidx, slen := findFirstFoldToken(raw, spec.PaddedDotTokens); sidx > 3 {
 			prefix, _ := trimTrailingFilenameChars(raw[:sidx])
 			if len(prefix) == 0 {
 				prefix = raw[:sidx]
@@ -296,11 +316,11 @@ func (o RegionOutput) EvalPathName(v ViewSpec, spec *PathNameSpec) (PathNameFact
 		return out, true
 	}
 
-	// 7. NUL truncation (gated by O(1) HasNUL or AC pnBitNulEsc)
-	if hasDot && (out.HasNUL || synLo&(1<<pnBitNulEsc) != 0) {
+	// 7. NUL truncation (gated by O(1) HasNUL or AC PathSyntaxBitNulEsc)
+	if hasDot && (out.HasNUL || (synLo&(1<<PathSyntaxBitNulEsc) != 0 && len(spec.NulEscTokens) > 0)) {
 		nidx, nlen := firstNul, 1
 		if nidx < 0 {
-			nidx, nlen = findFirstFoldToken(raw, pathNulEscTokens[:])
+			nidx, nlen = findFirstFoldToken(raw, spec.NulEscTokens)
 		}
 		if nidx > 3 && bytes.IndexByte(raw[:nidx], ' ') < 0 {
 			prefix, suffix := raw[:nidx], raw[nidx+nlen:]
@@ -335,10 +355,10 @@ func (o RegionOutput) EvalPathName(v ViewSpec, spec *PathNameSpec) (PathNameFact
 		}
 	}
 
-	// 9. Colon alternate data stream (gated by O(1) hasColon & AC pnBitDataStream)
+	// 9. Colon alternate data stream (gated by O(1) hasColon & AC PathSyntaxBitDataStream)
 	if !out.HasSpace && hasDot && hasColon && !out.HasSchemeSep &&
 		!(len(raw) >= 3 && raw[1] == ':' && (raw[2] == '\\' || raw[2] == '/')) {
-		if synLo&(1<<pnBitDataStream) != 0 {
+		if synLo&(1<<PathSyntaxBitDataStream) != 0 {
 			out.HasColonDataStream = true
 		} else if cidx := bytes.IndexByte(raw, ':'); cidx > 3 {
 			prefix, suffix := raw[:cidx], raw[cidx+1:]
@@ -394,13 +414,6 @@ func (o RegionOutput) EvalPathName(v ViewSpec, spec *PathNameSpec) (PathNameFact
 	}
 	return out, true
 }
-
-var (
-	pathAttrSplitTokens      = [...]string{`"; filename=`, `'; filename=`, `";filename=`, `';filename=`, "%22%3b%20filename%3d", "%22%3bfilename%3d"}
-	pathMultibyteQuoteTokens = [...]string{"%bf%27", "%df%27", "%aa%27", "%bf'", "%df'", "\xbf'", "\xdf'"}
-	pathPaddedDotTokens      = [...]string{" .", "\t.", "%20.", "%09."}
-	pathNulEscTokens         = [...]string{"%00", "%2500", `\u0000`}
-)
 
 func findFirstFoldToken(b []byte, toks []string) (int, int) {
 	for _, tok := range toks {
@@ -540,7 +553,7 @@ func (o RegionOutput) EvalArchiveContainer(v ViewSpec, spec *ArchiveContainerSpe
 					out.ZipOverlap = true
 				}
 				if i+30+int(fnLen) <= len(raw) {
-					if lo, _ := pathSyntaxMask.Matches(raw[i+30 : i+30+int(fnLen)]); lo&(1<<pnBitDotDot) != 0 {
+					if lo, _ := pathRFCBasicMask.Matches(raw[i+30 : i+30+int(fnLen)]); lo&(1<<PathSyntaxBitDotDot) != 0 {
 						out.ZipHasDotDotEntry = true
 					}
 				}
@@ -555,7 +568,7 @@ func (o RegionOutput) EvalArchiveContainer(v ViewSpec, spec *ArchiveContainerSpe
 				}
 				fnLen := int(readLE16(raw[i+28 : i+30]))
 				if i+46+fnLen <= len(raw) {
-					if lo, _ := pathSyntaxMask.Matches(raw[i+46 : i+46+fnLen]); lo&(1<<pnBitDotDot) != 0 {
+					if lo, _ := pathRFCBasicMask.Matches(raw[i+46 : i+46+fnLen]); lo&(1<<PathSyntaxBitDotDot) != 0 {
 						out.ZipHasDotDotEntry = true
 					}
 				}

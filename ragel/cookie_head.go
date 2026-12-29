@@ -10,7 +10,6 @@ import (
 // bits request only the actions produced by this edge.
 type cookieHeadPlan struct {
 	phrase                 *PhrasePlan
-	phraseStart            [4]uint64
 	names                  bool
 	symbol                 [256]uint64
 	shift                  uint8
@@ -18,6 +17,10 @@ type cookieHeadPlan struct {
 	out                    []cookieHeadOutput
 	sticky                 uint64
 	detail, nameSide       *ASCIIClassifier
+	nameSideClass          [256]byte
+	nameSideShift          uint8
+	nameSideNext           []uint16
+	nameSideOut            []uint64
 	tail                   cookieTail
 	exclude                *cookiePrefixFilter
 	span                   *cookiePrefixLimit
@@ -174,6 +177,8 @@ func compileCookieHead(p *CookiePlan, f *GrammarPlan, words []Word, projection *
 	head = compileCookieProduct(p, f, words, &keys, fragmentForms)
 	if head != nil {
 		head.nameSide = projection.forms
+		head.nameSideShift, head.nameSideNext = compactCookieDFA(projection.forms, head.nameSideClass[:])
+		head.nameSideOut = projection.forms.output
 	}
 	return head
 }
@@ -439,135 +444,218 @@ func (p *cookieHeadPlan) advanceTail(e *CookieEvent, seen *uint64, tail cookieCo
 	return resumeCookie(q, r) | count<<cookieSpanShift
 }
 
+// A head cut transfers only the registers preceding the continuation.
+// The comparison buffer and phrase state belong to the slow reader.
+type cookieHeadRun struct {
+	state, seen, trimmed, form uint16
+	hash, shape                uint32
+	classes                    Class
+	sticky, committed          uint64
+	end, colon                 int
+}
+
 // Only the assignment delimiter selects name facts. A bare fragment
-// instead learns the word set at its final non-space byte. This keeps
-// a match in pending whitespace from crossing either boundary.
-func (p *cookieHeadPlan) read(raw []byte, a int, out *CookiePair, e *CookieEvent, wire *cookieWire) (i int, h uint32) {
+// instead learns the word set at its final non-space byte.
+func (p *cookieHeadPlan) read(raw []byte, a int, out *CookiePair, e *CookieEvent, wire *cookieWire) (int, uint32) {
 	stop := headEnd
 	if wire != nil {
 		stop |= headLine
 	}
-	h = 2166136261
-	var state, seen, trimmed uint16
-	form := uint16(1)
-	var tail cookieContinuation
-	var prior cookieCheckpoint
-	phrase := p.phrase
-	if out.First {
-		phrase = nil
-	} else if phrase != nil && a < len(raw) && p.phraseStart[raw[a]>>6]&(uint64(1)<<(raw[a]&63)) == 0 {
-		phrase = nil
-	}
-	nameSide := p.nameSide
-	var prefixes uint64
+	side, class, sideShift := p.nameSideNext, &p.nameSideClass, p.nameSideShift&15
+	var state, seen, form, trimmed uint16
+	var shape uint32
 	var classes Class
 	var sticky, committed uint64
-	var shape uint32
-	end, colon := a, -1
-	if phrase == nil && nameSide == nil {
-		symTab := &p.symbol
-		nextTab := p.next
-		shift := p.shift & 15
-		for i = a; i < len(raw); i++ {
+	hash, end, colon := uint32(2166136261), a, -1
+	if side != nil {
+		form = 1
+	}
+	symTab, nextTab, shift := &p.symbol, p.next, p.shift&15
+	i := a
+read:
+	for ; i < len(raw); i++ {
+		var prev uint16
+		if form != 0 {
 			b := raw[i]
 			sym := symTab[b]
 			if sym&stop != 0 {
 				break
 			}
-			state = nextTab[int(state&headRow)<<shift|int(byte(sym>>32))]
+			prev = state
+			state = nextTab[int(prev&headRow)<<shift|int(byte(sym>>32))]
+			form = side[int(form)<<sideShift|int(class[b])]
 			seen |= state
 			shape += uint32(sym)
-			h = (h ^ uint32(b)) * 16777619
-			if tail != 0 {
-				tail = p.advanceTail(e, &prefixes, tail, b, state&headSpace != 0, h, i, &prior)
+			hash = (hash ^ uint32(b)) * 16777619
+			if state&(headWord|headSpace|headColon) == 0 {
+				continue
 			}
-			if state&(headWord|headSpace|headColon) != 0 {
-				if state&headWord != 0 {
-					row := &p.out[state&headRow]
-					if row.resume != 0 {
-						tail, prefixes = row.resume, row.fragmentFacts&p.prefixFacts
-						p.observePrefix(e, h, prefixes)
-						if tail>>cookieSpanShift != 0 {
-							tail = p.span.start(e, tail, i-a, b)
-						}
-					}
-					classes |= row.nameHit
-					sticky |= row.fragment & p.sticky
+		} else {
+			// A missing or dead side classifier stays inactive. Only a
+			// framing or word event needs to leave this loop.
+			for ; i < len(raw); i++ {
+				b := raw[i]
+				sym := symTab[b]
+				if sym&stop != 0 {
+					break read
 				}
-				if state&headSpace != 0 {
-					continue
-				}
-				if state&headColon != 0 && p.out[trimmed&headRow].orphan {
-					colon = i
+				prev = state
+				state = nextTab[int(prev&headRow)<<shift|int(byte(sym>>32))]
+				seen |= state
+				shape += uint32(sym)
+				hash = (hash ^ uint32(b)) * 16777619
+				if state&(headWord|headSpace|headColon) != 0 {
+					break
 				}
 			}
-			end, trimmed, committed = i+1, state, sticky
-		}
-	} else {
-		for i = a; i < len(raw); i++ {
-			b := raw[i]
-			sym := p.symbol[b]
-			if sym&stop != 0 {
+			if i == len(raw) {
 				break
 			}
-			state = p.step(state, sym)
-			if phrase != nil && !prior.phrases.outer(phrase, b, state&headSpace != 0) {
-				phrase = nil
+		}
+		// Snapshot only on entry to a gap, before a word ending in
+		// that gap can affect the committed fragment.
+		if state&headSpace != 0 && prev&headSpace == 0 {
+			end, trimmed, committed = i, prev, sticky
+		}
+		if state&headColon != 0 {
+			if prev&headSpace != 0 {
+				prev = trimmed
 			}
-			if nameSide != nil && form != 0 {
-				form = nameSide.next[form][b]
+			if p.out[prev&headRow].orphan {
+				colon = i
 			}
-			seen |= state
-			shape += uint32(sym)
-			h = (h ^ uint32(b)) * 16777619
-			if tail != 0 {
-				tail = p.advanceTail(e, &prefixes, tail, b, state&headSpace != 0, h, i, &prior)
-			}
-			if state&(headWord|headSpace|headColon) != 0 {
-				if state&headWord != 0 {
-					row := &p.out[state&headRow]
-					if row.resume != 0 {
-						tail, prefixes = row.resume, row.fragmentFacts&p.prefixFacts
-						p.observePrefix(e, h, prefixes)
-						if tail>>cookieSpanShift != 0 {
-							tail = p.span.start(e, tail, i-a, b)
-						}
-					}
-					classes |= row.nameHit
-					sticky |= row.fragment & p.sticky
+		}
+		if state&headWord != 0 {
+			row := &p.out[state&headRow]
+			classes |= row.nameHit
+			sticky |= row.fragment & p.sticky
+			if row.resume != 0 {
+				x := cookieHeadRun{
+					state: state, seen: seen, trimmed: trimmed, form: form,
+					hash: hash, shape: shape, classes: classes, sticky: sticky,
+					committed: committed, end: end, colon: colon,
 				}
-				if state&headSpace != 0 {
-					continue
-				}
-				if state&headColon != 0 && p.out[trimmed&headRow].orphan {
-					colon = i
-				}
+				return p.readTail(raw, i+1, stop, e, wire, x, row.resume)
 			}
-			end, trimmed, committed = i+1, state, sticky
 		}
 	}
 	if wire != nil && seen&headNUL != 0 {
 		wire.nul = true
 	}
 	if i < len(raw) && raw[i] == '=' {
-		last := &p.out[state&headRow]
+		p.commitName(e, state, seen, form, shape, classes, i)
+	} else {
+		x := cookieHeadRun{state: state, trimmed: trimmed, sticky: sticky, committed: committed, end: end, colon: colon}
+		p.commitBare(e, &x, i)
+		if !out.First && p.phrase != nil {
+			p.finishFragmentPhrase(raw[a:e.End], e)
+		}
+	}
+	return i, hash
+}
+
+// Only unassigned fragments need a phrase result. A cut can instead
+// resume the same observer in readTail, including any pending space.
+//
+//go:noinline
+func (p *cookieHeadPlan) finishFragmentPhrase(raw []byte, e *CookieEvent) {
+	var phrases cookiePhrases
+	if len(raw) <= int(p.phrase.limit) {
+		phrases.replay(p.phrase, raw)
+	}
+	phrases.finish(p.phrase, e)
+}
+
+func (p *cookieHeadPlan) commitName(e *CookieEvent, state, seen, form uint16, shape uint32, classes Class, i int) {
+	last := &p.out[state&headRow]
+	e.NameKnown = p.names
+	e.NameClasses, e.NameForms = classes|last.nameEnd, last.forms
+	if p.nameSideOut != nil {
+		e.NameForms = p.nameSideOut[form]
+	}
+	e.NameShape = shape
+	e.NameMatch = seen&headContains != 0 || last.exact
+	e.BadName = seen&headInvalid != 0 || i == e.Start
+}
+
+func (p *cookieHeadPlan) commitBare(e *CookieEvent, x *cookieHeadRun, i int) {
+	if x.state&headSpace == 0 {
+		x.end, x.trimmed, x.committed = i, x.state, x.sticky
+	}
+	e.End = x.end
+	e.OrphanHeader = !e.First && x.colon > e.Start && x.end > x.colon+1
+	last := &p.out[x.trimmed&headRow]
+	e.FragmentWords = x.committed | last.fragment
+	e.FragmentFacts |= last.fragmentFacts
+}
+
+//go:noinline
+func (p *cookieHeadPlan) readTail(raw []byte, i int, stop uint64, e *CookieEvent, wire *cookieWire, x cookieHeadRun, tail cookieContinuation) (int, uint32) {
+	var prior cookieCheckpoint
+	var phrase *PhrasePlan
+	if !e.First && p.phrase != nil {
+		phrase = prior.phrases.replay(p.phrase, raw[e.Start:i])
+	}
+	prefixes := p.out[x.state&headRow].fragmentFacts & p.prefixFacts
+	p.observePrefix(e, x.hash, prefixes)
+	if tail>>cookieSpanShift != 0 {
+		tail = p.span.start(e, tail, i-1-e.Start, raw[i-1])
+	}
+	for ; i < len(raw); i++ {
+		b := raw[i]
+		sym := p.symbol[b]
+		if sym&stop != 0 {
+			break
+		}
+		prev := x.state
+		x.state = p.step(prev, sym)
+		space := x.state&headSpace != 0
+		if space && prev&headSpace == 0 {
+			x.end, x.trimmed, x.committed = i, prev, x.sticky
+		}
+		if phrase != nil && !prior.phrases.outer(phrase, b, space) {
+			phrase = nil
+		}
+		if x.form != 0 {
+			x.form = p.nameSideNext[int(x.form)<<p.nameSideShift|int(p.nameSideClass[b])]
+		}
+		x.seen |= x.state
+		x.shape += uint32(sym)
+		x.hash = (x.hash ^ uint32(b)) * 16777619
+		if tail != 0 {
+			tail = p.advanceTail(e, &prefixes, tail, b, space, x.hash, i, &prior)
+		}
+		if x.state&headWord != 0 {
+			row := &p.out[x.state&headRow]
+			if row.resume != 0 {
+				tail, prefixes = row.resume, row.fragmentFacts&p.prefixFacts
+				p.observePrefix(e, x.hash, prefixes)
+				if tail>>cookieSpanShift != 0 {
+					tail = p.span.start(e, tail, i-e.Start, b)
+				}
+			}
+			x.classes |= row.nameHit
+			x.sticky |= row.fragment & p.sticky
+		}
+		if x.state&headColon != 0 {
+			if prev&headSpace != 0 {
+				prev = x.trimmed
+			}
+			if p.out[prev&headRow].orphan {
+				x.colon = i
+			}
+		}
+	}
+	if wire != nil && x.seen&headNUL != 0 {
+		wire.nul = true
+	}
+	if i < len(raw) && raw[i] == '=' {
 		e.FragmentFacts, e.PrefixExcluded, e.PrefixWithinLimit = 0, false, false
 		e.FragmentSpan = CookieSpan{}
-		e.NameKnown = p.names
-		e.NameClasses, e.NameForms = classes|last.nameEnd, last.forms
-		if p.nameSide != nil {
-			e.NameForms = p.nameSide.output[form]
-		}
-		out.NameShape = shape
-		out.NameMatch = seen&headContains != 0 || last.exact
-		out.BadName = seen&headInvalid != 0 || i == a
+		p.commitName(e, x.state, x.seen, x.form, x.shape, x.classes, i)
 	} else {
-		out.End = end
-		out.OrphanHeader = !out.First && colon > a && end > colon+1
-		last := &p.out[trimmed&headRow]
-		e.FragmentWords = committed | last.fragment
-		e.FragmentFacts |= last.fragmentFacts
+		p.commitBare(e, &x, i)
 		p.finishPrefix(e, &prior, raw)
 	}
-	return
+	return i, x.hash
 }

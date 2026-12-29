@@ -2364,8 +2364,7 @@ func (w *Workspace) feedDerivedOnlyASCIIFast(chunk []byte, tokens *ragel.LexemeC
 	return i
 }
 
-// Precedence bucket bits for declaredFieldCannotOverflowASCII when no open
-// brackets, tags, dots, or unary prefix operators (+, -, !, NOT) exist.
+// Precedence buckets shared with the structural identifier plan.
 const (
 	ovPrec5 uint16 = 1 << iota
 	ovPrec10
@@ -2382,43 +2381,11 @@ const (
 	ovPrec70
 )
 
-func classifySafeDeclaredRune(r rune) (byte, bool) {
-	if r == utf8.RuneError || isControlOrZeroWidth(r) {
-		return 0, false
-	}
-	if folded, ok := foldCompatibilityRune(r); ok {
-		if folded == '\n' || folded == '\r' || folded == '\t' || (folded >= ' ' && folded < 0x7f) {
-			return byte(folded), true
-		}
-		return 0, false
-	}
-	if hg, ok := foldHomoglyphASCII(r); ok {
-		return hg, true
-	}
-	if isCJKProsePunct(r) {
-		return ' ', true
-	}
-	// All other valid non-control, non-compatibility Unicode codepoints (Latin-Ext,
-	// Cyrillic, Greek, Arabic, CJK, Kana, Hangul, symbols/emoji) never map to
-	// morpheme shift-reduce operators or delimiters.
-	if (r >= 0x00A1 && r <= 0x00BF) || (r >= 0x2000 && r <= 0x2BFF) || (r >= 0x3000 && r <= 0x303F) {
-		return ' ', true
-	}
-	return 'a', true
-}
-
+// Decode exactly one declared ASCII event. Script transitions, compatibility
+// folds and control elision require the actual incremental decoder.
 func nextDeclaredASCIIByte(field []byte, i int, mode InputMode) (b byte, next int, ok bool) {
 	c := field[i]
-	if c >= 0x80 {
-		r, sz := utf8.DecodeRune(field[i:])
-		if sz > 1 {
-			if out, safe := classifySafeDeclaredRune(r); safe {
-				return out, i + sz, true
-			}
-		}
-		return 0, 0, false
-	}
-	if c == 0x7f || (c < ' ' && c != '\t' && c != '\n' && c != '\r') {
+	if c >= 0x7f || (c < ' ' && c != '\t' && c != '\n' && c != '\r') {
 		return 0, 0, false
 	}
 	if mode == ModeQuery || mode == ModeForm {
@@ -2434,40 +2401,6 @@ func nextDeclaredASCIIByte(field []byte, i int, mode InputMode) (b byte, next in
 				return 0, 0, false
 			}
 			d := byte(h0<<4 | h1)
-			if d >= 0xC2 && d <= 0xF4 {
-				need := 2
-				if d >= 0xF0 {
-					need = 4
-				} else if d >= 0xE0 {
-					need = 3
-				}
-				if i+3*need <= len(field) {
-					var ubuf [4]byte
-					ubuf[0] = d
-					uok := true
-					for k := 1; k < need; k++ {
-						off := i + 3*k
-						if field[off] != '%' {
-							uok = false
-							break
-						}
-						hk0, hk1 := hexVal(field[off+1]), hexVal(field[off+2])
-						if hk0 < 0 || hk1 < 0 {
-							uok = false
-							break
-						}
-						ubuf[k] = byte(hk0<<4 | hk1)
-					}
-					if uok {
-						r, sz := utf8.DecodeRune(ubuf[:need])
-						if sz == need {
-							if out, safe := classifySafeDeclaredRune(r); safe && out != '%' {
-								return out, i + 3*need, true
-							}
-						}
-					}
-				}
-			}
 			if d == '%' || d >= 0x7f || (d < ' ' && d != '\t' && d != '\n' && d != '\r') {
 				return 0, 0, false
 			}
@@ -2497,11 +2430,6 @@ func nextDeclaredASCIIByte(field []byte, i int, mode InputMode) (b byte, next in
 					if r >= ' ' && r < 0x7f && r != '\\' {
 						return byte(r), i + 6, true
 					}
-					if r >= 0x80 && (r < 0xD800 || r > 0xDFFF) {
-						if out, safe := classifySafeDeclaredRune(r); safe && out != '\\' {
-							return out, i + 6, true
-						}
-					}
 				}
 			}
 			return 0, 0, false
@@ -2522,423 +2450,469 @@ func declaredFieldCannotOverflowASCII(field []byte, mode InputMode) bool {
 	return (*IdentifierField)(nil).ProveLimits(field, mode, nil)
 }
 
+// limitChain counts slots that cannot be reclaimed, then the possible
+// precedences of an uninterrupted binary chain. An ordinary shift reduces
+// equal or stronger operators first. Reserve two slots per level and one
+// trailing value. A prefix, missing operand or possible tag can pin the
+// entire chain, even if its own precedence already occurs in the mask.
+type limitChain struct {
+	frozen int
+	binary uint16
+	mayTag bool
+}
+
+func (s limitChain) slots() int {
+	return s.frozen + 2*bits.OnesCount16(s.binary) + 1
+}
+
+func (s *limitChain) shift(prec uint16, infix bool) {
+	if infix {
+		// Keep the union even when the lexer can suppress the operation
+		// (e.g. a key separator without a key or a signed number).
+		s.binary |= prec
+	} else {
+		s.frozen = s.slots() + 1
+		s.binary = 0
+	}
+}
+
+// A non-value quote closes before the lookahead buffer would replay,
+// including the closing event immediately after the last buffered rune.
+// An escape consumes two events and may itself cross the long-string edge.
+func limitQuote(field []byte, mode InputMode, i int, quote byte, value bool) (int, bool) {
+	escaped := false
+	for steps := 0; i < len(field); steps++ {
+		if !value && steps > maxQuoteLookahead {
+			return 0, false
+		}
+		// Literal characters and form spaces each consume one event.
+		// Neither can close a quote or start an escape.
+		if b := field[i]; b >= ' ' && b < 0x7f && b != quote && b != '\\' && b != '%' {
+			escaped = false
+			i++
+			continue
+		}
+		c, next, ok := nextDeclaredASCIIByte(field, i, mode)
+		// A first escape may still feed its wire prefix to the raw
+		// lexer before the declared transform commits. Do not let that
+		// prefix trigger a replay hidden by a decoded closing quote.
+		if !ok || !value && next-i > 1 && steps+next-i > maxQuoteLookahead {
+			return 0, false
+		}
+		if !escaped && c == quote {
+			return next, true
+		}
+		escaped = !escaped && c == '\\'
+		i = next
+	}
+	return 0, false
+}
+
+// A comment is a gap, not an atom. In particular a colon before a gap
+// still belongs to the next pair of slashes.
+func limitComment(field []byte, mode InputMode, i int, block bool) (int, bool) {
+	star := false
+	for i < len(field) {
+		c, next, ok := nextDeclaredASCIIByte(field, i, mode)
+		if !ok {
+			return 0, false
+		}
+		if block && star && c == '/' {
+			return next, true
+		}
+		if !block && (c == '\r' || c == '\n') {
+			return i, true
+		}
+		star = c == '*'
+		i = next
+	}
+	return i, !block
+}
+
+// Match the boundaries in tryContinueNumber. In particular a minus in an
+// exponent cannot also begin a double-dash token.
+func limitNumber(field []byte, mode InputMode, first byte, i int, leadingDot bool) int {
+	dots := 0
+	if leadingDot {
+		dots++
+	}
+	hex, exponent, sign := false, false, false
+	j := i
+	for j < len(field) {
+		// A literal digit is accepted in every state, including hex.
+		if field[j]-'0' <= 9 {
+			sign = false
+			j++
+			continue
+		}
+		b, next, ok := nextDeclaredASCIIByte(field, j, mode)
+		if !ok {
+			return j
+		}
+		switch {
+		case hex:
+			if hexVal(b) < 0 {
+				return j
+			}
+		case j == i && first == '0' && !leadingDot && (b == 'x' || b == 'X'):
+			hex = true
+		case b >= '0' && b <= '9':
+			sign = false
+		case !exponent && b == '.':
+			dots++
+		case !exponent && dots <= 1 && (b == 'e' || b == 'E'):
+			exponent, sign = true, true
+		case sign && (b == '-' || b == '+'):
+			sign = false
+		default:
+			return j
+		}
+		j = next
+	}
+	return j
+}
+
 // ProveLimits accepts the complete original field statistics from the
 // current scan. Standalone callers without a track may pass nil.
 func (f *IdentifierField) ProveLimits(field []byte, mode InputMode, st *ragel.StreamStats) bool {
 	n := len(field)
-	if n < 16 {
-		return true
-	}
-	if n > 32760 {
+	if mode < ModeQuery || mode > ModeHTTPField || n > maxLimitProofBytes {
 		return false
 	}
-	singleStream := literalTrack(field, mode, st)
+	literal := literalTrack(field, mode, st)
 	var cursor ragel.LexemeCursor
-	if singleStream && f != nil && f.field.HasSpans() {
+	projected := literal && f != nil && f.field.HasSpans()
+	if projected {
 		cursor = f.field.Cursor(field, 0)
 	}
-	if !singleStream && n > 16384 {
-		return false
-	}
 
-	// Track a provably sound upper bound on shift-reduce stack depth:
-	//   outerSlots: conservative worst-case slots held by enclosing open delimiters
-	//   frozen:     slots permanently occupied below the active binary chain by
-	//               trapped (missing-LHS/unary) ops or frozen chains beneath them
-	//   activeOps:  max live binary operators in the current strictly-increasing chain
-	//   activePrec: superset bitmask of precedences in the active binary chain
-	// At any instant, sr.depth <= outerSlots + frozen + 2*min(activeOps, popcount(activePrec)) + 1.
-	outerSlots := 0
-	frozen := 0
-	activeOps := 0
-	var activePrec uint16
-	prevWasOperand := false
-	afterValOp := false
-
-	scopeClean := true
-	delimDepth := 0
-	var scopeStack [MaxExprStackDepth]uint32
-	packScope := func(fr, ao, os int, ap uint16) uint32 {
-		return uint32(fr&0x1f) | (uint32(ao&0x1f) << 5) | (uint32(os&0x1f) << 10) | (uint32(ap) << 16)
+	// The raw lane can shift the first transport marker before the
+	// decoder commits. Leave room for that shift and an operand.
+	maxSlots := MaxExprStackDepth
+	if !literal {
+		maxSlots -= 2
 	}
-	unpackScope := func(v uint32) (int, int, int, uint16) {
-		return int(v & 0x1f), int((v >> 5) & 0x1f), int((v >> 10) & 0x1f), uint16(v >> 16)
+	type scope struct {
+		parent limitChain
+		close  byte
 	}
-	curPairs := func() int {
-		p := bits.OnesCount16(activePrec)
-		if activeOps < p {
-			return activeOps
-		}
-		return p
-	}
-	breakScope := func() {
-		scopeClean = false
-		if delimDepth > 0 {
-			frozen += outerSlots
-			outerSlots = 0
-			delimDepth = 0
-		}
-	}
-	pushTrapped := func(hasTrailingOperand bool) bool {
-		frozen += 2*curPairs() + 1
-		if hasTrailingOperand {
-			frozen++
-		}
-		activeOps, activePrec = 0, 0
-		return outerSlots+frozen+1 < MaxExprStackDepth
-	}
-	pushBinary := func(opMask, hiBit uint16) bool {
-		if prevWasOperand {
-			kept := activePrec & (hiBit - 1)
-			surv := bits.OnesCount16(kept)
-			if activeOps < surv {
-				surv = activeOps
-			}
-			activeOps = surv + 1
-			activePrec = kept | opMask
-		} else {
-			frozen += 2*curPairs() + 1
-			activeOps, activePrec = 0, 0
-		}
-		return outerSlots+frozen+2*curPairs()+1 < MaxExprStackDepth
-	}
-
+	var scopes [MaxExprStackDepth]scope
+	var chain limitChain
+	depth, cut := 0, 0
+	// Only adjacent tokens can extend a sigil or tag. Whitespace and
+	// comments break adjacency, but preserve the last actual atom.
+	type adjacency uint8
+	const (
+		gap adjacency = iota
+		sigil
+		angle
+		closeAngle
+		closeName
+	)
+	var adjacent adjacency
+	var operand, expectsString, colon, adjacentWord, clause, lostClose bool
+	// A word terminator or an unconsumed lookahead is the next event.
+	// Offsets only advance, so a consumed compound cannot hit this slot.
+	peekAt, peekEnd := -1, 0
+	var peekByte byte
 	for i := 0; i < n; {
-		b, nextI, ok := nextDeclaredASCIIByte(field, i, mode)
-		if !ok {
-			return false
+		b, next, ok := peekByte, peekEnd, true
+		if i != peekAt {
+			b, next, ok = nextDeclaredASCIIByte(field, i, mode)
+			if !ok {
+				return false
+			}
 		}
-		if b == '"' || b == '\'' {
-			q := b
-			closedNext := -1
-			steps := 0
-			for k := nextI; k < n && (afterValOp || steps < 47); {
-				ck, nextK, okK := nextDeclaredASCIIByte(field, k, mode)
-				if !okK {
-					return false
-				}
-				if ck == q {
-					closedNext = nextK
-					break
-				}
-				if (ck < ' ' && ck != '\t' && ck != '\n' && ck != '\r') || ck >= 0x7f || ck == '\\' {
-					break
-				}
-				k = nextK
-				steps++
+		if next > i+1 || b != field[i] {
+			// After the first committed transform only the effective
+			// lane participates in application reductions.
+			maxSlots = MaxExprStackDepth
+		}
+		prev := adjacent
+		adjacent = gap
+		if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+			adjacentWord = false
+			if clause {
+				operand = false
 			}
-			afterValOp = false
-			if closedNext >= 0 {
-				prevWasOperand = true
-				i = closedNext
-				continue
-			}
-			breakScope()
-			prevWasOperand = false
-			i = nextI
+			i = next
 			continue
 		}
-		if (b|0x20) >= 'a' && (b|0x20) <= 'z' || b == '_' {
+		if b == '"' || b == '\'' {
+			// An adjacent word/number may turn the opener into a breakout
+			// atom. Its contents must then be lexed, not skipped.
+			if adjacentWord {
+				return false
+			}
+			i, ok = limitQuote(field, mode, next, b, expectsString)
+			if !ok {
+				return false
+			}
+			operand, expectsString, colon, clause = true, false, false, false
+			lostClose = false
+			continue
+		}
+		if (b|32) >= 'a' && (b|32) <= 'z' || b == '_' {
 			var word ragel.LexemeFacts
-			j := i + cursor.Word(&word, i, i, n-i)
+			j := i
+			if projected {
+				j += cursor.Word(&word, i, i, n-i)
+			}
 			match := word.Match
 			if j == i {
 				match = identifierWords.StartFacts().Match
 				match.Advance(rune(b))
-				j = nextI
+				j = next
 			}
 			for j < n {
-				c, nextJ, okC := nextDeclaredASCIIByte(field, j, mode)
-				if !okC {
+				if c := field[j]; asciiIdentByte(c) {
+					match.Advance(rune(c))
+					j++
+					continue
+				}
+				c, end, valid := nextDeclaredASCIIByte(field, j, mode)
+				if !valid {
 					return false
 				}
 				if !asciiIdentByte(c) {
-					if c == '-' && nextJ < n {
-						nc, _, okN := nextDeclaredASCIIByte(field, nextJ, mode)
-						if okN && ((nc|0x20) >= 'a' && (nc|0x20) <= 'z' || nc == '_') {
-							// A hyphenated name is a single operand, never a keyword.
-							match = ragel.LexemeMatch{}
-							j = nextJ
-							continue
-						}
-					}
+					peekAt, peekEnd, peekByte = j, end, c
 					break
 				}
 				match.Advance(rune(c))
-				j = nextJ
+				j = end
 			}
 			spec := structuralClass(match.Classes())
-			if spec != nil && (spec.precedence != 0 || spec.op == OpNot) {
-				if spec.op == OpNot {
-					if !pushTrapped(prevWasOperand) {
-						return false
-					}
-					prevWasOperand = false
-				} else if spec.op != OpNone {
-					if !pushBinary(spec.precedence, spec.precedence) {
-						return false
-					}
-					prevWasOperand = false
-				} else if !scopeClean {
-					// Filter clauses (where/having) may promote to OpFilter after an unmatched delimiter.
-					if !pushTrapped(prevWasOperand) {
-						return false
-					}
-					prevWasOperand = false
-				} else {
-					prevWasOperand = true
+			if prev == sigil {
+				spec = nil
+			}
+			if prev == closeAngle && (spec == nil || spec.op != OpNot) {
+				adjacent = closeName
+			}
+			adjacentWord, colon, clause, expectsString = true, false, false, false
+			if spec != nil && spec.op != OpNone {
+				// An adjacent word can name the tag. Otherwise two
+				// consecutive binary operators collapse to the barrier
+				// in prepareShift. With markup disabled </ is inert.
+				// In all three cases the angle slot covers the word.
+				if prev != angle && prev != closeAngle || spec.op == OpNot {
+					chain.shift(spec.precedence, operand && spec.op != OpNot)
 				}
+				if chain.slots() > maxSlots {
+					return false
+				}
+				operand = false
+				expectsString = spec.op == OpLike || spec.op == OpIn
 			} else {
-				prevWasOperand = true
-			}
-			afterValOp = false
-			i = j
-			continue
-		}
-		if b >= '0' && b <= '9' {
-			j := nextI
-			if b == '0' && j < n {
-				c, nextJ, okC := nextDeclaredASCIIByte(field, j, mode)
-				if !okC {
+				operand = true
+				clause = spec != nil && spec.roles&(RoleProjection|RoleFilterClause) != 0
+				if spec != nil && spec.roles&RoleFilterClause != 0 && lostClose {
 					return false
 				}
-				if c == 'x' || c == 'X' {
-					j = nextJ
-					for j < n {
-						hc, nextH, okH := nextDeclaredASCIIByte(field, j, mode)
-						if !okH {
-							return false
-						}
-						if hexVal(hc) < 0 {
-							break
-						}
-						j = nextH
-					}
-					prevWasOperand = true
-					afterValOp = false
-					i = j
-					continue
-				}
 			}
-			for j < n {
-				c, nextJ, okC := nextDeclaredASCIIByte(field, j, mode)
-				if !okC {
-					return false
-				}
-				if c < '0' || c > '9' {
-					break
-				}
-				j = nextJ
-			}
-			if j < n {
-				c, nextJ, okC := nextDeclaredASCIIByte(field, j, mode)
-				if !okC {
-					return false
-				}
-				if c == 'e' || c == 'E' {
-					j = nextJ
-					for j < n {
-						dc, nextD, okD := nextDeclaredASCIIByte(field, j, mode)
-						if !okD {
-							return false
-						}
-						if dc < '0' || dc > '9' {
-							break
-						}
-						j = nextD
-					}
-				}
-			}
-			prevWasOperand = true
-			afterValOp = false
+			lostClose = false
 			i = j
 			continue
 		}
 
-		if scopeClean {
-			switch b {
-			case '#':
-				breakScope()
-			case '-':
-				if nextI < n {
-					nb, _, okN := nextDeclaredASCIIByte(field, nextI, mode)
-					if !okN || nb == '-' {
-						breakScope()
-					}
-				}
-			case '/':
-				if nextI < n {
-					nb, _, okN := nextDeclaredASCIIByte(field, nextI, mode)
-					if !okN || nb == '*' || nb == '/' {
-						breakScope()
-					}
-				}
-			case '<':
-				if !prevWasOperand || nextI >= n {
-					breakScope()
-				} else {
-					nb, _, okN := nextDeclaredASCIIByte(field, nextI, mode)
-					if !okN || !(nb == ' ' || nb == '=' || (nb >= '0' && nb <= '9')) {
-						breakScope()
-					}
-				}
-			case '(', '[', '{':
-				curSlots := frozen + 2*curPairs()
-				if prevWasOperand {
-					curSlots++
-				}
-				nextOuter := outerSlots + curSlots + 1
-				if delimDepth >= len(scopeStack) || nextOuter >= MaxExprStackDepth-1 {
-					return false
-				}
-				scopeStack[delimDepth] = packScope(frozen, activeOps, outerSlots, activePrec)
-				delimDepth++
-				outerSlots = nextOuter
-				frozen, activeOps, activePrec, prevWasOperand = 0, 0, 0, false
-				afterValOp = true
-				i = nextI
-				continue
-			case ')', ']', '}':
-				if delimDepth > 0 {
-					delimDepth--
-					frozen, activeOps, outerSlots, activePrec = unpackScope(scopeStack[delimDepth])
-					prevWasOperand = true
-				} else {
-					breakScope()
-					prevWasOperand = false
-				}
-				afterValOp = false
-				i = nextI
-				continue
-			case ',':
-				frozen, activeOps, activePrec, prevWasOperand = 0, 0, 0, false
-				afterValOp = true
-				i = nextI
-				continue
-			case ';':
-				if delimDepth == 0 {
-					frozen, activeOps, activePrec, prevWasOperand = 0, 0, 0, false
-				} else {
-					prevWasOperand = false
-				}
-				afterValOp = false
-				i = nextI
-				continue
+		var c byte
+		end := next
+		if next < n && b-'0' > 9 {
+			c, end, ok = nextDeclaredASCIIByte(field, next, mode)
+			if !ok {
+				return false
 			}
+			peekAt, peekEnd, peekByte = next, end, c
 		}
-
-		var okDepth bool
-		switch b {
-		case ' ', '\t', '\n', '\r':
-			i = nextI
-			continue
-		case '(', '[', '{':
-			okDepth = pushTrapped(prevWasOperand)
-			prevWasOperand = false
-			afterValOp = true
-		case '!':
-			if prevWasOperand && singleStream && nextI < n && field[nextI] == '=' {
-				nextI++
-				okDepth = pushBinary(ovPrec40, ovPrec40)
-				afterValOp = true
-			} else {
-				okDepth = pushTrapped(prevWasOperand)
-				afterValOp = false
-			}
-			prevWasOperand = false
-		case '.':
-			okDepth = pushBinary(ovPrec70, ovPrec70)
-			prevWasOperand = false
-			afterValOp = false
-		case '+', '-':
-			afterValOp = false
-			if prevWasOperand && !(singleStream && b == '-' && nextI < n && field[nextI] == '-') {
-				if singleStream && b == '-' && nextI < n && field[nextI] == '>' {
-					nextI++
-					okDepth = pushBinary(ovPrec70, ovPrec70)
-				} else {
-					okDepth = pushBinary(ovPrec50, ovPrec50)
-					afterValOp = b == '+'
-				}
-			} else {
-				okDepth = pushTrapped(prevWasOperand)
-			}
-			prevWasOperand = false
-		case '<':
-			afterValOp = false
-			if prevWasOperand && singleStream && nextI < n && (field[nextI] == ' ' || field[nextI] == '=' || field[nextI] == '>' || field[nextI] == '<' || (field[nextI] >= '0' && field[nextI] <= '9')) {
-				if field[nextI] == '<' {
-					nextI++
-					okDepth = pushBinary(ovPrec45, ovPrec45)
-				} else {
-					if field[nextI] == '=' || field[nextI] == '>' {
-						nextI++
-					}
-					okDepth = pushBinary(ovPrec40, ovPrec40)
-				}
-			} else {
-				okDepth = pushTrapped(prevWasOperand)
-			}
-			prevWasOperand = false
-		case '*', '/', '%':
-			okDepth = pushBinary(ovPrec60, ovPrec60)
-			prevWasOperand = false
-			afterValOp = false
-		case '=':
-			isFatArrow := false
-			if singleStream && nextI < n && (field[nextI] == '=' || field[nextI] == '>') {
-				isFatArrow = field[nextI] == '>'
-				nextI++
-			}
-			okDepth = pushBinary(ovPrec15|ovPrec40, ovPrec40)
-			prevWasOperand = false
-			afterValOp = !isFatArrow
-		case '>':
-			if singleStream && nextI < n && (field[nextI] == '=' || field[nextI] == '>') {
-				nextI++
-			}
-			okDepth = pushBinary(ovPrec40|ovPrec45, ovPrec45)
-			prevWasOperand = false
-			afterValOp = false
-		case '^':
-			okDepth = pushBinary(ovPrec22, ovPrec22)
-			prevWasOperand = false
-			afterValOp = false
-		case '&':
-			if singleStream && nextI < n && field[nextI] == '&' {
-				nextI++
-			}
-			okDepth = pushBinary(ovPrec5|ovPrec25|ovPrec35, ovPrec35)
-			prevWasOperand = false
-			afterValOp = false
-		case '|':
-			isConcat := false
-			if singleStream && nextI < n && field[nextI] == '|' {
-				isConcat = true
-				nextI++
-			}
-			okDepth = pushBinary(ovPrec10|ovPrec20|ovPrec50, ovPrec50)
-			prevWasOperand = false
-			afterValOp = isConcat
-		case ':':
-			isDoubleColon := false
-			if singleStream && nextI < n && (field[nextI] == ':' || field[nextI] == '=') {
-				isDoubleColon = field[nextI] == ':'
-				nextI++
-			}
-			okDepth = pushBinary(ovPrec15|ovPrec70, ovPrec70)
-			prevWasOperand = false
-			afterValOp = !isDoubleColon
-		default:
-			prevWasOperand = false
-			afterValOp = b == ','
-			i = nextI
-			continue
-		}
-		if !okDepth {
+		if lostClose && b == '.' {
 			return false
 		}
-		i = nextI
+		if b >= '0' && b <= '9' || b == '.' && !operand && c >= '0' && c <= '9' {
+			dot := b == '.'
+			if dot {
+				b, next = c, end
+			}
+			i = limitNumber(field, mode, b, next, dot)
+			operand, adjacentWord, colon, expectsString, clause = true, true, false, false, false
+			lostClose = false
+			continue
+		}
+		adjacentWord = false
+		if b == '/' && (c == '*' || c == '/' && !colon) {
+			// Keep ambiguous slash runs on the existing exact path.
+			if c == '/' && end < n {
+				if d, _, _ := nextDeclaredASCIIByte(field, end, mode); d == '/' {
+					return false
+				}
+			}
+			i, ok = limitComment(field, mode, end, c == '*')
+			if !ok {
+				return false
+			}
+			continue
+		}
+		infix := operand
+		lostClose = false
+		operand, expectsString, colon, clause = false, false, false, false
+		var prec uint16
+		switch b {
+		case '`', '~':
+			// A line-leading run can reset the lexer and its scopes.
+			return false
+		case '#':
+			// Like --, an explicit boundary only reduces pending operators.
+		case '@':
+			adjacent = sigil
+		case '(', '[', '{', '$':
+			if b == '$' {
+				if c != '(' && c != '{' {
+					adjacent = sigil
+					i = next
+					continue
+				}
+				b, next, c = c, end, 0
+			}
+			close := b + 2
+			if b == '(' {
+				close = ')'
+			} else if b == '{' && c == '{' {
+				// The lexer uses a single frame for a doubled delimiter.
+				close, next = '{', end
+			}
+			if depth >= len(scopes)-1 {
+				return false
+			}
+			scopes[depth] = scope{chain, close}
+			depth++
+			chain = limitChain{frozen: chain.slots() + 1, mayTag: chain.mayTag}
+			expectsString = true
+		case ')', ']', '}':
+			if depth == 0 {
+				return false
+			}
+			depth--
+			s := scopes[depth]
+			if s.close == '{' && b == '}' && c == '}' {
+				next = end
+			} else if b != s.close {
+				return false
+			}
+			if depth < cut {
+				// A statement boundary may have discarded this opener.
+				// Never refund its slots or assume a resulting value.
+				cut, lostClose = depth, true
+				chain.shift(0, false)
+			} else {
+				chain = s.parent
+				operand = true
+			}
+		case ',':
+			if depth == 0 {
+				chain = limitChain{frozen: 1, mayTag: chain.mayTag}
+			} else if depth > cut {
+				parent := scopes[depth-1].parent
+				chain = limitChain{frozen: parent.slots() + 1, mayTag: parent.mayTag}
+			}
+			expectsString = true
+		case ';':
+			// The reducer keeps at most one node, even inside a group.
+			chain = limitChain{frozen: 1, mayTag: chain.mayTag}
+			cut = depth
+		case '!':
+			if c == '=' {
+				prec, next, expectsString = ovPrec40, end, true
+			} else {
+				chain.shift(0, false)
+			}
+		case '.':
+			prec = ovPrec70
+		case '+', '-':
+			switch {
+			case b == '-' && c == '-':
+				next = end
+			case b == '-' && c == '>':
+				prec, next = ovPrec70, end
+			case c == '=':
+				prec, next, expectsString = ovPrec15, end, true
+			default:
+				prec, expectsString = ovPrec50, b == '+'
+			}
+		case '<':
+			switch c {
+			case '=':
+				prec, next = ovPrec40, end
+			case '<':
+				prec, next = ovPrec45, end
+			default:
+				adjacent = angle
+				if c == '/' {
+					next, adjacent = end, closeAngle
+				} else if c == '>' {
+					next, expectsString = end, true
+				}
+				// It may become a tag barrier instead of a comparison.
+				// Keep that slot even if a later angle closes the tag.
+				chain.shift(0, false)
+				chain.mayTag = true
+			}
+		case '/', '*', '%', '>':
+			switch {
+			case b == '>' && c == '=':
+				prec, next = ovPrec40, end
+			case b == '>' && c == '>':
+				prec, next = ovPrec45, end
+			case b == '>' && c == '&':
+				prec, next = ovPrec10, end
+			case b == '>' || b == '/' && c == '>':
+				// A close reaching through a group can remove its opener.
+				if depth > 0 && scopes[depth-1].parent.mayTag {
+					return false
+				}
+				if b == '/' {
+					next = end
+				} else if prev != closeName {
+					prec = ovPrec40
+				}
+				// In </name> the tag closes, or a non-tag lhs blocked
+				// promotion and > reduces < before shifting. After an
+				// operator word, > replaces the pending operator instead.
+				// With markup disabled </ has no operator of its own.
+			default:
+				prec = ovPrec60
+			}
+		case '=':
+			prec, expectsString = ovPrec40, true
+			if c == '>' {
+				prec, next, expectsString = ovPrec70, end, false
+			} else if c == '=' {
+				next = end
+			}
+		case '^':
+			prec = ovPrec22
+		case '&':
+			prec = ovPrec5
+			if c == '&' {
+				prec, next = ovPrec25, end
+			}
+		case '|':
+			prec = ovPrec10
+			if c == '|' {
+				prec, next = ovPrec20, end
+			}
+		case ':':
+			prec, expectsString, colon = ovPrec15, true, true
+			if c == ':' {
+				prec, next, expectsString, colon = ovPrec70, end, false, false
+			} else if c == '=' {
+				next, colon = end, false
+			}
+		}
+		if prec != 0 {
+			chain.shift(prec, infix)
+		}
+		if chain.slots() > maxSlots {
+			return false
+		}
+		i = next
 	}
-	return true
+	return depth == 0
 }

@@ -102,6 +102,52 @@ func TestCookieContainsEveryCut(t *testing.T) {
 	}
 }
 
+func TestCookieContainsBlockPrefixes(t *testing.T) {
+	const hit = 1 << 58
+	s := cookieTestSchema(t)
+	s.Fragment, s.ExtraForms = Schema{}, nil
+	s.Fields.MaxValueBytes, s.Fields.MaxFormBytes = 80, 80
+	base, err := CompileCookieSchema(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base, err = base.WithObjectForms(s.Fields.Forms)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		terms []string
+		value string
+		want  bool
+	}{
+		{[]string{"x", "Abc"}, "000X0000", true},
+		{[]string{"Abc"}, "0000000aBC000000", true},
+		{[]string{"Abc"}, "000000ABc0000000", true},
+		{[]string{"Abc"}, "000aBC00", true},
+		{[]string{"Abc"}, "000000a0BC000000", false},
+		{[]string{"Abc", "x7"}, "000000X7", true},
+	} {
+		g, err := base.WithValueContains(hit, tc.terms...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, prefix := range []string{"k=", "k=%7B%22"} {
+			raw := []byte(prefix + tc.value)
+			cur := g.Read(raw)
+			var e CookieEvent
+			if !cur.Next(&e, nil, false) || !e.Value.FormsKnown || (e.Value.Forms&hit != 0) != tc.want {
+				t.Fatalf("%q terms %v: %+v", raw, tc.terms, e)
+			}
+			for cut := 0; cut <= len(raw); cut++ {
+				got := cookieParts(t, g, raw, [][]byte{raw[:cut], raw[cut:]})
+				if len(got) != 1 || got[0] != e {
+					t.Fatalf("%q cut %d: %+v want %+v", raw, cut, got, e)
+				}
+			}
+		}
+	}
+}
+
 func TestCookieContainsComposition(t *testing.T) {
 	g, e := compactCookieGrammar(t, true).WithValueContains(32, "K", "kk", "Foo", "z", "barbaz", "abcdefg", "I")
 	if e != nil {

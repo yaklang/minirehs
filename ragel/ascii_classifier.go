@@ -13,7 +13,8 @@ type ASCIIClassifier struct {
 	// State zero absorbs all input. High bytes always transition to zero.
 	next   [][256]uint16
 	output []uint64
-	blocks *classifierBlocks
+	blocks      *classifierBlocks
+	maxLenLimit int // 0 = unbounded/cyclic; >0 = rejects len(input) >= maxLenLimit
 }
 
 // CompileASCIIClassifier builds one DFA for 1 to 64 whole-field expressions.
@@ -81,22 +82,63 @@ func (m *ASCIIClassifier) Classify(data []byte) uint64 {
 	if m == nil || len(m.next) < 2 {
 		return 0
 	}
-	// Keep short fields on the byte path. For longer fields, consume
-	// one to four bytes first to reject impossible prefixes cheaply
-	// and leave complete blocks, without padding or replay.
-	start := len(data)
-	if start >= 16 && m.blocks != nil {
-		start = 1 + (start-1)%4
+	if m.maxLenLimit > 0 && len(data) >= m.maxLenLimit {
+		return 0
 	}
-	state := uint16(1)
-	for _, c := range data[:start] {
+	// Index the initial row directly. Most dead prefixes stop within two
+	// bytes, before choosing the byte loop or the block plan.
+	n := len(data)
+	if n == 0 {
+		return m.output[1]
+	}
+	state := m.next[1][data[0]]
+	if state == 0 {
+		return 0
+	}
+	if n == 1 {
+		return m.output[state]
+	}
+	state = m.next[state][data[1]]
+	if state == 0 {
+		return 0
+	}
+	end := n
+	if n >= 16 && m.blocks != nil {
+		end = 2 + ((n - 2) & 3)
+	}
+	for _, c := range data[2:end] {
 		state = m.next[state][c]
 		if state == 0 {
 			return 0
 		}
 	}
-	if start < len(data) {
-		state = m.blocks.advance(state, data[start:])
+	if end < n {
+		state = m.blocks.advance(state, data[end:])
+	}
+	return m.output[state]
+}
+
+// ClassifyString scans a complete immutable string without converting to []byte.
+func (m *ASCIIClassifier) ClassifyString(text string) uint64 {
+	if m == nil || len(m.next) < 2 {
+		return 0
+	}
+	n := len(text)
+	if m.maxLenLimit > 0 && n >= m.maxLenLimit {
+		return 0
+	}
+	if n == 0 {
+		return m.output[1]
+	}
+	state := m.next[1][text[0]]
+	if state == 0 {
+		return 0
+	}
+	for i := 1; i < n; i++ {
+		state = m.next[state][text[i]]
+		if state == 0 {
+			return 0
+		}
 	}
 	return m.output[state]
 }

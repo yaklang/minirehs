@@ -1,10 +1,18 @@
 package ragel
 
-import "encoding/binary"
+import (
+	"encoding/binary"
+	"math/bits"
+)
 
 // Merge columns only if both machines agree in every state. This includes
 // NULs and high bytes. Framing and the exact mask still see the source byte.
 func cookieColumns(a, b [][256]uint16) (classes [256]byte, reps []byte) {
+	reps = cookieColumnIDs(a, b, classes[:])
+	return
+}
+
+func cookieColumnIDs(a, b [][256]uint16, classes []byte) (reps []byte) {
 	key := make([]byte, 2*(len(a)+len(b)))
 	ids := make(map[string]byte)
 	for c := range classes {
@@ -25,10 +33,27 @@ func cookieColumns(a, b [][256]uint16) (classes [256]byte, reps []byte) {
 	return
 }
 
+// Use the caller's alphabet, including control characters and aliases.
+func compactCookieDFA(q *ASCIIClassifier, class []byte) (uint8, []uint16) {
+	reps := cookieColumnIDs(q.next, nil, class)
+	shift := uint8(bits.Len(uint(len(reps) - 1)))
+	next := make([]uint16, len(q.next)<<shift)
+	for i := range q.next {
+		for j, c := range reps {
+			next[i<<shift|j] = q.next[i][c]
+		}
+	}
+	return shift, next
+}
+
 // Refine by all observable outputs and all successor classes. Only a
 // stable partition may merge rows. Class IDs follow first occurrence, so
 // the invalid sink, complete states and pending escapes stay disjoint.
 func cookieQuotient[T comparable](matrix [][256]uint16, alphabet []byte, labels []T) (trans, ids []uint16, outputs []T) {
+	return cookieQuotientRows(matrix, alphabet, labels, len(alphabet))
+}
+
+func cookieQuotientRows[T comparable](matrix [][256]uint16, alphabet []byte, labels []T, stride int) (trans, ids []uint16, outputs []T) {
 	ids = make([]uint16, len(matrix))
 	groups := make(map[T]uint16)
 	for i, label := range labels {
@@ -73,15 +98,15 @@ func cookieQuotient[T comparable](matrix [][256]uint16, alphabet []byte, labels 
 		}
 		count = len(parts)
 	}
-	trans = make([]uint16, 0, count*len(alphabet))
+	trans = make([]uint16, count*stride)
 	outputs = make([]T, 0, count)
 	for i, id := range ids {
 		if int(id) != len(outputs) {
 			continue
 		}
 		outputs = append(outputs, labels[i])
-		for _, c := range alphabet {
-			trans = append(trans, ids[matrix[i][c]])
+		for j, c := range alphabet {
+			trans[int(id)*stride+j] = ids[matrix[i][c]]
 		}
 	}
 	return
@@ -90,14 +115,16 @@ func cookieQuotient[T comparable](matrix [][256]uint16, alphabet []byte, labels 
 func (d *cookieObjectPlan) pack(raw [][256]uint16, extra *cookiePercentDFA) {
 	var reps []byte
 	d.class, reps = cookieColumns(raw, extra.next)
-	d.width = len(reps)
+	d.shift = uint8(bits.Len(uint(len(reps) - 1)))
 	var a, b []uint16
-	d.next, a, d.rows = cookieQuotient(raw, reps, d.rows)
+	d.next, a, d.rows = cookieQuotientRows(raw, reps, d.rows, 1<<d.shift)
 	labels := make([]cookieObjectRow, len(extra.next))
 	for i := 1; i < len(extra.output); i++ {
 		labels[i] = cookieObjectRow{extra.output[i], true}
 	}
-	d.lex, b, d.outputs = cookieQuotient(extra.next, reps, labels)
+	d.lex, b, d.outputs = cookieQuotientRows(extra.next, reps, labels, 1<<d.shift)
+	d.blocks = compileCookieBlocks(d.next, d.class[:], d.shift, true)
+	d.lexBlocks = compileCookieBlocks(d.lex, d.class[:], d.shift, true)
 	for i := range d.initial {
 		d.initial[i], d.begin[i] = a[d.initial[i]], b[d.begin[i]]
 	}

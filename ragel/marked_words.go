@@ -120,7 +120,7 @@ type MarkedReader struct {
 }
 
 func (r *MarkedReader) Reset(p *MarkedWordsPlan) error {
-	if p == nil {
+	if p == nil || p.spec.Words == nil || len(p.spec.Words.next) < 2 {
 		return errGrammarLifecycle
 	}
 	*r = MarkedReader{plan: p, state: 1, alternate: 1}
@@ -361,4 +361,105 @@ func (r *MarkedReader) Feed(chunk []byte, final bool) (*MarkedWords, error) {
 		}
 	}
 	return &r.v, nil
+}
+
+// MarkedTrackResult holds the bounded tokenized output of MarkedWordsPlan on a
+// track or byte slice, plus an optional bounded pipe-split pair around FirstMark.
+type MarkedTrackResult struct {
+	Words      MarkedWords
+	PipeLeft   [64]byte
+	PipeRight  [64]byte
+	PipeLeftN  uint8
+	PipeRightN uint8
+	HasPipe    bool
+}
+
+// ParseBytes tokenizes a bounded input buffer using MarkedWordsPlan.
+func (p *MarkedWordsPlan) ParseBytes(b []byte, maxBytes int) (MarkedTrackResult, bool) {
+	var out MarkedTrackResult
+	if p == nil {
+		return out, false
+	}
+	if maxBytes <= 0 || maxBytes > 512 {
+		maxBytes = 512
+	}
+	b = sqlTrimScalar(b)
+	if len(b) < 4 || len(b) > maxBytes {
+		return out, false
+	}
+	var rx MarkedReader
+	if rx.Reset(p) != nil {
+		return out, false
+	}
+	v, err := rx.Feed(b, true)
+	if err != nil {
+		return out, false
+	}
+	out.Words = *v
+	if i := v.FirstMark; i >= 2 && i+3 < len(b) && b[i+1] == '|' {
+		left := sqlTrimScalar(b[:i])
+		right := sqlTrimScalar(b[i+2:])
+		if len(left) > 0 && len(left) <= len(out.PipeLeft) && len(right) > 0 && len(right) <= len(out.PipeRight) {
+			out.PipeLeftN = uint8(copy(out.PipeLeft[:], left))
+			out.PipeRightN = uint8(copy(out.PipeRight[:], right))
+			out.HasPipe = true
+		}
+	}
+	return out, true
+}
+
+// ParseTrack tokenizes ctx's active track (or single-layer percent decode on TrackDecoded)
+// without exposing raw track bytes to the caller.
+func (p *MarkedWordsPlan) ParseTrack(ctx *ActionCtx, uriPlan, formPlan *PercentPlan, maxBytes int) (MarkedTrackResult, bool) {
+	var out MarkedTrackResult
+	if p == nil || ctx == nil {
+		return out, false
+	}
+	if maxBytes <= 0 || maxBytes > 512 {
+		maxBytes = 512
+	}
+	b := ctx.trackBuf
+	st := ctx.Stats()
+	mask := st.RawByteMask
+	var buf [3 * 512]byte
+	if ctx.Track() == TrackDecoded {
+		if st.URLEncBytes == 0 {
+			if st.HexUniEsc == 0 || st.NestedLayers > 1 {
+				return out, false
+			}
+			mask = st.NormByteMask
+		} else {
+			if len(ctx.raw) == 0 || len(ctx.raw) > len(buf) || st.NestedLayers > 1 {
+				return out, false
+			}
+			plan := uriPlan
+			if st.QueryPlusDecoded && formPlan != nil {
+				plan = formPlan
+			}
+			if plan == nil {
+				return out, false
+			}
+			view := plan.Project(buf[:0], ctx.raw, ctx.sc)
+			decoded, seen, ok, _ := view.Read(plan)
+			mask = seen
+			if !ok || len(decoded) > maxBytes {
+				return out, false
+			}
+			b = decoded
+		}
+	}
+	if p.spec.Words == nil || len(p.spec.Words.next) < 2 {
+		return out, false
+	}
+	hasMark := false
+	if p.spec.Mark != 0 && mask[p.spec.Mark>>6]&(1<<(p.spec.Mark&63)) != 0 {
+		hasMark = true
+	}
+	if p.spec.Alternate != 0 && mask[p.spec.Alternate>>6]&(1<<(p.spec.Alternate&63)) != 0 {
+		hasMark = true
+	}
+	if (p.spec.Mark != 0 || p.spec.Alternate != 0) && !hasMark {
+		return out, false
+	}
+	return p.ParseBytes(b, maxBytes)
 }

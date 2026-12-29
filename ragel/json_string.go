@@ -15,24 +15,19 @@ const jsonTextStop uint32 = 1 << 24
 func (p *JSONStringPlan) rawPrefix(raw []byte) (int, uint32) {
 	var tags uint32
 	i := 0
-	for len(raw)-i >= 4 {
-		x := raw[i : i+4]
-		a, b, c, d := p.raw[x[0]], p.raw[x[1]], p.raw[x[2]], p.raw[x[3]]
-		set := a | b | c | d
-		if set&jsonTextStop != 0 {
-			if a&jsonTextStop != 0 {
-				return i, tags
+	for len(raw)-i >= 8 {
+		word := binary.LittleEndian.Uint64(raw[i:])
+		if mask := jsonASCIIStops(word); mask != 0 {
+			count := bits.TrailingZeros64(mask) >> 3
+			for j := 0; j < count; j++ {
+				tags |= p.raw[byte(word)]
+				word >>= 8
 			}
-			if b&jsonTextStop != 0 {
-				return i + 1, tags | a
-			}
-			if c&jsonTextStop != 0 {
-				return i + 2, tags | a | b
-			}
-			return i + 3, tags | a | b | c
+			return i + count, tags
 		}
-		tags |= set
-		i += 4
+		tags |= p.raw[byte(word)] | p.raw[byte(word>>8)] | p.raw[byte(word>>16)] | p.raw[byte(word>>24)] |
+			p.raw[byte(word>>32)] | p.raw[byte(word>>40)] | p.raw[byte(word>>48)] | p.raw[byte(word>>56)]
+		i += 8
 	}
 	for ; i < len(raw); i++ {
 		op := p.raw[raw[i]]
@@ -292,23 +287,43 @@ func (p *JSONStringPlan) namePrefix(b []byte, x *asciiNamePrefix, hash bool) int
 	shape, firstShape, tags := x.shape, x.firstShape, x.tags
 	path, fold := x.path, x.folded
 	i := 0
-	for ; i < len(b); i++ {
-		c := b[i]
-		op := p.raw[c]
-		if op&jsonTextStop != 0 {
-			break
+	rawTab, keyTab := &p.raw, &n.key
+	anchored, hit, startsMask := n.anchored, n.hit, n.starts
+	if !hash {
+		for ; i < len(b); i++ {
+			c := b[i]
+			op := rawTab[c]
+			if op&jsonTextStop != 0 {
+				break
+			}
+			tags |= op
+			sym := &keyTab[c]
+			shape += sym.shape
+			state = (state<<1&^anchored | starts) & sym.positions
+			starts = startsMask
+			if match := state & hit; match != 0 && first == 0 {
+				first, firstShape = match, shape
+			}
+			history = history<<8 | uint64(c)
+			path = (path ^ uint64(c)) * jsonFNVPrime
 		}
-		tags |= op
-		sym := &n.key[c]
-		shape += sym.shape
-		state = (state<<1&^n.anchored | starts) & sym.positions
-		starts = n.starts
-		if hit := state & n.hit; hit != 0 && first == 0 {
-			first, firstShape = hit, shape
-		}
-		history = history<<8 | uint64(c)
-		path = (path ^ uint64(c)) * jsonFNVPrime
-		if hash {
+	} else {
+		for ; i < len(b); i++ {
+			c := b[i]
+			op := rawTab[c]
+			if op&jsonTextStop != 0 {
+				break
+			}
+			tags |= op
+			sym := &keyTab[c]
+			shape += sym.shape
+			state = (state<<1&^anchored | starts) & sym.positions
+			starts = startsMask
+			if match := state & hit; match != 0 && first == 0 {
+				first, firstShape = match, shape
+			}
+			history = history<<8 | uint64(c)
+			path = (path ^ uint64(c)) * jsonFNVPrime
 			fold = (fold ^ uint64(asciiLowerLUT[c])) * jsonFNVPrime
 		}
 	}
@@ -494,6 +509,87 @@ func (r *JSONStringReader) consumeField(b []byte, final bool, field *GrammarStre
 	return i + r.decodeField(b[i:], final, field, path)
 }
 
+func (r *JSONStringReader) observeRaw(c byte, pos int) {
+	if c < 32 && r.wantMarks && r.decoder.n != 1 {
+		r.marks.RawC0 |= uint32(1) << c
+	}
+	if r.decoder.n == 1 && r.facts.Bytes < len(r.dest) {
+		r.key.changed = true
+	}
+	if c == '\\' && r.decoder.n != 1 {
+		r.facts.Escaped = true
+		r.quotePrefix = r.plan.width > 0 && pos-r.facts.Start >= r.plan.width && r.history&r.plan.mask == r.plan.before
+	}
+	if r.plan.width != 0 {
+		r.history = r.history<<8 | uint64(c)
+	}
+	if r.decoder.n == 0 {
+		r.facts.Tags |= uint16(r.plan.raw[c])
+		if c >= 128 {
+			r.facts.RawNonASCII = true
+			if c >= 0xc4 {
+				r.facts.Wide = true
+			}
+		}
+	}
+}
+
+// A contiguous suffix has no component stream, vocabulary or path.
+// Runs between escapes can use the same bounded copy and UTF-8 state
+// as a resumed value. Named strings still observe every decoded byte.
+func (r *JSONStringReader) decodeSuffix(b []byte) {
+	t := jsonSink{text: &r.jsonStringState}
+	base := r.facts.End
+	i := 0
+	for i < len(b) {
+		c := b[i]
+		if c == '"' && r.decoder.n != 1 {
+			r.facts.Closed = true
+			break
+		}
+		if r.plan.names == nil && r.decoder.n == 0 && r.decoder.high == 0 && c >= ' ' && c != '\\' {
+			i += r.valueRun(b[i:], r.dest)
+			continue
+		}
+		if c == '\\' && i+1 < len(b) && r.decoder.n == 0 && r.decoder.high == 0 && r.decoder.remaining == 0 &&
+			r.plan.names == nil && r.spelling == nil {
+			code := b[i+1]
+			if value := jsonSimpleEscapes[code]; value != 0 {
+				// Only the introducer contributes raw tags. Both source
+				// bytes participate in the next quote's lookbehind.
+				f, p := &r.facts, r.plan
+				f.Escaped = true
+				f.Tags |= uint16(p.raw['\\'])
+				if p.width != 0 {
+					r.quotePrefix = base+i-f.Start >= p.width && r.history&p.mask == p.before
+					r.history = r.history<<16 | uint64('\\')<<8 | uint64(code)
+				}
+				r.simple(code)
+				if r.dest != nil {
+					if f.Bytes < len(r.dest) {
+						r.dest[f.Bytes] = value
+					} else {
+						f.Status |= Overflow
+					}
+				}
+				f.Bytes++
+				i += 2
+				continue
+			}
+		}
+		r.observeRaw(c, base+i)
+		r.decoder.step(t, c, base+i)
+		i++
+	}
+	r.facts.End = base + i
+	r.decoder.close(t, r.facts.End)
+	if !r.facts.Closed {
+		r.facts.Status |= Invalid
+	}
+	r.commit()
+	r.finishSpelling(r.spelling)
+}
+
 // The same decoder supplies text facts and any active grammar lane.
 func (r *JSONStringReader) decodeField(b []byte, final bool, field *GrammarStream, path *uint64) int {
 	i, base := 0, r.facts.End
@@ -534,28 +630,7 @@ func (r *JSONStringReader) decodeField(b []byte, final bool, field *GrammarStrea
 		if r.word.q != 0 {
 			r.word.feed(r.plan.words, c)
 		}
-		if c < 32 && r.wantMarks && r.decoder.n != 1 {
-			r.marks.RawC0 |= uint32(1) << c
-		}
-		if r.decoder.n == 1 && r.facts.Bytes < len(r.dest) {
-			r.key.changed = true
-		}
-		if c == '\\' && r.decoder.n != 1 {
-			r.facts.Escaped = true
-			r.quotePrefix = r.plan.width > 0 && base+i-r.facts.Start >= r.plan.width && r.history&r.plan.mask == r.plan.before
-		}
-		if r.plan.width != 0 {
-			r.history = r.history<<8 | uint64(c)
-		}
-		if r.decoder.n == 0 {
-			r.facts.Tags |= uint16(r.plan.raw[c])
-			if c >= 128 {
-				r.facts.RawNonASCII = true
-				if c >= 0xc4 {
-					r.facts.Wide = true
-				}
-			}
-		}
+		r.observeRaw(c, base+i)
 		if path != nil {
 			*path = (*path ^ uint64(c)) * jsonFNVPrime
 		}
@@ -621,6 +696,89 @@ func (p *JSONStringPlan) ReadInto(b, dst []byte, out *JSONString, spelling *JSON
 func (p *JSONStringPlan) BoundariesInto(b, dst []byte, out *JSONString) {
 	p.read(b, dst, true, nil, out, false)
 	out.Tags = 0
+}
+
+// readKey commits the common ASCII case directly. A suffix inherits
+// the raw path, folded hash, dictionary positions and quote history.
+func (p *JSONStringPlan) readKey(b, dst []byte, v *JSONSpelling, path *uint64, s *JSONStringReader) {
+	x := asciiNamePrefix{folded: s.key.hash}
+	if path != nil {
+		x.path = *path
+	}
+	i := 0
+	if n := p.names; n != nil {
+		x.starts = n.starts | n.anchored
+		prefix := b
+		if v != nil && len(b) > len(v.data) {
+			prefix = b[:len(v.data)]
+		}
+		i = p.namePrefix(prefix, &x, s.key.hashing)
+		if v != nil {
+			// Only units that fit the spelling budget contribute tags.
+			v.Tags = byte(x.tags >> 16)
+			if i == len(v.data) && i < len(b) {
+				i += p.namePrefix(b[i:], &x, s.key.hashing)
+			}
+		}
+	} else {
+		// The default plan has no action table. It can still request
+		// a route or a folded key hash.
+		for ; i < len(b); i++ {
+			c := b[i]
+			if c-' ' >= 128-' ' || c == '"' || c == '\\' {
+				break
+			}
+			x.tags |= p.raw[c]
+			x.path = (x.path ^ uint64(c)) * jsonFNVPrime
+			x.history = x.history<<8 | uint64(c)
+			if s.key.hashing {
+				x.folded = (x.folded ^ uint64(asciiLowerLUT[c])) * jsonFNVPrime
+			}
+		}
+	}
+	if path != nil {
+		*path = x.path
+	}
+	s.key.hash = x.folded
+	s.marks = JSONTextMarks{}
+	f := &s.facts
+	*f = JSONString{End: i, Bytes: i, Tags: uint16(x.tags), Closed: i < len(b) && b[i] == '"'}
+	f.Name.Shape, f.Name.first, f.Name.FirstShape = x.shape, x.first, x.firstShape
+	if v != nil {
+		if i > len(v.data) {
+			// Keep the same overflow signal as the streaming projection.
+			v.skip, v.Overflow = true, true
+		} else if !f.Closed || !p.mapping.changedOnly {
+			v.n = uint8(copy(v.data[:], b[:i]))
+			v.Available = f.Closed
+		}
+	}
+	if !f.Closed {
+		p.readKeySuffix(b, dst, v, path, s, &x)
+		return
+	}
+	if n := p.names; n != nil {
+		f.Name.Contains = x.first != 0
+		f.Name.Exact = x.state&n.exact != 0
+		if x.first == 0 {
+			f.Name.FirstShape = x.shape
+		}
+	}
+}
+
+// Keep destinations local to this call. The incremental decoder owns
+// all transformed output, including clipped recovered keys.
+func (p *JSONStringPlan) readKeySuffix(b, dst []byte, v *JSONSpelling, path *uint64, s *JSONStringReader, x *asciiNamePrefix) {
+	var r JSONStringReader
+	r.plan, r.key, r.facts, r.wantMarks = p, s.key, s.facts, s.wantMarks
+	r.state, r.starts, r.alias, r.history = x.state, x.starts, x.state, x.history
+	r.spelling, r.dest = v, dst
+	i := r.facts.End
+	if dst != nil && copy(dst, b[:i]) < i {
+		r.facts.Status |= Overflow
+	}
+	r.decodeField(b[i:], true, nil, path)
+	s.facts, s.key, s.marks = r.facts, r.key, r.marks
 }
 
 func (p *JSONStringPlan) read(b []byte, dst []byte, boundaries bool, spelling *JSONSpelling, f *JSONString, marks bool) JSONTextMarks {
@@ -698,21 +856,24 @@ func (p *JSONStringPlan) readSuffix(b, dst []byte, spelling *JSONSpelling, f *JS
 			r.facts.Status |= Overflow
 		}
 	}
-	r.decodeField(b[i:], true, nil, nil)
+	r.decodeSuffix(b[i:])
 	*f = r.facts
 	return r.marks
+}
+
+func jsonASCIIStops(word uint64) uint64 {
+	const ones = 0x0101010101010101
+	return (word | (word - 0x20*ones) | ((word ^ ('"' * ones)) - ones) | ((word ^ ('\\' * ones)) - ones)) & (0x80 * ones)
 }
 
 // JSONASCIIEnd skips full ASCII words up to a quote, backslash, control
 // or high byte. An incomplete last word is left for the caller. The
 // first matching lane is exact even if borrows also mark later lanes.
 func JSONASCIIEnd(b []byte) int {
-	const ones = 0x0101010101010101
 	i := 0
 	for last := len(b) - 8; i <= last; {
 		word := binary.LittleEndian.Uint64(b[i : i+8])
-		stop := word | (word - 0x20*ones) | ((word ^ ('"' * ones)) - ones) | ((word ^ ('\\' * ones)) - ones)
-		if mask := stop & (0x80 * ones); mask != 0 {
+		if mask := jsonASCIIStops(word); mask != 0 {
 			return i + bits.TrailingZeros64(mask)/8
 		}
 		i += 8

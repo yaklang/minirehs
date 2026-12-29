@@ -1,6 +1,9 @@
 package ragel
 
-import "errors"
+import (
+	"bytes"
+	"errors"
+)
 
 // RegionLimits bounds the payloads submitted to a RegionScanner. Zero means
 // unlimited. An oversized region is skipped whole, leaving capacity for later
@@ -45,6 +48,16 @@ type regionArena struct {
 	ids      [maxArenaRegions]int
 	lanes    [maxArenaRegions]*Scratch
 	ordered  [maxArenaRegions]*Scratch
+
+	// A bucket holds a zero-based input index valid only in bucketGen.
+	buckets     [128]uint8
+	bucketEpoch [128]uint32
+	bucketGen   uint32
+	uData       [maxArenaRegions][]byte
+	uLanes      [maxArenaRegions]*Scratch
+	uModes      [maxArenaRegions]regionMode
+	canonLane   [maxArenaRegions]*Scratch
+	sourceSlot  [maxArenaRegions]uint8
 }
 
 type RegionScanner struct {
@@ -278,10 +291,14 @@ func (s *RegionScanner) push(index int, data []byte, mode regionMode) (bool, err
 		curPending = s.arena.pending
 	}
 	if d := s.outputs; d != nil && (d.listening() || d.commit != nil) {
-		b := d.next
-		b.fieldRole = role
-		d.slots[curPending] = b
-		d.next = outputBinding{}
+		if !d.next.active && !d.next.commitOnly {
+			d.slots[curPending] = outputBinding{fieldRole: role}
+		} else {
+			b := d.next
+			b.fieldRole = role
+			d.slots[curPending] = b
+			d.next = outputBinding{}
+		}
 	}
 	if (s.limits.MaxRegions > 0 && s.stats.Scanned+curPending >= s.limits.MaxRegions) ||
 		(s.limits.MaxBytes > 0 && len(data) > s.limits.MaxBytes-s.stats.Bytes) {
@@ -463,16 +480,10 @@ func arenaBucket128(d []byte) uint8 {
 	return (d[0]*29 ^ d[n/2]*17 ^ d[n-1]*13 ^ uint8(n)) & 127
 }
 
-func arenaBytesEqual(a, b []byte) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
+func (a *regionArena) clearShared(n, uCount int) {
+	clear(a.uData[:uCount])
+	clear(a.uLanes[:uCount])
+	clear(a.canonLane[:n])
 }
 
 func (s *RegionScanner) flushArena() error {
@@ -506,6 +517,7 @@ func (s *RegionScanner) flushArena() error {
 		}
 	}
 	lanes := a.lanes[:n]
+	longOrdered := false
 	if s.opts.EnableInlineDecode && n > 1 && (s.opts.MaxDecodeBytes <= 0 || s.opts.MaxDecodeBytes > regionDecodeMin) {
 		for i, data := range a.data[:n] {
 			if len(data) > regionDecodeMin {
@@ -523,6 +535,7 @@ func (s *RegionScanner) flushArena() error {
 				}
 				s.placeLongLanesArena(a, i, n)
 				lanes = a.ordered[:n]
+				longOrdered = true
 				break
 			}
 		}
@@ -557,15 +570,12 @@ func (s *RegionScanner) flushArena() error {
 			s.stats.Scanned++
 		}
 	} else {
-		var (
-			buckets    [128]uint8
-			uData      [maxArenaRegions][]byte
-			uLanes     [maxArenaRegions]*Scratch
-			uModes     [maxArenaRegions]regionMode
-			canonLane  [maxArenaRegions]*Scratch
-			sourceSlot [maxArenaRegions]uint8
-			uCount     int
-		)
+		uCount := 0
+		a.bucketGen++
+		if a.bucketGen == 0 {
+			clear(a.bucketEpoch[:])
+			a.bucketGen = 1
+		}
 		a.epoch++
 		baseSerial := a.epoch * (maxArenaRegions + 1)
 		for i := 0; i < n; i++ {
@@ -576,12 +586,12 @@ func (s *RegionScanner) flushArena() error {
 			var h uint8
 			if eligible {
 				h = arenaBucket128(d)
-				if prev := buckets[h]; prev != 0 {
-					j := int(prev - 1)
+				if a.bucketEpoch[h] == a.bucketGen {
+					j := a.buckets[h]
 					if a.modes[i] == a.modes[j] && a.roles[i] == a.roles[j] && a.policies[i] == a.policies[j] &&
-						arenaBytesEqual(d, a.data[j]) {
-						canonLane[i] = canonLane[j]
-						sourceSlot[i] = sourceSlot[j]
+						bytes.Equal(d, a.data[j]) {
+						a.canonLane[i] = a.canonLane[j]
+						a.sourceSlot[i] = a.sourceSlot[j]
 						continue
 					}
 				}
@@ -590,44 +600,48 @@ func (s *RegionScanner) flushArena() error {
 			sc.fieldRole = r
 			sc.roleSkipSubs = s.roleSkipFor(r)
 			sc.fastPolicy = a.policies[i]
-			canonLane[i] = sc
-			slot := uint8(uCount + 1)
+			a.canonLane[i] = sc
 			if eligible {
-				buckets[h] = uint8(i + 1)
-				sourceSlot[i] = slot
+				a.bucketEpoch[h] = a.bucketGen
+				a.buckets[h] = uint8(i)
+				a.sourceSlot[i] = uint8(uCount + 1)
+			} else {
+				a.sourceSlot[i] = 0
 			}
-			uData[uCount] = d
-			uLanes[uCount] = sc
-			uModes[uCount] = a.modes[i]
+			a.uData[uCount] = d
+			a.uLanes[uCount] = sc
+			a.uModes[uCount] = a.modes[i]
 			uCount++
 		}
-		if err := s.program.scanStreamArenaWS(uData[:uCount], s.ctx, s.opts, uLanes[:uCount], uModes[:uCount], s.ensureExecWS()); err != nil {
+		if err := s.program.scanStreamArenaWS(a.uData[:uCount], s.ctx, s.opts, a.uLanes[:uCount], a.uModes[:uCount], s.ensureExecWS()); err != nil {
+			a.clearShared(n, uCount)
 			s.abort()
 			return err
 		}
 		s.stats.Batches += (n + len(s.data) - 1) / len(s.data)
 		for i := 0; i < n; i++ {
-			sc := canonLane[i]
+			sc := a.canonLane[i]
 			if sc.Stats.FastScalarCertified {
 				s.stats.FastScalars++
 			}
 			var src RegionSource
-			if sourceSlot[i] != 0 {
-				src = RegionSource{slot: sourceSlot[i], serial: baseSerial + int(sourceSlot[i])}
+			if slot := a.sourceSlot[i]; slot != 0 {
+				src = RegionSource{slot: slot, serial: baseSerial + int(slot)}
 			}
 			s.deliverWithSource(i, a.ids[i], a.data[i], sc, src)
 			s.stats.Scanned++
 		}
 		for k := 0; k < uCount; k++ {
-			sc := uLanes[k]
+			sc := a.uLanes[k]
 			sc.actx.raw, sc.actx.trackBuf = nil, nil
 			sc.fieldRole, sc.roleSkipSubs, sc.fastPolicy = 0, 0, 0
 		}
+		a.clearShared(n, uCount)
 	}
-	clear(a.ordered[:n])
+	if longOrdered {
+		clear(a.ordered[:n])
+	}
 	clear(a.data[:n])
-	clear(a.roles[:n])
-	clear(a.policies[:n])
 	a.pending = 0
 	return nil
 }
@@ -637,7 +651,6 @@ func (s *RegionScanner) flushArena() error {
 // arena scratches a.lanes[8..23] stay compact unless more than eight inputs
 // need larger decode buffers.
 func (s *RegionScanner) placeLongLanesArena(a *regionArena, first, n int) {
-	clear(a.ordered[:n])
 	var topIdx [8]int
 	topN := 0
 	for i := first; i < n; i++ {
@@ -726,6 +739,9 @@ func (s *RegionScanner) abort() {
 	s.nextFastPolicy = 0
 	s.pending = 0
 	if s.arena != nil && s.arena.pending > 0 {
+		if s.arena.ordered[0] != nil {
+			clear(s.arena.ordered[:s.arena.pending])
+		}
 		clear(s.arena.data[:s.arena.pending])
 		clear(s.arena.roles[:s.arena.pending])
 		clear(s.arena.policies[:s.arena.pending])

@@ -2,7 +2,7 @@ package ragel
 
 // startString selects just one projection. A key's spelling is computed
 // while the quote is open, but its member role commits only at a colon.
-func (r *JSONContainerReader) startString(phase jsonPhase) {
+func (r *JSONContainerReader) startString(phase jsonPhase, direct bool) {
 	r.phase, r.plainUTF, r.pendingUTF = phase, 0, 0
 	spec := &r.p.spec
 	r.key = r.state.WantsKey() || phase == jsonBare
@@ -18,28 +18,44 @@ func (r *JSONContainerReader) startString(phase jsonPhase) {
 		r.memberHash = r.event.Path ^ jsonFNVOffset
 	}
 	r.beginField(role, r.pos)
-	r.copied = size != 0
+	r.copied, r.deferredCopy = size != 0, false
 	r.capacity = min(size, spec.Limits.DerivedBytes-r.summary.DerivedBytes)
-	r.str = JSONStringReader{}
-	r.str.plan, r.str.wantMarks = p, spec.TextMarks
-	if p.words != nil && phase == jsonStringBody {
-		r.str.word.q = 1
+	s := &r.str
+	s.plan, s.wantMarks, s.done = p, spec.TextMarks, false
+	s.word = textTransition{}
+	if p.mapping != nil {
+		r.spelling.start()
 	}
 	if r.key {
-		r.str.key.recover = spec.RecoverKeys
-		r.str.key.hashing = spec.FoldedKeySeed != 0
-		r.str.key.hash = spec.FoldedKeySeed
+		s.key = jsonKeyProjection{recover: spec.RecoverKeys, hashing: spec.FoldedKeySeed != 0, hash: spec.FoldedKeySeed}
 	}
-	r.str.facts.Start, r.str.facts.End = r.pos, r.pos
+	if direct && r.lex == nil && p.words == nil {
+		// The contiguous readers replace all facts and marks before
+		// any suspension or prefix handoff can expose partial state.
+		s.facts.Start = r.pos
+		return
+	}
+	// Destinations are installed only on the local copy in stringBytes.
+	// Reset the observers that can survive a suspension or literal token.
+	s.facts = JSONString{Start: r.pos, End: r.pos}
+	s.decoder = jsonDecoder{}
+	if !r.key {
+		s.key = jsonKeyProjection{}
+	}
+	s.marks = JSONTextMarks{}
+	s.history, s.quotePrefix = 0, false
+	s.changed, s.alias = false, 0
+	if p.words != nil && phase == jsonStringBody {
+		s.word.q = 1
+	}
 	if n := p.names; n != nil {
-		r.str.starts = n.starts | n.anchored
+		s.state, s.starts = 0, n.starts|n.anchored
 	}
-	r.spelling = JSONSpelling{}
 }
 
-func (r *JSONContainerReader) continueString(b []byte, final bool) bool {
+func (r *JSONContainerReader) continueString(b []byte, final bool, probe *jsonProbe) bool {
 	if r.phase != jsonDecide {
-		used := r.stringBytes(b, final)
+		used := r.stringBytes(b, final, probe)
 		r.pos += used
 		if !r.str.done {
 			return false
@@ -58,7 +74,7 @@ func (r *JSONContainerReader) continueString(b []byte, final bool) bool {
 			r.invalid()
 		}
 		r.event.Status |= f.Status
-		if r.spelling.Overflow {
+		if r.str.plan.mapping != nil && r.spelling.Overflow {
 			r.event.Status |= Overflow
 		}
 		r.event.End = r.pos
@@ -106,7 +122,7 @@ func (r *JSONContainerReader) commitString(key bool) bool {
 	return true
 }
 
-func (r *JSONContainerReader) stringBytes(b []byte, final bool) int {
+func (r *JSONContainerReader) stringBytes(b []byte, final bool, probe *jsonProbe) int {
 	s := &r.str
 	var dst []byte
 	if r.copied {
@@ -120,17 +136,27 @@ func (r *JSONContainerReader) stringBytes(b []byte, final bool) int {
 	if s.plan.mapping != nil {
 		v = &r.spelling
 	}
-	if r.phase == jsonStringBody && final && r.pos == s.facts.Start && r.lex == nil && s.word.q == 0 &&
-		!r.key {
+	if r.phase == jsonStringBody && final && r.pos == s.facts.Start && r.lex == nil && s.word.q == 0 {
 		// The fast contiguous reader carries its ASCII prefix state into
 		// the very same decoder. No search for the end precedes this call.
 		start := r.pos
-		s.marks = s.plan.read(b, dst, !r.key && r.p.spec.BoundariesOnly, v, &s.facts, s.wantMarks)
+		if r.key {
+			s.plan.readKey(b, dst, v, path, s)
+		} else {
+			s.marks = s.plan.read(b, dst, r.p.spec.BoundariesOnly, v, &s.facts, s.wantMarks)
+		}
 		n := s.facts.End
 		s.facts.Start, s.facts.End, s.done = start, start+n, true
 		if s.facts.Closed {
-			if dst != nil && !s.facts.Escaped && !s.facts.RawNonASCII && s.facts.Status&Invalid == 0 {
-				copy(dst, b[:n])
+			if r.copied && !s.facts.Escaped && !s.facts.RawNonASCII && s.facts.Status&Invalid == 0 {
+				if n > r.capacity {
+					s.facts.Status |= Overflow
+				}
+				if probe != nil && probe.deferCopy {
+					r.deferredCopy = true
+				} else {
+					copy(dst, b[:n])
+				}
 			}
 			n++
 		}

@@ -10,7 +10,7 @@ type KVPairRule struct {
 	ValClassB            uint64 // when non-zero, requires duplicate same-key entry with ValClassB (symmetric)
 	RequireAfterSemi     bool   // require ';' separator and non-first entry
 	RequireBracketOrSemi bool   // require bracket subscript (e.g. k[]) or ';' / ',' separator
-	RequireRatio10x      bool   // require duplicate numeric values differing by >= 10x
+	MinNumericRatio      uint32 // when non-zero, require duplicate numeric values differing by >= MinNumericRatio x
 	RequireDistinctVals  bool   // require duplicate values not equal (case-insensitive)
 	OutBit               uint8  // output bit 0..63
 }
@@ -98,7 +98,8 @@ func evalKVListBytes(raw []byte, spec *KVListSpec, d *regionDelivery) KVListFact
 	}
 	evalPairRules := func(role uint64, va, vb []byte, ca, cb uint64, bracketOrSep bool) {
 		for _, r := range spec.Rules {
-			if r.ValClassB == 0 && !r.RequireRatio10x && !r.RequireDistinctVals {
+			minRatio := uint64(r.MinNumericRatio)
+			if r.ValClassB == 0 && minRatio == 0 && !r.RequireDistinctVals {
 				continue
 			}
 			if r.RequireBracketOrSemi && !bracketOrSep {
@@ -107,10 +108,11 @@ func evalKVListBytes(raw []byte, spec *KVListSpec, d *regionDelivery) KVListFact
 			if r.KeyRole != 0 && role&r.KeyRole == 0 {
 				continue
 			}
-			if r.RequireRatio10x {
+			if minRatio > 0 {
 				fa, okA := parsePosDec100(va)
 				fb, okB := parsePosDec100(vb)
-				if okA && okB && fa > 0 && fb > 0 && (fa >= fb*10 || fb >= fa*10) {
+				mr := int64(minRatio)
+				if okA && okB && fa > 0 && fb > 0 && (fa/fb >= mr || fb/fa >= mr) {
 					out.RuleHits |= 1 << r.OutBit
 				}
 				continue
@@ -262,7 +264,7 @@ func evalKVListBytes(raw []byte, spec *KVListSpec, d *regionDelivery) KVListFact
 		}
 		// Single-entry rules
 		for _, r := range spec.Rules {
-			if r.ValClassB != 0 || r.RequireRatio10x || r.RequireDistinctVals {
+			if r.ValClassB != 0 || r.MinNumericRatio != 0 || r.RequireDistinctVals {
 				continue
 			}
 			if r.RequireAfterSemi && (!out.HasSemi || nSlots == 0) {
