@@ -15,6 +15,7 @@ type actionSelectionPlan struct {
 	ActionSelectionSpec
 	sample            *actionSamplePlan
 	originalAtMinimum bool
+	source            *FlowActionPlan
 }
 
 func compileActionSelection(s FlowActionSpec) (*actionSelectionPlan, error) {
@@ -85,11 +86,17 @@ type actionSelection struct {
 	boundary         *partitionCursor
 	minimum          *flowActionReader
 	minimumAvailable bool
+	minimumSource    bool
+	source           *flowActionReader
+	sourceActive     bool
 	report           ActionSpelling
 }
 
 func (v *actionSelection) reset(p *actionSelectionPlan) {
 	clear(v.pending)
+	if v.source != nil {
+		v.source.reset(nil)
+	}
 	if v.minimum != nil {
 		v.minimum.reset(nil)
 	}
@@ -99,7 +106,7 @@ func (v *actionSelection) reset(p *actionSelectionPlan) {
 	if v.fixed != nil {
 		v.fixed.reset(nil, 0)
 	}
-	*v = actionSelection{fixed: v.fixed, sampler: v.sampler, plan: p, pending: v.pending[:0], shadow: v.shadow, boundary: v.boundary, minimum: v.minimum, runs: RunCursor{gaps: v.runs.gaps[:0]}}
+	*v = actionSelection{source: v.source, fixed: v.fixed, sampler: v.sampler, plan: p, pending: v.pending[:0], shadow: v.shadow, boundary: v.boundary, minimum: v.minimum, runs: RunCursor{gaps: v.runs.gaps[:0]}}
 	if p != nil {
 		v.runs.plan = p.Runs
 		v.sampler.reset(p.sample)
@@ -149,6 +156,14 @@ func (v *actionSelection) submit(f *flowField, src *GrammarStream, b byte) {
 	}
 	c.last = b
 	c.at++
+	if p.source != nil {
+		if !v.sourceActive && (p.sample != nil && c.at > p.sample.limit || v.fixed != nil && v.fixed.width != 0) {
+			v.forkSource(&f.actions)
+		}
+		if v.sourceActive {
+			v.source.sourceByte(b)
+		}
+	}
 	length := c.at - c.start
 	omit := length > p.Runs.keep && !p.Runs.skip[b]
 	if f.actions.status != 0 {
@@ -201,6 +216,9 @@ func (v *actionSelection) submit(f *flowField, src *GrammarStream, b byte) {
 
 // The open run is absent from gaps. deleted already includes its tail.
 func (v *actionSelection) commit(f *flowField, deleted int, source *flowActionReader) {
+	if v.plan.source != nil && !v.sourceActive && source == nil {
+		v.forkSource(&f.actions)
+	}
 	v.reduced, v.holding = true, false
 	base := len(f.actions.raw)
 	if v.sampler.plan != nil {
@@ -330,9 +348,10 @@ func (v *actionSelection) resolve(f *flowField, s SurfaceFacts) (int, SurfaceFac
 				a.status |= alternate.parts.facts.Status
 				return width, s
 			}
-			if alternate.parts.facts.Count() == 1 {
+			v.minimumAvailable = alternate.parts.facts.Count() == 1
+			v.minimumSource = v.plan.source != nil
+			if v.minimumAvailable || v.minimumSource {
 				alternate.close(false, width)
-				v.minimumAvailable = true
 			}
 		}
 	}

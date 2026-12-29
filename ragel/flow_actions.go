@@ -308,13 +308,13 @@ func (a *flowActionReader) close(gap bool, n int) {
 		a.status = Invalid
 		return
 	}
-	p, sc, lv := a.plan, a.lane, &a.state
+	sc := a.lane
 	if n == 0 {
 		a.status = Partial
 		return
 	}
 	a.advance(n)
-	p = a.plan
+	p := a.plan
 	for j, x := range sc.Stats.HeadRoles {
 		sc.Stats.TailRoles[j] -= x
 	}
@@ -326,8 +326,15 @@ func (a *flowActionReader) close(gap bool, n int) {
 		sc.Stats.MinWinEntropy = 8
 		for end := 23; end < n; end += stride {
 			sc.Stats.observeWindowEntropy(a.windows[end])
+			if sc.content.enabled != 0 {
+				sc.content.window(a.windows[end])
+			}
 		}
 	}
+	a.seal()
+}
+func (a *flowActionReader) seal() {
+	p, sc, lv := a.plan, a.lane, &a.state
 	p.prog.sealRaw(a.raw, a.init, &p.options, sc, lv)
 	p.prog.finishDecodedAndB64Stage(a.raw, a.init, &p.options, sc, lv)
 	if p.languages != nil {

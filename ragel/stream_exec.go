@@ -65,7 +65,10 @@ func sameRunnerState(runners []glushkovRunner, next *glushkovRunner) bool {
 	return true
 }
 
-type trackFixed struct {
+// actionCells has the same ABI offsets as the corresponding leading
+// fields of ragel_c_track_fixed. The lexer and machine state live outside
+// this value and cannot be reached through a scalar subscription.
+type actionCells struct {
 	flags              [FlagWords]uint64
 	unfFlags           [FlagWords]uint64
 	pendingExactFlags  [PendingFlagWords]uint64
@@ -74,12 +77,16 @@ type trackFixed struct {
 	pendingSuffixUnf   [PendingFlagWords]uint64
 	slots              [MaxSlots]int32
 	regs               [MaxRegs]int32
-	catHits            [MaxCategories]uint16
-	bigram             [MaxCategories][MaxCategories]uint16
-	positions          chainPositions
-	lexer              syntaxLexer
-	fieldLex           fieldLexer
-	layout             layoutAccum
+}
+
+type trackFixed struct {
+	actionCells
+	catHits   [MaxCategories]uint16
+	bigram    [MaxCategories][MaxCategories]uint16
+	positions chainPositions
+	lexer     syntaxLexer
+	fieldLex  fieldLexer
+	layout    layoutAccum
 }
 
 type trackRuntime struct {

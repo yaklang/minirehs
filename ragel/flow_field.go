@@ -78,10 +78,10 @@ func (f *flowField) close(sink FlowSink, a *FlowStats) {
 		}
 		// A column with multiple committed intervals has no implicit
 		// whole-field action consumer. Diagnostic subscriptions are explicit.
-		wantWhole := false
+		wantWhole := f.actions.plan.options.ContentMinBytes != 0 && (f.selection == nil || !f.selection.sourceActive && !f.selection.minimumSource)
 		if f.actions.plan.intervals != nil && f.actions.parts.facts.Count() > 1 && f.actions.status == 0 && !f.id.Discontinuous && width == len(f.actions.raw) {
 			if s, ok := sink.(interface{ ObserveWholeActions() bool }); ok {
-				wantWhole = s.ObserveWholeActions()
+				wantWhole = wantWhole || s.ObserveWholeActions()
 			}
 			f.actions.partitioned = !wantWhole
 		}
@@ -91,7 +91,13 @@ func (f *flowField) close(sink FlowSink, a *FlowStats) {
 		}
 		a.ActionBytes += f.actions.cursor
 		a.ActionDropped += f.actions.dropped
-		if v := f.selection; v != nil && v.minimumAvailable {
+		if v := f.selection; v != nil && v.sourceActive {
+			v.source.sealSource(f.id.Discontinuous, facts.Raw.Bytes)
+			a.SourceStarts++
+			a.SourceBytes += v.source.cursor
+			a.ActionDropped += v.source.dropped
+		}
+		if v := f.selection; v != nil && (v.minimumAvailable || v.minimumSource) {
 			a.ActionStarts++
 			a.ActionBytes += v.minimum.cursor
 			a.ActionDropped += v.minimum.dropped
