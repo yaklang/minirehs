@@ -202,6 +202,7 @@ type GrammarStream struct {
 	observe   func(GrammarEvent)
 	tree      []GrammarEvent
 	listeners *flowField
+	sequence  *GramSequence
 	stats     GrammarStats
 
 	raw, derived   grammarLane
@@ -245,6 +246,9 @@ func (s *GrammarStream) Begin(role Role, rawStart int) error {
 		return errGrammarOffset
 	}
 	s.guard, s.check = nil, 1
+	if s.sequence != nil {
+		s.sequence.begin(role, rawStart)
+	}
 	s.active = true
 	s.truncated = false
 	s.joined = false
@@ -345,6 +349,9 @@ func (s *GrammarStream) Feed(chunk []byte) error {
 // should deliver a distinct spelling. Framed streams have validated
 // offsets. They charge raw bytes at commit or at chunk boundaries.
 func (s *GrammarStream) acceptRaw(b byte) bool {
+	if g := s.sequence; g != nil && g.active {
+		g.put(b)
+	}
 	if s.guard != nil && s.check != 0 {
 		s.check = s.guard.next[s.check][b]
 	}
@@ -578,6 +585,9 @@ func (s *GrammarStream) commitView() {
 	s.commit()
 	s.prior |= f.Facts & s.plan.exports
 	s.uncertain = (s.uncertain | (s.plan.exports &^ f.Known)) &^ s.prior
+	if g := s.sequence; g != nil && g.active {
+		g.close()
+	}
 	s.stats.Fields++
 	s.active = false
 	f.Status = s.Status()

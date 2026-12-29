@@ -150,6 +150,11 @@ func (r *GramStrideReader) emitWindow(width int) {
 		r.keys[r.written+1] = strideKey(x+p.salts[1], p.mask)
 		r.written += 2
 	}
+	r.advanceStart()
+}
+
+func (r *GramStrideReader) advanceStart() {
+	p := r.p
 	step := 1
 	if r.stride != 0 {
 		step = r.stride
