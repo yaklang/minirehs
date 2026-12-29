@@ -1215,6 +1215,31 @@ void ragel_scan_arena_flat(
     RAGEL_ARENA_DECL_ITEM(b4), RAGEL_ARENA_DECL_ITEM(b5), \
     RAGEL_ARENA_DECL_ITEM(b6), RAGEL_ARENA_DECL_ITEM(b7)
 
+void ragel_finish_one_arena_job_cgo(
+    const ragel_c_prog *prog,
+    const uint8_t *d0, ragel_c_cgo_scratch *cgo0, ragel_c_track_fixed *tf0,
+    ragel_c_scratch_fixed *sf0, uint8_t *nb0, ragel_c_track_fixed *dtf0
+);
+
+void ragel_scan_arena4_cgo(
+    const ragel_c_prog *prog,
+    const uint8_t *role_lut,
+    const uint64_t *veto_masks,
+    const uint32_t *prefix4_veto,
+    int32_t count,
+    RAGEL_ARENA_DECL_ITEM(0), RAGEL_ARENA_DECL_ITEM(1),
+    RAGEL_ARENA_DECL_ITEM(2), RAGEL_ARENA_DECL_ITEM(3)
+);
+
+void ragel_scan_arena8_cgo(
+    const ragel_c_prog *prog,
+    const uint8_t *role_lut,
+    const uint64_t *veto_masks,
+    const uint32_t *prefix4_veto,
+    int32_t count,
+    RAGEL_ARENA_DECL8(0,1,2,3,4,5,6,7)
+);
+
 void ragel_scan_arena16_cgo(
     const ragel_c_prog *prog,
     const uint8_t *role_lut,

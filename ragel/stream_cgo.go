@@ -10,6 +10,12 @@ package ragel
 #cgo nocallback ragel_scan_raw_fast
 #cgo noescape ragel_scan_raw_batch8_fast
 #cgo nocallback ragel_scan_raw_batch8_fast
+#cgo noescape ragel_scan_arena4_cgo
+#cgo nocallback ragel_scan_arena4_cgo
+#cgo noescape ragel_scan_arena8_cgo
+#cgo nocallback ragel_scan_arena8_cgo
+#cgo noescape ragel_finish_one_arena_job_cgo
+#cgo nocallback ragel_finish_one_arena_job_cgo
 #cgo noescape ragel_scan_arena16_cgo
 #cgo nocallback ragel_scan_arena16_cgo
 #cgo noescape ragel_scan_arena64_cgo
@@ -1448,20 +1454,23 @@ func marshalTrackAutomatonIn(st *C.ragel_c_scan_state, tr *trackRuntime) c99Auto
 }
 
 // Even a clean EOF exposes the final DFA states to observers and TrackDFAState.
-func unmarshalC99TrackResults(st *C.ragel_c_scan_state, tr *trackRuntime, pre c99AutoMasks) {
+func unmarshalC99TrackResults(st *C.ragel_c_scan_state, tr *trackRuntime, pre c99AutoMasks, skipStates bool) {
 	tr.ctx = ContextFlag(st.ctx)
 	tr.dirtyFlagWords = uint32(st.dirty_flag_words)
 	tr.dirtySlotMask[0] = uint64(st.dirty_slot_mask[0])
 	tr.dirtySlotMask[1] = uint64(st.dirty_slot_mask[1])
 	tr.dirtyRegMask[0] = uint64(st.dirty_reg_mask[0])
 	tr.dirtyRegMask[1] = uint64(st.dirty_reg_mask[1])
+	entered := uint64(st.new_dfa_mask)
+	tr.dfaEnteredMask |= entered
+	if skipStates {
+		return
+	}
 	for pm := pre.prod; pm != 0; {
 		pi := bits.TrailingZeros64(pm)
 		pm &= pm - 1
 		tr.prodStates[pi] = uint16(st.prod_states[pi])
 	}
-	entered := uint64(st.new_dfa_mask)
-	tr.dfaEnteredMask |= entered
 	for dm := pre.dfa | entered; dm != 0; {
 		id := bits.TrailingZeros64(dm)
 		dm &= dm - 1
@@ -1470,7 +1479,7 @@ func unmarshalC99TrackResults(st *C.ragel_c_scan_state, tr *trackRuntime, pre c9
 }
 
 func marshalTrackAutomatonOut(st *C.ragel_c_scan_state, tr *trackRuntime, pre c99AutoMasks, complete bool) {
-	unmarshalC99TrackResults(st, tr, pre)
+	unmarshalC99TrackResults(st, tr, pre, false)
 	tr.totalFenceToggles = uint16(st.total_fence_toggles)
 	tr.hasPendingTrim = st.has_pending_trim != 0
 	tr.dirtyCatMask = uint16(st.dirty_cat_mask)
@@ -1954,6 +1963,7 @@ func (p *Program) unmarshalC99RawOut(data []byte, sc *Scratch, startI int, opts 
 		}
 	}
 	if sc.cgo.raw.dec_fused != 0 {
+		sc.decTrackPristine = false
 		sc.cgo.raw.dec_fused = 0
 		sc.cgo.raw.can_fuse_dec = 0
 		newDecCur := int(sc.cgo.raw.dec_st.pos)
@@ -2074,6 +2084,7 @@ func (p *Program) finishArenaCleanC99(data []byte, opts *StreamOptions, sc *Scra
 		sc.Stats.HasFences = true
 	}
 	if mode == 2 {
+		sc.decTrackPristine = false
 		cgo.dec_fused, cgo.can_fuse_dec = 0, 0
 		// Native EOF already drained the decoder, including any eager sketch.
 		p.finishC99Decoder(sc, eagerSketch, &lv.decSketchCur, &lv.decSketchReady)
@@ -2118,7 +2129,7 @@ func (p *Program) finishArenaCleanC99(data []byte, opts *StreamOptions, sc *Scra
 // A native EOF can reuse the track if no Go observer survives both filters.
 func (p *Program) finishArenaTrackC99(sc *Scratch, tr *trackRuntime, st *C.ragel_c_scan_state, raw, trackBuf []byte) bool {
 	tr.c99EOFDone = true
-	unmarshalC99TrackResults(st, tr, c99AutoMasks{prod: tr.activeProdMask, dfa: tr.activeDFAMask})
+	unmarshalC99TrackResults(st, tr, c99AutoMasks{prod: tr.activeProdMask, dfa: tr.activeDFAMask}, sc.regionOutputsOnly && p.machines[0].onEOF == nil)
 	tr.activeProdMask = uint64(st.active_prod_mask)
 	tr.activeDFAMask = uint64(st.active_dfa_mask)
 	if p.machines[0].onEOF != nil {
@@ -2173,14 +2184,25 @@ func (p *Program) prepareFusedDecC99(sc *Scratch, initCtx ContextFlag, opts *Str
 	if tr.grammar != nil && tr.grammar.opts.Languages != 0 {
 		return
 	}
+	if sc.decTrackPristine && sc.decTrackClean && sc.decTrackProg == p &&
+		tr.ctx == initCtx && cgo.dec_ctx == C.uint16_t(initCtx) &&
+		sc.decTrackPosOn == opts.CollectChainPositions &&
+		!tr.octetsCommitted && len(tr.bounds) == 0 &&
+		tr.layout.limit == 0 && tr.curMachine == MachineMain &&
+		(tr.activeDFAMask&^p.cPureDFAMask) == 0 {
+		cgo.can_fuse_dec = 1
+		return
+	}
 	if !sc.decTrackClean || sc.decTrackProg != p || tr.octetsCommitted || len(tr.bounds) != 0 {
 		tr.trackKind = TrackDecoded
 		tr.resetCore(p.numChains, p.totalStepSlots, initCtx, p)
 		sc.decTrackClean = true
 		sc.decTrackProg = p
+		sc.decTrackPosOn = opts.CollectChainPositions
 		tr.positions.reset(opts.CollectChainPositions)
 		if tr.layout.limit != 0 || tr.curMachine != MachineMain ||
 			(tr.activeDFAMask&^p.cPureDFAMask) != 0 {
+			sc.decTrackPristine = false
 			return
 		}
 		cgo.dec_ctx = C.uint16_t(tr.ctx)
@@ -2193,6 +2215,7 @@ func (p *Program) prepareFusedDecC99(sc *Scratch, initCtx ContextFlag, opts *Str
 		cgo.dec_prod_mask = C.uint64_t(tr.activeProdMask)
 		cgo.dec_dfa_mask = C.uint64_t(tr.activeDFAMask)
 		cgo.can_fuse_dec = 1
+		sc.decTrackPristine = true
 		return
 	}
 	tr.resetCleanTrack(p)
@@ -2200,12 +2223,15 @@ func (p *Program) prepareFusedDecC99(sc *Scratch, initCtx ContextFlag, opts *Str
 		tr.ctx = initCtx
 		cgo.dec_ctx = C.uint16_t(initCtx)
 	}
+	sc.decTrackPosOn = opts.CollectChainPositions
 	tr.positions.reset(opts.CollectChainPositions)
 	if tr.layout.limit != 0 || tr.curMachine != MachineMain ||
 		(tr.activeDFAMask&^p.cPureDFAMask) != 0 {
+		sc.decTrackPristine = false
 		return
 	}
 	cgo.can_fuse_dec = 1
+	sc.decTrackPristine = true
 }
 
 func rawItemPtrs(data []byte, sc *Scratch, collectMorph, hasRoles, enableDec bool) (
@@ -2248,8 +2274,12 @@ func needsNativeSyntaxQueue(tr *trackRuntime) bool {
 }
 
 const (
-	maxC99SingleCallBytes     = 16384
+	maxC99SingleCallBytes     = 4096
 	maxC99StructuralCallBytes = 2048
+	maxC99DecodedChunkBytes   = 2048
+	maxC99ArenaJobsPerCall    = 16
+	c99ArenaJobVirtualBytes   = 192
+	maxC99ArenaBatchCost      = 5120
 )
 
 func callScanRawFastChunked(
@@ -2278,7 +2308,11 @@ func callScanRawFastChunked(
 	var lastEnd C.int32_t
 	for int(st.pos) < targetLimit {
 		prev := st.pos
-		step := min(targetLimit, int(prev)+chunkCap)
+		curCap := chunkCap
+		if cgoP.sd.forked != 0 && curCap > maxC99DecodedChunkBytes {
+			curCap = maxC99DecodedChunkBytes
+		}
+		step := min(targetLimit, int(prev)+curCap)
 		st.scan_limit = C.int32_t(step)
 		lastEnd = C.ragel_scan_raw_fast(cProg, rolePtr, dP, cgoP, tfP, sfP, rP, caP, nbP, nsP, dtfP, dcaP)
 		if st.pos < C.int32_t(step) || st.pos <= prev || cgoP.syntax_yield != 0 || cgoP.token_count != 0 || cgoP.field_count != 0 {
@@ -2398,17 +2432,100 @@ func (p *Program) runC99ArenaFast(bData [][]byte, bSc []*Scratch, bLV []scanLoop
 	if opts.FastPrefix4Veto != nil {
 		p4Ptr = (*C.uint32_t)(unsafe.Pointer(&opts.FastPrefix4Veto[0]))
 	}
-	const maxC99ArenaBatchBytes = 8192
 	for off := 0; off < total; {
 		end := off + 1
-		chunkBytes := len(bData[off])
-		for end < total && end-off < 64 && chunkBytes+len(bData[end]) <= maxC99ArenaBatchBytes {
-			chunkBytes += len(bData[end])
+		chunkCost := len(bData[off]) + c99ArenaJobVirtualBytes
+		for end < total && end-off < maxC99ArenaJobsPerCall && chunkCost+len(bData[end])+c99ArenaJobVirtualBytes <= maxC99ArenaBatchCost {
+			chunkCost += len(bData[end]) + c99ArenaJobVirtualBytes
 			end++
 		}
 		cnt := end - off
 		subData, subSc, subLV, subFast := bData[off:end], bSc[off:end], bLV[off:end], bFastOnly[off:end]
 		off = end
+		if cnt == 1 && !subFast[0] && len(subData[0]) > maxC99SingleCallBytes {
+			d0, cgo0, tf0, sf0, r0, ca0, nb0, ns0, dtf0, dca0 := rawItemPtrs(
+				subData[0], subSc[0], subLV[0].collectMorph, hasRoles, opts.EnableInlineDecode,
+			)
+			cgo0.fast_policy = 0
+			cgo0.fast_certified = 0
+			cgo0.arena_clean_eof = 0
+			cgo0.scalar_class = C.RAGEL_SCALAR_NONE
+			callScanRawFastChunked((*C.ragel_c_prog)(p.cProg), rolePtr, d0, cgo0, tf0, sf0, r0, ca0, nb0, ns0, dtf0, dca0)
+			C.ragel_finish_one_arena_job_cgo((*C.ragel_c_prog)(p.cProg), d0, cgo0, tf0, sf0, nb0, dtf0)
+			continue
+		}
+		if cnt <= 4 {
+			var (
+				d   [4]*C.uint8_t
+				cgo [4]*C.ragel_c_cgo_scratch
+				tf  [4]*C.ragel_c_track_fixed
+				sf  [4]*C.ragel_c_scratch_fixed
+				r   [4]*C.int64_t
+				ca  [4]*C.int32_t
+				nb  [4]*C.uint8_t
+				ns  [4]*C.int32_t
+				dtf [4]*C.ragel_c_track_fixed
+				dca [4]*C.int32_t
+			)
+			for k := 0; k < cnt; k++ {
+				if subFast[k] {
+					if len(subData[k]) > 0 {
+						d[k] = (*C.uint8_t)(unsafe.Pointer(&subData[k][0]))
+					}
+					cgo[k] = &subSc[k].cgo.raw
+				} else {
+					d[k], cgo[k], tf[k], sf[k], r[k], ca[k], nb[k], ns[k], dtf[k], dca[k] = rawItemPtrs(
+						subData[k], subSc[k], subLV[k].collectMorph, hasRoles, opts.EnableInlineDecode,
+					)
+				}
+			}
+			C.ragel_scan_arena4_cgo(
+				(*C.ragel_c_prog)(p.cProg), rolePtr, vetoPtr, p4Ptr, C.int32_t(cnt),
+				d[0], cgo[0], tf[0], sf[0], r[0], ca[0], nb[0], ns[0], dtf[0], dca[0],
+				d[1], cgo[1], tf[1], sf[1], r[1], ca[1], nb[1], ns[1], dtf[1], dca[1],
+				d[2], cgo[2], tf[2], sf[2], r[2], ca[2], nb[2], ns[2], dtf[2], dca[2],
+				d[3], cgo[3], tf[3], sf[3], r[3], ca[3], nb[3], ns[3], dtf[3], dca[3],
+			)
+			continue
+		}
+		if cnt <= 8 {
+			var (
+				d   [8]*C.uint8_t
+				cgo [8]*C.ragel_c_cgo_scratch
+				tf  [8]*C.ragel_c_track_fixed
+				sf  [8]*C.ragel_c_scratch_fixed
+				r   [8]*C.int64_t
+				ca  [8]*C.int32_t
+				nb  [8]*C.uint8_t
+				ns  [8]*C.int32_t
+				dtf [8]*C.ragel_c_track_fixed
+				dca [8]*C.int32_t
+			)
+			for k := 0; k < cnt; k++ {
+				if subFast[k] {
+					if len(subData[k]) > 0 {
+						d[k] = (*C.uint8_t)(unsafe.Pointer(&subData[k][0]))
+					}
+					cgo[k] = &subSc[k].cgo.raw
+				} else {
+					d[k], cgo[k], tf[k], sf[k], r[k], ca[k], nb[k], ns[k], dtf[k], dca[k] = rawItemPtrs(
+						subData[k], subSc[k], subLV[k].collectMorph, hasRoles, opts.EnableInlineDecode,
+					)
+				}
+			}
+			C.ragel_scan_arena8_cgo(
+				(*C.ragel_c_prog)(p.cProg), rolePtr, vetoPtr, p4Ptr, C.int32_t(cnt),
+				d[0], cgo[0], tf[0], sf[0], r[0], ca[0], nb[0], ns[0], dtf[0], dca[0],
+				d[1], cgo[1], tf[1], sf[1], r[1], ca[1], nb[1], ns[1], dtf[1], dca[1],
+				d[2], cgo[2], tf[2], sf[2], r[2], ca[2], nb[2], ns[2], dtf[2], dca[2],
+				d[3], cgo[3], tf[3], sf[3], r[3], ca[3], nb[3], ns[3], dtf[3], dca[3],
+				d[4], cgo[4], tf[4], sf[4], r[4], ca[4], nb[4], ns[4], dtf[4], dca[4],
+				d[5], cgo[5], tf[5], sf[5], r[5], ca[5], nb[5], ns[5], dtf[5], dca[5],
+				d[6], cgo[6], tf[6], sf[6], r[6], ca[6], nb[6], ns[6], dtf[6], dca[6],
+				d[7], cgo[7], tf[7], sf[7], r[7], ca[7], nb[7], ns[7], dtf[7], dca[7],
+			)
+			continue
+		}
 		if cnt <= 16 {
 			var (
 				d   [16]*C.uint8_t
@@ -2736,6 +2853,26 @@ func (p *Program) runC99TracksBatchFast(bSc []*Scratch, bLV []scanLoopVars, jobs
 		}
 		if cnt == 1 {
 			callScanRawFastChunked((*C.ragel_c_prog)(p.cProg), nil, d[0], cgo[0], tf[0], nil, nil, ca[0], nil, nil, nil, nil)
+		} else if cnt <= 4 {
+			C.ragel_scan_arena4_cgo(
+				(*C.ragel_c_prog)(p.cProg), nil, nil, nil, C.int32_t(cnt),
+				d[0], cgo[0], tf[0], nil, nil, ca[0], nil, nil, nil, nil,
+				d[1], cgo[1], tf[1], nil, nil, ca[1], nil, nil, nil, nil,
+				d[2], cgo[2], tf[2], nil, nil, ca[2], nil, nil, nil, nil,
+				d[3], cgo[3], tf[3], nil, nil, ca[3], nil, nil, nil, nil,
+			)
+		} else if cnt <= 8 {
+			C.ragel_scan_arena8_cgo(
+				(*C.ragel_c_prog)(p.cProg), nil, nil, nil, C.int32_t(cnt),
+				d[0], cgo[0], tf[0], nil, nil, ca[0], nil, nil, nil, nil,
+				d[1], cgo[1], tf[1], nil, nil, ca[1], nil, nil, nil, nil,
+				d[2], cgo[2], tf[2], nil, nil, ca[2], nil, nil, nil, nil,
+				d[3], cgo[3], tf[3], nil, nil, ca[3], nil, nil, nil, nil,
+				d[4], cgo[4], tf[4], nil, nil, ca[4], nil, nil, nil, nil,
+				d[5], cgo[5], tf[5], nil, nil, ca[5], nil, nil, nil, nil,
+				d[6], cgo[6], tf[6], nil, nil, ca[6], nil, nil, nil, nil,
+				d[7], cgo[7], tf[7], nil, nil, ca[7], nil, nil, nil, nil,
+			)
 		} else if cnt <= 16 {
 			C.ragel_scan_arena16_cgo(
 				(*C.ragel_c_prog)(p.cProg), nil, nil, nil, C.int32_t(cnt),
@@ -2851,9 +2988,9 @@ func (p *Program) runC99TracksBatchFast(bSc []*Scratch, bLV []scanLoopVars, jobs
 		}
 	}
 
-	const maxC99TrackBatchBytes = 4096
+	const maxC99TrackBatchCost = 4096
 	subCnt := 0
-	subBytes := 0
+	subCost := 0
 	var usedMask uint64
 	for _, job := range jobs {
 		idx := int(job.idx)
@@ -2862,15 +2999,15 @@ func (p *Program) runC99TracksBatchFast(bSc []*Scratch, bLV []scanLoopVars, jobs
 			jb = bSc[idx].Stats.B64Len - bLV[idx].b64TrackCur
 		}
 		bit := uint64(1) << job.idx
-		if subCnt == 64 || (usedMask&bit) != 0 || (subCnt > 0 && subBytes+jb > maxC99TrackBatchBytes) {
+		if subCnt == maxC99ArenaJobsPerCall || (usedMask&bit) != 0 || (subCnt > 0 && subCost+jb+c99ArenaJobVirtualBytes > maxC99TrackBatchCost) {
 			flushSub(subCnt)
 			subCnt = 0
-			subBytes = 0
+			subCost = 0
 			usedMask = 0
 		}
 		subJobs[subCnt] = job
 		subCnt++
-		subBytes += jb
+		subCost += jb + c99ArenaJobVirtualBytes
 		usedMask |= bit
 	}
 	flushSub(subCnt)

@@ -3243,6 +3243,7 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 			sc.statsDirtyNorm = true
 			if !lv.decTrackReady {
 				sc.decTrackClean = false
+				sc.decTrackPristine = false
 				sc.decTrack.start(p, TrackDecoded, initCtx, opts, lv)
 				lv.decTrackReady = true
 			}
@@ -3744,6 +3745,7 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 			}
 			if !lv.decTrackReady {
 				sc.decTrackClean = false
+				sc.decTrackPristine = false
 				sc.decTrack.start(p, TrackDecoded, initCtx, opts, lv)
 				lv.decTrackReady = true
 			}
@@ -4833,6 +4835,7 @@ func (sc *Scratch) resetStats(bytesTotal int, opts *StreamOptions) {
 	}
 	st.BytesTotal = bytesTotal
 	sc.hasRawEntropy = false
+	sc.lazyRawEntropy = sc.regionLane && opts != nil && opts.LazySpectrum
 	sc.cgoNarrowDone = false
 	sc.cachedRawEntropy = 0
 	sc.longestASCII = 0

@@ -56,6 +56,26 @@ func (sc *Scratch) foldRegionBins(base uint8, mask uint64, a, b uint64, sum floa
 	return a, b, sum
 }
 
+func (sc *Scratch) foldRegionBinsNoEntropy(base uint8, mask uint64, a, b uint64) (uint64, uint64) {
+	for ; mask != 0; mask &= mask - 1 {
+		c := base | uint8(bits.TrailingZeros64(mask))
+		n := uint64(sc.rawFreq[c])
+		sc.Stats.Freq[c] = uint16(n)
+		a += histClass[c].first * n
+		b += histClass[c].second * n
+	}
+	return a, b
+}
+
+func (sc *Scratch) foldEntropyBins(base uint8, mask uint64, sum float64) float64 {
+	for ; mask != 0; mask &= mask - 1 {
+		c := base | uint8(bits.TrailingZeros64(mask))
+		n := sc.rawFreq[c]
+		sum += regionLogProducts[n&(regionLogLimit-1)]
+	}
+	return sum
+}
+
 // finishHistogram reduces only occupied buckets on ordinary fields. No
 // counter can exceed n, so the 16-bit sums cannot carry into
 // adjacent lanes on short fields. Keep the public histogram saturated,
@@ -65,18 +85,26 @@ func (sc *Scratch) finishHistogram(n int) {
 	if n <= 0xffff {
 		var a, b uint64
 		if sc.regionLane && n > 0 && n < regionLogLimit {
+			if sc.lazyRawEntropy {
+				a, b = sc.foldRegionBinsNoEntropy(0, st.RawByteMask[0], a, b)
+				a, b = sc.foldRegionBinsNoEntropy(64, st.RawByteMask[1], a, b)
+				if st.RawByteMask[2]|st.RawByteMask[3] != 0 {
+					a, b = sc.foldRegionBinsNoEntropy(128, st.RawByteMask[2], a, b)
+					a, b = sc.foldRegionBinsNoEntropy(192, st.RawByteMask[3], a, b)
+				}
+			} else {
+				// Carry the floating-point sum through all occupied bytes in ascending order.
+				var sum float64
+				a, b, sum = sc.foldRegionBins(0, st.RawByteMask[0], a, b, sum)
+				a, b, sum = sc.foldRegionBins(64, st.RawByteMask[1], a, b, sum)
+				if st.RawByteMask[2]|st.RawByteMask[3] != 0 {
+					a, b, sum = sc.foldRegionBins(128, st.RawByteMask[2], a, b, sum)
+					a, b, sum = sc.foldRegionBins(192, st.RawByteMask[3], a, b, sum)
+				}
 
-			// Carry the floating-point sum through all occupied bytes in ascending order.
-			var sum float64
-			a, b, sum = sc.foldRegionBins(0, st.RawByteMask[0], a, b, sum)
-			a, b, sum = sc.foldRegionBins(64, st.RawByteMask[1], a, b, sum)
-			if st.RawByteMask[2]|st.RawByteMask[3] != 0 {
-				a, b, sum = sc.foldRegionBins(128, st.RawByteMask[2], a, b, sum)
-				a, b, sum = sc.foldRegionBins(192, st.RawByteMask[3], a, b, sum)
+				sc.cachedRawEntropy = max(0, fieldLog2[n]-sum/float64(n))
+				sc.hasRawEntropy = true
 			}
-
-			sc.cachedRawEntropy = max(0, fieldLog2[n]-sum/float64(n))
-			sc.hasRawEntropy = true
 		} else {
 			for w, m := range st.RawByteMask {
 				for ; m != 0; m &= m - 1 {
@@ -138,5 +166,23 @@ var regionLogProducts = func() (t [regionLogLimit]float64) {
 // when it was reduced with the region histogram. A miss requires the
 // caller to use its normal calculation. Read only in a region callback.
 func (sc *Scratch) CachedRawEntropy() (float64, bool) {
-	return sc.cachedRawEntropy, sc.hasRawEntropy
+	if sc.hasRawEntropy {
+		return sc.cachedRawEntropy, true
+	}
+	if sc.lazyRawEntropy && !sc.Stats.ZeroSignalCertified {
+		n := sc.Stats.BytesTotal
+		if n > 0 && n < regionLogLimit {
+			var sum float64
+			sum = sc.foldEntropyBins(0, sc.Stats.RawByteMask[0], sum)
+			sum = sc.foldEntropyBins(64, sc.Stats.RawByteMask[1], sum)
+			if sc.Stats.RawByteMask[2]|sc.Stats.RawByteMask[3] != 0 {
+				sum = sc.foldEntropyBins(128, sc.Stats.RawByteMask[2], sum)
+				sum = sc.foldEntropyBins(192, sc.Stats.RawByteMask[3], sum)
+			}
+			sc.cachedRawEntropy = max(0, fieldLog2[n]-sum/float64(n))
+			sc.hasRawEntropy = true
+			return sc.cachedRawEntropy, true
+		}
+	}
+	return 0, false
 }

@@ -64,6 +64,9 @@ func (sc *Scratch) configurePlan(o SyntaxOptions, reduce TokenReducer, lexReduce
 	if fieldOnly {
 		o.Languages = 0
 	}
+	if sc.decTrack.trackRuntime != nil {
+		sc.decTrackPristine = false
+	}
 	sc.decTrackClean = false
 	sc.decTrack.configure(sc.rawTrack.prog, o, reduce, lexReduce)
 	if !o.IncludeBase64 {

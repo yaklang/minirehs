@@ -478,6 +478,7 @@ func (s *RegionScanner) flushArena() error {
 	if n == 0 {
 		return nil
 	}
+	outputsOnly := s.visit == nil
 	needPrimary := min(n, len(s.lanes))
 	for k := 0; k < needPrimary; k++ {
 		if s.lanes[k] == nil {
@@ -489,6 +490,7 @@ func (s *RegionScanner) flushArena() error {
 			sc.regionLaneIndex = uint8(k)
 			s.lanes[k] = sc
 		}
+		s.lanes[k].regionOutputsOnly = outputsOnly
 		a.lanes[k] = s.lanes[k]
 	}
 	for k := len(s.lanes); k < n; k++ {
@@ -501,6 +503,7 @@ func (s *RegionScanner) flushArena() error {
 			sc.regionLaneIndex = uint8(k)
 			a.lanes[k] = sc
 		}
+		a.lanes[k].regionOutputsOnly = outputsOnly
 	}
 	lanes := a.lanes[:n]
 	longOrdered := false
@@ -517,6 +520,7 @@ func (s *RegionScanner) flushArena() error {
 						sc.regionLaneIndex = uint8(k)
 						s.lanes[k] = sc
 					}
+					s.lanes[k].regionOutputsOnly = outputsOnly
 					a.lanes[k] = s.lanes[k]
 				}
 				s.placeLongLanesArena(a, i, n)

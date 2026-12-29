@@ -6440,6 +6440,87 @@ static inline void ragel_compute_fast_syntax_window_c99(
     *out_end = end;
 }
 
+static inline void ragel_finish_one_arena_job(
+    const ragel_c_prog *prog,
+    const uint8_t *data,
+    ragel_c_cgo_scratch *cgo,
+    ragel_c_track_fixed *tf,
+    ragel_c_scratch_fixed *sf,
+    uint8_t *norm_buf,
+    ragel_c_track_fixed *dec_tf
+) {
+    ragel_c_scan_state *st = &cgo->st;
+    if (!st->track_only && st->pos == st->n && !st->morpheme_done &&
+        (st->enable_morpheme || cgo->auto_morpheme) && prog->morph_prog.num_rules > 0) {
+        int do_morph = st->enable_morpheme != 0;
+        if (!do_morph && st->n >= 8) {
+            uint64_t dirty = 0;
+            for (int cw = 0; cw < RAGEL_DIRTY_CHAIN_WORDS; cw++) dirty |= st->dirty_chain_mask[cw];
+            if (!dirty && cgo->dec_fused) {
+                for (int cw = 0; cw < RAGEL_DIRTY_CHAIN_WORDS; cw++) dirty |= cgo->dec_st.dirty_chain_mask[cw];
+            }
+            do_morph = (dirty != 0);
+        }
+        if (do_morph) {
+            uint8_t has_dec = (uint8_t)(cgo->sd.has_decoded && cgo->sd.norm_out > 0 && norm_buf != NULL);
+            ragel_morpheme_scan_dual(
+                &prog->morph_prog,
+                &cgo->morph,
+                data, st->n,
+                st->raw_byte_mask,
+                has_dec ? norm_buf : NULL,
+                has_dec ? cgo->sd.norm_out : 0,
+                has_dec ? cgo->sd.norm_byte_mask : NULL,
+                has_dec,
+                (uint32_t)cgo->sd.url_enc_bytes,
+                cgo->sd.used_query_plus,
+                (uint32_t)cgo->sd.html_ent_count,
+                (uint32_t)cgo->sd.hex_uni_esc
+            );
+            st->morpheme_done = 1;
+        }
+    }
+    if (!st->track_only && st->pos == st->n && st->eof_done != 0 &&
+        st->dec_limit >= st->n && !st->defer_raw_sketch && !st->prefer_norm_sketch &&
+        cgo->syntax_yield == 0 && cgo->token_count == 0 && cgo->field_count == 0 &&
+        tf != NULL && tf->lexer.limit == 0 && tf->layout.limit == 0 &&
+        (sf == NULL || sf->content.enabled == 0) &&
+        st->dirty_cat_mask == 0 && st->dirty_bigram_row == 0 &&
+        cgo->narrow.done != 0 && cgo->narrow.count == 0 &&
+        !st->morpheme_done && st->total_fence_toggles == 0 &&
+        (st->ctx & RAGEL_CTX_CODE_FENCE_MASK) == 0 &&
+        st->new_dfa_mask == 0 && st->has_pending_trim == 0) {
+        uint64_t dcm = 0;
+        for (int cw = 0; cw < RAGEL_DIRTY_CHAIN_WORDS; cw++) dcm |= st->dirty_chain_mask[cw];
+        if (dcm != 0) return;
+        if (!cgo->dec_fused) {
+            if (!cgo->sd.forked && !cgo->sd.used_query_plus && !cgo->sd.has_decoded && cgo->sd.norm_out == 0) {
+                cgo->arena_clean_eof = 1;
+            }
+            return;
+        }
+        const ragel_c_scan_state *dst = &cgo->dec_st;
+        if (!st->defer_norm_sketch && cgo->sd.finished && cgo->sd.has_decoded && cgo->sd.norm_out > 0 &&
+            dst->pos == cgo->sd.norm_out && dst->eof_done &&
+            dec_tf != NULL && dec_tf->lexer.limit == 0 && dec_tf->layout.limit == 0 &&
+            dst->dirty_cat_mask == 0 && dst->dirty_bigram_row == 0 &&
+            dst->total_fence_toggles == 0 && (dst->ctx & RAGEL_CTX_CODE_FENCE_MASK) == 0 &&
+            dst->new_dfa_mask == 0 && dst->has_pending_trim == 0) {
+            for (int cw = 0; cw < RAGEL_DIRTY_CHAIN_WORDS; cw++) dcm |= dst->dirty_chain_mask[cw];
+            if (dcm == 0) cgo->arena_clean_eof = 2;
+        }
+    }
+}
+
+void ragel_finish_one_arena_job_cgo(
+    const ragel_c_prog *prog,
+    const uint8_t *d0, ragel_c_cgo_scratch *cgo0, ragel_c_track_fixed *tf0,
+    ragel_c_scratch_fixed *sf0, uint8_t *nb0, ragel_c_track_fixed *dtf0
+) {
+    if (prog == NULL || cgo0 == NULL) return;
+    ragel_finish_one_arena_job(prog, d0, cgo0, tf0, sf0, nb0, dtf0);
+}
+
 static inline void ragel_scan_one_arena_job(
     const ragel_c_prog *prog,
     const uint8_t *role_lut,
@@ -6503,66 +6584,7 @@ static inline void ragel_scan_one_arena_job(
         }
         st->scan_limit = target_limit;
     }
-    if (!st->track_only && st->pos == st->n && !st->morpheme_done &&
-        (st->enable_morpheme || cgo->auto_morpheme) && prog->morph_prog.num_rules > 0) {
-        int do_morph = st->enable_morpheme != 0;
-        if (!do_morph && st->n >= 8) {
-            uint64_t dirty = 0;
-            for (int cw = 0; cw < RAGEL_DIRTY_CHAIN_WORDS; cw++) dirty |= st->dirty_chain_mask[cw];
-            if (!dirty && cgo->dec_fused) {
-                for (int cw = 0; cw < RAGEL_DIRTY_CHAIN_WORDS; cw++) dirty |= cgo->dec_st.dirty_chain_mask[cw];
-            }
-            do_morph = (dirty != 0);
-        }
-        if (do_morph) {
-            uint8_t has_dec = (uint8_t)(cgo->sd.has_decoded && cgo->sd.norm_out > 0 && job->norm_buf != NULL);
-            ragel_morpheme_scan_dual(
-                &prog->morph_prog,
-                &cgo->morph,
-                job->data, st->n,
-                st->raw_byte_mask,
-                has_dec ? job->norm_buf : NULL,
-                has_dec ? cgo->sd.norm_out : 0,
-                has_dec ? cgo->sd.norm_byte_mask : NULL,
-                has_dec,
-                (uint32_t)cgo->sd.url_enc_bytes,
-                cgo->sd.used_query_plus,
-                (uint32_t)cgo->sd.html_ent_count,
-                (uint32_t)cgo->sd.hex_uni_esc
-            );
-            st->morpheme_done = 1;
-        }
-    }
-    if (!st->track_only && st->pos == st->n && st->eof_done != 0 &&
-        st->dec_limit >= st->n && !st->defer_raw_sketch && !st->prefer_norm_sketch &&
-        cgo->syntax_yield == 0 && cgo->token_count == 0 && cgo->field_count == 0 &&
-        tf != NULL && tf->lexer.limit == 0 && tf->layout.limit == 0 &&
-        (job->sf == NULL || job->sf->content.enabled == 0) &&
-        st->dirty_cat_mask == 0 && st->dirty_bigram_row == 0 &&
-        cgo->narrow.done != 0 && cgo->narrow.count == 0 &&
-        !st->morpheme_done && st->total_fence_toggles == 0 &&
-        (st->ctx & RAGEL_CTX_CODE_FENCE_MASK) == 0 &&
-        st->new_dfa_mask == 0 && st->has_pending_trim == 0) {
-        uint64_t dcm = 0;
-        for (int cw = 0; cw < RAGEL_DIRTY_CHAIN_WORDS; cw++) dcm |= st->dirty_chain_mask[cw];
-        if (dcm != 0) return;
-        if (!cgo->dec_fused) {
-            if (!cgo->sd.forked && !cgo->sd.used_query_plus && !cgo->sd.has_decoded && cgo->sd.norm_out == 0) {
-                cgo->arena_clean_eof = 1;
-            }
-            return;
-        }
-        const ragel_c_scan_state *dst = &cgo->dec_st;
-        if (!st->defer_norm_sketch && cgo->sd.finished && cgo->sd.has_decoded && cgo->sd.norm_out > 0 &&
-            dst->pos == cgo->sd.norm_out && dst->eof_done &&
-            job->dec_tf != NULL && job->dec_tf->lexer.limit == 0 && job->dec_tf->layout.limit == 0 &&
-            dst->dirty_cat_mask == 0 && dst->dirty_bigram_row == 0 &&
-            dst->total_fence_toggles == 0 && (dst->ctx & RAGEL_CTX_CODE_FENCE_MASK) == 0 &&
-            dst->new_dfa_mask == 0 && dst->has_pending_trim == 0) {
-            for (int cw = 0; cw < RAGEL_DIRTY_CHAIN_WORDS; cw++) dcm |= dst->dirty_chain_mask[cw];
-            if (dcm == 0) cgo->arena_clean_eof = 2;
-        }
-    }
+    ragel_finish_one_arena_job(prog, job->data, cgo, tf, job->sf, job->norm_buf, job->dec_tf);
 }
 
 void ragel_scan_arena_flat(
@@ -6586,6 +6608,38 @@ void ragel_scan_arena_flat(
 #define RAGEL_PACK8(b0,b1,b2,b3,b4,b5,b6,b7) \
     RAGEL_PACK_JOB(b0); RAGEL_PACK_JOB(b1); RAGEL_PACK_JOB(b2); RAGEL_PACK_JOB(b3); \
     RAGEL_PACK_JOB(b4); RAGEL_PACK_JOB(b5); RAGEL_PACK_JOB(b6); RAGEL_PACK_JOB(b7)
+
+void ragel_scan_arena4_cgo(
+    const ragel_c_prog *prog,
+    const uint8_t *role_lut,
+    const uint64_t *veto_masks,
+    const uint32_t *prefix4_veto,
+    int32_t count,
+    RAGEL_ARENA_DECL_ITEM(0), RAGEL_ARENA_DECL_ITEM(1),
+    RAGEL_ARENA_DECL_ITEM(2), RAGEL_ARENA_DECL_ITEM(3)
+) {
+    if (count <= 0) return;
+    if (count > 4) count = 4;
+    ragel_c_arena_job jobs[4];
+    RAGEL_PACK_JOB(0); RAGEL_PACK_JOB(1); RAGEL_PACK_JOB(2); RAGEL_PACK_JOB(3);
+    ragel_scan_arena_flat(prog, role_lut, veto_masks, prefix4_veto, jobs, count);
+}
+
+void ragel_scan_arena8_cgo(
+    const ragel_c_prog *prog,
+    const uint8_t *role_lut,
+    const uint64_t *veto_masks,
+    const uint32_t *prefix4_veto,
+    int32_t count,
+    RAGEL_ARENA_DECL8(0,1,2,3,4,5,6,7)
+) {
+    if (count <= 0) return;
+    if (count > 8) count = 8;
+    ragel_c_arena_job jobs[8];
+    RAGEL_PACK_JOB(0); RAGEL_PACK_JOB(1); RAGEL_PACK_JOB(2); RAGEL_PACK_JOB(3);
+    RAGEL_PACK_JOB(4); RAGEL_PACK_JOB(5); RAGEL_PACK_JOB(6); RAGEL_PACK_JOB(7);
+    ragel_scan_arena_flat(prog, role_lut, veto_masks, prefix4_veto, jobs, count);
+}
 
 void ragel_scan_arena16_cgo(
     const ragel_c_prog *prog,

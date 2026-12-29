@@ -69,7 +69,11 @@ type Scratch struct {
 	scratchFixed
 	cgo                  cgoScratch
 	regionLane           bool
+	regionOutputsOnly    bool
 	hasRawEntropy        bool
+	lazyRawEntropy       bool
+	decTrackPristine     bool
+	decTrackPosOn        bool
 	cgoNarrowDone        bool
 	packedRawKeys        bool
 	preferNormSketch     bool
