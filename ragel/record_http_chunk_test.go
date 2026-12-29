@@ -8,11 +8,11 @@ import (
 
 func testRecordChunks(t *testing.T, lines int) *RecordChunkPlan {
 	t.Helper()
-	h, err := CompileHeaderPlan(HeaderSpec{Keys: []HeaderKey{{Name: "note", Class: 7}}})
+	h, err := fixtureProperties(PropertySpec{Keys: []PropertyKey{{Name: "note", Class: 7}}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	c, err := CompileChunkPlan(ChunkSpec{Trailers: h})
+	c, err := CompileChunkPlan(ChunkSpec{Syntax: fixtureBlockSyntax(), Trailers: h})
 	if err != nil {
 		t.Fatal(err)
 	}

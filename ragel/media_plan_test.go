@@ -9,7 +9,7 @@ import (
 
 func exampleMedia(t testing.TB) *MediaPlan {
 	t.Helper()
-	spec := MediaSpec{Terms: []MediaTerm{
+	spec := MediaSpec{Syntax: fixtureQualified(), Terms: []MediaTerm{
 		{1, "Application/JSON", WordExact, MediaWhole, 1, true},
 		{2, "application/json", WordExact, MediaEssence, 2, false},
 		{3, "+json", WordSuffix, MediaEssence, 2, false},
@@ -213,7 +213,7 @@ func TestMediaCompiledContinuation(t *testing.T) {
 			}
 		}
 	}
-	var spec MediaSpec
+	spec := MediaSpec{Syntax: fixtureQualified()}
 	spec.Terms = []MediaTerm{{1, "TEXT/PLAIN", WordExact, MediaWhole, 1, true}}
 	spec.Tags['T'] = 4
 	plan, err := CompileMediaPlan(spec)

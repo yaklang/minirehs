@@ -160,3 +160,12 @@ func (r *RegionTopK) Finish() []RegionRank {
 	}
 	return r.heap
 }
+
+// FinalRank returns an independent copy of the ordered entry at position i.
+// It never sorts or closes an open selection. A reset invalidates the order.
+func (r *RegionTopK) FinalRank(i int) (RegionRank, bool) {
+	if r == nil || !r.done || uint(i) >= uint(len(r.heap)) {
+		return RegionRank{}, false
+	}
+	return r.heap[i], true
+}

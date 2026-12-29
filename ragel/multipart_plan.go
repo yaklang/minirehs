@@ -20,7 +20,7 @@ type MultipartField struct {
 }
 
 type MultipartSpec struct {
-	Headers                                         *HeaderPlan
+	Headers                                         *PropertyPlan
 	Fields                                          []MultipartField
 	MaxBoundary, MaxParts, MaxHeaders, MaxFoldBytes int
 	// RecoverOpening allows the first physical line to supply a missing
@@ -42,7 +42,7 @@ type multipartFieldPlan struct {
 }
 
 type MultipartPlan struct {
-	headers                                    *HeaderPlan
+	headers                                    *PropertyPlan
 	fields                                     []multipartFieldPlan
 	maxBoundary, maxParts, maxHeaders, maxFold int
 	recordSeparators                           bool
@@ -117,14 +117,14 @@ type MultipartScope struct {
 	View, Part int
 }
 
-// MultipartHeader describes a logical field. HeaderEvent positions
+// MultipartHeader describes a logical field. PropertyEvent positions
 // address the original wire. Value also supplies the logical offsets
 // from the start of the field (including its name). Unfolded is nonnil
 // only for a derived value and is borrowed until the callback returns.
 // Media and Parameters, when selected, also use absolute wire positions.
 type MultipartHeader struct {
 	MultipartScope
-	HeaderEvent
+	PropertyEvent
 	Value      GrammarSpan
 	Unfolded   []byte
 	Folded     bool

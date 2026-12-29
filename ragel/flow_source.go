@@ -1,0 +1,130 @@
+package ragel
+
+import "errors"
+
+// FlowKind is an application-defined entry point. A FlowSource connects a
+// compiled framer to consumers. Only the framer ever advances the cursor.
+type FlowKind uint8
+type FlowSource struct {
+	Kind         FlowKind
+	Plan         *MachinePlan
+	Bindings     []FlowPort
+	MaxNameBytes int
+}
+
+// A FlowPort binds a framing role to one projection. Next is the role of
+// a linked value, if any. An optional list reducer observes the same bytes
+// and assignment as the framer, without looking for another delimiter.
+// Properties selects an exact value dictionary from a committed key.
+type FlowPort struct {
+	// Inherit assigns a child the most recently committed property identity
+	// of this source role. It never changes the physical field identity.
+	Inherit    Role
+	Role       Role
+	Part       FlowPart
+	Next       Role
+	List       *ListProgram
+	Properties *PropertyProgram
+}
+
+type flowSource struct {
+	plan     *MachinePlan
+	ports    []FlowPort
+	maxNames int
+}
+
+// A role without a binding would silently discard facts. Reject the
+// complete machine at compile time, including its recovery transitions.
+func (p *FlowPlan) bindSources(inputs []FlowSource, seen [flowParts]bool) error {
+	for _, src := range inputs {
+		if src.Plan == nil || src.Plan.start == 0 || src.MaxNameBytes < 0 || src.MaxNameBytes > maxFlowNames {
+			return errors.New("ragel: invalid projection source")
+		}
+		for len(p.sources) <= int(src.Kind) {
+			p.sources = append(p.sources, nil)
+		}
+		if p.sources[src.Kind] != nil {
+			return errors.New("ragel: duplicate projection source")
+		}
+		plan, err := p.bindGrammar(src.Plan, src.Bindings)
+		if err != nil {
+			return err
+		}
+		s := &flowSource{plan: plan, maxNames: src.MaxNameBytes}
+		if s.maxNames == 0 {
+			s.maxNames = maxFlowNames
+		}
+		lists := 0
+		for _, port := range src.Bindings {
+			if port.Role == 0 || port.Part >= flowParts || !seen[port.Part] ||
+				port.List != nil && (port.Next == 0 || port.List.fields == nil || port.Properties != nil) ||
+				port.Properties != nil && (port.Next == 0 || port.Properties.plan == nil) {
+				return errors.New("ragel: invalid flow port")
+			}
+			if port.List != nil {
+				lists++
+			}
+			if lists > 1 {
+				return errors.New("ragel: multiple ledgers in one projection source")
+			}
+			if int(port.Role) >= len(s.ports) {
+				s.ports = append(s.ports, make([]FlowPort, int(port.Role)+1-len(s.ports))...)
+			}
+			if s.ports[port.Role].Role != 0 {
+				return errors.New("ragel: duplicate flow port")
+			}
+			// A standalone child and a framed consumer can request the same
+			// projection. Resolve it here so one fold owns each input symbol.
+			if g := plan.program(port.Role); g != nil && g.terminal != nil {
+				field, t := &p.fields[port.Part], g.terminal
+				if field.distribution != nil || field.forms != nil && field.forms != t.forms || field.word != nil && field.word != t.word || field.rollup != nil && field.rollup != t.rollup {
+					return errors.New("ragel: conflicting terminal declarations")
+				}
+				field.forms, field.word, field.rollup = t.forms, t.word, t.rollup
+			}
+			s.ports[port.Role] = port
+		}
+		valid := func(r Role) bool { return r != 0 && int(r) < len(s.ports) && s.ports[r].Role != 0 }
+		for _, port := range src.Bindings {
+			if port.Inherit != 0 && (!valid(port.Inherit) || s.ports[port.Inherit].Properties == nil || port.Inherit == port.Role) {
+				return errors.New("ragel: invalid property reference")
+			}
+			if port.Next != 0 && (!valid(port.Next) || s.ports[port.Next].Next != 0) {
+				return errors.New("ragel: invalid linked role")
+			}
+			if port.Next != 0 && p.fields[s.ports[port.Next].Part].exact != nil && (port.Properties != nil || port.List != nil && port.List.values != nil) {
+				return errors.New("ragel: duplicate dictionary on linked role")
+			}
+		}
+		for _, e := range src.Plan.edges {
+			if e.take != 0 && !valid(e.take) {
+				return errors.New("ragel: unbound source role")
+			}
+			for _, op := range e.ops {
+				switch op.kind {
+				case opTake, opEmit, opLink, opPad, opDelimited:
+					role := Role(op.arg)
+					if !valid(role) || op.kind == opLink && s.ports[role].Next == 0 {
+						return errors.New("ragel: invalid projection link")
+					}
+				}
+			}
+		}
+		p.sources[src.Kind] = s
+	}
+	return nil
+}
+
+// FlowSink receives borrowed projections synchronously. The output exposes
+// neither the source bytes nor a seek operation.
+type FlowSink interface{ CommitField(FlowOutput) }
+
+// Item is present only on the last component of a subscribed group. A bare
+// first component closes its own group. The interval is absolute, nested
+// offsets are relative to the group.
+func (o FlowOutput) Item() (ListEvent, bool) {
+	if o.field == nil || o.field.item == nil {
+		return ListEvent{}, false
+	}
+	return *o.field.item, true
+}

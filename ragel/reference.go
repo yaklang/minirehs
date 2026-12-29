@@ -66,7 +66,7 @@ func CompileReferencePlan(s ReferenceSpec) (*ReferencePlan, error) {
 		p.aliases = append(p.aliases, r)
 	}
 	for c := 0; c < 256; c++ {
-		if cookieSpace(byte(c)) {
+		if c == ' ' || c == '\r' || c == '\n' || c == '\t' {
 			p.kinds[c] |= refSpace
 		}
 		if c <= ' ' || c == 127 || c == '<' || c == '>' || c == '"' || c == '\'' || c == 96 {

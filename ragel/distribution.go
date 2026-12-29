@@ -39,7 +39,7 @@ type distributionOp struct {
 // by any number of candidate strides are reduced once.
 type DistributionPlan struct {
 	ops                           [256]distributionOp
-	edges                         [8][8]rollupEdge
+	edges                         [16][16]rollupEdge
 	closes                        []uint64
 	limit, window, after, divisor int
 	sketch, syntax, groups        bool
@@ -52,6 +52,12 @@ func CompileDistribution(spec DistributionSpec) (*DistributionPlan, error) {
 		return nil, errors.New("ragel: invalid distribution budget or window schedule")
 	}
 	cfg := spec.RollupSpec
+	if cfg.Partition != nil {
+		if spec.Groups != nil && *spec.Groups != *cfg.Partition {
+			return nil, errors.New("ragel: inconsistent partition")
+		}
+		spec.Groups = cfg.Partition
+	}
 	cfg.MaxWidth = 64
 	basis, err := CompileRollup(cfg)
 	if err != nil {
@@ -59,7 +65,7 @@ func CompileDistribution(spec DistributionSpec) (*DistributionPlan, error) {
 	}
 	p := &DistributionPlan{limit: n, window: w, after: spec.AdaptiveAfter, divisor: spec.Divisor, sketch: cfg.FoldedSketch, syntax: spec.Syntax, groups: spec.Groups != nil, edges: basis.edges}
 	for b, op := range basis.symbols {
-		if op.class == 0 && (spec.ExtraTags[b] != 0 || spec.AlternativeLag2[b]) {
+		if op.class == 0 && (spec.ExtraTags[b] != 0 || spec.AlternativeLag2[b] || op.alternate) {
 			return nil, errors.New("ragel: optional output on excluded symbol")
 		}
 		var group uint8
@@ -69,7 +75,7 @@ func CompileDistribution(spec DistributionSpec) (*DistributionPlan, error) {
 				return nil, errors.New("ragel: invalid distribution group or conflicting split")
 			}
 		}
-		p.ops[b] = distributionOp{op, uint16(op.tags) | uint16(spec.ExtraTags[b])<<8, spec.AlternativeLag2[b], group}
+		p.ops[b] = distributionOp{op, uint16(op.tags) | uint16(spec.ExtraTags[b])<<8, spec.AlternativeLag2[b] || op.alternate, group}
 	}
 	if w == 0 || n < 2*w {
 		p.window = 0
@@ -233,7 +239,7 @@ func (r *DistributionReader) Put(b byte) {
 		r.plan = nil
 		return
 	}
-	edge := p.edges[r.previous&7][op.class&7]
+	edge := p.edges[r.previous&15][op.class&15]
 	r.previous = op.class
 	r.counts += op.counts + edge.counts
 	r.channels += edge.channels

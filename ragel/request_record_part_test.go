@@ -11,7 +11,7 @@ func TestRequestRecordParts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	headers, err := CompileHeaderPlan(HeaderSpec{Keys: []HeaderKey{{Name: "Content-Disposition", Role: 7}}})
+	headers, err := fixtureProperties(PropertySpec{Keys: []PropertyKey{{Name: "Content-Disposition", Role: 7}}})
 	if err != nil {
 		t.Fatal(err)
 	}

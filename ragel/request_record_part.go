@@ -24,12 +24,12 @@ type RequestPartFacts struct {
 // a declared MIME boundary use MultipartReader instead. Only the two
 // possible separator bytes are held across calls in fragment mode.
 type RequestPartReader struct {
-	headers *HeaderPlan
+	headers *PropertyPlan
 	words   *LiteralMask
 	table   []RequestPart
 	f       RequestPartFacts
 	part    RequestPart
-	field   bodyHeader
+	field   nestedProperty
 	state   uint16
 	held    uint8
 	done    bool
@@ -51,7 +51,7 @@ func (r *RequestPartReader) Reset(words *LiteralMask, base int, table []RequestP
 // ResetLines selects individual physical lines using the same field
 // alphabet and key dispatch as part headers. A line without a colon
 // remains ordinary text. No folded value can cross a physical line.
-func (r *RequestPartReader) ResetLines(headers *HeaderPlan, words *LiteralMask, base int, table []RequestPart) error {
+func (r *RequestPartReader) ResetLines(headers *PropertyPlan, words *LiteralMask, base int, table []RequestPart) error {
 	if headers == nil || headers.keys == nil {
 		return errGrammarLifecycle
 	}

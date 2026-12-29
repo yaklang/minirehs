@@ -15,6 +15,7 @@ type MIMEKey struct {
 }
 
 type MIMESpec struct {
+	Syntax QualifiedSyntax
 	// Optional exact ASCII-insensitive spellings of the trimmed essence.
 	Essences                    []string
 	Keys                        []MIMEKey
@@ -24,6 +25,7 @@ type MIMESpec struct {
 }
 
 type MIMEPlan struct {
+	syntax          qualifiedTable
 	keys, essences  *FieldKeyPlan
 	entries         []MIMEKey
 	tags            [256]uint16
@@ -40,22 +42,26 @@ func CompileMIMEPlan(s MIMESpec) (*MIMEPlan, error) {
 	if s.MaxParams == 0 {
 		s.MaxParams = 128
 	}
+	var table qualifiedTable
+	if err := table.compile(s.Syntax); err != nil {
+		return nil, err
+	}
 	names := make([]string, len(s.Keys))
 	for i, k := range s.Keys {
 		for j := 0; j < len(k.Name); j++ {
-			if !cookieNameOctet(k.Name[j]) {
+			if !table.name[k.Name[j]] {
 				return nil, errors.New("ragel: invalid MIME parameter name")
 			}
 		}
 		names[i] = k.Name
 	}
-	keys, err := CompileFieldKeyPlan('=', names)
+	keys, err := CompileFieldKeyPlan(s.Syntax.Assign, names)
 	if err != nil {
 		return nil, err
 	}
-	p := &MIMEPlan{keys: keys, entries: make([]MIMEKey, len(s.Keys)+1), tags: s.ValueTags, maxParams: s.MaxParams, single: s.SingleQuotes, doubled: s.DoubledQuotes}
+	p := &MIMEPlan{syntax: table, keys: keys, entries: make([]MIMEKey, len(s.Keys)+1), tags: s.ValueTags, maxParams: s.MaxParams, single: s.SingleQuotes, doubled: s.DoubledQuotes}
 	if len(s.Essences) > 0 {
-		p.essences, err = CompileFieldKeyPlan(';', s.Essences)
+		p.essences, err = CompileFieldKeyPlan(s.Syntax.Separator, s.Essences)
 		if err != nil {
 			return nil, err
 		}
@@ -192,7 +198,7 @@ func (r *MIMEReader) assign(pos int) {
 	e := &r.param
 	e.Equal = pos
 	if n := e.NameEnd - e.NameStart; n > 0 && n < len(r.key) {
-		r.key[n] = '='
+		r.key[n] = r.plan.syntax.Assign
 		e.ID, _ = r.plan.keys.Prefix(r.key[:n+1])
 	}
 	k := &r.plan.entries[e.ID]
@@ -248,7 +254,7 @@ func (r *MIMEReader) step(c byte, out *MIMEParameter) bool {
 	pos := r.facts.End
 	r.facts.End++
 	e := &r.param
-	if c == ';' && r.state != mimeQuoted && r.state != mimeEscape && !(r.state == mimeDouble && r.doubleText) {
+	if c == r.plan.syntax.Separator && r.state != mimeQuoted && r.state != mimeEscape && !(r.state == mimeDouble && r.doubleText) {
 		ok := r.commit(pos, out)
 		r.begin(pos + 1)
 		return ok
@@ -258,13 +264,13 @@ func (r *MIMEReader) step(c byte, out *MIMEParameter) bool {
 		if i := pos - r.facts.EssenceStart; r.plan.essences != nil && i < len(r.key)-1 {
 			r.key[i] = c
 		}
-		if !cookieSpace(c) {
+		if !r.plan.syntax.trim[c] {
 			r.facts.EssenceEnd = pos + 1
 		} else if pos == r.facts.EssenceStart {
 			r.facts.EssenceStart, r.facts.EssenceEnd = pos+1, pos+1
 		}
 	case mimeKey:
-		if c == '=' {
+		if c == r.plan.syntax.Assign {
 			if e.NameStart == pos {
 				// Skip a stray '=' and look for the next complete assignment.
 				r.facts.Status |= Invalid | Recovered
@@ -272,22 +278,22 @@ func (r *MIMEReader) step(c byte, out *MIMEParameter) bool {
 			} else {
 				r.assign(pos)
 			}
-		} else if chunkSpace(c) && pos == e.NameStart {
+		} else if r.plan.syntax.pad[c] && pos == e.NameStart {
 			e.NameStart, e.NameEnd = pos+1, pos+1
 		} else {
 			if i := pos - e.NameStart; i < len(r.key)-1 {
 				r.key[i] = c
 			}
-			if !chunkSpace(c) {
+			if !r.plan.syntax.pad[c] {
 				e.NameEnd = pos + 1
 			}
 		}
 	case mimeBeforeValue:
-		if chunkSpace(c) {
+		if r.plan.syntax.pad[c] {
 			e.ValueStart, e.ValueEnd = pos+1, pos+1
 			break
 		}
-		if c == '"' || c == '\'' && r.plan.single {
+		if c == r.plan.syntax.Quote || c == r.plan.syntax.OtherQuote && r.plan.single {
 			e.Quote = c
 			e.ValueStart, e.ValueEnd = pos+1, pos+1
 			r.state = mimeQuoted
@@ -297,7 +303,7 @@ func (r *MIMEReader) step(c byte, out *MIMEParameter) bool {
 		r.state = mimeBare
 		fallthrough
 	case mimeBare:
-		if c == ',' && !r.commaSeen && r.plan.entries[e.ID].CommaList {
+		if c == r.plan.syntax.Joined && !r.commaSeen && r.plan.entries[e.ID].CommaList {
 			r.commaSeen = true
 			if pos > e.ValueStart {
 				e.ValueEnd, e.Name, e.ValueTags = r.trim, r.trimName, r.trimTags
@@ -306,8 +312,8 @@ func (r *MIMEReader) step(c byte, out *MIMEParameter) bool {
 				break
 			}
 		}
-		r.value(c, pos, !chunkSpace(c))
-		if r.plan.entries[e.ID].CommaList && !chunkSpace(c) && c != '"' && c != '\'' {
+		r.value(c, pos, !r.plan.syntax.pad[c])
+		if r.plan.entries[e.ID].CommaList && !r.plan.syntax.pad[c] && c != r.plan.syntax.Quote && c != r.plan.syntax.OtherQuote {
 			r.trim, r.trimName, r.trimTags = pos+1, e.Name, e.ValueTags
 		}
 	case mimeQuoted:
@@ -315,7 +321,7 @@ func (r *MIMEReader) step(c byte, out *MIMEParameter) bool {
 			r.state = mimeAfterQuote
 			break
 		}
-		if c == '\\' {
+		if c == r.plan.syntax.Escape {
 			r.state = mimeEscape
 			e.Escaped = true
 		}
@@ -328,21 +334,21 @@ func (r *MIMEReader) step(c byte, out *MIMEParameter) bool {
 			// Imported records can double both delimiters. Delay the
 			// empty value while there is an unresolved quote pair.
 			r.state = mimeDouble
-			r.doubleText = !chunkSpace(c)
+			r.doubleText = !r.plan.syntax.pad[c]
 			r.value(e.Quote, pos-1, false)
 			r.value(c, pos, false)
 		}
-		if !chunkSpace(c) {
+		if !r.plan.syntax.pad[c] {
 			e.Status |= Invalid | Recovered
 		}
 	case mimeDouble:
 		// Keep semicolons inside the pair. A new assignment before
 		// closure is a recovery point. Track only its bounded key and
 		// offsets, so an unfinished quote never requires a rewind.
-		if c == ';' {
+		if c == r.plan.syntax.Separator {
 			r.doubleCut, r.maybeStart, r.maybeEnd = pos, pos+1, pos+1
 		} else if r.doubleCut != 0 {
-			if c == '=' && r.maybeEnd > r.maybeStart {
+			if c == r.plan.syntax.Assign && r.maybeEnd > r.maybeStart {
 				cut, start, end := r.doubleCut, r.maybeStart, r.maybeEnd
 				ok := r.commit(cut, out)
 				r.begin(cut + 1)
@@ -350,13 +356,13 @@ func (r *MIMEReader) step(c byte, out *MIMEParameter) bool {
 				r.assign(pos)
 				return ok
 			}
-			if chunkSpace(c) && pos == r.maybeStart {
+			if r.plan.syntax.pad[c] && pos == r.maybeStart {
 				r.maybeStart, r.maybeEnd = pos+1, pos+1
 			} else {
 				if i := pos - r.maybeStart; i < len(r.key)-1 {
 					r.key[i] = c
 				}
-				if !chunkSpace(c) {
+				if !r.plan.syntax.pad[c] {
 					r.maybeEnd = pos + 1
 				}
 			}
@@ -371,7 +377,7 @@ func (r *MIMEReader) step(c byte, out *MIMEParameter) bool {
 			}
 			break
 		}
-		if !chunkSpace(c) {
+		if !r.plan.syntax.pad[c] {
 			e.Status |= Invalid | Recovered
 			r.doubleText = true
 		}
@@ -394,7 +400,7 @@ func (r *MIMEReader) commit(end int, out *MIMEParameter) bool {
 	case mimeEssence:
 		n := r.facts.EssenceEnd - r.facts.EssenceStart
 		if r.plan.essences != nil && n > 0 && n < len(r.key) {
-			r.key[n] = ';'
+			r.key[n] = r.plan.syntax.Separator
 			r.facts.EssenceID, _ = r.plan.essences.Prefix(r.key[:n+1])
 		}
 		return false

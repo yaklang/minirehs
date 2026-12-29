@@ -14,7 +14,7 @@ type RecordChunkSpec struct {
 
 type RecordChunkPlan struct {
 	framing             ChunkPlan
-	trailers            *HeaderPlan
+	trailers            *PropertyPlan
 	marks               *LiteralMask
 	maxLines, maxDigits int
 }
@@ -59,7 +59,7 @@ type RecordChunkReader struct {
 	data                                             []byte
 	spans                                            []GrammarSpan
 	trailers                                         []RecordChunkTrailer
-	h                                                bodyHeader
+	h                                                nestedProperty
 	line                                             int
 	initial                                          [2]byte
 	state                                            uint16
@@ -133,7 +133,7 @@ func (r *RecordChunkReader) Feed(src []byte, final bool) error {
 	}
 	var e ChunkEvent
 	for !r.stopTransfer && !r.transfer.Done() && (len(src) > 0 || final) {
-		n, ok, err := r.transfer.next(src, final && len(src) == 0, &e, nil, r)
+		n, ok, err := r.transfer.next(src, final && len(src) == 0, &e, r)
 		if err != nil {
 			return err
 		}

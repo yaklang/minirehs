@@ -14,7 +14,7 @@ type RequestRecordSpec struct {
 	// optional head, target and field consumers with Head, Path and Fields.
 	Fields        []RecordHTTPField
 	Head          *LiteralMask
-	Extra, Inline *HeaderPlan
+	Extra, Inline *PropertyPlan
 	Markers       []string
 	MarkerOffset  int
 	Continuation  *LiteralMask
@@ -23,7 +23,7 @@ type RequestRecordSpec struct {
 
 type RequestRecordPlan struct {
 	records       *RecordHTTPPlan
-	extra, inline *HeaderPlan
+	extra, inline *PropertyPlan
 	markers, fold *LiteralMask
 	firstHit      int
 	path          *PathPlan
@@ -38,7 +38,7 @@ func CompileRequestRecordPlan(s RequestRecordSpec) (*RequestRecordPlan, error) {
 		return nil, errors.New("ragel: invalid request record declaration")
 	}
 	p := &RequestRecordPlan{records: s.Records, extra: s.Extra, inline: s.Inline, fold: s.Continuation, path: s.Path,
-		pseudoPath: s.Records.pseudo.identify([]byte("path")).ID}
+		pseudoPath: s.Records.pseudo.Identify([]byte("path")).ID}
 	if s.Fields != nil {
 		var err error
 		p.records, err = CompileRecordHTTPPlan(RecordHTTPSpec{
@@ -106,7 +106,7 @@ type requestRecordState struct {
 	path                          PathReader
 	pad, beforeSpace, versionPath PathFacts
 	space, word, cr               int
-	inline                        bodyHeader
+	inline                        nestedProperty
 	inlineState, foldState        uint16
 	padded, inlineActive          bool
 }
@@ -166,7 +166,7 @@ func (x *requestRecordState) endTarget() {
 	}
 }
 
-func (x *requestRecordState) start(r *StartReader, pos int, c byte) {
+func (x *requestRecordState) start(r *RowReader, pos int, c byte) {
 	if x.mode != RequestLine {
 		return
 	}
@@ -176,10 +176,10 @@ func (x *requestRecordState) start(r *StartReader, pos int, c byte) {
 	if c == '\r' && x.cr < 0 {
 		x.cr = pos
 	}
-	switch i := pos - r.event.Start; {
-	case i == r.event.Primary.HeadEnd:
+	switch i := pos - r.facts.Start; {
+	case i == r.facts.Primary.HeadEnd:
 		x.beginTarget(pos + 1)
-	case i > r.event.Primary.HeadEnd:
+	case i > r.facts.Primary.HeadEnd:
 		x.target(pos, c)
 	}
 	if x.p.markers == nil || x.f.Inline {
@@ -187,7 +187,7 @@ func (x *requestRecordState) start(r *StartReader, pos int, c byte) {
 	}
 	if x.inlineActive {
 		h := &x.inline
-		if h.Start == pos && chunkSpace(c) {
+		if h.Start == pos && (c == ' ' || c == '\t') {
 			h.begin(pos + 1)
 		} else {
 			h.put(x.p.inline, pos, c, recordHTTPSpace(c))
@@ -199,24 +199,24 @@ func (x *requestRecordState) start(r *StartReader, pos int, c byte) {
 	}
 	var hit uint64
 	x.inlineState, hit, _ = x.p.markers.Step(x.inlineState, c)
-	if hit != 0 && pos-r.event.Start+1 >= x.p.firstHit {
+	if hit != 0 && pos-r.facts.Start+1 >= x.p.firstHit {
 		x.inline.begin(pos + 1)
 		x.inlineActive = true
 	}
 }
 
-func (x *requestRecordState) endStart(r *StartReader) {
+func (x *requestRecordState) endStart(r *RowReader) {
 	if x.mode != RequestLine {
 		return
 	}
 	x.endTarget()
 	x.f.InteriorCR = x.cr >= 0 && x.cr < x.f.LineEnd
-	if x.word >= 0 && x.word-r.event.Start == r.marker {
+	if x.word >= 0 && x.word-r.facts.Start == r.facts.Mark {
 		x.f.Version = x.word + 1
 		x.f.TargetEnd = x.word
 		x.f.Path = x.versionPath
 	}
-	if !x.p.selected && !r.event.RecordValid {
+	if !x.p.selected && !r.facts.Matched {
 		x.f.Headers = 1
 	}
 }
@@ -250,7 +250,7 @@ func (x *requestRecordState) field(v *recordHTTPFieldReader, pos int, c byte) {
 	}
 	if h.Delimiter == pos && h.ID == 0 && x.p.extra != nil {
 		if n := h.NameEnd - h.NameStart; n > 0 && n <= len(h.name) {
-			e.ExtraID = x.p.extra.identify(h.name[:n]).ID
+			e.ExtraID = x.p.extra.Identify(h.name[:n]).ID
 		}
 	}
 	if x.mode != RequestPseudo || h.Delimiter != h.Start || pos == h.Start {
@@ -340,10 +340,10 @@ func (p *RequestRecordPlan) Field(src []byte) RecordHTTPLine {
 	return r.field.finish(&r, &out, len(src), len(src), false)
 }
 
-func (p *RequestRecordPlan) Names(key []byte) (main, extra HeaderIdentity) {
-	main = p.records.headers.identify(key)
+func (p *RequestRecordPlan) Names(key []byte) (main, extra PropertyIdentity) {
+	main = p.records.headers.Identify(key)
 	if main.ID == 0 && p.extra != nil {
-		extra = p.extra.identify(key)
+		extra = p.extra.Identify(key)
 	}
 	return
 }

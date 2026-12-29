@@ -47,8 +47,8 @@ func TestGrammarDeadBranchesStillValidated(t *testing.T) {
 	if _, err := CompileSchema(Schema{Grammar: Grammar{Triggers: []Trigger{{dead(HasBoundary(1)), ProjectForm}}}}); err == nil {
 		t.Error("accepted late activation")
 	}
-	if _, err := CompileCookieSchema(CookieSchema{Fragment: Schema{Grammar: Grammar{Triggers: []Trigger{{Condition{}, ProjectForm}}}}}); err == nil {
-		t.Error("accepted disabled Cookie activation")
+	if _, err := CompileListSchema(ListSchema{Fields: ListSpec{Syntax: fixtureList}, Fragment: Schema{Grammar: Grammar{Triggers: []Trigger{{Condition{}, ProjectForm}}}}}); err == nil {
+		t.Error("accepted disabled list activation")
 	}
 }
 

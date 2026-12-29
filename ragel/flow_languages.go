@@ -1,0 +1,496 @@
+package ragel
+
+import (
+	"errors"
+	"math/bits"
+)
+
+// LanguageSpec collects the same observations over alternative spellings.
+// View zero is the submitted track. Later views refer to the zero-based
+// ordinal of a previous view, so a cycle cannot be expressed.
+type LanguageSpec struct {
+	Scope     *LanguageScope
+	Terms     *LiteralMask
+	Radix     *RadixSeries
+	Span      *LanguageSpan
+	Prefix    *LanguageHead
+	Forms     []string
+	MaxStates int
+	Views     []LanguageView
+	Head      [2][256]uint64
+}
+type LanguageView struct {
+	Omit                [4]uint64
+	Parent              int
+	Escape              *EscapePlan
+	Percent             *PercentPlan
+	DropOpen, DropClose string
+}
+type LanguagePlan struct {
+	scope  *LanguageScope
+	terms  *LiteralMask
+	radix  *radixSeriesPlan
+	span   LanguageSpan
+	prefix *LanguageHead
+	forms  []*asciiSubset
+	nodes  []languageNode
+	heads  [2][256]uint64
+}
+type languageNode struct {
+	LanguageView
+	// include all descendants in the activation set until a path
+	// diverges. A newly forked path borrows its parent's prior reduction.
+	forks   [256]uint16
+	subtree uint16
+	next    [16]uint8
+}
+
+func CompileLanguages(s LanguageSpec) (*LanguagePlan, error) {
+	if len(s.Views) > 15 || s.Terms == nil && len(s.Forms) == 0 {
+		return nil, errors.New("ragel: invalid language subscriptions")
+	}
+	p := &LanguagePlan{terms: s.Terms, nodes: make([]languageNode, len(s.Views)+1), heads: s.Head}
+	if s.Scope != nil {
+		if s.Terms == nil || s.Scope.Begin == [4]uint64{} || s.Scope.End == [4]uint64{} {
+			return nil, errors.New("ragel: invalid language scope")
+		}
+		q := *s.Scope
+		p.scope = &q
+	}
+	if s.Radix != nil {
+		q, err := compileRadixSeries(*s.Radix)
+		if err != nil {
+			return nil, err
+		}
+		p.radix = q
+	}
+	if s.Prefix != nil {
+		if s.Prefix.Starts == nil || len(s.Prefix.Starts.next) < 2 || s.Prefix.Starts.output[1] != 0 {
+			return nil, errors.New("ragel: invalid prefix machine")
+		}
+		copyHead := *s.Prefix
+		if v := copyHead.Capture; v != nil {
+			if v.Open == 0 || v.Open&(v.Open-1) != 0 || v.Open&v.Again != 0 || v.Terms == nil || v.Form == nil || len(v.Form.next) < 2 {
+				return nil, errors.New("ragel: invalid encoded capture")
+			}
+			clone := *v
+			copyHead.Capture = &clone
+		}
+		p.prefix = &copyHead
+	}
+	if s.Span != nil {
+		if s.Terms == nil || s.Span.After == 0 || s.Span.Whole == nil || len(s.Span.Whole.next) < 2 {
+			return nil, errors.New("ragel: incomplete span")
+		}
+		p.span = *s.Span
+	}
+	if len(s.Forms) > 0 {
+		expr := make([]string, len(s.Forms))
+		for i, term := range s.Forms {
+			expr[i] = "(?s:.*)(?:" + term + ")"
+		}
+		q, err := classifierSubsets(expr, s.MaxStates)
+		if err != nil {
+			return nil, err
+		}
+		if len(q) == 0 || q[0].accept {
+			return nil, errors.New("ragel: language search accepts empty")
+		}
+		p.forms = q
+	}
+	for i, v := range s.Views {
+		if v.Parent < 0 || v.Parent > i {
+			return nil, errors.New("ragel: forward language reference")
+		}
+		n := &p.nodes[i+1]
+		n.LanguageView = v
+		modes := 0
+		if v.Omit != [4]uint64{} {
+			modes++
+		}
+		if v.Escape != nil {
+			if !v.Escape.keep || !v.Escape.byteOnly {
+				return nil, errors.New("ragel: language requires literal octet recovery")
+			}
+			modes++
+		}
+		if v.Percent != nil {
+			o := v.Percent.options
+			if o.Reject != [4]uint64{} || o.RequireUTF8 || !o.AllowMalformed || o.PreserveEscapedNUL {
+				return nil, errors.New("ragel: language requires total byte map")
+			}
+			modes++
+		}
+		if v.DropOpen != "" || v.DropClose != "" {
+			if v.DropOpen == "" || v.DropClose == "" || len(v.DropOpen) > 16 || len(v.DropClose) > 16 {
+				return nil, errors.New("ragel: invalid elision")
+			}
+			// Failure links allow self-overlapping terminators.
+			for k := 1; k < len(v.DropClose); k++ {
+				l := n.next[k-1]
+				for l > 0 && v.DropClose[k] != v.DropClose[l] {
+					l = n.next[l-1]
+				}
+				if v.DropClose[k] == v.DropClose[l] {
+					l++
+				}
+				n.next[k] = l
+			}
+			modes++
+		}
+		if modes != 1 {
+			return nil, errors.New("ragel: each view needs one transform")
+		}
+	}
+	for j := len(p.nodes) - 1; j > 0; j-- {
+		n := &p.nodes[j]
+		bit := uint16(1) << uint(j)
+		n.subtree |= bit
+		parent := &p.nodes[n.Parent]
+		parent.subtree |= n.subtree
+		for k, f := range n.forks {
+			switch {
+			case n.Omit[k>>6]&(1<<(k&63)) != 0, n.Escape != nil && k == '\\', n.Percent != nil && n.Percent.literal[k] != uint16(k), n.DropOpen != "" && k == int(n.DropOpen[0]):
+				// The parent gets the first chance to transform a symbol.
+				// Descendants see its output, never the consumed symbol.
+				parent.forks[k] |= bit
+			default:
+				parent.forks[k] |= f
+			}
+		}
+	}
+	return p, nil
+}
+
+// LanguageFacts contains only declared classes. Bytes is the number of
+// committed output symbols. SourceBytes belongs to the original track.
+type LanguageFacts struct {
+	Embedded           RadixCaptureFacts
+	Scoped             [2]uint64
+	Radix              RadixSeriesFacts
+	Span               LanguageSpanFacts
+	Mask               [4]uint64
+	Terms              [2]uint64
+	Prefix             uint64
+	Head, Forms        uint64
+	Bytes, SourceBytes int
+}
+
+func (f LanguageFacts) Has(b byte) bool { return f.Mask[b>>6]&(uint64(1)<<(b&63)) != 0 }
+
+type languageState struct {
+	capture            radixCaptureState
+	inScope            bool
+	series             radixSeriesState
+	facts              LanguageFacts
+	remain             uint64
+	word, span, prefix uint16
+	inSpan             bool
+	form               DFAState
+}
+type languageFork struct {
+	languageState
+	buf      [16]byte
+	n, close uint8
+	inside   bool
+	links    uint16
+}
+type languageCursor struct {
+	plan   *LanguagePlan
+	cells  []languageFork
+	active uint16
+	closed bool
+}
+
+func (r *languageCursor) reset(p *LanguagePlan) {
+	cells := r.cells
+	if cap(cells) < len(p.nodes) {
+		cells = make([]languageFork, len(p.nodes))
+	} else {
+		cells = cells[:len(p.nodes)]
+		clear(cells)
+	}
+	*r = languageCursor{plan: p, cells: cells, active: 1}
+}
+func (r *languageCursor) push(b byte) {
+	if r != nil && !r.closed {
+		r.emit(0, b)
+	}
+}
+func (r *languageCursor) emit(i int, b byte) {
+	p, z := r.plan, &r.cells[i]
+	// A child owns its path from the first nonidentity transition.
+	for mask := p.nodes[i].forks[b] &^ r.active; mask != 0; mask &= mask - 1 {
+		k := bits.TrailingZeros16(mask)
+		parent := p.nodes[k].Parent
+		for r.active&(1<<parent) == 0 {
+			parent = p.nodes[parent].Parent
+		}
+		if parent != i {
+			continue
+		}
+		dst := &r.cells[k]
+		dst.languageState = z.languageState
+		// Reparent any already divergent children now below this fork.
+		dst.links = z.links & p.nodes[k].subtree
+		z.links = z.links&^dst.links | 1<<k
+		r.active |= 1 << k
+	}
+	if z.links != 0 {
+		for m := z.links; m != 0; m &= m - 1 {
+			r.transform(bits.TrailingZeros16(m), b, false)
+		}
+	}
+	f := &z.facts
+	if x := p.prefix; x != nil && f.Prefix == 0 {
+		if f.Bytes == 0 {
+			z.prefix = 1
+		}
+		if z.remain != 0 {
+			if x.Continue[b>>6]&(1<<(b&63)) == 0 {
+				z.remain = 0
+			} else {
+				z.remain >>= 1
+			}
+		}
+		if b < 128 {
+			z.prefix = x.Starts.next[z.prefix][b]
+		} else {
+			z.prefix = 1
+		}
+		hits := x.Starts.output[z.prefix]
+		if q := x.Capture; q != nil {
+			z.capture.put(q, &f.Embedded, b, hits)
+			hits &^= q.Open | q.Again
+		}
+		z.remain |= hits
+		f.Prefix = z.remain & 1
+	}
+	if p.radix != nil {
+		z.series.put(p.radix, &f.Radix, b, f.Bytes)
+	}
+	if f.Bytes < 2 {
+		f.Head |= p.heads[f.Bytes][b]
+	}
+	f.Bytes++
+	f.Mask[b>>6] |= uint64(1) << (b & 63)
+	if p.terms != nil {
+		next, a, c := p.terms.Step(z.word, b)
+		z.word = next
+		f.Terms[0] |= a
+		f.Terms[1] |= c
+		if sc := p.scope; sc != nil {
+			if z.inScope {
+				if sc.End[b>>6]&(1<<(b&63)) != 0 {
+					z.inScope = false
+				} else {
+					f.Scoped[0] |= a
+					f.Scoped[1] |= c
+				}
+			}
+			if sc.Begin[b>>6]&(1<<(b&63)) != 0 {
+				z.inScope = true
+			}
+		}
+		if p.span.After != 0 && (z.inSpan || a&p.span.After != 0) {
+			z.observeSpan(&p.span, a, b)
+		}
+	}
+	if len(p.forms) > 0 {
+		if b < 128 {
+			z.form = p.forms[z.form].next[b]
+		} else {
+			z.form = 0
+		}
+		f.Forms |= p.forms[z.form].output
+	}
+}
+func (r *languageCursor) transform(i int, b byte, end bool) {
+	n, s := &r.plan.nodes[i], &r.cells[i]
+	if !end {
+		if n.Omit != [4]uint64{} {
+			if n.Omit[b>>6]&(1<<(b&63)) == 0 {
+				r.emit(i, b)
+			}
+			return
+		}
+		if s.inside {
+			for s.close > 0 && n.DropClose[s.close] != b {
+				s.close = n.next[s.close-1]
+			}
+			if n.DropClose[s.close] == b {
+				s.close++
+			}
+			if int(s.close) == len(n.DropClose) {
+				s.inside = false
+				s.close = 0
+			}
+			return
+		}
+		if s.n == 0 {
+			if n.Escape != nil && b != '\\' || n.DropOpen != "" && n.DropOpen[0] != b {
+				r.emit(i, b)
+				return
+			}
+			if n.Percent != nil && b != '%' {
+				r.emit(i, byte(n.Percent.literal[b]))
+				return
+			}
+		}
+		s.buf[s.n] = b
+		s.n++
+	}
+	for s.n != 0 {
+		a := s.buf[:s.n]
+		take, out := 1, a[0]
+		switch {
+		case n.Escape != nil && a[0] == '\\':
+			want := 2
+			if len(a) > 1 {
+				switch n.Escape.action[a[1]] {
+				case escapePair:
+					want = 4
+				case escapeUnit:
+					want = 6
+				}
+			}
+			if !end && len(a) < want {
+				return
+			}
+			var dst [1]byte
+			_, _, _, used := n.Escape.decode(dst[:0], a, nil, nil, 0)
+			out, take = dst[0], used
+		case n.Percent != nil:
+			if a[0] == '%' {
+				if !end && len(a) < 3 {
+					return
+				}
+				if x, ok := escapeOctet(a[1:]); ok {
+					out, take = byte(n.Percent.escaped[x]), 3
+				}
+			} else {
+				out = byte(n.Percent.literal[a[0]])
+			}
+		case n.DropOpen != "":
+			same := true
+			for j := range a {
+				if a[j] != n.DropOpen[j] {
+					same = false
+					break
+				}
+			}
+			if same && len(a) < len(n.DropOpen) && !end {
+				return
+			}
+			if same && len(a) == len(n.DropOpen) {
+				s.inside = true
+				s.n = 0
+				return
+			}
+		}
+		s.n -= uint8(take)
+		copy(s.buf[:s.n], a[take:])
+		r.emit(i, out)
+	}
+}
+func (r *languageCursor) finish() {
+	if r == nil || r.closed {
+		return
+	}
+	for i := 1; i < len(r.cells); i++ {
+		if r.active&(1<<i) != 0 {
+			r.transform(i, 0, true)
+		}
+	}
+	r.closed = true
+}
+func (r *languageCursor) facts(i int, width int) (LanguageFacts, bool) {
+	if r == nil || !r.closed || i < 0 || i >= len(r.cells) || r.cells[0].facts.Bytes != width {
+		return LanguageFacts{}, false
+	}
+	for r.active&(1<<i) == 0 {
+		i = r.plan.nodes[i].Parent
+	}
+	z := &r.cells[i]
+	f := z.facts
+	if z.inSpan {
+		f.Span.add(r.plan.span.Whole.output[z.span])
+	}
+	f.SourceBytes = width
+	return f, true
+}
+
+// Language returns the committed reductions of one declared path. Unknown
+// tracks or a source width mismatch never produce a negative certificate.
+func (a FlowActions) Language(t TrackKind, i int) (LanguageFacts, bool) {
+	if a.Status() != 0 || a.state.partitioned || a.state.plan.languages == nil || t > TrackDecoded {
+		return LanguageFacts{}, false
+	}
+	n := a.state.cursor
+	if t == TrackDecoded {
+		if !a.state.lane.Stats.HasDecoded {
+			return LanguageFacts{}, false
+		}
+		n = a.state.lane.Stats.NormLen
+	}
+	return a.state.lang[t].facts(i, n)
+}
+
+// LanguageSpan matches a sequence after a term, ending before any stop,
+// before a replacement activation or at EOF. The opener and the stop are
+// excluded. Only the selected language outcomes survive past each span.
+type LanguageSpan struct {
+	After uint64
+	Stops [4]uint64
+	Whole *ASCIIClassifier
+	// A nonzero byte maps high input symbols to a declared ASCII class.
+	HighAs byte
+}
+type LanguageSpanFacts struct {
+	Terms     uint64
+	Count     int
+	All, Some uint64
+}
+
+func (f *LanguageSpanFacts) add(v uint64) {
+	if f.Count == 0 {
+		f.All = v
+	} else {
+		f.All &= v
+	}
+	f.Some |= v
+	f.Count++
+}
+func (z *languageState) observeSpan(s *LanguageSpan, hit uint64, b byte) {
+	if z.inSpan {
+		if s.Stops[b>>6]&(1<<(b&63)) != 0 || hit&s.After != 0 {
+			z.facts.Span.add(s.Whole.output[z.span])
+			z.inSpan = false
+		} else {
+			if b >= 128 && s.HighAs != 0 {
+				b = s.HighAs
+			}
+			z.facts.Span.Terms |= hit
+			z.span = s.Whole.next[z.span][b]
+		}
+	}
+	if hit&s.After != 0 {
+		z.inSpan = true
+		z.span = 1
+	}
+}
+
+// LanguageHead treats bit k in Starts as a prefix that still requires
+// k consecutive symbols in Continue. Pending widths share one bounded
+// bitset instead of multiplying the classifier's states.
+type LanguageHead struct {
+	Capture  *RadixCapture
+	Starts   *ASCIIClassifier
+	Continue [4]uint64
+}
+
+// LanguageScope also retains terminal outputs occurring strictly between
+// a begin symbol and its next end symbol. This is a conservative endpoint
+// condition. Consumers requiring the entire word inside the scope must
+// separately validate its start.
+type LanguageScope struct{ Begin, End [4]uint64 }

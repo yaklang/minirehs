@@ -18,7 +18,7 @@ type RegionLimits struct {
 type RegionStats struct {
 	Seen, Scanned, Skipped int
 	Bytes, Batches         int
-	FastScalars int
+	FastScalars            int
 }
 
 // RegionVisitor receives a completed, independent scan in submission order.
@@ -419,6 +419,9 @@ func (s *RegionScanner) Flush() error {
 		lanes[i].fieldRole = r
 		lanes[i].roleSkipSubs = s.roleSkipFor(r)
 		lanes[i].fastPolicy = s.fastPolicies[i]
+		if WorkEnabled {
+			s.workLane(lanes[i], s.ids[i])
+		}
 	}
 	var err error
 	if s.shared.enabled {
@@ -543,6 +546,9 @@ func (s *RegionScanner) flushArena() error {
 			lanes[i].fieldRole = r
 			lanes[i].roleSkipSubs = s.roleSkipFor(r)
 			lanes[i].fastPolicy = a.policies[i]
+			if WorkEnabled {
+				s.workLane(lanes[i], a.ids[i])
+			}
 		}
 		if err := s.program.scanStreamArenaWS(a.data[:n], s.ctx, s.opts, lanes, a.modes[:n], s.ensureExecWS()); err != nil {
 			s.abort()
@@ -581,6 +587,9 @@ func (s *RegionScanner) flushArena() error {
 					if a.modes[i] == a.modes[j] && a.roles[i] == a.roles[j] && a.policies[i] == a.policies[j] &&
 						bytes.Equal(d, a.data[j]) {
 						a.canonLane[i] = a.canonLane[j]
+						if WorkEnabled && s.outputs != nil && s.outputs.work != nil {
+							s.outputs.work.visit(WorkEvent{Kind: WorkAlias, Index: a.ids[i], Hi: len(d)})
+						}
 						a.sourceSlot[i] = a.sourceSlot[j]
 						continue
 					}
@@ -590,6 +599,9 @@ func (s *RegionScanner) flushArena() error {
 			sc.fieldRole = r
 			sc.roleSkipSubs = s.roleSkipFor(r)
 			sc.fastPolicy = a.policies[i]
+			if WorkEnabled {
+				s.workLane(sc, a.ids[i])
+			}
 			a.canonLane[i] = sc
 			if eligible {
 				a.bucketEpoch[h] = a.bucketGen

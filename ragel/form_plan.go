@@ -107,9 +107,10 @@ type FormDetails struct {
 // FormCursor borrows a single collection. A compact cursor never owns a
 // lexer or an expression stack when no component grammar was requested.
 type FormCursor struct {
-	p      *FormPlan
-	data   []byte
-	native formCursorNative
+	p          *FormPlan
+	data       []byte
+	native     formCursorNative
+	projection *formComponents
 	formScan
 }
 
@@ -171,6 +172,20 @@ func (c *FormCursor) Copy(dst []byte, start, end int) (changed, ok bool) {
 // delimiter. Only raw delimiters affect framing. An invalid index cannot
 // invalidate the original field or a later projection.
 func (c *FormCursor) Next(out *FormPair, index *FormIndex) bool {
+	if x := c.projection; x != nil {
+		if c.pos == len(c.data) {
+			return false
+		}
+		start := c.pos
+		_ = x.start(start)
+		ok := c.read(c.p, c.data[start:], true, out, index, x, false)
+		n := c.end - start
+		if out.Equal >= 0 {
+			n--
+		}
+		x.stream.stats.RawBytes += n
+		return ok
+	}
 	if c.native.extBuf != nil {
 		if ok, handled := c.nextNative(out, index); handled {
 			return ok

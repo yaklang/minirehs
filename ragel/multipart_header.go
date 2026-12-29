@@ -5,7 +5,7 @@ package ragel
 // its trimmed length fits the fold budget. Only this bounded suffix is
 // held for that decision. Large, unfolded values remain span-only.
 type multipartHeaderState struct {
-	bodyHeader
+	nestedProperty
 	field                        multipartFieldPlan
 	params                       MIMEReader
 	media, mediaTail             MediaReader
@@ -20,7 +20,7 @@ type multipartHeaderState struct {
 }
 
 func (h *multipartHeaderState) start(pos int) {
-	h.bodyHeader.begin(pos)
+	h.nestedProperty.begin(pos)
 	h.open = true
 	h.field = multipartFieldPlan{}
 	h.logicalEnd, h.wireEnd, h.next = pos, pos, pos
@@ -85,9 +85,9 @@ func (h *multipartHeaderState) put(p *MultipartPlan, scope MultipartScope, sink 
 	if h.folded {
 		h.origin[pos-h.Start+1] = wireNext
 	}
-	space := cookieSpace(c)
+	space := p.headers.trim[c]
 	value := h.Delimiter >= 0
-	h.bodyHeader.put(p.headers, pos, c, space)
+	h.nestedProperty.put(p.headers, pos, c, space)
 	if !value {
 		if h.Delimiter >= 0 {
 			h.selectField(p)
@@ -125,15 +125,15 @@ func (h *multipartHeaderState) put(p *MultipartPlan, scope MultipartScope, sink 
 	}
 }
 
-func (h *multipartHeaderState) addContinuation(pos int, c byte) {
-	if h.contStart == pos && cookieSpace(c) {
+func (h *multipartHeaderState) addContinuation(p *MultipartPlan, pos int, c byte) {
+	if h.contStart == pos && p.headers.trim[c] {
 		h.contStart, h.contEnd = pos+1, pos+1
 		return
 	}
 	if i := pos - h.contStart; i < len(h.cont) {
 		h.cont[i] = c
 	}
-	if !cookieSpace(c) {
+	if !p.headers.trim[c] {
 		h.contEnd = pos + 1
 	}
 }
@@ -157,7 +157,7 @@ func (h *multipartHeaderState) endLine(p *MultipartPlan, scope MultipartScope, s
 
 func (h *multipartHeaderState) commit(scope MultipartScope, sink *MultipartSink) GrammarStatus {
 	h.open = false
-	ev := MultipartHeader{MultipartScope: scope, HeaderEvent: h.bodyHeader.finish(h.logicalEnd, h.next), Folded: h.folded}
+	ev := MultipartHeader{MultipartScope: scope, PropertyEvent: h.nestedProperty.finish(h.logicalEnd, h.next), Folded: h.folded}
 	ev.End = h.wireEnd
 	ev.Terminated = h.next > h.wireEnd
 	if !ev.Terminated {

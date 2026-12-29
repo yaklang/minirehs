@@ -36,17 +36,26 @@ type MemberComparison struct {
 // comparison form, or both. A form can only match an actual ASCII key.
 // Two projections never certify a match, even if they look identical.
 func (s *MemberTable) Compare(scope int, key, mixed []byte, kind AtomKind, value []byte, decoded bool) MemberComparison {
-	return s.compare(scope, key, mixed, kind, value, decoded, false)
+	return s.compare(scope, key, mixed, kind, value, decoded, false, nil)
 }
 
 // CompareType records a known scalar kind without claiming an exact
 // spelling. Only distinct types on an exact key can prove inequality.
 // A later exact value of the same kind may supply the first spelling.
 func (s *MemberTable) CompareType(scope int, key []byte, kind AtomKind, decoded bool) MemberComparison {
-	return s.compare(scope, key, nil, kind, nil, decoded, true)
+	return s.compare(scope, key, nil, kind, nil, decoded, true, nil)
 }
 
-func (s *MemberTable) compare(scope int, key, mixed []byte, kind AtomKind, value []byte, decoded, typeOnly bool) MemberComparison {
+// CompareIndexed also gives consumers an index for comparisons of complete,
+// exact bindings of the same kind. The index belongs to this table for its
+// lifetime. Partial keys, mixed-script matches and type changes return -1.
+func (s *MemberTable) CompareIndexed(scope int, key, mixed []byte, kind AtomKind, value []byte, decoded bool) (MemberComparison, int) {
+	index := -1
+	result := s.compare(scope, key, mixed, kind, value, decoded, false, &index)
+	return result, index
+}
+
+func (s *MemberTable) compare(scope int, key, mixed []byte, kind AtomKind, value []byte, decoded, typeOnly bool, indexOf *int) MemberComparison {
 	result := MemberComparison{Relation: ValRelUnknown}
 	if scope < 0 || len(key)+len(mixed) == 0 || len(key) > MaxVerifySpanBytes || len(mixed) > MaxVerifySpanBytes || kind == AtomNone || len(value) > MaxVerifySpanBytes {
 		return result
@@ -83,6 +92,9 @@ func (s *MemberTable) compare(scope int, key, mixed []byte, kind AtomKind, value
 		}
 		equal := a.kind == kind && string(a.value[:a.m]) == string(value)
 		if exact {
+			if indexOf != nil && a.kind == kind {
+				*indexOf = i
+			}
 			rel := ValRelNotEqual
 			if equal {
 				rel = ValRelEqual

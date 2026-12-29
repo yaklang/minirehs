@@ -1,0 +1,575 @@
+package ragel
+
+import "errors"
+
+// ListSchema binds compact raw-field projections to List framing.
+// Fragment is evaluated only if the key did not acquire an '='. Its
+// conditions may use roles, words, classes and raw boundaries. Independent
+// value forms can be requested at a particular pair (e.g. at a quota).
+type ListSchema struct {
+	Fields        ListSpec
+	Fragment      Schema
+	ExtraForms    *ASCIIClassifier
+	MaxExtraBytes int
+}
+
+const (
+	ListFirstFragment Role = iota + 1
+	ListLaterFragment
+)
+
+type ListProgram struct {
+	values     *ExactWords
+	fields     *listActions
+	compact    *listHeadPlan
+	object     *listPercentDFA
+	fragment   *GrammarPlan
+	extra      *ASCIIClassifier
+	extraLimit int
+}
+
+// CompileListSchema snapshots the declarations. A fragment becomes
+// unambiguous only at the separator. Do not schedule a late decoder or
+// leak provisional key facts into a later fragment.
+func CompileListSchema(spec ListSchema) (*ListProgram, error) {
+	return compileListSchema(spec, nil, listFragments{})
+}
+
+func compileListSchema(spec ListSchema, names *TextPlan, projection listFragments) (*ListProgram, error) {
+	p, err := compileListActions(spec.Fields)
+	if err != nil {
+		return nil, err
+	}
+	if spec.MaxExtraBytes < 0 || spec.ExtraForms != nil && len(spec.ExtraForms.next) < 2 {
+		return nil, errors.New("ragel: invalid List value grammar")
+	}
+	g := &ListProgram{fields: p, extra: spec.ExtraForms, extraLimit: spec.MaxExtraBytes}
+	if len(spec.Fragment.Words) != 0 || len(spec.Fragment.Grammar.Rules) != 0 || len(spec.Fragment.Grammar.Triggers) != 0 {
+		f, err := CompileSchema(spec.Fragment)
+		if err != nil {
+			return nil, err
+		}
+		if f.exports != 0 || len(spec.Fragment.Grammar.Triggers) != 0 {
+			return nil, errors.New("ragel: List fragment cannot export or activate another view")
+		}
+		g.fragment = f
+	}
+	if g.fragment != nil || names != nil {
+		g.compact = compileListHead(p, g.fragment, spec.Fragment.Words, names, projection)
+		if names != nil && g.compact == nil {
+			return nil, errors.New("ragel: List head exceeds projection budget")
+		}
+	}
+	return g, nil
+}
+
+// ListEvent carries one committed, nonempty pair or fragment. Its raw
+// offsets are relative to the field, irrespective of chunk boundaries.
+// ExtraKnown distinguishes a zero classification from an inactive path.
+type ListEvent struct {
+	// FragmentPhrase and SpanPhrase are scoped separately. Only an
+	// opted-in, later, unassigned fragment may publish these outputs.
+	FragmentPhrase, SpanPhrase PhraseFacts
+	// ValueID is the exact dictionary result. ValueIndexed distinguishes a
+	// miss from an inactive or structurally inapplicable name/value pair.
+	ValueID      uint16
+	ValueIndexed bool
+	ListPair
+	// NameKnown distinguishes a negative raw-key projection from a missing one.
+	NameKnown bool
+	// FragmentSpan is present only on a committed suffix with a selected raw interval.
+	FragmentSpan ListSpan
+	// NameClasses and NameForms are the optional raw-key projection. A
+	// fragment never publishes them, even if the pending key had a match.
+	NameClasses                  Class
+	NameForms                    uint64
+	FragmentWords, FragmentFacts uint64
+	ExtraForms                   uint64
+	ExtraKnown                   bool
+	Status                       GrammarStatus
+	// PrefixExcluded is a negative proof for the declared first prefix.
+	// False includes unknown, inactive and hash-colliding spellings.
+	PrefixExcluded bool
+	// PrefixWithinLimit is set only for a committed whole-fragment form
+	// whose first separator follows an in-budget trimmed component.
+	PrefixWithinLimit bool
+}
+
+func (c *ListEvent) Has(id FactID) bool { return c.FragmentFacts&idBit(uint64(id)) != 0 }
+
+// ListNameStore holds exact names from fragmented fields within one
+// message. The caller provides bounded storage. A short buffer sets
+// DuplicateUnknown rather than turning hash equality into a match.
+// Do not share a store between messages or concurrent streams.
+type ListNameStore struct {
+	names ListNames
+	space []byte
+	used  int
+}
+
+func (n *ListNameStore) Reset(storage []byte) {
+	*n = ListNameStore{space: storage}
+}
+
+// ListReader can be resumed after any byte. Only a ListCursor borrows
+// the input slice. A reader created with Reader retains no chunk bytes.
+type ListReader struct {
+	proof                         listCheckpoint
+	grammar                       *ListProgram
+	names                         *ListNameStore
+	projection                    *ListProjection
+	pos                           int
+	last                          GrammarStatus
+	started, afterSeparator, done bool
+	headStart                     uint16
+	pair                          listScan
+}
+
+type listScan struct {
+	ledger            *ListValues
+	slot              uint8
+	mismatch          bool
+	literal           uint16
+	marks             windowCursor
+	words             listWordState
+	event             ListEvent
+	head, actions     uint16
+	tail              listContinuation
+	pendingClasses    Class
+	nameState, starts uint64
+	// These observers are mutually exclusive: accumulated name hits for
+	// the general key matcher or prefix facts for a compact continuation.
+	seen                            uint64
+	shape, hash                     uint32
+	invalid                         uint8
+	lastHead                        uint16
+	prefixAt                        int
+	fragment                        wordState
+	fragWords                       uint64
+	bounds, trimBounds              uint32
+	lastKind                        byte
+	left, right, forms, extra       bool
+	formState, extraState, extraEnd uint16
+	obj                             objectStream
+	object                          bool
+}
+
+// Reader starts an independent List field at offset zero.
+func (g *ListProgram) Reader(names *ListNameStore) ListReader {
+	r := ListReader{grammar: g, names: names}
+	// A standalone orphan classifier starts at one. The compact
+	// head already incorporates it and starts at zero.
+	if g != nil && g.compact == nil {
+		r.headStart = 1
+	}
+	return r
+}
+
+// Status reports the current field position. Completed events also carry
+// their own status. An empty, non-final chunk does not close a fragment.
+func (r *ListReader) Status() GrammarStatus {
+	if r.done {
+		return r.last
+	}
+	if r.started {
+		return Partial | Pending
+	}
+	return Partial
+}
+
+// Next consumes through one event or the end of chunk. Pass the unconsumed
+// suffix again, including an empty suffix at final. extra is sampled on
+// the first non-space byte of the pair. It cannot change mid-pair.
+func (r *ListReader) Next(chunk []byte, final, extra bool, out *ListEvent) (used int, ok bool) {
+	return r.next(chunk, final, extra, out, nil, nil)
+}
+
+func (r *ListReader) next(chunk []byte, final, extra bool, out *ListEvent, raw []byte, names *ListNames) (used int, ok bool) {
+	if r.done {
+		return 0, false
+	}
+	return r.consume(chunk, final, extra, out, raw, names, nil)
+}
+
+// consume is the sole list transition path for borrowed and chunked data.
+// An optional outer boundary stops the cursor before any following field.
+func (r *ListReader) consume(chunk []byte, final, extra bool, out *ListEvent, raw []byte, names *ListNames, frame *listBoundary) (used int, ok bool) {
+	if r.projection != nil && len(chunk) > int(^uint(0)>>1)-r.projection.origin-r.pos {
+		r.done = true
+		r.last = Overflow
+		return 0, false
+	}
+	if r.done || r.grammar == nil {
+		return 0, false
+	}
+	tab := &r.grammar.fields.table
+	for _, b := range chunk {
+		at := r.pos
+		if frame != nil && frame.take(at, b, tab[b]&listTrim != 0) {
+			final = true
+			break
+		}
+		used++
+		r.pos++
+		actions := tab[b]
+		if actions&listSplit != 0 {
+			r.afterSeparator = true
+			if r.started {
+				r.complete(at, out, raw)
+				return used, true
+			}
+			continue
+		}
+		space := actions&listTrim != 0
+		if !r.started {
+			if space {
+				continue
+			}
+			r.beginPair(at, extra)
+			if r.projection != nil {
+				r.projection.start(at)
+			}
+		}
+		if r.projection != nil {
+			r.projection.push(b, at, r.pair.event.Equal < 0 && actions&listAssign != 0, space)
+		}
+		r.acceptPairByte(b, at, space, raw, names)
+	}
+	if final {
+		r.done = true
+		if r.started {
+			r.complete(r.pos, out, raw)
+			return used, true
+		}
+	}
+	return used, false
+}
+
+func (r *ListReader) beginPair(at int, extra bool) {
+	g := r.grammar
+	r.started = true
+	m := g.fields.names
+	r.pair = listScan{event: ListEvent{ListPair: ListPair{Start: at, Equal: -1, First: !r.afterSeparator}},
+		starts: m.starts | m.anchored, hash: 2166136261, prefixAt: -1, head: r.headStart, formState: 1,
+		extra: extra && g.extra != nil}
+}
+
+func (r *ListReader) acceptPairByte(b byte, at int, space bool, raw []byte, names *ListNames) {
+	g, s := r.grammar, &r.pair
+	item := &s.event
+	if !space {
+		item.End = at + 1
+	}
+	if item.Equal >= 0 {
+		s.value(g, b, at-item.Equal-1, space)
+	} else if g.fields.table[b]&listAssign != 0 {
+		s.equal(g, at, raw, names, r.names)
+		r.proof.release()
+	} else {
+		if n := r.names; n != nil {
+			if j := n.used + at - item.Start; j < len(n.space) {
+				n.space[j] = b
+			}
+		}
+		s.name(g, b, at, space, &r.proof)
+	}
+}
+
+func (s *listScan) name(g *ListProgram, b byte, at int, space bool, proof *listCheckpoint) {
+	m := g.fields.names
+	sym := &m.key[b]
+	s.shape += sym.shape
+	s.hash = (s.hash ^ uint32(b)) * 16777619
+	if d := g.compact; d != nil {
+		s.head = d.step(s.head, d.symbol[b])
+		if d.phrase != nil && !s.event.First {
+			proof.phrases.outer(d.phrase, b, space)
+		}
+		// The same register is reinitialized at '=' for the value.
+		if d.nameSide != nil && s.formState != 0 {
+			s.formState = d.nameSideNext[int(s.formState)<<d.nameSideShift|int(d.nameSideClass[b])]
+		}
+		s.actions |= s.head
+		out := &d.out[s.head&listHeadRow]
+		if s.tail != 0 {
+			s.tail = d.advanceTail(&s.event, &s.seen, s.tail, b, space, s.hash, at, proof)
+		} else if out.resume != 0 {
+			s.tail, s.seen = out.resume, out.fragmentFacts&d.prefixFacts
+			d.observePrefix(&s.event, s.hash, s.seen)
+			if s.tail>>listSpanShift != 0 {
+				s.tail = d.span.start(&s.event, s.tail, at-s.event.Start, b)
+			}
+		}
+		s.pendingClasses |= out.nameHit
+		s.fragWords |= out.fragment & d.sticky
+		if !space {
+			if s.head&listHeadPrefix != 0 && d.out[s.lastHead&listHeadRow].orphan {
+				s.prefixAt = at
+			}
+			s.lastHead = s.head
+			s.event.FragmentWords = s.fragWords | out.fragment
+		}
+		return
+	}
+	s.invalid |= sym.invalid
+	s.nameState = (s.nameState<<1&^m.anchored | s.starts) & sym.positions
+	s.seen |= s.nameState
+	s.starts = m.starts
+	if p := g.fields.orphans; p != nil && s.prefixAt < 0 && !s.event.First {
+		if g.fields.table[b]&listPrefix != 0 {
+			s.prefixAt = at
+		} else {
+			s.head = p.next[s.head][b]
+			if !space {
+				s.lastHead = s.head
+			}
+		}
+	}
+	if f := g.fragment; f != nil {
+		i := at - s.event.Start
+		w := &s.fragment
+		ident := grammarIdent(b)
+		if !ident {
+			s.fragWords |= w.right
+		}
+		w.right = 0
+		s.fragWords |= w.step(&f.lex, b, i, ident, s.fragWords)
+		var v ViewFacts
+		v.Boundaries = s.bounds
+		s.lastKind = observeGrammarByte(&v, b, i, ident, s.lastKind)
+		s.bounds = v.Boundaries
+		if !space {
+			s.event.FragmentWords = s.fragWords | w.right | w.suffix
+			s.trimBounds = s.bounds
+		}
+	}
+}
+
+func (s *listScan) equal(g *ListProgram, at int, raw []byte, names *ListNames, store *ListNameStore) {
+	m := g.fields.names
+	e := &s.event
+	e.Equal = at
+	e.NameShape = s.shape
+	if d := g.compact; d != nil {
+		last := &d.out[s.head&listHeadRow]
+		e.NameKnown = d.names
+		e.NameClasses, e.NameForms = s.pendingClasses|last.nameEnd, last.forms
+		if d.nameSide != nil {
+			e.NameForms = d.nameSideOut[s.formState]
+		}
+		e.NameMatch = s.actions&listHeadContains != 0 || last.exact
+		e.BadName = s.actions&listHeadInvalid != 0 || e.Start == at
+	} else {
+		e.NameMatch = s.seen&m.hit != 0 || s.nameState&m.exact != 0
+		e.BadName = s.invalid != 0 || e.Start == at
+	}
+	e.FragmentWords, e.FragmentFacts, e.PrefixExcluded, e.PrefixWithinLimit = 0, 0, false, false
+	e.FragmentSpan = ListSpan{}
+	if at > e.Start {
+		if names != nil {
+			e.Duplicate, e.DuplicateUnknown, s.slot = names.insert(raw[e.Start:at], s.hash)
+			if !e.DuplicateUnknown {
+				s.ledger = names.Values
+			}
+		}
+		if store != nil {
+			n := at - e.Start
+			if n > len(store.space)-store.used {
+				e.DuplicateUnknown = true
+			} else {
+				v := store.space[store.used : store.used+n]
+				e.Duplicate, e.DuplicateUnknown = store.names.observe(v, s.hash)
+				if !e.Duplicate && !e.DuplicateUnknown {
+					store.used += n
+				}
+			}
+		}
+	}
+	s.marks = g.fields.windows.start()
+	s.forms = g.fields.forms != nil && !e.NameMatch && at > e.Start
+	if s.forms && g.values != nil {
+		s.literal = 1
+		e.ValueIndexed = true
+	}
+	s.formState, s.extraState, s.extraEnd = 1, 1, 1
+}
+
+func (s *listScan) value(g *ListProgram, b byte, i int, space bool) {
+	// Compare as symbols arrive. Ignore only bytes beyond the trimmed
+	// endpoint, whose length is checked when the pair commits.
+	if s.ledger != nil && s.event.Duplicate && !s.mismatch {
+		first := s.ledger.first[s.slot]
+		s.mismatch = i < len(first) && first[i] != b
+	}
+	p := g.fields
+	if s.literal != 0 || s.event.ValueID != 0 {
+		s.exactValue(g.values, b, space)
+	}
+	if i == 0 {
+		s.left = p.table[b]&listQuote != 0
+		s.object = b == '%' && p.objects != nil
+	}
+	if !space {
+		s.right = p.table[b]&listQuote != 0
+	}
+	if s.object {
+		s.obj.step(p.objects, b, i)
+		if g.object != nil && s.forms && s.obj.candidate&1 != 0 {
+			d := g.object
+			s.extraState = d.next[s.extraState][b]
+		}
+	}
+	if s.extra && (g.extraLimit == 0 || i < g.extraLimit) {
+		s.extraState = g.extra.next[s.extraState][b]
+		if !space {
+			s.extraEnd = s.extraState
+		}
+	}
+	if s.forms {
+		if b >= 128 || p.limit != 0 && i >= p.limit {
+			s.forms = false
+			s.event.Value = ListValue{}
+			return
+		}
+		s.event.Value.Mask[b>>6] |= uint64(1) << (b & 63)
+		s.marks.step(p.windows, i, b)
+		if p.contains != nil {
+			s.words.step(p.contains, b)
+		}
+		if p.formLimit == 0 || i < p.formLimit {
+			s.formState = p.forms.next[s.formState][b]
+		}
+	}
+}
+
+func (r *ListReader) complete(end int, out *ListEvent, raw []byte) {
+	s := &r.pair
+	g := r.grammar
+	e := &s.event
+	r.started = false
+	if e.Equal < 0 {
+		e.BadName = true
+		if p := g.fields.orphans; p != nil && s.prefixAt > e.Start && e.End > s.prefixAt+1 {
+			if g.compact != nil {
+				e.BarePrefix = !e.First
+			} else {
+				e.BarePrefix = p.output[s.lastHead] != 0
+			}
+		}
+		if d := g.compact; d != nil {
+			e.FragmentFacts |= d.out[s.lastHead&listHeadRow].fragmentFacts
+			d.finishPrefix(e, &r.proof, raw)
+			r.proof.release()
+		}
+		if f := g.fragment; f != nil {
+			e.commitFragment(f, s.trimBounds)
+		}
+	} else {
+		n := e.End - e.Equal - 1
+		if v := s.ledger; v != nil {
+			mask := uint64(1) << s.slot
+			if !e.Duplicate {
+				v.first[s.slot] = raw[e.Equal+1 : e.End]
+			} else if s.mismatch || len(v.first[s.slot]) != n {
+				v.changed |= mask
+			} else {
+				v.changed &^= mask
+			}
+			s.ledger = nil
+		}
+		e.Quoted = s.left && s.right && n >= 2
+		e.Unbalanced = !e.Quoted && (s.left || s.right)
+
+		if s.extra && (g.extraLimit == 0 || n <= g.extraLimit) {
+			e.ExtraKnown = true
+			e.ExtraForms = g.extra.output[s.extraEnd]
+		}
+		p := g.fields
+		if s.object && s.obj.depth != 0 {
+			e.AssignmentDepth = s.obj.finish(p.objects, end-e.Equal-1)
+			if s.obj.depth != 1 || g.object == nil || !s.forms || end != e.End {
+				e.Value = ListValue{}
+			} else {
+				e.Value.Known, e.Value.FormsKnown = true, true
+				e.Value.Forms = p.forms.output[s.formState]
+				g.object.publish(e, s.extraState)
+			}
+			if e.Value.FormsKnown {
+				e.Value.Forms |= s.marks.bits
+			}
+			s.words.publish(p.contains, &e.Value)
+		} else if end == e.End {
+			e.Value = s.projectValue(p, n)
+		} else {
+			e.Value = ListValue{}
+		}
+	}
+	if r.projection != nil {
+		r.projection.commit(e.Equal >= 0)
+	}
+	e.setStatus()
+	r.last = e.Status
+	*out = *e
+}
+
+func (e *ListEvent) setStatus() {
+	if e.DuplicateUnknown {
+		e.Status |= Overflow
+	}
+	if e.BadName || e.Unbalanced {
+		e.Status |= Invalid | Recovered
+	}
+}
+
+// listWords lowers a raw fragment lexicon into the same small Shift-And
+// representation used by LiteralMask. Exact and prefix starts are seeded
+// only once. A separate start mask prevents a match from crossing patterns.
+type listWords struct {
+	literalPositions
+	repeat, everywhere uint64
+}
+
+func compileListWords(p *GrammarPlan, words []Word) *listWords {
+	for _, op := range p.nodes {
+		if op.op == condBound {
+			return nil
+		}
+	}
+	c := new(listWords)
+	k := 0
+	for _, w := range words {
+		if k+len(w.Text) > 64 || w.Match == WordBoundary {
+			return nil
+		}
+		bit := uint64(1) << k
+		c.starts |= bit
+		if w.Match == WordContains || w.Match == WordSuffix {
+			c.repeat |= bit
+		}
+		for i := 0; i < len(w.Text); i++ {
+			b := w.Text[i]
+			c.accept[b] |= uint64(1) << k
+			if w.FoldASCII && isAlphaASCII(b) {
+				c.accept[b^32] |= uint64(1) << k
+			}
+			k++
+		}
+		c.ends |= uint64(1) << (k - 1)
+		c.result[k-1] = uint8(w.ID - 1)
+		if w.Match == WordContains || w.Match == WordPrefix {
+			c.everywhere |= uint64(1) << (k - 1)
+		}
+	}
+	return c
+}
+
+func (e *ListEvent) commitFragment(f *GrammarPlan, bounds uint32) {
+	role := ListLaterFragment
+	if e.First {
+		role = ListFirstFragment
+	}
+	action := grammarEval{plan: f, field: FieldFacts{Role: role, Raw: ViewFacts{
+		Words: e.FragmentWords, Classes: f.lex.classify(e.FragmentWords), Boundaries: bounds | MorphBoundEOF}}}
+	action.commit()
+	e.FragmentFacts |= action.field.Facts
+}

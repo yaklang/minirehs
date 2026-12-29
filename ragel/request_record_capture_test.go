@@ -141,7 +141,7 @@ func TestRequestRecordCaptureTarget(t *testing.T) {
 func TestRequestRecordRecoveredMedia(t *testing.T) {
 	p := testRequestPlan(t)
 	parent := p.records
-	media, err := CompileMediaPlan(MediaSpec{Terms: []MediaTerm{{ID: 1, Scope: MediaWhole, Match: WordContains, Text: "May", Class: 8}}})
+	media, err := CompileMediaPlan(MediaSpec{Syntax: fixtureQualified(), Terms: []MediaTerm{{ID: 1, Scope: MediaWhole, Match: WordContains, Text: "May", Class: 8}}})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -4,21 +4,31 @@ package ragel
 // whole-word recognizer and the numeric fold on one committed spelling.
 // An unavailable dimension is never represented by an all-zero success.
 type TerminalFacts struct {
-	Forms  uint64
-	Word   FlowWord
-	Rollup Rollup
+	// StatisticsOnly excludes any proof that relies on absent words,
+	// phrases or local structures.
+	StatisticsOnly bool
+	Forms          uint64
+	// RunHits includes all delimited words. Word still describes a whole-field match.
+	// FollowedHits counts only prefix triggers of explicitly delimited heads.
+	RunHits, FollowedHits uint8
+	Word                  FlowWord
+	Rollup                Rollup
 }
 
 func (f *flowFold) terminal(n int) (TerminalFacts, bool) {
-	if f.forms == nil || f.word == nil || f.roll == nil {
+	return f.snapshot(n, f.roll)
+}
+
+func (f *flowFold) snapshot(n int, roll *rollupState) (TerminalFacts, bool) {
+	if f.forms == nil || f.word == nil || roll == nil {
 		return TerminalFacts{}, false
 	}
-	out := TerminalFacts{Forms: f.forms.output[f.state]}
+	out := TerminalFacts{Forms: f.forms.output[f.state], RunHits: f.hits | f.run.span.Hits, FollowedHits: f.followed}
 	if f.whole && n != 0 {
 		out.Word = FlowWord{Tags: f.run.span.Tags, Hits: f.run.span.Hits, Whole: true}
 	}
-	if f.roll.plan != nil {
-		out.Rollup = f.roll.finish()
+	if roll.plan != nil {
+		out.Rollup = roll.finish()
 	} else {
 		out.Rollup.Width = n
 	}
@@ -31,6 +41,13 @@ func (o FlowOutput) Terminal(view GrammarView) (TerminalFacts, bool) {
 	f := o.track(view)
 	if f == nil {
 		return TerminalFacts{}, false
+	}
+	if o.field.stream.plan.terminal != nil {
+		v := &o.field.stream.field.Raw
+		if view != RawView {
+			v = &o.field.stream.field.Derived
+		}
+		return v.Terminal, v.HasTerminal
 	}
 	n := o.field.stream.field.Raw.Bytes
 	if view != RawView {

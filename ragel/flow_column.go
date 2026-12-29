@@ -21,6 +21,7 @@ func (f *ColumnFacts) Terminal() TerminalFacts {
 	t := &v.Rollup
 	t.Entropy, t.Spread, t.Sketch = d.Entropy, d.Spread, d.Sketch
 	t.Adjacent, t.Lag3, t.Tags = uint8(d.Adjacent), uint8(d.Lag3), uint8(d.Tags)
+	t.Lag2Only = uint8(d.Periodic - d.Lag3)
 	for i, c := range d.Counts {
 		t.Counts |= uint64(c) << (8 * i)
 		t.Channels |= uint64(d.Channels[i]) << (8 * i)

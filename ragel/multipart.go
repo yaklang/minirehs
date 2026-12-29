@@ -264,7 +264,7 @@ func (r *MultipartReader) openingHeader(pos int, c byte, sink *MultipartSink) {
 	}
 	h := &l.head
 	h.start(r.line)
-	h.HeaderIdentity = r.plan.headers.fields[id].HeaderIdentity
+	h.PropertyIdentity = r.plan.headers.fields[id].PropertyIdentity
 	h.Valid, h.Delimiter, h.NameEnd = true, pos, pos
 	h.ValueStart, h.ValueEnd, h.logicalEnd = pos+1, pos+1, pos+1
 	h.selectField(r.plan)
@@ -287,7 +287,7 @@ func (l *multipartLane) matches(i int, c byte) bool {
 		l.dashes = 2
 		return true
 	}
-	return chunkSpace(c)
+	return (c == ' ' || c == '\t')
 }
 
 func (l *multipartLane) byteAt(p *MultipartPlan, line, pos int, c byte, sink *MultipartSink) {
@@ -389,7 +389,7 @@ func (l *multipartLane) open(p *MultipartPlan, line, next int, sink *MultipartSi
 func (l *multipartLane) headerByte(p *MultipartPlan, line, pos int, c byte, sink *MultipartSink) {
 	h := &l.head
 	if line == pos {
-		if h.open && chunkSpace(c) {
+		if h.open && (c == ' ' || c == '\t') {
 			if !h.folded {
 				h.firstEnd = h.logicalEnd
 			}
@@ -414,7 +414,7 @@ func (l *multipartLane) headerByte(p *MultipartPlan, line, pos int, c byte, sink
 		return
 	}
 	if h.continuation {
-		h.addContinuation(pos, c)
+		h.addContinuation(p, pos, c)
 		return
 	}
 	h.put(p, l.part.MultipartScope, sink, c, pos+1)

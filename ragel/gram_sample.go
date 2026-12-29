@@ -1,0 +1,189 @@
+package ragel
+
+import (
+	"errors"
+	"math"
+	"math/bits"
+)
+
+// GramTap selects positions in an eight-symbol window, oldest first.
+// Offsets 0b101 therefore selects the first and third symbols. Taps fire
+// in declaration order, so floating point accumulation is deterministic.
+type GramTap struct {
+	Positions uint8
+	Salt      uint64
+	Weight    float32
+}
+
+// GramSampleSpec is a bounded, source-aligned sequence of normalized grams.
+// For short inputs the full view is used. For long inputs the first,
+// center and last windows start in source space and consume a budget in
+// output symbols. No two windows consume the same source symbol.
+type GramSampleSpec struct {
+	Head, Center, Tail int
+	MaxSource          int
+	FoldASCII, Percent bool
+	Taps               []GramTap
+}
+
+type gramTap struct {
+	at           [8]uint8
+	count, width uint8
+	salt         uint64
+	weight       float32
+}
+
+type GramSamplePlan struct {
+	head, center, tail, limit int
+	normalized                [256]uint16
+	percent                   bool
+	taps                      []gramTap
+}
+
+func CompileGramSample(s GramSampleSpec) (*GramSamplePlan, error) {
+	if s.Head < 1 || s.Center < 1 || s.Tail < 1 || s.Head > 4096 || s.Center > 4096 || s.Tail > 4096 || s.Head+s.Center+s.Tail > 4096 || s.MaxSource < s.Head+s.Center+s.Tail || s.MaxSource > 1<<24 || len(s.Taps) == 0 || len(s.Taps) > 64 {
+		return nil, errors.New("ragel: invalid gram sample budget")
+	}
+	p := &GramSamplePlan{head: s.Head, center: s.Center, tail: s.Tail, limit: s.MaxSource, percent: s.Percent}
+	for i := range p.normalized {
+		p.normalized[i] = uint16(i)
+		if s.FoldASCII {
+			p.normalized[i] = uint16(asciiLowerLUT[i])
+		}
+	}
+	for _, tap := range s.Taps {
+		if tap.Positions == 0 || math.IsNaN(float64(tap.Weight)) || math.IsInf(float64(tap.Weight), 0) || math.Abs(float64(tap.Weight)) > math.MaxFloat32/(4096*64) {
+			return nil, errors.New("ragel: invalid gram projection")
+		}
+		op := gramTap{salt: tap.Salt, weight: tap.Weight, width: uint8(bits.Len8(tap.Positions))}
+		for b := tap.Positions; b != 0; b &= b - 1 {
+			op.at[op.count] = uint8(bits.TrailingZeros8(b))
+			op.count++
+		}
+		p.taps = append(p.taps, op)
+	}
+	return p, nil
+}
+
+// GramSample carries signed bins only. No lexical storage is exported.
+type GramSample struct {
+	Bins            [64]float32
+	Source, Symbols int
+	Status          GrammarStatus
+}
+
+// The final center is unknown for a chunked source. Retain normalized
+// symbol classes and transition widths, never input chunks. Limit the
+// storage independently of message length. At EOF only the selected
+// symbols (at most Head + Center + Tail) are reduced, without decoding.
+type gramReader struct {
+	plan   *GramSamplePlan
+	units  []uint16
+	local  [1024]uint16
+	n      int
+	status GrammarStatus
+}
+
+func (r *gramReader) reset(p *GramSamplePlan) {
+	if len(r.units) > 0 {
+		clear(r.units)
+	}
+	r.plan, r.n, r.status = p, 0, 0
+	r.units = r.units[:0]
+	if p != nil && r.units == nil {
+		r.units = r.local[:0]
+	}
+}
+
+func (r *gramReader) push(b byte) {
+	p := r.plan
+	r.n++
+	if r.n > p.limit {
+		r.status |= Overflow
+		return
+	}
+	if len(r.units) == cap(r.units) {
+		buf := make([]uint16, len(r.units), min(p.limit, cap(r.units)*2))
+		copy(buf, r.units)
+		clear(r.units)
+		r.units = buf
+	}
+	r.units = append(r.units, p.normalized[b])
+}
+
+// The only writer of substitutions is the active view decoder. Indexing
+// every source boundary also preserves an interior window which starts
+// midway through an escape.
+func (r *gramReader) encoded(b byte) {
+	if r.plan.percent && r.n >= 3 && r.status == 0 {
+		r.units[r.n-3] = r.plan.normalized[b] | 2<<8
+	}
+}
+
+func (r *gramReader) result() GramSample {
+	p := r.plan
+	out := GramSample{Source: r.n, Status: r.status}
+	if r.status != 0 || p == nil {
+		return out
+	}
+	var ring [8]byte
+	used := 0
+	next := func() {
+		for _, op := range p.taps {
+			if used < int(op.width) {
+				continue
+			}
+			var h uint64
+			for _, at := range op.at[:op.count] {
+				h = h<<8 | uint64(ring[at])
+			}
+			h ^= op.salt
+			h ^= h >> 30
+			h *= 0xbf58476d1ce4e5b9
+			h ^= h >> 27
+			h *= 0x94d049bb133111eb
+			h ^= h >> 31
+			if h&(1<<9) == 0 {
+				out.Bins[h&63] += op.weight
+			} else {
+				out.Bins[h&63] -= op.weight
+			}
+		}
+		copy(ring[:7], ring[1:8])
+	}
+	offset := 0
+	take := func(i, n int) {
+		for i = max(i, offset); i < r.n && n > 0; n-- {
+			u := r.units[i]
+			i += int(u>>8) + 1
+			ring[used] = byte(u)
+			used++
+			out.Symbols++
+			if used == len(ring) {
+				next()
+				used--
+			}
+		}
+		offset = i
+	}
+	if r.n <= p.head+p.center+p.tail {
+		take(0, r.n)
+	} else {
+		take(0, p.head)
+		take((r.n-p.center)/2, p.center)
+		take(r.n-p.tail, p.tail)
+	}
+	for used > 0 {
+		next()
+		used--
+	}
+	return out
+}
+
+func (o FlowOutput) GramSample() (GramSample, bool) {
+	if o.field == nil || o.field.grams.plan == nil {
+		return GramSample{}, false
+	}
+	r := &o.field.grams
+	return r.result(), true
+}

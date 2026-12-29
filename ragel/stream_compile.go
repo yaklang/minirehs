@@ -33,20 +33,20 @@ type guardSpec struct {
 // Multiple bindings can attach to the same pattern (e.g. a Chain step and a Guarded Action rule)
 // so ActionCtx.Veto() suppresses only the binding that called Veto().
 type patBinding struct {
-	guards     []guardSpec
-	actions    []ActionFunc
-	flags      []FlagID
-	slots      []slotDelta
-	gOp        gateOp
-	gFlag      ContextFlag
+	guards       []guardSpec
+	actions      []ActionFunc
+	flags        []FlagID
+	slots        []slotDelta
+	gOp          gateOp
+	gFlag        ContextFlag
 	primaryCat   uint8 // 0 = none, else CategoryID + 1
 	captureEnd   uint8 // destination register + 1, zero for an ordinary binding
 	captureCount uint8 // count register + 1 for multi-slot capture, zero for single-slot
 	captureCap   uint8 // max slots (1..16) when captureCount != 0
 	restartDFA   uint8 // target DFA + 1, zero for an ordinary binding
-	flagTest   bool  // sole action created by RuleFlagIf
-	flagTestID FlagID
-	flagTestFn func(data []byte, start, end int) bool
+	flagTest     bool  // sole action created by RuleFlagIf
+	flagTestID   FlagID
+	flagTestFn   func(data []byte, start, end int) bool
 
 	entryStart   uint32
 	entryEnd     uint32
@@ -4077,6 +4077,7 @@ func (b *Builder) compileStreaming(opts ...minirehs.Option) (*Program, error) {
 		machines:           machines,
 		maxGlushkov:        maxGlushkov,
 		numFlags:           b.numFlags,
+		actionNames:        indexActions(b, chainNames),
 		factWord:           b.factWord,
 		factIndex:          b.factIndex,
 		observedMasks:      append([]literalBinding(nil), b.observedMasks...),

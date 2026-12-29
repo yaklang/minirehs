@@ -635,8 +635,9 @@ func (r *JSONStringReader) decodeField(b []byte, final bool, field *GrammarStrea
 			*path = (*path ^ uint64(c)) * jsonFNVPrime
 		}
 		if t.stream != nil {
-			field.field.RawEnd++
-			field.raw.consume(field, &field.field.Raw, c, base+i, base+i+1)
+			// The enclosing string decoder owns escape transitions. Only
+			// fork the child when the spelling can actually diverge.
+			field.acceptRaw(c)
 		} else if field != nil {
 			field.acceptByte(c)
 		}

@@ -237,6 +237,15 @@ func (o RegionRescanViews) resolveView(spec ViewSpec) (data []byte, mask [4]uint
 }
 
 func resolveRegionView(d *regionDelivery, sc *Scratch, spec ViewSpec) (data []byte, mask [4]uint64, tags uint16, changed bool, ok bool) {
+	if WorkEnabled && d != nil && d.work != nil {
+		defer func() {
+			if ok {
+				d.record(WorkResolved, spec, len(data))
+			} else {
+				d.record(WorkRejected, spec, 0)
+			}
+		}()
+	}
 	if d == nil || sc == nil || d.activeLane != sc || sc.Stats.ZeroSignalCertified {
 		return nil, [4]uint64{}, 0, false, false
 	}
@@ -291,6 +300,9 @@ func resolveRegionView(d *regionDelivery, sc *Scratch, spec ViewSpec) (data []by
 		for i := 0; i < d.views.count; i++ {
 			e := &d.views.entries[i]
 			if e.kind == ViewPercent && e.percent == spec.Percent && e.maxCap >= len(d.activeData) {
+				if WorkEnabled {
+					d.record(WorkViewShared, spec, len(e.data))
+				}
 				return e.data, e.mask, e.tags, e.changed, e.valid
 			}
 		}
@@ -302,6 +314,9 @@ func resolveRegionView(d *regionDelivery, sc *Scratch, spec ViewSpec) (data []by
 			d.views.bufs[slot] = make([]byte, 0, limit)
 		}
 		var exactMask [4]uint64
+		if WorkEnabled {
+			d.record(WorkViewBuilt, spec, len(d.activeData))
+		}
 		dec, decOK := spec.Percent.Decode(d.views.bufs[slot][:0:limit], d.activeData, &exactMask)
 		var fmask [4]uint64
 		if decOK {
@@ -351,6 +366,9 @@ func resolveRegionView(d *regionDelivery, sc *Scratch, spec ViewSpec) (data []by
 		for i := 0; i < d.views.count; i++ {
 			e := &d.views.entries[i]
 			if e.kind == ViewJSON && e.strict == spec.JSONStrict && e.maxCap >= len(d.activeData) {
+				if WorkEnabled {
+					d.record(WorkViewShared, spec, len(e.data))
+				}
 				return e.data, e.mask, e.tags, e.changed, e.valid
 			}
 		}
@@ -360,6 +378,9 @@ func resolveRegionView(d *regionDelivery, sc *Scratch, spec ViewSpec) (data []by
 		}
 		if cap(d.views.bufs[slot]) < limit {
 			d.views.bufs[slot] = make([]byte, 0, limit)
+		}
+		if WorkEnabled {
+			d.record(WorkViewBuilt, spec, len(d.activeData))
 		}
 		dec, jtags, decOK := decodeJSONStringBody(d.activeData, d.views.bufs[slot][:0:limit], spec.JSONStrict)
 		var fmask [4]uint64
@@ -1040,7 +1061,7 @@ func classifyIPAuthorityBytes(auth []byte) IPAuthorityFacts {
 	if len(host) > 4 && host[len(host)-1] == '.' && host[len(host)-2] != '.' && c0 >= '0' && c0 <= '9' {
 		host = host[:len(host)-1]
 	}
-	if (c0|0x20) == 'l' {
+	if (c0 | 0x20) == 'l' {
 		if eqFoldASCIIBytes(host, "localhost") || eqFoldASCIIBytes(host, "localhost.") ||
 			eqFoldASCIIBytes(host, "localhost.localdomain") || eqFoldASCIIBytes(host, "localhost.localdomain.") {
 			out.Valid = true

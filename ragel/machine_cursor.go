@@ -1,0 +1,376 @@
+package ragel
+
+// MachineField is a detached snapshot. A discontinuous field spans multiple
+// physical fragments. Its raw interval is an envelope, not a contiguous value.
+type MachineField struct {
+	Scope Scope
+	FieldFacts
+	Ordinal       int
+	Discontinuous bool
+}
+
+type MachineStats struct {
+	EnvelopeBytes, EnvelopeFields int
+	GrammarStats
+	Consumed, Dropped int
+}
+
+// MachineCursor retains bounded state across feeds. It never borrows a chunk
+// after Feed returns. A consumer may keep fields but cannot restart this
+// cursor from inside the notification.
+type MachineCursor struct {
+	envelope                                           envelopeCursor
+	delim                                              delimiterCursor
+	nesting                                            machineStack
+	padding                                            pendingPadding
+	flow                                               *flowRuntime
+	plan                                               *MachinePlan
+	sink                                               func(MachineField)
+	stream                                             GrammarStream
+	state, after, resume                               uint16
+	base, pos, remaining, number                       int
+	flags                                              uint64
+	last                                               Class
+	status                                             GrammarStatus
+	dropped                                            int
+	counted, haveNumber, badNumber, gap, done, running bool
+}
+
+func (c *MachineCursor) Reset(p *MachinePlan, base int, sink func(MachineField)) error {
+	if c.running || p == nil || p.start == 0 {
+		return errGrammarLifecycle
+	}
+	if base < 0 {
+		return errGrammarOffset
+	}
+	c.plan, c.sink, c.state = p, sink, p.start
+	c.after, c.resume = 0, 0
+	c.nesting.depth, c.nesting.serial = 0, 0
+	c.delim.reset()
+	c.envelope.reset()
+	c.padding.n = 0
+	c.base, c.pos, c.remaining, c.number = base, base, 0, 0
+	c.flags, c.last, c.status, c.dropped = 0, 0, 0, 0
+	c.counted, c.haveNumber, c.badNumber, c.gap, c.done = false, false, false, false, false
+	c.flow = nil
+	c.stream.Reset(p.fields, nil)
+	return nil
+}
+
+func (c *MachineCursor) Done() bool    { return c.done }
+func (c *MachineCursor) Offset() int   { return c.pos }
+func (c *MachineCursor) Flags() uint64 { return c.flags }
+func (c *MachineCursor) Stats() MachineStats {
+	return MachineStats{EnvelopeBytes: c.envelope.n, EnvelopeFields: c.envelope.commits, GrammarStats: c.stream.Stats(), Consumed: c.pos - c.base, Dropped: c.dropped}
+}
+func (c *MachineCursor) Status() GrammarStatus {
+	s := c.status
+	if !c.done {
+		s |= Partial
+		if c.stream.active {
+			s |= c.stream.Status()
+		}
+	}
+	return s
+}
+
+// Feed stops at the first completed record. The caller owns any suffix.
+// No transition runs twice on a byte, including length and recovery edges.
+func (c *MachineCursor) Feed(src []byte, final bool) (used int, err error) {
+	if c.plan == nil || c.running || c.done {
+		return 0, errGrammarLifecycle
+	}
+	if len(src) > int(^uint(0)>>1)-c.pos {
+		return 0, errGrammarOffset
+	}
+	c.running = true
+	defer func() { c.running = false }()
+	for used < len(src) && !c.done {
+		b := src[used]
+		bounded := c.counted
+		if c.envelope.open && c.resume == 0 {
+			c.envelope.put(b, c.pos)
+		}
+		edge := &c.plan.edges[c.plan.rows[c.state].table[b]]
+		c.state = edge.next
+		if edge.take != 0 {
+			c.take(edge.take, b)
+		} else if len(edge.ops) != 0 {
+			c.run(edge.ops, b)
+		}
+		c.pos++
+		used++
+		if bounded && !c.done {
+			c.remaining--
+			if c.remaining == 0 {
+				c.counted = false
+				if c.after == 0 {
+					c.end()
+					c.done = true
+				} else {
+					c.resume, c.state = c.state, c.after
+				}
+			}
+		}
+	}
+	if final && !c.done {
+		if c.counted || c.resume != 0 {
+			c.interrupted()
+		} else {
+			c.end()
+		}
+		c.done = true
+	}
+	return used, nil
+}
+
+func (c *MachineCursor) end() {
+	c.envelope.finish(c.plan.envelope.Role, 0)
+	if c.delim.role != 0 {
+		c.endDelimiter()
+	}
+	id := c.plan.rows[c.state].eof
+	if id == 0 {
+		c.interrupted()
+		return
+	}
+	c.run(c.plan.edges[id].ops, 0)
+	if c.nesting.depth != 0 {
+		c.status |= Partial | c.plan.short
+	}
+	if c.stream.active {
+		c.status |= Partial
+	}
+}
+
+func (c *MachineCursor) interrupted() {
+	c.envelope.finish(c.plan.envelope.Role, Partial|c.plan.short)
+	if c.delim.role != 0 {
+		c.flushDelimiter()
+	}
+	c.status |= Partial | c.plan.short
+	if c.plan.short != 0 && c.stream.active {
+		c.stream.field.Status |= Partial | c.plan.short
+		c.emit(0)
+	}
+}
+
+// Arbitrarily long homogeneous runs cost one slot. If a mixed suffix
+// exceeds the lookahead budget, keep the observed bytes and explicitly
+// invalidate the proof of a fully trimmed field.
+type pendingPadding struct {
+	runs [32]struct {
+		value byte
+		n     int
+	}
+	n int
+}
+
+func (c *MachineCursor) pad(role Role, b byte) {
+	if !c.stream.active {
+		c.begin(role)
+	}
+	if c.stream.field.Role != role {
+		c.status |= Invalid | Recovered
+		return
+	}
+	c.padding.push(b, &c.stream, c.flow, c.gap)
+}
+func (a *pendingPadding) push(b byte, s *GrammarStream, f *flowRuntime, gap bool) {
+
+	if a.n > 0 && a.runs[a.n-1].value == b {
+		a.runs[a.n-1].n++
+		return
+	}
+	if a.n == len(a.runs) {
+		s.field.Status |= Overflow
+		a.drain(s, f, gap)
+	}
+	a.runs[a.n].value, a.runs[a.n].n = b, 1
+	a.n++
+}
+func (a *pendingPadding) drain(s *GrammarStream, f *flowRuntime, gap bool) {
+
+	for i := 0; i < a.n; i++ {
+		x := &a.runs[i]
+		for j := 0; j < x.n; j++ {
+			if f != nil {
+				f.put(x.value, s.field.RawEnd, gap)
+			}
+			s.acceptByte(x.value)
+		}
+		s.stats.RawBytes += x.n
+	}
+	a.n = 0
+}
+func (c *MachineCursor) take(role Role, b byte) {
+	s := &c.stream
+	if !s.active {
+		c.begin(role)
+	} else if s.field.Role != role {
+		c.status |= Invalid | Recovered
+		c.emit(0)
+		c.begin(role)
+	}
+	if c.padding.n != 0 {
+		c.padding.drain(&c.stream, c.flow, c.gap)
+	}
+	if s.field.RawEnd != c.pos {
+		c.gap = true
+		s.field.RawEnd = c.pos
+	}
+	if c.flow != nil {
+		c.flow.put(b, c.pos, c.gap)
+	}
+	s.acceptByte(b)
+	s.stats.RawBytes++
+}
+
+func (c *MachineCursor) emit(role Role) { c.commit(role, false, 0) }
+func (c *MachineCursor) commit(role Role, link bool, b byte) {
+	s := &c.stream
+	if !s.active {
+		if role == 0 {
+			return
+		}
+		c.begin(role)
+	} else if role != 0 && role != s.field.Role {
+		c.status |= Invalid | Recovered
+	}
+	c.padding.n = 0
+	base := s.field.Status
+	f, _ := s.End()
+	status := f.Status
+	if int(f.Role) < len(c.plan.isolated) && c.plan.isolated[f.Role] && f.Derived.View != RawView {
+		// An unbalanced local group inside a valid encoded literal belongs
+		// to the sub-language. Do not lose its spelling-specific status.
+		status = base | f.Derived.Transform | (f.Status &^ (Invalid | Recovered))
+		f.Status, s.field.Status = status, status
+	}
+	c.status |= status
+	c.last = f.Raw.Classes
+	if c.flow != nil {
+		c.status |= c.flow.commit(link, b, c.pos, c.gap)
+	}
+	if s.stats.Fields > c.plan.limit {
+		c.status |= Overflow
+		c.dropped++
+	} else if c.sink != nil {
+		c.sink(MachineField{Scope: c.nesting.scope(), FieldFacts: f, Ordinal: s.stats.Fields - 1, Discontinuous: c.gap})
+	}
+	c.gap = false
+}
+
+func (c *MachineCursor) run(ops []instruction, b byte) {
+	for i := range ops {
+		o := &ops[i]
+		if c.flags&o.require != o.require || c.flags&o.exclude != 0 || o.class != 0 && c.last&o.class == 0 {
+			continue
+		}
+		switch o.kind {
+		case opEnvelope:
+			c.envelope.begin(c.pos+1, &c.plan.envelope)
+		case opRecover:
+			// An explicit local recovery can close productions without
+			// manufacturing a successful match or resetting the entire message.
+			if c.stream.active {
+				c.stream.rejectLocal()
+				c.emit(0)
+			}
+			c.nesting.depth = 0
+			c.status |= Invalid | Recovered
+		case opSaveToken:
+			c.saveToken(b)
+		case opSealToken:
+			c.sealToken()
+		case opDelimited:
+			c.delimited(Role(o.arg), b)
+		case opPad:
+			c.pad(Role(o.arg), b)
+		case opTake:
+			c.take(Role(o.arg), b)
+		case opEmit:
+			c.emit(Role(o.arg))
+		case opLink:
+			c.commit(Role(o.arg), true, b)
+		case opProbe:
+			c.last = 0
+			if s := &c.stream; s.active {
+				c.last = s.field.Raw.Classes | s.plan.lex.classify(s.raw.right|s.raw.suffix)
+			}
+		case opFlush:
+			c.emit(0)
+		case opMark:
+			c.flags |= o.arg
+		case opForget:
+			c.flags &^= o.arg
+		case opJump:
+			c.state = o.to
+		case opReport:
+			c.status |= GrammarStatus(o.arg)
+		case opDigit:
+			c.digit(int(o.arg), b)
+		case opBound, opSegment:
+			c.limit(o)
+		case opEnter:
+			c.enter(o)
+		case opLeave:
+			c.leave(o)
+		case opStop:
+			c.done = true
+			return
+		}
+	}
+}
+
+func (c *MachineCursor) digit(base int, b byte) {
+	if c.badNumber {
+		return
+	}
+	d := int(b) - '0'
+	if b >= 'a' && b <= 'f' {
+		d = int(b) - 'a' + 10
+	} else if b >= 'A' && b <= 'F' {
+		d = int(b) - 'A' + 10
+	} else if b > '9' {
+		d = -1
+	}
+	if d < 0 || d >= base {
+		c.status |= Invalid
+		c.badNumber = true
+		return
+	}
+	if c.number > (int(^uint(0)>>1)-d)/base {
+		c.status |= Overflow | Invalid
+		c.badNumber = true
+		return
+	}
+	c.number = c.number*base + d
+	c.haveNumber = true
+}
+
+func (c *MachineCursor) limit(o *instruction) {
+	if c.counted || !c.haveNumber || c.badNumber {
+		c.status |= Invalid | Partial
+		c.done = true
+		return
+	}
+	c.remaining, c.number, c.haveNumber = c.number, 0, false
+	if c.resume != 0 {
+		c.state, c.resume = c.resume, 0
+	}
+	if c.remaining > 0 {
+		c.after, c.counted = o.to, true
+		return
+	}
+	// Commit an empty last field at the logical boundary, leaving the
+	// following physical byte to the enclosing state.
+	c.pos++
+	c.end()
+	c.pos--
+	if o.kind == opBound {
+		c.done = true
+	} else {
+		c.state = o.zero
+	}
+}

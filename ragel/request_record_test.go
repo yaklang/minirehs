@@ -18,7 +18,7 @@ func testRequestPlanForTarget(t *testing.T, target *LiteralMask) *RequestRecordP
 	spec := testHTTPRecordSpec(t, false)
 	spec.Target = target
 	var err error
-	spec.Pseudo, err = CompileHeaderPlan(HeaderSpec{Keys: []HeaderKey{{Name: "method"}, {Name: "path"}, {Name: "authority"}}})
+	spec.Pseudo, err = fixtureProperties(PropertySpec{Keys: []PropertyKey{{Name: "method"}, {Name: "path"}, {Name: "authority"}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -26,7 +26,7 @@ func testRequestPlanForTarget(t *testing.T, target *LiteralMask) *RequestRecordP
 	if err != nil {
 		t.Fatal(err)
 	}
-	extra, err := CompileHeaderPlan(HeaderSpec{Keys: []HeaderKey{{Name: "calendar"}}})
+	extra, err := fixtureProperties(PropertySpec{Keys: []PropertyKey{{Name: "calendar"}}})
 	if err != nil {
 		t.Fatal(err)
 	}

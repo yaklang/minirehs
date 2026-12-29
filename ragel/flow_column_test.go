@@ -25,12 +25,12 @@ func testColumnPlan(t *testing.T) *FlowPlan {
 	}
 	q := FlowSchema{Grammar: Schema{Grammar: Grammar{Triggers: []Trigger{{When: InRole(1), Enable: ProjectPercent}}}},
 		Bindings: []FlowBinding{{Part: FlowContent, Role: 1, Forms: cls, WholeWord: word, Distribution: d}}}
-	p, err := CompileFlow(q)
+	p, err := fixtureFlow(q)
 	if err != nil {
 		t.Fatal(err)
 	}
 	q.Bindings[0].Rollup, _ = CompileRollup(testRollupSpec(24))
-	if _, err = CompileFlow(q); err == nil {
+	if _, err = fixtureFlow(q); err == nil {
 		t.Fatal("duplicate fold accepted")
 	}
 	return p
@@ -58,7 +58,7 @@ func TestFlowColumnSharedPrefix(t *testing.T) {
 		b, _ := p.ProjectColumn(FlowContent, []byte(v[1]))
 		for k := 0; k <= len(src); k++ {
 			out = columnProbe{}
-			if err := cur.Reset(p, FlowPayload, 75, &out); err != nil {
+			if err := cur.Reset(p, entryPlain, 75, &out); err != nil {
 				t.Fatal(err)
 			}
 			if _, err := cur.Feed(src[:k], false); err != nil {
@@ -129,7 +129,7 @@ func TestTextColumnSpelling(t *testing.T) {
 			t.Fatal("partial sketch", i)
 		}
 	}
-	if _, ok := p.ProjectColumn(FlowBody, []byte("a")); ok {
+	if _, ok := p.ProjectColumn(FlowPart(62), []byte("a")); ok {
 		t.Fatal("unsubscribed facts")
 	}
 	raw := []byte(strings.Repeat("aa", 196))

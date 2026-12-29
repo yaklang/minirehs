@@ -196,6 +196,9 @@ type RegionRescanViews struct {
 // RescanViews returns the explicit zero-allocation handle for HOT on-demand
 // byte-rescan evaluators on this delivered region.
 func (o RegionOutput) RescanViews() RegionRescanViews {
+	if WorkEnabled && o.delivery != nil {
+		o.delivery.record(WorkRescan, ViewSpec{}, o.width)
+	}
 	return RegionRescanViews{
 		delivery: o.delivery,
 		lane:     o.lane,
@@ -422,6 +425,7 @@ type outputBinding struct {
 }
 
 type regionDelivery struct {
+	work         *regionWork
 	program      *Program
 	edges        edgeDelivery
 	committed    [maxArenaRegions]edgeMemo
@@ -432,6 +436,7 @@ type regionDelivery struct {
 	receiver     RegionReceiver
 	resolve      RegionResolver
 	refocus      RegionWindowRefocus
+	window       WindowGate
 	next         outputBinding
 	slots        [maxArenaRegions]outputBinding
 	activeData   []byte
@@ -570,6 +575,9 @@ func (s *RegionScanner) deliver(slot, index int, data []byte, sc *Scratch) {
 func (s *RegionScanner) deliverWithSource(slot, index int, data []byte, sc *Scratch, arenaSrc RegionSource) {
 	if d := s.outputs; d != nil && (d.listening() || d.commit != nil) {
 		b := d.slots[slot]
+		if WorkEnabled && d.work != nil {
+			d.work.index = index
+		}
 		if b.commitOnly {
 			d.commit(index)
 			return
@@ -588,6 +596,9 @@ func (s *RegionScanner) deliverWithSource(slot, index int, data []byte, sc *Scra
 				out.source = RegionSource{slot: k + 1, serial: s.shared.epochs[k]}
 			}
 			d.activeData = data
+			if WorkEnabled {
+				d.record(WorkCommitted, ViewSpec{}, len(data))
+			}
 			d.activeLane = sc
 			d.activeSource = out.source
 			d.activeEdges = nil
@@ -617,10 +628,34 @@ func (s *RegionScanner) deliverWithSource(slot, index int, data []byte, sc *Scra
 			}
 		}
 	}
+	if WorkEnabled && s.outputs != nil {
+		s.outputs.record(WorkLegacyCallback, ViewSpec{}, len(data))
+	}
 	s.visit(index, data, sc)
 }
 
+// Preserve the original generic entry point's tightening bounds for
+// external users. New consumers should supply their own WindowGate.
+var standardWindowGate = func() WindowGate {
+	runs, err := CompileRuns(RunSpec{Trigger: 48, Exclude: "\r\n"})
+	if err != nil {
+		panic(err)
+	}
+	return WindowGate{MinWidth: 97, FullWidth: 361, Runs: runs}
+}()
+
 func (s *RegionScanner) SetWindowRefocus(fn RegionWindowRefocus) {
+	s.SetWindowPlan(fn, standardWindowGate)
+}
+
+// WindowGate limits tightened subviews. At or above FullWidth any span
+// qualifies. Shorter spans also need the declared run and minimum width.
+type WindowGate struct {
+	MinWidth, FullWidth int
+	Runs                *RunPlan
+}
+
+func (s *RegionScanner) SetWindowPlan(fn RegionWindowRefocus, gate WindowGate) {
 	if s == nil {
 		return
 	}
@@ -629,6 +664,7 @@ func (s *RegionScanner) SetWindowRefocus(fn RegionWindowRefocus) {
 	}
 	s.outputs.program = s.program
 	s.outputs.refocus = fn
+	s.outputs.window = gate
 }
 
 func (s *RegionScanner) prepareRefocus(d *regionDelivery, index int, field RegionIdentity, data []byte, sc *Scratch, out RegionOutput) {
@@ -638,13 +674,16 @@ func (s *RegionScanner) prepareRefocus(d *regionDelivery, index int, field Regio
 	}
 	fLo, fHi := relFrom, relTo
 	if tighten {
-		if len(data) <= 360 && !(len(data) > 96 && hasIdenticalNonNewlineRunBytes(data, 48)) {
+		if g := d.window; len(data) < g.FullWidth && (len(data) < g.MinWidth || !g.Runs.Contains(data)) {
 			return
 		}
 		fLo, fHi = tightenWindowBoundsBytes(data, relFrom, relTo)
 	}
 	if minWidth < 0 || fLo < 0 || fHi < fLo || fHi > len(data) || fHi-fLo < minWidth || fHi-fLo >= len(data) {
 		return
+	}
+	if WorkEnabled {
+		d.record(WorkFocus, ViewSpec{}, fHi-fLo)
 	}
 	if d.focusLane == nil {
 		lane, err := d.program.newScratch(true)
@@ -688,39 +727,6 @@ func (s *RegionScanner) prepareRefocus(d *regionDelivery, index int, field Regio
 		origin:    IdentifyField(sub),
 	}
 	d.hasFocus = true
-}
-
-func hasIdenticalNonNewlineRunBytes(raw []byte, minRun int) bool {
-	n := len(raw)
-	if n < minRun || minRun <= 1 {
-		return false
-	}
-	step := minRun >> 1
-	for pos := step; pos < n; pos += step {
-		b := raw[pos]
-		if b != raw[pos-1] || b == '\n' || b == '\r' {
-			continue
-		}
-		lo := pos - 1
-		for lo > 0 && raw[lo-1] == b {
-			lo--
-		}
-		hi := pos + 1
-		limit := lo + minRun
-		if limit > n {
-			return false
-		}
-		for hi < limit && raw[hi] == b {
-			hi++
-		}
-		if hi-lo >= minRun {
-			return true
-		}
-		if hi > pos {
-			pos = hi
-		}
-	}
-	return false
 }
 
 func tightenWindowBoundsBytes(raw []byte, relFrom, relTo int) (int, int) {

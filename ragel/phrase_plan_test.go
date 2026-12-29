@@ -261,29 +261,40 @@ func TestPhraseMultiBankAndWords(t *testing.T) {
 		}
 	}
 
-	// Attach to Cookie grammar via WithFragmentPhrases and check cuts + 0 allocs.
-	g, _ := cookieCompareFixture(t)
+	// Attach to List grammar via WithFragmentPhrases and check cuts + 0 allocs.
+	names, err := CompileTextPlan(TextSpec{Words: []Word{{ID: 1, Text: "note", Match: WordExact}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	primary, err := CompileASCIIClassifier([]string{"note ", "card ", "card [a-z]+", "[a-z]+"}, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, err := CompileListNamesWithFragmentPlan(ListSchema{Fields: ListSpec{Syntax: fixtureList}}, names, ListFragmentPlan{Forms: primary, First: 3, Prefixes: 3, ContinueAfter: "n "})
+	if err != nil {
+		t.Fatal(err)
+	}
 	g, err = g.WithFragmentPhrases(p)
 	if err != nil {
 		t.Fatal(err)
 	}
 	raw := []byte("paper label;k00 alpha;k65 w70  ;k64 w70;k65 'item oak';z78 42;z79;k65 " + strings.Repeat("x", 61) + ";k00=v")
 	cr := g.Read(raw)
-	var expected []CookieEvent
-	var e CookieEvent
+	var expected []ListEvent
+	var e ListEvent
 	for cr.Next(&e, nil, false) {
 		if !e.First && e.Equal < 0 {
 			oracle := p.Start()
 			if v := oracle.Feed(raw[e.Start:e.End], true); v != e.FragmentPhrase {
-				t.Fatalf("cookie fragment %q got %+v want %+v", string(raw[e.Start:e.End]), e.FragmentPhrase, v)
+				t.Fatalf("list fragment %q got %+v want %+v", string(raw[e.Start:e.End]), e.FragmentPhrase, v)
 			}
 		}
 		expected = append(expected, e)
 	}
 	if len(expected) != 9 || expected[2].FragmentPhrase.Output != (1<<(8+6)) || expected[7].FragmentPhrase.Status != Overflow {
-		t.Fatalf("unexpected cookie multi-bank fixture events: %d %+v %+v", len(expected), expected[2].FragmentPhrase, expected[7].FragmentPhrase)
+		t.Fatalf("unexpected list multi-bank fixture events: %d %+v %+v", len(expected), expected[2].FragmentPhrase, expected[7].FragmentPhrase)
 	}
-	checkCookieDetailCuts(t, g, raw, expected)
+	checkListDetailCuts(t, g, raw, expected)
 	if a := testing.AllocsPerRun(100, func() {
 		c := g.Read(raw)
 		for c.Next(&e, nil, false) {
@@ -306,5 +317,49 @@ func TestPhraseMultiBankAndWords(t *testing.T) {
 	}
 	if _, err := CompilePhrase(PhraseSpec{Separators: " ", MaxBytes: 32, States: []PhraseState{{Name: "b", Rules: winRules, Windows: []PhraseWindow{{After: "r", Max: 8}}}}}); err == nil {
 		t.Fatal("accepted >64 rules with Windows")
+	}
+}
+
+func checkListDetailCuts(t *testing.T, g *ListProgram, raw []byte, want []ListEvent) {
+	t.Helper()
+	for cut := -2; cut <= len(raw); cut++ {
+		var e ListEvent
+		n := 0
+		check := func() {
+			if n >= len(want) || want[n] != e {
+				t.Fatalf("cut %d event %d: projection drift", cut, n)
+			}
+			n++
+		}
+		if cut == -2 {
+			c := g.Read(raw)
+			for c.Next(&e, nil, false) {
+				check()
+			}
+		} else {
+			r := g.Reader(nil)
+			feed := func(chunk []byte, final bool) {
+				for {
+					used, ok := r.Next(chunk, final, false, &e)
+					chunk = chunk[used:]
+					if !ok {
+						break
+					}
+					check()
+				}
+			}
+			if cut < 0 {
+				for i := range raw {
+					feed(raw[i:i+1], false)
+				}
+				feed(nil, true)
+			} else {
+				feed(raw[:cut], false)
+				feed(raw[cut:], true)
+			}
+		}
+		if n != len(want) {
+			t.Fatalf("cut %d: missing event", cut)
+		}
 	}
 }

@@ -2771,16 +2771,20 @@ var (
 
 func (p *Program) stepTrackSlice(sc *Scratch, tr *trackRuntime, trackKind TrackKind, raw, trackBuf []byte, cur, limit int) int {
 	tr.trackKind = trackKind
+	var lang *languageCursor
+	if trackKind == TrackDecoded {
+		lang = sc.decodedLanguages
+	}
 	// The C decoder can hand off a prefix before finishC99Decoder publishes
 	// its final statistics. Callbacks already need NormRawRange on it.
 	if trackKind == TrackDecoded {
 		sc.Stats.NormLen = len(trackBuf)
 	}
 	z := sc.activeZero()
-	useC99 := z == nil && p.hasC99Fast() && limit-cur >= c99MinChunk && len(trackBuf) <= 0x7fffffff
+	useC99 := lang == nil && z == nil && p.hasC99Fast() && limit-cur >= c99MinChunk && len(trackBuf) <= 0x7fffffff
 	skipUntil := cur
 	end := min(limit, len(trackBuf)-1)
-	plain := z == nil && !useC99 && p.plain != nil && tr.lexer.limit == 0 && tr.layout.limit == 0 && end-cur >= 6
+	plain := lang == nil && z == nil && !useC99 && p.plain != nil && tr.lexer.limit == 0 && tr.layout.limit == 0 && end-cur >= 6
 	for cur < limit {
 		if plain && cur > 0 && end-cur >= 6 && !tr.livePrefix() && tr.activeProdMask <= 3 && tr.activeDFAMask|tr.activeSubMask == 0 && len(tr.runners) == 0 && !tr.hasPendingTrim {
 			cur = p.advancePlain(trackBuf, cur, end, plainLine, tr, nil)
@@ -2806,6 +2810,9 @@ func (p *Program) stepTrackSlice(sc *Scratch, tr *trackRuntime, trackKind TrackK
 		}
 		if z != nil && z.active && trackKind == TrackDecoded && !z.decoded(trackBuf[cur], cur) {
 			sc.cancelZeroSignal()
+		}
+		if lang != nil {
+			lang.push(trackBuf[cur])
 		}
 		p.stepTrackByte(sc, tr, trackKind, raw, trackBuf, cur)
 		if tr.layout.limit != 0 {
@@ -3230,10 +3237,9 @@ func (st *StreamStats) observeWindowEntropy(h float64) {
 
 func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx ContextFlag, opts *StreamOptions, sc *Scratch, lv *scanLoopVars) {
 	n := lv.n
-	freq := &sc.rawFreq
-	roleLUT := opts.RoleLUT
-	eagerSketch := opts.EnableSketch12 && sc.spectrumPending&specWantSketch == 0
-
+	if WorkEnabled && startI > 0 {
+		sc.work.record(WorkNativeStart, ViewRaw, 0, startI, n)
+	}
 	resumeBatch := lv.syntaxYield
 	if startI > 0 && startI < n && lv.useC99 && opts.EnableInlineDecode {
 		normOut := p.c99NormOut(sc)
@@ -3249,7 +3255,7 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 			}
 			normView := sc.normBuf[:normOut]
 			decLim := normOut - decLookaheadLag
-			if decLim-lv.decTrackCur >= c99MinChunk &&
+			if sc.decodedLanguages == nil && decLim-lv.decTrackCur >= c99MinChunk &&
 				sc.decTrack.curMachine == MachineMain && len(sc.decTrack.runners) <= c99RunnerCapacity &&
 				(sc.decTrack.activeDFAMask&^p.cPureDFAMask) == 0 && sc.decTrack.activeSubMask == 0 &&
 				sc.decTrack.layout.limit == 0 {
@@ -3260,6 +3266,18 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 			}
 		}
 	}
+
+	p.advanceRaw(data, startI, n, initCtx, opts, sc, lv, resumeBatch)
+	p.sealRaw(data, initCtx, opts, sc, lv)
+}
+
+// advanceRaw consumes exactly [startI, n). A suspended transition may
+// see bounded lookahead beyond n. Neither EOF nor a second matcher is
+// started by a continuation.
+func (p *Program) advanceRaw(data []byte, startI, n int, initCtx ContextFlag, opts *StreamOptions, sc *Scratch, lv *scanLoopVars, resumeBatch bool) {
+	freq := &sc.rawFreq
+	roleLUT := opts.RoleLUT
+	eagerSketch := opts.EnableSketch12 && sc.spectrumPending&specWantSketch == 0
 
 	if startI < n {
 		decLimit := lv.decLimit
@@ -3291,7 +3309,7 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 		var sketchBytes [128]byte
 		buffered := 0
 		batchSketch := !useC99 && n >= 12
-		plain := z == nil && batchSketch && p.plain != nil && opts.EnableInlineDecode == opts.EnableBase64Peek &&
+		plain := n == len(data) && z == nil && batchSketch && p.plain != nil && opts.EnableInlineDecode == opts.EnableBase64Peek &&
 			collectMorph && sc.rawTrack.lexer.limit == 0 &&
 			sc.rawTrack.layout.limit == 0 && sc.content.enabled == 0
 		for i := startI; i < n; i++ {
@@ -3299,6 +3317,13 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 				sc.rawTrack.curMachine == MachineMain && len(sc.rawTrack.runners) <= c99RunnerCapacity &&
 				(sc.rawTrack.activeDFAMask&^p.cPureDFAMask) == 0 && sc.rawTrack.activeSubMask == 0 {
 				newI := p.runC99RawFast(data, i, opts, sc, lv)
+				if WorkEnabled {
+					if newI > i {
+						sc.work.record(WorkNativeResume, ViewRaw, i, newI, n)
+					} else {
+						sc.work.record(WorkNativeEmpty, ViewRaw, i, i, n)
+					}
+				}
 				live = sc.rawTrack.livePrefix()
 				if newI == i {
 					c99SkipUntil = i + 1
@@ -3315,7 +3340,7 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 							}
 							normView := sc.normBuf[:normOut]
 							decLim := normOut - decLookaheadLag
-							if decLim-lv.decTrackCur >= c99MinChunk &&
+							if sc.decodedLanguages == nil && decLim-lv.decTrackCur >= c99MinChunk &&
 								sc.decTrack.curMachine == MachineMain && len(sc.decTrack.runners) <= c99RunnerCapacity &&
 								(sc.decTrack.activeDFAMask&^p.cPureDFAMask) == 0 && sc.decTrack.activeSubMask == 0 &&
 								sc.decTrack.layout.limit == 0 {
@@ -3639,6 +3664,12 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 		}
 	}
 
+}
+
+// sealRaw is called once per committed lane, after its last transition.
+func (p *Program) sealRaw(data []byte, initCtx ContextFlag, opts *StreamOptions, sc *Scratch, lv *scanLoopVars) {
+	n := lv.n
+	eagerSketch := opts.EnableSketch12 && sc.spectrumPending&specWantSketch == 0
 	sc.Stats.RawTrim = lv.rawTrimAcc.finish(n)
 	if n >= 256 {
 		sc.Stats.RawTrim.LeadIdent64 = hasLeadIdent64(data)
@@ -3652,6 +3683,9 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 		sc.Stats.SyntaxWindow = lv.syntax.finish(n)
 	}
 
+	if WorkEnabled {
+		sc.work.record(WorkCursor, ViewRaw, 0, n, opts.MaxDecodeBytes)
+	}
 	// EOF finalization: sparse morphology reduction over non-zero RawByteMask buckets + RawTrack
 	if lv.collectMorph {
 		if z := sc.activeZero(); z != nil {
@@ -3754,6 +3788,9 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 	if lv.enableMorpheme && !sc.morphemeDirty {
 		scanMorphemeDualProgGo(p.morphProg, &sc.Morpheme, data, sc.NormBytes(), &sc.Stats)
 		sc.morphemeDirty = true
+	}
+	if WorkEnabled && sc.Stats.HasDecoded {
+		sc.work.record(WorkDerived, ViewDecoded, 0, sc.Stats.NormLen, opts.MaxDecodeBytes)
 	}
 }
 
@@ -4446,6 +4483,12 @@ func (p *Program) EnsureMorpheme(sc *Scratch, raw []byte) {
 	}
 	if len(raw) > sc.Stats.BytesTotal {
 		raw = raw[:sc.Stats.BytesTotal]
+	}
+	if WorkEnabled {
+		sc.work.record(WorkLazyMorpheme, ViewRaw, 0, len(raw), 0)
+		if sc.Stats.NormLen > 0 {
+			sc.work.record(WorkLazyMorpheme, ViewDecoded, 0, sc.Stats.NormLen, 0)
+		}
 	}
 	if p.hasC99Fast() && len(raw) <= 0x7fffffff && len(raw)+sc.Stats.NormLen >= max(512, c99MinBytes) {
 		p.ensureMorphemeC99(sc, raw)

@@ -25,6 +25,7 @@ type jsonSink struct {
 func (t jsonSink) invalid(unpaired bool) {
 	if s := t.stream; s != nil {
 		s.field.Derived.Status |= Invalid | Recovered
+		s.field.Derived.Transform |= Invalid | Recovered
 		s.field.Derived.Boundaries |= MorphBoundUnparseable
 		s.stats.Recoveries++
 	}
@@ -38,7 +39,7 @@ func (t jsonSink) invalid(unpaired bool) {
 }
 
 func (t jsonSink) byte(b byte, first, end int) {
-	if s := t.stream; s != nil {
+	if s := t.stream; s != nil && !s.joined {
 		s.derive(b, first, end)
 	}
 	if s := t.text; s != nil {

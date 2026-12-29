@@ -35,14 +35,14 @@ func TestFlowTerminalEquivalentToUnframed(t *testing.T) {
 	}
 	p.fields[FlowContent].word = w
 	p.fields[FlowContent].rollup = roll
-	if _, ok := p.ProjectTerminal(FlowHeaderName, nil); ok {
+	if _, ok := p.ProjectTerminal(FlowPart(63), nil); ok {
 		t.Fatal("absent subscription")
 	}
 	var r FlowCursor
 	var x terminalProbe
 	for _, tc := range [][2]string{{"", ""}, {"a", "a"}, {"baab", "baab"}, {"b%61ab", "baab"}, {"%30", "0"}, {"ab\x00,foo", "ab\x00,foo"}, {strings.Repeat("a", 90), strings.Repeat("a", 90)}} {
 		raw, alt := []byte(tc[0]), []byte(tc[1])
-		if err := r.Reset(p, FlowPayload, 17, &x); err != nil {
+		if err := r.Reset(p, entryPlain, 17, &x); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := r.Feed(raw, true); err != nil {

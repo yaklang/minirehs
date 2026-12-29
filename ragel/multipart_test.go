@@ -13,14 +13,14 @@ const multipartTestBase = 47
 
 func multipartTestSpec(t *testing.T) MultipartSpec {
 	t.Helper()
-	headers, err := CompileHeaderPlan(HeaderSpec{
-		Keys:  []HeaderKey{{Name: "Content-Disposition", Role: 1}, {Name: "Content-Type", Role: 2}, {Name: "Content-Transfer-Encoding", Role: 3}, {Name: "Content-ID", Role: 4}},
-		Marks: []HeaderMark{{Roles: []Role{2}, Mask: 1, Bytes: ";"}},
+	headers, err := fixtureProperties(PropertySpec{
+		Keys:  []PropertyKey{{Name: "Content-Disposition", Role: 1}, {Name: "Content-Type", Role: 2}, {Name: "Content-Transfer-Encoding", Role: 3}, {Name: "Content-ID", Role: 4}},
+		Marks: []PropertyMark{{Roles: []Role{2}, Mask: 1, Bytes: ";"}},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	m, err := CompileMediaPlan(MediaSpec{Terms: []MediaTerm{{ID: 1, Scope: MediaEssence, Match: WordExact, Text: "text/plain", Class: 2}, {ID: 2, Scope: MediaWhole, Match: WordExact, Text: "text/plain", Class: 4}}})
+	m, err := CompileMediaPlan(MediaSpec{Syntax: fixtureQualified(), Terms: []MediaTerm{{ID: 1, Scope: MediaEssence, Match: WordExact, Text: "text/plain", Class: 2}, {ID: 2, Scope: MediaWhole, Match: WordExact, Text: "text/plain", Class: 4}}})
 	if err != nil {
 		t.Fatal(err)
 	}

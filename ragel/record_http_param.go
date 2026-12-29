@@ -59,7 +59,7 @@ func (r *recordHTTPParamReader) put(pos int, c byte) {
 			r.done = true
 		} else if !recordHTTPSpace(c) {
 			e.ValueEnd = pos + 1
-		} else if r.space < 0 && chunkSpace(c) {
+		} else if r.space < 0 && (c == ' ' || c == '\t') {
 			r.space = pos
 		}
 		return
@@ -76,7 +76,7 @@ func (r *recordHTTPParamReader) put(pos int, c byte) {
 	case c == '"' || c == '\'':
 		r.quote = c
 		r.skip = true
-	case c == ';' || chunkSpace(c):
+	case c == ';' || (c == ' ' || c == '\t'):
 		r.start = pos + 1
 		r.skip = false
 	case !r.skip:

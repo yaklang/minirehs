@@ -31,11 +31,13 @@ type MediaTerm struct {
 }
 
 type MediaSpec struct {
-	Terms []MediaTerm
-	Tags  [256]uint16
+	Syntax QualifiedSyntax
+	Terms  []MediaTerm
+	Tags   [256]uint16
 }
 
 type MediaPlan struct {
+	syntax    qualifiedTable
 	lex       grammarLexicon
 	tags      [256]uint16
 	scopes    [3]uint64
@@ -49,6 +51,9 @@ func CompileMediaPlan(s MediaSpec) (*MediaPlan, error) {
 		return nil, errors.New("ragel: invalid media vocabulary size")
 	}
 	p := &MediaPlan{tags: s.Tags}
+	if err := p.syntax.compile(s.Syntax); err != nil {
+		return nil, err
+	}
 	words := make([]Word, len(s.Terms))
 	for i, t := range s.Terms {
 		if t.Scope > MediaSubtype || t.Match > WordContains || t.Intern && (t.Scope != MediaWhole || t.Match != WordExact) {
@@ -261,7 +266,7 @@ func (r *MediaReader) put(c byte, lower []byte) {
 			f.Status |= Overflow
 		}
 	}
-	if c == 0 || c == '\r' || c == '\n' {
+	if p.syntax.invalid[c] {
 		f.Status |= Invalid | Recovered
 	}
 	var hits uint64
@@ -272,16 +277,16 @@ func (r *MediaReader) put(c byte, lower []byte) {
 	if f.Parameters {
 		if r.escaped {
 			r.escaped = false
-		} else if r.quote && c == '\\' {
+		} else if r.quote && c == p.syntax.Escape {
 			r.escaped = true
-		} else if c == '"' {
+		} else if c == p.syntax.Quote {
 			r.quote = !r.quote
 		}
 		hits &= p.scopes[MediaWhole]
-	} else if c == ';' {
+	} else if c == p.syntax.Separator {
 		f.Parameters = true
 		hits &= p.scopes[MediaWhole]
-	} else if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f' {
+	} else if p.syntax.trim[c] {
 		if r.started {
 			r.space = true
 		}
@@ -296,13 +301,13 @@ func (r *MediaReader) put(c byte, lower []byte) {
 			f.Status |= Invalid | Recovered
 			r.space = false
 		}
-		if c == '/' && !r.slash {
+		if c == p.syntax.Qualifier && !r.slash {
 			if pos == f.EssenceStart {
 				f.Status |= Invalid | Recovered
 			}
 			r.slash = true
 		} else {
-			if !cookieNameOctet(c) {
+			if !p.syntax.name[c] {
 				f.Status |= Invalid | Recovered
 			}
 			if r.slash && !r.subtype {

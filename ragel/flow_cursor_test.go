@@ -34,7 +34,7 @@ func testFlowPlan(t *testing.T) *FlowPlan {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p, err := CompileFlow(FlowSchema{
+	p, err := fixtureFlow(FlowSchema{
 		Grammar: Schema{
 			Words: []Word{{ID: 1, Text: "blue", Match: WordBoundary, FoldASCII: true}, {ID: 2, Text: "light", Match: WordPrefix}, {ID: 3, Text: "shade", Match: WordExact}, {ID: 4, Text: "wing", Match: WordSuffix}},
 			Grammar: Grammar{
@@ -44,9 +44,9 @@ func testFlowPlan(t *testing.T) *FlowPlan {
 		},
 		Bindings: []FlowBinding{
 			{Part: FlowContent, Role: 2, Forms: m},
-			{Part: FlowCookieName, Role: 1}, {Part: FlowCookieValue, Role: 2, Forms: m},
-			{Part: FlowQueryName, Role: 1}, {Part: FlowQueryValue, Role: 4, Forms: m},
-			{Part: FlowFormName, Role: 1}, {Part: FlowFormValue, Role: 3, Forms: m},
+			{Part: entryListName, Role: 1}, {Part: entryListValue, Role: 2, Forms: m},
+			{Part: entrySectionsName, Role: 1}, {Part: entrySectionsValue, Role: 4, Forms: m},
+			{Part: entryEscapedName, Role: 1}, {Part: entryEscapedValue, Role: 3, Forms: m},
 		},
 	})
 	if err != nil {
@@ -99,11 +99,11 @@ func TestFlowChunkAndOwnership(t *testing.T) {
 		kind FlowKind
 		raw  string
 	}{
-		{FlowPayload, "light(Blue,%62lue)wing"},
-		{FlowCookie, " shade=bl%75e \t ; next=blue; empty=; isolated; =7; n=1  2; p=%2; tail=wing"},
-		{FlowQuery, "shade=blue+green&n=11&n=1%32&key&name=%&other=bl%7"},
-		{FlowForm, "shade=blue+green&&next=wing&empty=&tail=%q%61&c=light(blue)"},
-		{FlowCookie, "k=a" + strings.Repeat(" \t", 24) + "Z; k=blue; left=light(; right=blue; k=t" + strings.Repeat(" ", 320)},
+		{entryPlain, "light(Blue,%62lue)wing"},
+		{entryList, " shade=bl%75e \t ; next=blue; empty=; isolated; =7; n=1  2; p=%2; tail=wing"},
+		{entrySections, "shade=blue+green&n=11&n=1%32&key&name=%&other=bl%7"},
+		{entryEscaped, "shade=blue+green&&next=wing&empty=&tail=%q%61&c=light(blue)"},
+		{entryList, "k=a" + strings.Repeat(" \t", 24) + "Z; k=blue; left=light(; right=blue; k=t" + strings.Repeat(" ", 320)},
 	} {
 		a, count, status := feedFlowTest(t, p, tc.kind, tc.raw, 0, 0)
 		for i := -1; i <= len(tc.raw); i++ {
@@ -113,7 +113,7 @@ func TestFlowChunkAndOwnership(t *testing.T) {
 			}
 		}
 	}
-	word, stats, status := feedFlowTest(t, p, FlowCookie, "shade=bl%75e; key=blue", 0, 1)
+	word, stats, status := feedFlowTest(t, p, entryList, "shade=bl%75e; key=blue", 0, 1)
 	if status != 0 || len(word.fields) != 4 || word.fields[1].Field.Facts&2 == 0 || word.fields[3].Field.Facts&2 != 0 ||
 		!word.fields[3].Alias || word.fields[1].Raw == word.fields[1].Derived ||
 		stats.SharedBytes != 6 || stats.DerivedBytes != 2 || stats.DerivedStarts != 1 {
@@ -154,7 +154,7 @@ func TestFlowForkMatchesIndependentGrammar(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		got, stats, _ := feedFlowTest(t, p, FlowPayload, raw, 0, 1+gen.Intn(11))
+		got, stats, _ := feedFlowTest(t, p, entryPlain, raw, 0, 1+gen.Intn(11))
 		if got.fields[0].Field != ref || stats.FieldBytes != len(raw) || stats.DerivedBytes+stats.SharedBytes != ref.Derived.Bytes {
 			t.Fatalf("fork %d status %d expected %d", i, got.fields[0].Field.Status, ref.Status)
 		}
@@ -165,18 +165,18 @@ func TestFlowBudgetsPreserveCommittedFields(t *testing.T) {
 	p := testFlowPlan(t)
 	p.grammar.limits.DerivedBytes = 5
 	source := "shade=blue;x=wing;y=light"
-	got, a, status := feedFlowTest(t, p, FlowCookie, source, 0, 1)
+	got, a, status := feedFlowTest(t, p, entryList, source, 0, 1)
 	if status&Overflow == 0 || len(got.fields) != 6 || !got.fields[1].DerivedOK ||
 		got.fields[3].DerivedOK || got.fields[5].DerivedOK || !got.fields[5].RawOK ||
 		got.fields[3].Field.Derived.Bytes != 1 || a.DerivedBytes+a.SharedBytes != 5 || !got.fields[5].Field.Raw.Has(2) {
 		t.Fatal("truncated lane changed committed evidence or crossed the view budget", a, status)
 	}
 	p.maxFields = 2
-	got, a, status = feedFlowTest(t, p, FlowCookie, source, 0, 0)
+	got, a, status = feedFlowTest(t, p, entryList, source, 0, 0)
 	if status&Overflow == 0 || len(got.fields) != 2 || a.UnboundBytes != 13 || !got.fields[1].DerivedOK {
 		t.Fatal("field overflow", a, status)
 	}
-	if _, err := CompileFlow(FlowSchema{Bindings: []FlowBinding{{Part: FlowContent}, {Part: FlowContent}}}); err == nil {
+	if _, err := fixtureFlow(FlowSchema{Bindings: []FlowBinding{{Part: FlowContent}, {Part: FlowContent}}}); err == nil {
 		t.Fatal("ambiguous binding")
 	}
 	var null FlowOutput
@@ -198,7 +198,7 @@ func TestFlowReuseNoAllocations(t *testing.T) {
 	listen := q.ObserveGrammar
 	f := func() {
 		q = countFlow{}
-		if r.Reset(p, FlowCookie, 0, &q) != nil || r.ObserveGrammar(listen) != nil {
+		if r.Reset(p, entryList, 0, &q) != nil || r.ObserveGrammar(listen) != nil {
 			t.Fatal("reset")
 		}
 		if _, err := r.Feed(data, true); err != nil || q.count != 8 || q.events == 0 {
@@ -222,7 +222,7 @@ func TestFlowWordFacts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p, err := CompileFlow(FlowSchema{Grammar: Schema{Grammar: Grammar{Triggers: []Trigger{{Always(), ProjectPercent}}}},
+	p, err := fixtureFlow(FlowSchema{Grammar: Schema{Grammar: Grammar{Triggers: []Trigger{{Always(), ProjectPercent}}}},
 		Bindings: []FlowBinding{{Part: FlowContent, WholeWord: word}}})
 	if err != nil {
 		t.Fatal(err)
@@ -230,7 +230,7 @@ func TestFlowWordFacts(t *testing.T) {
 	for _, s := range []string{"%78yx", "xy%78", "xyx", "xxx", "y", "xyxy/", "", "x=1", "xyz"} {
 		var r FlowCursor
 		var w flowWords
-		if err := r.Reset(p, FlowPayload, 0, &w); err != nil {
+		if err := r.Reset(p, entryPlain, 0, &w); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := r.Feed([]byte(s), true); err != nil {

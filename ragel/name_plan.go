@@ -48,10 +48,6 @@ func CompileNamePlan(s NameSpec) (*NamePlan, error) {
 			p.key[i].shape = 1 << 16
 		case c >= '0' && c <= '9' || c == '_':
 			p.key[i].shape = 1 << 24
-		default:
-			if !cookieNameOctet(c) {
-				p.key[i].invalid = 1
-			}
 		}
 	}
 	n := 0

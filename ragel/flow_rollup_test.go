@@ -42,9 +42,9 @@ func TestFlowRollupForkSharesOnlyUnchangedPrefix(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p, err := CompileFlow(FlowSchema{
+	p, err := fixtureFlow(FlowSchema{
 		Grammar:  Schema{Grammar: Grammar{Triggers: []Trigger{{InRole(1), ProjectPercent}}}},
-		Bindings: []FlowBinding{{Part: FlowCookieValue, Role: 1, Rollup: plan}},
+		Bindings: []FlowBinding{{Part: entryListValue, Role: 1, Rollup: plan}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -74,7 +74,7 @@ func TestFlowRollupForkSharesOnlyUnchangedPrefix(t *testing.T) {
 		raw, d := ref(tc.wire), ref(tc.decoded)
 		run := func() {
 			x = rollupProbe{}
-			if err := c.Reset(p, FlowCookie, 11, &x); err != nil {
+			if err := c.Reset(p, entryList, 11, &x); err != nil {
 				t.Fatal(err)
 			}
 			for i := range data {

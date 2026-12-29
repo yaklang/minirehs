@@ -28,6 +28,21 @@ type RollupSpec struct {
 	FoldedSketch bool
 	Symbols      [256]RollupSymbol
 	Edges        [8][8]RollupEdge
+	// ExtendedEdges replaces Edges for alphabets of up to 15 classes.
+	// It is snapshotted at compile time. Supplying both tables is invalid.
+	ExtendedEdges *[16][16]RollupEdge
+	// Partition optionally assigns each symbol to a group in [0,5].
+	// Like Split this is independent of the transition classes.
+	Partition *[256]uint8
+	// AlternativeLag2 selects symbols for the lag-2 alternative to lag-3.
+	// One symbol contributes at most once even if both predicates match.
+	AlternativeLag2 [256]bool
+	// Observations are shared with any subscribed surface in the same
+	// column. They have no runtime cost for a bare numeric reader.
+	Observations *Population
+	// WideEntropy continues the histogram after the compact counter lanes
+	// reach MaxWidth. Requires a total alphabet. Compact counts never wrap.
+	WideEntropy bool
 }
 
 // RollupSplit counts one declared group before the midpoint and overall.
@@ -41,18 +56,23 @@ type RollupSplit struct {
 // and Spread are in bits, before any application-specific normalization.
 // An incomplete result publishes only the observed width.
 type Rollup struct {
-	Width                int
-	Counts, Channels     uint64
-	Entropy, Spread      float64
-	Sketch               [12]int16
-	Split                [2]RollupSplit
-	Adjacent, Lag3, Tags uint8
-	Complete             bool
+	Width                          int
+	Counts, Channels               uint64
+	Entropy, Spread                float64
+	Sketch                         [12]int16
+	Split                          [2]RollupSplit
+	Groups                         [6]RollupSplit
+	Partitioned                    bool
+	Adjacent, Lag3, Lag2Only, Tags uint8
+	Complete                       bool
+	// EntropyKnown includes a histogram-only result beyond MaxWidth.
+	EntropyKnown bool
 }
 
 type rollupOp struct {
 	counts                              uint64
 	class, tags, splitA, splitB, folded uint8
+	alternate                           bool
 }
 
 type rollupEdge struct {
@@ -67,13 +87,17 @@ type rollupRow struct {
 // RollupPlan is immutable after compilation. Rows hold one-based local
 // offsets in the two alternating windows, zero for an inactive window.
 type RollupPlan struct {
-	symbols   [256]rollupOp
-	edges     [8][8]rollupEdge
-	rows      [64]rollupRow
-	limit     int
-	invWindow float64
-	window    uint8
-	sketch    bool
+	population  *Population
+	symbols     [256]rollupOp
+	edges       [16][16]rollupEdge
+	rows        [64]rollupRow
+	limit       int
+	invWindow   float64
+	window      uint8
+	sketch      bool
+	partitioned bool
+	wideEntropy bool
+	group       [256]uint8
 }
 
 // CompileRollup snapshots the declaration. At width 64 even a lane
@@ -90,6 +114,40 @@ func CompileRollup(spec RollupSpec) (*RollupPlan, error) {
 		return x
 	}
 	p := &RollupPlan{limit: spec.MaxWidth, window: uint8(spec.Window), sketch: spec.FoldedSketch}
+	if spec.WideEntropy {
+		for _, symbol := range spec.Symbols {
+			if symbol.Class == 0 {
+				return nil, errors.New("ragel: incomplete wide histogram alphabet")
+			}
+		}
+		p.wideEntropy = true
+	}
+	if spec.Partition != nil {
+		for b, g := range spec.Partition {
+			if g >= 6 {
+				return nil, errors.New("ragel: invalid rollup group")
+			}
+			p.group[b] = g
+		}
+		p.partitioned = true
+	}
+	if x := spec.Observations; x != nil {
+		v := *x
+		p.population = &v
+	}
+	var transitions [16][16]RollupEdge
+	classes := len(spec.Edges)
+	if spec.ExtendedEdges != nil {
+		if spec.Edges != ([8][8]RollupEdge{}) {
+			return nil, errors.New("ragel: conflicting rollup edges")
+		}
+		transitions = *spec.ExtendedEdges
+		classes = len(transitions)
+	} else {
+		for i := range spec.Edges {
+			copy(transitions[i][:], spec.Edges[i][:])
+		}
+	}
 	anyClass := false
 	for b, s := range spec.Symbols {
 		if s.Class == 0 {
@@ -98,7 +156,7 @@ func CompileRollup(spec RollupSpec) (*RollupPlan, error) {
 			}
 			continue
 		}
-		if s.Class >= 8 || s.Split > 3 {
+		if int(s.Class) >= classes || s.Split > 3 {
 			return nil, errors.New("ragel: invalid rollup class or split")
 		}
 		anyClass = true
@@ -106,12 +164,12 @@ func CompileRollup(spec RollupSpec) (*RollupPlan, error) {
 		if 'A' <= folded && folded <= 'Z' {
 			folded += 'a' - 'A'
 		}
-		p.symbols[b] = rollupOp{lanes(s.Counts), s.Class, s.Tags, s.Split & 1, s.Split >> 1, folded}
+		p.symbols[b] = rollupOp{lanes(s.Counts), s.Class, s.Tags, s.Split & 1, s.Split >> 1, folded, spec.AlternativeLag2[b]}
 	}
 	if !anyClass {
 		return nil, errors.New("ragel: empty rollup alphabet")
 	}
-	for i, row := range spec.Edges {
+	for i, row := range transitions {
 		for j, e := range row {
 			if (i == 0 || j == 0) && e != (RollupEdge{}) {
 				return nil, errors.New("ragel: rollup edge uses reserved class")
@@ -150,9 +208,14 @@ type rollupWindow struct {
 }
 
 type rollupState struct {
+	compactRollup
+	wide frequencyTable
+}
+type compactRollup struct {
 	plan           *RollupPlan
 	out            Rollup
 	halves         [2]uint64
+	groups         [6]uint64
 	repeated       [4]uint64
 	low, high      float64
 	history, gram  uint32
@@ -163,7 +226,9 @@ type rollupState struct {
 }
 
 func (r *rollupState) reset(p *RollupPlan) {
-	*r = rollupState{plan: p, low: 8}
+	// Wide counters are initialized at promotion only. Resetting a
+	// short column never pays for an unused wide alphabet.
+	r.compactRollup = compactRollup{plan: p, low: 8}
 }
 
 func (r *rollupState) put(b byte) {
@@ -171,8 +236,18 @@ func (r *rollupState) put(b byte) {
 	if i < math.MaxInt {
 		r.out.Width++
 	}
-	if p == nil || i >= p.limit {
-		r.plan = nil
+	if p == nil {
+		return
+	}
+	if i >= p.limit {
+		if !p.wideEntropy {
+			r.plan = nil
+			return
+		}
+		if i == p.limit {
+			r.promote()
+		}
+		r.wide[b]++
 		return
 	}
 	op := p.symbols[b]
@@ -180,19 +255,24 @@ func (r *rollupState) put(b byte) {
 		r.plan = nil
 		return
 	}
-	edge := p.edges[r.previous&7][op.class&7]
+	edge := p.edges[r.previous&15][op.class&15]
 	r.previous = op.class
 	r.out.Counts += op.counts + edge.counts
 	r.out.Channels += edge.channels
 	r.out.Tags |= op.tags
 	r.halves[0] |= uint64(op.splitA) << i
 	r.halves[1] |= uint64(op.splitB) << i
+	if p.partitioned {
+		r.groups[p.group[b]] |= uint64(1) << i
+	}
 
 	if i > 0 && byte(r.history) == b {
 		r.out.Adjacent++
 	}
 	if i >= 3 && byte(r.history>>16) == b {
 		r.out.Lag3++
+	} else if i >= 2 && op.alternate && byte(r.history>>8) == b {
+		r.out.Lag2Only++
 	}
 	r.history = (r.history<<8 | uint32(b)) & 0xffffff
 	if p.sketch {
@@ -291,9 +371,19 @@ func (r *rollupState) finish() Rollup {
 	if p == nil || n == 0 {
 		return Rollup{Width: n}
 	}
+	if n > p.limit {
+		return Rollup{Width: n, EntropyKnown: true, Entropy: r.wide.entropy(n)}
+	}
 	out := r.out
+	out.EntropyKnown = true
 	out.Complete = true
 	head := uint64(1)<<(n/2) - 1
+	if p.partitioned {
+		out.Partitioned = true
+		for i, m := range r.groups {
+			out.Groups[i] = RollupSplit{Head: uint8(bits.OnesCount64(m & head)), Total: uint8(bits.OnesCount64(m))}
+		}
+	}
 	for i, m := range r.halves {
 		out.Split[i].Head = uint8(bits.OnesCount64(m & head))
 		out.Split[i].Total = uint8(bits.OnesCount64(m))

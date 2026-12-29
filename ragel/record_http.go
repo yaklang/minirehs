@@ -11,11 +11,11 @@ import "errors"
 // Target observes the raw request target before and after its first '?'
 // with independent automaton state for the two components.
 type RecordHTTPSpec struct {
-	Start           *StartPlan
-	Headers, Pseudo *HeaderPlan
-	Head, Target    *LiteralMask
-	Fields          []RecordHTTPField
-	StrictCRLF      bool
+	Start, Alternate *RowPlan
+	Headers, Pseudo  *PropertyPlan
+	Head, Target     *LiteralMask
+	Fields           []RecordHTTPField
+	StrictCRLF       bool
 }
 
 // RecordHTTPField enables projections only after name dispatch. DecimalLimit
@@ -28,25 +28,25 @@ type RecordHTTPField struct {
 	DecimalLimit int
 	Media        *MediaPlan
 	Parameter    *MIMEPlan
-	List         *HeaderPlan
+	List         *PropertyPlan
 	Token        *RecordHTTPTokenPlan
 }
 
 type RecordHTTPPlan struct {
-	start           *StartPlan
-	headers, pseudo *HeaderPlan
-	head, target    *LiteralMask
-	fields          []RecordHTTPField
-	recovered       *FieldKeyPlan
-	recoveredMedia  *MediaPlan
-	strict          bool
+	start, alternate *RowPlan
+	headers, pseudo  *PropertyPlan
+	head, target     *LiteralMask
+	fields           []RecordHTTPField
+	recovered        *FieldKeyPlan
+	recoveredMedia   *MediaPlan
+	strict           bool
 }
 
 func CompileRecordHTTPPlan(s RecordHTTPSpec) (*RecordHTTPPlan, error) {
 	if s.Start == nil || s.Headers == nil || s.Headers.keys == nil || s.Pseudo != nil && s.Pseudo.keys == nil {
 		return nil, errors.New("ragel: missing HTTP record plan")
 	}
-	p := &RecordHTTPPlan{start: s.Start, headers: s.Headers, pseudo: s.Pseudo, head: s.Head, target: s.Target,
+	p := &RecordHTTPPlan{start: s.Start, alternate: s.Alternate, headers: s.Headers, pseudo: s.Pseudo, head: s.Head, target: s.Target,
 		strict: s.StrictCRLF, fields: make([]RecordHTTPField, len(s.Headers.fields))}
 	for _, f := range s.Fields {
 		if f.Token != nil && f.Token.prefix == nil || f.Parameter != nil && f.Parameter.keys == nil ||
@@ -80,7 +80,7 @@ func CompileRecordHTTPPlan(s RecordHTTPSpec) (*RecordHTTPPlan, error) {
 // MemberEnd is the cumulative retained item count through this field.
 // TokenStart:TokenEnd is the first selected suffix token, zero if absent.
 type RecordHTTPLine struct {
-	HeaderEvent
+	PropertyEvent
 	// EssenceEnd is the trimmed end before the first media parameter.
 	// Request projections additionally expose the pseudo-value start
 	// (zero for a missing second colon), extra vocabulary and fold facts.
@@ -110,9 +110,9 @@ type RecordHTTPMember struct {
 // through the first path or query separator, including userinfo and
 // fragment spelling. Zero denotes absence. First retains the URI view.
 // PathLo/Hi use the raw pre-query target, including any absolute prefix.
-// QueryLo/Hi exclude the question mark. Check First.RecordValid first.
+// QueryLo/Hi exclude the question mark. Check First.Matched first.
 type RecordHTTPFacts struct {
-	First                                 StartLine
+	First                                 RowFacts
 	HeadEnd, BodyStart, Next              int
 	Lines, Members                        int
 	AuthorityStart, AuthorityEnd          int
@@ -130,7 +130,7 @@ type RecordHTTPReader struct {
 	p                                      *RecordHTTPPlan
 	out                                    recordTables
 	f, lf                                  RecordHTTPFacts
-	start                                  StartReader
+	start                                  RowReader
 	field                                  recordHTTPFieldReader
 	line, cr, lfPos                        int
 	headState, targetState                 uint16
@@ -146,7 +146,11 @@ func (r *RecordHTTPReader) Reset(p *RecordHTTPPlan, base int, response bool, lin
 	}
 	*r = RecordHTTPReader{p: p, out: recordTables{lines: lines, members: members}, first: true, response: response, line: base,
 		f: RecordHTTPFacts{Next: base, HeadEnd: base, BodyStart: base}}
-	_ = r.start.Reset(p.start, base, response)
+	a := p.start
+	if response && p.alternate != nil {
+		a = p.alternate
+	}
+	_ = r.start.Reset(a, base)
 	r.field.begin(base)
 	return nil
 }
@@ -345,13 +349,13 @@ func (r *RecordHTTPReader) flushCR(out *recordTables, pos int) {
 func (r *RecordHTTPReader) put(out *recordTables, pos int, c byte) {
 	r.mark(c)
 	if r.first && !out.request.fieldsFirst() {
-		r.start.consume(c)
+		r.start.put(c, nil)
 		if out.request != nil {
 			out.request.start(&r.start, pos, c)
 		}
-		e := &r.start.event
-		if i := r.start.n - 1; e.RecordMethod != "" && i >= e.Record.Start && i < e.Record.End {
-			u := &r.start.uri
+		e := &r.start.facts
+		if i := r.start.n - 1; e.AlternateLabel != "" && i >= e.Either.Start && i < e.Either.End {
+			u := &r.start.loc
 			if c == '@' && u.phase == 3 && u.query < 0 {
 				r.f.AuthorityUser = true
 			}
@@ -360,7 +364,7 @@ func (r *RecordHTTPReader) put(out *recordTables, pos int, c byte) {
 					r.targetState = 0
 				} else {
 					var lo, hi uint64
-					if x := out.request; u.query < 0 && x.sharedPath(m, e.Start+e.Record.Start, pos) {
+					if x := out.request; u.query < 0 && x.sharedPath(m, e.Start+e.Either.Start, pos) {
 						// PathReader has already stepped this exact machine
 						// at the same offset. Keep both words of its output.
 						r.targetState = x.path.ac
@@ -418,27 +422,26 @@ func (r *RecordHTTPReader) commit(out *recordTables, end int, terminated, sep bo
 	r.flushCR(out, end)
 	r.cr = held
 	if r.first && out.request.fieldsFirst() {
-		r.f.First = StartLine{Start: r.line, End: end, Next: next, Terminated: terminated, QueryStart: -1, AuthorityStart: -1, AuthorityEnd: -1}
+		r.f.First = RowFacts{Start: r.line, End: end, Next: next, Terminated: terminated}
 		if !terminated {
 			r.f.First.Status = Partial
 		}
 		r.first = false
 	}
 	if r.first {
-		r.start.cr = next - end
+		r.start.pad = next - end
 		if terminated {
-			r.start.cr--
+			r.start.pad--
 		}
-		r.start.event.Terminated = terminated
-		r.start.finish()
+		r.start.facts.Terminated = terminated
+		r.start.commit(&r.f.First)
 		if out.request != nil {
 			out.request.endStart(&r.start)
 		}
-		r.f.First = r.start.event
-		e, u := &r.f.First, &r.start.uri
-		if e.RecordValid && !e.Unusual && u.http && (u.phase == 3 || u.phase == 5) {
-			base := e.Start + e.Record.Start
-			end := e.Start + e.Record.End
+		e, u := &r.f.First, &r.start.loc
+		if e.Matched && !e.Irregular && u.eligible && (u.phase == 3 || u.phase == 5) {
+			base := e.Start + e.Either.Start
+			end := e.Start + e.Either.End
 			if u.path >= 0 && u.path < end-base {
 				end = base + u.path
 			}
@@ -450,7 +453,7 @@ func (r *RecordHTTPReader) commit(out *recordTables, end int, terminated, sep bo
 			}
 		}
 		r.first = false
-		if r.p.strict || r.response || r.f.First.RecordValid || out.request.ownsStart() {
+		if r.p.strict || r.response || r.f.First.Matched || out.request.ownsStart() {
 			r.f.HasStart = true
 			r.f.Status |= r.f.First.Status
 			return

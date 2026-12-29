@@ -15,9 +15,11 @@ type scratchFixed struct {
 // Scratch holds reusable, zero-allocation per-goroutine buffers and scan results
 // for executing a compiled *Program.
 type Scratch struct {
-	rehsScratch minirehs.Scratch
-	onMatch     minirehs.MatchHandler
-	hitBuf      []minirehs.Match
+	decodedLanguages *languageCursor
+	work             workLane
+	rehsScratch      minirehs.Scratch
+	onMatch          minirehs.MatchHandler
+	hitBuf           []minirehs.Match
 
 	// Per-(chain, step) frontier tracking the latest match.To byte offset (-1 = unreached):
 	stepLastTo      []int32

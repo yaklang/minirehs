@@ -13,7 +13,7 @@ func testMIMEPlan(t *testing.T, n int) *MIMEPlan {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := MIMESpec{
+	s := MIMESpec{Syntax: fixtureQualified(),
 		Keys:     []MIMEKey{{Name: "name", Role: 1, ValueName: names, Unique: true}, {Name: "boundary", Role: 2, CommaList: true, Unique: true}, {Name: "file*0*", Role: 3, Class: 17}},
 		Essences: []string{"multipart/mixed", "form-data"}, MaxParams: n, SingleQuotes: true, DoubledQuotes: true,
 	}
@@ -109,6 +109,7 @@ func TestMIMEParamRecoveryAndBudget(t *testing.T) {
 		t.Fatal(got, f)
 	}
 	for _, spec := range []MIMESpec{{}, {Keys: []MIMEKey{{Name: "a"}, {Name: "A"}}}, {Keys: []MIMEKey{{Name: "bad key"}}}, {Keys: []MIMEKey{{Name: "a"}}, MaxParams: -1}, {Keys: make([]MIMEKey, 65)}} {
+		spec.Syntax = fixtureQualified()
 		if _, err := CompileMIMEPlan(spec); err == nil {
 			t.Fatal("accepted", spec)
 		}

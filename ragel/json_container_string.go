@@ -68,6 +68,9 @@ func (r *JSONContainerReader) continueString(b []byte, final bool, probe *jsonPr
 			f.Tags = 0
 		}
 		if !f.Closed {
+			if r.lex != nil {
+				r.lex.rejectLocal()
+			}
 			r.broken(Invalid)
 		}
 		if f.Status&Invalid != 0 && !r.p.spec.Loose {

@@ -17,7 +17,7 @@ func (p *RecordHTTPPlan) WithRecoveredMedia(names []string, media *MediaPlan) (*
 	if p == nil || p.headers == nil || p.strict || p.recovered != nil || media == nil || media.lex.ac[1] == nil {
 		return nil, errors.New("ragel: invalid recovered field projection")
 	}
-	keys, err := CompileFieldKeyPlan(':', names)
+	keys, err := CompileFieldKeyPlan(p.headers.tokens.delim, names)
 	if err != nil {
 		return nil, err
 	}
@@ -28,7 +28,7 @@ func (p *RecordHTTPPlan) WithRecoveredMedia(names []string, media *MediaPlan) (*
 			if c < ' ' || c == 127 || c == ' ' && (i == 0 || i == len(name)-1) {
 				return nil, errors.New("ragel: invalid recovered field name")
 			}
-			nonToken = nonToken || !cookieNameOctet(c)
+			nonToken = nonToken || p.headers.tokens.fold[c] == 0
 		}
 		if !nonToken {
 			return nil, errors.New("ragel: recovered field must have a non-token name")
@@ -39,14 +39,14 @@ func (p *RecordHTTPPlan) WithRecoveredMedia(names []string, media *MediaPlan) (*
 	return &q, nil
 }
 
-func (p *RecordHTTPPlan) recoverMedia(h *bodyHeader) *MediaPlan {
+func (p *RecordHTTPPlan) recoverMedia(h *nestedProperty) *MediaPlan {
 	n := h.NameEnd - h.NameStart
 	if n <= 0 || n > len(h.name) {
 		return nil
 	}
 	var key [32]byte
 	copy(key[:], h.name[:n])
-	key[n] = ':'
+	key[n] = p.headers.tokens.delim
 	if id, used := p.recovered.Prefix(key[:n+1]); id != 0 && used == n+1 {
 		return p.recoveredMedia
 	}
@@ -54,15 +54,14 @@ func (p *RecordHTTPPlan) recoverMedia(h *bodyHeader) *MediaPlan {
 }
 
 type recordHTTPFieldReader struct {
-	h                                           bodyHeader
+	h                                           nestedProperty
 	out                                         RecordHTTPLine
 	project                                     RecordHTTPField
 	param                                       recordHTTPParamReader
 	media, tail                                 MediaReader
 	list                                        recordHTTPList
-	pseudo                                      bodyHeader
+	pseudo                                      nestedProperty
 	startState, tokenState                      uint16
-	startMask                                   uint64
 	noStart, nested, padded, badName, badNumber bool
 }
 
@@ -70,37 +69,36 @@ func (v *recordHTTPFieldReader) begin(pos int) {
 	v.h.begin(pos)
 	v.project = RecordHTTPField{}
 	v.out = RecordHTTPLine{}
-	v.startState, v.startMask, v.tokenState = 0, 0, 0
+	v.startState, v.tokenState = 1, 0
 	v.noStart, v.nested, v.padded, v.badName, v.badNumber = false, false, false, false, false
 }
 
-// A field without a colon may be another start line. Activate the start
-// grammar only for a complete declared method followed by SP or HTAB.
-// Its prefix is already in the shared verb machine.
+// Test the label with the same compiled trie used for the initial row.
+// On commitment, transfer the state, not the bytes, to the row reducer.
 func (v *recordHTTPFieldReader) maybeStart(r *RecordHTTPReader, pos int, c byte) {
 	if v.nested {
-		r.start.consume(c)
+		r.start.put(c, nil)
 		return
 	}
-	i := pos - v.h.Start
 	p := r.p.start
-	if i > 32 || p.verb == nil {
+	m := p.labels
+	if m == nil {
 		v.noStart = true
 		return
 	}
-	if chunkSpace(c) {
-		if v.startMask&p.lengths[i] == 0 {
+	if p.ops[c]&rowEither != 0 {
+		if m.out[v.startState] == 0 {
 			v.noStart = true
 			return
 		}
-		_ = r.start.Reset(p, v.h.Start, false)
-		r.start.n, r.start.methodMask = i, v.startMask
+		_ = r.start.Reset(p, v.h.Start)
+		r.start.n, r.start.label = pos-v.h.Start, v.startState
 		v.nested = true
-		r.start.consume(c)
+		r.start.put(c, nil)
 		return
 	}
-	v.startState, v.startMask, _ = p.verb.Step(v.startState, c)
-	v.noStart = v.startState == 0 && v.startMask == 0
+	v.startState = m.next[int(v.startState)*m.width+int(m.class[asciiLowerLUT[c]])]
+	v.noStart = v.startState == 0
 }
 
 func (v *recordHTTPFieldReader) put(r *RecordHTTPReader, out *recordTables, pos int, c byte) {
@@ -108,7 +106,7 @@ func (v *recordHTTPFieldReader) put(r *RecordHTTPReader, out *recordTables, pos 
 	space := recordHTTPSpace(c)
 	if h.Delimiter < 0 {
 		if pos == h.Start {
-			v.out.Continuation = chunkSpace(c)
+			v.out.Continuation = (c == ' ' || c == '\t')
 		}
 		if c != ':' && !space {
 			v.badName = v.badName || pos != h.NameEnd || !recordHTTPNameByte(c)
@@ -194,7 +192,7 @@ func (v *recordHTTPFieldReader) put(r *RecordHTTPReader, out *recordTables, pos 
 func (v *recordHTTPFieldReader) finish(r *RecordHTTPReader, out *recordTables, end, next int, terminated bool) RecordHTTPLine {
 	e := &v.out
 	st := e.Status
-	e.HeaderEvent = v.h.finish(end, next)
+	e.PropertyEvent = v.h.finish(end, next)
 	e.Status |= st
 	e.Terminated = terminated
 	if !terminated {
@@ -203,8 +201,8 @@ func (v *recordHTTPFieldReader) finish(r *RecordHTTPReader, out *recordTables, e
 	if e.Delimiter < 0 {
 		e.CompactName = false
 		if v.nested {
-			r.start.finish()
-			e.StartValid = r.start.event.RecordValid
+			r.start.commit(&r.start.facts)
+			e.StartValid = r.start.facts.Matched
 		}
 		return *e
 	}
@@ -249,13 +247,13 @@ func (l *recordHTTPList) put(pos int, c byte, space bool) {
 		l.End = pos + 1
 	}
 }
-func (l *recordHTTPList) commit(r *RecordHTTPReader, out *recordTables, v *recordHTTPFieldReader, p *HeaderPlan) {
+func (l *recordHTTPList) commit(r *RecordHTTPReader, out *recordTables, v *recordHTTPFieldReader, p *PropertyPlan) {
 	n := l.End - l.Start
 	if n <= 0 {
 		return
 	}
 	if n <= len(l.key) {
-		v.out.MemberClasses |= p.identify(l.key[:n]).Class
+		v.out.MemberClasses |= p.Identify(l.key[:n]).Class
 	}
 	if r.f.Members >= len(out.members) {
 		v.out.Status |= Overflow

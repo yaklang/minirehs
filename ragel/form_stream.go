@@ -33,6 +33,7 @@ type FormReader struct {
 
 type formComponents struct {
 	stream             GrammarStream
+	base               int
 	keyRole, valueRole Role
 	key, value         FieldFacts
 }
@@ -104,10 +105,7 @@ func (r *FormReader) Next(chunk []byte, final bool, out *FormEvent) (used int, o
 	resume := r.active
 	if !r.active {
 		if lex != nil {
-			lex.key, lex.value = FieldFacts{}, FieldFacts{}
-			lex.stream.prior, lex.stream.uncertain = 0, 0
-			// The reader owns this stream and has checked the offset.
-			if err = lex.stream.Begin(lex.keyRole, base); err != nil {
+			if err = lex.start(base); err != nil {
 				return 0, false, err
 			}
 		}
@@ -370,7 +368,7 @@ func (c *formScan) read(p *FormPlan, raw []byte, final bool, out *FormPair, inde
 			out.Observed = true
 			i++
 			if lex != nil {
-				_ = lex.stream.Begin(lex.valueRole, base+i)
+				_ = lex.stream.Begin(lex.valueRole, lex.base+base+i)
 			}
 		}
 	}

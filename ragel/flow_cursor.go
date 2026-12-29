@@ -1,271 +1,235 @@
 package ragel
 
-// FlowCursor belongs to one message at a time. It never retains a source
-// slice. Call Reset for the next request, response or standalone field.
+import "math/bits"
+
+// FlowCursor is the product of one compiled machine and a set of field
+// projections. It has no independent framing loop or second lexical cursor.
 type FlowCursor struct {
-	cookies       cookieFlow
-	http          flowHTTPStream
-	plan          *FlowPlan
-	sink          FlowSink
-	kind          FlowKind
-	f             flowField
-	stats         FlowStats
-	status        GrammarStatus
-	pos           int
-	pair          flowPair
-	unbound       httpAtoms
-	done, feeding bool
+	machine       MachineCursor
+	projection    flowRuntime
+	awaitingFinal bool
+}
+
+const maxFlowNames = 4096
+
+type flowRuntime struct {
+	source      *flowSource
+	plan        *FlowPlan
+	kind        FlowKind
+	sink        FlowSink
+	stats       FlowStats
+	field       flowField
+	group       FlowPort
+	port        FlowPort
+	parent      int
+	property    PropertyLine
+	owner       Role
+	outer       PropertyIdentity
+	key         propertyKeyState
+	pair        ListReader
+	names       ListNameStore
+	storage     [maxFlowNames]byte
+	item        ListEvent
+	start, high int
+	expect      Role
+	separated   bool
+	// A compiled source can verify a duplicate in place, even if no room
+	// remains to store a second copy. These are live candidates, not hashes.
+	candidates uint64
+	maxName    int
 }
 
 func (r *FlowCursor) Reset(p *FlowPlan, kind FlowKind, base int, sink FlowSink) error {
-	if r.feeding || p == nil || p.grammar == nil || kind >= flowKinds {
+	if p == nil || int(kind) >= len(p.sources) || p.sources[kind] == nil {
 		return errGrammarLifecycle
 	}
-	if (kind == FlowRequest && p.request.Plan == nil) || (kind == FlowResponse && p.response.Plan == nil) {
-		return errGrammarLifecycle
+	source := p.sources[kind]
+	if err := r.machine.Reset(source.plan, base, nil); err != nil {
+		return err
 	}
-	if base < 0 {
-		return errGrammarOffset
-	}
-	r.plan, r.kind, r.pos, r.sink = p, kind, base, sink
-	r.stats, r.status, r.done = FlowStats{}, 0, false
-	r.f.reset(p.grammar)
-	cookieSpec := p.cookies
-	if kind != FlowRequest && kind != FlowCookie {
-		cookieSpec = FlowCookies{}
-	}
-	r.cookies.reset(cookieSpec)
-	r.pair = flowPair{}
-	r.unbound = httpAtoms{}
-	switch kind {
-	case FlowRequest, FlowResponse:
-		return r.resetHTTP(base)
-	case FlowPayload:
-		r.open(FlowContent, 0, base)
-	case FlowCookie:
-		r.pair.reset(FlowCookieName, FlowCookieValue, ';', true)
-	case FlowQuery:
-		r.pair.reset(FlowQueryName, FlowQueryValue, '&', false)
-	case FlowForm:
-		r.pair.reset(FlowFormName, FlowFormValue, '&', false)
-	}
+	r.awaitingFinal = false
+	f := &r.projection
+	f.release()
+	f.plan, f.source, f.kind, f.sink = p, source, kind, sink
+	f.stats = FlowStats{}
+	f.owner, f.outer = 0, PropertyIdentity{}
+	f.expect, f.separated = 0, false
+	f.names.Reset(f.storage[:source.maxNames])
+	r.machine.flow = f
+	r.machine.stream.listeners = &f.field
 	return nil
 }
+func (r *FlowCursor) ObserveGrammar(fn func(GrammarEvent)) error { return r.machine.Observe(fn) }
 
-// ObserveGrammar selects lexical and structural witnesses before the
-// first byte. An identity prefix emits one physical witness. A consumer
-// can bind its method once when allocating a worker.
-func (r *FlowCursor) ObserveGrammar(fn func(GrammarEvent)) error {
-	if r.plan == nil || r.feeding || r.done || r.stats.WireBytes != 0 {
-		return errGrammarLifecycle
-	}
-	r.f.stream.observe = fn
-	return nil
-}
-
+// Work returns transport and lexical counters without a cursor handle.
+func (r *FlowCursor) Work() MachineStats { return r.machine.Stats() }
 func (r *FlowCursor) Stats() FlowStats {
-	a, g := r.stats, &r.f.stream.stats
-	a.Events, a.Dropped, a.Recoveries = g.Events, g.Dropped, g.Recoveries
+	a := r.projection.stats
+	s := r.machine.Stats()
+	a.WireBytes, a.Events, a.Recoveries = s.Consumed, s.Events, s.Recoveries
 	return a
 }
-
-func (r *FlowCursor) Status() GrammarStatus {
-	state := r.status
-	if r.kind == FlowRequest || r.kind == FlowResponse {
-		state |= r.http.reader.Status()
-	}
-	if !r.done {
-		state |= Partial
-		if r.f.stream.active {
-			state |= r.f.stream.Status()
-		}
-		if r.pair.pending != 0 {
-			state |= Pending
-		}
-	}
-	return state
-}
-
-func (r *FlowCursor) open(part FlowPart, parent, at int) {
-	if r.stats.Fields >= r.plan.maxFields {
-		r.status |= Overflow
-		return
-	}
-	r.f.open(r.plan, part, r.stats.Fields, parent, at)
-	r.f.id.Input = r.kind
-	if r.kind == FlowRequest || r.kind == FlowResponse {
-		r.f.id.Header = r.http.key
-
-	}
-}
-
-func (r *FlowCursor) close(status GrammarStatus) {
-	if r.f.stream.active {
-		r.f.stream.field.Status |= status
-		r.status |= r.f.close(r.sink, &r.stats)
-	}
-}
-
-// Feed accepts arbitrary chunk boundaries. A failed field never pauses
-// unrelated fields. Lifecycle and offset errors consume no input.
+func (r *FlowCursor) Status() GrammarStatus { return r.machine.Status() }
+func (r *FlowCursor) Done() bool            { return r.machine.Done() }
 func (r *FlowCursor) Feed(src []byte, final bool) (int, error) {
-	if r.plan == nil || r.done || r.feeding {
-		return 0, errGrammarLifecycle
+	// A self-delimiting record may have ended at the previous chunk.
+	if r.awaitingFinal && final && len(src) == 0 {
+		r.awaitingFinal = false
+		return 0, nil
 	}
-	if len(src) > startUnset-r.pos {
-		return 0, errGrammarOffset
+	n, err := r.machine.Feed(src, final)
+	if err == nil && r.machine.Done() {
+		r.awaitingFinal = !final && n == len(src)
+		r.projection.release()
 	}
-	r.feeding = true
-	if r.kind == FlowRequest || r.kind == FlowResponse {
-		n, err := r.feedHTTP(src, final)
-		r.feeding = false
-		return n, err
-	}
-	pos := r.pos
-	if r.kind == FlowPayload {
-		for i, c := range src {
-			r.f.put(c, pos+i)
-		}
-		if final {
-			r.close(0)
-		}
-	} else {
-		for i, c := range src {
-			r.pair.step(r, c, pos+i)
-		}
-		if final {
-			r.pair.end(r)
-		}
-	}
-	r.pos += len(src)
-	r.stats.WireBytes += len(src)
-	r.done = final
-	if final && r.cookies.names.space != nil {
-		r.cookies.release()
-	}
-	r.feeding = false
-	return len(src), nil
+	return n, err
 }
 
-// A pending separator run stores only framing bytes. It is not part of a
-// lexical projection until a later non-space establishes it as content.
-// Equal bytes share a run regardless of length. If all runs are occupied,
-// flush the earlier ones once, keep lexing forward, and flag an ambiguous
-// final trim if the pending whitespace really was the trailing delimiter.
-type flowPair struct {
-	key, value                       FlowPart
-	separator                        byte
-	trim, active, inValue, uncertain bool
-	cookie, after                    bool
-	parent                           int
-	pending, start                   int
-	spaces                           [8]byte
-	runs                             [8]int
+func (f *flowRuntime) release() {
+	f.field.actions.reset(nil)
+	f.field.grams.reset(nil)
+	clear(f.storage[:f.high])
+	f.high, f.maxName, f.candidates = 0, 0, 0
+	f.names.Reset(nil)
+	f.pair.names = nil
 }
 
-func (p *flowPair) reset(key, value FlowPart, separator byte, trim bool) {
-	p.key, p.value, p.separator, p.trim = key, value, separator, trim
-	p.active, p.inValue, p.uncertain = false, false, false
-	p.pending, p.parent = 0, 0
-	p.after, p.cookie = false, false
-}
-
-func (p *flowPair) space(r *FlowCursor, b byte, pos int) {
-	if p.pending != 0 && p.spaces[p.pending-1] == b {
-		p.runs[p.pending-1]++
-		return
-	}
-	if p.pending == len(p.runs) {
-		p.flush(r)
-		p.uncertain = true
-	}
-	if p.pending == 0 {
-		p.start = pos
-	}
-	p.spaces[p.pending], p.runs[p.pending] = b, 1
-	p.pending++
-}
-
-func (p *flowPair) flush(r *FlowCursor) {
-	at := p.start
-	for i := 0; i < p.pending; i++ {
-		for count := p.runs[i]; count > 0; count-- {
-			if p.cookie {
-				r.cookies.accept(p.spaces[i], at)
+func (f *flowRuntime) open(s *GrammarStream, role Role, pos int) {
+	f.port = f.source.ports[role]
+	linked := f.expect == role
+	if !linked {
+		f.parent, f.group, f.start = f.stats.Fields, f.port, pos
+		if f.group.List != nil {
+			f.pair = f.group.List.Reader(&f.names)
+			f.pair.afterSeparator = f.separated
+			f.pair.beginPair(0, false)
+			f.candidates = 0
+			if f.maxName > len(f.names.space)-f.names.used {
+				f.candidates = f.names.names.used
 			}
-			r.f.put(p.spaces[i], at)
-			at++
 		}
+		f.separated = false
+		f.property = PropertyLine{Delimiter: -1}
+		f.key.reset()
 	}
-	p.pending = 0
+	f.expect = 0
+	id := FlowIdentity{Input: f.kind, Part: f.port.Part, Ordinal: f.stats.Fields, Parent: f.parent, Property: f.property.PropertyIdentity}
+	if f.owner != 0 && f.port.Inherit == f.owner {
+		id.Property = f.outer
+	}
+	x := &f.field
+	x.open(s, &f.plan.fields[f.port.Part], id)
+	if linked && f.group.Properties != nil && f.property.Valid {
+		x.raw.exact = f.group.Properties.actions[f.property.ID].exact
+	}
 }
 
-func (p *flowPair) step(r *FlowCursor, b byte, pos int) {
-	if b == p.separator {
-		p.finishPart(r, true)
-		p.after = true
-		return
-	}
-	if !p.active {
-		if p.trim && cookieSpace(b) {
-			return
+func (f *flowRuntime) put(b byte, pos int, gap bool) {
+	if f.group.List != nil {
+		if !gap {
+			f.accept(b, pos)
 		}
-		p.active = true
-		r.f.stream.prior, r.f.stream.uncertain = 0, 0
-		p.parent = r.stats.Fields
-		r.open(p.key, p.parent, pos)
-		p.cookie = p.key == FlowCookieName && r.cookies.reader.grammar != nil
-		if p.cookie {
-			r.cookies.begin(pos, p.after, r.plan.cookies.ExtraForms)
-		}
+	} else if p := f.port.Properties; p != nil {
+		f.key.step(p.plan, &f.property, b, pos-f.start, p.plan.trim[b])
 	}
-	if !r.f.stream.active {
-		r.unbound.put(b)
-		r.stats.UnboundBytes++
-		return
-	}
-	if p.trim && cookieSpace(b) {
-		p.space(r, b, pos)
-		return
-	}
-	if p.pending != 0 {
-		p.flush(r)
-		p.uncertain = false
-	}
-	if p.cookie {
-		r.cookies.accept(b, pos)
-	}
-	if b == '=' && !p.inValue {
-		r.close(0)
-		p.inValue = true
-		r.open(p.value, p.parent, pos+1)
-		return
-	}
-	r.f.put(b, pos)
 }
 
-func (p *flowPair) end(r *FlowCursor) { p.finishPart(r, false) }
-func (p *flowPair) finishPart(r *FlowCursor, separator bool) {
-	if !p.active {
-		return
+func (f *flowRuntime) accept(b byte, pos int) {
+	r := &f.pair
+	i := pos - f.start
+	code := r.grammar.fields.table[b]
+	assignment := r.pair.event.Equal < 0 && code&listAssign != 0
+	if r.pair.event.Equal < 0 {
+		if !assignment && i < len(f.names.space)-f.names.used {
+			f.high = max(f.high, f.names.used+i+1)
+		}
+		for m := f.candidates; m != 0; m &= m - 1 {
+			k := f.names.names.keys[bits.TrailingZeros64(m)]
+			if (assignment && i != len(k)) || (!assignment && (i >= len(k) || k[i] != b)) {
+				f.candidates &^= m & -m
+			}
+		}
 	}
+	r.acceptPairByte(b, i, code&listTrim != 0, nil, nil)
+	if assignment {
+		e := &r.pair.event
+		if e.DuplicateUnknown && f.candidates != 0 {
+			e.Duplicate, e.DuplicateUnknown = true, false
+		}
+		if !e.DuplicateUnknown {
+			f.maxName = max(f.maxName, i)
+		}
+		f.candidates = 0
+	}
+}
+
+func (f *flowRuntime) commit(link bool, b byte, pos int, gap bool) GrammarStatus {
+	x := &f.field
+	x.id.Discontinuous = gap
+	x.id.Bare = f.port.Next != 0 && !link
+	if link {
+		f.expect = f.port.Next
+		if p := f.port.Properties; p != nil {
+			f.key.step(p.plan, &f.property, b, pos-f.start, false)
+			x.id.Property = f.property.PropertyIdentity
+			f.owner, f.outer = f.port.Role, x.id.Property
+		}
+	}
+	if f.group.List != nil && !gap {
+		if link {
+			f.accept(b, pos)
+		} else {
+			f.endItem(pos)
+		}
+	}
+	dst := f.sink
 	var status GrammarStatus
-	if p.uncertain {
-		status = Overflow | Recovered
+	if x.item != nil {
+		status |= x.item.Status
 	}
-	if p.cookie && r.f.stream.active {
-		r.f.cookie = r.cookies.end(p.pending != 0 && (separator || r.kind == FlowCookie))
-		status |= r.f.cookie.Status
+	if f.stats.Fields >= min(f.plan.maxFields, f.source.plan.limit) {
+		f.stats.Dropped++
+		f.stats.UnboundBytes += x.stream.field.Raw.Bytes
+		if link {
+			f.stats.UnboundBytes++
+		}
+		dst = nil
+		status |= Overflow
 	}
-	r.f.id.Bare = !p.inValue
-	if p.key == FlowSetCookieName {
-		p.key, p.value = FlowAttributeName, FlowAttributeValue
+	if x.grams.plan != nil {
+		if x.id.Discontinuous || x.grams.n != x.stream.field.Raw.Bytes {
+			x.grams.status |= Invalid
+		}
+		if x.stream.field.Derived.Transform&(Overflow|Truncated) != 0 {
+			x.grams.status |= Overflow
+		}
+		status |= x.grams.status
 	}
-	r.close(status)
-	p.active, p.inValue, p.uncertain = false, false, false
-	p.pending = 0
+	x.close(dst, &f.stats)
+	status |= x.actions.status
+	if !link && f.group.Next != 0 {
+		x.stream.prior, x.stream.uncertain = 0, 0
+	}
+	return status
 }
 
-// Done is true at the current transport boundary. A caller may reset
-// the reader and pass the unconsumed suffix to the next message.
-func (r *FlowCursor) Done() bool { return r.done }
+func (f *flowRuntime) endItem(pos int) {
+	r := &f.pair
+	n := pos - f.start
+	var raw []byte
+	if r.pair.event.Equal < 0 && n <= len(f.names.space)-f.names.used {
+		raw = f.names.space[f.names.used : f.names.used+n]
+	}
+	e := &f.item
+	r.complete(n, e, raw)
+	e.Start += f.start
+	e.End += f.start
+	if e.Equal >= 0 {
+		e.Equal += f.start
+	}
+	f.field.item = e
+	if r.grammar.values != nil && e.Equal > e.Start {
+		f.field.raw.committed, f.field.raw.hasCommitted = e.ValueID, true
+	}
+	f.separated = true
+}

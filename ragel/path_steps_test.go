@@ -16,7 +16,7 @@ func TestPathFusedOrigin(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	start, err := CompileStartPlan(StartSpec{Methods: []string{"GET"}, Target: terms, TargetSkip: 1, TargetLimit: 26})
+	start, err := fixtureRow(fixtureRowSpec{Methods: []string{"GET"}, Target: terms, TargetSkip: 1, TargetLimit: 26})
 	if err != nil {
 		t.Fatal(err)
 	}

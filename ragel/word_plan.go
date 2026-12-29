@@ -15,6 +15,9 @@ type WordSpec struct {
 	Trigrams   [][]uint64
 	Pairs      []BytePair
 	Count      [4]uint64
+	// FollowedBy selects delimiters that subscribe to the first trigram of the
+	// immediately preceding run. Delimiters have word code zero.
+	FollowedBy [4]uint64
 }
 
 // BytePair contributes Bits to the cursor for each adjacent First, Second.
@@ -34,10 +37,11 @@ func (e wordEntry) row() uint16 { return uint16(e >> 16) }
 // WordPlan is an immutable compiled word projection. The table fuses
 // overlapping trigram declarations into one lookup per input symbol.
 type WordPlan struct {
-	alphabet [256]wordEntry
-	stride   int
-	out      []byte
-	second   [][256]byte
+	alphabet   [256]wordEntry
+	stride     int
+	out        []byte
+	second     [][256]byte
+	followedBy [4]uint64
 }
 
 // CompileWordPlan snapshots the caller's definitions. A dense alphabet
@@ -47,8 +51,11 @@ func CompileWordPlan(spec WordSpec) (*WordPlan, error) {
 	if n < 2 || n > 64 || len(spec.Trigrams) > 8 || len(spec.Pairs) > 4096 {
 		return nil, errors.New("ragel: invalid word projection size")
 	}
-	p := &WordPlan{stride: n}
+	p := &WordPlan{stride: n, followedBy: spec.FollowedBy}
 	for i, c := range spec.Code {
+		if c != 0 && spec.FollowedBy[i>>6]&(1<<(i&63)) != 0 {
+			return nil, errors.New("ragel: mixed word and delimiter")
+		}
 		if int(c) >= n {
 			return nil, errors.New("ragel: word code outside alphabet")
 		}

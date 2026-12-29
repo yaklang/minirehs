@@ -46,6 +46,7 @@ type compiledStep struct {
 // Program is an immutable, thread-safe compiled operator-chain automaton backed by
 // a single minirehs.Database and flat pointer-free CSR transition tables.
 type Program struct {
+	actionNames      actionDirectory
 	zeroSignalReject *[FlagWords]uint64
 
 	db             minirehs.Database

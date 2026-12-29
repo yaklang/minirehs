@@ -94,6 +94,9 @@ func (pr *PathReader) extendOrigin(data []byte, lead int) int {
 		f.Mask[c>>6] |= 1 << (c & 63)
 		last = m.output[ac>>(m.outputShift&literalShiftMask)][0]
 		seen |= last
+		if t.tags&p.trackTags != 0 {
+			f.LastTagEnd = f.Bytes + n + 1
+		}
 		if n < limit {
 			if last != 0 {
 				f.WindowSeen |= last

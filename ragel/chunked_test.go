@@ -10,11 +10,11 @@ import (
 
 func chunkTestPlan(t *testing.T, maxFields int) *ChunkPlan {
 	t.Helper()
-	h, err := CompileHeaderPlan(HeaderSpec{Keys: []HeaderKey{{Name: "X-Note", Role: 4}}, Marks: []HeaderMark{{Roles: []Role{4}, Mask: 1, Bytes: "."}}})
+	h, err := fixtureProperties(PropertySpec{Keys: []PropertyKey{{Name: "X-Note", Role: 4}}, Marks: []PropertyMark{{Roles: []Role{4}, Mask: 1, Bytes: "."}}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	p, err := CompileChunkPlan(ChunkSpec{Trailers: h, MaxTrailers: maxFields})
+	p, err := CompileChunkPlan(ChunkSpec{Syntax: fixtureBlockSyntax(), Trailers: h, MaxTrailers: maxFields})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -25,7 +25,7 @@ type chunkTestResult struct {
 	Facts   ChunkFacts
 	Lines   []ChunkLine
 	Spans   []GrammarSpan
-	Headers []HeaderEvent
+	Headers []PropertyEvent
 	Text    string
 }
 
@@ -141,7 +141,7 @@ func TestChunkReaderLimitsAndRecovery(t *testing.T) {
 	if got.Lines[0].BadSize || got.Text != "x" || !got.Facts.Truncated {
 		t.Fatal(got)
 	}
-	framing, _ := CompileChunkPlan(ChunkSpec{})
+	framing, _ := CompileChunkPlan(ChunkSpec{Syntax: fixtureBlockSyntax()})
 	if got := readChunkTest(t, framing, 8, "0\r\nX-Note: blue\r\n\r\n"); got.Facts.Trailers != 1 || !got.Facts.Complete || len(got.Headers) != 0 {
 		t.Fatal(got)
 	}
@@ -151,7 +151,7 @@ func TestChunkReaderLifecycle(t *testing.T) {
 	p := chunkTestPlan(t, 1)
 	var r ChunkReader
 	var e ChunkEvent
-	if _, err := CompileChunkPlan(ChunkSpec{MaxTrailers: -1}); err == nil {
+	if _, err := CompileChunkPlan(ChunkSpec{Syntax: fixtureBlockSyntax(), MaxTrailers: -1}); err == nil {
 		t.Fatal("negative budget")
 	}
 	if r.Reset(nil, 0, 1) == nil || r.Reset(p, 0, 0) == nil || r.Reset(p, -1, 1) == nil || r.Reset(p, math.MaxInt, 1) != nil {
@@ -176,7 +176,7 @@ func TestChunkReaderLifecycle(t *testing.T) {
 	if err := r.Reset(p, 0, 1); err != nil || r.Facts().Status != Partial {
 		t.Fatal("reset state")
 	}
-	var dst [2]HeaderEvent
+	var dst [2]PropertyEvent
 	b := []byte("hi\r\n0\r\nX-Note: blue")
 	x, err := p.InspectTail(b, 9, dst[:])
 	if err != nil || !x.Found || x.Empty || x.Fields != 1 || x.Status != Partial || dst[0].Role != 4 || dst[0].ValueEnd != 9+len(b) {

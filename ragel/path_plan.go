@@ -12,6 +12,7 @@ import (
 type PathSchema struct {
 	Segment      Schema
 	Tags         [256]uint16
+	TrackTags    uint16 // record the last position matching any of these tags
 	Count        byte
 	Whole        *LiteralMask
 	Window       int
@@ -31,6 +32,7 @@ type PathPlan struct {
 	table                [256]pathByte
 	mask                 *LiteralMask
 	window               int
+	trackTags            uint16
 	counters             [2]uint64
 	uuid, base64, bounds bool
 	fusedOrigin          bool
@@ -47,7 +49,7 @@ func CompilePathSchema(s PathSchema) (*PathPlan, error) {
 	if err != nil {
 		return nil, err
 	}
-	p := &PathPlan{segment: plan, mask: s.Whole, window: s.Window, counters: s.CountBits, uuid: s.UUID, base64: s.Base64}
+	p := &PathPlan{segment: plan, mask: s.Whole, window: s.Window, trackTags: s.TrackTags, counters: s.CountBits, uuid: s.UUID, base64: s.Base64}
 	for _, n := range plan.nodes {
 		switch n.op {
 		case condBound:
@@ -83,6 +85,7 @@ func pathSextet(c byte) byte {
 // PathFacts describe committed input, including slashes. Last and
 // WindowLast are terminal masks, not accumulated substring matches.
 type PathFacts struct {
+	LastTagEnd                         int // exclusive position relative to the path, zero if absent
 	Mask                               [4]uint64
 	Tags                               uint16
 	Seen, Last, WindowSeen, WindowLast uint64
@@ -159,6 +162,9 @@ func (r *PathReader) put(c byte, out *PathSegment) (ready bool) {
 	t := p.table[c]
 	v.Mask[c>>6] |= 1 << (c & 63)
 	v.Tags |= t.tags
+	if t.tags&p.trackTags != 0 {
+		v.LastTagEnd = v.Bytes
+	}
 	if p.mask != nil {
 		m := p.mask
 		r.ac = m.trans[int(r.ac)<<(m.rowShift&literalShiftMask)|int(t.symbol)]

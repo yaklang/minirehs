@@ -8,14 +8,30 @@ import (
 // ChunkSpec declares trailer roles. A nil Trailers selects framing only.
 // MaxTrailers bounds the number of delivered fields (default 256). Once
 // exhausted the reader still follows the frame to its exact end.
+// BlockSyntax describes a run of length-prefixed blocks. Prefix and End
+// terminate each length and block. A zero length introduces final properties.
+// Suffix recognizes metadata after Separator. NonASCII is an optional
+// representative class for opaque octets accepted by that recognizer.
+type BlockSyntax struct {
+	Prefix, End, Separator, NonASCII    byte
+	Radix                               int
+	Padding, Leading, AdditionalPadding string
+	Suffix                              *ASCIIClassifier
+}
+
 type ChunkSpec struct {
-	Trailers    *HeaderPlan
+	Syntax      BlockSyntax
+	Trailers    *PropertyPlan
 	MaxTrailers int
 }
 
 type ChunkPlan struct {
-	trailers    *HeaderPlan
-	maxTrailers int
+	syntax           BlockSyntax
+	radix            uint64
+	pad, lead, extra [256]bool
+	marker           [5]byte
+	trailers         *PropertyPlan
+	maxTrailers      int
 }
 
 func CompileChunkPlan(s ChunkSpec) (*ChunkPlan, error) {
@@ -25,7 +41,23 @@ func CompileChunkPlan(s ChunkSpec) (*ChunkPlan, error) {
 	if s.MaxTrailers == 0 {
 		s.MaxTrailers = 256
 	}
-	return &ChunkPlan{s.Trailers, s.MaxTrailers}, nil
+	v := s.Syntax
+	if v.Radix < 2 || v.Radix > 16 || v.End == v.Prefix || v.Separator == v.End || v.Separator == v.Prefix || v.NonASCII >= 128 ||
+		v.Suffix != nil && (len(v.Suffix.output) < 2 || v.Suffix.maxLenLimit != 0) {
+		return nil, errors.New("ragel: invalid block spec")
+	}
+	p := &ChunkPlan{syntax: v, trailers: s.Trailers, maxTrailers: s.MaxTrailers, radix: uint64(v.Radix),
+		marker: [5]byte{v.Prefix, v.End, '0', v.Prefix, v.End}}
+	for i := range len(v.Padding) {
+		p.pad[v.Padding[i]] = true
+	}
+	for i := range len(v.Leading) {
+		p.lead[v.Leading[i]] = true
+	}
+	for i := range len(v.AdditionalPadding) {
+		p.extra[v.AdditionalPadding[i]] = true
+	}
+	return p, nil
 }
 
 type ChunkKind uint8
@@ -55,7 +87,7 @@ type ChunkEvent struct {
 	Kind    ChunkKind
 	Line    ChunkLine
 	Data    GrammarSpan
-	Trailer HeaderEvent
+	Trailer PropertyEvent
 	Status  GrammarStatus
 }
 
@@ -88,9 +120,9 @@ type ChunkReader struct {
 	phase          chunkPhase
 	cr             bool
 	line           ChunkLine
-	ext            chunkExtension
+	ext            uint16
 	space, leading bool
-	header         bodyHeader
+	header         nestedProperty
 }
 
 // Reset sets the absolute wire base and a positive derived byte budget.
@@ -126,21 +158,19 @@ func (r *ChunkReader) Facts() ChunkFacts {
 	return f
 }
 
-func chunkSpace(c byte) bool { return c == ' ' || c == '\t' }
-
 // Next consumes through at most one event. Advance by used and call
 // again with the remaining suffix and the same final flag until exhausted
 // or Done. A final empty call resolves a pending EOF. The suffix after a
 // complete message or an undecipherable size belongs to the caller.
 // No guessed size can turn that suffix into another chunk.
 func (r *ChunkReader) Next(src []byte, final bool, out *ChunkEvent) (used int, ok bool, err error) {
-	return r.next(src, final, out, nil, nil)
+	return r.next(src, final, out, nil)
 }
 
 // Wire syntax observes control bytes. The capture grammar additionally
 // tracks physical lines and opaque payload spans in its own reader.
 // Neither changes framing for a plain ChunkReader.
-func (r *ChunkReader) next(src []byte, final bool, out *ChunkEvent, raw *httpAtoms, capture *RecordChunkReader) (used int, ok bool, err error) {
+func (r *ChunkReader) next(src []byte, final bool, out *ChunkEvent, capture *RecordChunkReader) (used int, ok bool, err error) {
 	if r.plan == nil || out == nil || r.Done() {
 		return 0, false, errGrammarLifecycle
 	}
@@ -175,9 +205,6 @@ func (r *ChunkReader) next(src []byte, final bool, out *ChunkEvent, raw *httpAto
 			continue
 		}
 		c := src[used]
-		if raw != nil {
-			raw.put(c)
-		}
 		pos := f.Next
 		if capture != nil {
 			capture.observe(c)
@@ -186,22 +213,22 @@ func (r *ChunkReader) next(src []byte, final bool, out *ChunkEvent, raw *httpAto
 		used++
 		switch r.phase {
 		case chunkLead:
-			if cookieSpace(c) {
+			if r.plan.lead[c] {
 				f.LeadingSpace = true
 				f.Status |= Invalid | Recovered
 				continue
 			}
 			r.startLine(pos)
 		case chunkCR, chunkLF:
-			if r.phase == chunkCR && c == '\r' {
+			if r.phase == chunkCR && c == r.plan.syntax.Prefix {
 				r.phase = chunkLF
 				continue
 			}
-			if c != '\n' || r.phase == chunkCR {
+			if c != r.plan.syntax.End || r.phase == chunkCR {
 				f.BadSeparator = true
 				f.Status |= Invalid | Recovered
 			}
-			if c == '\n' {
+			if c == r.plan.syntax.End {
 				r.startLine(pos + 1)
 				continue
 			}
@@ -216,19 +243,19 @@ func (r *ChunkReader) next(src []byte, final bool, out *ChunkEvent, raw *httpAto
 			}
 		}
 		if r.phase == chunkLine {
-			if c == '\n' {
+			if c == r.plan.syntax.End {
 				ok = r.commitLine(pos, out)
 			} else {
 				if r.cr {
 					if capture != nil {
 						r.sizeByte(' ')
 					} else {
-						r.sizeByte('\r')
+						r.sizeByte(r.plan.syntax.Prefix)
 					}
 				}
-				r.cr = c == '\r'
+				r.cr = c == r.plan.syntax.Prefix
 				if !r.cr {
-					if capture != nil && (c == '\v' || c == '\f') {
+					if capture != nil && r.plan.extra[c] {
 						c = ' '
 					}
 					r.sizeByte(c)
@@ -253,27 +280,27 @@ func (r *ChunkReader) next(src []byte, final bool, out *ChunkEvent, raw *httpAto
 
 func (r *ChunkReader) startLine(pos int) {
 	r.line = ChunkLine{Start: pos}
-	r.ext = extNameStart
+	r.ext = 1
 	r.phase, r.cr, r.space, r.leading = chunkLine, false, false, false
 }
 
 func (r *ChunkReader) sizeByte(c byte) {
 	l := &r.line
 	if l.Extension {
-		r.ext = r.ext.step(c)
+		r.ext = r.plan.suffixNext(r.ext, c)
 		return
 	}
-	if c == ';' {
+	if c == r.plan.syntax.Separator {
 		l.Extension = true
 		return
 	}
-	if chunkSpace(c) {
+	if r.plan.pad[c] {
 		r.space = true
 		r.leading = r.leading || l.Digits == 0
 		return
 	}
 	v := unhexByte(c)
-	if v < 0 || (r.space && l.Digits > 0) {
+	if v < 0 || int(v) >= r.plan.syntax.Radix || (r.space && l.Digits > 0) {
 		l.BadSize = true
 	}
 	r.space = false
@@ -284,11 +311,11 @@ func (r *ChunkReader) sizeByte(c byte) {
 		l.Zeroes++
 	}
 	l.Digits++
-	if l.Size > (1<<63-1)>>4 {
+	if l.Size > (1<<63-1-uint64(v))/r.plan.radix {
 		l.BadSize, l.SizeOverflow = true, true
 		return
 	}
-	l.Size = l.Size<<4 | uint64(v)
+	l.Size = l.Size*r.plan.radix + uint64(v)
 }
 
 func (r *ChunkReader) commitLine(pos int, out *ChunkEvent) bool {
@@ -301,7 +328,7 @@ func (r *ChunkReader) commitLine(pos int, out *ChunkEvent) bool {
 	}
 	l.Padded = r.leading || r.space && !l.Extension
 	l.BadSize = l.BadSize || l.Digits == 0
-	l.BadExtension = l.Extension && !r.ext.valid()
+	l.BadExtension = l.Extension && !r.plan.suffixMatch(r.ext)
 	var st GrammarStatus
 	deliver := !f.DataLimited
 	switch {
@@ -339,7 +366,7 @@ func (r *ChunkReader) commitLine(pos int, out *ChunkEvent) bool {
 
 func (r *ChunkReader) trailerByte(c byte, pos int, out *ChunkEvent) bool {
 	f, p, h := &r.facts, r.plan, &r.header
-	if r.cr && c == '\n' {
+	if r.cr && c == r.plan.syntax.End {
 		r.cr = false
 		if pos-1 == h.Start {
 			f.Complete = true
@@ -360,105 +387,39 @@ func (r *ChunkReader) trailerByte(c byte, pos int, out *ChunkEvent) bool {
 	}
 	if p.trailers != nil && f.Trailers < p.maxTrailers {
 		if r.cr {
-			h.put(p.trailers, pos-1, '\r', false)
+			h.put(p.trailers, pos-1, r.plan.syntax.Prefix, false)
 		}
-		if c != '\r' {
-			h.put(p.trailers, pos, c, chunkSpace(c))
+		if c != r.plan.syntax.Prefix {
+			h.put(p.trailers, pos, c, r.plan.pad[c])
 		}
 	}
-	if r.cr || c == '\n' {
+	if r.cr || c == r.plan.syntax.End {
 		f.Status |= Invalid | Recovered
 	}
-	r.cr = c == '\r'
+	r.cr = c == r.plan.syntax.Prefix
 	return false
 }
 
-// Chunk extensions have a different alphabet and quote grammar from
-// media type parameters. Whitespace after a token requires a delimiter.
-type chunkExtension uint8
-
-const (
-	extNameStart chunkExtension = iota
-	extName
-	extNamePad
-	extValueStart
-	extToken
-	extQuote
-	extEscape
-	extEnd
-	extPad
-	extInvalid
-)
-
-func (s chunkExtension) valid() bool { return s == extName || s == extToken || s == extEnd }
-
-func (s chunkExtension) step(c byte) chunkExtension {
-	switch s {
-	case extNameStart:
-		if chunkSpace(c) {
-			return s
-		}
-		if cookieNameOctet(c) {
-			return extName
-		}
-	case extName, extNamePad:
-		if s == extName && cookieNameOctet(c) {
-			return s
-		}
-		if chunkSpace(c) {
-			return extNamePad
-		}
-		if c == '=' {
-			return extValueStart
-		}
-		if c == ';' {
-			return extNameStart
-		}
-	case extValueStart:
-		if chunkSpace(c) {
-			return s
-		}
-		if cookieNameOctet(c) {
-			return extToken
-		}
-		if c == '"' {
-			return extQuote
-		}
-	case extToken, extEnd, extPad:
-		if s == extToken && cookieNameOctet(c) {
-			return s
-		}
-		if chunkSpace(c) {
-			return extPad
-		}
-		if c == ';' {
-			return extNameStart
-		}
-	case extEscape, extQuote:
-		if c < 32 && c != '\t' || c == 127 {
-			return extInvalid
-		}
-		if s == extQuote {
-			if c == '"' {
-				return extEnd
-			}
-			if c == '\\' {
-				return extEscape
-			}
-		}
-		return extQuote
+func (p *ChunkPlan) suffixNext(state uint16, c byte) uint16 {
+	if p.syntax.Suffix == nil {
+		return 0
 	}
-	return extInvalid
+	if c >= 128 && p.syntax.NonASCII != 0 {
+		c = p.syntax.NonASCII
+	}
+	return p.syntax.Suffix.next[state][c]
+}
+func (p *ChunkPlan) suffixMatch(state uint16) bool {
+	return p.syntax.Suffix != nil && p.syntax.Suffix.output[state] != 0
 }
 
-// ValidChunkExtensions validates the bytes after the first semicolon
-// with the same finite state machine used for incremental framing.
-func ValidChunkExtensions(b []byte) bool {
-	s := extNameStart
-	for _, c := range b {
-		s = s.step(c)
+// AcceptSuffix consumes an independent metadata value, excluding its separator.
+func (p *ChunkPlan) AcceptSuffix(src []byte) bool {
+	state := uint16(1)
+	for _, b := range src {
+		state = p.suffixNext(state, b)
 	}
-	return s.valid()
+	return p.suffixMatch(state)
 }
 
 // ChunkTail is a tentative view of an incomplete data fragment. Start
@@ -474,28 +435,28 @@ type ChunkTail struct {
 // ChunkReader skips payload by length, so this is the first framing
 // inspection of those bytes. Stop at a blank line or the caller's field
 // budget. The last field can be unterminated. Never infer a new message.
-func (p *ChunkPlan) InspectTail(fragment []byte, base int, dst []HeaderEvent) (ChunkTail, error) {
+func (p *ChunkPlan) InspectTail(fragment []byte, base int, dst []PropertyEvent) (ChunkTail, error) {
 	if p == nil || p.trailers == nil {
 		return ChunkTail{}, errGrammarLifecycle
 	}
 	if base < 0 || len(fragment) > int(^uint(0)>>1)-base {
 		return ChunkTail{}, errGrammarOffset
 	}
-	i := bytes.Index(fragment, []byte("\r\n0\r\n"))
+	i := bytes.Index(fragment, p.marker[:])
 	if i < 0 {
 		return ChunkTail{}, nil
 	}
 	i += 5
-	t := ChunkTail{Found: true, Start: base + i, Empty: len(fragment)-i == 2 && fragment[i] == '\r' && fragment[i+1] == '\n'}
+	t := ChunkTail{Found: true, Start: base + i, Empty: len(fragment)-i == 2 && fragment[i] == p.syntax.Prefix && fragment[i+1] == p.syntax.End}
 	for i < len(fragment) {
 		if t.Fields == len(dst) || t.Fields == p.maxTrailers {
 			t.Status |= Overflow
 			break
 		}
-		var h bodyHeader
+		var h nestedProperty
 		h.begin(base + i)
-		for i < len(fragment) && !(fragment[i] == '\r' && i+1 < len(fragment) && fragment[i+1] == '\n') {
-			h.put(p.trailers, base+i, fragment[i], cookieSpace(fragment[i]))
+		for i < len(fragment) && !(fragment[i] == p.syntax.Prefix && i+1 < len(fragment) && fragment[i+1] == p.syntax.End) {
+			h.put(p.trailers, base+i, fragment[i], p.trailers.trim[fragment[i]])
 			i++
 		}
 		end := base + i

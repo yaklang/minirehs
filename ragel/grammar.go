@@ -36,11 +36,23 @@ type Word struct {
 
 // Schema owns the declarations used to build one immutable GrammarPlan.
 // A plan can be shared by independent streams. No input buffers are retained.
+// TerminalSpec subscribes to one whole-word recognizer, an anchored
+// classifier and a bounded aggregate. All three share the grammar view.
+type TerminalSpec struct {
+	Forms  *ASCIIClassifier
+	Word   *WordPlan
+	Rollup *RollupPlan
+}
+
 type Schema struct {
-	Media   *MediaPlan // optional message-level content selector
-	Words   []Word
-	Grammar Grammar
-	Limits  GrammarLimits
+	Terminal   *TerminalSpec
+	Media      *MediaPlan // optional message-level content selector
+	Words      []Word
+	Islands    *IslandSpec
+	Surface    *SurfaceSpec
+	Expression *ExpressionSpec
+	Grammar    Grammar
+	Limits     GrammarLimits
 }
 
 // Grammar is a finite graph. A trigger selects work at field start.
@@ -61,6 +73,7 @@ const (
 	ProjectForm               // percent escapes and raw '+' as a space
 	ProjectGroups             // bounded quote-aware group and call nodes
 	ProjectJSON               // JSON string content excluding its delimiters
+	ProjectIslands            // activate declared local structures
 )
 
 const grammarDecoders = ProjectPercent | ProjectForm | ProjectJSON
@@ -181,8 +194,13 @@ type grammarActivation struct {
 // GrammarPlan is immutable. Each distinct condition is evaluated at most
 // once per field and only one branch of a choice is visited.
 type GrammarPlan struct {
+	framing  bool
+	terminal *flowRoute
 	media    *MediaPlan
 	lex      grammarLexicon
+	islands  *islandProgram
+	surface  *surfaceTable
+	expr     *expressionPlan
 	limits   GrammarLimits
 	nodes    []grammarOp
 	rules    []grammarResult
@@ -300,6 +318,12 @@ func CompileSchema(s Schema) (*GrammarPlan, error) {
 // Protocol compilers can also enforce their view restrictions on this graph.
 func compileSchemaGraph(s Schema) (*GrammarPlan, error) {
 	p := &GrammarPlan{limits: s.Limits, media: s.Media}
+	if t := s.Terminal; t != nil {
+		if t.Word == nil || len(t.Word.out) == 0 || t.Rollup == nil || t.Rollup.limit == 0 || t.Forms == nil || len(t.Forms.next) < 2 {
+			return nil, errors.New("ragel: incomplete terminal projection")
+		}
+		p.terminal = &flowRoute{forms: t.Forms, word: t.Word, rollup: t.Rollup}
+	}
 	if p.limits.Depth < 0 || p.limits.Depth > maxGrammarDepth || p.limits.DerivedBytes < 0 || p.limits.Events < 0 {
 		return nil, errors.New("ragel: invalid grammar limits")
 	}
@@ -314,6 +338,28 @@ func compileSchemaGraph(s Schema) (*GrammarPlan, error) {
 	}
 	if err := p.lex.compile(s.Words); err != nil {
 		return nil, err
+	}
+	islands, err := compileIslands(s.Islands, &p.lex)
+	if err != nil {
+		return nil, err
+	}
+	p.islands = islands
+	if p.terminal != nil {
+		s.Surface, err = p.terminal.rollup.population.bind(s.Surface)
+		if err != nil {
+			return nil, err
+		}
+	}
+	p.surface, err = compileSurface(s.Surface, &p.lex)
+	if err != nil {
+		return nil, err
+	}
+	p.expr, err = compileExpression(s.Expression, p.limits)
+	if err != nil {
+		return nil, err
+	}
+	if p.expr != nil && (p.islands == nil || p.islands.groups[p.expr.open] == nil || p.surface == nil) {
+		return nil, errors.New("ragel: expression requires a group and lexical surface")
 	}
 	if len(s.Grammar.Rules) > 64 || len(s.Grammar.Triggers) > 64 {
 		return nil, errors.New("ragel: too many productions or triggers")
@@ -345,7 +391,7 @@ func compileSchemaGraph(s Schema) (*GrammarPlan, error) {
 		if e != nil {
 			return nil, e
 		}
-		if !c.early[root] || t.Enable == 0 || t.Enable&^(grammarDecoders|ProjectGroups) != 0 {
+		if !c.early[root] || t.Enable == 0 || t.Enable&^(grammarDecoders|ProjectGroups|ProjectIslands) != 0 || t.Enable&ProjectIslands != 0 && p.islands == nil {
 			return nil, fmt.Errorf("ragel: invalid or late activation %d", i)
 		}
 		enabled |= t.Enable

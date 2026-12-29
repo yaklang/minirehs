@@ -2,52 +2,23 @@ package ragel
 
 import "errors"
 
-// FlowKind selects the transport framing at Reset. It never selects a
-// domain policy. Payloads and framed fields share the same grammar.
-type FlowKind uint8
-
-const (
-	FlowPayload FlowKind = iota
-	FlowCookie
-	FlowQuery
-	FlowForm
-	FlowRequest
-	FlowResponse
-	flowKinds
-)
-
-// FlowPart describes a physical production. Its logical role is declared
-// separately. A bare component has no value, even when the next pair does.
+// FlowPart is a caller-assigned production ID. Part zero is reserved for
+// standalone projection. Compiled plans use a bounded direct dispatch.
 type FlowPart uint8
 
 const (
-	FlowContent FlowPart = iota
-	FlowCookieName
-	FlowCookieValue
-	FlowQueryName
-	FlowQueryValue
-	FlowFormName
-	FlowFormValue
-	FlowMethod
-	FlowTarget
-	FlowProtocol
-	FlowStatusCode
-	FlowReason
-	FlowHeaderName
-	FlowHeaderValue
-	FlowSetCookieName
-	FlowSetCookieValue
-	FlowAttributeName
-	FlowAttributeValue
-	FlowBody
-	FlowOpaque
-	flowParts
+	FlowContent FlowPart = 0
+	flowParts            = 64
 )
 
 // FlowBinding binds one production to a role and optional projections.
 // An omitted projection is unknown, including when its result would be
 // zero. Forms run on the same bytes as the baseline lexer.
 type FlowBinding struct {
+	// Actions is an optional compiled event consumer for this part.
+	Actions *FlowActionPlan
+	// GramSample uses source symbols plus shared decoder events.
+	GramSample *GramSamplePlan
 	// Phrase is run by the field cursor on each distinct spelling.
 	// Scalar-only projection helpers do not request this grammar.
 	Phrase    *PhrasePlan
@@ -63,14 +34,15 @@ type FlowBinding struct {
 }
 
 type FlowSchema struct {
-	Cookies           FlowCookies
-	Request, Response FlowHTTP
-	Grammar           Schema
-	Bindings          []FlowBinding
-	MaxFields         int
+	Sources   []FlowSource
+	Grammar   Schema
+	Bindings  []FlowBinding
+	MaxFields int
 }
 
 type flowRoute struct {
+	actions      *FlowActionPlan
+	grams        *GramSamplePlan
 	phrase       *PhrasePlan
 	rollup       *RollupPlan
 	distribution *DistributionPlan
@@ -83,27 +55,17 @@ type flowRoute struct {
 // FlowPlan is immutable. Dispatch does not search for a registration at
 // run time. Multiple physical parts can share a single role and its DFA.
 type FlowPlan struct {
-	cookies           FlowCookies
-	request, response FlowHTTP
-	fields            [flowParts]flowRoute
-	grammar           *GrammarPlan
-	maxFields         int
+	sources   []*flowSource
+	fields    [flowParts]flowRoute
+	grammar   *GrammarPlan
+	maxFields int
 }
 
 func CompileFlow(spec FlowSchema) (*FlowPlan, error) {
 	if spec.MaxFields < 0 {
 		return nil, errors.New("ragel: negative field budget")
 	}
-	if err := spec.Request.validate(false); err != nil {
-		return nil, err
-	}
-	if err := spec.Response.validate(true); err != nil {
-		return nil, err
-	}
-	if err := spec.Cookies.validate(); err != nil {
-		return nil, err
-	}
-	p := &FlowPlan{cookies: spec.Cookies, maxFields: spec.MaxFields, request: spec.Request, response: spec.Response}
+	p := &FlowPlan{maxFields: spec.MaxFields}
 	if p.maxFields == 0 {
 		p.maxFields = 1024
 	}
@@ -114,16 +76,20 @@ func CompileFlow(spec FlowSchema) (*FlowPlan, error) {
 	p.grammar = g
 	var seen [flowParts]bool
 	for _, b := range spec.Bindings {
-		if b.Exact != nil && (len(b.Exact.out) < 2 ||
-			b.Part == FlowHeaderValue && (spec.Request.Plan.hasValues() || spec.Response.Plan.hasValues()) ||
-			b.Part == FlowCookieValue && spec.Cookies.Grammar != nil && spec.Cookies.Grammar.values != nil) {
-			return nil, errors.New("ragel: invalid or ambiguous field dictionary")
+		if b.Exact != nil && len(b.Exact.out) < 2 {
+			return nil, errors.New("ragel: invalid field dictionary")
 		}
 		if b.Phrase != nil && len(b.Phrase.rows) == 0 || b.Distribution != nil && (b.Rollup != nil || b.Distribution.limit == 0) || b.Rollup != nil && b.Rollup.limit == 0 || b.Part >= flowParts || seen[b.Part] || b.Forms != nil && len(b.Forms.next) < 2 || b.WholeWord != nil && len(b.WholeWord.out) == 0 {
 			return nil, errors.New("ragel: invalid flow binding")
 		}
+		if b.Actions != nil && b.Actions.prog == nil {
+			return nil, errors.New("ragel: uncompiled field actions")
+		}
 		seen[b.Part] = true
-		p.fields[b.Part] = flowRoute{phrase: b.Phrase, role: b.Role, forms: b.Forms, word: b.WholeWord, exact: b.Exact, rollup: b.Rollup, distribution: b.Distribution}
+		p.fields[b.Part] = flowRoute{actions: b.Actions, grams: b.GramSample, phrase: b.Phrase, role: b.Role, forms: b.Forms, word: b.WholeWord, exact: b.Exact, rollup: b.Rollup, distribution: b.Distribution}
+	}
+	if err := p.bindSources(spec.Sources, seen); err != nil {
+		return nil, err
 	}
 	return p, nil
 }
@@ -131,19 +97,16 @@ func CompileFlow(spec FlowSchema) (*FlowPlan, error) {
 // FlowIdentity belongs to a single physical field. Parent distinguishes
 // adjacent pairs even if a name or value is empty. Ordinals are zero based.
 type FlowIdentity struct {
+	Scope           Scope
 	Input           FlowKind
-	Header          HeaderIdentity
+	Property        PropertyIdentity
 	Discontinuous   bool
 	Part            FlowPart
 	Ordinal, Parent int
 	Bare            bool
 }
 
-// FlowSink only receives committed facts. It cannot borrow input or
-// restart a parser through FlowOutput. It must not reenter the cursor.
-type FlowSink interface{ CommitField(FlowOutput) }
-
-// FlowOutput is borrowed until CommitField returns. All values obtained
+// FlowOutput is borrowed until the next field or Reset. All values obtained
 // through its accessors are independent snapshots. Copy the facts needed
 // for ranking or evidence before the next physical field.
 type FlowOutput struct{ field *flowField }
@@ -154,11 +117,22 @@ func (o FlowOutput) Identity() FlowIdentity {
 	}
 	return o.field.id
 }
+
+// SourceRole is the original production, before the projection binding
+// groups related fields into a shared role.
+func (o FlowOutput) SourceRole() Role {
+	if o.field == nil {
+		return 0
+	}
+	return o.field.stream.field.Role
+}
 func (o FlowOutput) Facts() FieldFacts {
 	if o.field == nil {
 		return FieldFacts{Status: Invalid}
 	}
-	return o.field.stream.field
+	v := o.field.stream.field
+	v.Role = o.field.role
+	return v
 }
 
 // SharedPrefix returns the number of logical derived octets inherited
@@ -203,6 +177,12 @@ func (o FlowOutput) track(view GrammarView) *flowFold {
 // WireBytes includes framing. An identity or shared prefix is charged
 // once to the raw lane and never counted as a second lexical pass.
 type FlowStats struct {
+	// Intervals partition the parent, locals carry a distinct lexical
+	// boundary. Neither is included in whole-column action counts.
+	IntervalStarts, IntervalBytes, LocalStarts, LocalBytes int
+	// ActionBytes counts consumed transitions. Pending lookahead is
+	// included only once it becomes visible to the action program.
+	ActionStarts, ActionBytes, ActionDropped int
 	// PhraseBytes is the number of consumed bytes for active phrase
 	// productions. Forks copy state and are not cursor restarts.
 	PhraseStarts, PhraseForks, PhraseBytes, PhraseShared int
@@ -250,18 +230,19 @@ func (o FlowOutput) Rollup(view GrammarView) (Rollup, bool) {
 }
 
 type flowFold struct {
-	phrase       *flowPhrase
-	committed    uint16
-	hasCommitted bool
-	exact        *ExactWords
-	node         uint16
-	roll         *rollupState
-	dist         *DistributionReader
-	word         *WordPlan
-	run          wordRun
-	whole        bool
-	forms        *ASCIIClassifier
-	state        uint16
+	phrase                      *flowPhrase
+	committed                   uint16
+	hasCommitted                bool
+	exact                       *ExactWords
+	node                        uint16
+	roll                        *rollupState
+	dist                        *DistributionReader
+	word                        *WordPlan
+	run                         wordRun
+	whole                       bool
+	hits, followed, initial, at uint8
+	forms                       *ASCIIClassifier
+	state                       uint16
 }
 
 func (r *flowFold) reset(p *flowRoute, roll *rollupState, dist *DistributionReader) {
@@ -284,6 +265,7 @@ func (r *flowFold) resetProjection(p *flowRoute) {
 	r.exact, r.node = p.exact, 1
 	r.run = wordRun{}
 	r.whole = p.word != nil
+	r.hits, r.followed, r.initial, r.at = 0, 0, 0, 0
 	r.forms = p.forms
 	r.state = 1
 }
@@ -300,8 +282,23 @@ func (r *flowFold) put(b byte) {
 	if r.dist != nil {
 		r.dist.Put(b)
 	}
-	if r.whole {
-		r.whole = r.run.extend(r.word, r.word.alphabet[b])
+	if w := r.word; w != nil {
+		if r.run.extend(w, w.alphabet[b]) {
+			if r.at < 3 {
+				r.at++
+				if r.at == 3 {
+					r.initial = r.run.span.Hits
+				}
+			}
+		} else {
+			r.whole = false
+			if w.followedBy[b>>6]&(1<<(b&63)) != 0 {
+				r.followed |= r.initial
+			}
+			r.hits |= r.run.span.Hits
+			r.at, r.initial = 0, 0
+			r.run = wordRun{}
+		}
 	}
 	if r.forms != nil && r.state != 0 {
 		r.state = r.forms.next[r.state][b]
@@ -313,9 +310,6 @@ func (r *flowFold) put(b byte) {
 // As with Forms, a truncated interval is not proof about a complete field.
 func (o FlowOutput) Exact(view GrammarView) (uint16, bool) {
 	v := o.track(view)
-	if v != nil && v == &o.field.raw && o.field.cookie != nil && o.field.cookie.ValueIndexed {
-		return o.field.cookie.ValueID, true
-	}
 	if v != nil && v.hasCommitted {
 		return v.committed, true
 	}

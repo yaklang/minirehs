@@ -39,10 +39,10 @@ func TestFlowPhraseOneSource(t *testing.T) {
 		{When: InRole(1), Enable: ProjectPercent}, {When: InRole(2), Enable: ProjectForm},
 	}}}, Bindings: []FlowBinding{
 		{Part: FlowContent, Role: 1, Phrase: p},
-		{Part: FlowFormName, Role: 3},
-		{Part: FlowFormValue, Role: 2, Phrase: p},
+		{Part: entryEscapedName, Role: 3},
+		{Part: entryEscapedValue, Role: 2, Phrase: p},
 	}}
-	plan, err := CompileFlow(spec)
+	plan, err := fixtureFlow(spec)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -55,14 +55,14 @@ func TestFlowPhraseOneSource(t *testing.T) {
 		raw, derived                          uint64
 		status                                GrammarStatus
 	}{
-		{"book title", FlowPayload, 1, 0, 10, 10, 0, 2, 2, 0},
-		{"book%20title", FlowPayload, 1, 1, 11, 4, 0, 0, 2, 0},
-		{"book ti%74le", FlowPayload, 1, 1, 11, 7, 0, 0, 2, 0},
-		{"%62ook title", FlowPayload, 1, 1, 11, 0, 0, 0, 2, 0},
-		{"n=book+title&z=bad", FlowForm, 2, 1, 13, 6, 2, 0, 2, 0},
-		{"n=bad&z=book+title", FlowForm, 2, 1, 13, 6, 2, 0, 0, 0},
-		{"n=red+title", FlowForm, 1, 1, 1, 1, 1, 0, 0, 0},
-		{"book abcdefghijklmnop", FlowPayload, 1, 0, 16, 16, 0, 0, 0, Overflow},
+		{"book title", entryPlain, 1, 0, 10, 10, 0, 2, 2, 0},
+		{"book%20title", entryPlain, 1, 1, 11, 4, 0, 0, 2, 0},
+		{"book ti%74le", entryPlain, 1, 1, 11, 7, 0, 0, 2, 0},
+		{"%62ook title", entryPlain, 1, 1, 11, 0, 0, 0, 2, 0},
+		{"n=book+title&z=bad", entryEscaped, 2, 1, 13, 6, 2, 0, 2, 0},
+		{"n=bad&z=book+title", entryEscaped, 2, 1, 13, 6, 2, 0, 0, 0},
+		{"n=red+title", entryEscaped, 1, 1, 1, 1, 1, 0, 0, 0},
+		{"book abcdefghijklmnop", entryPlain, 1, 0, 16, 16, 0, 0, 0, Overflow},
 	} {
 		data := []byte(tc.text)
 		for cut := 0; cut <= len(data); cut++ {
@@ -86,7 +86,7 @@ func TestFlowPhraseOneSource(t *testing.T) {
 	b := []byte("n=book%20title&z=blue")
 	if a := testing.AllocsPerRun(200, func() {
 		sink = flowProof{}
-		_ = cursor.Reset(plan, FlowForm, 31, &sink)
+		_ = cursor.Reset(plan, entryEscaped, 31, &sink)
 		_, _ = cursor.Feed(b, true)
 		if sink.derived[0].Output != 2 {
 			panic("lost phrase")

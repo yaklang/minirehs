@@ -17,21 +17,21 @@ func testHTTPRecord(t *testing.T, strict bool) *RecordHTTPPlan {
 
 func testHTTPRecordSpec(t *testing.T, strict bool) RecordHTTPSpec {
 	t.Helper()
-	start, err := CompileStartPlan(StartSpec{Methods: []string{"GET", "HEAD", "POST"}})
+	start, err := fixtureRow(fixtureRowSpec{Methods: []string{"GET", "HEAD", "POST"}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	headers, err := CompileHeaderPlan(HeaderSpec{Keys: []HeaderKey{
+	headers, err := fixtureProperties(PropertySpec{Keys: []PropertyKey{
 		{Name: "host", Role: 1, Class: 1}, {Name: "content-length", Role: 2}, {Name: "content-type", Role: 3},
 		{Name: "trailer", Role: 4}, {Name: "note", Role: 5, Class: 2}}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	param, err := CompileMIMEPlan(MIMESpec{Keys: []MIMEKey{{Name: "boundary", Role: 7}}})
+	param, err := CompileMIMEPlan(MIMESpec{Syntax: fixtureQualified(), Keys: []MIMEKey{{Name: "boundary", Role: 7}}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	media, err := CompileMediaPlan(MediaSpec{Terms: []MediaTerm{{ID: 1, Text: "multipart/mixed", Match: WordExact, Scope: MediaEssence, Class: 4}}})
+	media, err := CompileMediaPlan(MediaSpec{Syntax: fixtureQualified(), Terms: []MediaTerm{{ID: 1, Text: "multipart/mixed", Match: WordExact, Scope: MediaEssence, Class: 4}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -39,7 +39,7 @@ func testHTTPRecordSpec(t *testing.T, strict bool) RecordHTTPSpec {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return RecordHTTPSpec{Start: start, Headers: headers, Pseudo: headers, Head: mask, StrictCRLF: strict,
+	return RecordHTTPSpec{Start: start, Alternate: fixtureNumberRow(), Headers: headers, Pseudo: headers, Head: mask, StrictCRLF: strict,
 		Fields: []RecordHTTPField{{Role: 2, DecimalLimit: 100}, {Role: 3, Parameter: param, Media: media}, {Role: 4, List: headers}}}
 }
 
@@ -103,8 +103,8 @@ func TestRecordHTTPFraming(t *testing.T) {
 	p := testHTTPRecord(t, false)
 	const b = "POST /notes?page=2 HTTP/1.1\r\nHost: example.test\r\nContent-Length: 7\r\nContent-Type: multipart/mixed; comment=\"a;b\"; boundary=\"ab c\" \r\n\r\njournal"
 	f := httpRecordCuts(t, p, b, false, 8)
-	if f.Status != 0 || !f.Separated || !f.HasStart || f.Lines != 3 || f.HeadLo != 1 || f.First.RecordMethod != "POST" ||
-		f.First.QueryStart != 12 || f.HeadEnd != 37+strings.Index(b, "\r\n\r\n") || b[f.BodyStart-37:] != "journal" {
+	if f.Status != 0 || !f.Separated || !f.HasStart || f.Lines != 3 || f.HeadLo != 1 || f.First.AlternateLabel != "POST" ||
+		f.First.Locator.QueryStart != 12 || f.HeadEnd != 37+strings.Index(b, "\r\n\r\n") || b[f.BodyStart-37:] != "journal" {
 		t.Fatalf("%+v", f)
 	}
 	cl, ct := f.fields[1], f.fields[2]
@@ -128,7 +128,7 @@ func TestRecordHTTPFraming(t *testing.T) {
 func TestRecordHTTPStrictAndBudgets(t *testing.T) {
 	p := testHTTPRecord(t, true)
 	f := httpRecordCuts(t, p, "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc", true, 2)
-	if f.First.Code != 200 || !f.Separated || f.BareBreak || f.Lines != 1 || f.Status != 0 {
+	if f.First.Number != 200 || !f.Separated || f.BareBreak || f.Lines != 1 || f.Status != 0 {
 		t.Fatalf("%+v", f)
 	}
 	for _, s := range []string{"GET /a HTTP/1.1\nHost: example.test\n\n", "GET /a HTTP/1.1\r\nNote: a\rb\r\n\r\n", "GET /a HTTP/1.1\r\nNote: a\r\r\n\r\n"} {
