@@ -66,7 +66,7 @@ func TestLanguageRecordEvidence(t *testing.T) {
 	}
 	run(base64.StdEncoding.EncodeToString(buf.Bytes()))
 	f, _, _ := a.RecordEvidence(0, 0, 0)
-	if f.Status != Truncated || f.Expanded.Bytes != 16 || f.Expanded.Terms[1] != 1<<14 {
+	if f.Codec != RecordGzip || f.Status != Truncated || f.Expanded.Bytes != 16 || f.Expanded.Terms[1] != 1<<14 {
 		t.Fatal(f)
 	}
 	run("plain")

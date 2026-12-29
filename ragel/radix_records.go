@@ -71,7 +71,18 @@ func compileRadixRecords(s RadixRecords, n int) (*radixRecordPlan, error) {
 	return p, nil
 }
 
+// RecordCodec is the transform that produced an expanded record.
+// Consumers can retain this provenance without opening the input again.
+type RecordCodec uint8
+
+const (
+	NoRecordCodec RecordCodec = iota
+	RecordGzip
+	RecordZlib
+)
+
 type RadixRecord struct {
+	Codec               RecordCodec
 	Start, End, Symbols int
 	Decoded, Expanded   BinaryFacts
 	Status              GrammarStatus
@@ -90,7 +101,7 @@ type radixRecordScan struct {
 	body       binaryObserver
 	rem, carry byte
 	magic      [3]byte
-	codec      byte
+	codec      RecordCodec
 	packed     []byte
 }
 
@@ -266,6 +277,7 @@ func (q *radixRecordScan) finish(p *radixRecordPlan) {
 	}
 	f.Decoded = q.body.facts
 	if q.codec != 0 && f.Decoded.Bytes >= 8 {
+		f.Codec = q.codec
 		f.Expanded = expandRecord(p, q.codec, q.packed, &f.Status)
 	}
 	q.active = false
@@ -280,12 +292,12 @@ type recordInflater struct {
 
 var inflaterPool = sync.Pool{New: func() any { return new(recordInflater) }}
 
-func expandRecord(p *radixRecordPlan, codec byte, src []byte, status *GrammarStatus) BinaryFacts {
+func expandRecord(p *radixRecordPlan, codec RecordCodec, src []byte, status *GrammarStatus) BinaryFacts {
 	z := inflaterPool.Get().(*recordInflater)
 	z.source.Reset(src)
 	defer func() { z.source.Reset(nil); clear(z.buf[:]); inflaterPool.Put(z) }()
 	var r io.Reader
-	if codec == 1 {
+	if codec == RecordGzip {
 		if e := z.gz.Reset(&z.source); e != nil {
 			*status |= Invalid
 			return BinaryFacts{}
@@ -302,7 +314,7 @@ func expandRecord(p *radixRecordPlan, codec byte, src []byte, status *GrammarSta
 		r = z.fl
 	}
 	defer func() {
-		if codec == 1 {
+		if codec == RecordGzip {
 			_ = z.gz.Close()
 		} else {
 			_ = z.fl.Close()
@@ -411,10 +423,10 @@ func (q *radixRecordScan) putDecoded(p *radixRecordPlan, c byte) {
 	if idx == 2 {
 		x, y := q.magic[0], q.magic[1]
 		if p.Gzip && x == 31 && y == 139 && c == 8 {
-			q.codec = 1
+			q.codec = RecordGzip
 			q.packed = append(q.packed, q.magic[:]...)
 		} else if p.Zlib && x&15 == 8 && x <= 120 && y&32 == 0 && (int(x)*256+int(y))%31 == 0 {
-			q.codec = 2
+			q.codec = RecordZlib
 			q.packed = append(q.packed, c)
 		}
 	} else if q.codec != 0 {
