@@ -33,6 +33,7 @@ type guardSpec struct {
 // Multiple bindings can attach to the same pattern (e.g. a Chain step and a Guarded Action rule)
 // so ActionCtx.Veto() suppresses only the binding that called Veto().
 type patBinding struct {
+	edge         bool
 	guards       []guardSpec
 	actions      []ActionFunc
 	flags        []FlagID
@@ -4220,6 +4221,7 @@ func (b *Builder) compileStreaming(opts ...minirehs.Option) (*Program, error) {
 	}
 	prog.compilePlain()
 	prog.prefixTally = b.prefixTally
+	prog.bindChainEdges(b.chainEdges)
 	prog.initC99Fast()
 	prog.bindWindows(b.windows)
 	return prog, nil

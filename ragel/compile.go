@@ -63,6 +63,8 @@ type Program struct {
 	reference      *ReferencePlan
 	viewTerms      viewTermPlan
 	following      []followingBinding
+	chainEdges     []chainEdgeBinding
+	edgeByChain    []*chainEdgeBinding
 	contexts       []contextBinding
 	anchors        []anchorBinding
 	classifiers    []trackBinding

@@ -188,7 +188,7 @@ func (p *Program) hasC99Fast() bool {
 }
 
 func isPureBinding(b *patBinding) bool {
-	return len(b.actions) == 0
+	return len(b.actions) == 0 && !b.edge
 }
 
 func isPureLocalPat(binds []patBinding) bool {
@@ -439,7 +439,7 @@ func (p *Program) initC99Fast() {
 				mutFence = mutFence || mf
 				compChain = compChain || cc
 				var cb C.ragel_c_pure_bind
-				cb.has_action = boolToU8(len(b.actions) > 0)
+				cb.has_action = boolToU8(len(b.actions) > 0 || b.edge)
 				cb.capture_end = C.uint8_t(b.captureEnd)
 				cb.capture_count = C.uint8_t(b.captureCount)
 				cb.capture_cap = C.uint8_t(b.captureCap)

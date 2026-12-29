@@ -90,13 +90,14 @@ type trackFixed struct {
 }
 
 type trackRuntime struct {
-	trailing   trailingCursor
-	prog       *Program
-	ctx        ContextFlag
-	trackKind  TrackKind
-	curMachine MachineID
-	callTop    int
-	callStack  [MaxCallStack]callFrame
+	pendingEdges uint64
+	trailing     trailingCursor
+	prog         *Program
+	ctx          ContextFlag
+	trackKind    TrackKind
+	curMachine   MachineID
+	callTop      int
+	callStack    [MaxCallStack]callFrame
 
 	trackFixed
 	grammar     *SyntaxState
@@ -356,6 +357,7 @@ func (tr *trackRuntime) activateSubs(autoSubs, live uint64) {
 }
 
 func (tr *trackRuntime) resetCore(nc, ns int, initCtx ContextFlag, p *Program) {
+	tr.pendingEdges = 0
 	tr.trailing.plan = nil
 	if len(tr.bounds) != 0 {
 		tr.bounds = tr.bounds[:0]
@@ -902,17 +904,17 @@ func (p *Program) fireLocalPattern(
 			if sc.actx.jmpOp != jmpNone {
 				// Apply remaining automatic effects before transitioning unless suppressed; in standard Ragel,
 				// auto Mark/Count/Gate apply and then transition takes effect.
-				p.applyBindingEffects(tr, b, mFrom32, mTo32)
+				p.applyBindingEffects(tr, b, mFrom32, mTo32, trackBuf)
 				return sc.actx.jmpOp, sc.actx.jmpTarget, sc.actx.hold
 			}
 		}
 
-		p.applyBindingEffects(tr, b, mFrom32, mTo32)
+		p.applyBindingEffects(tr, b, mFrom32, mTo32, trackBuf)
 	}
 	return jmpNone, 0, false
 }
 
-func (p *Program) applyBindingEffects(tr *trackRuntime, b *patBinding, mFrom, mTo int32) {
+func (p *Program) applyBindingEffects(tr *trackRuntime, b *patBinding, mFrom, mTo int32, view []byte) {
 	// 1. ContextFlag Gate transitions
 	if b.gOp != gateNone {
 		switch b.gOp {
@@ -1028,6 +1030,9 @@ func (p *Program) applyBindingEffects(tr *trackRuntime, b *patBinding, mFrom, mT
 						tr.firstUnfSpanTo[cid] = mTo
 					}
 					tr.lastUnfencedEnd[cid] = mTo
+					if b.edge {
+						p.edgeByChain[cid].complete(tr, view, int(mTo))
+					}
 					tr.unfencedSpanFrom[cid] = origStart
 					tr.unfencedSpanTo[cid] = mTo
 					if tr.positions.state == positionsOn {
@@ -1081,6 +1086,9 @@ func (p *Program) applyBindingEffects(tr *trackRuntime, b *patBinding, mFrom, mT
 					tr.firstUnfSpanTo[cid] = mTo
 				}
 				tr.lastUnfencedEnd[cid] = mTo
+				if b.edge {
+					p.edgeByChain[cid].complete(tr, view, int(mTo))
+				}
 				tr.unfencedSpanFrom[cid] = mFrom
 				tr.unfencedSpanTo[cid] = mTo
 				if tr.positions.state == positionsOn {
@@ -2208,6 +2216,9 @@ func (p *Program) filterGuardedSubs(sc *Scratch, tr *trackRuntime, trackKind Tra
 }
 
 func (p *Program) finalizeTrackEOF(sc *Scratch, tr *trackRuntime, trackKind TrackKind, raw, trackBuf []byte) {
+	if tr.pendingEdges != 0 {
+		p.resumeEdges(tr, trackBuf, true)
+	}
 	if jobs := p.windows[trackKind]; len(jobs) != 0 {
 		commitTrackWindows(jobs, tr, &sc.Stats, trackKind, trackBuf)
 	}
@@ -2786,6 +2797,9 @@ var (
 
 func (p *Program) stepTrackSlice(sc *Scratch, tr *trackRuntime, trackKind TrackKind, raw, trackBuf []byte, cur, limit int) int {
 	tr.trackKind = trackKind
+	if tr.pendingEdges != 0 {
+		p.resumeEdges(tr, trackBuf[:limit], false)
+	}
 	var lang *languageCursor
 	if trackKind == TrackDecoded {
 		lang = sc.decodedLanguages
@@ -3208,6 +3222,7 @@ func (p *Program) prepareLane(data []byte, initCtx ContextFlag, opts *StreamOpti
 		tr.activateSubs(k.autoSubs, k.liveSubs)
 	}
 	tr.positions.reset(opts.CollectChainPositions)
+	tr.pendingEdges = 0
 	tr.trailing.plan = nil
 	if q := opts.Trailing; q != nil && n > 0 && q.initial[data[0]] {
 		tr.trailing.begin(q)

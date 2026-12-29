@@ -134,6 +134,7 @@ type Builder struct {
 	reference       *ReferencePlan
 	viewTerms       viewTermPlan
 	following       []followingBinding
+	chainEdges      []chainEdgeBinding
 	contexts        []contextBinding
 	anchors         []anchorBinding
 	classifiers     []trackBinding

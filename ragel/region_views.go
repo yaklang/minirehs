@@ -1625,7 +1625,7 @@ type SpanRelationKind uint8
 
 const (
 	_ SpanRelationKind = iota + 1 // retired deferred tail reader
-	SpanRelDigitEqBound
+	_                             // committed chain edge classes
 	SpanRelDelimitedExact
 	_ // linked ends use committed spans
 	SpanRelLinkCallEnd
@@ -1678,19 +1678,6 @@ func (q SpanRelationQuery) EvalOn(o RegionOutput, t TrackKind) SpanRelationResul
 	}
 	acts := o.Actions()
 	switch q.Kind {
-	case SpanRelDigitEqBound:
-		_, end := acts.UnfencedSpan(t, q.ChainA)
-		pos := int(end)
-		if pos < 3 || pos > len(view) {
-			return SpanRelationResult{Matched: true}
-		}
-		if view[pos-2] == '=' && view[pos-3] >= '0' && view[pos-3] <= '9' && view[pos-1] >= '0' && view[pos-1] <= '9' {
-			leftOK := pos == 3 || !(view[pos-4] >= '0' && view[pos-4] <= '9')
-			rightOK := pos == len(view) || !(view[pos] >= '0' && view[pos] <= '9')
-			return SpanRelationResult{Matched: leftOK && rightOK}
-		}
-		return SpanRelationResult{Matched: true}
-
 	case SpanRelDelimitedExact:
 		if t != TrackDecoded || sc.Stats.B64Len != 0 || len(view) < 4 || len(q.ExpectedSpan) == 0 {
 			return SpanRelationResult{}
