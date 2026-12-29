@@ -10,14 +10,14 @@ package ragel
 // beyond that is bounded by limit * 2 * (Max-Min+1) unsigned 16-bit keys.
 // Storage is reused across fields. Ownership ends at the next field start.
 type GramSequence struct {
-	p             *GramStridePlan
-	keys          []uint16
-	role          Role
-	limit         int
-	start, n      int
-	window        uint64
-	status        GrammarStatus
-	active, ready bool
+	p                         *GramStridePlan
+	keys                      []uint16
+	role, secondary, selected Role
+	limit                     int
+	start, n                  int
+	window                    uint64
+	status                    GrammarStatus
+	active, ready             bool
 }
 
 func (s *GrammarStream) SubscribeOrdered(role Role, p *GramStridePlan, limit int, dst *GramSequence) error {
@@ -38,6 +38,18 @@ func (p *FormProjection) SubscribeValueKeys(plan *GramStridePlan, limit int, dst
 	return p.components.stream.SubscribeOrdered(p.components.valueRole, plan, limit, dst)
 }
 
+// SubscribeLastComponentKeys observes the raw suffix after the first
+// separator, or the entire component when no separator was present.
+// Beginning the suffix discards the pending key column without mixing
+// the two identities. Call before reading the first component.
+func (p *FormProjection) SubscribeLastComponentKeys(plan *GramStridePlan, limit int, dst *GramSequence) error {
+	if err := p.SubscribeValueKeys(plan, limit, dst); err != nil {
+		return err
+	}
+	dst.secondary = p.components.keyRole
+	return nil
+}
+
 // SubscribeValueKeys excludes framing and any padding excluded by the
 // projection itself. A bare item cannot inherit the prior value.
 func (p *ListProjection) SubscribeValueKeys(plan *GramStridePlan, limit int, dst *GramSequence) error {
@@ -48,7 +60,8 @@ func (p *ListProjection) SubscribeValueKeys(plan *GramStridePlan, limit int, dst
 }
 
 func (s *GramSequence) begin(role Role, start int) {
-	s.active, s.ready = role == s.role, false
+	s.selected = role
+	s.active, s.ready = role == s.role || role != 0 && role == s.secondary, false
 	s.keys = s.keys[:0]
 	s.status, s.window, s.start, s.n = 0, 0, start, 0
 }
@@ -107,7 +120,7 @@ func (s *GramSequence) close() {
 // role and half-open wire interval. A failed or pending subscription
 // publishes no keys. An explicit empty field is a valid empty sequence.
 func (s *GramSequence) Read(role Role, start, end int, dst []uint16) (int, GrammarStatus, bool) {
-	if s == nil || s.p == nil || s.role != role || s.start != start || end < start || end-start != s.n {
+	if s == nil || s.p == nil || s.selected != role || s.start != start || end < start || end-start != s.n {
 		return 0, 0, false
 	}
 	if s.active {

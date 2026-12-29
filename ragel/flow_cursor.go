@@ -13,27 +13,27 @@ type FlowCursor struct {
 const maxFlowNames = 4096
 
 type flowRuntime struct {
-	expectedWidth int
-	source        *flowSource
-	plan          *FlowPlan
-	kind          FlowKind
-	sink          FlowSink
-	stats         FlowStats
-	field         flowField
-	group         FlowPort
-	port          FlowPort
-	parent        int
-	property      PropertyLine
-	owner         Role
-	outer         PropertyIdentity
-	key           propertyKeyState
-	pair          ListReader
-	names         ListNameStore
-	storage       [maxFlowNames]byte
-	item          ListEvent
-	start, high   int
-	expect        Role
-	separated     bool
+	expectedWidth, keyWidth int
+	source                  *flowSource
+	plan                    *FlowPlan
+	kind                    FlowKind
+	sink                    FlowSink
+	stats                   FlowStats
+	field                   flowField
+	group                   FlowPort
+	port                    FlowPort
+	parent                  int
+	property                PropertyLine
+	owner                   Role
+	outer                   PropertyIdentity
+	key                     propertyKeyState
+	pair                    ListReader
+	names                   ListNameStore
+	storage                 [maxFlowNames]byte
+	item                    ListEvent
+	start, high             int
+	expect                  Role
+	separated               bool
 	// A compiled source can verify a duplicate in place, even if no room
 	// remains to store a second copy. These are live candidates, not hashes.
 	candidates uint64
@@ -53,7 +53,7 @@ func (r *FlowCursor) Reset(p *FlowPlan, kind FlowKind, base int, sink FlowSink) 
 	f.release()
 	f.plan, f.source, f.kind, f.sink = p, source, kind, sink
 	f.stats = FlowStats{}
-	f.expectedWidth = 0
+	f.expectedWidth, f.keyWidth = 0, 0
 	f.owner, f.outer = 0, PropertyIdentity{}
 	f.expect, f.separated = 0, false
 	f.names.Reset(f.storage[:source.maxNames])
@@ -71,7 +71,32 @@ func (r *FlowCursor) ExpectSingleField(width int) error {
 	if width <= 0 || f.plan == nil || f.plan.maxFields != 1 || f.expectedWidth != 0 || r.Done() || r.Work().Consumed != 0 || f.stats.Fields != 0 {
 		return errGrammarLifecycle
 	}
-	f.expectedWidth = width
+	f.expectedWidth, f.keyWidth = width, width
+	return nil
+}
+
+// ExpectOrderedPrefix is the single-field extent contract with a
+// narrower raw spelling for the ordered keys only. The scanner continues
+// to the full field boundary for actions, expressions and other products.
+// A whole-field length mismatch invalidates both extents.
+func (r *FlowCursor) ExpectOrderedPrefix(width, prefix int) error {
+	if prefix <= 0 || prefix > width || r.projection.plan == nil {
+		return errGrammarLifecycle
+	}
+	enabled := false
+	for i := range r.projection.plan.fields {
+		if r.projection.plan.fields[i].stride != nil {
+			enabled = true
+			break
+		}
+	}
+	if !enabled {
+		return errGrammarLifecycle
+	}
+	if err := r.ExpectSingleField(width); err != nil {
+		return err
+	}
+	r.projection.keyWidth = prefix
 	return nil
 }
 
@@ -146,7 +171,7 @@ func (f *flowRuntime) open(s *GrammarStream, role Role, pos int) {
 		if cap(keys) < n {
 			keys = make([]uint16, n)
 		}
-		x.stride = stride.Start(f.expectedWidth, keys[:n])
+		x.stride = stride.Start(f.keyWidth, keys[:n])
 		if f.expectedWidth == 0 {
 			x.stride.status = Invalid
 		}
@@ -244,7 +269,7 @@ func (f *flowRuntime) commit(link bool, b byte, pos int, gap bool) GrammarStatus
 		status |= Overflow
 	}
 	if v := &x.stride; v.p != nil {
-		if x.id.Discontinuous || v.consumed != v.size || v.consumed != x.stream.field.Raw.Bytes || gap || link {
+		if x.id.Discontinuous || v.consumed != v.size || v.consumed != f.keyWidth || x.stream.field.Raw.Bytes != f.expectedWidth || gap || link {
 			v.status |= Invalid
 		}
 		v.done = true
