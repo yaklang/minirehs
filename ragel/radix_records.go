@@ -15,6 +15,9 @@ import (
 // output k. The triggering prefix lives in a fixed lookbehind. Symbols
 // after it are consumed as they arrive. No observer receives body bytes.
 type RadixRecords struct {
+	// Boundary subscribes to classes on either side of a record and
+	// an optional anchored continuation after its last symbol.
+	Boundary *RecordBoundary
 	// AliasFrom, when present, is ignored in the primary spelling
 	// but may stand for AliasTo inside a record. The optional lane
 	// shares the entire prefix up to the first ambiguous symbol.
@@ -33,6 +36,11 @@ type RadixRecords struct {
 	Decode                           *BinaryLexicon
 	Gzip, Zlib                       bool
 }
+type RecordBoundary struct {
+	Before, After [4]uint64
+	Tail          *ASCIIClassifier
+}
+
 type radixRecordPlan struct {
 	RadixRecords
 	mask uint64
@@ -57,6 +65,13 @@ func compileRadixRecords(s RadixRecords, n int) (*radixRecordPlan, error) {
 		return nil, errors.New("ragel: invalid radix record limits")
 	}
 	p := &radixRecordPlan{RadixRecords: s}
+	if s.Boundary != nil {
+		b := *s.Boundary
+		if b.Tail != nil && (len(b.Tail.next) < 2 || b.Tail.output[1] != 0) {
+			return nil, errors.New("ragel: invalid record suffix")
+		}
+		p.Boundary = &b
+	}
 	for k, w := range s.Widths {
 		if w > 32 || int(w) > s.MaxEncoded {
 			return nil, errors.New("ragel: invalid record lookbehind")
@@ -82,17 +97,24 @@ const (
 )
 
 type RadixRecord struct {
+	// Before/After refer to the whole spelling outside [Start,End).
+	// Tail holds accepted prefixes of the immediately following text.
+	Before, After       bool
+	Tail                uint64
 	Codec               RecordCodec
 	Start, End, Symbols int
 	Decoded, Expanded   BinaryFacts
 	Status              GrammarStatus
 }
 type recordWindow struct {
-	direct      *radixRecordScan
-	prefix      [32]byte
-	scan, alias *radixRecordScan
+	firstBefore, lastAfter int
+	direct                 *radixRecordScan
+	prefix                 [32]byte
+	scan, alias            *radixRecordScan
 }
 type radixRecordScan struct {
+	tails      [3]uint16
+	live       uint8
 	entries    [3]RadixRecord
 	used       int
 	active     bool
@@ -153,13 +175,28 @@ func (s *languageCursor) forkRecords(i int, z *recordWindow) {
 }
 func (s *languageCursor) observeRecords(i int, w *recordWindow, b byte, at int, hits uint64) {
 	p := s.plan.records
+	if spec := p.Boundary; spec != nil {
+		bit := uint64(1) << (b & 63)
+		if w.firstBefore == 0 && spec.Before[b>>6]&bit != 0 {
+			w.firstBefore = at + 1
+		}
+		if spec.After[b>>6]&bit != 0 {
+			w.lastAfter = at + 1
+		}
+		if q := w.scan; q != nil && q.live != 0 {
+			q.putTails(spec.Tail, b)
+		}
+		if a := w.alias; a != nil && a.live != 0 {
+			a.putTails(spec.Tail, b)
+		}
+	}
 	w.prefix[at&31] = b
 	q := w.scan
 	if q != nil && q.active {
 		if p.AliasFrom != 0 {
 			s.aliasStep(i, w, b, at)
 		}
-		if q.step(p, b, at) {
+		if q.advance(p, b, at) {
 			return
 		}
 		q.finish(p)
@@ -188,7 +225,7 @@ func (s *languageCursor) observeRecords(i int, w *recordWindow, b byte, at int, 
 	q.entries[q.used] = RadixRecord{Start: start, End: start}
 	q.used++
 	for j := start; j <= at; j++ {
-		if !q.step(p, w.prefix[j&31], j) {
+		if !q.advance(p, w.prefix[j&31], j) {
 			q.finish(p)
 			return
 		}
@@ -216,9 +253,50 @@ func (s *languageCursor) aliasStep(i int, w *recordWindow, b byte, at int) {
 		}
 		b = p.AliasTo
 	}
-	if a != nil && a.active && !a.step(p, b, at) {
+	if a != nil && a.active && !a.advance(p, b, at) {
 		a.finish(p)
 	}
+}
+
+// A pending separator belongs to the suffix only if the next
+// committed digit does not extend this record. Keep a tentative
+// transition for it and discard it on a successful extension.
+func (q *radixRecordScan) advance(p *radixRecordPlan, b byte, at int) bool {
+	more := q.step(p, b, at)
+	if p.Boundary == nil || p.Boundary.Tail == nil {
+		return more
+	}
+	j := q.used - 1
+	f := &q.entries[j]
+	if f.End >= at {
+		f.Tail = 0
+		q.live &^= 1 << j
+		if !more || f.End == at {
+			q.live |= 1 << j
+			q.tails[j] = 1
+			if f.End == at {
+				q.stepTail(p.Boundary.Tail, b, j)
+			}
+		}
+	}
+	return more
+}
+func (q *radixRecordScan) putTails(p *ASCIIClassifier, b byte) {
+	for a := q.live; a != 0; a &= a - 1 {
+		q.stepTail(p, b, bits.TrailingZeros8(a))
+	}
+}
+func (q *radixRecordScan) stepTail(p *ASCIIClassifier, b byte, j int) {
+	var next uint16
+	if b < 128 {
+		next = p.next[q.tails[j]][b]
+	}
+	if next == 0 {
+		q.live &^= 1 << j
+		return
+	}
+	q.tails[j] = next
+	q.entries[j].Tail |= p.output[next]
 }
 
 func (q *radixRecordScan) step(p *radixRecordPlan, b byte, at int) bool {
@@ -272,7 +350,10 @@ func (q *radixRecordScan) finish(p *radixRecordPlan) {
 	}
 	f := &q.entries[q.used-1]
 	if q.deferred != 0 {
-		q.digit(p, p.StopPair, q.deferred-1)
+		if q.digit(p, p.StopPair, q.deferred-1) {
+			f.Tail = 0
+			q.live &^= 1 << (q.used - 1)
+		}
 		q.deferred = 0
 	}
 	f.Decoded = q.body.facts
@@ -355,7 +436,7 @@ func (a FlowActions) RecordEvidence(t TrackKind, view, ordinal int) (RadixRecord
 	if ordinal >= c.used {
 		return RadixRecord{}, c.used, true
 	}
-	return c.entries[ordinal], c.used, true
+	return z.bounded(c.entries[ordinal]), c.used, true
 }
 
 // AlternateRecord returns a distinct committed spelling only when the
@@ -368,7 +449,13 @@ func (a FlowActions) AlternateRecord(t TrackKind, view, ordinal int) (RadixRecor
 	if !ok || z.alias == nil || ordinal >= z.alias.used || z.alias.entries[ordinal].Symbols == 0 {
 		return RadixRecord{}, false
 	}
-	return z.alias.entries[ordinal], true
+	return z.bounded(z.alias.entries[ordinal]), true
+}
+
+func (z *recordWindow) bounded(r RadixRecord) RadixRecord {
+	r.Before = z.firstBefore != 0 && z.firstBefore <= r.Start
+	r.After = z.lastAfter > r.End
+	return r
 }
 
 // RecordStats accounts only once for aliased lexical views. A short

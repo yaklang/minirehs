@@ -78,3 +78,37 @@ func TestContinuationTermClassesArePrivate(t *testing.T) {
 		}
 	}
 }
+
+func TestBoundedLengthSequence(t *testing.T) {
+	body := LengthSequence{Begin: "{", Item: "k:", Open: "[", Close: "]", Digits: 2, End: '}', SkipOther: true}
+	spec := LengthWord{Body: &body, Trigger: 1 << 4, Width: 6, Digits: 1, Min: 1, Max: 2, Start: BuildByteSetMask("a"), Continue: BuildByteSetMask("a"), Open: "(", Close: ")"}
+	p, err := CompileLanguages(LanguageSpec{Terms: languageWords(t), Counted: &spec})
+	if err != nil {
+		t.Fatal(err)
+	}
+	body.Digits = 0
+	if _, err = CompileLanguages(LanguageSpec{Terms: languageWords(t), Counted: &spec}); err == nil {
+		t.Fatal("accepted missing digit budget")
+	}
+	var r languageCursor
+	for _, tt := range []struct {
+		input  string
+		status GrammarStatus
+	}{
+		{"0{}", 0}, {"2{k:2[}]k:0[]}", Invalid}, {"2{k:2[}]]k:0[]}", 0},
+		{"2{k:2[ab]k:0[]}", 0}, {"2{k:3[ab]}", Invalid}, {"1{k:2[x", Partial},
+		{"1{k:100[x]}", Invalid}, {"1{k:[x]}", Invalid}, {"0", Partial}, {"1{u:23}", 0},
+		{"1{k:1[x]} start:1(a)0{}", 0}, {"1{k:1[x] start:1(a)0{}", Truncated},
+		{"0{k:1[xx]} start:1(a)0{}", Invalid},
+	} {
+		r.reset(p)
+		for _, b := range []byte("start:1(a)" + tt.input) {
+			r.push(b)
+		}
+		r.finish()
+		f, ok := r.facts(0, 10+len(tt.input))
+		if !ok || f.Counted.FirstEnd == 0 || f.Counted.BodyStatus != tt.status {
+			t.Errorf("%q got %d, expected %d ok=%t", tt.input, f.Counted.BodyStatus, tt.status, ok)
+		}
+	}
+}

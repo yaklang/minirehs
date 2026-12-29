@@ -77,3 +77,57 @@ func TestLanguageRecordEvidence(t *testing.T) {
 		t.Fatalf("%f allocations", n)
 	}
 }
+
+func TestRadixBoundariesBelongToEachRecord(t *testing.T) {
+	lex, err := CompileBinaryLexicon(BinarySpec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	start, err := CompileASCIIClassifier([]string{"(?s:.*)YWJj"}, 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tail, err := CompileASCIIClassifier([]string{"[.][.]", "--", " +!", "-"}, 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := RecordBoundary{Tail: tail}
+	b.Before[0] = 1 << '<'
+	b.After[0] = 1 << '>'
+	spec := RadixRecords{Boundary: &b, StopPair: '-', Views: 1, Widths: [64]uint8{4}, Records: 3, MaxEncoded: 128, Decode: lex}
+	spec.Ignore[0] = 1 << ' '
+	p, err := CompileLanguages(LanguageSpec{Terms: languageWords(t), Prefix: &LanguageHead{Starts: start}, Records: &spec})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b = RecordBoundary{}
+	var r languageCursor
+	st := flowActionReader{plan: &FlowActionPlan{languages: p}}
+	st.lang[0] = &r
+	a := FlowActions{state: &st}
+	for _, tc := range []struct {
+		text          string
+		i             int
+		before, after bool
+		tail          uint64
+	}{
+		{"YWJj.. <Y W> YWJj=", 0, false, true, 1},
+		{"YWJj.. <Y W> YWJj=", 1, true, false, 0},
+		{"<YWJj=..>", 0, true, true, 1},
+		{"YWJj--", 0, false, false, 10},
+		{"YWJj- ", 0, false, false, 0},
+		{"YWJj-", 0, false, false, 0},
+		{"YWJj  !", 0, false, false, 4},
+		{"YWJj   ZQ=..", 0, false, false, 1},
+	} {
+		r.reset(p)
+		for j := range tc.text {
+			r.push(tc.text[j])
+		}
+		r.finish()
+		f, n, ok := a.RecordEvidence(0, 0, tc.i)
+		if !ok || n <= tc.i || f.Before != tc.before || f.After != tc.after || f.Tail != tc.tail {
+			t.Errorf("%q record %d: %v %v %d", tc.text, tc.i, f.Before, f.After, f.Tail)
+		}
+	}
+}

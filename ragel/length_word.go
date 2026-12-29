@@ -7,6 +7,9 @@ import "errors"
 // same width. Boundary rejects a trigger preceded by a continuation byte.
 // The most recent eligible trigger owns a pending record.
 type LengthWord struct {
+	// Body attaches a bounded sequence of size-prefixed byte strings
+	// after the closing delimiter of a committed word.
+	Body *LengthSequence
 	// Labels classifies each valid word, independently of its delimiters.
 	// Pass any accompanying marker bits to distinguish tagged fields.
 	Labels                    *ASCIIClassifier
@@ -26,16 +29,25 @@ func compileLengthWord(s *LengthWord, terms *LiteralMask) (*LengthWord, error) {
 		return nil, errors.New("ragel: invalid length word")
 	}
 	p := *s
+	if p.Body != nil {
+		body := *p.Body
+		if !body.valid() {
+			return nil, errors.New("ragel: invalid length sequence")
+		}
+		p.Body = &body
+	}
 	return &p, nil
 }
 
 type CountedFacts struct {
+	BodyStatus GrammarStatus
 	LiteralRange
 	Triggered, Classes   uint64
 	Signed, Unclassified bool
 }
 
 type lengthWordState struct {
+	body                   lengthSequenceState
 	hits                   uint64
 	label                  uint16
 	started                bool
@@ -46,6 +58,9 @@ type lengthWordState struct {
 }
 
 func (w *lengthWordState) put(p *LengthWord, b byte, hit uint64, end int, out *CountedFacts) {
+	if w.body.phase != 0 {
+		w.body.put(p.Body, b, &out.BodyStatus)
+	}
 	// The trigger ends at end-1. Its predecessor is Width bytes before it.
 	eligible := hit&p.Trigger != 0 && end >= p.Width && w.preceding&(uint64(1)<<(p.Width-1)) == 0
 	w.preceding <<= 1
@@ -84,7 +99,11 @@ func (w *lengthWordState) put(p *LengthWord, b byte, hit uint64, end int, out *C
 				break
 			}
 			if p.Labels != nil {
-				w.label = p.Labels.next[w.label][b]
+				if b < 128 {
+					w.label = p.Labels.next[w.label][b]
+				} else {
+					w.label = 0
+				}
 			}
 			w.value--
 		default:
@@ -95,6 +114,13 @@ func (w *lengthWordState) put(p *LengthWord, b byte, hit uint64, end int, out *C
 			w.closed++
 			if int(w.closed) == len(p.Close) {
 				out.add(w.begin-p.Width, end)
+				if p.Body != nil {
+					if out.BodyStatus&Partial != 0 {
+						out.BodyStatus |= Truncated
+					}
+					out.BodyStatus |= Partial
+					w.body = lengthSequenceState{phase: sequenceHeader}
+				}
 				out.Signed = out.Signed || w.signed
 				out.Triggered |= w.hits
 				if p.Labels != nil {
@@ -107,6 +133,6 @@ func (w *lengthWordState) put(p *LengthWord, b byte, hit uint64, end int, out *C
 		}
 	}
 	if eligible {
-		*w = lengthWordState{preceding: w.preceding, begin: end, hits: hit, label: 1}
+		*w = lengthWordState{body: w.body, preceding: w.preceding, begin: end, hits: hit, label: 1}
 	}
 }
