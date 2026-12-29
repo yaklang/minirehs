@@ -34,6 +34,7 @@ type LanguageSpec struct {
 	Head       [2][256]uint64
 }
 type LanguageView struct {
+	Fold                *TermFold
 	Omit                [4]uint64
 	Parent              int
 	Escape              *EscapePlan
@@ -73,6 +74,7 @@ type LanguagePlan struct {
 	heads      [2][256]uint64
 }
 type languageNode struct {
+	fold *termFoldPlan
 	LanguageView
 	// include all descendants in the activation set until a path
 	// diverges. A newly forked path borrows its parent's prior reduction.
@@ -225,7 +227,22 @@ func CompileLanguages(s LanguageSpec) (*LanguagePlan, error) {
 		}
 		n := &p.nodes[i+1]
 		n.LanguageView = v
+		if p.nodes[v.Parent].fold != nil {
+			return nil, errors.New("ragel: term fold must be a leaf")
+		}
 		modes := 0
+		if v.Fold != nil {
+			if s.Terms == nil || p.records != nil && p.records.Views&(1<<(i+1)) != 0 || p.span.Values != nil && p.span.Values.Views&(1<<(i+1)) != 0 || p.octets != nil && p.octets.Views&(1<<(i+1)) != 0 {
+				return nil, errors.New("ragel: incompatible term fold subscription")
+			}
+			leaf, err := compileTermFold(*v.Fold)
+			if err != nil {
+				return nil, err
+			}
+			n.fold = leaf
+			n.Fold = nil
+			modes++
+		}
 		if v.Omit != [4]uint64{} {
 			modes++
 		}
@@ -271,7 +288,7 @@ func CompileLanguages(s LanguageSpec) (*LanguagePlan, error) {
 		parent.subtree |= n.subtree
 		for k, f := range n.forks {
 			switch {
-			case n.Omit[k>>6]&(1<<(k&63)) != 0, n.Escape != nil && k == '\\', n.Percent != nil && n.Percent.literal[k] != uint16(k), n.DropOpen != "" && k == int(n.DropOpen[0]):
+			case n.fold != nil && n.fold.starts(byte(k)), n.Omit[k>>6]&(1<<(k&63)) != 0, n.Escape != nil && k == '\\', n.Percent != nil && n.Percent.literal[k] != uint16(k), n.DropOpen != "" && k == int(n.DropOpen[0]):
 				// The parent gets the first chance to transform a symbol.
 				// Descendants see its output, never the consumed symbol.
 				parent.forks[k] |= bit
@@ -365,6 +382,7 @@ type languageState struct {
 	anchor                   uint16
 }
 type languageFork struct {
+	fold termFoldState
 	languageState
 	buf      [16]byte
 	n, close uint8
@@ -409,6 +427,19 @@ func (r *languageCursor) emit(i int, b byte) {
 			continue
 		}
 		dst := &r.cells[k]
+		if leaf := p.nodes[k].fold; leaf != nil {
+			width := z.facts.Bytes
+			dst.fold.input = width
+			dst.fold.output = width
+			dst.fold.word = z.word
+			dst.fold.Terms = z.facts.Terms
+			if width > leaf.OutputLimit || leaf.InputLimit > 0 && width > leaf.InputLimit {
+				dst.fold.Status = Truncated
+			}
+			z.links |= 1 << k
+			r.active |= 1 << k
+			continue
+		}
 		dst.languageState = z.languageState
 		dst.facts.EscapeLeads = [4]uint64{}
 		r.bindFork(k, dst)
@@ -535,6 +566,10 @@ func (r *languageCursor) emit(i int, b byte) {
 }
 func (r *languageCursor) transform(i int, b byte, end bool) {
 	n, s := &r.plan.nodes[i], &r.cells[i]
+	if n.fold != nil {
+		s.foldStep(n.fold, r.plan.terms, b, end)
+		return
+	}
 	if !end {
 		if n.Omit != [4]uint64{} {
 			if n.Omit[b>>6]&(1<<(b&63)) == 0 {
@@ -662,6 +697,9 @@ func (r *languageCursor) facts(i int, width int) (LanguageFacts, bool) {
 	if r == nil || !r.closed || i < 0 || i >= len(r.cells) || r.cells[0].facts.Bytes != width {
 		return LanguageFacts{}, false
 	}
+	if r.plan.nodes[i].fold != nil {
+		return LanguageFacts{}, false
+	}
 	subscribed := i
 	for r.active&(1<<i) == 0 {
 		i = r.plan.nodes[i].Parent
@@ -688,17 +726,24 @@ func (r *languageCursor) facts(i int, width int) (LanguageFacts, bool) {
 // Language returns the committed reductions of one declared path. Unknown
 // tracks or a source width mismatch never produce a negative certificate.
 func (a FlowActions) Language(t TrackKind, i int) (LanguageFacts, bool) {
-	if a.Status() != 0 || a.state.partitioned || a.state.plan.languages == nil || t > TrackDecoded {
+	n, ok := a.languageWidth(t)
+	if !ok {
 		return LanguageFacts{}, false
+	}
+	return a.state.lang[t].facts(i, n)
+}
+func (a FlowActions) languageWidth(t TrackKind) (int, bool) {
+	if a.Status() != 0 || a.state.partitioned || a.state.plan.languages == nil || t > TrackDecoded {
+		return 0, false
 	}
 	n := a.state.cursor
 	if t == TrackDecoded {
 		if !a.state.lane.Stats.HasDecoded {
-			return LanguageFacts{}, false
+			return 0, false
 		}
 		n = a.state.lane.Stats.NormLen
 	}
-	return a.state.lang[t].facts(i, n)
+	return n, true
 }
 
 // LanguageSpan matches a sequence after a term, ending before any stop,
