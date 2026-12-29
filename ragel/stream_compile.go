@@ -105,6 +105,7 @@ func orderCheckpointBindings(binds []patBinding, table []advanceEdge) []patBindi
 
 // acOutEntry describes a leaf match, a TrimSuffixFlag match, or a dormant Glushkov prefix wake-up stored in acDFA.outFlat.
 type acOutEntry struct {
+	eofOnly       bool
 	isGlushkov    bool
 	isTrimSuffix  bool
 	caseExact     bool
@@ -126,6 +127,8 @@ type acOutEntry struct {
 // Upper bit of each transition entry (0x8000 for 16-bit, 0x80000000 for 32-bit)
 // signals that outStart[nextState] < outEnd[nextState] has at least one match/trigger.
 type acDFA struct {
+	endings   []endingBinding
+	final     []uint64
 	alphaMap  [256]uint8
 	stride    int
 	numStates int
@@ -2191,6 +2194,9 @@ func (a *acDFA) compileACBoundary(items []acItem) {
 	for _, u := range originals {
 		tail[a.numStates] = tail[u]
 		a.numStates++
+		if len(a.final) != 0 {
+			a.final = append(a.final, a.final[u])
+		}
 		a.outStart = append(a.outStart, a.outStart[u])
 		a.outEnd = append(a.outEnd, a.outEnd[u])
 		a.trans16 = append(a.trans16, a.trans16[u*width:(u+1)*width]...)
@@ -2246,6 +2252,7 @@ func (a *acDFA) compileACBoundary(items []acItem) {
 // The trie is sparse until the final failure rows are known. Keep siblings
 // ordered by class so breadth-first row IDs do not depend on insertion order.
 type acBuildNode struct {
+	final          uint64
 	first, sibling int
 	class          byte
 	outs           []acOutEntry
@@ -2270,7 +2277,11 @@ func acBuildTrie(items []acItem, classes *[256]byte, estimate int) []acBuildNode
 			*link = u // Assign before append can move the slice.
 			nodes = append(nodes, acBuildNode{class: c, sibling: next})
 		}
-		nodes[u].outs = append(nodes[u].outs, it.entry)
+		if it.entry.eofOnly {
+			nodes[u].final |= uint64(1) << it.entry.targetIdx
+		} else {
+			nodes[u].outs = append(nodes[u].outs, it.entry)
+		}
 	}
 	return nodes
 }
@@ -2304,6 +2315,7 @@ func acFillRowsWithOutput[T uint16 | uint32](nodes []acBuildNode, table []T, wid
 			order[next], failure[next] = v, f
 			var hasOutput bool
 			if merge == nil {
+				nodes[v].final |= nodes[order[f]].final
 				nodes[v].outs = append(nodes[v].outs, nodes[order[f]].outs...)
 				hasOutput = len(nodes[v].outs) > 0
 			} else {
@@ -2397,7 +2409,14 @@ func buildACDFA(items []acItem, contiguous bool) acDFA {
 	dfa.outStart = make([]uint32, numStates, rows)
 	dfa.outEnd = make([]uint32, numStates, rows)
 	for newSt := 0; newSt < numStates; newSt++ {
-		outs := nodes[newToOld[newSt]].outs
+		node := &nodes[newToOld[newSt]]
+		if node.final != 0 {
+			if dfa.final == nil {
+				dfa.final = make([]uint64, numStates, rows)
+			}
+			dfa.final[newSt] = node.final
+		}
+		outs := node.outs
 		if len(outs) > 1 {
 			sort.Slice(outs, func(i, j int) bool {
 				if outs[i].isGlushkov != outs[j].isGlushkov {
@@ -3468,7 +3487,10 @@ func (b *Builder) compileStreaming(opts ...minirehs.Option) (*Program, error) {
 
 	// Attempt to compile ALL machines natively via pure-Go AC DFA + Glushkov NFAs!
 	numMachines := len(b.machines)
-	hasExtraStreamFeatures := numMachines > 1 || b.numFlags > 0 || b.numSlots > 0 || b.numRegs > 0 || len(bindTasks) > 0 || len(b.parallelDFAs) > 0 || len(b.trackStateSpecs) > 0
+	if numMachines > 1 && len(b.endings) != 0 {
+		return nil, fmt.Errorf("ragel: terminal observations require an uninterrupted track")
+	}
+	hasExtraStreamFeatures := len(b.endings) != 0 || numMachines > 1 || b.numFlags > 0 || b.numSlots > 0 || b.numRegs > 0 || len(bindTasks) > 0 || len(b.parallelDFAs) > 0 || len(b.trackStateSpecs) > 0
 	for _, ms := range b.machines {
 		if ms.onAnyByte != nil || ms.onEOF != nil || len(ms.prefixes) > 0 || len(ms.lineStarts) > 0 || len(ms.suffixes) > 0 {
 			hasExtraStreamFeatures = true
@@ -3929,7 +3951,9 @@ func (b *Builder) compileStreaming(opts ...minirehs.Option) (*Program, error) {
 			}
 		}
 
+		acItems = b.addEndings(acItems)
 		cm.ac = buildACDFA(acItems, b.acLookbehind && numMachines == 1 && cm.onAnyByte == nil)
+		cm.ac.endings = append([]endingBinding(nil), b.endings...)
 		if len(cm.glushkovs) > maxGlushkov {
 			maxGlushkov = len(cm.glushkovs)
 		}

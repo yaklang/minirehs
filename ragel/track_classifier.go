@@ -10,12 +10,13 @@ import (
 // are emitted only at EOF. The alphabet and origin always refer to the
 // exact submitted view, including leading whitespace.
 type TrackClassifier struct {
-	machine    *ASCIIClassifier
-	wordCont   [4]uint64
-	tracks     TrackMask
-	width      uint8
-	prefix     uint64
-	wordPrefix uint64
+	machine         *ASCIIClassifier
+	wordCont        [4]uint64
+	tracks          TrackMask
+	width           uint8
+	prefix          uint64
+	wordPrefix      uint64
+	requireFollower uint64
 }
 
 type trackBinding struct {
@@ -58,6 +59,30 @@ func CompileWordPrefixClassifier(m *ASCIIClassifier, tracks TrackMask, wordCont 
 		width:      uint8(bits.Len64(live)),
 		wordPrefix: live,
 	}, nil
+}
+
+// CompileGuardedPrefixes accumulates accepted prefixes except that a bit
+// in followed requires a real next byte outside excluded. EOF is not a byte.
+// A longer overlapping match cannot undo an earlier accepted prefix.
+func CompileGuardedPrefixes(m *ASCIIClassifier, tracks TrackMask, followed uint64, excluded [4]uint64) (*TrackClassifier, error) {
+	if m == nil {
+		return nil, errors.New("ragel: missing prefix classifier")
+	}
+	var live uint64
+	for _, out := range m.output {
+		live |= out
+	}
+	if followed == 0 || followed&^live != 0 || len(m.output) < 2 || m.output[1] != 0 {
+		return nil, errors.New("ragel: invalid guarded prefix")
+	}
+	p, err := CompileTrackClassifier(m, tracks, live&^followed)
+	if err != nil {
+		return nil, err
+	}
+	p.requireFollower = followed
+	p.wordPrefix = followed
+	p.wordCont = excluded
+	return p, nil
 }
 
 // ObserveClassifier installs a single passive machine. The compiler
@@ -140,7 +165,7 @@ func (b *Builder) passiveClassifierDFA(name string, p *TrackClassifier, base int
 			if i > 1 {
 				d.NewState("")
 			}
-			for mask := m.output[i] &^ prefix; mask != 0; mask &= mask - 1 {
+			for mask := m.output[i] &^ (prefix | p.requireFollower); mask != 0; mask &= mask - 1 {
 				d.EOFSetFlag(DFAState(i-1), FlagID(base+bits.TrailingZeros64(mask)))
 				live[i] = true
 			}
@@ -171,6 +196,9 @@ func (b *Builder) passiveClassifierDFA(name string, p *TrackClassifier, base int
 					target = DFAState(to - 1)
 				}
 				var effects []DFAEffect
+				if p.requireFollower != 0 && len(wordEffects) > 0 && p.wordCont[uint(c)>>6]&(uint64(1)<<(uint(c)&63)) == 0 {
+					effects = append(effects, wordEffects...)
+				}
 				for mask := m.output[to] & prefix; mask != 0; mask &= mask - 1 {
 					effects = append(effects, EffectSetFlag(FlagID(base+bits.TrailingZeros64(mask))))
 				}

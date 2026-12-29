@@ -1455,6 +1455,9 @@ func marshalTrackAutomatonIn(st *C.ragel_c_scan_state, tr *trackRuntime) c99Auto
 
 // Even a clean EOF exposes the final DFA states to observers and TrackDFAState.
 func unmarshalC99TrackResults(st *C.ragel_c_scan_state, tr *trackRuntime, pre c99AutoMasks, skipStates bool) {
+	// EOF-only subscriptions use the terminal AC row even when no
+	// ongoing runner or DFA states are required after this batch.
+	tr.acState = int(st.ac_state)
 	tr.ctx = ContextFlag(st.ctx)
 	tr.dirtyFlagWords = uint32(st.dirty_flag_words)
 	tr.dirtySlotMask[0] = uint64(st.dirty_slot_mask[0])
@@ -1506,7 +1509,6 @@ func marshalTrackAutomatonOut(st *C.ragel_c_scan_state, tr *trackRuntime, pre c9
 	tr.hasPrevCat = st.has_prev_cat != 0
 	tr.prevCat = CategoryID(st.prev_cat)
 	tr.prevCatFrom = int32(st.prev_cat_from)
-	tr.acState = int(st.ac_state)
 	tr.rawSOIState = uint16(st.raw_soi_state)
 	tr.trimSOIState = uint16(st.trim_soi_state)
 	tr.inLeadTrim = st.in_lead_trim != 0

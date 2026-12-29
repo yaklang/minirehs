@@ -135,6 +135,7 @@ type Builder struct {
 	contexts        []contextBinding
 	anchors         []anchorBinding
 	classifiers     []trackBinding
+	endings         []endingBinding
 	windows         []windowBinding
 	prefixTally     *prefixTable
 	trackStarts     [3]uint64
@@ -156,11 +157,11 @@ type Builder struct {
 	runePrefixes    bool
 	acLookbehind    bool
 
-	morphWordByStr  map[string]MorphemeVocabID
-	morphVocab      []morphVocabSpec
-	numMorphClasses int
-	morphClassNames []string
-	morphRules      []morphRuleSpec
+	morphWordByStr      map[string]MorphemeVocabID
+	morphVocab          []morphVocabSpec
+	numMorphClasses     int
+	morphClassNames     []string
+	morphRules          []morphRuleSpec
 	enclBadLinks        []string
 	enclCellPlan        *TextPlan
 	decodeSplitPrefixes []string

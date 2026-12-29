@@ -166,6 +166,7 @@ func (b *Builder) bindExistingMask(m *LiteralMask) bool {
 type LiteralProjection struct {
 	track      *trackRuntime
 	alphabet   *[4]uint64
+	width      uint32
 	foldedOnly bool
 }
 
@@ -203,7 +204,11 @@ func (sc *Scratch) ProjectLiterals(kind TrackKind, width int) LiteralProjection 
 	if t == nil || t.prog == nil {
 		return LiteralProjection{}
 	}
-	return LiteralProjection{track: t, alphabet: alphabet}
+	view := LiteralProjection{track: t, alphabet: alphabet}
+	if uint64(width) <= 1<<32-1 {
+		view.width = uint32(width)
+	}
+	return view
 }
 
 // FoldedProjection is for a successful first-layer decode of the same
