@@ -11,7 +11,7 @@ import (
 // Terms must be nonempty graphic ASCII, excluding the field separator.
 // The packed dictionary has 64 positions including one stop per term.
 func (g *ListProgram) WithValueContains(bit uint64, words ...string) (*ListProgram, error) {
-	if g == nil || g.fields == nil || g.fields.forms == nil || g.fields.contains != nil || g.fields.windows != nil && g.fields.windows.bits&bit != 0 || len(words) == 0 || bits.OnesCount64(bit) != 1 {
+	if g == nil || g.members != nil || g.fields == nil || g.fields.forms == nil || g.fields.contains != nil || g.fields.windows != nil && g.fields.windows.bits&bit != 0 || len(words) == 0 || bits.OnesCount64(bit) != 1 {
 		return nil, errors.New("ragel: invalid value word declaration")
 	}
 	for _, mask := range g.fields.forms.output {

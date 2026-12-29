@@ -23,6 +23,7 @@ const (
 )
 
 type ListProgram struct {
+	members           *memberProjection
 	values            *ExactWords
 	fields            *listActions
 	compact           *listHeadPlan
@@ -72,6 +73,9 @@ func compileListSchema(spec ListSchema, names *TextPlan, projection listFragment
 // offsets are relative to the field, irrespective of chunk boundaries.
 // ExtraKnown distinguishes a zero classification from an inactive path.
 type ListEvent struct {
+	// Only WithMemberForms publishes these. The key and selected
+	// spelling can have different bounds, including across chunk cuts.
+	KeySpelling, SelectedSpelling ListFormEvidence
 	// FragmentPhrase and SpanPhrase are scoped separately. Only an
 	// opted-in, later, unassigned fragment may publish these outputs.
 	FragmentPhrase, SpanPhrase PhraseFacts
@@ -131,12 +135,13 @@ type ListReader struct {
 }
 
 type listScan struct {
-	ledger            *ListValues
-	slot              uint8
-	mismatch          bool
-	literal           uint16
-	marks             windowCursor
-	words             listWordState
+	ledger   *ListValues
+	slot     uint8
+	mismatch bool
+	literal  uint16
+	listSpelling
+	memberStart       int
+	nameSideState     uint16
 	event             ListEvent
 	head, actions     uint16
 	tail              listContinuation
@@ -144,19 +149,19 @@ type listScan struct {
 	nameState, starts uint64
 	// These observers are mutually exclusive: accumulated name hits for
 	// the general key matcher or prefix facts for a compact continuation.
-	seen                            uint64
-	shape, hash                     uint32
-	invalid                         uint8
-	lastHead                        uint16
-	prefixAt                        int
-	fragment                        wordState
-	fragWords                       uint64
-	bounds, trimBounds              uint32
-	lastKind                        byte
-	left, right, forms, extra       bool
-	formState, extraState, extraEnd uint16
-	obj                             objectStream
-	object                          bool
+	seen                      uint64
+	shape, hash               uint32
+	invalid                   uint8
+	lastHead                  uint16
+	prefixAt                  int
+	fragment                  wordState
+	fragWords                 uint64
+	bounds, trimBounds        uint32
+	lastKind                  byte
+	left, right, forms, extra bool
+	extraState, extraEnd      uint16
+	obj                       objectStream
+	object                    bool
 }
 
 // Reader starts an independent List field at offset zero.
@@ -268,13 +273,31 @@ func (r *ListReader) beginPair(at int, extra bool) {
 	r.started = true
 	m := g.fields.names
 	r.pair = listScan{event: ListEvent{ListPair: ListPair{Start: at, Equal: -1, First: !r.afterSeparator}},
-		starts: m.starts | m.anchored, hash: 2166136261, prefixAt: -1, head: r.headStart, formState: 1,
+		starts: m.starts | m.anchored, hash: 2166136261, prefixAt: -1, head: r.headStart, nameSideState: 1, listSpelling: listSpelling{formState: 1},
 		extra: extra && g.extra != nil}
+	if m := g.members; m != nil {
+		r.pair.memberStart = at
+		r.pair.marks = m.terms.windows.start()
+	}
 }
 
 func (r *ListReader) acceptPairByte(b byte, at int, space bool, raw []byte, names *ListNames) {
 	g, s := r.grammar, &r.pair
 	item := &s.event
+	if m := g.members; m != nil {
+		if space && at == item.End {
+			// This might be the last non-padding offset. A later symbol
+			// supersedes the checkpoint, even in a different chunk.
+			item.SelectedSpelling = s.result(m, at-s.memberStart)
+		}
+		if item.Equal < 0 && g.fields.table[b]&listAssign != 0 {
+			if at > item.Start {
+				item.KeySpelling = s.result(m, at-item.Start)
+			}
+		} else if i := at - s.memberStart; i < m.limit {
+			s.step(m.terms, i, b)
+		}
+	}
 	if !space {
 		item.End = at + 1
 	}
@@ -282,6 +305,16 @@ func (r *ListReader) acceptPairByte(b byte, at int, space bool, raw []byte, name
 		s.value(g, b, at-item.Equal-1, space)
 	} else if g.fields.table[b]&listAssign != 0 {
 		s.equal(g, at, raw, names, r.names)
+		if m := g.members; m != nil {
+			if item.NameMatch || at == item.Start {
+				if i := at - item.Start; i < m.limit {
+					s.step(m.terms, i, b)
+				}
+			} else {
+				s.memberStart = at + 1
+				s.listSpelling = listSpelling{formState: 1, marks: m.terms.windows.start()}
+			}
+		}
 		r.proof.release()
 	} else {
 		if n := r.names; n != nil {
@@ -304,8 +337,8 @@ func (s *listScan) name(g *ListProgram, b byte, at int, space bool, proof *listC
 			proof.phrases.outer(d.phrase, b, space)
 		}
 		// The same register is reinitialized at '=' for the value.
-		if d.nameSide != nil && s.formState != 0 {
-			s.formState = d.nameSideNext[int(s.formState)<<d.nameSideShift|int(d.nameSideClass[b])]
+		if d.nameSide != nil && s.nameSideState != 0 {
+			s.nameSideState = d.nameSideNext[int(s.nameSideState)<<d.nameSideShift|int(d.nameSideClass[b])]
 		}
 		s.actions |= s.head
 		out := &d.out[s.head&listHeadRow]
@@ -373,7 +406,7 @@ func (s *listScan) equal(g *ListProgram, at int, raw []byte, names *ListNames, s
 		e.NameKnown = d.names
 		e.NameClasses, e.NameForms = s.pendingClasses|last.nameEnd, last.forms
 		if d.nameSide != nil {
-			e.NameForms = d.nameSideOut[s.formState]
+			e.NameForms = d.nameSideOut[s.nameSideState]
 		}
 		e.NameMatch = s.actions&listHeadContains != 0 || last.exact
 		e.BadName = s.actions&listHeadInvalid != 0 || e.Start == at
@@ -403,13 +436,15 @@ func (s *listScan) equal(g *ListProgram, at int, raw []byte, names *ListNames, s
 			}
 		}
 	}
-	s.marks = g.fields.windows.start()
+	if g.members == nil {
+		s.marks = g.fields.windows.start()
+	}
 	s.forms = g.fields.forms != nil && !e.NameMatch && at > e.Start
 	if s.forms && g.values != nil {
 		s.literal = 1
 		e.ValueIndexed = true
 	}
-	s.formState, s.extraState, s.extraEnd = 1, 1, 1
+	s.extraState, s.extraEnd = 1, 1
 }
 
 func (s *listScan) value(g *ListProgram, b byte, i int, space bool) {
@@ -450,12 +485,15 @@ func (s *listScan) value(g *ListProgram, b byte, i int, space bool) {
 			return
 		}
 		s.event.Value.Mask[b>>6] |= uint64(1) << (b & 63)
-		s.marks.step(p.windows, i, b)
-		if p.contains != nil {
-			s.words.step(p.contains, b)
-		}
-		if p.formLimit == 0 || i < p.formLimit {
-			s.formState = p.forms.next[s.formState][b]
+		if g.members == nil {
+			if p.formLimit == 0 || i < p.formLimit {
+				s.step(p, i, b)
+			} else {
+				s.marks.step(p.windows, i, b)
+				if p.contains != nil {
+					s.words.step(p.contains, b)
+				}
+			}
 		}
 	}
 }
@@ -486,6 +524,9 @@ func (r *ListReader) complete(end int, out *ListEvent, raw []byte) {
 	g := r.grammar
 	e := &s.event
 	r.started = false
+	if m := g.members; m != nil && end == e.End {
+		e.SelectedSpelling = s.result(m, e.End-s.memberStart)
+	}
 	if e.Equal < 0 {
 		e.BadName = true
 		if p := g.fields.orphans; p != nil && s.prefixAt > e.Start && e.End > s.prefixAt+1 {

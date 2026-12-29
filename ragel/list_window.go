@@ -6,7 +6,7 @@ import "errors"
 // cursor. Their output is part of Value.Forms, under the same lifetime,
 // raw spelling and completeness contract.
 func (g *ListProgram) WithValueWindows(p *FieldWindows) (*ListProgram, error) {
-	if g == nil || g.fields == nil || g.fields.forms == nil || g.fields.windows != nil || p == nil || len(p.jobs) == 0 {
+	if g == nil || g.members != nil || g.fields == nil || g.fields.forms == nil || g.fields.windows != nil || p == nil || len(p.jobs) == 0 {
 		return nil, errors.New("ragel: invalid List windows")
 	}
 	for _, mask := range g.fields.forms.output {
