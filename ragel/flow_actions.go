@@ -255,16 +255,7 @@ func (a *flowActionReader) start(plan *FlowActionPlan, ctx ContextFlag, parent *
 		// the second byte of each pair arrives, promote one prior role.
 		a.state.half = 0
 	}
-	a.lane.decodedLanguages = nil
-	if plan.languages != nil {
-		for i := range a.lang {
-			if a.lang[i] == nil {
-				a.lang[i] = new(languageCursor)
-			}
-			a.lang[i].reset(plan.languages)
-		}
-		a.lane.decodedLanguages = a.lang[TrackDecoded]
-	}
+	a.openLanguages()
 }
 
 func (a *flowActionReader) put(b byte) {
@@ -387,11 +378,7 @@ func (a *flowActionReader) seal() {
 	p, sc, lv := a.plan, a.lane, &a.state
 	p.prog.sealRaw(a.raw, a.init, &p.options, sc, lv)
 	p.prog.finishDecodedAndB64Stage(a.raw, a.init, &p.options, sc, lv)
-	if p.languages != nil {
-		a.lang[0].finish()
-		a.lang[1].finish()
-		sc.decodedLanguages = nil
-	}
+	a.closeLanguages()
 }
 
 // FlowActions borrows the committed scalar state until CommitField returns.

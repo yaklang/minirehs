@@ -4640,6 +4640,10 @@ func computeFastSyntaxWindowGo(data []byte, cls ScalarClass) SyntaxWindow {
 }
 
 func (p *Program) scanStream(data []byte, initCtx ContextFlag, opts StreamOptions, sc *Scratch, mode regionMode) (ContextFlag, error) {
+	return p.scanColumn(data, initCtx, opts, sc, mode, nil)
+}
+
+func (p *Program) scanColumn(data []byte, initCtx ContextFlag, opts StreamOptions, sc *Scratch, mode regionMode, column *flowActionReader) (ContextFlag, error) {
 	if sc != nil && sc.fastPolicy != 0 {
 		if cls := tryFastScalarGo(data, sc.fastPolicy, opts.FastIdentVetoMasks, opts.FastPrefix4Veto); cls != ScalarNone {
 			sc.Stats.BytesTotal = len(data)
@@ -4676,7 +4680,15 @@ func (p *Program) scanStream(data []byte, initCtx ContextFlag, opts StreamOption
 	}
 
 	var lv scanLoopVars
-	p.prepareScanStream(data, initCtx, &opts, sc, &lv, false, mode)
+	if column != nil {
+		k := p.laneKernel(&opts)
+		// Closed native batches do not export per-symbol events.
+		k.native = false
+		p.prepareLane(data, initCtx, &opts, sc, &lv, false, mode, &k)
+		lv.bound = column
+	} else {
+		p.prepareScanStream(data, initCtx, &opts, sc, &lv, false, mode)
+	}
 	if lv.n == 0 {
 		if lv.enableMorpheme && !sc.morphemeDirty {
 			scanMorphemeDualProgGo(p.morphProg, &sc.Morpheme, nil, nil, &sc.Stats)
@@ -4690,7 +4702,7 @@ func (p *Program) scanStream(data []byte, initCtx ContextFlag, opts StreamOption
 	}
 
 	start := 0
-	if p.rawACMachine(opts) && sc.rawTrack.lexer.limit == 0 && sc.activeZero() == nil {
+	if column == nil && p.rawACMachine(opts) && sc.rawTrack.lexer.limit == 0 && sc.activeZero() == nil {
 		p.scanRawAC(data, sc, &lv)
 		start = len(data)
 	}
