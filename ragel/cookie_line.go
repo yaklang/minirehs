@@ -7,6 +7,14 @@ import "encoding/binary"
 // suffix. Other configurations use the ordinary complete-value adapter.
 func (g *CookieGrammar) CookieHeaders() CookieBatch { return CookieBatch{grammar: g} }
 
+// ResetCookieHeaders prepares a caller-owned CookieBatch for HTTPHead.OpenHeader
+// without clearing its reusable native event buffer.
+func (b *CookieBatch) ResetCookieHeaders(g *CookieGrammar) {
+	b.cursor = CookieCursor{}
+	b.grammar = g
+	b.resetNative()
+}
+
 // InHeader is true between OpenHeader and CloseCookie, even after the
 // last pair. Pair offsets are relative to the byte after the colon, not
 // to a subsequently trimmed value.

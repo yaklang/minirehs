@@ -42,6 +42,12 @@ void ragel_cookie_grammar_free(ragel_c_cookie_grammar *g) {
         free(g->windows[i].next);
         free(g->windows[i].output);
     }
+    free(g->obj_next);
+    free(g->obj_lex);
+    free(g->obj_blocks);
+    free(g->obj_lex_blocks);
+    free(g->obj_rows);
+    free(g->obj_outputs);
     free(g);
 }
 
@@ -253,6 +259,105 @@ int ragel_cookie_grammar_add_window(
     w->next = wn;
     w->output = wo;
     return 0;
+}
+
+int ragel_cookie_grammar_set_object(
+    ragel_c_cookie_grammar *g,
+    int32_t min_single,
+    int32_t obj_limit,
+    const uint8_t *class256,
+    uint8_t shift,
+    const uint16_t *initial2,
+    const uint16_t *begin2,
+    const uint16_t *next,
+    int32_t next_len,
+    const uint16_t *lex,
+    int32_t lex_len,
+    const ragel_c_cookie_block_step *blocks,
+    int32_t blocks_len,
+    const ragel_c_cookie_block_step *lex_blocks,
+    int32_t lex_blocks_len,
+    const ragel_c_cookie_obj_row *rows,
+    int32_t rows_len,
+    const ragel_c_cookie_obj_row *outputs,
+    int32_t outputs_len,
+    const ragel_c_cookie_win_head *win_head2,
+    const ragel_c_cookie_word_head *word_head2
+) {
+    if (!g || !class256 || !initial2 || !begin2 || !next || next_len <= 0 ||
+        !lex || lex_len <= 0 || !blocks || blocks_len <= 0 || !lex_blocks || lex_blocks_len <= 0 ||
+        !rows || rows_len <= 0 || !outputs || outputs_len <= 0) {
+        return -1;
+    }
+    uint16_t *on = (uint16_t *)cookie_dup(next, (size_t)next_len * sizeof(uint16_t));
+    uint16_t *ol = (uint16_t *)cookie_dup(lex, (size_t)lex_len * sizeof(uint16_t));
+    ragel_c_cookie_block_step *ob = (ragel_c_cookie_block_step *)cookie_dup(blocks, (size_t)blocks_len * sizeof(ragel_c_cookie_block_step));
+    ragel_c_cookie_block_step *olb = (ragel_c_cookie_block_step *)cookie_dup(lex_blocks, (size_t)lex_blocks_len * sizeof(ragel_c_cookie_block_step));
+    ragel_c_cookie_obj_row *orw = (ragel_c_cookie_obj_row *)cookie_dup(rows, (size_t)rows_len * sizeof(ragel_c_cookie_obj_row));
+    ragel_c_cookie_obj_row *oout = (ragel_c_cookie_obj_row *)cookie_dup(outputs, (size_t)outputs_len * sizeof(ragel_c_cookie_obj_row));
+    if (!on || !ol || !ob || !olb || !orw || !oout) {
+        free(on); free(ol); free(ob); free(olb); free(orw); free(oout);
+        return -1;
+    }
+    g->obj_min_single = min_single;
+    g->obj_limit = obj_limit;
+    memcpy(g->obj_class, class256, 256);
+    g->obj_shift = (uint8_t)(shift & 15u);
+    g->obj_initial[0] = initial2[0];
+    g->obj_initial[1] = initial2[1];
+    g->obj_begin[0] = begin2[0];
+    g->obj_begin[1] = begin2[1];
+    g->obj_next = on;
+    g->obj_lex = ol;
+    g->obj_blocks = ob;
+    g->obj_lex_blocks = olb;
+    g->obj_rows = orw;
+    g->obj_outputs = oout;
+    if (win_head2) {
+        g->obj_win_head[0] = win_head2[0];
+        g->obj_win_head[1] = win_head2[1];
+    }
+    if (word_head2) {
+        g->obj_word_head[0] = word_head2[0];
+        g->obj_word_head[1] = word_head2[1];
+    }
+    g->has_obj_plan = 1u;
+    return 0;
+}
+
+static const uint64_t cookie_bit_lo[128] = {
+    UINT64_C(1)<<0,UINT64_C(1)<<1,UINT64_C(1)<<2,UINT64_C(1)<<3,UINT64_C(1)<<4,UINT64_C(1)<<5,UINT64_C(1)<<6,UINT64_C(1)<<7,
+    UINT64_C(1)<<8,UINT64_C(1)<<9,UINT64_C(1)<<10,UINT64_C(1)<<11,UINT64_C(1)<<12,UINT64_C(1)<<13,UINT64_C(1)<<14,UINT64_C(1)<<15,
+    UINT64_C(1)<<16,UINT64_C(1)<<17,UINT64_C(1)<<18,UINT64_C(1)<<19,UINT64_C(1)<<20,UINT64_C(1)<<21,UINT64_C(1)<<22,UINT64_C(1)<<23,
+    UINT64_C(1)<<24,UINT64_C(1)<<25,UINT64_C(1)<<26,UINT64_C(1)<<27,UINT64_C(1)<<28,UINT64_C(1)<<29,UINT64_C(1)<<30,UINT64_C(1)<<31,
+    UINT64_C(1)<<32,UINT64_C(1)<<33,UINT64_C(1)<<34,UINT64_C(1)<<35,UINT64_C(1)<<36,UINT64_C(1)<<37,UINT64_C(1)<<38,UINT64_C(1)<<39,
+    UINT64_C(1)<<40,UINT64_C(1)<<41,UINT64_C(1)<<42,UINT64_C(1)<<43,UINT64_C(1)<<44,UINT64_C(1)<<45,UINT64_C(1)<<46,UINT64_C(1)<<47,
+    UINT64_C(1)<<48,UINT64_C(1)<<49,UINT64_C(1)<<50,UINT64_C(1)<<51,UINT64_C(1)<<52,UINT64_C(1)<<53,UINT64_C(1)<<54,UINT64_C(1)<<55,
+    UINT64_C(1)<<56,UINT64_C(1)<<57,UINT64_C(1)<<58,UINT64_C(1)<<59,UINT64_C(1)<<60,UINT64_C(1)<<61,UINT64_C(1)<<62,UINT64_C(1)<<63,
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+};
+
+static const uint64_t cookie_bit_hi[128] = {
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+    UINT64_C(1)<<0,UINT64_C(1)<<1,UINT64_C(1)<<2,UINT64_C(1)<<3,UINT64_C(1)<<4,UINT64_C(1)<<5,UINT64_C(1)<<6,UINT64_C(1)<<7,
+    UINT64_C(1)<<8,UINT64_C(1)<<9,UINT64_C(1)<<10,UINT64_C(1)<<11,UINT64_C(1)<<12,UINT64_C(1)<<13,UINT64_C(1)<<14,UINT64_C(1)<<15,
+    UINT64_C(1)<<16,UINT64_C(1)<<17,UINT64_C(1)<<18,UINT64_C(1)<<19,UINT64_C(1)<<20,UINT64_C(1)<<21,UINT64_C(1)<<22,UINT64_C(1)<<23,
+    UINT64_C(1)<<24,UINT64_C(1)<<25,UINT64_C(1)<<26,UINT64_C(1)<<27,UINT64_C(1)<<28,UINT64_C(1)<<29,UINT64_C(1)<<30,UINT64_C(1)<<31,
+    UINT64_C(1)<<32,UINT64_C(1)<<33,UINT64_C(1)<<34,UINT64_C(1)<<35,UINT64_C(1)<<36,UINT64_C(1)<<37,UINT64_C(1)<<38,UINT64_C(1)<<39,
+    UINT64_C(1)<<40,UINT64_C(1)<<41,UINT64_C(1)<<42,UINT64_C(1)<<43,UINT64_C(1)<<44,UINT64_C(1)<<45,UINT64_C(1)<<46,UINT64_C(1)<<47,
+    UINT64_C(1)<<48,UINT64_C(1)<<49,UINT64_C(1)<<50,UINT64_C(1)<<51,UINT64_C(1)<<52,UINT64_C(1)<<53,UINT64_C(1)<<54,UINT64_C(1)<<55,
+    UINT64_C(1)<<56,UINT64_C(1)<<57,UINT64_C(1)<<58,UINT64_C(1)<<59,UINT64_C(1)<<60,UINT64_C(1)<<61,UINT64_C(1)<<62,UINT64_C(1)<<63
+};
+
+static inline void cookie_mask8(const uint8_t *p, uint64_t *out_lo, uint64_t *out_hi) {
+    uint8_t c0 = p[0], c1 = p[1], c2 = p[2], c3 = p[3];
+    uint8_t c4 = p[4], c5 = p[5], c6 = p[6], c7 = p[7];
+    *out_lo = (cookie_bit_lo[c0] | cookie_bit_lo[c1]) | (cookie_bit_lo[c2] | cookie_bit_lo[c3]) |
+              (cookie_bit_lo[c4] | cookie_bit_lo[c5]) | (cookie_bit_lo[c6] | cookie_bit_lo[c7]);
+    *out_hi = (cookie_bit_hi[c0] | cookie_bit_hi[c1]) | (cookie_bit_hi[c2] | cookie_bit_hi[c3]) |
+              (cookie_bit_hi[c4] | cookie_bit_hi[c5]) | (cookie_bit_hi[c6] | cookie_bit_hi[c7]);
 }
 
 static inline int cookie_is_space(uint8_t c) {
@@ -473,9 +578,9 @@ static int32_t cookie_project_value_from(
             if (RAGEL_COOKIE_UNLIKELY(marks.next < end + 16)) {
                 cookie_win_advance_span(g, &marks, b, end, 16);
             }
-            uint64_t a0 = 0, z0 = 0, a1 = 0, z1 = 0;
-            for (int k = 0; k < 8; k++) cookie_or_ascii(p[k], &a0, &z0);
-            for (int k = 8; k < 16; k++) cookie_or_ascii(p[k], &a1, &z1);
+            uint64_t a0, z0, a1, z1;
+            cookie_mask8(p, &a0, &z0);
+            cookie_mask8(p + 8, &a1, &z1);
             uint64_t aa = a0 | a1, zz = z0 | z1;
             if (g->has_contains) {
                 cookie_word_span(g, &w_active, &w_seen, p, 16, aa, zz);
@@ -544,8 +649,8 @@ static int32_t cookie_project_value_from(
             if (RAGEL_COOKIE_UNLIKELY(marks.next < end + 8)) {
                 cookie_win_advance_span(g, &marks, b, end, 8);
             }
-            uint64_t a = 0, z = 0;
-            for (int k = 0; k < 8; k++) cookie_or_ascii(p[k], &a, &z);
+            uint64_t a, z;
+            cookie_mask8(p, &a, &z);
             if (g->has_contains) {
                 cookie_word_span(g, &w_active, &w_seen, p, 8, a, z);
             }
@@ -719,6 +824,218 @@ static int32_t cookie_dict_value(
     return end;
 }
 
+static inline int cookie_object_head_len(const uint8_t *b, int32_t blen) {
+    if (blen < 6 || b[0] != '%') return 0;
+    if (b[1] == '7') {
+        if ((b[2] | 32u) == 'b' && b[3] == '%' && b[4] == '2' && b[5] == '2') return 6;
+        return 0;
+    }
+    if (b[1] == '2' && blen >= 10 &&
+        b[2] == '5' && b[3] == '7' && (b[4] | 32u) == 'b' &&
+        b[5] == '%' && b[6] == '2' && b[7] == '5' && b[8] == '2' && b[9] == '2') {
+        return 10;
+    }
+    return 0;
+}
+
+static inline uint16_t cookie_obj_advance8(
+    const uint16_t *table, const uint8_t *cls, uint8_t shift, uint16_t state, const uint8_t *p
+) {
+    state = table[((size_t)state << shift) | cls[p[0]]];
+    state = table[((size_t)state << shift) | cls[p[1]]];
+    state = table[((size_t)state << shift) | cls[p[2]]];
+    state = table[((size_t)state << shift) | cls[p[3]]];
+    state = table[((size_t)state << shift) | cls[p[4]]];
+    state = table[((size_t)state << shift) | cls[p[5]]];
+    state = table[((size_t)state << shift) | cls[p[6]]];
+    state = table[((size_t)state << shift) | cls[p[7]]];
+    return state;
+}
+
+static int32_t cookie_object_read(
+    const ragel_c_cookie_grammar *g,
+    const uint8_t *b, int32_t blen,
+    uint8_t wire_active, ragel_c_cookie_ev *ev,
+    int32_t *out_wire_skip, uint8_t *wire_nul
+) {
+    int k = (b[2] >> 5) & 1;
+    uint16_t state = g->obj_initial[k];
+    uint16_t extra = g->obj_begin[k];
+    cookie_win_cur marks;
+    if (g->num_windows == 0) {
+        marks.next = RAGEL_COOKIE_NO_WINDOW;
+        marks.bits = 0;
+        marks.job = 0;
+        marks.state = 0;
+    } else {
+        marks.next = g->obj_win_head[k].next;
+        marks.bits = g->obj_win_head[k].bits;
+        marks.job = g->obj_win_head[k].job;
+        marks.state = g->obj_win_head[k].state;
+    }
+    uint64_t w_active = g->has_contains ? g->obj_word_head[k].active : 0;
+    uint64_t w_seen = g->has_contains ? g->obj_word_head[k].seen : 0;
+    uint64_t lo = (UINT64_C(1) << '%') | (UINT64_C(1) << '7') | (UINT64_C(1) << '2');
+    uint64_t hi = UINT64_C(1) << (b[2] & 63u);
+    int32_t i = 6;
+    uint8_t high = 0;
+    int32_t space = -1;
+    uint16_t prev = 0, aux = 0;
+    uint64_t left = 0, right = 0, flags = 0;
+    int32_t stop = blen;
+    if (g->val_limit > 0 && g->val_limit < stop) stop = g->val_limit;
+    const uint8_t shift = g->obj_shift;
+    const uint8_t *cls = g->obj_class;
+    const uint16_t *onext = g->obj_next;
+    const uint16_t *olex = g->obj_lex;
+    const ragel_c_cookie_block_step *ob = g->obj_blocks;
+    const ragel_c_cookie_block_step *olb = g->obj_lex_blocks;
+
+    while (i < blen) {
+#ifdef RAGEL_COOKIE_NEON
+        if (stop - i >= 16) {
+            const uint8x16_t v_bang  = vdupq_n_u8('!');
+            const uint8x16_t v_tilde = vdupq_n_u8('~');
+            const uint8x16_t v_semi  = vdupq_n_u8(';');
+            while (stop - i >= 16) {
+                const uint8_t *p = b + i;
+                uint8x16_t v = vld1q_u8(p);
+                uint8x16_t bad = vorrq_u8(vorrq_u8(vcltq_u8(v, v_bang), vcgtq_u8(v, v_tilde)), vceqq_u8(v, v_semi));
+                if (RAGEL_COOKIE_UNLIKELY(vmaxvq_u8(bad) != 0)) break;
+                if (RAGEL_COOKIE_UNLIKELY(marks.next < i + 16)) {
+                    cookie_win_advance_span(g, &marks, b, i, 16);
+                }
+                uint64_t a0, z0, a1, z1;
+                cookie_mask8(p, &a0, &z0);
+                cookie_mask8(p + 8, &a1, &z1);
+                uint64_t aa = a0 | a1, zz = z0 | z1;
+                if (g->has_contains) {
+                    cookie_word_span(g, &w_active, &w_seen, p, 16, aa, zz);
+                }
+                const ragel_c_cookie_block_step *st0 = &ob[state];
+                if (((a0 & ~st0->mask0) | (z0 & ~st0->mask1)) == 0) state = st0->next;
+                else state = cookie_obj_advance8(onext, cls, shift, state, p);
+                const ragel_c_cookie_block_step *st1 = &ob[state];
+                if (((a1 & ~st1->mask0) | (z1 & ~st1->mask1)) == 0) state = st1->next;
+                else state = cookie_obj_advance8(onext, cls, shift, state, p + 8);
+
+                const ragel_c_cookie_block_step *lx0 = &olb[extra];
+                if (((a0 & ~lx0->mask0) | (z0 & ~lx0->mask1)) == 0) extra = lx0->next;
+                else extra = cookie_obj_advance8(olex, cls, shift, extra, p);
+                const ragel_c_cookie_block_step *lx1 = &olb[extra];
+                if (((a1 & ~lx1->mask0) | (z1 & ~lx1->mask1)) == 0) extra = lx1->next;
+                else extra = cookie_obj_advance8(olex, cls, shift, extra, p + 8);
+
+                lo |= aa;
+                hi |= zz;
+                i += 16;
+                space = -1;
+            }
+            if (i >= blen) break;
+        }
+#endif
+        if (stop - i >= 8) {
+            const uint8_t *p = b + i;
+            uint64_t word = cookie_load64(p);
+            uint64_t bad = cookie_breaks64(word);
+            if (bad == 0) {
+                uint64_t a, z;
+                cookie_mask8(p, &a, &z);
+                if (RAGEL_COOKIE_UNLIKELY(marks.next < i + 8)) {
+                    cookie_win_advance_span(g, &marks, b, i, 8);
+                }
+                if (g->has_contains) {
+                    cookie_word_span(g, &w_active, &w_seen, p, 8, a, z);
+                }
+                const ragel_c_cookie_block_step *st0 = &ob[state];
+                if (((a & ~st0->mask0) | (z & ~st0->mask1)) == 0) state = st0->next;
+                else state = cookie_obj_advance8(onext, cls, shift, state, p);
+                const ragel_c_cookie_block_step *lx0 = &olb[extra];
+                if (((a & ~lx0->mask0) | (z & ~lx0->mask1)) == 0) extra = lx0->next;
+                else extra = cookie_obj_advance8(olex, cls, shift, extra, p);
+                lo |= a;
+                hi |= z;
+                i += 8;
+                space = -1;
+                continue;
+            }
+            int32_t cnt = (int32_t)(__builtin_ctzll(bad) >> 3);
+            if (cnt > 0) {
+                space = -1;
+                if (RAGEL_COOKIE_UNLIKELY(marks.next < i + cnt)) {
+                    cookie_win_advance_span(g, &marks, b, i, cnt);
+                }
+                for (int32_t j = 0; j < cnt; j++) {
+                    uint8_t c = p[j] & 127u;
+                    if (g->has_contains && (w_seen & g->c_end) == 0) {
+                        cookie_word_step(g, &w_active, &w_seen, c);
+                    }
+                    uint8_t col = cls[c];
+                    state = onext[((size_t)state << shift) | col];
+                    extra = olex[((size_t)extra << shift) | col];
+                    lo |= cookie_bit_lo[c];
+                    hi |= cookie_bit_hi[c];
+                }
+                i += cnt;
+            }
+            if (b[i] == ';') break;
+        }
+        uint8_t c = b[i];
+        if (c == ';' || (wire_active && c == '\n')) break;
+        if (wire_active && cookie_is_space(c)) {
+            if (space < 0) {
+                space = i; prev = state; aux = extra; left = lo; right = hi; flags = marks.bits;
+            }
+            if (g->val_limit > 0 && i >= g->val_limit) {
+                i++;
+                continue;
+            }
+        } else {
+            space = -1;
+            if (wire_active && c == 0) *wire_nul = 1u;
+            if (g->val_limit > 0 && i >= g->val_limit) {
+                return i + 1 + cookie_stop_scan(b + i + 1, blen - i - 1, wire_active, wire_nul);
+            }
+        }
+        if (RAGEL_COOKIE_UNLIKELY(i == marks.next)) {
+            cookie_win_consume(g, &marks, c);
+        }
+        if (g->has_contains && (w_seen & g->c_end) == 0) {
+            cookie_word_step(g, &w_active, &w_seen, c);
+        }
+        uint8_t col = cls[c];
+        state = onext[((size_t)state << shift) | col];
+        extra = olex[((size_t)extra << shift) | col];
+        high |= c;
+        uint8_t c7 = c & 127u;
+        lo |= cookie_bit_lo[c7];
+        hi |= cookie_bit_hi[c7];
+        i++;
+    }
+    if (space >= 0 && (i == blen || b[i] == '\n')) {
+        *out_wire_skip = i - space;
+        i = space; state = prev; extra = aux; lo = left; hi = right; marks.bits = flags;
+    }
+    const ragel_c_cookie_obj_row *row = &g->obj_rows[state];
+    if (row->flag && i >= g->obj_min_single && i <= g->obj_limit) {
+        ev->assign_depth = 1u;
+    }
+    if (high < 128u && (g->val_limit == 0 || i <= g->val_limit) && !cookie_is_space(b[i - 1])) {
+        ev->flags |= RAGEL_COOKIE_EV_VAL_KNOWN | RAGEL_COOKIE_EV_FORMS_KNOWN;
+        uint64_t f = row->form | marks.bits;
+        if (g->has_contains && (w_seen & g->c_end) != 0) f |= g->c_output;
+        ev->val_forms = f;
+        ev->val_mask0 = lo;
+        ev->val_mask1 = hi;
+        const ragel_c_cookie_obj_row *oout = &g->obj_outputs[extra];
+        if (oout->flag) {
+            ev->flags |= RAGEL_COOKIE_EV_EXTRA_KNOWN;
+            ev->extra_forms = oout->form;
+        }
+    }
+    return i;
+}
+
 int32_t ragel_cookie_drain(
     const ragel_c_cookie_grammar *g,
     const uint8_t *raw,
@@ -826,13 +1143,24 @@ int32_t ragel_cookie_drain(
         uint8_t bad_name = ((seen & RAGEL_COOKIE_HEAD_INVALID) != 0 || i == a) ? 1u : 0u;
 
         ragel_c_cookie_ev ev;
-        memset(&ev, 0, sizeof(ev));
         ev.start = a;
         ev.equal = i;
+        ev.end = 0;
+        ev.next_pos = 0;
+        ev.wire_start = 0;
+        ev.wire_end = 0;
         ev.name_shape = shape;
         ev.name_hash = hash;
+        ev.value_id = 0;
         ev.name_classes = (uint16_t)(classes | last->name_end);
+        ev.wire_done = 0;
+        ev.wire_nul = 0;
+        ev.assign_depth = 0;
         ev.name_forms = has_side ? side_out[form] : last->forms;
+        ev.val_mask0 = 0;
+        ev.val_mask1 = 0;
+        ev.val_forms = 0;
+        ev.extra_forms = 0;
         ev.flags = (first ? RAGEL_COOKIE_EV_FIRST : 0u) |
                    (name_match ? RAGEL_COOKIE_EV_NAME_MATCH : 0u) |
                    (bad_name ? RAGEL_COOKIE_EV_BAD_NAME : 0u) |
@@ -852,8 +1180,13 @@ int32_t ragel_cookie_drain(
                 }
             }
             if (vend == -1 && g->has_objects && blen > 0 && b[0] == '%') {
-                *cur = save_cur;
-                return emitted;
+                int oh = cookie_object_head_len(b, blen);
+                if (oh == 6 && g->has_obj_plan) {
+                    vend = cookie_object_read(g, b, blen, cur->wire_active, &ev, &wire_skip, &wire_nul);
+                } else if (oh != 0) {
+                    *cur = save_cur;
+                    return emitted;
+                }
             }
             if (vend == -1) {
                 if (g->has_forms) {
@@ -866,7 +1199,7 @@ int32_t ragel_cookie_drain(
                 }
             }
         } else {
-            if (g->has_objects && blen > 0 && b[0] == '%') {
+            if (g->has_objects && blen > 0 && b[0] == '%' && cookie_object_head_len(b, blen) != 0) {
                 *cur = save_cur;
                 return emitted;
             }

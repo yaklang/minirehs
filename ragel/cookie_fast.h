@@ -27,6 +27,7 @@ extern "C" {
 #define RAGEL_COOKIE_EV_FORMS_KNOWN ((uint16_t)(1u << 6))
 #define RAGEL_COOKIE_EV_VAL_INDEXED ((uint16_t)(1u << 7))
 #define RAGEL_COOKIE_EV_NAME_KNOWN  ((uint16_t)(1u << 8))
+#define RAGEL_COOKIE_EV_EXTRA_KNOWN ((uint16_t)(1u << 9))
 
 #define RAGEL_COOKIE_MAX_WINDOWS 64
 
@@ -62,6 +63,24 @@ typedef struct {
     uint16_t *next;   /* states * 256 */
     uint64_t *output; /* states */
 } ragel_c_cookie_window;
+
+typedef struct {
+    uint64_t form;
+    uint8_t  flag;
+    uint8_t  _pad[7];
+} ragel_c_cookie_obj_row;
+
+typedef struct {
+    int32_t  next;
+    uint64_t bits;
+    uint16_t job;
+    uint16_t state;
+} ragel_c_cookie_win_head;
+
+typedef struct {
+    uint64_t active;
+    uint64_t seen;
+} ragel_c_cookie_word_head;
 
 typedef struct {
     /* Compact head DFA */
@@ -116,6 +135,24 @@ typedef struct {
     /* Disjoint field-prefix windows */
     int32_t                  num_windows;
     ragel_c_cookie_window    windows[RAGEL_COOKIE_MAX_WINDOWS];
+
+    /* Encoded object DFA (%7B%22 / %7b%22) */
+    uint8_t                  has_obj_plan;
+    uint8_t                  obj_shift;
+    uint8_t                  _pad2[2];
+    int32_t                  obj_min_single;
+    int32_t                  obj_limit;
+    uint16_t                 obj_initial[2];
+    uint16_t                 obj_begin[2];
+    uint8_t                  obj_class[256];
+    uint16_t                *obj_next;
+    uint16_t                *obj_lex;
+    ragel_c_cookie_block_step *obj_blocks;
+    ragel_c_cookie_block_step *obj_lex_blocks;
+    ragel_c_cookie_obj_row  *obj_rows;
+    ragel_c_cookie_obj_row  *obj_outputs;
+    ragel_c_cookie_win_head  obj_win_head[2];
+    ragel_c_cookie_word_head obj_word_head[2];
 } ragel_c_cookie_grammar;
 
 typedef struct {
@@ -142,10 +179,13 @@ typedef struct {
     uint16_t name_classes;
     uint8_t  wire_done;
     uint8_t  wire_nul;
+    uint8_t  assign_depth;
+    uint8_t  _pad_ev[7];
     uint64_t name_forms;
     uint64_t val_mask0;
     uint64_t val_mask1;
     uint64_t val_forms;
+    uint64_t extra_forms;
 } ragel_c_cookie_ev;
 
 ragel_c_cookie_grammar *ragel_cookie_grammar_new(void);
@@ -224,6 +264,30 @@ int ragel_cookie_grammar_add_window(
     int32_t next_len,
     const uint64_t *output,
     int32_t output_len
+);
+
+int ragel_cookie_grammar_set_object(
+    ragel_c_cookie_grammar *g,
+    int32_t min_single,
+    int32_t obj_limit,
+    const uint8_t *class256,
+    uint8_t shift,
+    const uint16_t *initial2,
+    const uint16_t *begin2,
+    const uint16_t *next,
+    int32_t next_len,
+    const uint16_t *lex,
+    int32_t lex_len,
+    const ragel_c_cookie_block_step *blocks,
+    int32_t blocks_len,
+    const ragel_c_cookie_block_step *lex_blocks,
+    int32_t lex_blocks_len,
+    const ragel_c_cookie_obj_row *rows,
+    int32_t rows_len,
+    const ragel_c_cookie_obj_row *outputs,
+    int32_t outputs_len,
+    const ragel_c_cookie_win_head *win_head2,
+    const ragel_c_cookie_word_head *word_head2
 );
 
 int32_t ragel_cookie_drain(

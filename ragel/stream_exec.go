@@ -407,9 +407,9 @@ func (tr *trackRuntime) resetCore(nc, ns int, initCtx ContextFlag, p *Program) {
 		tr.catHits = [MaxCategories]uint16{}
 		tr.bigram = [MaxCategories][MaxCategories]uint16{}
 	} else {
-		// Include previously entered DFAs even if they retired before EOF.
-		for m := tr.dfaEnteredMask | tr.activeDFAMask; m != 0; m &= m - 1 {
-			tr.dfaStates[bits.TrailingZeros64(m)] = 0
+		// Bulk zero fixed DFA state array (128B SIMD clear) instead of bit-loop.
+		if (tr.dfaEnteredMask | tr.activeDFAMask) != 0 {
+			clear(tr.dfaStates[:])
 		}
 		if fw := tr.dirtyFlagWords; fw != 0 {
 			for fw != 0 {
@@ -528,9 +528,7 @@ func (tr *trackRuntime) resetCore(nc, ns int, initCtx ContextFlag, p *Program) {
 		}
 	}
 
-	for i := range tr.prodStates {
-		tr.prodStates[i] = 0
-	}
+	clear(tr.prodStates)
 	if p != nil && len(p.prodDFAs) > 0 {
 		if len(p.prodDFAs) == 64 {
 			tr.activeProdMask = ^uint64(0)

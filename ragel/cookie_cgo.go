@@ -19,7 +19,7 @@ type cookieNative struct {
 }
 
 type cookieBatchNative struct {
-	evs   [16]C.ragel_c_cookie_ev
+	evs   [64]C.ragel_c_cookie_ev
 	idx   int
 	count int
 }
@@ -183,6 +183,81 @@ func (g *CookieGrammar) rebuildNative() {
 				}
 			}
 		}
+		if ok && g.object != nil && p.objects != nil {
+			d := g.object
+			ob := make([]C.ragel_c_cookie_block_step, len(d.blocks))
+			for i, b := range d.blocks {
+				ob[i] = C.ragel_c_cookie_block_step{
+					mask0: C.uint64_t(b.mask[0]),
+					mask1: C.uint64_t(b.mask[1]),
+					next:  C.uint16_t(b.next),
+				}
+			}
+			olb := make([]C.ragel_c_cookie_block_step, len(d.lexBlocks))
+			for i, b := range d.lexBlocks {
+				olb[i] = C.ragel_c_cookie_block_step{
+					mask0: C.uint64_t(b.mask[0]),
+					mask1: C.uint64_t(b.mask[1]),
+					next:  C.uint16_t(b.next),
+				}
+			}
+			orw := make([]C.ragel_c_cookie_obj_row, len(d.rows))
+			for i, r := range d.rows {
+				orw[i] = C.ragel_c_cookie_obj_row{form: C.uint64_t(r.form), flag: boolToU8(r.flag)}
+			}
+			oout := make([]C.ragel_c_cookie_obj_row, len(d.outputs))
+			for i, r := range d.outputs {
+				oout[i] = C.ragel_c_cookie_obj_row{form: C.uint64_t(r.form), flag: boolToU8(r.flag)}
+			}
+			var wh [2]C.ragel_c_cookie_win_head
+			for i := 0; i < 2; i++ {
+				h := p.windowHead[i]
+				wn := h.next
+				if p.windows == nil || wn < 0 || wn > 0x7fffffff || int(h.job) >= len(p.windows.jobs) {
+					wn = 0x7fffffff
+				}
+				wh[i] = C.ragel_c_cookie_win_head{
+					next:  C.int32_t(wn),
+					bits:  C.uint64_t(h.bits),
+					job:   C.uint16_t(h.job),
+					state: C.uint16_t(h.state),
+				}
+			}
+			var wordh [2]C.ragel_c_cookie_word_head
+			if p.contains != nil {
+				for i := 0; i < 2; i++ {
+					wordh[i] = C.ragel_c_cookie_word_head{
+						active: C.uint64_t(p.contains.head[i].active),
+						seen:   C.uint64_t(p.contains.head[i].seen),
+					}
+				}
+			}
+			if C.ragel_cookie_grammar_set_object(
+				cg,
+				C.int32_t(p.objects.minSingle),
+				C.int32_t(p.objects.limit),
+				(*C.uint8_t)(unsafe.Pointer(&d.class[0])),
+				C.uint8_t(d.shift),
+				(*C.uint16_t)(unsafe.Pointer(&d.initial[0])),
+				(*C.uint16_t)(unsafe.Pointer(&d.begin[0])),
+				(*C.uint16_t)(unsafe.Pointer(&d.next[0])),
+				C.int32_t(len(d.next)),
+				(*C.uint16_t)(unsafe.Pointer(&d.lex[0])),
+				C.int32_t(len(d.lex)),
+				(*C.ragel_c_cookie_block_step)(unsafe.Pointer(&ob[0])),
+				C.int32_t(len(ob)),
+				(*C.ragel_c_cookie_block_step)(unsafe.Pointer(&olb[0])),
+				C.int32_t(len(olb)),
+				(*C.ragel_c_cookie_obj_row)(unsafe.Pointer(&orw[0])),
+				C.int32_t(len(orw)),
+				(*C.ragel_c_cookie_obj_row)(unsafe.Pointer(&oout[0])),
+				C.int32_t(len(oout)),
+				&wh[0],
+				&wordh[0],
+			) != 0 {
+				ok = false
+			}
+		}
 	}
 	if !ok {
 		C.ragel_cookie_grammar_free(cg)
@@ -268,11 +343,14 @@ func (c *CookieBatch) nextNative(out *CookieEvent, names *CookieNames) (ok bool,
 		NameKnown:    flags&C.RAGEL_COOKIE_EV_NAME_KNOWN != 0,
 		NameClasses:  Class(ev.name_classes),
 		NameForms:    uint64(ev.name_forms),
+		ExtraKnown:   flags&C.RAGEL_COOKIE_EV_EXTRA_KNOWN != 0,
+		ExtraForms:   uint64(ev.extra_forms),
 		CookiePair: CookiePair{
 			Start:            start,
 			Equal:            eq,
 			End:              end,
 			NameShape:        uint32(ev.name_shape),
+			AssignmentDepth:  uint8(ev.assign_depth),
 			First:            flags&C.RAGEL_COOKIE_EV_FIRST != 0,
 			NameMatch:        flags&C.RAGEL_COOKIE_EV_NAME_MATCH != 0,
 			BadName:          flags&C.RAGEL_COOKIE_EV_BAD_NAME != 0,
