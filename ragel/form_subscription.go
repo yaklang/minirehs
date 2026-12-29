@@ -15,6 +15,7 @@ func (c *FormCursor) Project(x FormComponents, origin int, dst *FormProjection, 
 		return errGrammarOffset
 	}
 	d := &dst.components
+	d.joined = nil
 	d.stream.Reset(x.Plan, observe)
 	d.keyRole, d.valueRole = x.Key, x.Value
 	d.base = origin
@@ -33,6 +34,9 @@ func (p *FormProjection) Fields() (key, value *FieldFacts) {
 
 func (l *formComponents) start(pos int) error {
 	l.key, l.value = FieldFacts{}, FieldFacts{}
+	if j := l.joined; j != nil {
+		j.begin(l.base + pos)
+	}
 	l.stream.prior, l.stream.uncertain = 0, 0
 	return l.stream.Begin(l.keyRole, l.base+pos)
 }

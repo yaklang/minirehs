@@ -32,6 +32,7 @@ type FormReader struct {
 }
 
 type formComponents struct {
+	joined             *FormJoin
 	stream             GrammarStream
 	base               int
 	keyRole, valueRole Role
@@ -53,6 +54,7 @@ func (r *FormReader) Reset(p *FormPlan, start int, x FormComponents, observer fu
 	r.origin = start
 	r.edge = assignmentEdgeState{}
 	r.active, r.done, r.status = false, false, 0
+	r.components.joined = nil
 	r.components.stream.Reset(x.Plan, observer)
 	r.components.keyRole, r.components.valueRole = x.Key, x.Value
 	r.index.reset(true)
@@ -286,6 +288,9 @@ func (c *formScan) read(p *FormPlan, raw []byte, final bool, out *FormPair, inde
 			}
 			if lex != nil {
 				lex.stream.acceptByte(ch)
+				if j := lex.joined; j != nil {
+					j.name(ch)
+				}
 			}
 			if a != nil {
 				at := base + i
@@ -368,6 +373,9 @@ func (c *formScan) read(p *FormPlan, raw []byte, final bool, out *FormPair, inde
 			out.Observed = true
 			i++
 			if lex != nil {
+				if j := lex.joined; j != nil {
+					j.separator(out.Name, raw[i-1])
+				}
 				_ = lex.stream.Begin(lex.valueRole, lex.base+base+i)
 			}
 		}
@@ -427,6 +435,9 @@ func (c *formScan) read(p *FormPlan, raw []byte, final bool, out *FormPair, inde
 			}
 			if lex != nil {
 				lex.stream.acceptByte(ch)
+				if j := lex.joined; j != nil && j.chosen {
+					j.stream.acceptByte(j.plan.trans[ch])
+				}
 			}
 			op := valTab[ch]
 			if op&formActionPadding != 0 {
@@ -585,6 +596,9 @@ func (c *formScan) read(p *FormPlan, raw []byte, final bool, out *FormPair, inde
 		}
 		if lex != nil {
 			lex.commit(&lex.value)
+			if j := lex.joined; j != nil {
+				j.finish()
+			}
 		}
 	}
 complete:
