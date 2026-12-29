@@ -19,7 +19,22 @@ func (p *FlowActionPlan) NewClosedActions(pureGo bool) (*ClosedActions, error) {
 	if p == nil || p.prog == nil {
 		return nil, errors.New("ragel: missing action plan")
 	}
-	program := p.prog
+	// Streaming entropy windows are deferred until the last field byte.
+	o := p.options
+	o.EnableWindowEntropy = p.windows != nil
+	return p.prog.NewClosedActions(o, p.max, pureGo)
+}
+
+// NewClosedActions binds options for a complete field without a streaming
+// partition. It supports measurements such as per-byte content frequencies
+// that depend on the final length. Compiled plans referenced by options
+// must be immutable. Array-valued lookup tables are copied on construction.
+func (p *Program) NewClosedActions(opts StreamOptions, maxBytes int, pureGo bool) (*ClosedActions, error) {
+	if p == nil || p.db != nil || len(p.machines) == 0 || maxBytes <= 0 || maxBytes > 1<<31-1 || !opts.validRoles() {
+		return nil, errors.New("ragel: invalid closed action options")
+	}
+	forClosedInput(&opts)
+	program := p
 	if pureGo {
 		program = program.PureGoView()
 	}
@@ -28,10 +43,7 @@ func (p *FlowActionPlan) NewClosedActions(pureGo bool) (*ClosedActions, error) {
 		return nil, err
 	}
 	c := &ClosedActions{}
-	// Streaming entropy windows are deferred. The complete-input kernel
-	// selects its stride from the final length before scanning.
-	c.plan.prog, c.plan.max, c.plan.options = program, p.max, p.options
-	c.plan.options.EnableWindowEntropy = p.windows != nil
+	c.plan.prog, c.plan.max, c.plan.options = program, maxBytes, opts
 	c.reader.owner, c.reader.lane = program, lane
 	return c, nil
 }
@@ -109,7 +121,6 @@ func (c *ClosedActions) deliverLane(i int, lane *Scratch, visit func(int, FlowAc
 	r := flowActionReader{owner: c.reader.owner, plan: &c.plan, lane: lane}
 	defer func() { r.plan = nil }()
 	visit(i, FlowActions{state: &r})
-
 }
 
 // Close releases scanner resources. Closing during delivery is invalid.
@@ -123,4 +134,89 @@ func (c *ClosedActions) Close() error {
 	err := c.reader.lane.Close()
 	*c = ClosedActions{}
 	return err
+}
+
+// DerivedViews contains detached copies of the transformations produced
+// for a closed input. An inactive or empty transformation has zero bytes.
+// Use Statistics on the accompanying actions to check track availability.
+type DerivedViews struct {
+	Normalized, Base64 []byte
+}
+
+// ScanDerived delivers the same actions as Scan and copies the materialized
+// transformations for offline verification. It never requests another pass
+// or builds a missing view. Only the actions expire when visit returns.
+func (c *ClosedActions) ScanDerived(input []byte, visit func(FlowActions, DerivedViews)) error {
+	if visit == nil {
+		return errors.New("ragel: missing derived action delivery")
+	}
+	return c.Scan(input, func(a FlowActions) {
+		lane := a.state.lane
+		visit(a, DerivedViews{
+			Normalized: append([]byte(nil), lane.NormBytes()...),
+			Base64:     append([]byte(nil), lane.B64Bytes()...),
+		})
+	})
+}
+
+// Array options frequently come from a caller's reusable builder.
+func forClosedInput(opts *StreamOptions) {
+	if opts.RoleLUT != nil {
+		x := *opts.RoleLUT
+		opts.RoleLUT = &x
+	}
+	if opts.RoleSkipSubMachines != nil {
+		x := *opts.RoleSkipSubMachines
+		opts.RoleSkipSubMachines = &x
+	}
+	if opts.FastIdentVetoMasks != nil {
+		x := *opts.FastIdentVetoMasks
+		opts.FastIdentVetoMasks = &x
+	}
+	if opts.FastPrefix4Veto != nil {
+		x := *opts.FastPrefix4Veto
+		opts.FastPrefix4Veto = &x
+	}
+	if opts.ZeroSignalRejectFlags != nil {
+		x := *opts.ZeroSignalRejectFlags
+		opts.ZeroSignalRejectFlags = &x
+	}
+	if opts.NarrowingMask != nil {
+		x := *opts.NarrowingMask
+		opts.NarrowingMask = &x
+	}
+}
+
+// FromProgram checks the identity of the immutable machine table before
+// applying numeric action IDs. A PureGoView shares the same declaration.
+func (a FlowActions) FromProgram(p *Program) bool {
+	if a.Status() != 0 || a.state.partitioned || p == nil || len(p.machines) == 0 {
+		return false
+	}
+	owner := a.state.owner
+	return owner != nil && len(owner.machines) == len(p.machines) && &owner.machines[0] == &p.machines[0]
+}
+
+// ContentStats copies the optional detailed measurements of a delivered field.
+func (a FlowActions) ContentStats() (ContentStats, bool) {
+	if a.Status() == 0 && !a.state.partitioned {
+		if c := a.state.lane.ContentStats(); c != nil {
+			return *c, true
+		}
+	}
+	return ContentStats{}, false
+}
+
+// ContentHistogram copies a completed track's full-width byte frequencies.
+// A missing track or an expired delivery leaves dst unchanged.
+func (a FlowActions) ContentHistogram(track TrackKind, dst *[256]uint32) bool {
+	if dst == nil || a.Status() != 0 || a.state.partitioned {
+		return false
+	}
+	h := a.state.lane.ContentHistogram(track)
+	if h == nil {
+		return false
+	}
+	*dst = *h
+	return true
 }
