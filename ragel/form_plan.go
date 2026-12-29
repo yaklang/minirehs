@@ -44,6 +44,7 @@ type FormPlan struct {
 	root                byte
 	literalPlus, padded bool
 	maxDepth, maxPart   uint8
+	native              *formPlanNative
 }
 
 func CompileFormPlan(s FormSpec) (*FormPlan, error) {
@@ -65,6 +66,7 @@ func CompileFormPlan(s FormSpec) (*FormPlan, error) {
 	p.value['?'] |= formKeyQuestion
 	p.value['-'] |= formKeyIndex
 	p.value['['] |= formKeyIndex
+	p.rebuildNative()
 	return p, nil
 }
 
@@ -77,6 +79,7 @@ func CompileQueryPlan(spec FormSpec) (*FormPlan, error) {
 	}
 	p.literalPlus = true
 	p.value['+'] = uint64(spec.ValueFlags['+']) | formActionPlus
+	p.rebuildNative()
 	return p, nil
 }
 
@@ -104,13 +107,27 @@ type FormDetails struct {
 // FormCursor borrows a single collection. A compact cursor never owns a
 // lexer or an expression stack when no component grammar was requested.
 type FormCursor struct {
-	p    *FormPlan
-	data []byte
+	p      *FormPlan
+	data   []byte
+	native formCursorNative
 	formScan
 }
 
 func (p *FormPlan) Read(raw []byte) FormCursor {
 	return FormCursor{p: p, data: raw}
+}
+
+// ReadInto resets caller-owned cursor storage for raw while preserving
+// any attached FormBatchBuf.
+func (p *FormPlan) ReadInto(raw []byte, c *FormCursor) {
+	if c == nil {
+		return
+	}
+	ext := c.native.extBuf
+	*c = FormCursor{p: p, data: raw}
+	if ext != nil {
+		c.UseBatchBuf(ext)
+	}
 }
 
 // Details is valid after a successful Next, until the next successful Next.
@@ -154,6 +171,11 @@ func (c *FormCursor) Copy(dst []byte, start, end int) (changed, ok bool) {
 // delimiter. Only raw delimiters affect framing. An invalid index cannot
 // invalidate the original field or a later projection.
 func (c *FormCursor) Next(out *FormPair, index *FormIndex) bool {
+	if c.native.extBuf != nil {
+		if ok, handled := c.nextNative(out, index); handled {
+			return ok
+		}
+	}
 	return c.read(c.p, c.data[c.pos:], true, out, index, nil, false)
 }
 

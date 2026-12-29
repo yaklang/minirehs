@@ -81,6 +81,7 @@ type JSONContainerPlan struct {
 	spec         JSONContainerSpec
 	components   JSONComponents
 	borrowQuotes bool
+	native       *jsonPlanNative
 }
 
 func CompileJSONContainer(s JSONContainerSpec) (*JSONContainerPlan, error) {
@@ -131,7 +132,9 @@ func CompileJSONContainer(s JSONContainerSpec) (*JSONContainerPlan, error) {
 			return nil, errors.New("ragel: JSON field projections require a grammar and strict framing")
 		}
 	}
-	return &JSONContainerPlan{spec: s, components: fields, borrowQuotes: borrow}, nil
+	p := &JSONContainerPlan{spec: s, components: fields, borrowQuotes: borrow}
+	p.rebuildNative()
+	return p, nil
 }
 
 type JSONEventKind uint8
@@ -589,6 +592,7 @@ type JSONCursor struct {
 	// applies to keys or plans with a component grammar.
 	ProbeContainers, ProbeNext bool
 	probing                    bool
+	native                     jsonCursorNative
 }
 
 func (p *JSONContainerPlan) Read(data []byte, parent uint64) JSONCursor {
@@ -625,6 +629,7 @@ func (p *JSONContainerPlan) initRead(parent uint64, c *JSONCursor) {
 	_ = c.ResetFields(p, 0, scratch, nil)
 	c.root = parent
 	c.ProbeNext, c.ProbeContainers, c.probing = false, false, false
+	c.resetNative()
 }
 
 // Next returns a pending JSONPrefix only when requested. If the consumer
@@ -640,6 +645,11 @@ func (c *JSONCursor) Slice(start, end int) []byte {
 }
 
 func (c *JSONCursor) Next(out *JSONEvent) bool {
+	if !c.ProbeNext {
+		if ok, handled := c.nextNative(out); handled {
+			return ok
+		}
+	}
 	return c.nextEvent(out, 0, false)
 }
 
@@ -647,6 +657,7 @@ func (c *JSONCursor) nextEvent(out *JSONEvent, end int, escaped bool) bool {
 	if c.p == nil || out == nil || c.pos > len(c.data) {
 		return false
 	}
+	c.invalidateNative()
 	probe := jsonProbe{containers: c.ProbeContainers, any: c.ProbeNext, end: end, escaped: escaped, deferCopy: c.phase == jsonBetween}
 	c.ProbeNext, c.probing = false, false
 	ok := c.next(c.data[c.pos:], true, out, &probe)

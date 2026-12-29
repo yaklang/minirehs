@@ -18,14 +18,21 @@ func (b *CookieBatch) ResetCookieHeaders(g *CookieGrammar) {
 // InHeader is true between OpenHeader and CloseCookie, even after the
 // last pair. Pair offsets are relative to the byte after the colon, not
 // to a subsequently trimmed value.
-func (b *CookieBatch) InHeader() bool { return b.cursor.wire.active }
+func (b *CookieBatch) InHeader() bool { return b.cursor.wire.active || b.isInlineHeader() }
 
-func (b *CookieBatch) startLine(raw []byte) bool {
-	g := b.grammar
-	if g == nil || g.fragment != nil && g.compact == nil || g.extra != nil && (g.fields.forms != nil || g.fields.objects != nil) {
+func (b *CookieBatch) canStartLine() bool {
+	if b == nil {
 		return false
 	}
-	b.cursor = CookieCursor{p: g.fields, data: raw, wire: cookieWire{active: true, start: -1}}
+	g := b.grammar
+	return g != nil && !(g.fragment != nil && g.compact == nil) && !(g.extra != nil && (g.fields.forms != nil || g.fields.objects != nil))
+}
+
+func (b *CookieBatch) startLine(raw []byte) bool {
+	if !b.canStartLine() {
+		return false
+	}
+	b.cursor = CookieCursor{p: b.grammar.fields, data: raw, wire: cookieWire{active: true, start: -1}}
 	b.resetNative()
 	return true
 }
@@ -35,6 +42,12 @@ func (b *CookieBatch) startLine(raw []byte) bool {
 // reports true. Drain Next and call CloseCookie with the original input.
 // Physical LF, NUL, the name grammar and the pair boundary share a cursor.
 func (h *HTTPHead) OpenHeader(data, scratch []byte, hash bool, out *HeaderLine, control *HTTPControl, cookies *CookieBatch) (line, rest, lower []byte) {
+	if h.batch != nil {
+		if ln, rst, low, handled := h.batch.openHeaderNative(h, data, scratch, hash, out, control, cookies); handled {
+			return ln, rst, low
+		}
+		h.batch.dirtyControl = true
+	}
 	columns := h.columns
 	if columns != nil {
 		columns.clear()
@@ -59,6 +72,12 @@ var zeroHTTPControl HTTPControl
 func (h *HTTPHead) CloseCookie(data []byte, out *HeaderLine, cookies *CookieBatch) (line, rest []byte) {
 	if cookies == nil || !cookies.InHeader() || out == nil {
 		return nil, nil
+	}
+	if cookies.isInlineHeader() {
+		return cookies.closeInlineCookie(h, data, out)
+	}
+	if h.batch != nil && h.batch.cookieLimit > 0 {
+		h.batch.cookieLimit = 0
 	}
 	cur := &cookies.cursor
 	value := out.Delimiter + 1

@@ -1142,29 +1142,29 @@ int32_t ragel_cookie_drain(
         uint8_t name_match = ((seen & RAGEL_COOKIE_HEAD_CONTAINS) != 0 || last->exact != 0) ? 1u : 0u;
         uint8_t bad_name = ((seen & RAGEL_COOKIE_HEAD_INVALID) != 0 || i == a) ? 1u : 0u;
 
-        ragel_c_cookie_ev ev;
-        ev.start = a;
-        ev.equal = i;
-        ev.end = 0;
-        ev.next_pos = 0;
-        ev.wire_start = 0;
-        ev.wire_end = 0;
-        ev.name_shape = shape;
-        ev.name_hash = hash;
-        ev.value_id = 0;
-        ev.name_classes = (uint16_t)(classes | last->name_end);
-        ev.wire_done = 0;
-        ev.wire_nul = 0;
-        ev.assign_depth = 0;
-        ev.name_forms = has_side ? side_out[form] : last->forms;
-        ev.val_mask0 = 0;
-        ev.val_mask1 = 0;
-        ev.val_forms = 0;
-        ev.extra_forms = 0;
-        ev.flags = (first ? RAGEL_COOKIE_EV_FIRST : 0u) |
-                   (name_match ? RAGEL_COOKIE_EV_NAME_MATCH : 0u) |
-                   (bad_name ? RAGEL_COOKIE_EV_BAD_NAME : 0u) |
-                   (g->head_names ? RAGEL_COOKIE_EV_NAME_KNOWN : 0u);
+        ragel_c_cookie_ev *ev = &out[emitted];
+        ev->start = a;
+        ev->equal = i;
+        ev->end = 0;
+        ev->next_pos = 0;
+        ev->wire_start = 0;
+        ev->wire_end = 0;
+        ev->name_shape = shape;
+        ev->name_hash = hash;
+        ev->value_id = 0;
+        ev->name_classes = (uint16_t)(classes | last->name_end);
+        ev->wire_done = 0;
+        ev->wire_nul = 0;
+        ev->assign_depth = 0;
+        ev->name_forms = has_side ? side_out[form] : last->forms;
+        ev->val_mask0 = 0;
+        ev->val_mask1 = 0;
+        ev->val_forms = 0;
+        ev->extra_forms = 0;
+        ev->flags = (first ? RAGEL_COOKIE_EV_FIRST : 0u) |
+                    (name_match ? RAGEL_COOKIE_EV_NAME_MATCH : 0u) |
+                    (bad_name ? RAGEL_COOKIE_EV_BAD_NAME : 0u) |
+                    (g->head_names ? RAGEL_COOKIE_EV_NAME_KNOWN : 0u);
 
         int32_t vstart = i + 1;
         const uint8_t *b = raw + vstart;
@@ -1174,15 +1174,15 @@ int32_t ragel_cookie_drain(
 
         if (!name_match && i > a) {
             if (g->has_values) {
-                ev.flags |= RAGEL_COOKIE_EV_VAL_INDEXED;
+                ev->flags |= RAGEL_COOKIE_EV_VAL_INDEXED;
                 if (blen > 0 && g->val_dict_next[g->val_dict_width + g->val_dict_class[b[0]]] != 0) {
-                    vend = cookie_dict_value(g, b, blen, cur->wire_active, &ev, &wire_skip, &wire_nul);
+                    vend = cookie_dict_value(g, b, blen, cur->wire_active, ev, &wire_skip, &wire_nul);
                 }
             }
             if (vend == -1 && g->has_objects && blen > 0 && b[0] == '%') {
                 int oh = cookie_object_head_len(b, blen);
                 if (oh == 6 && g->has_obj_plan) {
-                    vend = cookie_object_read(g, b, blen, cur->wire_active, &ev, &wire_skip, &wire_nul);
+                    vend = cookie_object_read(g, b, blen, cur->wire_active, ev, &wire_skip, &wire_nul);
                 } else if (oh != 0) {
                     *cur = save_cur;
                     return emitted;
@@ -1192,7 +1192,7 @@ int32_t ragel_cookie_drain(
                 if (g->has_forms) {
                     vend = cookie_project_value_from(
                         g, b, blen, 0, 1, 0, 0, 0, 0, cookie_win_start(g),
-                        cur->wire_active, &ev, &wire_skip, &wire_nul
+                        cur->wire_active, ev, &wire_skip, &wire_nul
                     );
                 } else {
                     vend = cookie_stop_scan(b, blen, cur->wire_active, &wire_nul);
@@ -1216,21 +1216,21 @@ int32_t ragel_cookie_drain(
         if (vstart < end_i) {
             const uint64_t edges = (UINT64_C(1) << ' ') | (UINT64_C(1) << '\t') |
                                    (UINT64_C(1) << '\n') | (UINT64_C(1) << '\r') | (UINT64_C(1) << '"');
-            if (!(ev.flags & RAGEL_COOKIE_EV_VAL_KNOWN) || (ev.val_mask0 & edges) != 0) {
+            if (!(ev->flags & RAGEL_COOKIE_EV_VAL_KNOWN) || (ev->val_mask0 & edges) != 0) {
                 while (end_i > vstart && cookie_is_space(raw[end_i - 1])) {
-                    ev.flags &= (uint16_t)~(RAGEL_COOKIE_EV_VAL_KNOWN | RAGEL_COOKIE_EV_FORMS_KNOWN);
-                    ev.val_mask0 = 0;
-                    ev.val_mask1 = 0;
-                    ev.val_forms = 0;
+                    ev->flags &= (uint16_t)~(RAGEL_COOKIE_EV_VAL_KNOWN | RAGEL_COOKIE_EV_FORMS_KNOWN);
+                    ev->val_mask0 = 0;
+                    ev->val_mask1 = 0;
+                    ev->val_forms = 0;
                     end_i--;
                 }
                 if (vstart < end_i) {
                     int left = (raw[vstart] == '"');
                     int right = (raw[end_i - 1] == '"');
                     if (left && right && end_i - vstart >= 2) {
-                        ev.flags |= RAGEL_COOKIE_EV_QUOTED;
+                        ev->flags |= RAGEL_COOKIE_EV_QUOTED;
                     } else if (left || right) {
-                        ev.flags |= RAGEL_COOKIE_EV_UNBALANCED;
+                        ev->flags |= RAGEL_COOKIE_EV_UNBALANCED;
                     }
                 }
             }
@@ -1251,13 +1251,13 @@ int32_t ragel_cookie_drain(
             cur->pos = (stop_i < raw_len) ? (stop_i + 1) : stop_i;
         }
 
-        ev.end = end_i;
-        ev.next_pos = cur->pos;
-        ev.wire_start = cur->wire_start;
-        ev.wire_end = cur->wire_end;
-        ev.wire_done = cur->wire_done;
-        ev.wire_nul = cur->wire_nul;
-        out[emitted++] = ev;
+        ev->end = end_i;
+        ev->next_pos = cur->pos;
+        ev->wire_start = cur->wire_start;
+        ev->wire_end = cur->wire_end;
+        ev->wire_done = cur->wire_done;
+        ev->wire_nul = cur->wire_nul;
+        emitted++;
     }
     return emitted;
 }

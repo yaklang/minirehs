@@ -27,6 +27,7 @@ const (
 // remain available when a framing or media reference is ambiguous.
 type HTTPHead struct {
 	columns                                          *HeaderColumns
+	batch                                            *HTTPHeadBatch
 	plan                                             *HTTPPlan
 	maxLength                                        int
 	Start, Next                                      int
@@ -90,6 +91,60 @@ func (h *HTTPHead) commitHeader(data, line, rest []byte, out *HeaderLine, c *HTT
 		h.Status |= Partial
 	}
 	h.observe(c, base, out.Valid && !out.HasNUL)
+}
+
+func (h *HTTPHead) commitFramed(base, lineLen, nextOff int, terminated, valid, hasNUL bool, c *HTTPControl) {
+	h.Next = base + nextOff
+	if lineLen == 0 {
+		h.end(terminated)
+		return
+	}
+	if terminated {
+		h.ending(base + lineLen)
+	} else {
+		h.Status |= Partial
+	}
+	h.observe(c, base, valid && !hasNUL)
+}
+
+// HTTPHeadBatch frames a borrowed HTTP header block (and optionally drains
+// inline Cookie pairs) in caller-owned reusable storage with zero heap
+// allocations on reuse. Attach to an HTTPHead via UseBatch before calling
+// OpenHeader / SplitHeader, and call Release after the header loop ends so
+// pooled scratch does not retain request slices.
+type HTTPHeadBatch struct {
+	data         []byte
+	hash         bool
+	cookieLimit  int
+	dirtyControl bool
+	native       httpHeadBatchNative
+}
+
+// UseBatch attaches a reusable batch framer to h for the header block
+// beginning at data. cookieLimit < 0 enables unlimited inline Cookie
+// draining up to the internal batch capacity; 0 disables inline Cookie
+// draining; > 0 caps total inline cookies across the block and disables
+// inline draining after any Cookie fallback.
+func (h *HTTPHead) UseBatch(b *HTTPHeadBatch, data []byte, cookieLimit int) {
+	if b == nil {
+		h.batch = nil
+		return
+	}
+	b.data = data
+	b.cookieLimit = cookieLimit
+	b.dirtyControl = true
+	b.resetNative()
+	h.batch = b
+}
+
+// Release detaches borrowed input slices while keeping reusable native
+// scratch buffers allocated for future messages.
+func (b *HTTPHeadBatch) Release() {
+	if b == nil {
+		return
+	}
+	b.data = nil
+	b.resetNative()
 }
 
 func (h *HTTPHead) observe(c *HTTPControl, base int, valid bool) {

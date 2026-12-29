@@ -19,9 +19,18 @@ type cookieNative struct {
 }
 
 type cookieBatchNative struct {
-	evs   [64]C.ragel_c_cookie_ev
-	idx   int
-	count int
+	evs            [32]C.ragel_c_cookie_ev
+	inline         []C.ragel_c_cookie_ev
+	inlineRaw      []byte
+	idx            int
+	count          int
+	inlineLineEnd  int
+	inlineNextOff  int
+	inlineValStart int
+	inlineValEnd   int
+	inlineTerm     bool
+	inlineNUL      bool
+	inlineActive   bool
 }
 
 func (g *CookieGrammar) rebuildNative() {
@@ -277,9 +286,21 @@ func (g *CookieGrammar) rebuildNative() {
 func (c *CookieBatch) resetNative() {
 	c.native.idx = 0
 	c.native.count = 0
+	c.native.inline = nil
+	c.native.inlineRaw = nil
+	c.native.inlineActive = false
 }
 
 func (c *CookieBatch) nextNative(out *CookieEvent, names *CookieNames) (ok bool, handled bool) {
+	if c.native.inlineActive {
+		if c.native.idx >= c.native.count {
+			return false, true
+		}
+		ev := &c.native.inline[c.native.idx]
+		c.native.idx++
+		fillCookieEventFromC(ev, c.native.inlineRaw, names, out)
+		return true, true
+	}
 	g := c.grammar
 	if g == nil || g.native == nil || g.native.cg == nil {
 		return false, false
@@ -288,6 +309,12 @@ func (c *CookieBatch) nextNative(out *CookieEvent, names *CookieNames) (ok bool,
 	if c.native.idx >= c.native.count {
 		raw := cur.data
 		if len(raw) == 0 || cur.pos >= len(raw) || cur.wire.done {
+			return false, false
+		}
+		// Standalone CGO framing has per-call boundary overhead; Pure Go is ~40%
+		// faster for ordinary Cookie headers (< 4 KB). Keep C99 for giant headers
+		// and inline HTTPHeadBatch framing.
+		if len(raw)-cur.pos < 4096 {
 			return false, false
 		}
 		ccur := C.ragel_c_cookie_cursor{
@@ -331,11 +358,23 @@ func (c *CookieBatch) nextNative(out *CookieEvent, names *CookieNames) (ok bool,
 	cur.wire.done = ev.wire_done != 0
 	cur.wire.nul = ev.wire_nul != 0
 
+	fillCookieEventFromC(ev, cur.data, names, out)
+	return true, true
+}
+
+func fillCookieEventFromC(ev *C.ragel_c_cookie_ev, raw []byte, names *CookieNames, out *CookieEvent) {
 	flags := uint16(ev.flags)
 	start, eq, end := int(ev.start), int(ev.equal), int(ev.end)
 	var dup, dupUnk bool
 	if eq > start && names != nil {
-		dup, dupUnk = names.observe(cur.data[start:eq], uint32(ev.name_hash))
+		dup, dupUnk = names.observe(raw[start:eq], uint32(ev.name_hash))
+	}
+	var status GrammarStatus
+	if dupUnk {
+		status |= Overflow
+	}
+	if flags&(C.RAGEL_COOKIE_EV_BAD_NAME|C.RAGEL_COOKIE_EV_UNBALANCED) != 0 {
+		status |= Invalid | Recovered
 	}
 	*out = CookieEvent{
 		ValueID:      uint16(ev.value_id),
@@ -345,6 +384,7 @@ func (c *CookieBatch) nextNative(out *CookieEvent, names *CookieNames) (ok bool,
 		NameForms:    uint64(ev.name_forms),
 		ExtraKnown:   flags&C.RAGEL_COOKIE_EV_EXTRA_KNOWN != 0,
 		ExtraForms:   uint64(ev.extra_forms),
+		Status:       status,
 		CookiePair: CookiePair{
 			Start:            start,
 			Equal:            eq,
@@ -366,6 +406,4 @@ func (c *CookieBatch) nextNative(out *CookieEvent, names *CookieNames) (ok bool,
 			},
 		},
 	}
-	out.setStatus()
-	return true, true
 }

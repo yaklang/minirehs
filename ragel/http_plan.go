@@ -47,6 +47,7 @@ type HTTPPlan struct {
 	role       Role
 	chunks     *ChunkPlan
 	window     int
+	native     *httpPlanNative
 }
 
 type HTTPFieldKind uint8
@@ -137,6 +138,7 @@ func CompileHTTPPlan(s HTTPSpec) (*HTTPPlan, error) {
 		p.body = body
 		p.plainBody = p.evaluateBody(MediaReference{})
 	}
+	p.rebuildNative()
 	return p, nil
 }
 
@@ -718,6 +720,8 @@ func (p *HTTPPlan) WithValues(values *HeaderValues) (*HTTPPlan, error) {
 	}
 	q := *p
 	q.values = values
+	q.native = nil
+	q.rebuildNative()
 	return &q, nil
 }
 
