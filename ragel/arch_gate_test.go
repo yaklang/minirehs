@@ -20,20 +20,27 @@ func TestGeneralityGate(t *testing.T) {
 }
 
 // TestArchGate permanently enforces Minirehs architectural purity via Go AST
-// and C99 source inspection:
-//   - DomainPurity: zero WAF/security domain identifiers or hardcoded security/anti-FP literals.
-//   - ZeroStdRegexp: zero non-test `import "regexp"` in package ragel.
+// and C99 source inspection across the ENTIRE repository (ragel/, morpheme/,
+// and all other non-test Go subpackages):
+//   - DomainPurity: zero WAF/security domain identifiers, hardcoded security/anti-FP
+//     literals, hex-encoded BE/LE ASCII magic, or product/domain comments.
+//   - ZeroStdRegexp: zero non-test `import "regexp"` in ragel/, morpheme/, and all
+//     subpackages (only the 4 root package-minirehs verifier/stdlib-backend files allowed).
+//   - ZeroExternalPrescanner: bans resurrected external pre-scanner symbols in Go + C99.
 //   - SinglePassNoMultiContains: zero runtime ToLower/ToUpper/Split heap allocations,
 //     zero chained multi-pass Contains/indexFold calls, and ratchet ceilings on
 //     per-file Contains/indexFold/Count scans.
 //   - ZeroRawLeak: exported RegionOutput/ActionFacts methods never return []byte, *Scratch, or *RegionScanner.
+//   - SurfaceBudgetGate: hard ceilings on RegionOutput exported methods, EvalOn rescan
+//     methods (*On taking RegionOutput), and zero go.mod replace directives.
 //   - ZeroBridgeRemnants: zero `internal/regionbridge` or `.BorrowView(` across the entire repo.
-//   - SelfCheck: verifies scan coverage floor and forbids t.Skip in this gate.
+//   - SelfCheck: verifies scan coverage floors, forbids t.Skip, and unit-tests G2/G3 detectors.
 func TestArchGate(t *testing.T) {
 	dir, err := os.Getwd()
 	if err != nil {
 		t.Fatal(err)
 	}
+	repoRoot := filepath.Dir(dir)
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -41,11 +48,17 @@ func TestArchGate(t *testing.T) {
 
 	fset := token.NewFileSet()
 	type parsedGoFile struct {
-		name string
+		name string // basename inside ragel/ (or slash-rel for repoGoFiles)
+		rel  string // slash-normalized path relative to repoRoot
+		path string // absolute path
 		file *ast.File
 	}
 	var goFiles []parsedGoFile
+	var repoGoFiles []parsedGoFile
 	var cFiles []string
+	var repoCFiles []string
+	morphemeGoCount := 0
+
 	for _, ent := range entries {
 		if ent.IsDir() {
 			continue
@@ -58,14 +71,47 @@ func TestArchGate(t *testing.T) {
 			cFiles = append(cFiles, name)
 			continue
 		}
-		if !strings.HasSuffix(name, ".go") {
-			continue
+	}
+
+	err = filepath.WalkDir(repoRoot, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
 		}
-		f, err := parser.ParseFile(fset, filepath.Join(dir, name), nil, parser.ParseComments)
+		if d.IsDir() {
+			if d.Name() == ".git" || d.Name() == "vendor" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		name := d.Name()
+		rel, err := filepath.Rel(repoRoot, path)
 		if err != nil {
-			t.Fatalf("parse %s: %v", name, err)
+			return err
 		}
-		goFiles = append(goFiles, parsedGoFile{name: name, file: f})
+		rel = filepath.ToSlash(rel)
+		if strings.HasSuffix(name, ".c") || strings.HasSuffix(name, ".h") {
+			repoCFiles = append(repoCFiles, rel)
+			return nil
+		}
+		if !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			return nil
+		}
+		f, err := parser.ParseFile(fset, path, nil, parser.ParseComments)
+		if err != nil {
+			t.Fatalf("parse %s: %v", rel, err)
+		}
+		pf := parsedGoFile{name: name, rel: rel, path: path, file: f}
+		repoGoFiles = append(repoGoFiles, pf)
+		if filepath.Dir(path) == dir {
+			goFiles = append(goFiles, pf)
+		}
+		if strings.HasPrefix(rel, "morpheme/") {
+			morphemeGoCount++
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
 
 	t.Run("DomainPurity", func(t *testing.T) {
@@ -77,7 +123,7 @@ func TestArchGate(t *testing.T) {
 			"openredirect", "fileupload", "smuggling", "authtamper",
 			"deserialization", "webshell", "clickjack", "hijack",
 			"malicious", "benign", "attack", "danger", "threat",
-			"secvec", "snort", "yara", "suricata", "mybatis",
+			"secvec", "pvec2x", "snort", "yara", "suricata", "mybatis",
 			"sqlmock", "boomerang", "jsfuck", "mako", "serverscript",
 			"transparentoverlay", "obfuscatedscript", "multiparttraversal",
 			"tutorialexcerpt", "inertcookielink", "plainproseorsearch",
@@ -93,6 +139,23 @@ func TestArchGate(t *testing.T) {
 			"alert(", "document.cookie", "union select",
 			"invokertransformer", "objectdataprovider",
 			"homoglyph", "ro0ab", "/wep", "/wey", "!ruby/", "gopher",
+			"secvec", "pvec2x",
+		}
+		forbiddenCommentWords := map[string]bool{
+			"sqli": true, "xss": true, "ssrf": true, "cmdi": true,
+			"ssti": true, "xxe": true, "csrf": true, "waf": true,
+			"secvec": true, "pvec2x": true, "snort": true, "yara": true,
+			"suricata": true, "ysoserial": true, "webshell": true,
+			"clickjack": true, "smuggling": true, "onload": true,
+			"onerror": true, "backdoor": true, "exploit": true,
+			"malware": true, "shellcode": true,
+		}
+		forbiddenCommentSubstrs := []string{
+			"secvec", "pvec2x", "onload=", "onerror=", "alert(",
+			"waf smuggling", "ysoserial", "document.cookie",
+		}
+		morphemeExtraCommentSubstrs := []string{
+			"javascript:", "<script", "</script", "union select",
 		}
 		cForbidden := []string{
 			"secvec", "snort", "yara", "mybatis", "sqlmock", "boomerang",
@@ -113,35 +176,61 @@ func TestArchGate(t *testing.T) {
 			}
 		}
 
-		for _, pf := range goFiles {
-			if pf.name == "morpheme.go" {
-				raw, err := os.ReadFile(filepath.Join(dir, pf.name))
+		for _, pf := range repoGoFiles {
+			if pf.rel == "ragel/morpheme.go" {
+				raw, err := os.ReadFile(pf.path)
 				if err != nil {
 					t.Fatal(err)
 				}
-				checkPackedKeywordTableSmuggling(t, pf.name, string(raw))
+				checkPackedKeywordTableSmuggling(t, pf.rel, string(raw))
 			}
-			isFactOrView := isArchFactOrViewFile(pf.name)
+			isFactOrView := strings.HasPrefix(pf.rel, "ragel/") && isArchFactOrViewFile(pf.name)
+			isMorpheme := strings.HasPrefix(pf.rel, "morpheme/")
+			for _, cg := range pf.file.Comments {
+				for _, c := range cg.List {
+					low := strings.ToLower(c.Text)
+					line := fset.Position(c.Pos()).Line
+					for _, bad := range forbiddenCommentSubstrs {
+						if strings.Contains(low, bad) {
+							t.Errorf("%s:%d: forbidden product/security domain term %q in Go comment", pf.rel, line, bad)
+						}
+					}
+					if isMorpheme {
+						for _, bad := range morphemeExtraCommentSubstrs {
+							if strings.Contains(low, bad) {
+								t.Errorf("%s:%d: forbidden security example %q in morpheme comment", pf.rel, line, bad)
+							}
+						}
+					}
+					for _, tok := range strings.FieldsFunc(low, func(r rune) bool {
+						return !((r >= 'a' && r <= 'z') || (r >= '0' && r <= '9'))
+					}) {
+						if forbiddenCommentWords[tok] {
+							t.Errorf("%s:%d: forbidden product/security domain word %q in Go comment", pf.rel, line, tok)
+						}
+					}
+				}
+			}
 			ast.Inspect(pf.file, func(n ast.Node) bool {
 				switch x := n.(type) {
 				case *ast.TypeSpec:
-					checkForbiddenIdent(t, fset, pf.name, x.Name, forbiddenWordAcronyms, forbiddenIdentSubstrs)
+					checkForbiddenIdent(t, fset, pf.rel, x.Name, forbiddenWordAcronyms, forbiddenIdentSubstrs)
 					if st, ok := x.Type.(*ast.StructType); ok && st.Fields != nil {
 						for _, fld := range st.Fields.List {
 							for _, fn := range fld.Names {
-								checkForbiddenIdent(t, fset, pf.name, fn, forbiddenWordAcronyms, forbiddenIdentSubstrs)
+								checkForbiddenIdent(t, fset, pf.rel, fn, forbiddenWordAcronyms, forbiddenIdentSubstrs)
 							}
 						}
 					}
 				case *ast.ValueSpec:
 					for _, vn := range x.Names {
-						checkForbiddenIdent(t, fset, pf.name, vn, forbiddenWordAcronyms, forbiddenIdentSubstrs)
+						checkForbiddenIdent(t, fset, pf.rel, vn, forbiddenWordAcronyms, forbiddenIdentSubstrs)
 					}
 				case *ast.FuncDecl:
-					checkForbiddenIdent(t, fset, pf.name, x.Name, forbiddenWordAcronyms, forbiddenIdentSubstrs)
+					checkForbiddenIdent(t, fset, pf.rel, x.Name, forbiddenWordAcronyms, forbiddenIdentSubstrs)
 				case *ast.BasicLit:
 					if x.Kind == token.INT && (strings.HasPrefix(x.Value, "0x") || strings.HasPrefix(x.Value, "0X")) {
-						checkHexASCIISmuggling(t, pf.name, fset.Position(x.Pos()).Line, x.Value[2:])
+						checkHexASCIISmuggling(t, pf.rel, fset.Position(x.Pos()).Line, x.Value[2:])
 						break
 					}
 					if x.Kind != token.STRING {
@@ -154,12 +243,12 @@ func TestArchGate(t *testing.T) {
 					lv := strings.ToLower(val)
 					if isFactOrView && lv == "__" {
 						t.Errorf("%s:%d: hardcoded dunder literal %q; inject via caller LiteralMask",
-							pf.name, fset.Position(x.Pos()).Line, val)
+							pf.rel, fset.Position(x.Pos()).Line, val)
 					}
 					for _, bad := range forbiddenStringLits {
 						if strings.Contains(lv, bad) {
 							t.Errorf("%s:%d: hardcoded domain/security literal %q (matches %q); inject via caller Spec",
-								pf.name, fset.Position(x.Pos()).Line, val, bad)
+								pf.rel, fset.Position(x.Pos()).Line, val, bad)
 						}
 					}
 				}
@@ -169,12 +258,78 @@ func TestArchGate(t *testing.T) {
 	})
 
 	t.Run("ZeroStdRegexp", func(t *testing.T) {
-		for _, pf := range goFiles {
+		// Only the 4 root package-minirehs stdlib-fallback/verifier files may import "regexp".
+		// ragel/, morpheme/, and EVERY other non-test subpackage must have strictly 0 imports.
+		allowedRootRegexp := map[string]bool{
+			"database.go":     true,
+			"feature_gate.go": true,
+			"regexputil.go":   true,
+			"verifier.go":     true,
+		}
+		for _, pf := range repoGoFiles {
 			for _, imp := range pf.file.Imports {
 				if p, err := strconv.Unquote(imp.Path.Value); err == nil && p == "regexp" {
-					t.Errorf("%s:%d: forbidden import \"regexp\" in package ragel",
-						pf.name, fset.Position(imp.Pos()).Line)
+					if !allowedRootRegexp[pf.rel] {
+						t.Errorf("%s:%d: forbidden import \"regexp\" outside root minirehs stdlib verifier",
+							pf.rel, fset.Position(imp.Pos()).Line)
+					}
 				}
+			}
+		}
+	})
+
+	t.Run("ZeroExternalPrescanner", func(t *testing.T) {
+		bannedPrescannerSubstrs := []string{
+			"safe_cert", "safecert",
+			"fast_certify", "fastcertify",
+			"tryfastsafetoken", "try_fast_safe_token",
+			"fastsafetoken", "fast_safe_token",
+			"prescansafe", "prescan_safe",
+		}
+		checkPrescanIdent := func(file string, line int, name string) {
+			low := strings.ToLower(name)
+			for _, bad := range bannedPrescannerSubstrs {
+				if strings.Contains(low, bad) {
+					t.Errorf("%s:%d: forbidden external pre-scanner symbol %q (matches %q); rejected architecture must never be resurrected",
+						file, line, name, bad)
+					return
+				}
+			}
+		}
+		for _, pf := range repoGoFiles {
+			ast.Inspect(pf.file, func(n ast.Node) bool {
+				switch x := n.(type) {
+				case *ast.Ident:
+					checkPrescanIdent(pf.rel, fset.Position(x.Pos()).Line, x.Name)
+				case *ast.SelectorExpr:
+					checkPrescanIdent(pf.rel, fset.Position(x.Pos()).Line, x.Sel.Name)
+				}
+				return true
+			})
+		}
+		for _, rel := range repoCFiles {
+			raw, err := os.ReadFile(filepath.Join(repoRoot, filepath.FromSlash(rel)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			src := string(raw)
+			line := 1
+			for i := 0; i < len(src); {
+				c := src[i]
+				if c == '\n' {
+					line++
+					i++
+					continue
+				}
+				if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' {
+					start := i
+					for i < len(src) && ((src[i] >= 'a' && src[i] <= 'z') || (src[i] >= 'A' && src[i] <= 'Z') || (src[i] >= '0' && src[i] <= '9') || src[i] == '_') {
+						i++
+					}
+					checkPrescanIdent(rel, line, src[start:i])
+					continue
+				}
+				i++
 			}
 		}
 	})
@@ -318,20 +473,53 @@ func TestArchGate(t *testing.T) {
 	})
 
 	t.Run("SurfaceBudgetGate", func(t *testing.T) {
-		const maxRegionOutputExportedMethods = 44
+		const (
+			maxRegionOutputExportedMethods = 44
+			// Monotonic ratchets blocking EvalOn/rescan surface transfer bloat:
+			//   - maxEvalOnRescanCount caps ALL exported *On methods on non-RegionOutput
+			//     receivers that accept a RegionOutput parameter (covers *Plan.*On, *Spec.*On,
+			//     *Query.*On, *Classifier.*On).
+			//   - maxPlanOnRescanCount caps exported *Plan.*On(RegionOutput, ...) methods specifically.
+			maxEvalOnRescanCount = 22
+			maxPlanOnRescanCount = 13
+		)
 		roMethods := 0
+		evalOnRescans := 0
+		planOnRescans := 0
 		for _, pf := range goFiles {
 			for _, decl := range pf.file.Decls {
 				fn, ok := decl.(*ast.FuncDecl)
-				if ok && fn.Recv != nil && fn.Name.IsExported() && recvTypeName(fn.Recv) == "RegionOutput" {
+				if !ok || fn.Recv == nil || !fn.Name.IsExported() {
+					continue
+				}
+				rn := recvTypeName(fn.Recv)
+				if rn == "RegionOutput" {
 					roMethods++
+					continue
+				}
+				if hasRegionOutputParam(fn) && strings.HasSuffix(fn.Name.Name, "On") {
+					evalOnRescans++
+					if strings.HasSuffix(rn, "Plan") {
+						planOnRescans++
+					}
 				}
 			}
 		}
 		if roMethods > maxRegionOutputExportedMethods {
 			t.Errorf("RegionOutput exported methods = %d exceeds hard ceiling %d", roMethods, maxRegionOutputExportedMethods)
+		} else if roMethods < maxRegionOutputExportedMethods {
+			t.Logf("ratchet tightening opportunity: maxRegionOutputExportedMethods %d -> %d", maxRegionOutputExportedMethods, roMethods)
 		}
-		repoRoot := filepath.Dir(dir)
+		if evalOnRescans > maxEvalOnRescanCount {
+			t.Errorf("exported *On(RegionOutput) rescan methods = %d exceeds hard ceiling %d", evalOnRescans, maxEvalOnRescanCount)
+		} else if evalOnRescans < maxEvalOnRescanCount {
+			t.Logf("ratchet tightening opportunity: maxEvalOnRescanCount %d -> %d", maxEvalOnRescanCount, evalOnRescans)
+		}
+		if planOnRescans > maxPlanOnRescanCount {
+			t.Errorf("exported *Plan.*On(RegionOutput) rescan methods = %d exceeds hard ceiling %d", planOnRescans, maxPlanOnRescanCount)
+		} else if planOnRescans < maxPlanOnRescanCount {
+			t.Logf("ratchet tightening opportunity: maxPlanOnRescanCount %d -> %d", maxPlanOnRescanCount, planOnRescans)
+		}
 		goMod, err := os.ReadFile(filepath.Join(repoRoot, "go.mod"))
 		if err != nil {
 			t.Fatal(err)
@@ -386,6 +574,12 @@ func TestArchGate(t *testing.T) {
 		if len(goFiles) < 50 {
 			t.Fatalf("expected >= 50 non-test Go files in ragel/, scanned only %d", len(goFiles))
 		}
+		if morphemeGoCount < 40 {
+			t.Fatalf("expected >= 40 non-test Go files in morpheme/, scanned only %d", morphemeGoCount)
+		}
+		if len(repoGoFiles) < 120 {
+			t.Fatalf("expected >= 120 non-test Go files across Minirehs repo, scanned only %d", len(repoGoFiles))
+		}
 		selfSrc, err := os.ReadFile(filepath.Join(dir, "arch_gate_test.go"))
 		if err != nil {
 			t.Fatal(err)
@@ -403,6 +597,46 @@ func TestArchGate(t *testing.T) {
 			}
 			return true
 		})
+
+		// Self-verify G3 bidirectional BE + LE hex-ASCII anti-smuggling detector.
+		for _, tc := range []struct {
+			hex  string
+			want bool
+		}{
+			{"6a6e6469", true},     // "jndi" BE
+			{"69646e6a", true},     // "jndi" LE
+			{"65794a", true},       // "eyJ" BE
+			{"4a7965", true},       // "eyJ" LE
+			{"726568706f67", true}, // "gopher" LE
+			{"747069726373", true}, // "script" LE
+			{"6964_6e6a", true},    // "jndi" LE with underscore separator
+			{"20202020", false},    // uniform ASCII mask
+			{"7f7f7f7f", false},    // uniform mask
+		} {
+			_, _, _, hit := detectHexASCIISmuggling(tc.hex)
+			if hit != tc.want {
+				t.Errorf("SelfCheck G3 detectHexASCIISmuggling(0x%s) = %v, want %v", tc.hex, hit, tc.want)
+			}
+		}
+
+		// Self-verify G2 consecutive C99 char-literal comparison anti-smuggling detector.
+		for _, tc := range []struct {
+			name string
+			src  string
+			want int
+		}{
+			{"eyJ", `if (b == 'e' && d[1] == 'y' && d[2] == 'J') {}`, 1},
+			{"jndi_casefold", `if ((a=='j'||a=='J') && (b=='n'||b=='N') && (c=='d'||c=='D') && (d=='i'||d=='I')) {}`, 1},
+			{"yoda_gopher", `if ('g' == s[0] && 'o' == s[1] && 'p' == s[2] && 'h' == s[3] && 'e' == s[4] && 'r' == s[5]) {}`, 1},
+			{"bgqf_pct", `if (lo(s[1]) == 'b' && lo(s[2]) == 'g' && s[3] == '%' && lo(s[4]) == 'q' && lo(s[5]) == 'f') {}`, 1},
+			{"benign_json", `if (s[0]=='t'&&s[1]=='r'&&s[2]=='u'&&s[3]=='e') {}`, 0},
+			{"benign_gmt", `if (s[0]=='G'&&s[1]=='M'&&s[2]=='T') {}`, 0},
+		} {
+			hits := detectC99CharCompareSmuggling(tc.src)
+			if len(hits) != tc.want {
+				t.Errorf("SelfCheck G2 %s: got %d hits (%v), want %d", tc.name, len(hits), hits, tc.want)
+			}
+		}
 	})
 }
 
@@ -431,6 +665,13 @@ func TestC99DomainPurityGate(t *testing.T) {
 		"ragel/stream_fast.c":        87,
 		"ragel/stream_decode_fast.c": 54,
 	}
+	// Temporary monotonic ratchet ONLY for pre-F2 single-byte char-comparison
+	// smuggling ('e','y','J' in stream_fast.c; 'b','g','q','f' in stream_decode_fast.c).
+	// Every other C99 file has an unconditional ceiling of 0.
+	pendingB1CharSmuggleRatchet := map[string]int{
+		"ragel/stream_fast.c":        1,
+		"ragel/stream_decode_fast.c": 2,
+	}
 
 	scanned := 0
 	for _, root := range scanDirs {
@@ -455,13 +696,26 @@ func TestC99DomainPurityGate(t *testing.T) {
 			}
 			rel, _ := filepath.Rel(repoRoot, path)
 			rel = filepath.ToSlash(rel)
-			abiHits := checkC99DomainPurity(t, rel, string(raw))
+			abiHits, charHits := checkC99DomainPurity(t, rel, string(raw))
 			limit := pendingB1ABIRatchet[rel]
 			if abiHits > limit {
 				t.Errorf("%s: pending B1 ABI domain-identifier count = %d exceeds ratchet ceiling %d",
 					rel, abiHits, limit)
 			} else if limit > 0 && abiHits < limit {
 				t.Logf("ratchet tightening opportunity: %s pendingB1ABI %d -> %d", rel, limit, abiHits)
+			}
+			charLimit := pendingB1CharSmuggleRatchet[rel]
+			if len(charHits) > charLimit {
+				for _, h := range charHits {
+					t.Errorf("%s:%d: C99 consecutive char-comparison domain smuggling %q (matched %q); inject via caller Spec",
+						rel, h.line, h.seq, h.bad)
+				}
+				if charLimit > 0 {
+					t.Errorf("%s: pending B1 char-comparison smuggling count = %d exceeds ratchet ceiling %d",
+						rel, len(charHits), charLimit)
+				}
+			} else if charLimit > 0 && len(charHits) < charLimit {
+				t.Logf("ratchet tightening opportunity: %s pendingB1CharSmuggle %d -> %d", rel, charLimit, len(charHits))
 			}
 			return nil
 		})
@@ -498,7 +752,13 @@ func checkPackedKeywordTableSmuggling(t *testing.T, name, src string) {
 	}
 }
 
-func checkC99DomainPurity(t *testing.T, name, src string) (pendingABIHits int) {
+type c99CharSmuggleHit struct {
+	line int
+	seq  string
+	bad  string
+}
+
+func checkC99DomainPurity(t *testing.T, name, src string) (pendingABIHits int, charSmuggleHits []c99CharSmuggleHit) {
 	t.Helper()
 	isMorphemeC := name == "ragel/morpheme_fast.h" || name == "ragel/morpheme_ops.c"
 	if isMorphemeC {
@@ -722,33 +982,247 @@ func checkC99DomainPurity(t *testing.T, name, src string) (pendingABIHits int) {
 		}
 		i++
 	}
-	return pendingABIHits
+	charSmuggleHits = detectC99CharCompareSmuggling(src)
+	return pendingABIHits, charSmuggleHits
 }
 
-func checkHexASCIISmuggling(t *testing.T, file string, line int, hexDigits string) {
-	if len(hexDigits) < 8 || len(hexDigits) > 16 || len(hexDigits)%2 != 0 {
-		return
+func collapseConsecASCII(s string) string {
+	if len(s) <= 1 {
+		return s
 	}
-	var buf [8]byte
+	var b strings.Builder
+	b.Grow(len(s))
+	var prev byte
+	for i := 0; i < len(s); i++ {
+		if i == 0 || s[i] != prev {
+			b.WriteByte(s[i])
+			prev = s[i]
+		}
+	}
+	return b.String()
+}
+
+// detectC99CharCompareSmuggling scans non-comment, non-string C99 source for
+// 3+ consecutive ASCII alphanumeric char-literal equality/inequality comparisons
+// within adjacent 120-byte windows (handling both `b == 'x'` and `'x' == b`, plus
+// case-fold pairs like `(b=='j'||b=='J')`), catching byte-by-byte keyword smuggling.
+func detectC99CharCompareSmuggling(src string) []c99CharSmuggleHit {
+	type charCmp struct {
+		off  int
+		line int
+		ch   byte
+	}
+	isAlnum := func(c byte) bool {
+		return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+	}
+	isEqOpBefore := func(pos int) bool {
+		j := pos - 1
+		for j >= 0 && (src[j] == ' ' || src[j] == '\t' || src[j] == '\r' || src[j] == '\n') {
+			j--
+		}
+		if j >= 1 && ((src[j-1] == '=' && src[j] == '=') || (src[j-1] == '!' && src[j] == '=')) {
+			if j >= 2 && (src[j-2] == '=' || src[j-2] == '!' || src[j-2] == '<' || src[j-2] == '>') {
+				return false
+			}
+			return true
+		}
+		return false
+	}
+	isEqOpAfter := func(pos int) bool {
+		j := pos
+		for j < len(src) && (src[j] == ' ' || src[j] == '\t' || src[j] == '\r' || src[j] == '\n') {
+			j++
+		}
+		if j+1 < len(src) && ((src[j] == '=' && src[j+1] == '=') || (src[j] == '!' && src[j+1] == '=')) {
+			return true
+		}
+		return false
+	}
+
+	var cmps []charCmp
+	n := len(src)
+	line := 1
+	for i := 0; i < n; {
+		c := src[i]
+		if c == '\n' {
+			line++
+			i++
+			continue
+		}
+		// Skip preprocessor #include lines
+		if c == '#' {
+			end := i
+			for end < n && src[end] != '\n' {
+				end++
+			}
+			if strings.Contains(src[i:end], "include") {
+				i = end
+				continue
+			}
+		}
+		// Skip // comments
+		if c == '/' && i+1 < n && src[i+1] == '/' {
+			for i < n && src[i] != '\n' {
+				i++
+			}
+			continue
+		}
+		// Skip /* */ comments
+		if c == '/' && i+1 < n && src[i+1] == '*' {
+			i += 2
+			for i+1 < n && !(src[i] == '*' && src[i+1] == '/') {
+				if src[i] == '\n' {
+					line++
+				}
+				i++
+			}
+			if i+1 < n {
+				i += 2
+			}
+			continue
+		}
+		// Skip string literals
+		if c == '"' {
+			i++
+			for i < n && src[i] != '"' {
+				if src[i] == '\\' && i+1 < n {
+					i += 2
+					continue
+				}
+				if src[i] == '\n' {
+					line++
+				}
+				i++
+			}
+			if i < n {
+				i++
+			}
+			continue
+		}
+		// Inspect char literals '...'
+		if c == '\'' {
+			start := i
+			startLine := line
+			i++
+			if i < n && src[i] != '\\' && src[i] != '\'' && i+1 < n && src[i+1] == '\'' {
+				ch := src[i]
+				endPos := i + 2
+				if isAlnum(ch) && (isEqOpBefore(start) || isEqOpAfter(endPos)) {
+					cmps = append(cmps, charCmp{off: start, line: startLine, ch: ch})
+				}
+				i = endPos
+				continue
+			}
+			for i < n && src[i] != '\'' {
+				if src[i] == '\\' && i+1 < n {
+					i += 2
+					continue
+				}
+				if src[i] == '\n' {
+					line++
+				}
+				i++
+			}
+			if i < n {
+				i++
+			}
+			continue
+		}
+		i++
+	}
+
+	if len(cmps) < 3 {
+		return nil
+	}
+
+	blacklist := []string{
+		"eyj", "bgqf", "jndi", "ldap", "gopher", "script",
+		"eval", "exec", "phar", "ro0a", "aced", "proto",
+		"select", "union", "onload", "onerror", "alert",
+		"iframe", "passwd", "cmdexe", "binsh", "vbscr", "javas",
+	}
+
+	var hits []c99CharSmuggleHit
+	runStart := 0
+	for k := 1; k <= len(cmps); k++ {
+		if k < len(cmps) && cmps[k].off-cmps[k-1].off <= 120 {
+			continue
+		}
+		run := cmps[runStart:k]
+		runStart = k
+		if len(run) < 3 {
+			continue
+		}
+		rawBytes := make([]byte, len(run))
+		for idx, item := range run {
+			ch := item.ch
+			if ch >= 'A' && ch <= 'Z' {
+				ch += 'a' - 'A'
+			}
+			rawBytes[idx] = ch
+		}
+		rawLower := string(rawBytes)
+		dedupLower := collapseConsecASCII(rawLower)
+		for _, bad := range blacklist {
+			if cnt := strings.Count(rawLower, bad); cnt > 0 {
+				for m := 0; m < cnt; m++ {
+					hits = append(hits, c99CharSmuggleHit{line: run[0].line, seq: rawLower, bad: bad})
+				}
+				continue
+			}
+			dedupBad := collapseConsecASCII(bad)
+			if len(dedupBad) >= 3 {
+				if cnt := strings.Count(dedupLower, dedupBad); cnt > 0 {
+					for m := 0; m < cnt; m++ {
+						hits = append(hits, c99CharSmuggleHit{line: run[0].line, seq: rawLower, bad: bad})
+					}
+				}
+			}
+		}
+	}
+	return hits
+}
+
+func detectHexASCIISmuggling(hexDigits string) (endian, decoded, bad string, ok bool) {
+	hexDigits = strings.ReplaceAll(hexDigits, "_", "")
+	if len(hexDigits) < 6 || len(hexDigits) > 16 || len(hexDigits)%2 != 0 {
+		return "", "", "", false
+	}
+	var buf, rev [8]byte
 	n := len(hexDigits) / 2
 	for k := 0; k < n; k++ {
 		v, err := strconv.ParseUint(hexDigits[2*k:2*k+2], 16, 8)
 		if err != nil || v < 0x20 || v > 0x7e {
-			return
+			return "", "", "", false
 		}
 		buf[k] = byte(v)
+		rev[n-1-k] = byte(v)
 	}
 	// Ignore uniform bitmasks like 0x20202020 / 0x7f7f7f7f (<=2 distinct bytes)
 	if strings.Count(string(buf[:n]), string(buf[0])) >= n-1 {
-		return
+		return "", "", "", false
 	}
-	decoded := strings.ToLower(string(buf[:n]))
-	for _, bad := range []string{"proto", "const", "class", "ro0a", "gasv", "aced", "phar", "jndi", "http", "data", "eyj", "exec", "ruby", "java", "ldap", "gopher"} {
-		if strings.Contains(decoded, bad) {
-			t.Errorf("%s:%d: hex-encoded ASCII domain magic 0x%s (%q); inject via caller Spec",
-				file, line, hexDigits, decoded)
-			return
+	be := strings.ToLower(string(buf[:n]))
+	le := strings.ToLower(string(rev[:n]))
+	for _, term := range []string{
+		"proto", "const", "class", "ro0a", "gasv", "aced", "phar",
+		"jndi", "http", "data", "eyj", "exec", "eval", "ruby",
+		"java", "ldap", "gopher", "script", "bgqf",
+	} {
+		if strings.Contains(be, term) {
+			return "BE", be, term, true
 		}
+		if strings.Contains(le, term) {
+			return "LE", le, term, true
+		}
+	}
+	return "", "", "", false
+}
+
+func checkHexASCIISmuggling(t *testing.T, file string, line int, hexDigits string) {
+	if endian, decoded, _, ok := detectHexASCIISmuggling(hexDigits); ok {
+		t.Errorf("%s:%d: hex-encoded ASCII domain magic (%s) 0x%s (%q); inject via caller Spec",
+			file, line, endian, hexDigits, decoded)
 	}
 }
 
@@ -832,6 +1306,22 @@ func recvTypeName(fl *ast.FieldList) string {
 		return id.Name
 	}
 	return ""
+}
+
+func hasRegionOutputParam(fn *ast.FuncDecl) bool {
+	if fn.Type.Params == nil {
+		return false
+	}
+	for _, fld := range fn.Type.Params.List {
+		expr := unwrapParenExpr(fld.Type)
+		if star, ok := expr.(*ast.StarExpr); ok {
+			expr = unwrapParenExpr(star.X)
+		}
+		if id, ok := expr.(*ast.Ident); ok && id.Name == "RegionOutput" {
+			return true
+		}
+	}
+	return false
 }
 
 func unwrapParenExpr(expr ast.Expr) ast.Expr {

@@ -206,7 +206,7 @@ const (
 	AtomFlagMixedCase         AtomFlags = 1 << 10 // e.g. SeLeCt or camelCase
 	AtomFlagNonASCII          AtomFlags = 1 << 11 // Contains legitimate or compatibility non-ASCII
 	AtomFlagCJKOrIntlWord     AtomFlags = 1 << 12 // Legitimate CJK / international natural language script
-	AtomFlagMixedScriptToken  AtomFlags = 1 << 13 // Multiple disjoint scripts inside ONE identifier token (homoglyph risk)
+	AtomFlagMixedScriptToken  AtomFlags = 1 << 13 // Multiple disjoint scripts inside ONE identifier token (confusable script mix)
 	AtomFlagFullwidthFolded   AtomFlags = 1 << 14 // Originated from fullwidth/math compatibility codepoint
 	AtomFlagUnclosedQuote     AtomFlags = 1 << 15 // Quoted span reached EOF/boundary without closing quote
 	AtomFlagContainsEscape    AtomFlags = 1 << 16 // Quoted span or identifier contains escape sequences

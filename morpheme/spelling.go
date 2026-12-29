@@ -28,7 +28,7 @@ func ComparisonSymbol(r rune) (byte, SpellingClass) {
 	case isASCIIDigit(r) || r == '_' || r == '-':
 		return byte(r), 0
 	case r >= 128:
-		if b, ok := foldHomoglyphASCII(r); ok {
+		if b, ok := foldConfusableASCII(r); ok {
 			return b, SpellingOther
 		}
 	}

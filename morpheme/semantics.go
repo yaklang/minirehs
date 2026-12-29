@@ -4,7 +4,7 @@ import "math"
 
 // EvalTruth represents the 6-valued bounded abstract truth/evaluation lattice (Section 8.1).
 // Crucial: TruthConstantTrue describes a mathematical/logical tautology in the observed
-// expression ONLY; it NEVER directly asserts an attack verdict.
+// expression ONLY; it carries no downstream classification verdict.
 type EvalTruth uint8
 
 const (

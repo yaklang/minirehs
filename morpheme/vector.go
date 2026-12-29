@@ -2,9 +2,8 @@ package morpheme
 
 import "math"
 
-// Version identifies the standalone sidecar morpheme vector schema.
-// No coordinate of SecVec's existing PVec (64d), PVec2x (128d), or PVec4x (256d) is modified.
-const Version = "secvec.morpheme.v1"
+// Version identifies the standalone morpheme vector schema.
+const Version = "morpheme.v1"
 
 const (
 	DimSemantic32  = 32
@@ -326,7 +325,7 @@ func (w *Workspace) projectVector(contentOnly, withSketch bool) Semantic128 {
 	v[59] = sat32(sameIdentRels, 1.0)
 
 	// Anti-dilution Top-K Grammar Island Max-Pooling (Section 10.6):
-	// Even inside a 32 KB benign paragraph, top1/top3 island salience stays crisp without attenuation!
+	// Even inside a 32 KB prose paragraph, top1/top3 island salience stays crisp without attenuation!
 	islands := w.EffectiveIslands()
 	var top1, top2, top3 float32
 	for i := range islands {

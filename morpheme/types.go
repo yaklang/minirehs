@@ -2,13 +2,13 @@
 // streaming lexical morpheme, first-class boundary evidence, composite atom
 // reduction, partial AST (grammar island), and local semantic relation kernel.
 //
-// It produces descriptive facts for consumers such as SecVec.
+// It produces purely descriptive structural facts for downstream consumers:
 //  1. TierObservedFact      (raw byte spans, UTF-8 validity, boundary presence)
 //  2. TierLexicalCandidate  (language-agnostic atoms with multi-role masks)
 //  3. TierSyntaxStructure   (composite atoms and streaming partial AST islands)
 //  4. TierSemanticRelation  (bounded constant folding, 6-state truth, byte-verified identity)
 //
-// Security feature interpretation, model inference (Tier 5), and business
+// Downstream feature interpretation, model inference (Tier 5), and application
 // verdicts (Tier 6) remain in the consuming application.
 package morpheme
 

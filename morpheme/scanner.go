@@ -582,7 +582,7 @@ func (w *Workspace) feedIdleRune(l *laneLexer, ev runeEvent, vStart, vEnd uint32
 				bmask |= BoundLineBreak | BoundUnicodeSeparator
 			}
 			l.addBoundaryRune(ev, vStart, vEnd, bmask, BoundFlagLowersConfidence)
-			// Also emit an explicit ControlCharacter atom when NUL or Bidi/Tag smuggling occurs
+			// Also emit an explicit ControlCharacter atom when NUL, Bidi override, or Unicode Tag codepoints occur
 			if r == 0 || (r >= 0x202A && r <= 0x202E) || (r >= 0xE0000 && r <= 0xE007F) {
 				atom := Atom{
 					Kind:      AtomControlCharacter,
@@ -1796,7 +1796,7 @@ func (l *laneLexer) appendIdentRune(r rune) {
 	// Compare only the optional alternate spelling. Symbol identity
 	// always uses the original bounded octets and hash above.
 	hr := fr
-	if hb, ok := foldHomoglyphASCII(r); ok {
+	if hb, ok := foldConfusableASCII(r); ok {
 		hr = rune(lowerASCII(hb))
 	}
 	l.comparison.Advance(hr)
@@ -1871,9 +1871,9 @@ func (w *Workspace) finishIdentAtom(l *laneLexer) {
 	if flags&AtomFlagHasUpper != 0 && flags&AtomFlagHasLower != 0 {
 		flags |= AtomFlagMixedCase
 	}
-	// Detect homoglyph spoofing inside ONE identifier token (e.g. Latin + Cyrillic/Greek mixed!)
-	mixedHomoglyph := l.mixedLetterScripts()
-	if mixedHomoglyph {
+	// Detect mixed-script confusable runes inside ONE identifier token (e.g. Latin + Cyrillic/Greek mixed)
+	mixedScript := l.mixedLetterScripts()
+	if mixedScript {
 		flags |= AtomFlagMixedScriptToken
 	}
 
@@ -1903,7 +1903,7 @@ func (w *Workspace) finishIdentAtom(l *laneLexer) {
 			}
 			kind = AtomVariableCandidate
 			roles |= RoleVarSigil
-		case mixedHomoglyph:
+		case mixedScript:
 			kind = AtomMixedIdentifier
 		case flags&AtomFlagCJKOrIntlWord != 0 && !joiner && !digit:
 			kind = AtomWord

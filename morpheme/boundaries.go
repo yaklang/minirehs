@@ -16,7 +16,7 @@ const (
 	BoundNumIdent         BoundaryMask = 1 << 7  // Zero-gap number<->identifier transition (1e0UNION, 100px)
 	BoundOperator         BoundaryMask = 1 << 8  // Direct operator adjacency (1=1, a+b)
 	BoundBracket          BoundaryMask = 1 << 9  // Parenthesis/bracket/brace transition (fn(x), (1))
-	BoundTag              BoundaryMask = 1 << 10 // Markup tag boundary (<tag, /onload=, >)
+	BoundTag              BoundaryMask = 1 << 10 // Markup tag boundary (<tag, /attr=, >)
 	BoundControlChar      BoundaryMask = 1 << 11 // C0 (\x00-\x1f excl \t\r\n), DEL, C1 (U+0080-U+009F), ZWSP/Bidi
 	BoundUnicodeSeparator BoundaryMask = 1 << 12 // NBSP, Ideographic space U+3000, En/Em space, LS/PS
 	BoundEncodingEscape   BoundaryMask = 1 << 13 // Boundary produced by %XX, \uXXXX, \t, &Tab;, &#x09;

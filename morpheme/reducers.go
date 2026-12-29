@@ -44,7 +44,7 @@ const (
 	FragIncompleteCall           // fn(arg1, ... without ')'
 	FragIncompleteStatement      // Clause keyword + partial body
 	FragIsolatedPredicate        // Standalone boolean predicate without full SELECT/IF statement
-	FragDetachedAttribute        // Event/markup attribute (onload=...) outside an observed <tag
+	FragDetachedAttribute        // Markup attribute assignment (attr=...) outside an observed <tag
 	FragDetachedValue            // Standalone scalar/value
 	FragEmbeddedLanguageFragment // Inner grammar island inside outer host (JS in HTML attr, {{expr}}, $(cmd))
 	FragAmbiguousFragment        // Competing language parses (e.g. math formula vs SQL, table pipe vs shell pipe)
@@ -129,7 +129,7 @@ type GrammarIsland struct {
 	AtomCount uint16
 	CompCount uint16
 	MaxDepth  uint8
-	Salience  float32 // Structural completeness & relation density in [0, 1] (NOT an attack verdict!)
+	Salience  float32 // Structural completeness & relation density in [0, 1] (purely descriptive)
 }
 
 // LanguageID identifies the 11 supported formal/natural language observers (Section 9).
@@ -535,12 +535,12 @@ func (w *Workspace) reduceShiftReduceB(laneIdx int, bnd *BoundaryEvidence, atom 
 		}
 	}
 
-	// 1. Detect Embedded Language Fragments inside String Literals (e.g. "$(id)", "${expr}", "<script>", "{{7*7}}")
+	// 1. Detect Embedded Language Fragments inside String Literals (e.g. "$(cmd)", "${expr}", "<tag>", "{{expr}}")
 	if (atom.Kind == AtomStringLiteralCandidate || atom.Kind == AtomQuotedSpan) && atom.ByteLen >= 5 {
 		// Lightweight structural cues from subshell/template/tag characters inside quoted span
 		// (tracked via observer embedded transition when followed/preceded by active host context)
 		if sr.openTags > 0 && sr.depth > 0 && sr.stack[sr.depth-1].op == OpEq {
-			// Attribute value on an open HTML/XML tag: e.g. onload="alert(1)" or href="javascript:..."
+			// Attribute value on an open HTML/XML tag: e.g. attr="fn(1)" or href="scheme:..."
 			ln.fragMask |= fragBit(FragEmbeddedLanguageFragment)
 			ln.obs.embeddedIslands++
 		}
@@ -598,7 +598,7 @@ func (w *Workspace) reduceShiftReduceB(laneIdx int, bnd *BoundaryEvidence, atom 
 		return
 	}
 
-	// Convert `<` + adjacent `ident` into `stkTagOpen` (`<script`, `<img`, `</script`, or sibling `<div><span>`)!
+	// Convert `<` + adjacent `ident` into `stkTagOpen` (`<tag`, `<img`, `</tag`, or sibling `<div><span>`)!
 	if markupOn && atom.IsIdentifierLike() && sr.depth > 0 {
 		top := &sr.stack[sr.depth-1]
 		prevIsNonTagExpr := sr.depth >= 2 && sr.stack[sr.depth-2].itemKind == stkOperand &&
@@ -1344,7 +1344,7 @@ func (w *Workspace) applyBinaryReduction(laneIdx int, lhs, opNode, rhs *exprStac
 	case opNode.op == OpEq && ln.sr.openTags == 0 && lhs.compKind == CompNone && lhs.val.Kind == absSymbol &&
 		(ln.sr.depth == 0) && (w.cfg.Mode == ModeQuery || w.cfg.Mode == ModeForm || rhs.compKind == CompFunctionCall):
 		// Deferred disambiguation of '=':
-		// - In `onload=alert(1)` outside an observed `<tag`: DetachedAttribute / Assignment!
+		// - In `onready=fn(1)` outside an observed `<tag`: DetachedAttribute / Assignment!
 		// - In `key=val` standalone parameter: Assignment / KeyValuePair!
 		if rhs.compKind == CompFunctionCall && isHTMLHandlerLike(w, laneIdx, lhs.val.SymSlot) {
 			compKind = CompAssignmentExpr

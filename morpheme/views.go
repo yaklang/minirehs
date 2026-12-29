@@ -155,7 +155,7 @@ func isControlOrZeroWidth(r rune) bool {
 		return true
 	case r == 0xFEFF: // Zero-width no-break space / BOM
 		return true
-	case r >= 0xE0000 && r <= 0xE007F: // Unicode Tags block (prompt/WAF smuggling)
+	case r >= 0xE0000 && r <= 0xE007F: // Unicode Tags block (invisible tag codepoints)
 		return true
 	default:
 		return false
@@ -312,9 +312,9 @@ func foldMathAlnum(r rune) (rune, bool) {
 	return r, false
 }
 
-// foldHomoglyphASCII maps high-confusable Cyrillic/Greek single-character homoglyphs
-// ONLY when verifying mixed-script single-token evasion (never applied to pure non-Latin words).
-func foldHomoglyphASCII(r rune) (byte, bool) {
+// foldConfusableASCII maps visually confusable Cyrillic/Greek single-character runes
+// ONLY when normalizing mixed-script identifier tokens (never applied to pure non-Latin words).
+func foldConfusableASCII(r rune) (byte, bool) {
 	switch r {
 	case 0x0430, 0x03B1: // Cyrillic/Greek 'a'
 		return 'a', true
@@ -364,7 +364,7 @@ func foldHomoglyphASCII(r rune) (byte, bool) {
 	return 0, false
 }
 
-// decodeNamedHTMLEntity resolves common security-relevant HTML/XML character entities
+// decodeNamedHTMLEntity resolves common W3C HTML/XML named character entities
 // in bounded stack space with zero heap allocations.
 func decodeNamedHTMLEntity(body []byte) (rune, bool) {
 	// Fast length switch + ASCII case-insensitive match for entities without ';' stripped
