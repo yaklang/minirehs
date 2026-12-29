@@ -23,7 +23,7 @@ func TestPartitionLayoutOutput(t *testing.T) {
 	orig := bytes.Clone(x)
 	var dst [200]Partition
 	y := plan.Append(x, 16, dst[:0])
-	if y.Parts.Status != 0 || y.Parts.Count() <= spec.MaxParts || y.Complete {
+	if &y.Intervals()[0] != &dst[0] || y.Parts.Status != 0 || y.Parts.Count() <= spec.MaxParts || y.Complete {
 		t.Fatalf("explicit partitions status=%d count=%d", y.Parts.Status, y.Parts.Count())
 	}
 	if _, ok := y.CompactFlags(); ok {

@@ -41,6 +41,11 @@ type LayoutFacts struct {
 	compact          bool
 }
 
+// Intervals returns the caller-owned output of Append. Its elements
+// contain offsets only. Reusing the destination invalidates the slice.
+// No other cursor or compiled plan keeps a reference to these intervals.
+func (f LayoutFacts) Intervals() []Partition { return f.Parts.parts }
+
 // CompactFlags is the early whole-surface proof. A marker invalidates
 // that proof even if partitioning later produces a single interval.
 // Complete separately reports coverage of the final layout.
