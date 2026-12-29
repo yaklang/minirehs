@@ -1626,26 +1626,19 @@ type SpanRelationKind uint8
 const (
 	_ SpanRelationKind = iota + 1 // retired deferred tail reader
 	_                             // committed chain edge classes
-	SpanRelDelimitedExact
-	_ // linked ends use committed spans
-	SpanRelLinkCallEnd
-	_ // aligned terminal projection
+	_                             // declared suffix recognition
+	_                             // linked ends use committed spans
+	_                             // balanced group recognition
+	_                             // aligned terminal projection
 	SpanRelOperandPlacement
 )
 
 // SpanRelationQuery parameterizes a bounded span-boundary query on RegionOutput.
 type SpanRelationQuery struct {
-	Kind           SpanRelationKind
-	ChainA         ChainID
-	ChainB         ChainID
-	Offset         int
-	LeadByte       byte
-	SepByte        byte
-	OptTailByte    byte
-	AllowQuoteWrap bool
-	ExpectedSpan   string
-	OptionalSuffix string
-	RejectRawMask  *LiteralMask
+	Kind   SpanRelationKind
+	ChainA ChainID
+	ChainB ChainID
+	Offset int
 }
 
 // SpanRelationResult reports bounded geometry outcomes with zero borrowed slices.
@@ -1677,98 +1670,6 @@ func (q SpanRelationQuery) EvalOn(o RegionOutput, t TrackKind) SpanRelationResul
 	}
 	acts := o.Actions()
 	switch q.Kind {
-	case SpanRelDelimitedExact:
-		if t != TrackDecoded || sc.Stats.B64Len != 0 || len(view) < 4 || len(q.ExpectedSpan) == 0 {
-			return SpanRelationResult{}
-		}
-		if q.RejectRawMask != nil {
-			if lo, hi := q.RejectRawMask.Matches(raw); (lo | hi) != 0 {
-				return SpanRelationResult{}
-			}
-		}
-		a, z := acts.UnfencedSpan(TrackDecoded, q.ChainA)
-		if a < 1 || z <= a || int(z) > len(view) || (q.LeadByte != 0 && view[a-1] != q.LeadByte) ||
-			int(z-a) != len(q.ExpectedSpan) || string(view[a:z]) != q.ExpectedSpan {
-			return SpanRelationResult{}
-		}
-		tail := view[z:]
-		if q.AllowQuoteWrap && len(tail) > 0 && tail[len(tail)-1] == '"' && len(raw) >= 2 &&
-			raw[0] == '"' && raw[len(raw)-1] == '"' && view[0] == '"' && sc.Stats.Freq['"'] == 2 {
-			body := tail[:len(tail)-1]
-			okTail := len(body) == len(q.OptionalSuffix) && string(body) == q.OptionalSuffix
-			if !okTail && q.OptTailByte != 0 && len(body) == len(q.OptionalSuffix)+1 &&
-				body[len(body)-1] == q.OptTailByte && string(body[:len(q.OptionalSuffix)]) == q.OptionalSuffix {
-				okTail = true
-			}
-			if okTail {
-				start, end := sc.NormRawRange(len(view)-1, len(view))
-				return SpanRelationResult{Matched: start == len(raw)-1 && end == len(raw)}
-			}
-			return SpanRelationResult{}
-		}
-		if len(q.OptionalSuffix) > 0 && len(tail) >= len(q.OptionalSuffix) && string(tail[:len(q.OptionalSuffix)]) == q.OptionalSuffix {
-			tail = tail[len(q.OptionalSuffix):]
-		}
-		if q.OptTailByte != 0 && len(tail) > 0 && tail[0] == q.OptTailByte {
-			tail = tail[1:]
-		}
-		return SpanRelationResult{Matched: len(tail) == 0 || (q.SepByte != 0 && tail[0] == q.SepByte)}
-
-	case SpanRelLinkCallEnd:
-		a, z := acts.UnfencedSpan(t, q.ChainA)
-		if a != 0 || z <= 0 || int(z) >= len(view) {
-			return SpanRelationResult{}
-		}
-		// Match balanced call suffix after scheme: ident(arg) optional ;
-		i := int(z)
-		for i < len(view) && (view[i] == ' ' || view[i] == '\t') {
-			i++
-		}
-		if i >= len(view) || !(isAlphaASCII(view[i]) || view[i] == '_' || view[i] == '$') {
-			return SpanRelationResult{}
-		}
-		for i < len(view) && (isAlphaASCII(view[i]) || (view[i] >= '0' && view[i] <= '9') || view[i] == '_' || view[i] == '$' || view[i] == '.') {
-			i++
-		}
-		if i >= len(view) || view[i] != '(' {
-			return SpanRelationResult{}
-		}
-		depth := 0
-		var quote byte
-		for ; i < len(view); i++ {
-			c := view[i]
-			if quote != 0 {
-				if c == '\\' && i+1 < len(view) {
-					i++
-					continue
-				}
-				if c == quote {
-					quote = 0
-				}
-				continue
-			}
-			if c == '\'' || c == '"' || c == '`' {
-				quote = c
-				continue
-			}
-			if c == '(' {
-				depth++
-			} else if c == ')' {
-				depth--
-				if depth == 0 {
-					i++
-					break
-				}
-			}
-		}
-		if depth != 0 {
-			return SpanRelationResult{}
-		}
-		for i < len(view) && (view[i] == ';' || view[i] == ' ' || view[i] == '\t') {
-			i++
-		}
-		return SpanRelationResult{Matched: i == len(view), End: i}
-
 	case SpanRelOperandPlacement:
 		// Generic bounded neighbor-layout placement verification for a single
 		// separator-bounded chain span (`wordList`=1, `tagList`=2, `caption`=3).
