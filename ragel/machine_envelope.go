@@ -57,7 +57,7 @@ func (e *envelopeCursor) put(b byte, pos int) {
 	e.end = pos + 1
 	e.fold.put(b)
 	if e.surfacePlan != nil {
-		e.surfaceState.seen = e.view.ContainsByte(b)
+		e.surfaceState.seen = e.view.containsByte(b)
 		e.surface(e.surfacePlan, &e.view, b)
 		e.last = b
 		if e.state != 0 {

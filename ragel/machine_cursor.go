@@ -94,7 +94,16 @@ func (c *MachineCursor) Feed(src []byte, final bool) (used int, err error) {
 		edge := &c.plan.edges[c.plan.rows[c.state].table[b]]
 		c.state = edge.next
 		if edge.take != 0 {
-			c.take(edge.take, b)
+			s := &c.stream
+			if s.active && s.field.Role == edge.take && s.field.RawEnd == c.pos && c.padding.n == 0 {
+				if f := c.flow; f != nil && (f.group.List != nil || f.port.Properties != nil) {
+					f.put(b, c.pos, c.gap)
+				}
+				s.acceptByte(b)
+				s.stats.RawBytes++
+			} else {
+				c.take(edge.take, b)
+			}
 		} else if len(edge.ops) != 0 {
 			c.run(edge.ops, b)
 		}
@@ -239,13 +248,14 @@ func (c *MachineCursor) commit(role Role, link bool, b byte) {
 	}
 	c.padding.n = 0
 	base := s.field.Status
-	f, _ := s.End()
+	s.commitView()
+	f := &s.field
 	status := f.Status
 	if int(f.Role) < len(c.plan.isolated) && c.plan.isolated[f.Role] && f.Derived.View != RawView {
 		// An unbalanced local group inside a valid encoded literal belongs
 		// to the sub-language. Do not lose its spelling-specific status.
 		status = base | f.Derived.Transform | (f.Status &^ (Invalid | Recovered))
-		f.Status, s.field.Status = status, status
+		f.Status = status
 	}
 	c.status |= status
 	c.last = f.Raw.Classes
@@ -256,7 +266,7 @@ func (c *MachineCursor) commit(role Role, link bool, b byte) {
 		c.status |= Overflow
 		c.dropped++
 	} else if c.sink != nil {
-		c.sink(MachineField{Scope: c.nesting.scope(), FieldFacts: f, Ordinal: s.stats.Fields - 1, Discontinuous: c.gap})
+		c.sink(MachineField{Scope: c.nesting.scope(), FieldFacts: *f, Ordinal: s.stats.Fields - 1, Discontinuous: c.gap})
 	}
 	c.gap = false
 }

@@ -74,6 +74,7 @@ type surfaceTable struct {
 	SurfaceSpec
 	paren [256]int8
 	flags [256]uint8
+	plain [256]bool
 }
 
 const (
@@ -107,6 +108,13 @@ func compileSurface(spec *SurfaceSpec, lex *grammarLexicon) (*surfaceTable, erro
 	}
 	for i := 0; i < len(p.Prefixes); i++ {
 		p.flags[p.Prefixes[i]] |= surfacePrefix
+	}
+	// Compile symbols with no delimiter, quote or trim transitions.
+	for i := 0; i < 128; i++ {
+		b := byte(i)
+		p.plain[b] = grammarIdent(b) && p.paren[b] == 0 && p.flags[b]&surfaceQuote == 0 &&
+			!p.Trim[b] && (len(p.LineOpen) == 0 || b != p.LineOpen[0]) &&
+			(len(p.BlockOpen) == 0 || b != p.BlockOpen[0])
 	}
 	return p, nil
 }

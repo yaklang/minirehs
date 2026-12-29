@@ -210,6 +210,7 @@ type GrammarPlan struct {
 }
 
 type grammarLexicon struct {
+	combined *jointLex
 	ac       [2]*LiteralMask
 	size     [64]uint8
 	classes  [64]Class
@@ -290,6 +291,7 @@ func (l *grammarLexicon) build(words []Word) {
 		m.buildTransitions(set, alpha, width, n)
 		l.ac[i] = m
 	}
+	l.combined = joinLex(l.ac)
 }
 
 type grammarCompiler struct {

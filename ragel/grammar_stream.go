@@ -105,7 +105,11 @@ type ViewFacts struct {
 }
 
 func (f ViewFacts) Has(id WordID) bool       { return f.Words&idBit(uint64(id)) != 0 }
-func (f ViewFacts) ContainsByte(b byte) bool { return f.Mask[b>>6]&(uint64(1)<<(b&63)) != 0 }
+func (f ViewFacts) ContainsByte(b byte) bool { return f.containsByte(b) }
+
+// Read the live mask directly on the byte path. A value receiver can
+// materialize a complete ViewFacts copy even when the call is inlined.
+func (f *ViewFacts) containsByte(b byte) bool { return f.Mask[b>>6]&(uint64(1)<<(b&63)) != 0 }
 
 // FieldFacts is a value snapshot. A clear bit in Known means that the
 // corresponding production has no answer, for example a disabled view.
@@ -518,15 +522,19 @@ func (s *GrammarStream) rejectLocal() {
 // End commits the field. Message facts cannot be read until the next
 // Begin. A truncated derived lane cannot confirm a suffix or a right edge.
 func (s *GrammarStream) End() (FieldFacts, error) {
-	if s.joined {
-		return s.endView(s.field.Derived.View)
-	}
-	return s.endView(RawView)
-}
-
-func (s *GrammarStream) endView(alias GrammarView) (FieldFacts, error) {
 	if !s.active {
 		return FieldFacts{}, errGrammarLifecycle
+	}
+	s.commitView()
+	return s.field, nil
+}
+
+// Caller owns the field and has established that it is open. Commit in
+// place so the machine needn't copy a field snapshot into a temporary.
+func (s *GrammarStream) commitView() {
+	alias := RawView
+	if s.joined {
+		alias = s.field.Derived.View
 	}
 	f := &s.field
 	if s.guard != nil && s.guard.output[s.check] == 0 {
@@ -567,7 +575,6 @@ func (s *GrammarStream) endView(alias GrammarView) (FieldFacts, error) {
 	s.stats.Fields++
 	s.active = false
 	f.Status = s.Status()
-	return *f, nil
 }
 func (s *grammarEval) commit() {
 	f := &s.field
@@ -637,9 +644,15 @@ func (s *grammarEval) eval(id uint8) grammarTruth {
 	return t
 }
 
-func grammarIdent(b byte) bool {
-	return b >= '0' && b <= '9' || isAlphaASCII(b) || b == '_' || b >= 128
-}
+var identClass = func() (a [256]bool) {
+	for i := range a {
+		b := byte(i)
+		a[i] = b >= '0' && b <= '9' || isAlphaASCII(b) || b == '_' || b >= 128
+	}
+	return
+}()
+
+func grammarIdent(b byte) bool { return identClass[b] }
 
 func (l *grammarLane) consume(s *GrammarStream, v *ViewFacts, b byte, start, end int) {
 	if s.plan.terminal != nil && s.listeners == nil {
@@ -657,10 +670,49 @@ func (l *grammarLane) consume(s *GrammarStream, v *ViewFacts, b byte, start, end
 		l.right = 0
 	}
 	i := v.Bytes
-	l.surfaceState.seen = v.ContainsByte(b)
-	l.lastKind = observeGrammarByte(v, b, i, ident, l.lastKind)
-	if s.plan.surface != nil || s.field.Active&(ProjectGroups|ProjectIslands) != 0 {
-		l.structure(s, v, b, start, end)
+	bit := uint64(1) << (b & 63)
+	mask := &v.Mask[b>>6]
+	l.surfaceState.seen = *mask&bit != 0
+	*mask |= bit
+	step := shapeStep[l.lastKind&31][b]
+	v.Atoms += int(step.add)
+	v.Boundaries |= step.bound
+	l.lastKind = step.kind
+
+	if t := s.plan.surface; t != nil || s.field.Active&(ProjectGroups|ProjectIslands) != 0 {
+		// Skip structural transitions only for an identifier start or
+		// continuation free of pending grammar or encoding actions.
+		st := &l.surfaceState
+		if t != nil && t.plain[b] && (l.haveIdent || (b < '0' || b > '9') && s.field.Active&(ProjectGroups|ProjectIslands) != 0 && (v.Expr.State == Unsubscribed || s.plan.expr.numeric[b] != numDigit)) && l.quote == 0 && !st.pending && !st.line && !st.block && !st.infix && st.utf8 == 0 && !l.expr.pending && !l.expr.number.active && s.escape.n != 2 {
+			if !l.haveIdent {
+				if s.field.Active&ProjectIslands != 0 {
+					l.candidate = grammarHead{valid: true}
+				}
+				l.haveIdent = true
+				l.identStart, l.identRaw = i, start
+			}
+			st.previous = l.last
+			st.maybeLine = false
+			v.Surface.Flags |= t.Flags[b]
+			if t.Syntax {
+				st.window.push(i, b)
+			}
+			v.Surface.Trimmed = i + 1 - st.leading
+			for totals := t.Totals[b]; totals != 0; totals &= totals - 1 {
+				v.Surface.Totals[bits.TrailingZeros8(totals)]++
+			}
+			if t.Counted[b] {
+				v.Surface.Count++
+				if !st.seen {
+					v.Surface.Distinct++
+				}
+			}
+			if v.Words&t.Interior != 0 {
+				st.priorMarker = true
+			}
+		} else {
+			l.structure(s, v, b, start, end)
+		}
 	}
 	if lex.ids != 0 {
 		if s.plan.framing {
@@ -668,13 +720,25 @@ func (l *grammarLane) consume(s *GrammarStream, v *ViewFacts, b byte, start, end
 		} else {
 			s.stats.MatcherSteps++
 		}
-		l.rawStarts[i&63] = start
+		if s.emitting() {
+			l.rawStarts[i&63] = start
+		}
 		seen := v.Words
 		if s.field.Active&ProjectIslands != 0 {
 			seen = 0
-
 		}
-		direct := l.wordState.step(lex, b, i, ident, seen)
+		var hits, direct uint64
+		if j := lex.combined; j != nil {
+			hits = l.wordState.advanceJoint(j, b)
+		} else {
+			hits = l.wordState.advancePair(lex, b)
+		}
+		if hits == 0 {
+			l.suffix = 0
+			l.pushIdent(ident)
+		} else {
+			direct = l.wordState.matchOutputs(lex, i, ident, seen, hits)
+		}
 		v.Bytes++
 		if direct != 0 {
 			l.accept(s, v, direct, end)
@@ -684,6 +748,32 @@ func (l *grammarLane) consume(s *GrammarStream, v *ViewFacts, b byte, start, end
 	}
 	l.last = b
 }
+
+// Row 0 represents a new field. Non-ASCII is a single run class.
+// Compile the scalar reference transition once per class and byte.
+type shapeDelta struct {
+	bound     uint32
+	kind, add byte
+}
+
+var shapeStep = func() (a [32][256]shapeDelta) {
+	for prev := range a {
+		last := byte(prev)
+		if last == 31 {
+			last = 255
+		}
+		pos := 1
+		if last == 0 {
+			pos = 0
+		}
+		for i := range a[prev] {
+			var v ViewFacts
+			k := observeGrammarByte(&v, byte(i), pos, grammarIdent(byte(i)), last)
+			a[prev][i] = shapeDelta{v.Boundaries, k, byte(v.Atoms)}
+		}
+	}
+	return
+}()
 
 func observeGrammarByte(v *ViewFacts, b byte, i int, ident bool, lastKind byte) byte {
 	v.Mask[b>>6] |= 1 << (b & 63)
@@ -715,10 +805,22 @@ func observeGrammarByte(v *ViewFacts, b byte, i int, ident bool, lastKind byte) 
 	return lastKind
 }
 
-func (l *wordState) step(lex *grammarLexicon, b byte, i int, ident bool, seen uint64) uint64 {
+func (l *wordState) pushIdent(ident bool) {
+	l.prevIdent <<= 1
+	if ident {
+		l.prevIdent |= 1
+	}
+}
+func (l *wordState) advanceJoint(m *jointLex, b byte) uint64 {
+	q := m.next[int(l.ac[0])+int(m.alpha[b])]
+	l.ac[0] = q & 32767
+	if q < 32768 {
+		return 0
+	}
+	return m.hits[(q&32767)>>(m.shift&15)]
+}
+func (l *wordState) advancePair(lex *grammarLexicon, b byte) uint64 {
 	var hits uint64
-	// Exact and ASCII-folded machines have independent states. Keep
-	// their indices constant and avoid copying the pair for every byte.
 	if m := lex.ac[0]; m != nil {
 		l.ac[0], hits, _ = m.Step(l.ac[0], b)
 	}
@@ -727,6 +829,20 @@ func (l *wordState) step(lex *grammarLexicon, b byte, i int, ident bool, seen ui
 		l.ac[1], folded, _ = m.Step(l.ac[1], b)
 		hits |= folded
 	}
+
+	return hits
+}
+func (l *wordState) step(lex *grammarLexicon, b byte, i int, ident bool, seen uint64) uint64 {
+	var hits uint64
+	if j := lex.combined; j != nil {
+		hits = l.advanceJoint(j, b)
+	} else {
+		hits = l.advancePair(lex, b)
+	}
+	return l.matchOutputs(lex, i, ident, seen, hits)
+}
+
+func (l *wordState) matchOutputs(lex *grammarLexicon, i int, ident bool, seen, hits uint64) uint64 {
 	hits &^= seen
 	l.suffix = hits & lex.modes[WordSuffix]
 	direct := hits & lex.modes[WordContains]
@@ -746,10 +862,7 @@ func (l *wordState) step(lex *grammarLexicon, b byte, i int, ident bool, seen ui
 			}
 		}
 	}
-	l.prevIdent <<= 1
-	if ident {
-		l.prevIdent |= 1
-	}
+	l.pushIdent(ident)
 	return direct
 }
 
