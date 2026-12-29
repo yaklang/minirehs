@@ -660,18 +660,9 @@ func TestC99DomainPurityGate(t *testing.T) {
 	// BYTE_JWT) while Main Session completes B1 MessageSession refactor.
 	// Every other C99 file (morpheme_fast.h, morph_block.h, morpheme_tables.h,
 	// raw_block.h, and any new file) has an unconditional ceiling of 0.
-	pendingB1ABIRatchet := map[string]int{
-		"ragel/stream_fast.h":        26,
-		"ragel/stream_fast.c":        87,
-		"ragel/stream_decode_fast.c": 54,
-	}
-	// Temporary monotonic ratchet ONLY for pre-F2 single-byte char-comparison
-	// smuggling ('e','y','J' in stream_fast.c; 'b','g','q','f' in stream_decode_fast.c).
-	// Every other C99 file has an unconditional ceiling of 0.
-	pendingB1CharSmuggleRatchet := map[string]int{
-		"ragel/stream_fast.c":        1,
-		"ragel/stream_decode_fast.c": 2,
-	}
+	pendingB1ABIRatchet := map[string]int{}
+	// All C99 files permanently enforce 0 consecutive char-comparison smuggling.
+	pendingB1CharSmuggleRatchet := map[string]int{}
 
 	scanned := 0
 	for _, root := range scanDirs {

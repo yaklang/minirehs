@@ -3134,7 +3134,8 @@ func (p *Program) prepareLane(data []byte, initCtx ContextFlag, opts *StreamOpti
 		}
 	}
 	if opts.EnableBase64Peek {
-		sc.b64State.reset()
+		pfx, pfxLen := p.b64PriorityPrefix()
+		sc.b64State.resetWithPrefix(pfx, pfxLen)
 	}
 	lazyWin := opts.LazySpectrum && sc.content.enabled == 0
 	lazySpec := lazyWin && !opts.EnableZeroSignalFast
@@ -3581,11 +3582,11 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 				p.stepTrackExtras(sc, &sc.rawTrack, TrackRaw, data, data, i, b, preDFAMask, preSubMask)
 			}
 
-			// 4b. Track Base64/JWT after stepTrackByte so code-fence provenance reflects any opening fence at i
+			// 4b. Track Base64/priority-prefix after stepTrackByte so code-fence provenance reflects any opening fence at i
 			if opts.EnableBase64Peek && i < decLimit {
 				bt := &sc.b64State
-				if bt.jwtActive || bt.jwtPos != 0 || bt.curPad != 0 || b64BodyLUT[b] != (bt.curStart >= 0) ||
-					(b == 'e' && decLimit-i > 2 && data[i+1] == 'y' && data[i+2] == 'J') {
+				if bt.pfxActive || bt.pfxPos != 0 || bt.curPad != 0 || b64BodyLUT[b] != (bt.curStart >= 0) ||
+					(bt.pfxLen == 3 && b == bt.pfx[0] && decLimit-i > 2 && data[i+1] == bt.pfx[1] && data[i+2] == bt.pfx[2]) {
 					sc.b64State.step(b, i, (sc.rawTrack.ctx&CtxCodeFenceMask) != 0)
 				}
 			}
@@ -3755,7 +3756,7 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 }
 
 func (p *Program) prepareB64Stage(data []byte, opts *StreamOptions, sc *Scratch, lv *scanLoopVars) {
-	if bt := &sc.b64State; bt.curStart >= 0 || bt.bestTo > bt.bestFrom || bt.jwtEnd > bt.jwtStart || bt.jwtMatched {
+	if bt := &sc.b64State; bt.curStart >= 0 || bt.bestTo > bt.bestFrom || bt.pfxEnd > bt.pfxStart || bt.pfxMatched {
 		allB64Fenced := bt.finish(data, lv.decLimit, &sc.b64Buf, &sc.Stats, lv.collectMorph)
 		if sc.Stats.B64Len > 0 {
 			sc.b64Track.start(p, TrackBase64, 0, opts, lv)
@@ -3797,7 +3798,7 @@ func (p *Program) finishDecodedAndB64Stage(data []byte, initCtx ContextFlag, opt
 		}
 	}
 
-	// Finalize Base64/JWT extraction & execute TrackBase64 + B64Sketch12
+	// Finalize Base64/priority-prefix extraction & execute TrackBase64 + B64Sketch12
 	if opts.EnableBase64Peek {
 		// The arena resolves the candidate before scheduling derived tracks.
 		// An empty selection is final too. Only a standalone scan owns it here.
@@ -3950,7 +3951,7 @@ func (opts *StreamOptions) validRoles() bool {
 //   - Optional online byte morphology, UTF-8 validity, sliding window entropy, and 12-d N-gram sketches
 //   - Causal TrackRaw pattern/chain/flag/slot/callback/sub-machine state transitions
 //   - Optional lazy multi-layer inline decoding into TrackDecoded (with 384B lookahead lag)
-//   - Optional Base64/JWT extraction & EOF TrackBase64 execution
+//   - Optional Base64/priority-prefix extraction & EOF TrackBase64 execution
 //
 // Zero heap allocations when Scratch is reused and MaxDecodeBytes <= DefaultMaxDecodeBytes.
 func (p *Program) ScanStream(data []byte, initCtx ContextFlag, opts StreamOptions, sc *Scratch) (ContextFlag, error) {

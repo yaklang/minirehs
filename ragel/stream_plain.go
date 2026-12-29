@@ -115,8 +115,8 @@ func (p *Program) plainPrefix(data []byte, start int, dst []byte, sc *Scratch, l
 			continue
 		}
 		bt := &sc.b64State
-		if bt.jwtActive || bt.jwtPos != 0 || bt.curPad != 0 || (info&plainB64 != 0) != (bt.curStart >= 0) ||
-			b == 'e' && lv.decLimit-i > 2 && data[i+1] == 'y' && data[i+2] == 'J' {
+		if bt.pfxActive || bt.pfxPos != 0 || bt.curPad != 0 || (info&plainB64 != 0) != (bt.curStart >= 0) ||
+			(bt.pfxLen == 3 && b == bt.pfx[0] && lv.decLimit-i > 2 && data[i+1] == bt.pfx[1] && data[i+2] == bt.pfx[2]) {
 			bt.step(b, i, (tr.ctx&CtxCodeFenceMask) != 0)
 		}
 		switch b {

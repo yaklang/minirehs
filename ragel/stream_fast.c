@@ -572,7 +572,7 @@ enum {
     BYTE_LINE = 1u << 20,
     BYTE_SPACE = 1u << 21,
     BYTE_PLUS = 1u << 22,
-    BYTE_JWT = 1u << 23,
+    BYTE_B64_LEAD0 = 1u << 23,
     BYTE_PROD_SHIFT = 24,
     BYTE_SD_FORK = 1u << 31
 };
@@ -585,7 +585,7 @@ void ragel_c_prog_set_starters(ragel_c_prog *p, const uint64_t *accept1, const u
             ((uint32_t)ragel_sd_lead[b] << BYTE_LEAD_SHIFT) |
             (ragel_b64_body_lut[b] ? BYTE_B64 : 0) | (ragel_trim_ws_lut[b] ? BYTE_TRIM : 0) |
             ((b == '\r' || b == '\n') ? BYTE_LINE : 0) | (b == ' ' ? BYTE_SPACE : 0) |
-            (b == '+' ? BYTE_PLUS : 0) | (b == 'e' ? BYTE_JWT : 0) |
+            (b == '+' ? BYTE_PLUS : 0) |
             (ragel_sd_lead[b] == RAGEL_SD_FORK ? BYTE_SD_FORK : 0);
     }
     memcpy(p->starter_second, second, sizeof(p->starter_second));
@@ -980,7 +980,7 @@ static void ragel_compile_plain(ragel_c_prog *p) {
         if (prop & BYTE_LINE) head |= PAIR_LINE;
         if (prop & BYTE_SD_FORK) {
             switch (b) {
-                // Mirror sd_has_utf8_evasion_at for leads with a narrow
+                // Mirror sd_has_utf8_norm_at for leads with a narrow
                 // continuation set. Share bits with ASCII pairs. An
                 // alias only requests a closer look by the decoder.
                 case '0': case 0xe5: head |= PAIR_HEX; break;
@@ -1131,6 +1131,29 @@ void ragel_c_prog_finalize(ragel_c_prog *p) {
         if (ragel_b64_body_lut[x]) {
             p->raw_b64_nibble[x & 15] |= (uint8_t)(1u << (x >> 4));
         }
+    }
+
+    p->b64_pfx0 = 0;
+    memset(p->b64_pfx_mask, 0, sizeof(p->b64_pfx_mask));
+    for (unsigned b = 0; b < 256; ++b) {
+        p->byte_props[b] &= ~BYTE_B64_LEAD0;
+    }
+    if (p->b64_pfx_len == 3) {
+        p->b64_pfx0 = p->b64_pfx[0];
+        p->byte_props[p->b64_pfx0] |= BYTE_B64_LEAD0;
+        for (int k = 0; k < 3; ++k) {
+            uint8_t c = p->b64_pfx[k];
+            p->b64_pfx_mask[c >> 6] |= UINT64_C(1) << (c & 63);
+        }
+    }
+
+    memset(p->pct_alias_lead_mask, 0, sizeof(p->pct_alias_lead_mask));
+    if (p->pct_alias_count > RAGEL_MAX_PCT_ALIASES) {
+        p->pct_alias_count = RAGEL_MAX_PCT_ALIASES;
+    }
+    for (uint8_t k = 0; k < p->pct_alias_count; ++k) {
+        uint8_t c0 = p->pct_aliases[k].p1[0];
+        p->pct_alias_lead_mask[c0 >> 6] |= UINT64_C(1) << (c0 & 63);
     }
 
     if (p->ac_use32 || !p->ac_trans16) return;
@@ -3040,55 +3063,60 @@ static RAGEL_NOINLINE double ragel_win24_entropy(const uint8_t *seg, uint8_t *f)
 
 /* Outside a run, non-body bytes have no effect. Inside a run, a body
  * byte extends it implicitly through its position. Padding and partial
- * JWT prefixes require a transition for either input class (0 or 1).
+ * priority prefixes require a transition for either input class (0 or 1).
  * Recompute this local cache on every return from the Go slow path. */
 static inline uint8_t ragel_b64_skip_class(const ragel_c_scan_state *st) {
-    if (st->b64_cur_pad | st->b64_jwt_active | st->b64_jwt_pos) return 2;
+    if (st->b64_cur_pad | st->b64_pfx_active | st->b64_pfx_pos) return 2;
     return (uint8_t)(st->b64_cur_start >= 0);
 }
 
-static RAGEL_NOINLINE void ragel_b64_jwt(ragel_c_scan_state *st, uint8_t b, int32_t i, uint8_t in_fence) {
-    if (!st->b64_jwt_matched) {
-        if (st->b64_jwt_active) {
+static RAGEL_NOINLINE void ragel_b64_prefix(const ragel_c_prog *p, ragel_c_scan_state *st, uint8_t b, int32_t i, uint8_t in_fence) {
+    if (!st->b64_pfx_matched) {
+        if (st->b64_pfx_active) {
             if (ragel_b64_body_lut[b]) {
-                st->b64_jwt_end = i + 1;
+                st->b64_pfx_end = i + 1;
             } else {
-                int32_t l = st->b64_jwt_end - st->b64_jwt_start;
+                int32_t l = st->b64_pfx_end - st->b64_pfx_start;
                 if (l >= 12 && l <= 320) {
-                    st->b64_jwt_matched = 1;
+                    st->b64_pfx_matched = 1;
                 }
-                st->b64_jwt_active = 0;
-                st->b64_jwt_pos = 0;
+                st->b64_pfx_active = 0;
+                st->b64_pfx_pos = 0;
             }
         }
-        if (!st->b64_jwt_matched && !st->b64_jwt_active) {
-            int32_t jp = st->b64_jwt_pos;
-            if (jp == 0) {
-                if (b == 'e') st->b64_jwt_pos = 1;
-            } else if (jp == 1) {
-                if (b == 'y') st->b64_jwt_pos = 2;
-                else if (b == 'e') st->b64_jwt_pos = 1;
-                else st->b64_jwt_pos = 0;
+        if (!st->b64_pfx_matched && !st->b64_pfx_active) {
+            const uint8_t p0 = p->b64_pfx[0];
+            const uint8_t p1 = p->b64_pfx[1];
+            const uint8_t p2 = p->b64_pfx[2];
+            int32_t pp = st->b64_pfx_pos;
+            if (pp == 0) {
+                if (b == p0) st->b64_pfx_pos = 1;
+            } else if (pp == 1) {
+                if (b == p1) st->b64_pfx_pos = 2;
+                else if (b == p0) st->b64_pfx_pos = 1;
+                else st->b64_pfx_pos = 0;
             } else {
-                if (b == 'J') {
-                    st->b64_jwt_active = 1;
-                    st->b64_jwt_start = i - 2;
-                    st->b64_jwt_end = i + 1;
-                    st->b64_jwt_in_fence = in_fence;
-                    st->b64_jwt_pos = 0;
-                } else if (b == 'e') {
-                    st->b64_jwt_pos = 1;
+                if (b == p2) {
+                    st->b64_pfx_active = 1;
+                    st->b64_pfx_start = i - 2;
+                    st->b64_pfx_end = i + 1;
+                    st->b64_pfx_in_fence = in_fence;
+                    st->b64_pfx_pos = 0;
+                } else if (p0 == p1 && b == p0) {
+                    st->b64_pfx_pos = 2;
+                } else if (b == p0) {
+                    st->b64_pfx_pos = 1;
                 } else {
-                    st->b64_jwt_pos = 0;
+                    st->b64_pfx_pos = 0;
                 }
             }
         }
     }
 }
 
-static inline RAGEL_FORCEINLINE void ragel_b64_step(ragel_c_scan_state *st, uint8_t b, int32_t i, uint8_t in_fence) {
-    if (b == 'e' || st->b64_jwt_pos || st->b64_jwt_active)
-        ragel_b64_jwt(st, b, i, in_fence);
+static inline RAGEL_FORCEINLINE void ragel_b64_step(const ragel_c_prog *p, ragel_c_scan_state *st, uint8_t b, int32_t i, uint8_t in_fence) {
+    if (p->b64_pfx_len == 3 && (b == p->b64_pfx0 || st->b64_pfx_pos || st->b64_pfx_active))
+        ragel_b64_prefix(p, st, b, i, in_fence);
 
     if (ragel_b64_body_lut[b]) {
         if (st->b64_cur_pad > 0) {
@@ -4285,19 +4313,19 @@ static inline int ragel_plain_can_ignore_fork(const uint8_t *data, int32_t i, in
 }
 
 #if defined(RAGEL_RAW_AVX2) || defined(RAGEL_RAW_NEON)
-// Only changes between token and delimiter, padding and JWT leads can
-// change an idle tracker. While padding or a JWT is live, the next byte
+// Only changes between token and delimiter, padding and priority-prefix leads can
+// change an idle tracker. While padding or a priority prefix is live, the next byte
 // must be delivered too. Resume skipping as soon as the state settles.
-static inline uint8_t ragel_b64_block(ragel_c_scan_state *st, const uint8_t *data,
+static inline uint8_t ragel_b64_block(const ragel_c_prog *p, ragel_c_scan_state *st, const uint8_t *data,
                                       int32_t i, int32_t limit, uint8_t fence,
                                       uint8_t body, uint32_t bits, uint32_t special,
                                       uint32_t mask) {
     uint32_t edges = (bits ^ ((bits << 1) | (uint32_t)(body == 1))) & mask;
     if (RAGEL_UNLIKELY(body > 1 || special)) {
-        if (st->b64_jwt_active && !st->b64_cur_pad && st->b64_cur_start >= 0 && bits == mask) {
-            // No delimiter, so neither the final JWT length nor its
+        if (st->b64_pfx_active && !st->b64_cur_pad && st->b64_cur_start >= 0 && bits == mask) {
+            // No delimiter, so neither the final priority-prefix length nor its
             // validity is known yet. Keep both starts and their fences.
-            st->b64_jwt_end = i + (mask == UINT32_MAX ? 32 : 16);
+            st->b64_pfx_end = i + (mask == UINT32_MAX ? 32 : 16);
             return 2;
         }
         uint32_t events = edges | special | (body > 1);
@@ -4307,8 +4335,9 @@ static inline uint8_t ragel_b64_block(ragel_c_scan_state *st, const uint8_t *dat
             int32_t at = i + (int32_t)bit;
             uint8_t b = data[at];
             if (((bits >> bit) & 1u) != body ||
-                (b == 'e' && limit - at > 2 && data[at + 1] == 'y' && data[at + 2] == 'J')) {
-                ragel_b64_step(st, b, at, fence);
+                (p->b64_pfx_len == 3 && b == p->b64_pfx0 && limit - at > 2 &&
+                 data[at + 1] == p->b64_pfx[1] && data[at + 2] == p->b64_pfx[2])) {
+                ragel_b64_step(p, st, b, at, fence);
                 body = ragel_b64_skip_class(st);
                 if (body > 1) events |= ((2u << bit) & mask);
             }
@@ -4409,8 +4438,9 @@ static void ragel_b64_avx2_range(
         const __m256i tbl_hi = raw_table(raw_high);
         const __m256i tbl_b64 = raw_table(p->raw_b64_nibble);
         const __m256i v_eq = _mm256_set1_epi8('=');
-        const __m256i v_e = _mm256_set1_epi8('e');
-        const __m256i v_y = _mm256_set1_epi8('y');
+        const int has_pfx = p->b64_pfx_len == 3;
+        const __m256i v_p0 = _mm256_set1_epi8((char)p->b64_pfx[0]);
+        const __m256i v_p1 = _mm256_set1_epi8((char)p->b64_pfx[1]);
 
         while (end - i >= 32 && n - i > 32) {
             __m256i v = _mm256_loadu_si256((const __m256i *)(data + i));
@@ -4420,11 +4450,14 @@ static void ragel_b64_avx2_range(
             __m256i hi = _mm256_shuffle_epi8(tbl_hi, idx);
             __m256i bm = _mm256_and_si256(_mm256_shuffle_epi8(tbl_b64, lo), hi);
             uint32_t b64m = (~(uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(bm, zero))) & ~hi_m;
-            __m256i vn = _mm256_loadu_si256((const __m256i *)(data + i + 1));
             uint32_t eq_m = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, v_eq));
-            uint32_t ey_m = (uint32_t)_mm256_movemask_epi8(_mm256_and_si256(_mm256_cmpeq_epi8(v, v_e), _mm256_cmpeq_epi8(vn, v_y)));
-            body = ragel_b64_block(st, data, i, dec_limit, in_fence, body, b64m,
-                                   eq_m | ey_m, UINT32_MAX);
+            uint32_t pfx_m = 0;
+            if (has_pfx) {
+                __m256i vn = _mm256_loadu_si256((const __m256i *)(data + i + 1));
+                pfx_m = (uint32_t)_mm256_movemask_epi8(_mm256_and_si256(_mm256_cmpeq_epi8(v, v_p0), _mm256_cmpeq_epi8(vn, v_p1)));
+            }
+            body = ragel_b64_block(p, st, data, i, dec_limit, in_fence, body, b64m,
+                                   eq_m | pfx_m, UINT32_MAX);
             i += 32;
         }
     }
@@ -4433,8 +4466,8 @@ static void ragel_b64_avx2_range(
         uint8_t b = data[i];
         uint32_t info = p->byte_props[b];
         if ((info & BYTE_B64) != (uint32_t)body * BYTE_B64 ||
-            ((info & BYTE_JWT) && dec_limit - i > 2 && data[i + 1] == 'y' && data[i + 2] == 'J')) {
-            ragel_b64_step(st, b, i, in_fence);
+            ((info & BYTE_B64_LEAD0) && dec_limit - i > 2 && data[i + 1] == p->b64_pfx[1] && data[i + 2] == p->b64_pfx[2])) {
+            ragel_b64_step(p, st, b, i, in_fence);
             body = ragel_b64_skip_class(st);
         }
     }
@@ -4453,21 +4486,22 @@ static void ragel_b64_neon_range(
         const uint8x16_t tbl_hi = vld1q_u8(raw_high);
         const uint8x16_t tbl_b64 = vld1q_u8(p->raw_b64_nibble);
         const uint8x16_t v_eq = vdupq_n_u8('=');
-        const uint8x16_t v_e = vdupq_n_u8('e');
-        const uint8x16_t v_y = vdupq_n_u8('y');
+        const int has_pfx = p->b64_pfx_len == 3;
+        const uint8x16_t v_p0 = vdupq_n_u8(p->b64_pfx[0]);
+        const uint8x16_t v_p1 = vdupq_n_u8(p->b64_pfx[1]);
 
         while (end - i >= 16 && n - i > 16) {
             uint8x16_t v = vld1q_u8(data + i);
             uint8x16_t lo = vandq_u8(v, mask15);
             uint8x16_t hi = vqtbl1q_u8(tbl_hi, vshrq_n_u8(v, 4));
             uint8x16_t b64m = vtstq_u8(vqtbl1q_u8(tbl_b64, lo), hi);
-            uint8x16_t vn = vld1q_u8(data + i + 1);
-            uint8x16_t special = vorrq_u8(
-                vceqq_u8(v, v_eq),
-                vandq_u8(vceqq_u8(v, v_e), vceqq_u8(vn, v_y))
-            );
+            uint8x16_t special = vceqq_u8(v, v_eq);
+            if (has_pfx) {
+                uint8x16_t vn = vld1q_u8(data + i + 1);
+                special = vorrq_u8(special, vandq_u8(vceqq_u8(v, v_p0), vceqq_u8(vn, v_p1)));
+            }
             uint32_t both = raw_bits_pair(b64m, special);
-            body = ragel_b64_block(st, data, i, dec_limit, in_fence, body, both & UINT16_MAX,
+            body = ragel_b64_block(p, st, data, i, dec_limit, in_fence, body, both & UINT16_MAX,
                                    both >> 16, UINT16_MAX);
             i += 16;
         }
@@ -4477,8 +4511,8 @@ static void ragel_b64_neon_range(
         uint8_t b = data[i];
         uint32_t info = p->byte_props[b];
         if ((info & BYTE_B64) != (uint32_t)body * BYTE_B64 ||
-            ((info & BYTE_JWT) && dec_limit - i > 2 && data[i + 1] == 'y' && data[i + 2] == 'J')) {
-            ragel_b64_step(st, b, i, in_fence);
+            ((info & BYTE_B64_LEAD0) && dec_limit - i > 2 && data[i + 1] == p->b64_pfx[1] && data[i + 2] == p->b64_pfx[2])) {
+            ragel_b64_step(p, st, b, i, in_fence);
             body = ragel_b64_skip_class(st);
         }
     }
@@ -4502,8 +4536,8 @@ static RAGEL_NOINLINE void ragel_b64_range(
         uint8_t b = data[k];
         uint32_t info = props[b];
         if ((info & BYTE_B64) != (uint32_t)body * BYTE_B64 ||
-            ((info & BYTE_JWT) && dec_limit - k > 2 && data[k + 1] == 'y' && data[k + 2] == 'J')) {
-            ragel_b64_step(st, b, k, in_fence);
+            ((info & BYTE_B64_LEAD0) && dec_limit - k > 2 && data[k + 1] == p->b64_pfx[1] && data[k + 2] == p->b64_pfx[2])) {
+            ragel_b64_step(p, st, b, k, in_fence);
             body = ragel_b64_skip_class(st);
         }
     }
@@ -4514,17 +4548,20 @@ static RAGEL_NOINLINE void ragel_b64_range(
 #ifdef RAGEL_BLOCK_STATS
 // Called after morphology has committed a superset of the full peek
 // window and before any of it was passed to the Base64 tracker.
-// No uppercase means neither an eyJ header nor an eligible best run.
-// For a single unpadded body, leave length and decoding to finish.
-static inline int ragel_b64_whole(ragel_c_scan_state *st, int32_t dec_limit, uint8_t in_fence) {
+// When no configured priority prefix can match and no uppercase byte is
+// present, no candidate is eligible. For a single unpadded body, leave
+// length and decoding to finish.
+static inline int ragel_b64_whole(const ragel_c_prog *p, ragel_c_scan_state *st, int32_t dec_limit, uint8_t in_fence) {
     if (dec_limit < 12) return 1;
     const uint64_t *mask = st->raw_byte_mask;
     const uint64_t upper = UINT64_C(0x3ffffff) << ('A' - 64);
-    if (!(mask[1] & upper)) return 1;
-    const uint64_t jwt = (UINT64_C(1) << ('J' - 64)) | (UINT64_C(1) << ('e' - 64)) |
-                         (UINT64_C(1) << ('y' - 64));
-    const int may_jwt = (mask[1] & jwt) == jwt;
-    if (!may_jwt) {
+    const int may_pfx = p->b64_pfx_len == 3 &&
+        (mask[0] & p->b64_pfx_mask[0]) == p->b64_pfx_mask[0] &&
+        (mask[1] & p->b64_pfx_mask[1]) == p->b64_pfx_mask[1] &&
+        (mask[2] & p->b64_pfx_mask[2]) == p->b64_pfx_mask[2] &&
+        (mask[3] & p->b64_pfx_mask[3]) == p->b64_pfx_mask[3];
+    if (!may_pfx) {
+        if (!(mask[1] & upper)) return 1;
         if (dec_limit < 16) return 1;
         const uint64_t punct0 = (UINT64_C(1) << '+') | (UINT64_C(1) << '-') |
                                 (UINT64_C(1) << '/') | (UINT64_C(1) << '=');
@@ -4534,7 +4571,7 @@ static inline int ragel_b64_whole(ragel_c_scan_state *st, int32_t dec_limit, uin
     const uint64_t low = (UINT64_C(0x3ff) << '0') | (UINT64_C(1) << '+') |
                          (UINT64_C(1) << '-') | (UINT64_C(1) << '/');
     const uint64_t high = upper | (UINT64_C(0x3ffffff) << ('a' - 64)) | (UINT64_C(1) << ('_' - 64));
-    if (may_jwt || ((mask[0] & ~low) | (mask[1] & ~high) | mask[2] | mask[3])) return 0;
+    if (may_pfx || ((mask[0] & ~low) | (mask[1] & ~high) | mask[2] | mask[3])) return 0;
     st->b64_cur_start = 0;
     st->b64_cur_in_fence = in_fence;
     return 1;
@@ -5055,7 +5092,7 @@ static inline int ragel_fork_literal(const ragel_c_sd_state *sd,
         case '$': return n < 5 || src[1] != '{';
         case '<': return n < 3 || src[2] != '>';
         case '"':
-        case 0x27: return !sd->s0_strip_shell_empty_q || n < 2 || src[1] != src[0];
+        case 0x27: return !sd->s0_strip_empty_quotes || n < 2 || src[1] != src[0];
         default: return 0;
     }
 }
@@ -5171,6 +5208,12 @@ static RAGEL_NOINLINE int32_t ragel_fork_prefix(
         int size = 1;
         if (cell & EMIT_DISPATCH) {
             unsigned escaped = (cell & EMIT_PERCENT) && dec_limit - i >= 3 ? ragel_pct_lookup(data + i) : 0;
+            if (escaped && RAGEL_UNLIKELY(p->pct_alias_count && dec_limit - i >= 6 && data[i + 3] == '%')) {
+                uint8_t c1 = ragel_lower_lut[data[i + 1]];
+                if ((p->pct_alias_lead_mask[c1 >> 6] & (UINT64_C(1) << (c1 & 63))) != 0) {
+                    escaped = 0;
+                }
+            }
             if (escaped) {
                 uint8_t b1 = data[i + 1], b2 = data[i + 2];
                 lower = (uint8_t)escaped;
@@ -5206,7 +5249,7 @@ static RAGEL_NOINLINE int32_t ragel_fork_prefix(
                 if (emit >= 0) {
                     if (sd_count_triple(q1d[k - 1], data + i, dec_limit - i)) {
                         sd->hex_uni_esc++;
-                        sd->evasion_unicode_hits++;
+                        sd->confusable_seq_hits++;
                         sd->bidi_mark_hits += sd_bidi_mark(data + i);
                     }
                     s0_changed = 1;
@@ -5650,11 +5693,11 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
             }
         }
 
-        // A JWT can begin inside a body run. Look ahead only within the decode budget.
+        // A priority prefix can begin inside a body run. Look ahead only within the decode budget.
         if (!b64_deferred && enable_b64 && i < dec_limit &&
             (((info & BYTE_B64) != (uint32_t)b64_class * BYTE_B64) ||
-             ((info & BYTE_JWT) && dec_limit - i > 2 && data[i + 1] == 'y' && data[i + 2] == 'J'))) {
-            ragel_b64_step(st, b, i, post_fence);
+             ((info & BYTE_B64_LEAD0) && dec_limit - i > 2 && data[i + 1] == prog->b64_pfx[1] && data[i + 2] == prog->b64_pfx[2]))) {
+            ragel_b64_step(prog, st, b, i, post_fence);
             b64_class = ragel_b64_skip_class(st);
         }
 
@@ -5763,7 +5806,7 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
         ragel_morph_chunk(prog, st, freq256, roles48, has_role_lut ? role_lut : NULL,
                           data + commit_start, commit_start, (unsigned)(i - commit_start), syntax);
         if (b64_deferred && b64_cursor < i && b64_cursor < dec_limit &&
-            !(b64_cursor == 0 && i >= dec_limit && ragel_b64_whole(st, dec_limit, b64_fence))) {
+            !(b64_cursor == 0 && i >= dec_limit && ragel_b64_whole(prog, st, dec_limit, b64_fence))) {
             int32_t b64_end = i < dec_limit ? i : dec_limit;
             ragel_b64_range(prog, st, data, b64_cursor, b64_end, dec_limit, n, b64_fence, &b64_class);
         }
@@ -6006,7 +6049,7 @@ maybe_fuse_dec:
                         cgo->sd.hex_uni_esc != 0 ||
                         cgo->sd.html_ent_count != 0 ||
                         cgo->sd.html_numeric_ascii != 0 ||
-                        cgo->sd.evasion_unicode_hits != 0 ||
+                        cgo->sd.confusable_seq_hits != 0 ||
                         cgo->sd.bidi_mark_hits != 0 ||
                         cgo->sd.latin_fold_hits != 0 ||
                         cgo->sd.latin_infix_hits != 0 ||

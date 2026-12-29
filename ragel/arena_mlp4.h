@@ -866,7 +866,7 @@ static inline void ragel_mlp4_flush_chunk(
                                   m->has_role_lut ? role_lut : NULL, job->data, 0, (unsigned)adv, m->syntax);
                 if (m->enable_b64 && st->dec_limit > 0) {
                     uint8_t b64_fence = (st->ctx & RAGEL_CTX_CODE_FENCE_MASK) != 0;
-                    if (!(adv >= st->dec_limit && ragel_b64_whole(st, st->dec_limit, b64_fence))) {
+                    if (!(adv >= st->dec_limit && ragel_b64_whole(prog, st, st->dec_limit, b64_fence))) {
                         uint8_t b64_class = ragel_b64_skip_class(st);
                         int32_t b64_end = adv < st->dec_limit ? adv : st->dec_limit;
                         ragel_b64_range(prog, st, job->data, 0, b64_end, st->dec_limit, st->n, b64_fence, &b64_class);

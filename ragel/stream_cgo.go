@@ -55,6 +55,8 @@ var (
 	_ [C.RAGEL_MAX_REGS - MaxRegs]byte
 	_ [MaxParallelDFAs - C.RAGEL_MAX_PRODS]byte
 	_ [C.RAGEL_MAX_PRODS - MaxParallelDFAs]byte
+	_ [MaxPercentAliases - C.RAGEL_MAX_PCT_ALIASES]byte
+	_ [C.RAGEL_MAX_PCT_ALIASES - MaxPercentAliases]byte
 	_ [MaxCategories - C.RAGEL_MAX_CATEGORIES]byte
 	_ [C.RAGEL_MAX_CATEGORIES - MaxCategories]byte
 	_ [int(CtxCodeFenceMask) - C.RAGEL_CTX_CODE_FENCE_MASK]byte
@@ -1033,12 +1035,32 @@ func (p *Program) initC99Fast() {
 			cp.prefix_limit[i] = C.uint16_t(t.limit[i])
 		}
 	}
-	if sp := p.splitPrefixes; sp != nil && sp.count > 0 {
-		cp.split_prefix_len_mask = C.uint32_t(sp.lenMask)
-		cp.split_prefix_count = C.uint8_t(sp.count)
-		for i := uint8(0); i < sp.count; i++ {
-			for j := 0; j < 16; j++ {
-				cp.split_prefixes[i][j] = C.uint8_t(sp.words[i][j])
+	if sp := p.splitPrefixes; sp != nil {
+		if sp.count > 0 {
+			cp.split_prefix_len_mask = C.uint32_t(sp.lenMask)
+			cp.split_prefix_count = C.uint8_t(sp.count)
+			for i := uint8(0); i < sp.count; i++ {
+				for j := 0; j < 16; j++ {
+					cp.split_prefixes[i][j] = C.uint8_t(sp.words[i][j])
+				}
+			}
+		}
+		if sp.b64PfxLen == 3 {
+			cp.b64_pfx_len = 3
+			cp.b64_pfx[0] = C.uint8_t(sp.b64Pfx[0])
+			cp.b64_pfx[1] = C.uint8_t(sp.b64Pfx[1])
+			cp.b64_pfx[2] = C.uint8_t(sp.b64Pfx[2])
+		}
+		if sp.pctAliases.count > 0 {
+			cp.pct_alias_count = C.uint8_t(sp.pctAliases.count)
+			for i := uint8(0); i < sp.pctAliases.count; i++ {
+				a := sp.pctAliases.entries[i]
+				cp.pct_aliases[i] = C.ragel_c_pct_alias{
+					p1:     [2]C.uint8_t{C.uint8_t(a.p1[0]), C.uint8_t(a.p1[1])},
+					p2:     [2]C.uint8_t{C.uint8_t(a.p2[0]), C.uint8_t(a.p2[1])},
+					out:    C.uint8_t(a.out),
+					p1_hex: boolToU8(a.p1Hex),
+				}
 			}
 		}
 	}
@@ -1072,7 +1094,7 @@ func (p *Program) initC99Decoder(sc *Scratch, rawTotal, decLimit, decCap int, mo
 		sd.prefix_program = C.uintptr_t(uintptr(p.cProg))
 	}
 	sd.split_program = 0
-	if p.splitPrefixes != nil && p.splitPrefixes.count > 0 {
+	if p.splitPrefixes != nil && (p.splitPrefixes.count > 0 || p.splitPrefixes.pctAliases.count > 0) {
 		sd.split_program = C.uintptr_t(uintptr(p.cProg))
 	}
 	sd.prefix_sum, sd.prefix_stop = 0, 0
@@ -1092,10 +1114,10 @@ func (p *Program) initC99Decoder(sc *Scratch, rawTotal, decLimit, decCap int, mo
 	sd.json_string = boolToU8(decMode == regionJSONString)
 	sd.s0_convert_query_plus = 0
 	sd.s0_short_flags_checked = 0
-	sd.s0_strip_json_split = 0
-	sd.s0_strip_shell_dbl_bs = 0
-	sd.s0_strip_shell_empty_q = 0
-	sd.s0_strip_esc_el_braces = 0
+	sd.s0_strip_delim_split = 0
+	sd.s0_strip_doubled_bs = 0
+	sd.s0_strip_empty_quotes = 0
+	sd.s0_strip_esc_braces = 0
 	sd.raw_decode_flags = 0
 	sd.norm_decode_flags = 0
 	if !wasForked && sd.norm_valid_utf8 == 1 {
@@ -1119,7 +1141,7 @@ func (p *Program) initC99Decoder(sc *Scratch, rawTotal, decLimit, decCap int, mo
 	sd.hex_uni_esc = 0
 	sd.json_ascii_escapes = 0
 	sd.html_numeric_ascii = 0
-	sd.evasion_unicode_hits = 0
+	sd.confusable_seq_hits = 0
 	sd.bidi_mark_hits = 0
 	sd.latin_fold_hits = 0
 	sd.latin_infix_hits = 0
@@ -1245,7 +1267,7 @@ func (p *Program) finishC99Decoder(sc *Scratch, enableSk bool, decSketchCur *int
 	sc.Stats.HexUniEsc = int(sd.hex_uni_esc)
 	sc.Stats.JSONASCIIEscapes = int(sd.json_ascii_escapes)
 	sc.Stats.HTMLNumericASCII = int(sd.html_numeric_ascii)
-	sc.Stats.EvasionUnicodeHits = int(sd.evasion_unicode_hits)
+	sc.Stats.EvasionUnicodeHits = int(sd.confusable_seq_hits)
 	sc.Stats.BidiMarkHits = int(sd.bidi_mark_hits)
 	sc.Stats.LatinFoldHits = int(sd.latin_fold_hits)
 	sc.Stats.LatinInfixHits = int(sd.latin_infix_hits)
@@ -1631,7 +1653,8 @@ func (p *Program) compileNativeStart(o *StreamOptions, k *regionKernel) *nativeR
 	sc.rawTrack.trackKind = TrackRaw
 	sc.rawTrack.resetCore(0, 0, 0, p)
 	if o.EnableBase64Peek {
-		sc.b64State.reset()
+		pfx, pfxLen := p.b64PriorityPrefix()
+		sc.b64State.resetWithPrefix(pfx, pfxLen)
 	}
 	lv := scanLoopVars{prevRole: -1, nextWinEnd: -1, winStep: 12, collectMorph: o.CollectMorphology, needQB: o.CollectMorphology || k.needQB}
 	lv.rawTrimAcc.reset()
@@ -1729,8 +1752,8 @@ func (p *Program) marshalC99RawIn(sc *Scratch, startI int, opts *StreamOptions, 
 		st.first_non_ws = C.int32_t(lv.rawTrimAcc.firstNonWS)
 		st.last_non_ws = C.int32_t(lv.rawTrimAcc.lastNonWS)
 		st.prev_role = C.int32_t(lv.prevRole)
-		st.b64_jwt_start = C.int32_t(sc.b64State.jwtStart)
-		st.b64_jwt_end = C.int32_t(sc.b64State.jwtEnd)
+		st.b64_pfx_start = C.int32_t(sc.b64State.pfxStart)
+		st.b64_pfx_end = C.int32_t(sc.b64State.pfxEnd)
 		st.b64_cur_start = C.int32_t(sc.b64State.curStart)
 		return marshalInitialAutomaton(st, tr)
 	}
@@ -1785,12 +1808,12 @@ func (p *Program) marshalC99RawIn(sc *Scratch, startI int, opts *StreamOptions, 
 	}
 
 	if opts.EnableBase64Peek {
-		st.b64_jwt_pos = C.int32_t(sc.b64State.jwtPos)
-		st.b64_jwt_start = C.int32_t(sc.b64State.jwtStart)
-		st.b64_jwt_end = C.int32_t(sc.b64State.jwtEnd)
-		st.b64_jwt_matched = boolToU8(sc.b64State.jwtMatched)
-		st.b64_jwt_active = boolToU8(sc.b64State.jwtActive)
-		st.b64_jwt_in_fence = boolToU8(sc.b64State.jwtInFence)
+		st.b64_pfx_pos = C.int32_t(sc.b64State.pfxPos)
+		st.b64_pfx_start = C.int32_t(sc.b64State.pfxStart)
+		st.b64_pfx_end = C.int32_t(sc.b64State.pfxEnd)
+		st.b64_pfx_matched = boolToU8(sc.b64State.pfxMatched)
+		st.b64_pfx_active = boolToU8(sc.b64State.pfxActive)
+		st.b64_pfx_in_fence = boolToU8(sc.b64State.pfxInFence)
 		st.b64_cur_start = C.int32_t(sc.b64State.curStart)
 		st.b64_cur_pad = C.int32_t(sc.b64State.curPad)
 		st.b64_cur_in_fence = boolToU8(sc.b64State.curInFence)
@@ -1891,13 +1914,13 @@ func (p *Program) unmarshalC99RawOut(data []byte, sc *Scratch, startI int, opts 
 	}
 
 	if opts.EnableBase64Peek {
-		if st.b64_cur_start >= 0 || st.b64_best_to > st.b64_best_from || st.b64_jwt_end > st.b64_jwt_start || st.b64_jwt_matched != 0 || newI < lv.n {
-			sc.b64State.jwtPos = int(st.b64_jwt_pos)
-			sc.b64State.jwtStart = int(st.b64_jwt_start)
-			sc.b64State.jwtEnd = int(st.b64_jwt_end)
-			sc.b64State.jwtMatched = st.b64_jwt_matched != 0
-			sc.b64State.jwtActive = st.b64_jwt_active != 0
-			sc.b64State.jwtInFence = st.b64_jwt_in_fence != 0
+		if st.b64_cur_start >= 0 || st.b64_best_to > st.b64_best_from || st.b64_pfx_end > st.b64_pfx_start || st.b64_pfx_matched != 0 || newI < lv.n {
+			sc.b64State.pfxPos = int(st.b64_pfx_pos)
+			sc.b64State.pfxStart = int(st.b64_pfx_start)
+			sc.b64State.pfxEnd = int(st.b64_pfx_end)
+			sc.b64State.pfxMatched = st.b64_pfx_matched != 0
+			sc.b64State.pfxActive = st.b64_pfx_active != 0
+			sc.b64State.pfxInFence = st.b64_pfx_in_fence != 0
 			sc.b64State.curStart = int(st.b64_cur_start)
 			sc.b64State.curPad = int(st.b64_cur_pad)
 			sc.b64State.curInFence = st.b64_cur_in_fence != 0
@@ -1965,8 +1988,8 @@ func (p *Program) finishArenaCleanC99(data []byte, opts *StreamOptions, sc *Scra
 	}
 	st := &cgo.st
 	n := lv.n
-	jwt := opts.EnableBase64Peek && (st.b64_jwt_matched != 0 ||
-		(st.b64_jwt_active != 0 && st.b64_jwt_end-st.b64_jwt_start >= 12))
+	pfx := opts.EnableBase64Peek && (st.b64_pfx_matched != 0 ||
+		(st.b64_pfx_active != 0 && st.b64_pfx_end-st.b64_pfx_start >= 12))
 	b64Run := opts.EnableBase64Peek && (st.b64_best_to-st.b64_best_from >= 16 ||
 		(st.b64_cur_start >= 0 && n-int(st.b64_cur_start) >= 16))
 	hasUpper := uint64(st.raw_byte_mask[1])&(uint64(0x3ffffff)<<('A'-64)) != 0
@@ -1974,7 +1997,7 @@ func (p *Program) finishArenaCleanC99(data []byte, opts *StreamOptions, sc *Scra
 	if mode == 2 && (!opts.EnableInlineDecode || opts.CollectDecodedLayout ||
 		len(p.windows[TrackDecoded]) != 0 || sc.decTrack.trackRuntime == nil ||
 		(sc.decTrack.grammar != nil && sc.decTrack.grammar.opts.Languages != 0) ||
-		jwt || (hasUpper && b64Run)) {
+		pfx || (hasUpper && b64Run)) {
 		return false
 	}
 	sc.Stats.RawByteMask = *cgoMask(&st.raw_byte_mask)
@@ -2070,13 +2093,13 @@ func (p *Program) finishArenaCleanC99(data []byte, opts *StreamOptions, sc *Scra
 		if !sc.decTrackClean && (dtr.ctx&CtxCodeFenceMask) != 0 {
 			sc.Stats.HasFences = true
 		}
-	} else if jwt || (sc.Stats.Uppers > 0 && b64Run) {
-		sc.b64State.jwtPos = int(st.b64_jwt_pos)
-		sc.b64State.jwtStart = int(st.b64_jwt_start)
-		sc.b64State.jwtEnd = int(st.b64_jwt_end)
-		sc.b64State.jwtMatched = st.b64_jwt_matched != 0
-		sc.b64State.jwtActive = st.b64_jwt_active != 0
-		sc.b64State.jwtInFence = st.b64_jwt_in_fence != 0
+	} else if pfx || (sc.Stats.Uppers > 0 && b64Run) {
+		sc.b64State.pfxPos = int(st.b64_pfx_pos)
+		sc.b64State.pfxStart = int(st.b64_pfx_start)
+		sc.b64State.pfxEnd = int(st.b64_pfx_end)
+		sc.b64State.pfxMatched = st.b64_pfx_matched != 0
+		sc.b64State.pfxActive = st.b64_pfx_active != 0
+		sc.b64State.pfxInFence = st.b64_pfx_in_fence != 0
 		sc.b64State.curStart = int(st.b64_cur_start)
 		sc.b64State.curPad = int(st.b64_cur_pad)
 		sc.b64State.curInFence = st.b64_cur_in_fence != 0

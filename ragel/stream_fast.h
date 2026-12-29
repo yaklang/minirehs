@@ -296,6 +296,15 @@ typedef struct {
     uint64_t next_valid[4];
 } ragel_c_starter;
 
+#define RAGEL_MAX_PCT_ALIASES 16
+
+typedef struct {
+    uint8_t p1[2];
+    uint8_t p2[2];
+    uint8_t out;
+    uint8_t p1_hex;
+} ragel_c_pct_alias;
+
 typedef struct {
     uint8_t  ac_use32;
     uint16_t ac_stride;
@@ -388,6 +397,13 @@ typedef struct {
     uint32_t split_prefix_len_mask;
     uint8_t  split_prefix_count;
     uint8_t  split_prefixes[32][16];
+    uint8_t  b64_pfx[3];
+    uint8_t  b64_pfx_len;
+    uint8_t  b64_pfx0;
+    uint64_t b64_pfx_mask[4];
+    uint8_t  pct_alias_count;
+    uint64_t pct_alias_lead_mask[4];
+    ragel_c_pct_alias pct_aliases[RAGEL_MAX_PCT_ALIASES];
 } ragel_c_prog;
 
 int ragel_c_prog_set_morpheme_prog(
@@ -468,7 +484,7 @@ typedef struct {
     int32_t  hex_uni_esc;
     int32_t  json_ascii_escapes;
     int32_t  html_numeric_ascii;
-    int32_t  evasion_unicode_hits;
+    int32_t  confusable_seq_hits;
     int32_t  bidi_mark_hits;
     int32_t  latin_fold_hits;
     int32_t  latin_infix_hits;
@@ -487,25 +503,25 @@ typedef struct {
     uint8_t  s0_query_plus_checked;
     uint8_t  s0_convert_query_plus;
     uint8_t  s0_short_flags_checked;
-    uint8_t  s0_strip_json_split;
-    uint8_t  s0_strip_shell_dbl_bs;
-    uint8_t  s0_strip_shell_empty_q;
-    uint8_t  s0_strip_esc_el_braces;
+    uint8_t  s0_strip_delim_split;
+    uint8_t  s0_strip_doubled_bs;
+    uint8_t  s0_strip_empty_quotes;
+    uint8_t  s0_strip_esc_braces;
 
     uint8_t  s1_css_hex_run;
     int32_t  s1_tag_age;
     uint8_t  s2_css_hex_run;
     int32_t  s2_tag_age;
     uint8_t  s1_flags_checked;
-    uint8_t  s1_strip_json_split;
-    uint8_t  s1_strip_shell_dbl_bs;
-    uint8_t  s1_strip_shell_empty_q;
-    uint8_t  s1_strip_esc_el_braces;
+    uint8_t  s1_strip_delim_split;
+    uint8_t  s1_strip_doubled_bs;
+    uint8_t  s1_strip_empty_quotes;
+    uint8_t  s1_strip_esc_braces;
     uint8_t  s2_flags_checked;
-    uint8_t  s2_strip_json_split;
-    uint8_t  s2_strip_shell_dbl_bs;
-    uint8_t  s2_strip_shell_empty_q;
-    uint8_t  s2_strip_esc_el_braces;
+    uint8_t  s2_strip_delim_split;
+    uint8_t  s2_strip_doubled_bs;
+    uint8_t  s2_strip_empty_quotes;
+    uint8_t  s2_strip_esc_braces;
 
     uint8_t  q1_may_decode;
     uint8_t  q2_changed;
@@ -746,13 +762,13 @@ typedef struct {
     // 12-d raw sketch
     ragel_c_sketch sketch;
 
-    // Base64 / JWT tracker
-    int32_t b64_jwt_pos;
-    int32_t b64_jwt_start;
-    int32_t b64_jwt_end;
-    uint8_t b64_jwt_matched;
-    uint8_t b64_jwt_active;
-    uint8_t b64_jwt_in_fence;
+    // Base64 / priority-prefix tracker
+    int32_t b64_pfx_pos;
+    int32_t b64_pfx_start;
+    int32_t b64_pfx_end;
+    uint8_t b64_pfx_matched;
+    uint8_t b64_pfx_active;
+    uint8_t b64_pfx_in_fence;
     int32_t b64_cur_start;
     int32_t b64_cur_pad;
     uint8_t b64_cur_in_fence;

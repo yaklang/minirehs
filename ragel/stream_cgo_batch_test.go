@@ -28,7 +28,7 @@ func TestC99InitialBatchState(t *testing.T) {
 	want := *st
 	st.pos, st.ac_state, st.num_runners, st.has_pending_trim = 37, 8, 1, 1
 	st.dirty_reg_mask[1], st.dirty_slot_mask[0], st.dirty_chain_mask[3] = 1, 2, 4
-	st.b64_jwt_matched, st.sketch.acc[11], st.syntax_best, st.raw_byte_mask[3] = 1, 2, 3, 4
+	st.b64_pfx_matched, st.sketch.acc[11], st.syntax_best, st.raw_byte_mask[3] = 1, 2, 3, 4
 	st.prod_states[1], st.dfa_states[5], st.new_dfa_mask = 9, 7, 3
 	if mask := p.marshalC99RawIn(sc, 0, &opts, &lv, true); mask != wantMask || *st != want {
 		t.Fatal("fresh batch lane differs from full initial state")
@@ -94,7 +94,7 @@ func TestNativeRegionStartImage(t *testing.T) {
 		st := &sc.cgo.raw.st
 		want := *st
 		st.pos, st.prev_cat_from, st.ac_state, st.num_runners, st.has_pending_trim = 1, 41, 21, 1, 1
-		st.b64_jwt_matched, st.sketch.acc[11], st.syntax_best, st.raw_byte_mask[3] = 1, 2, 3, 4
+		st.b64_pfx_matched, st.sketch.acc[11], st.syntax_best, st.raw_byte_mask[3] = 1, 2, 3, 4
 		st.dirty_chain_mask[3], st.new_dfa_mask = 1, 3
 		if len(sc.rawTrack.prodStates) > 0 {
 			st.prod_states[0] = 1

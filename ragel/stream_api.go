@@ -1,7 +1,10 @@
 package ragel
 
 import (
+	"fmt"
 	"math/bits"
+	"sync"
+	"sync/atomic"
 	"unicode/utf8"
 
 	"github.com/yaklang/minirehs"
@@ -46,7 +49,107 @@ const (
 
 	// DefaultMaxDecodeBytes caps inline multi-layer canonical decoding when StreamOptions.MaxDecodeBytes == 0.
 	DefaultMaxDecodeBytes = 8192
+
+	// MaxPercentAliases bounds caller-registered 6-byte percent-pair decode aliases (%P1%P2 -> Out).
+	MaxPercentAliases = 16
 )
+
+// PercentAlias declares a case-insensitive 6-byte percent-pair decode alias
+// matching '%' + Pair1[0..1] + '%' + Pair2[0..1] and emitting canonical byte Out.
+type PercentAlias struct {
+	Pair1 [2]byte
+	Pair2 [2]byte
+	Out   byte
+}
+
+var (
+	streamDecodeSpecMu   sync.Mutex
+	defaultB64PfxPacked  atomic.Uint32
+	defaultPctAliasTable atomic.Pointer[percentAliasTable]
+)
+
+// SetBase64PriorityPrefix configures the process-default 3-byte Base64 priority
+// prefix snapshotted into newly compiled Programs (and their C99 ragel_c_prog).
+// Passing [3]byte{} disables priority-prefix extraction.
+func SetBase64PriorityPrefix(prefix [3]byte) {
+	streamDecodeSpecMu.Lock()
+	defer streamDecodeSpecMu.Unlock()
+	if prefix == [3]byte{} {
+		defaultB64PfxPacked.Store(0)
+		return
+	}
+	v := uint32(prefix[0]) | uint32(prefix[1])<<8 | uint32(prefix[2])<<16 | (3 << 24)
+	defaultB64PfxPacked.Store(v)
+}
+
+// Base64PriorityPrefix returns the currently configured process-default 3-byte
+// Base64 priority prefix and whether priority-prefix extraction is enabled.
+func Base64PriorityPrefix() ([3]byte, bool) {
+	v := defaultB64PfxPacked.Load()
+	if v>>24 != 3 {
+		return [3]byte{}, false
+	}
+	return [3]byte{byte(v), byte(v >> 8), byte(v >> 16)}, true
+}
+
+// SetPercentAliasTable configures the process-default 6-byte percent-pair decode
+// alias table snapshotted into newly compiled Programs (and their C99 ragel_c_prog).
+// Passing nil or an empty slice clears all registered aliases.
+func SetPercentAliasTable(aliases []PercentAlias) error {
+	if len(aliases) > MaxPercentAliases {
+		return fmt.Errorf("ragel: SetPercentAliasTable count %d exceeds max %d", len(aliases), MaxPercentAliases)
+	}
+	var tbl percentAliasTable
+	for _, a := range aliases {
+		if a.Out == 0 {
+			return fmt.Errorf("ragel: percent alias output byte must be non-zero")
+		}
+		p1 := [2]byte{asciiLowerLUT[a.Pair1[0]], asciiLowerLUT[a.Pair1[1]]}
+		p2 := [2]byte{asciiLowerLUT[a.Pair2[0]], asciiLowerLUT[a.Pair2[1]]}
+		for _, c := range [4]byte{p1[0], p1[1], p2[0], p2[1]} {
+			if c <= 0x20 || c >= 0x7f || c == '%' {
+				return fmt.Errorf("ragel: invalid percent alias byte 0x%02x", c)
+			}
+		}
+		for j := uint8(0); j < tbl.count; j++ {
+			if tbl.entries[j].p1 == p1 && tbl.entries[j].p2 == p2 {
+				return fmt.Errorf("ragel: duplicate percent alias %%%s%%%s", string(p1[:]), string(p2[:]))
+			}
+		}
+		tbl.entries[tbl.count] = compiledPercentAlias{
+			p1:    p1,
+			p2:    p2,
+			out:   asciiLowerLUT[a.Out],
+			p1Hex: isHexByte(p1[0]) && isHexByte(p1[1]),
+		}
+		tbl.leadMask[p1[0]>>6] |= uint64(1) << (p1[0] & 63)
+		tbl.count++
+	}
+	streamDecodeSpecMu.Lock()
+	defer streamDecodeSpecMu.Unlock()
+	if tbl.count == 0 {
+		defaultPctAliasTable.Store(nil)
+		return nil
+	}
+	cp := tbl
+	defaultPctAliasTable.Store(&cp)
+	return nil
+}
+
+// PercentAliasTable returns a copy of the currently configured process-default
+// percent-pair decode alias table.
+func PercentAliasTable() []PercentAlias {
+	tbl := defaultPctAliasTable.Load()
+	if tbl == nil || tbl.count == 0 {
+		return nil
+	}
+	out := make([]PercentAlias, tbl.count)
+	for i := uint8(0); i < tbl.count; i++ {
+		e := tbl.entries[i]
+		out[i] = PercentAlias{Pair1: e.p1, Pair2: e.p2, Out: e.out}
+	}
+	return out
+}
 
 // MachineID identifies a named Ragel sub-machine within a compiled *Program.
 type MachineID uint16

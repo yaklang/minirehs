@@ -247,24 +247,34 @@ func TestBase64CandidateHistogram(t *testing.T) {
 		}
 		sc.finishHistogram(len(raw))
 		for _, limit := range []int{12, 16, 24, 64, 679, 680, 681, len(raw)} {
-			var t0 b64Tracker
-			t0.reset()
-			for i, b := range raw[:min(len(raw), limit)] {
-				t0.step(b, i, i%2 == 0)
-			}
-			t1 := t0
-			var a, b [512]byte
-			s0, s1 := sc.Stats, sc.Stats
-			f0 := t0.finish(raw, limit, &a, &s0, false)
-			f1 := t1.finish(raw, limit, &b, &s1, true)
-			if f0 != f1 || t0 != t1 || s0.B64Len != s1.B64Len || a != b {
-				t.Fatalf("Base64 projection changed for length %d limit %d", len(raw), limit)
+			for _, usePfx := range []bool{false, true} {
+				var t0 b64Tracker
+				if usePfx {
+					t0.resetWithPrefix([3]byte{'e', 'y', 'J'}, 3)
+				} else {
+					t0.reset()
+				}
+				for i, b := range raw[:min(len(raw), limit)] {
+					t0.step(b, i, i%2 == 0)
+				}
+				t1 := t0
+				var a, b [512]byte
+				s0, s1 := sc.Stats, sc.Stats
+				f0 := t0.finish(raw, limit, &a, &s0, false)
+				f1 := t1.finish(raw, limit, &b, &s1, true)
+				if f0 != f1 || t0 != t1 || s0.B64Len != s1.B64Len || a != b {
+					t.Fatalf("Base64 projection changed for length %d limit %d pfx=%v", len(raw), limit, usePfx)
+				}
 			}
 		}
 	}
 }
 
 func TestBase64ResumeAfterPaddingAndJWT(t *testing.T) {
+	prevPfx, _ := Base64PriorityPrefix()
+	SetBase64PriorityPrefix([3]byte{'e', 'y', 'J'})
+	defer SetBase64PriorityPrefix(prevPfx)
+
 	b := NewBuilder()
 	b.GateToggle(CtxMarkdownFence, b.Lit("\x60\x60\x60"))
 	b.RuleFlag(b.Flag("text"), b.Lit("text"))
@@ -293,9 +303,9 @@ func TestBase64ResumeAfterPaddingAndJWT(t *testing.T) {
 					t.Fatal(err)
 				}
 				if got.Stats != want.Stats || !bytes.Equal(got.B64Bytes(), want.B64Bytes()) ||
-					got.b64State.jwtMatched != want.b64State.jwtMatched ||
-					got.b64State.jwtMatched && (got.b64State.jwtStart != want.b64State.jwtStart || got.b64State.jwtEnd != want.b64State.jwtEnd || got.b64State.jwtInFence != want.b64State.jwtInFence) {
-					t.Fatalf("padding=%d token=%d limit=%d changed Base64 or JWT evidence", pad, len(token), limit)
+					got.b64State.pfxMatched != want.b64State.pfxMatched ||
+					got.b64State.pfxMatched && (got.b64State.pfxStart != want.b64State.pfxStart || got.b64State.pfxEnd != want.b64State.pfxEnd || got.b64State.pfxInFence != want.b64State.pfxInFence) {
+					t.Fatalf("padding=%d token=%d limit=%d changed Base64 or priority-prefix evidence", pad, len(token), limit)
 				}
 			}
 		}
@@ -303,6 +313,10 @@ func TestBase64ResumeAfterPaddingAndJWT(t *testing.T) {
 }
 
 func TestWholeTokenBase64Parity(t *testing.T) {
+	prevPfx, _ := Base64PriorityPrefix()
+	SetBase64PriorityPrefix([3]byte{'e', 'y', 'J'})
+	defer SetBase64PriorityPrefix(prevPfx)
+
 	b := NewBuilder()
 	hits := b.Slot("hits")
 	b.OnMatch(b.Lit("yield"), func(c *ActionCtx) { c.AddSlot(hits, 1) })
@@ -336,7 +350,7 @@ func TestWholeTokenBase64Parity(t *testing.T) {
 				splitA, repA := got.Base64Boundary()
 				splitB, repB := want.Base64Boundary()
 				if got.Stats != want.Stats || got.Slot(hits) != want.Slot(hits) || splitA != splitB || repA != repB ||
-					!bytes.Equal(got.B64Bytes(), want.B64Bytes()) || got.b64State.jwtMatched != want.b64State.jwtMatched ||
+					!bytes.Equal(got.B64Bytes(), want.B64Bytes()) || got.b64State.pfxMatched != want.b64State.pfxMatched ||
 					got.Stats.B64Len > 0 && got.b64State.bestFrom != want.b64State.bestFrom {
 					t.Fatalf("prefix=%d bytes=%d limit=%d changed token evidence", len(prefix), len(raw), n)
 				}

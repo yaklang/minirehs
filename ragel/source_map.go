@@ -8,7 +8,7 @@ type normalizationMap struct {
 	width, raw                     int
 	compressed, bitmapNorm, active bool
 }
-type transferMap struct{ width, bestFrom, jwtStart, split int }
+type transferMap struct{ width, bestFrom, pfxStart, split int }
 type sourceMap struct {
 	norm     normalizationMap
 	transfer transferMap
@@ -19,7 +19,7 @@ func (sc *Scratch) normMap() normalizationMap {
 }
 func (sc *Scratch) transferMap() transferMap {
 	t := &sc.b64State
-	return transferMap{sc.Stats.B64Len, t.bestFrom, t.jwtStart, int(t.jwtBytes)}
+	return transferMap{sc.Stats.B64Len, t.bestFrom, t.pfxStart, int(t.pfxBytes)}
 }
 func (sc *Scratch) sourceMap() sourceMap { return sourceMap{sc.normMap(), sc.transferMap()} }
 
@@ -61,7 +61,7 @@ func (sc transferMap) boundary() (offset int, repeated bool) {
 	if n == 0 || n+1 >= sc.width {
 		return 0, false
 	}
-	return n, sc.jwtStart == sc.bestFrom && n*2+1 == sc.width
+	return n, sc.pfxStart == sc.bestFrom && n*2+1 == sc.width
 }
 
 // TrackRawRange projects a nonempty half-open interval from one completed
@@ -90,7 +90,7 @@ func (sc sourceMap) TrackRawRange(track TrackKind, from, to int) (int, int, bool
 		if split > 0 {
 			switch {
 			case to <= split:
-				start = bt.jwtStart
+				start = bt.pfxStart
 			case from > split:
 				from -= split + 1
 				to -= split + 1

@@ -413,7 +413,7 @@ func hasUTF8NormAt(src []byte, i, n int) bool {
 // hasEscapeTriggerAt checks whether src[i:] starts a decodable escape or
 // normalization sequence so ordinary text never prematurely arms multi-layer
 // decoding.
-func hasEscapeTriggerAt(src []byte, i, n int) bool {
+func hasEscapeTriggerAt(tbl *splitPrefixTable, src []byte, i, n int) bool {
 	switch src[i] {
 	case 0:
 		return true
@@ -431,8 +431,7 @@ func hasEscapeTriggerAt(src []byte, i, n int) bool {
 	case '%':
 		return i+2 < n && ((isHexByte(src[i+1]) && isHexByte(src[i+2])) ||
 			src[i+1] == 'u' || src[i+1] == 'U' ||
-			((src[i+1]|0x20) == 'b' && (src[i+2]|0x20) == 'g') ||
-			((src[i+1]|0x20) == 'q' && (src[i+2]|0x20) == 'f'))
+			matchPercentAlias(tbl, src[i:n]) != nil)
 	case '\\':
 		if i+1 < n {
 			nx := src[i+1]
@@ -577,10 +576,10 @@ type stage0State struct {
 	queryPlusChecked  bool
 	convertQueryPlus  bool
 	shortFlagsChecked bool
-	stripJSONSplit    bool
-	stripShellDblBS   bool
-	stripShellEmptyQ  bool
-	stripEscELBraces  bool
+	stripDelimSplit   bool
+	stripDoubledBS    bool
+	stripEmptyQuotes  bool
+	stripEscBraces    bool
 }
 
 func (s *stage0State) reset() {
@@ -662,16 +661,16 @@ func scanDecodeFlagsRange(buf []byte, start int) DecodeFlags {
 	return flags
 }
 
-func computeShortStripFlags(src []byte) (jsonSplit, dblBS, emptyQ, escEL bool) {
+func computeShortStripFlags(src []byte) (delimSplit, dblBS, emptyQ, escBraces bool) {
 	n := len(src)
 	if n < 10 || n >= 512 {
 		return false, false, false, false
 	}
 	if src[0] != '{' && src[0] != '[' && bytes.Count(src, []byte(`\",\"`)) >= 2 {
-		jsonSplit = true
+		delimSplit = true
 	}
 	if bytes.Contains(src, []byte(`$\{`)) && bytes.Contains(src, []byte(`::`)) {
-		escEL = true
+		escBraces = true
 	}
 	if bytes.IndexAny(src, ";|&{") >= 0 {
 		if bytes.Count(src, []byte(`\\`)) >= 4 {
@@ -684,17 +683,64 @@ func computeShortStripFlags(src []byte) (jsonSplit, dblBS, emptyQ, escEL bool) {
 	return
 }
 
+type compiledPercentAlias struct {
+	p1    [2]byte
+	p2    [2]byte
+	out   byte
+	p1Hex bool
+}
+
+type percentAliasTable struct {
+	count    uint8
+	leadMask [4]uint64
+	entries  [MaxPercentAliases]compiledPercentAlias
+}
+
 type splitPrefixTable struct {
-	lenMask uint32
-	count   uint8
-	words   [32][16]byte // words[i][0] = len (1..15), words[i][1:1+len] = lowercase ASCII
+	lenMask    uint32
+	count      uint8
+	words      [32][16]byte // words[i][0] = len (1..15), words[i][1:1+len] = lowercase ASCII
+	b64Pfx     [3]byte
+	b64PfxLen  uint8
+	pctAliases percentAliasTable
+}
+
+func (p *Program) b64PriorityPrefix() ([3]byte, uint8) {
+	if p == nil || p.splitPrefixes == nil {
+		return [3]byte{}, 0
+	}
+	return p.splitPrefixes.b64Pfx, p.splitPrefixes.b64PfxLen
+}
+
+func matchPercentAlias(tbl *splitPrefixTable, src []byte) *compiledPercentAlias {
+	if tbl == nil || tbl.pctAliases.count == 0 || len(src) < 6 || src[0] != '%' || src[3] != '%' {
+		return nil
+	}
+	c1 := asciiLowerLUT[src[1]]
+	if tbl.pctAliases.leadMask[c1>>6]&(uint64(1)<<(c1&63)) == 0 {
+		return nil
+	}
+	c2 := asciiLowerLUT[src[2]]
+	c4 := asciiLowerLUT[src[4]]
+	c5 := asciiLowerLUT[src[5]]
+	for idx := uint8(0); idx < tbl.pctAliases.count; idx++ {
+		e := &tbl.pctAliases.entries[idx]
+		if e.p1[0] == c1 && e.p1[1] == c2 && e.p2[0] == c4 && e.p2[1] == c5 {
+			return e
+		}
+	}
+	return nil
 }
 
 func compileSplitPrefixTable(prefixes []string) *splitPrefixTable {
-	if len(prefixes) == 0 {
-		return nil
-	}
 	var t splitPrefixTable
+	if pfx, ok := Base64PriorityPrefix(); ok {
+		t.b64Pfx = pfx
+		t.b64PfxLen = 3
+	}
+	if aliases := defaultPctAliasTable.Load(); aliases != nil {
+		t.pctAliases = *aliases
+	}
 	for _, raw := range prefixes {
 		if len(raw) == 0 || len(raw) > 15 {
 			continue
@@ -730,7 +776,7 @@ func compileSplitPrefixTable(prefixes []string) *splitPrefixTable {
 		t.lenMask |= 1 << uint(len(raw))
 		t.count++
 	}
-	if t.count == 0 {
+	if t.count == 0 && t.b64PfxLen == 0 && t.pctAliases.count == 0 {
 		return nil
 	}
 	return &t
@@ -969,7 +1015,7 @@ func decodeOneStep(
 	src []byte,
 	prevTrail []byte,
 	pass int,
-	convertQueryPlus, stripJSONSplit, stripShellDblBS, stripShellEmptyQ, stripEscELBraces bool,
+	convertQueryPlus, stripDelimSplit, stripDoubledBS, stripEmptyQuotes, stripEscBraces bool,
 	inCSSHexRun bool,
 	tagOpenAge int,
 	stats *StreamStats,
@@ -1176,8 +1222,8 @@ func decodeOneStep(
 		res.changed = true
 		return res
 	}
-	// Shell empty quotes '' / ""
-	if stripShellEmptyQ && (b == '\'' || b == '"') && n >= 2 && src[1] == b &&
+	// Adjacent empty quotes '' / ""
+	if stripEmptyQuotes && (b == '\'' || b == '"') && n >= 2 && src[1] == b &&
 		hasLast && (isAlphaASCII(lastByte) || lastByte == '/' || lastByte == '*') {
 		stats.HexUniEsc++
 		stats.EvasionUnicodeHits++
@@ -1186,7 +1232,7 @@ func decodeOneStep(
 		return res
 	}
 	// Escaped quote-comma token split sequence: \",\"
-	if stripJSONSplit && b == '\\' && n >= 6 && hasLast && isAlphaASCII(lastByte) &&
+	if stripDelimSplit && b == '\\' && n >= 6 && hasLast && isAlphaASCII(lastByte) &&
 		src[1] == '"' && src[2] == ',' && src[3] == '\\' && src[4] == '"' && isAlphaASCII(src[5]) {
 		stats.HexUniEsc++
 		stats.EvasionUnicodeHits++
@@ -1196,13 +1242,15 @@ func decodeOneStep(
 	}
 	// 1. Percent encoding
 	if b == '%' && n >= 3 {
-		if n >= 6 && asciiLowerLUT[src[1]] == 'b' && asciiLowerLUT[src[2]] == 'g' && src[3] == '%' &&
-			asciiLowerLUT[src[4]] == 'q' && asciiLowerLUT[src[5]] == 'f' {
+		if alias := matchPercentAlias(splitPrefixes, src); alias != nil {
+			if pass == 0 && alias.p1Hex {
+				stats.URLEncBytes += 3
+			}
 			stats.HexUniEsc++
 			stats.EvasionUnicodeHits++
 			res.consumed = 6
 			res.emitLen = 1
-			res.emit[0] = '/'
+			res.emit[0] = alias.out
 			res.changed = true
 			return res
 		}
@@ -1261,19 +1309,6 @@ func decodeOneStep(
 						res.changed = true
 						return res
 					}
-				} else if (dec == 0xc0 && ((c4 == 'q' && c5 == 'f') || (c4 == '9' && c5 == 'v'))) ||
-					(dec == 0xc1 && c4 == 'p' && c5 == 'c') {
-					stats.HexUniEsc++
-					stats.EvasionUnicodeHits++
-					res.consumed = 6
-					res.emitLen = 1
-					if dec == 0xc1 {
-						res.emit[0] = '\\'
-					} else {
-						res.emit[0] = '/'
-					}
-					res.changed = true
-					return res
 				}
 			}
 			if dec == 0xe0 && n >= 9 && src[3] == '%' && src[6] == '%' {
@@ -1392,19 +1427,19 @@ func decodeOneStep(
 			res.inCSSHex = true
 			return res
 		}
-		if stripShellDblBS && nx == '\\' && n >= 3 && (isAlphaASCII(src[2]) || src[2] == '/') {
+		if stripDoubledBS && nx == '\\' && n >= 3 && (isAlphaASCII(src[2]) || src[2] == '/') {
 			stats.HexUniEsc++
 			res.consumed = 2
 			res.changed = true
 			return res
 		}
-		if stripShellEmptyQ && isAlphaASCII(nx) && hasLast && (lastByte == '{' || lastByte == ',' || isAlphaASCII(lastByte)) {
+		if stripEmptyQuotes && isAlphaASCII(nx) && hasLast && (lastByte == '{' || lastByte == ',' || isAlphaASCII(lastByte)) {
 			stats.HexUniEsc++
 			res.consumed = 1
 			res.changed = true
 			return res
 		}
-		if stripEscELBraces && (nx == '{' || nx == '}') {
+		if stripEscBraces && (nx == '{' || nx == '}') {
 			stats.HexUniEsc++
 			res.consumed = 2
 			res.emitLen = 1
@@ -1560,7 +1595,7 @@ func decodeOneStep(
 	return res
 }
 
-// ==================== Streaming Base64 / JWT Candidate Tracker ====================
+// ==================== Streaming Base64 / Priority-Prefix Candidate Tracker ====================
 
 var b64BodyLUT [256]bool
 
@@ -1574,13 +1609,15 @@ func init() {
 }
 
 type b64Tracker struct {
-	jwtPos     int
-	jwtStart   int
-	jwtEnd     int
-	jwtMatched bool
-	jwtActive  bool
-	jwtInFence bool
-	jwtBytes   uint16 // emitted prefix length, excluding the synthetic separator
+	pfx        [3]byte
+	pfxLen     uint8
+	pfxPos     int
+	pfxStart   int
+	pfxEnd     int
+	pfxMatched bool
+	pfxActive  bool
+	pfxInFence bool
+	pfxBytes   uint16 // emitted prefix length, excluding the synthetic separator
 	bestCut    bool   // emitted bytes from a candidate capped at 680 source bytes
 
 	curStart    int
@@ -1592,13 +1629,19 @@ type b64Tracker struct {
 }
 
 func (bt *b64Tracker) reset() {
-	bt.jwtPos = 0
-	bt.jwtStart = -1
-	bt.jwtEnd = -1
-	bt.jwtMatched = false
-	bt.jwtActive = false
-	bt.jwtInFence = false
-	bt.jwtBytes = 0
+	bt.resetWithPrefix([3]byte{}, 0)
+}
+
+func (bt *b64Tracker) resetWithPrefix(pfx [3]byte, pfxLen uint8) {
+	bt.pfx = pfx
+	bt.pfxLen = pfxLen
+	bt.pfxPos = 0
+	bt.pfxStart = -1
+	bt.pfxEnd = -1
+	bt.pfxMatched = false
+	bt.pfxActive = false
+	bt.pfxInFence = false
+	bt.pfxBytes = 0
 	bt.bestCut = false
 	bt.curStart = -1
 	bt.curPad = 0
@@ -1609,45 +1652,48 @@ func (bt *b64Tracker) reset() {
 }
 
 func (bt *b64Tracker) step(b byte, i int, inFence bool) {
-	// 1. Track first JWT header "eyJ"
-	if !bt.jwtMatched {
-		if bt.jwtActive {
+	// 1. Track first configured 3-byte priority prefix
+	if bt.pfxLen == 3 && !bt.pfxMatched {
+		if bt.pfxActive {
 			if b64BodyLUT[b] {
-				bt.jwtEnd = i + 1
+				bt.pfxEnd = i + 1
 			} else {
-				l := bt.jwtEnd - bt.jwtStart
+				l := bt.pfxEnd - bt.pfxStart
 				if l >= 12 && l <= 320 {
-					bt.jwtMatched = true
+					bt.pfxMatched = true
 				}
-				bt.jwtActive = false
-				bt.jwtPos = 0
+				bt.pfxActive = false
+				bt.pfxPos = 0
 			}
 		}
-		if !bt.jwtMatched && !bt.jwtActive {
-			switch bt.jwtPos {
+		if !bt.pfxMatched && !bt.pfxActive {
+			p0, p1, p2 := bt.pfx[0], bt.pfx[1], bt.pfx[2]
+			switch bt.pfxPos {
 			case 0:
-				if b == 'e' {
-					bt.jwtPos = 1
+				if b == p0 {
+					bt.pfxPos = 1
 				}
 			case 1:
-				if b == 'y' {
-					bt.jwtPos = 2
-				} else if b == 'e' {
-					bt.jwtPos = 1
+				if b == p1 {
+					bt.pfxPos = 2
+				} else if b == p0 {
+					bt.pfxPos = 1
 				} else {
-					bt.jwtPos = 0
+					bt.pfxPos = 0
 				}
 			case 2:
-				if b == 'J' {
-					bt.jwtActive = true
-					bt.jwtStart = i - 2
-					bt.jwtEnd = i + 1
-					bt.jwtInFence = inFence
-					bt.jwtPos = 0
-				} else if b == 'e' {
-					bt.jwtPos = 1
+				if b == p2 {
+					bt.pfxActive = true
+					bt.pfxStart = i - 2
+					bt.pfxEnd = i + 1
+					bt.pfxInFence = inFence
+					bt.pfxPos = 0
+				} else if p0 == p1 && b == p0 {
+					bt.pfxPos = 2
+				} else if b == p0 {
+					bt.pfxPos = 1
 				} else {
-					bt.jwtPos = 0
+					bt.pfxPos = 0
 				}
 			}
 		}
@@ -1825,10 +1871,10 @@ func (bt *b64Tracker) finish(raw []byte, limit int, b64Buf *[512]byte, stats *St
 	if limit > len(raw) {
 		limit = len(raw)
 	}
-	if !bt.jwtMatched && bt.jwtActive {
-		l := bt.jwtEnd - bt.jwtStart
+	if !bt.pfxMatched && bt.pfxActive {
+		l := bt.pfxEnd - bt.pfxStart
 		if l >= 12 && l <= 320 {
-			bt.jwtMatched = true
+			bt.pfxMatched = true
 		}
 	}
 	if bt.curStart >= 0 {
@@ -1843,18 +1889,18 @@ func (bt *b64Tracker) finish(raw []byte, limit int, b64Buf *[512]byte, stats *St
 	}
 
 	writePos := 0
-	wroteJWT := false
+	wrotePfx := false
 	wroteBest := false
-	if bt.jwtMatched {
-		seg := raw[bt.jwtStart:bt.jwtEnd]
+	if bt.pfxMatched {
+		seg := raw[bt.pfxStart:bt.pfxEnd]
 		nextPos := appendDecodedB64TokenInto(seg, b64Buf, writePos, false, tokenClasses(seg), stats)
-		wroteJWT = nextPos > writePos
-		bt.jwtBytes = uint16(nextPos)
+		wrotePfx = nextPos > writePos
+		bt.pfxBytes = uint16(nextPos)
 		writePos = nextPos
 	}
 	bestLen := bt.bestTo - bt.bestFrom
 	if bestLen < 16 {
-		return wroteJWT && bt.jwtInFence
+		return wrotePfx && bt.pfxInFence
 	}
 	if bestLen > 680 {
 		bestLen = 680
@@ -1862,21 +1908,21 @@ func (bt *b64Tracker) finish(raw []byte, limit int, b64Buf *[512]byte, stats *St
 	seg := raw[bt.bestFrom : bt.bestFrom+bestLen]
 	// Even raw encoding needs at least two symbols in a final group.
 	if bestLen%4 == 1 && seg[bestLen-1] != '=' {
-		return wroteJWT && bt.jwtInFence
+		return wrotePfx && bt.pfxInFence
 	}
 	classes := eligibleB64Classes(seg, stats, haveHistogram)
 	plain := classes&b64Punct == 0
 	if classes&(b64Upper|b64Other) != b64Upper|b64Other || plain && bestLen < 24 ||
 		classes&(b64Std|b64URL) == b64Std|b64URL {
-		return wroteJWT && bt.jwtInFence
+		return wrotePfx && bt.pfxInFence
 	}
 	nextPos := appendDecodedB64TokenInto(seg, b64Buf, writePos, plain, classes, stats)
 	wroteBest = nextPos > writePos
 	bt.bestCut = wroteBest && bt.bestTo-bt.bestFrom > bestLen
-	if !wroteJWT && !wroteBest {
+	if !wrotePfx && !wroteBest {
 		return false
 	}
-	if wroteJWT && !bt.jwtInFence {
+	if wrotePfx && !bt.pfxInFence {
 		return false
 	}
 	if wroteBest && !bt.bestInFence {
@@ -2208,15 +2254,15 @@ type streamDecoder struct {
 	s2CSSHexRun        bool
 	s2TagAge           int
 	s1FlagsChecked     bool
-	s1StripJSONSplit   bool
-	s1StripShellDblBS  bool
-	s1StripShellEmptyQ bool
-	s1StripEscELBraces bool
+	s1StripDelimSplit  bool
+	s1StripDoubledBS   bool
+	s1StripEmptyQuotes bool
+	s1StripEscBraces   bool
 	s2FlagsChecked     bool
-	s2StripJSONSplit   bool
-	s2StripShellDblBS  bool
-	s2StripShellEmptyQ bool
-	s2StripEscELBraces bool
+	s2StripDelimSplit  bool
+	s2StripDoubledBS   bool
+	s2StripEmptyQuotes bool
+	s2StripEscBraces   bool
 
 	q2Changed    bool
 	q3Changed    bool
@@ -2254,15 +2300,15 @@ func (sd *streamDecoder) reset(decLimit int) {
 	sd.s2CSSHexRun = false
 	sd.s2TagAge = -1
 	sd.s1FlagsChecked = false
-	sd.s1StripJSONSplit = false
-	sd.s1StripShellDblBS = false
-	sd.s1StripShellEmptyQ = false
-	sd.s1StripEscELBraces = false
+	sd.s1StripDelimSplit = false
+	sd.s1StripDoubledBS = false
+	sd.s1StripEmptyQuotes = false
+	sd.s1StripEscBraces = false
 	sd.s2FlagsChecked = false
-	sd.s2StripJSONSplit = false
-	sd.s2StripShellDblBS = false
-	sd.s2StripShellEmptyQ = false
-	sd.s2StripEscELBraces = false
+	sd.s2StripDelimSplit = false
+	sd.s2StripDoubledBS = false
+	sd.s2StripEmptyQuotes = false
+	sd.s2StripEscBraces = false
 	sd.q2Changed = false
 	sd.q3Changed = false
 	sd.normOut = 0
@@ -2298,11 +2344,11 @@ func (sd *streamDecoder) drainQ2(atEOF bool, normBuf []byte, normRawFrom, normRa
 	}
 	if !sd.s2FlagsChecked && sd.q2.tail-sd.q2.head > minKeep {
 		sd.s2FlagsChecked = true
-		jSplit, dBS, emptyQ, escEL := computeShortStripFlags(sd.q2.data[sd.q2.head:sd.q2.tail])
-		sd.s2StripJSONSplit = sd.s1StripJSONSplit || jSplit
-		sd.s2StripShellDblBS = sd.s1StripShellDblBS || dBS
-		sd.s2StripShellEmptyQ = sd.s1StripShellEmptyQ || emptyQ
-		sd.s2StripEscELBraces = sd.s1StripEscELBraces || escEL
+		dSplit, dBS, emptyQ, escBraces := computeShortStripFlags(sd.q2.data[sd.q2.head:sd.q2.tail])
+		sd.s2StripDelimSplit = sd.s1StripDelimSplit || dSplit
+		sd.s2StripDoubledBS = sd.s1StripDoubledBS || dBS
+		sd.s2StripEmptyQuotes = sd.s1StripEmptyQuotes || emptyQ
+		sd.s2StripEscBraces = sd.s1StripEscBraces || escBraces
 	}
 	for sd.q2.tail-sd.q2.head > minKeep {
 		h := sd.q2.head
@@ -2321,10 +2367,10 @@ func (sd *streamDecoder) drainQ2(atEOF bool, normBuf []byte, normRawFrom, normRa
 			sd.s2Trail[:sd.s2TrailLen],
 			2,
 			false,
-			sd.s2StripJSONSplit,
-			sd.s2StripShellDblBS,
-			sd.s2StripShellEmptyQ,
-			sd.s2StripEscELBraces,
+			sd.s2StripDelimSplit,
+			sd.s2StripDoubledBS,
+			sd.s2StripEmptyQuotes,
+			sd.s2StripEscBraces,
 			sd.s2CSSHexRun,
 			sd.s2TagAge,
 			stats,
@@ -2426,11 +2472,11 @@ func (sd *streamDecoder) drainStaged(atEOF bool, normBuf []byte, normRawFrom, no
 	}
 	if !sd.s1FlagsChecked && sd.q1.tail-sd.q1.head > minKeep {
 		sd.s1FlagsChecked = true
-		jSplit, dBS, emptyQ, escEL := computeShortStripFlags(sd.q1.data[sd.q1.head:sd.q1.tail])
-		sd.s1StripJSONSplit = sd.s0.stripJSONSplit || jSplit
-		sd.s1StripShellDblBS = sd.s0.stripShellDblBS || dBS
-		sd.s1StripShellEmptyQ = sd.s0.stripShellEmptyQ || emptyQ
-		sd.s1StripEscELBraces = sd.s0.stripEscELBraces || escEL
+		dSplit, dBS, emptyQ, escBraces := computeShortStripFlags(sd.q1.data[sd.q1.head:sd.q1.tail])
+		sd.s1StripDelimSplit = sd.s0.stripDelimSplit || dSplit
+		sd.s1StripDoubledBS = sd.s0.stripDoubledBS || dBS
+		sd.s1StripEmptyQuotes = sd.s0.stripEmptyQuotes || emptyQ
+		sd.s1StripEscBraces = sd.s0.stripEscBraces || escBraces
 	}
 	for sd.q1.tail-sd.q1.head > minKeep {
 		h := sd.q1.head
@@ -2451,10 +2497,10 @@ func (sd *streamDecoder) drainStaged(atEOF bool, normBuf []byte, normRawFrom, no
 			sd.q2.trail(),
 			1,
 			false,
-			sd.s1StripJSONSplit,
-			sd.s1StripShellDblBS,
-			sd.s1StripShellEmptyQ,
-			sd.s1StripEscELBraces,
+			sd.s1StripDelimSplit,
+			sd.s1StripDoubledBS,
+			sd.s1StripEmptyQuotes,
+			sd.s1StripEscBraces,
 			sd.s1CSSHexRun,
 			sd.s1TagAge,
 			stats,
@@ -2631,10 +2677,10 @@ func (sd *streamDecoder) changesAt(raw []byte, i int, stats *StreamStats) bool {
 		tmpTrail[:tLen],
 		0,
 		sd.s0.convertQueryPlus,
-		sd.s0.stripJSONSplit,
-		sd.s0.stripShellDblBS,
-		sd.s0.stripShellEmptyQ,
-		sd.s0.stripEscELBraces,
+		sd.s0.stripDelimSplit,
+		sd.s0.stripDoubledBS,
+		sd.s0.stripEmptyQuotes,
+		sd.s0.stripEscBraces,
 		false,
 		tagAge,
 		&probeStats,
@@ -2655,14 +2701,14 @@ func (sd *streamDecoder) stepRawByte(raw []byte, i int, normBuf []byte, normRawF
 		// quotes. In a known string this would leave a partly escaped
 		// prefix if a later delimiter were the first decoder trigger.
 		if escapeCandLUT[b] && (sd.jsonString && b == '\\' && i+1 < sd.decLimit &&
-			(raw[i+1] == '"' || raw[i+1] == '/') || hasEscapeTriggerAt(raw, i, sd.decLimit)) {
+			(raw[i+1] == '"' || raw[i+1] == '/') || hasEscapeTriggerAt(sd.splitPrefixes, raw, i, sd.decLimit)) {
 			if !sd.s0.queryPlusChecked {
 				sd.s0.queryPlusChecked = true
 				sd.s0.convertQueryPlus = !sd.seenSpace && bytes.IndexByte(raw[i:sd.decLimit], ' ') < 0 && hasPctHexIn(raw[i:sd.decLimit])
 			}
 			if !sd.s0.shortFlagsChecked {
 				sd.s0.shortFlagsChecked = true
-				sd.s0.stripJSONSplit, sd.s0.stripShellDblBS, sd.s0.stripShellEmptyQ, sd.s0.stripEscELBraces = computeShortStripFlags(raw[:sd.decLimit])
+				sd.s0.stripDelimSplit, sd.s0.stripDoubledBS, sd.s0.stripEmptyQuotes, sd.s0.stripEscBraces = computeShortStripFlags(raw[:sd.decLimit])
 			}
 			if !sd.changesAt(raw, i, stats) {
 				if b == ' ' {
@@ -2734,10 +2780,10 @@ func (sd *streamDecoder) stepRawByte(raw []byte, i int, normBuf []byte, normRawF
 			sd.q1.trail(),
 			0,
 			sd.s0.convertQueryPlus,
-			sd.s0.stripJSONSplit,
-			sd.s0.stripShellDblBS,
-			sd.s0.stripShellEmptyQ,
-			sd.s0.stripEscELBraces,
+			sd.s0.stripDelimSplit,
+			sd.s0.stripDoubledBS,
+			sd.s0.stripEmptyQuotes,
+			sd.s0.stripEscBraces,
 			sd.s0.inCSSHexRun,
 			sd.s0.tagOpenAge,
 			stats,
