@@ -6565,8 +6565,6 @@ static inline void ragel_scan_one_arena_job(
     }
 }
 
-#include "arena_mlp4.h"
-
 void ragel_scan_arena_flat(
     const ragel_c_prog *prog,
     const uint8_t *role_lut,
@@ -6577,12 +6575,6 @@ void ragel_scan_arena_flat(
 ) {
     if (prog == NULL || jobs == NULL || count <= 0) return;
     if (count > RAGEL_MAX_ARENA_JOBS) count = RAGEL_MAX_ARENA_JOBS;
-#ifdef RAGEL_BLOCK_STATS
-    if (count >= 2 && prog->ac_trans16 != NULL && !prog->ac_use32) {
-        ragel_scan_arena_mlp4(prog, role_lut, veto_masks, prefix4_veto, jobs, count);
-        return;
-    }
-#endif
     for (int32_t k = 0; k < count; k++) {
         ragel_scan_one_arena_job(prog, role_lut, veto_masks, prefix4_veto, &jobs[k]);
     }

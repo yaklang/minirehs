@@ -4682,6 +4682,7 @@ func (p *Program) scanStreamArenaWS(inputs [][]byte, initCtx ContextFlag, opts S
 		p.runC99ArenaFast(ws.bData[:bCount], ws.bSc[:bCount], ws.bLV[:bCount], ws.bFastOnly[:bCount], &opts)
 		var cleanDoneMask uint64
 		tCount := 0
+		minTrack := min(16, c99MinChunk)
 		for k := 0; k < bCount; k++ {
 			sc := ws.bSc[k]
 			if cls, ok := p.checkC99FastCertified(sc, opts.EnableSyntaxWindow); ok {
@@ -4702,6 +4703,11 @@ func (p *Program) scanStreamArenaWS(inputs [][]byte, initCtx ContextFlag, opts S
 			if p.finishArenaCleanC99(ws.bData[k], &opts, sc, lv) {
 				if sc.Stats.B64Len == 0 {
 					cleanDoneMask |= uint64(1) << k
+				} else if opts.EnableBase64Peek && sc.Stats.B64Len-lv.b64TrackCur >= minTrack &&
+					sc.b64Track.curMachine == MachineMain && len(sc.b64Track.runners) <= c99RunnerCapacity &&
+					(sc.b64Track.activeDFAMask&^p.cPureDFAMask) == 0 && sc.b64Track.activeSubMask == 0 {
+					ws.trackJobs[tCount] = c99TrackJob{idx: uint8(k), isB64: true}
+					tCount++
 				}
 				continue
 			}
@@ -4711,7 +4717,6 @@ func (p *Program) scanStreamArenaWS(inputs [][]byte, initCtx ContextFlag, opts S
 			}
 			lv.batchStarted = true
 			p.finishRawAndDecodeStage(ws.bData[k], newI, initCtx, &opts, sc, lv)
-			minTrack := min(16, c99MinChunk)
 			if opts.EnableInlineDecode && sc.Stats.HasDecoded && sc.Stats.NormLen-lv.decTrackCur >= minTrack &&
 				sc.decTrack.curMachine == MachineMain && len(sc.decTrack.runners) <= c99RunnerCapacity &&
 				(sc.decTrack.activeDFAMask&^p.cPureDFAMask) == 0 && sc.decTrack.activeSubMask == 0 {
@@ -4804,7 +4809,8 @@ func (p *Program) scanStreamArenaWS(inputs [][]byte, initCtx ContextFlag, opts S
 		} else {
 			ws.bProdM[bCount] = p.marshalC99RawIn(sc, 0, &opts, &ws.bLV[bCount], true)
 		}
-		p.setC99JobFlags(sc, sc.fastPolicy, autoMorph && m&regionNoMorpheme == 0, opts.EnableSyntaxWindow)
+		// Go tryFastScalarGo already rejected sc.fastPolicy above; avoid repeating it in C99.
+		p.setC99JobFlags(sc, 0, autoMorph && m&regionNoMorpheme == 0, opts.EnableSyntaxWindow)
 		p.prepareFusedDecC99(sc, initCtx, &opts, k.fuseDecoded)
 		bBytes += len(data)
 		bCount++
