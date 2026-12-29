@@ -27,47 +27,115 @@ func TestReferenceViewMemoScope(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	class, err := CompileASCIIClassifier([]string{"blue"}, 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fold, err := CompileFoldPlan(FoldSpec{Limit: 128, Symbols: sampleFoldSpec(t).Symbols})
+	if err != nil {
+		t.Fatal(err)
+	}
+	escape, err := CompileEscapePlan(EscapeOptions{Hex8: "x", ByteOnly: true, KeepUnknown: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec := ReferenceLayoutSpec{
+		Reference: ref, Prefix: class, Keys: class, Host: class, Segment: class, Dispatch: class,
+		PathPrefix: class, DirectPrefix: class, Terms: prefix, Framing: prefix, ValueTerms: prefix,
+		Percent: CompilePercentPlan(PercentOptions{RequireUTF8: true}), Fold: fold, Escape: escape,
+		MaxBytes: 6144, MaxNested: 1024, MaxRewrite: 1024, MaxEscape: 128,
+	}
+	layout, err := CompileReferenceLayout(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
 	d, sc := new(regionDelivery), new(Scratch)
+	sc.references = new(trackReferences)
+	// Commit the two spelling lanes independently. The wire evaluator
+	// must not overwrite either lane or synthesize an unsubscribed one.
+	bind := func(raw, decoded string) RegionOutput {
+		o := bindViewTracks(d, sc, raw, decoded)
+		for i, l := range []*referenceLane{&sc.references.raw, &sc.references.decoded} {
+			input := raw
+			if i == 1 {
+				input = decoded
+			}
+			if l.detail == nil {
+				l.detail = &referenceLayoutState{plan: layout}
+			}
+			l.reset(ref)
+			for j := 0; j < len(input); j++ {
+				l.push(input[j])
+			}
+			l.finish()
+		}
+		return o
+	}
 	raw, decoded := "//a.example:80/blue", "//b.example:80/gold"
 	o := bindViewTracks(d, sc, raw, decoded)
-	opts := ReferenceViewOptions{PathPrefixMask: prefix}
 	v := ViewSpec{Kind: ViewRaw}
-	if _, ok := o.RescanViews().EvalWireFormat(TrackRaw, wire, true); !ok || d.references[0].plan != ref || d.references[0].complete {
+	if _, ok := o.RescanViews().EvalWireFormat(TrackRaw, wire, true); !ok || d.references[0].plan != ref {
 		t.Fatal("expected only the grammar result after wire evaluation")
 	}
-	first, ok := o.RescanViews().EvalReferenceView(v, ref, opts)
-	if !ok || first.PathPrefixHits[0] != 1 || first.Facts != ref.Read([]byte(raw)) {
+	if _, ok := layout.Sections(o, v); ok {
+		t.Fatal("unsubscribed observation became available")
+	}
+	o = bind(raw, decoded)
+	first, ok := layout.Sections(o, v)
+	if !ok || first.Terms[0] != 1 || first.Facts != ref.Read([]byte(raw)) {
 		t.Fatal("incomplete raw projection")
 	}
-	if _, ok := o.RescanViews().EvalReferenceView(ViewSpec{Kind: ViewRaw, MaxBytes: len(raw) - 1}, ref, opts); ok {
-		t.Fatal("cached projection bypassed the size limit")
+	if _, ok := layout.Sections(o, ViewSpec{Kind: ViewRaw, MaxBytes: len(raw) - 1}); ok {
+		t.Fatal("projection bypassed the size limit")
 	}
-	if got, ok := o.RescanViews().EvalReferenceView(v, ref, ReferenceViewOptions{}); !ok || got.PathPrefixHits[0] != 0 {
-		t.Fatal("cached projection leaked between options")
+	other := spec
+	other.Terms, err = CompileLiteralMask([]LiteralBit{{Text: "/green"}})
+	if err != nil {
+		t.Fatal(err)
 	}
-	norm, ok := o.RescanViews().EvalReferenceView(ViewSpec{Kind: ViewDecoded}, ref, opts)
-	if !ok || norm.PathPrefixHits[0] != 0 || norm.HostHash == first.HostHash {
+	unbound, err := CompileReferenceLayout(other)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := unbound.Sections(o, v); ok {
+		t.Fatal("projection leaked between options")
+	}
+	norm, ok := layout.Sections(o, ViewSpec{Kind: ViewDecoded})
+	if !ok || norm.Terms[0] != 0 || norm.HostHash == first.HostHash {
 		t.Fatal("decoded and raw tracks shared a projection")
 	}
-	if _, ok := o.RescanViews().EvalAuthorityDiff(TrackDecoded, wire); !ok || !d.references[1].complete {
+	if _, ok := o.RescanViews().EvalAuthorityDiff(TrackDecoded, wire); !ok {
+		t.Fatal("authority unavailable")
+	}
+	if f, ok := layout.Sections(o, ViewSpec{Kind: ViewDecoded}); !ok || f != norm {
 		t.Fatal("authority evaluation discarded the complete projection")
 	}
+	d.activeData = nil
+	sc.normBuf = nil
 	if got := testing.AllocsPerRun(100, func() {
-		if f, ok := o.RescanViews().EvalReferenceView(v, ref, opts); !ok || f != first {
+		if f, ok := layout.Sections(o, v); !ok || f != first {
 			t.Fatal("inconsistent repeated projection")
 		}
 	}); got != 0 {
-		t.Fatalf("allocations per cached projection = %g", got)
+		t.Fatalf("allocations per committed projection = %g", got)
 	}
-	o = bindViewTracks(d, sc, decoded, raw)
-	if f, ok := o.RescanViews().EvalReferenceView(v, ref, opts); !ok || f != norm {
+	d.clearActive()
+	if _, ok := layout.Sections(o, v); ok {
+		t.Fatal("expired projection was available")
+	}
+	o = bind(decoded, raw)
+	if f, ok := layout.Sections(o, v); !ok || f != norm {
 		t.Fatal("projection survived delivery reset")
 	}
-	other := testReferences(t)
-	if _, ok := o.RescanViews().EvalReferenceView(v, other, opts); !ok || d.references[0].plan != other {
+	other.Reference = testReferences(t)
+	unbound, err = CompileReferenceLayout(other)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := unbound.Sections(o, v); ok {
 		t.Fatal("plan identity was ignored")
 	}
-	o = bindViewTracks(d, sc, " "+raw, "")
+	o = bind(" "+raw, "")
 	if _, ok := o.RescanViews().EvalAuthorityDiff(TrackRaw, wire); !ok || d.references[0].plan != nil {
 		t.Fatal("trimmed reference populated the whole-track memo")
 	}

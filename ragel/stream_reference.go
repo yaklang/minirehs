@@ -69,6 +69,8 @@ func (t *referenceToken) authority(p ReferencePoint, n int) (a AuthorityDiffFact
 // whitespace takes a tentative EOF snapshot. It never has to be buffered
 // or replayed if the next non-space cancels that boundary.
 type referenceLane struct {
+	fixed                    *ReferencePoint
+	detail, inherit          *referenceLayoutState
 	raw                      referenceToken
 	left                     referenceToken
 	point                    ReferencePoint
@@ -78,16 +80,25 @@ type referenceLane struct {
 }
 
 func (l *referenceLane) reset(p *ReferencePlan) {
+	l.fixed = nil
 	l.pos, l.leading = 0, 0
 	l.alternate, l.space, l.closed = false, false, false
 	l.decision = AuthorityDiffFacts{}
 	l.raw.reset(p)
+	l.inherit = nil
+	if l.detail != nil {
+		l.detail.reset()
+	}
 }
 
 // Reject an unreachable scheme with the exact prefix transition from
 // ReferenceReader. The bound is a launch optimization, never a syntax
 // limit. A still-viable prefix resumes at its next event.
 func (l *referenceLane) open(p *ReferencePlan, data []byte) {
+	if l.detail != nil {
+		l.launch(p, data)
+		return
+	}
 	l.reset(p)
 	if len(data) == 0 || !isAlphaASCII(data[0]) {
 		return
@@ -131,13 +142,19 @@ func (l *referenceLane) push(b byte) {
 		r.Feed(nil, true)
 		l.decision = t.authority(t.point(r.f), l.pos-l.leading)
 	}
+	if l.detail != nil {
+		l.detail.before(&l.raw, l.pos, b)
+	}
 	l.raw.push(b)
+	if l.detail != nil {
+		l.detail.after(&l.raw, l.pos, b)
+	}
 	if l.alternate {
 		t.push(b)
 	}
 	l.space = space
 	l.pos++
-	if l.raw.reader.phase == referenceStop && !leading && (!l.alternate || l.left.reader.phase == referenceStop) {
+	if l.raw.reader.phase == referenceStop && !leading && (!l.alternate || l.left.reader.phase == referenceStop) && (l.detail == nil || !l.detail.live(l.pos)) {
 		l.finish()
 	}
 }
@@ -149,6 +166,9 @@ func (l *referenceLane) finish() {
 	t := &l.raw
 	t.reader.Feed(nil, true)
 	l.point = t.point(t.reader.f)
+	if l.detail != nil {
+		l.detail.finish(t, l.point, l.pos)
+	}
 	if l.space {
 		return
 	}
@@ -162,6 +182,7 @@ func (l *referenceLane) finish() {
 }
 
 type trackReferences struct {
+	literal                        *referenceLane
 	raw, decoded, percent, escaped referenceLane
 }
 
@@ -191,7 +212,7 @@ func (p *ReferencePlan) column(o RegionOutput, k TrackKind) *referenceLane {
 // Projection cannot engage the grammar or retrieve source bytes.
 func (p *ReferencePlan) Projection(o RegionOutput, k TrackKind) (ReferencePoint, bool) {
 	if lane := p.column(o, k); lane != nil {
-		return lane.point, true
+		return lane.snapshot(), true
 	}
 	return ReferencePoint{}, false
 }
@@ -211,13 +232,24 @@ func (p *WireFormatPlan) Authority(o RegionOutput, k TrackKind) (AuthorityDiffFa
 // The recognizer and pending escape bytes are value states. Rebase the
 // bounded authority capture so later delimiters cannot change a sibling.
 func (l *referenceLane) fork(src *referenceLane) {
+	l.inherit = nil
+	l.fixed = src.fixed
 	if src.closed {
+		l.inherit = src.detail
+		if src.inherit != nil {
+			l.inherit = src.inherit
+		}
 		l.raw.reader.plan = src.raw.reader.plan
 		l.closed = true
-		l.point = src.point
+		if src.fixed == nil {
+			l.point = src.point
+		}
 		l.decision = src.decision
 		l.pos = src.pos
 		return
+	}
+	if l.detail != nil {
+		l.detail.fork(src.detail)
 	}
 	l.raw = src.raw
 	l.raw.reader.capture = &l.raw.word
@@ -230,49 +262,88 @@ func (l *referenceLane) fork(src *referenceLane) {
 	l.decision = src.decision
 }
 
+// ObserveLiteralReference binds a second interpretation of an existing
+// percent subscription. Escaped plus and percent bytes never fork the lane.
+func (b *Builder) ObserveLiteralReference(literal *PercentPlan) error {
+	if b.reference == nil || literal == nil || b.viewTerms.percent == nil {
+		return errors.New("ragel: literal reference needs a reference and percent plan")
+	}
+	o := literal.options
+	if o.PlusAsSpace {
+		return errors.New("ragel: literal reference replaces plus")
+	}
+	o.PlusAsSpace = true
+	if o != b.viewTerms.percent.options {
+		return errors.New("ragel: literal reference has incompatible escape policy")
+	}
+	b.viewTerms.literalReference = literal
+	return nil
+}
+
 // ViewProjection preserves the exact case and transform of one spelling.
 // A committed identity view borrows the source projection. An undeclared
 // or failed transform does not provide absence evidence.
 func (p *ReferencePlan) ViewProjection(o RegionOutput, v ViewSpec) (ReferencePoint, bool) {
+	if lane, _ := p.viewColumn(o, v); lane != nil {
+		return lane.snapshot(), true
+	}
+	return ReferencePoint{}, false
+}
+
+func (p *ReferencePlan) viewColumn(o RegionOutput, v ViewSpec) (*referenceLane, int) {
 	if v.Kind == ViewRaw || v.Kind == ViewDecoded {
 		tr := TrackRaw
 		if v.Kind == ViewDecoded {
 			tr = TrackDecoded
 		}
 		if v.MaxBytes > 0 && o.length(tr) > v.MaxBytes {
-			return ReferencePoint{}, false
+			return nil, 0
 		}
-		return p.Projection(o, tr)
+		return p.column(o, tr), o.length(tr)
 	}
 	if source := p.column(o, TrackRaw); source != nil {
 		n := o.width
 		sc := o.lane
 		plan := &sc.rawTrack.prog.viewTerms
 		if v.MaxBytes > 0 && n > v.MaxBytes {
-			return ReferencePoint{}, false
+			return nil, 0
 		}
 		switch v.Kind {
 		case ViewJSON:
 			if n > plan.jsonLimit {
-				return ReferencePoint{}, false
+				return nil, 0
 			}
 			if !sc.escaped.active && (!v.JSONStrict || sc.Stats.ValidUTF8) {
-				return source.point, true
+				return source, n
 			}
 		case ViewPercent:
-			if n > plan.pctLimit || !plan.samePercent(v.Percent, sc) {
-				return ReferencePoint{}, false
+			if n > plan.pctLimit {
+				return nil, 0
+			}
+			if plan.literalReference != nil && v.Percent != nil && v.Percent.options == plan.literalReference.options {
+				s := &sc.percentTerms
+				if s.literal != nil {
+					if s.literal.closed && s.sealed && !s.invalid && s.next == 0 && (!v.Percent.options.RequireUTF8 || s.utf8 == 0) {
+						return s.literal, s.prefix + s.emitted
+					}
+					return nil, 0
+				}
+				// Before the first literal plus the subscriptions are identical.
+				v.Percent = plan.percent
+			}
+			if !plan.samePercent(v.Percent, sc) {
+				return nil, 0
 			}
 			if !sc.percentTerms.active && (!v.Percent.options.RequireUTF8 || sc.Stats.ValidUTF8) {
-				return source.point, true
+				return source, n
 			}
 		default:
-			return ReferencePoint{}, false
+			return nil, 0
 		}
 		lane, _, ok := plan.materialized(sc, v, n)
 		if ok && lane != nil && lane.reference != nil && lane.reference.closed {
-			return lane.reference.point, true
+			return lane.reference, lane.prefix + lane.emitted
 		}
 	}
-	return ReferencePoint{}, false
+	return nil, 0
 }

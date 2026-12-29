@@ -8,8 +8,9 @@ import (
 // A derived spelling needs only a state number in the same AC and a
 // packed selection of its passive outputs. No actions run on this branch.
 type viewTermPlan struct {
+	layout                             *ReferenceLayout
 	jsonLimit, pctLimit, continueLimit int
-	continuePlan                       *PercentPlan
+	literalReference, continuePlan     *PercentPlan
 	percent                            *PercentPlan
 	bindings                           []viewTermBinding
 }
@@ -124,6 +125,9 @@ type jsonMaskState struct {
 	esc jsonUnitStream
 }
 type percentMaskState struct {
+	// Both spellings use the very same decoder. Only the reference
+	// recognizer forks, and only on an actual unescaped plus.
+	literalTarget, literal *referenceLane
 	viewTermLane
 	next, hi, first byte
 	shorter         bool
@@ -180,6 +184,15 @@ func (s *percentMaskState) advance(a *acDFA, p *PercentPlan, b byte) {
 			s.next = 1
 			return
 		}
+		if s.literalTarget != nil {
+			if b == '+' && s.literal == nil {
+				s.literal = s.literalTarget
+				s.literal.fork(s.reference)
+			}
+			if s.literal != nil {
+				s.literal.push(b)
+			}
+		}
 		s.byte(a, byte(v))
 		return
 	}
@@ -196,7 +209,11 @@ func (s *percentMaskState) advance(a *acDFA, p *PercentPlan, b byte) {
 	}
 	s.next = 0
 	s.shorter = true
-	s.byte(a, byte(p.escaped[s.hi|x]))
+	v := byte(p.escaped[s.hi|x])
+	if s.literal != nil {
+		s.literal.push(v)
+	}
+	s.byte(a, v)
 }
 
 func (s *viewTermLane) folded() [4]uint64 {

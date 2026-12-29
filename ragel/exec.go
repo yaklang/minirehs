@@ -149,6 +149,18 @@ func (p *Program) newScratch(regionLane bool) (*Scratch, error) {
 	sc.rawTrack.init(nc, ns, p, p.newSubStates(regionLane))
 	if regionLane && p.reference != nil {
 		sc.references = new(trackReferences)
+		if p.viewTerms.literalReference != nil {
+			sc.references.literal = new(referenceLane)
+			if layout := p.viewTerms.layout; layout != nil {
+				v := sc.references
+				mem := new([5]referenceLayoutState)
+				for i, t := range []*referenceLane{&v.raw, &v.decoded, &v.percent, &v.escaped, v.literal} {
+					mem[i].plan = layout
+					mem[i].primary = i == 0
+					t.detail = &mem[i]
+				}
+			}
+		}
 	}
 	if regionLane && len(p.viewTerms.bindings) != 0 {
 		d := make([]byte, p.viewTerms.jsonLimit+p.viewTerms.pctLimit)

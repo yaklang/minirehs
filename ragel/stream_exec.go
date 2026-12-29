@@ -3446,6 +3446,9 @@ func (p *Program) advanceRaw(data []byte, startI, n int, initCtx ContextFlag, op
 					if sc.references != nil {
 						sc.references.escaped.fork(&sc.references.raw)
 						sc.escaped.reference = &sc.references.escaped
+						if !sc.references.escaped.closed {
+							sc.percentTerms.seedEscape(sc.references.escaped.detail)
+						}
 					}
 					plain = false
 				}
@@ -3460,6 +3463,7 @@ func (p *Program) advanceRaw(data []byte, startI, n int, initCtx ContextFlag, op
 					if sc.references != nil {
 						sc.references.percent.fork(&sc.references.raw)
 						sc.percentTerms.reference = &sc.references.percent
+						sc.percentTerms.literalTarget = sc.references.literal
 					}
 					plain = false
 				}
@@ -3773,8 +3777,14 @@ func (p *Program) sealRaw(data []byte, initCtx ContextFlag, opts *StreamOptions,
 		z.finish(&p.machines[0].ac, &sc.percentTerms)
 	}
 	sc.percentTerms.sealed = sc.percentTerms.active
+	if col := sc.percentTerms.literal; col != nil {
+		col.finish()
+	}
 	if col := sc.percentTerms.reference; col != nil {
 		col.finish()
+	}
+	if sc.references != nil && sc.references.raw.fixed == nil {
+		sc.percentTerms.joinPercent(sc.references.raw.detail)
 	}
 	sc.Stats.RawTrim = lv.rawTrimAcc.finish(n)
 	if n >= 256 {

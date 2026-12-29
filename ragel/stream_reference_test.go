@@ -153,3 +153,71 @@ func TestReferenceSubscription(t *testing.T) {
 		}
 	}
 }
+
+func TestReferenceSubscriptionLiteral(t *testing.T) {
+	ref := testReferences(t)
+	b := NewBuilder()
+	b.RuleFlag(0, b.LitI("sample"))
+	lit := CompilePercentPlan(PercentOptions{RequireUTF8: true})
+	form := CompilePercentPlan(PercentOptions{PlusAsSpace: true, RequireUTF8: true})
+	if b.ObserveLiteralReference(lit) == nil {
+		t.Fatal("missing base")
+	}
+	terms, err := CompileLiteralMask([]LiteralBit{{Text: "alpha"}})
+	if err != nil || b.ObserveReference(ref) != nil || b.ObservePercentMasks(form, 512, terms) != nil {
+		t.Fatal("declare")
+	}
+	if b.ObserveLiteralReference(form) == nil || b.ObserveLiteralReference(CompilePercentPlan(PercentOptions{})) == nil {
+		t.Fatal("different decoding accepted")
+	}
+	if err = b.ObserveLiteralReference(lit); err != nil {
+		t.Fatal(err)
+	}
+	p, err := b.Compile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	s, err := p.NewRegionScanner()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	var inputs []string
+	for _, pre := range []string{"https://", "h%74tps://", "//", "%2f/", "abc=", "+", "http+", ""} {
+		for _, host := range []string{"s+ample", "a%2bb", "+%40a", "x:%2B@x", "abc", "a%zz+x", "%ff+x", "s%20+le", "%2B", "%2+"} {
+			for _, suf := range []string{".example/1+2", ".example?q=%2B%20", "/", "/q?", "+/", "%", "%d", "%ff", strings.Repeat("+", 513)} {
+				inputs = append(inputs, pre+host+suf)
+			}
+		}
+	}
+	count := 0
+	if err = s.BeginOptionsOutputs(0, StreamOptions{CollectMorphology: true, EnableInlineDecode: true, MaxDecodeBytes: 4096}, RegionLimits{}, func(out RegionOutput) {
+		count++
+		raw := []byte(inputs[out.index])
+		for _, plan := range []*PercentPlan{lit, form} {
+			var dst [1024]byte
+			view, ok := plan.Decode(dst[:0], raw, nil)
+			ok = ok && len(raw) <= 512
+			spec := ViewSpec{Kind: ViewPercent, Percent: plan, MaxBytes: 512}
+			source := out.delivery.activeData
+			out.delivery.activeData = nil
+			q, ready := ref.ViewProjection(out, spec)
+			col, n := ref.viewColumn(out, spec)
+			out.delivery.activeData = source
+			if ready != ok || ok && (col == nil || n != len(view) || ref.Read(view) != q.Facts) {
+				t.Fatalf("index %d len=%d/%d literal=%t ready=%t/%t", out.index, n, len(view), plan == lit, ready, ok)
+			}
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for i, in := range inputs {
+		if _, err = s.Push(i, []byte(in)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err = s.Finish(); err != nil || count != len(inputs) {
+		t.Fatal(count, err)
+	}
+}

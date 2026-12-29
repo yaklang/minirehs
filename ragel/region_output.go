@@ -466,12 +466,7 @@ func (d *regionDelivery) releaseOwned() {
 
 func (d *regionDelivery) clearActive() {
 	for i := range d.references {
-		if m := &d.references[i]; m.plan != nil {
-			m.plan = nil
-			m.percent = nil
-			m.complete = false
-			m.options = ReferenceViewOptions{}
-		}
+		d.references[i].plan = nil
 	}
 	d.activeData = nil
 	d.activeLane = nil

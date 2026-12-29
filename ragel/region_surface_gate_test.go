@@ -61,10 +61,10 @@ func TestRegionOutputSurfaceBudget(t *testing.T) {
 	// be fake-slimmed by merely moving them onto plan.EvalOn(o, v). They may
 	// only leave this table when genuinely promoted to single-pass observation.
 	hotRescanMethods := map[string]bool{
-		"MatchViewMask":      true, // region_views.go (21 prod calls)
-		"ClassifyView":       true, // region_views.go (6 prod calls)
-		"PrefixView":         true, // region_views.go (2 prod calls)
-		"EvalReferenceView":  true, // region_views.go (5 prod calls)
+		"MatchViewMask": true, // region_views.go (21 prod calls)
+		"ClassifyView":  true, // region_views.go (6 prod calls)
+		"PrefixView":    true, // region_views.go (2 prod calls)
+
 		"EvalWireFormat":     true, // wire_format.go (1 prod call + memo)
 		"EvalAuthorityDiff":  true, // wire_format.go (2 prod calls)
 		"EvalWireFormatView": true, // wire_format.go (1 prod call)
@@ -139,7 +139,7 @@ func TestRegionOutputSurfaceBudget(t *testing.T) {
 		"ClassifyView":       true,
 		"PrefixView":         true,
 		"MatchViewMask":      true,
-		"EvalReferenceView":  true,
+		"EvalReferenceView":  true, // retired, including the rescan handle
 		"EvalScalarView":     true,
 		"EvalWireFormat":     true,
 		"EvalAuthorityDiff":  true,
@@ -159,18 +159,18 @@ func TestRegionOutputSurfaceBudget(t *testing.T) {
 
 	// Strict downward-only ratchets:
 	//   - RegionOutput exported methods:      77 -> 76 -> 75 -> 47 -> 44 -> 12 (target <= 12)
-	//   - RegionRescanViews exported methods: 9 (explicit HOT [RESCAN_BYTES] handle, downward-only)
+	//   - RegionRescanViews exported methods: 8 (explicit HOT [RESCAN_BYTES] handle, downward-only)
 	//   - RegionFacts exported methods:       16 (non-rescan read-only handle, downward-only)
-	//   - Distinct [RESCAN_BYTES] ops:        36 -> 35 -> 34 (10 HOT + 24 COLD)
-	//   - HOT [RESCAN_BYTES] ops:             10 (1 on RegionOutput + 9 on RegionRescanViews)
+	//   - Distinct [RESCAN_BYTES] ops:        36 -> 35 -> 34 -> 33 (9 HOT + 24 COLD)
+	//   - HOT [RESCAN_BYTES] ops:             9 (1 on RegionOutput + 8 on RegionRescanViews)
 	const (
 		maxRegionOutputMethods      = 12 // strict ratchet: 77 -> 76 -> 75 -> 47 -> 44 -> 12
-		maxRescanViewMethods        = 9  // strict ratchet on explicit HOT rescan handle
+		maxRescanViewMethods        = 8  // strict ratchet on explicit HOT rescan handle
 		maxRegionFactsMethods       = 16 // strict ratchet on non-rescan read-only facts handle
-		maxDistinctRescanMethods    = 34 // strict ratchet: 36 -> 35 -> 34 (10 HOT + 24 COLD)
-		maxHotRescanMethods         = 10 // explicit hot rescan ceiling (no fake EvalOn hiding!)
+		maxDistinctRescanMethods    = 33 // strict ratchet: 36 -> 35 -> 34 -> 33 (9 HOT + 24 COLD)
+		maxHotRescanMethods         = 9  // explicit hot rescan ceiling (no fake EvalOn hiding!)
 		maxRegionViewsROMethods     = 0  // was 14 -> 12 -> 5 -> 4 -> 0
-		maxRegionViewsRescanMethods = 4  // 4 HOT methods on RegionRescanViews in region_views.go
+		maxRegionViewsRescanMethods = 3  // 3 HOT methods on RegionRescanViews in region_views.go
 		maxRegionViewsColdShims     = 0  // ALL B3/W2 merge shims physically deleted!
 	)
 
