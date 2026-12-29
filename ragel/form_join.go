@@ -41,6 +41,7 @@ func CompileFormJoin(s FormJoinSpec) (*FormJoinPlan, error) {
 // without starting an action lane. Longer ones start a bounded candidate
 // before the prefix fills. No caller ever needs to supply that name again.
 type FormJoin struct {
+	fold                   ActionFold
 	plan                   *FormJoinPlan
 	field                  flowField
 	stream                 GrammarStream
@@ -136,6 +137,10 @@ func (w *FormJoin) finish() {
 	if err != nil {
 		return
 	}
-	w.field.close(nil, &w.stats)
+	w.field.deliver(nil, &w.stats, w.fold)
 	w.ready = true
 }
+
+// BindFold registers the per-reader reducer before feeding the first pair.
+// Bind nil to clear a prior subscriber. The plan stores no mutable state.
+func (r *FormJoin) BindFold(f ActionFold) { r.fold = f }

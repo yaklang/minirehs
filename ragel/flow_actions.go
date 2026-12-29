@@ -7,6 +7,9 @@ import "errors"
 // MaxBytes bounds all per-field state including action history. Programs
 // whose actions depend on whole-input length must use an EOF action.
 type FlowActionSpec struct {
+	// Views declares the finite set of products delivered before the
+	// parent result. A nil subscriber leaves local products inactive.
+	Views ActionViews
 	// Through configures a short-column subscription. The matcher waits
 	// until the size is decided, without starting either branch speculatively.
 	Through ActionLimit
@@ -34,6 +37,7 @@ type ActionLimit struct {
 // FlowActionPlan is immutable. Only transitions, counters and evidence
 // are exposed to the subscriber. The field is never delivered as a slice.
 type FlowActionPlan struct {
+	views     ActionViews
 	selection *actionSelectionPlan
 	limit     int
 	long      *FlowActionPlan
@@ -61,7 +65,15 @@ func CompileFlowActions(p *Program, s FlowActionSpec) (*FlowActionPlan, error) {
 		lut := *o.RoleLUT
 		o.RoleLUT = &lut
 	}
-	a := &FlowActionPlan{languages: s.Languages, parts: s.Partitions, runs: s.Runs, prog: p, max: s.MaxBytes, lag: s.Lookahead}
+	views := s.Views
+	if views&^actionViews != 0 ||
+		views != 0 && (s.Partitions == nil || s.Intervals == nil) ||
+		views&(LocalAnchor|LocalPrefix) != 0 && s.Window == nil ||
+		views&LocalPrefix != 0 && s.Window.Prefix == nil {
+		return nil, errors.New("ragel: missing action view dependency")
+	}
+	s.Views = 0
+	a := &FlowActionPlan{views: views, languages: s.Languages, parts: s.Partitions, runs: s.Runs, prog: p, max: s.MaxBytes, lag: s.Lookahead}
 	if s.Selection != nil {
 		sel, err := compileActionSelection(s)
 		if err != nil {

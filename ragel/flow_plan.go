@@ -177,6 +177,9 @@ func (o FlowOutput) track(view GrammarView) *flowFold {
 // WireBytes includes framing. An identity or shared prefix is charged
 // once to the raw lane and never counted as a second lexical pass.
 type FlowStats struct {
+	// Delivery counts include aliases. IntervalStarts and LocalStarts
+	// count only distinct action executions.
+	Columns, TailDeliveries, PrefixDeliveries, WindowDeliveries int
 	// Source actions exclude views aliased to the selected model spelling.
 	SourceStarts, SourceBytes int
 	// ReducedBytes counts symbols after run selection, before action dispatch.

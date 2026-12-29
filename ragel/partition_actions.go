@@ -69,7 +69,6 @@ type intervalReader struct {
 	pending                          uint64
 	segment, short, long, tail       *flowActionReader
 	count, bytes, locals, localBytes int
-	bound                            *FlowStats
 }
 
 func (v *intervalReader) reset(p *partitionActionsPlan) {
@@ -126,16 +125,9 @@ func (a FlowActions) Envelope() (PartitionEnvelope, bool) {
 	return a.state.intervals.envelope, true
 }
 
-// NextPartition is a forward-only delivery. Its result is borrowed until
-// the next interval. A repeated request for the same ordinal is rejected.
-// Context is the selected predecessor state, never a borrowed input.
-func (a FlowActions) NextPartition(i int, ctx ContextFlag) (FlowActions, bool) {
-	return a.NextPartitionWithLimit(i, ctx, false)
-}
-
-// NextPartitionWithLimit allows a predecessor to request the compiled
-// prefix density check. It never changes the physical interval.
-func (a FlowActions) NextPartitionWithLimit(i int, ctx ContextFlag, constrained bool) (FlowActions, bool) {
+// A predecessor can activate the prefix budget on the next interval.
+// A repeated ordinal is rejected before any work is dispatched.
+func (a FlowActions) interval(i int, ctx ContextFlag, constrained bool) (FlowActions, bool) {
 	if a.Status() != 0 || a.state.plan.intervals == nil {
 		return FlowActions{}, false
 	}
@@ -172,9 +164,9 @@ func (a FlowActions) FinalContext() ContextFlag {
 	return a.state.lane.rawTrack.ctx
 }
 
-// PartitionPrefix is memoized for the two declared cut policies. A prefix
+// prefixView is memoized for the two declared cut policies. A prefix
 // equal to the original interval aliases it, including its decoder state.
-func (a FlowActions) PartitionPrefix(short bool) (FlowActions, bool) {
+func (a FlowActions) prefixView(short bool) (FlowActions, bool) {
 	if a.Status() != 0 || a.state.local == nil {
 		return FlowActions{}, false
 	}
@@ -195,6 +187,15 @@ func (a FlowActions) PartitionPrefix(short bool) (FlowActions, bool) {
 	if n <= 0 {
 		return a, true
 	}
+	// Two clipped declarations may converge on the same origin and
+	// independent EOF. They have the same program and initial context.
+	other := r.short
+	if short {
+		other = r.long
+	}
+	if other != nil && other.plan != nil && len(other.raw) == n {
+		return FlowActions{other}, true
+	}
 	if *child == nil {
 		*child = new(flowActionReader)
 	}
@@ -205,10 +206,10 @@ func (a FlowActions) PartitionPrefix(short bool) (FlowActions, bool) {
 	return FlowActions{q}, true
 }
 
-// PartitionTail selects the declared short suffix with independent
+// tailView selects the declared short suffix with independent
 // boundaries. The same request within an ordinal shares the reduction.
 // The offset is relative to the interval, including when it aliases it.
-func (a FlowActions) PartitionTail() (FlowActions, int, bool) {
+func (a FlowActions) tailView() (FlowActions, int, bool) {
 	if a.Status() != 0 || a.state.local == nil {
 		return FlowActions{}, 0, false
 	}

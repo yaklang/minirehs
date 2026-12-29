@@ -63,6 +63,15 @@ func (f *flowField) fork() {
 }
 
 func (f *flowField) close(sink FlowSink, a *FlowStats) {
+	var fold ActionFold
+	if f.actions.plan != nil && f.actions.plan.views != 0 {
+		if s, ok := sink.(ActionSubscriber); ok {
+			fold = s.ColumnFold()
+		}
+	}
+	f.deliver(sink, a, fold)
+}
+func (f *flowField) deliver(sink FlowSink, a *FlowStats, fold ActionFold) {
 	facts := &f.stream.field
 	if f.actions.plan != nil {
 		width, surface := facts.Raw.Bytes, facts.Raw.Surface
@@ -116,15 +125,18 @@ func (f *flowField) close(sink FlowSink, a *FlowStats) {
 		a.SharedBytes += f.forkAt
 		a.DerivedBytes += facts.Derived.Bytes - f.forkAt
 	}
+	if fold != nil {
+		f.dispatch(fold, a)
+	}
 	if sink != nil {
 		sink.CommitField(FlowOutput{field: f})
-		if f.actions.plan != nil && f.actions.plan.intervals != nil {
-			q := f.actions.intervals
-			a.IntervalStarts += q.count
-			a.IntervalBytes += q.bytes
-			a.LocalStarts += q.locals
-			a.LocalBytes += q.localBytes
-		}
+	}
+	if f.actions.plan != nil && f.actions.plan.intervals != nil {
+		q := f.actions.intervals
+		a.IntervalStarts += q.count
+		a.IntervalBytes += q.bytes
+		a.LocalStarts += q.locals
+		a.LocalBytes += q.localBytes
 	}
 
 }

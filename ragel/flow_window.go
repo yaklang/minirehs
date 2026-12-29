@@ -297,10 +297,10 @@ func (a FlowActions) WindowWork() WindowWork {
 	return w
 }
 
-// SelectWindow requests the declared view once, using already committed
+// resolveWindow requests the declared view once, using already committed
 // anchor evidence. The only new action state belongs to a shorter spelling
 // with different start/end guards, not a second scan of the parent lane.
-func (a FlowActions) SelectWindow(q WindowRequest) (LocalWindow, bool) {
+func (a FlowActions) resolveWindow(q WindowRequest) (LocalWindow, bool) {
 	if a.Status() != 0 || a.state.plan.window == nil || a.state.index == nil {
 		return LocalWindow{}, false
 	}

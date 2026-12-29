@@ -43,6 +43,7 @@ type FormOperandStats struct {
 // FormOperand is message-local. Only a changed suffix needs distinct
 // lexical state. Action dispatch is continuous across that boundary.
 type FormOperand struct {
+	fold                ActionFold
 	plan                *FormOperandPlan
 	field               flowField
 	fork                *GrammarStream
@@ -139,7 +140,7 @@ func (o *FormOperand) close(source *FieldFacts) {
 	} else {
 		o.fork.field = *source
 	}
-	o.field.close(nil, &o.stats.FlowStats)
+	o.field.deliver(nil, &o.stats.FlowStats, o.fold)
 	o.ready, o.open = true, false
 }
 
@@ -151,3 +152,7 @@ func (o *FormOperand) Output() (FlowOutput, bool) {
 	}
 	return FlowOutput{field: &o.field}, true
 }
+
+// BindFold registers the per-reader reducer before feeding the first pair.
+// Bind nil to clear a prior subscriber. The plan stores no mutable state.
+func (r *FormOperand) BindFold(f ActionFold) { r.fold = f }

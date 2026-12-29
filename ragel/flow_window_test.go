@@ -69,7 +69,7 @@ func TestFlowWindowOneCommit(t *testing.T) {
 		r.close(false, len(in))
 		whole := FlowActions{&r}
 		ask := WindowRequest{Anchor: true, Start: pad + 1, End: pad + 6}
-		part, ok := whole.SelectWindow(ask)
+		part, ok := whole.resolveWindow(ask)
 		if !ok || part.Status != 0 || part.Start != pad+1 || part.End != pad+13 || !part.Selected || part.Actions.Statistics().BytesTotal != 12 {
 			t.Fatalf("window [%d,%d) status=%d", part.Start, part.End, part.Status)
 		}
@@ -77,11 +77,11 @@ func TestFlowWindowOneCommit(t *testing.T) {
 		if !flags.Flag(TrackRaw, flag) {
 			t.Fatal("independent word missing")
 		}
-		if again, yes := whole.SelectWindow(ask); !yes || again != part || whole.WindowWork() != (WindowWork{Indexed: len(in), Selected: 12, Views: 1}) {
+		if again, yes := whole.resolveWindow(ask); !yes || again != part || whole.WindowWork() != (WindowWork{Indexed: len(in), Selected: 12, Views: 1}) {
 			t.Fatal("view recomputed", whole.WindowWork())
 		}
 		ask.End++
-		if _, ok := whole.SelectWindow(ask); ok {
+		if _, ok := whole.resolveWindow(ask); ok {
 			t.Fatal("second view committed on same subscription")
 		}
 		if whole.Statistics().BytesTotal != len(in) {
