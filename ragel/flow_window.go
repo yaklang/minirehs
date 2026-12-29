@@ -122,6 +122,7 @@ func compileFlowWindow(p *Program, s FlowActionSpec) (*windowPlan, error) {
 		if w.variant[i], err = CompileFlowActions(p, s); err != nil {
 			return nil, err
 		}
+		w.variant[i] = w.variant[i].boundVariant()
 	}
 	return w, nil
 }
@@ -354,13 +355,7 @@ func (a FlowActions) SelectWindow(q WindowRequest) (LocalWindow, bool) {
 		r.child = new(flowActionReader)
 	}
 	child := r.child
-	child.reset(p.variant[i])
-	// The local language has its own EOF, left boundary, contextual decoders
-	// and frequency distribution. Only this bounded event slice is submitted.
-	for _, symbol := range x.raw[lo:hi] {
-		child.put(symbol)
-	}
-	child.close(false, hi-lo)
+	child.commitRange(x, p.variant[i], nil, 0, lo, hi, false)
 	if x.local != nil {
 		x.local.locals++
 		x.local.localBytes += child.cursor

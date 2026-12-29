@@ -38,6 +38,9 @@ func (dst *flowActionReader) forkPending(src *flowActionReader) bool {
 		return false
 	}
 	dst.raw = append(dst.raw[:0], src.raw...)
+	if src.directory != nil && dst.directory != nil {
+		dst.directory.inherit(src.directory)
+	}
 	dst.roles = append(dst.roles[:0], src.roles...)
 	if src.plan.windows != nil {
 		copy(dst.windows[:len(src.raw)], src.windows[:len(src.raw)])

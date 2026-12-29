@@ -2834,6 +2834,7 @@ func (p *Program) stepTrackSlice(sc *Scratch, tr *trackRuntime, trackKind TrackK
 }
 
 type scanLoopVars struct {
+	bound          *flowActionReader
 	n              int
 	half           int
 	decLimit       int
@@ -3303,7 +3304,7 @@ func (p *Program) advanceRaw(data []byte, startI, n int, initCtx ContextFlag, op
 		// Only a line break can restart a dormant prefix on this machine.
 		live := sc.rawTrack.livePrefix()
 		z := sc.activeZero()
-		observers := z != nil || sc.rawTrack.lexer.limit != 0 || sc.rawTrack.layout.limit != 0 || sc.content.enabled != 0 || opts.EnableSyntaxWindow
+		observers := lv.bound != nil || z != nil || sc.rawTrack.lexer.limit != 0 || sc.rawTrack.layout.limit != 0 || sc.content.enabled != 0 || opts.EnableSyntaxWindow
 		curMach := sc.rawTrack.curMachine
 		sc.actx.sc = sc
 		sc.actx.tr = &sc.rawTrack
@@ -3316,7 +3317,7 @@ func (p *Program) advanceRaw(data []byte, startI, n int, initCtx ContextFlag, op
 		var sketchBytes [128]byte
 		buffered := 0
 		batchSketch := !useC99 && n >= 12
-		plain := n == len(data) && z == nil && batchSketch && p.plain != nil && opts.EnableInlineDecode == opts.EnableBase64Peek &&
+		plain := lv.bound == nil && n == len(data) && z == nil && batchSketch && p.plain != nil && opts.EnableInlineDecode == opts.EnableBase64Peek &&
 			collectMorph && sc.rawTrack.lexer.limit == 0 &&
 			sc.rawTrack.layout.limit == 0 && sc.content.enabled == 0
 		for i := startI; i < n; i++ {
@@ -3393,6 +3394,9 @@ func (p *Program) advanceRaw(data []byte, startI, n int, initCtx ContextFlag, op
 			b := data[i]
 			lv.rawTrimAcc.step(i, b)
 			if observers {
+				if lv.bound != nil {
+					lv.bound.observeBound(b)
+				}
 				if z != nil && z.active && !z.raw(b, i, n, opts) {
 					sc.cancelZeroSignal()
 				}

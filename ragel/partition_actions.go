@@ -51,7 +51,7 @@ func compilePartitionActions(p *Program, s FlowActionSpec) (*partitionActionsPla
 	if err != nil {
 		return nil, err
 	}
-	v.segment = seg
+	v.segment = seg.boundVariant()
 	return v, nil
 }
 
@@ -151,12 +151,6 @@ func (a FlowActions) NextPartitionWithLimit(i int, ctx ContextFlag, constrained 
 		r.segment = new(flowActionReader)
 	}
 	seg := r.segment
-	seg.resetContext(r.limits.segment, ctx)
-	seg.local = r
-	if constrained && r.limits.scale > 0 && part.End-part.Start > r.limits.prefix && r.limits.prefix < seg.plan.loop.decodeCap {
-		seg.decode.probe = r.limits.prefix
-		seg.decode.target = 1 + (r.limits.prefix-1)/r.limits.scale
-	}
 	if r.tail != nil {
 		r.tail.reset(nil)
 	}
@@ -166,10 +160,7 @@ func (a FlowActions) NextPartitionWithLimit(i int, ctx ContextFlag, constrained 
 	if r.long != nil {
 		r.long.reset(nil)
 	}
-	for _, b := range x.raw[part.Start:part.End] {
-		seg.put(b)
-	}
-	seg.close(false, part.End-part.Start)
+	seg.commitRange(x, r.limits.segment, r, ctx, part.Start, part.End, constrained)
 	r.count++
 	r.bytes += seg.cursor
 	return FlowActions{seg}, true
@@ -200,19 +191,7 @@ func (a FlowActions) PartitionPrefix(short bool) (FlowActions, bool) {
 	if *child != nil && (*child).plan != nil {
 		return FlowActions{*child}, true
 	}
-	if p.utf8 {
-		for n > 0 && x.raw[n]&0xc0 == 0x80 {
-			n--
-		}
-	}
-	if n >= p.width-1 {
-		for k := 1; k < p.width; k++ {
-			if x.raw[n-k] == p.continued {
-				n -= k
-				break
-			}
-		}
-	}
+	n = x.directory.prefixLength(p, x.origin, n)
 	if n <= 0 {
 		return a, true
 	}
@@ -220,11 +199,7 @@ func (a FlowActions) PartitionPrefix(short bool) (FlowActions, bool) {
 		*child = new(flowActionReader)
 	}
 	q := *child
-	q.reset(p.segment)
-	for _, b := range x.raw[:n] {
-		q.put(b)
-	}
-	q.close(false, n)
+	q.commitRange(x, p.segment, nil, 0, 0, n, false)
 	r.locals++
 	r.localBytes += q.cursor
 	return FlowActions{q}, true
@@ -248,11 +223,7 @@ func (a FlowActions) PartitionTail() (FlowActions, int, bool) {
 	}
 	q := r.tail
 	if q.plan == nil {
-		q.resetContext(r.limits.segment, x.init)
-		for _, b := range x.raw[start:] {
-			q.put(b)
-		}
-		q.close(false, len(x.raw)-start)
+		q.commitRange(x, r.limits.segment, nil, x.init, start, len(x.raw), false)
 		r.locals++
 		r.localBytes += q.cursor
 	}

@@ -127,6 +127,10 @@ func CompileFlowActions(p *Program, s FlowActionSpec) (*FlowActionPlan, error) {
 }
 
 type flowActionReader struct {
+	directory        *rangeDirectory
+	borrowed         bool
+	origin           int
+	previous         byte
 	lang             [2]*languageCursor
 	intervals, local *intervalReader
 	partitioned      bool
@@ -151,7 +155,18 @@ func (a *flowActionReader) reset(plan *FlowActionPlan) {
 	a.resetContext(plan, 0)
 }
 func (a *flowActionReader) resetContext(plan *FlowActionPlan, ctx ContextFlag) {
+	a.start(plan, ctx, nil, 0, 0)
+}
+
+func (a *flowActionReader) start(plan *FlowActionPlan, ctx ContextFlag, parent *flowActionReader, lo, hi int) {
 	a.init, a.local, a.partitioned = ctx, nil, false
+	if a.borrowed {
+		a.raw = nil
+		a.directory = nil
+	}
+	a.borrowed = parent != nil
+	a.origin = 0
+	a.previous = 0
 	a.decode = flowDecodePolicy{}
 	if plan != nil && plan.intervals != nil {
 		if a.intervals == nil {
@@ -194,20 +209,40 @@ func (a *flowActionReader) resetContext(plan *FlowActionPlan, ctx ContextFlag) {
 		a.status = Invalid
 		return
 	}
-	if cap(a.raw) < plan.max {
-		a.raw = make([]byte, 0, plan.max)
+	if parent != nil {
+		a.directory, a.origin = parent.directory, parent.origin+lo
+		if a.directory == nil || lo < 0 || hi <= lo || hi > len(parent.raw) || hi-lo > plan.max {
+			a.status = Invalid
+			return
+		}
+		a.raw = parent.raw[lo:hi:hi]
+		a.state = scanLoopVars{}
+		plan.prog.prepareLane(a.raw, ctx, &plan.options, a.lane, &a.state, false, regionAuto, &plan.loop)
+		if plan.languages != nil || plan.runs != nil || plan.window != nil {
+			a.state.bound = a
+		}
+	} else {
+		if plan.window != nil || plan.intervals != nil {
+			if a.directory == nil {
+				a.directory = new(rangeDirectory)
+			}
+			a.directory.reset()
+		}
+		if cap(a.raw) < plan.max {
+			a.raw = make([]byte, 0, plan.max)
+		}
+		if plan.options.RoleLUT != nil && cap(a.roles) < plan.max {
+			a.roles = make([]byte, 0, plan.max)
+		}
+		if plan.windows != nil && len(a.windows) < plan.max {
+			a.windows = make([]float64, plan.max)
+		}
+		a.state = scanLoopVars{}
+		plan.prog.prepareLane(a.raw[:plan.max], a.init, &plan.options, a.lane, &a.state, false, regionAuto, &plan.loop)
+		// Role membership in the two halves moves only to the right. When
+		// the second byte of each pair arrives, promote one prior role.
+		a.state.half = 0
 	}
-	if plan.options.RoleLUT != nil && cap(a.roles) < plan.max {
-		a.roles = make([]byte, 0, plan.max)
-	}
-	if plan.windows != nil && len(a.windows) < plan.max {
-		a.windows = make([]float64, plan.max)
-	}
-	a.state = scanLoopVars{}
-	plan.prog.prepareLane(a.raw[:plan.max], a.init, &plan.options, a.lane, &a.state, false, regionAuto, &plan.loop)
-	// Role membership in the two halves moves only to the right. When
-	// the second byte of each pair arrives, promote one prior role.
-	a.state.half = 0
 	a.lane.decodedLanguages = nil
 	if plan.languages != nil {
 		for i := range a.lang {
@@ -234,6 +269,9 @@ func (a *flowActionReader) put(b byte) {
 		a.lang[TrackRaw].push(b)
 	}
 	n := len(a.raw)
+	if p.window != nil || p.intervals != nil {
+		a.directory.put(p.intervals, b, n-1)
+	}
 	if p.intervals != nil {
 		a.intervals.put(b, n)
 	}
