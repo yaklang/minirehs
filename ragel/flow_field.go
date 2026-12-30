@@ -1,6 +1,7 @@
 package ragel
 
 type flowField struct {
+	effective     *effectiveColumn
 	stride        GramStrideReader
 	selection     *actionSelection
 	actions       flowActionReader
@@ -20,6 +21,7 @@ type flowField struct {
 func (f *flowField) open(s *GrammarStream, rec *flowRoute, id FlowIdentity) {
 	f.stream, f.id, f.role, f.item = s, id, rec.role, nil
 	f.actions.reset(rec.actions)
+	f.effective = nil
 	if rec.actions != nil && rec.actions.selection != nil {
 		if f.selection == nil {
 			f.selection = new(actionSelection)
@@ -29,7 +31,7 @@ func (f *flowField) open(s *GrammarStream, rec *flowRoute, id FlowIdentity) {
 		f.selection.reset(nil)
 	}
 	f.grams.reset(rec.grams)
-	if rec.grams != nil && rec.grams.percent && s.field.Derived.View != PercentView {
+	if !rec.effective && rec.grams != nil && rec.grams.percent && s.field.Derived.View != PercentView {
 		f.grams.status = Invalid
 		f.grams.indexStatus = Invalid
 	}
@@ -75,7 +77,11 @@ func (f *flowField) close(sink FlowSink, a *FlowStats) {
 func (f *flowField) deliver(sink FlowSink, a *FlowStats, fold ActionFold) {
 	facts := &f.stream.field.FieldFacts
 	if f.actions.plan != nil {
-		width, surface := facts.Raw.Bytes, facts.Raw.Surface
+		// Effective actions own the logical sequence of the production. A
+		// framing gap is an origin edge, not a symbol or a field terminator.
+		gap := f.id.Discontinuous && f.effective == nil
+		source := f.actionSource()
+		width, surface := source.Bytes, source.Surface
 		if f.actions.plan.selection != nil {
 			width, surface = f.selection.finish(f, surface)
 			if f.selection.report.Reduced {
@@ -89,24 +95,24 @@ func (f *flowField) deliver(sink FlowSink, a *FlowStats, fold ActionFold) {
 		// A column with multiple committed intervals has no implicit
 		// whole-field action consumer. Diagnostic subscriptions are explicit.
 		wantWhole := f.actions.plan.options.ContentMinBytes != 0 && (f.selection == nil || !f.selection.sourceActive && !f.selection.minimumSource)
-		if f.actions.plan.intervals != nil && f.actions.parts.facts.Count() > 1 && f.actions.status == 0 && !f.id.Discontinuous && width == len(f.actions.raw) {
+		if f.actions.plan.intervals != nil && f.actions.parts.facts.Count() > 1 && f.actions.status == 0 && !gap && width == len(f.actions.raw) {
 			if s, ok := sink.(interface{ ObserveWholeActions() bool }); ok {
 				wantWhole = wantWhole || s.ObserveWholeActions()
 			}
 			f.actions.partitioned = !wantWhole
 		}
 		if !f.actions.partitioned {
-			f.actions.close(f.id.Discontinuous, width)
+			f.actions.close(gap, width)
 			a.ActionStarts++
 		}
 		a.ActionBytes += f.actions.cursor
 		a.ActionDropped += f.actions.dropped
 		if v := f.selection; v != nil && v.sourceActive {
 			if v.source.plan.parts == nil {
-				v.source.sealSource(f.id.Discontinuous, facts.Raw.Bytes)
+				v.source.sealSource(gap, source.Bytes)
 				a.SourceStarts++
 				a.SourceBytes += v.source.cursor
-			} else if f.id.Discontinuous || len(v.source.raw) != facts.Raw.Bytes {
+			} else if gap || len(v.source.raw) != source.Bytes {
 				v.source.status |= Invalid
 			}
 			a.ActionDropped += v.source.dropped

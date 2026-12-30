@@ -15,6 +15,10 @@ const (
 // An omitted projection is unknown, including when its result would be
 // zero. Forms run on the same bytes as the baseline lexer.
 type FlowBinding struct {
+	// Effective binds actions and sampled grams to the decoded spelling
+	// declared by the field, or its raw spelling when no decoder applies.
+	// The physical grammar, phrase and name observers retain both views.
+	Effective bool
 	// Actions is an optional compiled event consumer for this part.
 	Actions *FlowActionPlan
 	// GramSample uses source symbols plus shared decoder events.
@@ -44,6 +48,7 @@ type FlowSchema struct {
 }
 
 type flowRoute struct {
+	effective    bool
 	actions      *FlowActionPlan
 	grams        *GramSamplePlan
 	stride       *GramStridePlan
@@ -86,6 +91,9 @@ func CompileFlow(spec FlowSchema) (*FlowPlan, error) {
 		if b.Phrase != nil && len(b.Phrase.rows) == 0 || b.Distribution != nil && (b.Rollup != nil || b.Distribution.limit == 0) || b.Rollup != nil && b.Rollup.limit == 0 || b.Part >= flowParts || seen[b.Part] || b.Forms != nil && len(b.Forms.next) < 2 || b.WholeWord != nil && len(b.WholeWord.out) == 0 {
 			return nil, errors.New("ragel: invalid flow binding")
 		}
+		if b.Effective && (b.Actions == nil || b.GramStride != nil) {
+			return nil, errors.New("ragel: effective columns need actions without a physical stride")
+		}
 		if b.Actions != nil && b.Actions.prog == nil {
 			return nil, errors.New("ragel: uncompiled field actions")
 		}
@@ -93,7 +101,7 @@ func CompileFlow(spec FlowSchema) (*FlowPlan, error) {
 			return nil, errors.New("ragel: ordered grams need a compiled single-field plan")
 		}
 		seen[b.Part] = true
-		p.fields[b.Part] = flowRoute{actions: b.Actions, grams: b.GramSample, stride: b.GramStride, phrase: b.Phrase, role: b.Role, forms: b.Forms, word: b.WholeWord, exact: b.Exact, rollup: b.Rollup, distribution: b.Distribution}
+		p.fields[b.Part] = flowRoute{effective: b.Effective, actions: b.Actions, grams: b.GramSample, stride: b.GramStride, phrase: b.Phrase, role: b.Role, forms: b.Forms, word: b.WholeWord, exact: b.Exact, rollup: b.Rollup, distribution: b.Distribution}
 	}
 	if err := p.bindSources(spec.Sources, seen); err != nil {
 		return nil, err

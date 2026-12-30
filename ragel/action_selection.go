@@ -67,7 +67,7 @@ func (o FlowOutput) ActionSpelling() ActionSpelling {
 	if f.actions.plan.selection != nil {
 		return f.selection.report
 	}
-	n := f.stream.field.Raw.Bytes
+	n := f.actionSource().Bytes
 	return ActionSpelling{Width: n, SourceWidth: n}
 }
 
@@ -120,7 +120,11 @@ func (v *actionSelection) fork(f *flowField, s *GrammarStream) {
 	// Only short-view partition selection needs the prefix's lexical
 	// state. The separate expression and token subscriptions remain on
 	// the physical field. No event may escape this private fork.
-	if s.field.Raw.Bytes >= f.actions.plan.parts.Short {
+	field, lane := &s.field.Raw, &s.raw
+	if f.effective != nil && f.alias == RawView && s.field.Derived.View != RawView {
+		field, lane = &s.field.Derived, &s.derived
+	}
+	if field.Bytes >= f.actions.plan.parts.Short {
 		return
 	}
 	if v.shadow == nil {
@@ -128,8 +132,8 @@ func (v *actionSelection) fork(f *flowField, s *GrammarStream) {
 	}
 	g := v.shadow
 	g.Reset(s.plan, nil)
-	g.raw = s.raw
-	g.field.Raw = s.field.Raw
+	g.raw = *lane
+	g.field.Raw = *field
 	g.field.Raw.Expr = ExpressionFacts{}
 	g.listeners = f
 }

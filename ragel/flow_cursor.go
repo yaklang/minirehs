@@ -13,6 +13,7 @@ type FlowCursor struct {
 const maxFlowNames = 4096
 
 type flowRuntime struct {
+	column                  effectiveColumn
 	linkedTail              *ListProgram
 	expectedWidth, keyWidth int
 	source                  *flowSource
@@ -170,6 +171,10 @@ func (f *flowRuntime) open(s *GrammarStream, role Role, pos int) {
 	x := &f.field
 	route := &f.plan.fields[f.port.Part]
 	x.open(s, route, id)
+	if route.effective {
+		f.column.open(x, s.field.RawStart)
+		x.effective = &f.column
+	}
 	if stride := route.stride; stride != nil {
 		n := stride.Capacity()
 		keys := x.stride.keys
@@ -181,7 +186,7 @@ func (f *flowRuntime) open(s *GrammarStream, role Role, pos int) {
 			x.stride.status = Invalid
 		}
 	}
-	if f.expectedWidth > 0 {
+	if f.expectedWidth > 0 && (x.effective == nil || s.field.Derived.View == RawView) {
 		x.grams.expect(f.expectedWidth)
 		if x.selection != nil {
 			x.selection.expect(f.expectedWidth)
@@ -284,8 +289,21 @@ func (f *flowRuntime) commit(link bool, b byte, pos int, gap bool) GrammarStatus
 		v.done = true
 		status |= v.status
 	}
+	// A zero-width production is a committed empty field. It needs
+	// neither an action interval nor a sample.
+	if x.effective != nil && x.stream.field.Raw.Bytes == 0 && !gap && x.actions.status == 0 {
+		x.actions.reset(nil)
+		x.grams.reset(nil)
+	}
+	if x.effective != nil {
+		if failure := x.actionSource().Transform; failure != 0 {
+			x.actions.status |= failure
+			x.grams.indexStatus |= failure
+			x.grams.status |= failure
+		}
+	}
 	if x.grams.plan != nil {
-		if x.id.Discontinuous || x.grams.n != x.stream.field.Raw.Bytes {
+		if (x.id.Discontinuous && x.effective == nil) || x.grams.n != x.actionSource().Bytes {
 			x.grams.status |= Invalid
 			x.grams.indexStatus = Invalid
 		}

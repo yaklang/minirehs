@@ -83,6 +83,7 @@ type GramSample struct {
 // storage independently of message length. At EOF only the selected
 // symbols (at most Head + Center + Tail) are reduced, without decoding.
 type gramReader struct {
+	escape, high byte
 	// Fixed source coordinates let us skip unobservable positions even on
 	// very wide fields. A percent triplet consumes at most three positions.
 	extent int
@@ -99,7 +100,7 @@ func (r *gramReader) reset(p *GramSamplePlan) {
 	if len(r.units) > 0 {
 		clear(r.units)
 	}
-	r.extent = 0
+	r.extent, r.escape, r.high = 0, 0, 0
 	r.plan, r.n, r.status, r.indexStatus = p, 0, 0, 0
 	r.units = r.units[:0]
 	if p != nil && r.units == nil {

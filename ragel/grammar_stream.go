@@ -365,18 +365,22 @@ func (s *GrammarStream) acceptSymbol(b byte, transported bool) {
 	}
 	pos := s.field.RawEnd
 	if v := s.listeners; v != nil {
-		if v.actions.plan != nil {
-			if v.actions.plan.selection != nil {
-				v.selection.put(v, b)
-			} else {
-				v.actions.put(b)
+		if v.effective == nil {
+			if v.actions.plan != nil {
+				if v.actions.plan.selection != nil {
+					v.selection.put(v, b)
+				} else {
+					v.actions.put(b)
+				}
 			}
+			if v.grams.plan != nil {
+				v.grams.push(b)
+			}
+		} else if s.field.Derived.View == RawView {
+			v.effective.submit(b, pos, pos+1)
 		}
 		if v.stride.p != nil && v.stride.consumed < v.stride.size {
 			v.stride.accept(b)
-		}
-		if v.grams.plan != nil {
-			v.grams.push(b)
 		}
 	}
 	s.field.RawEnd++
@@ -385,6 +389,9 @@ func (s *GrammarStream) acceptSymbol(b byte, transported bool) {
 		fork := b == '%' && view != JSONView || b == '+' && view == FormView || view == JSONView && (b == '\\' || b < 32 || b == '"')
 		if !fork && s.stats.DerivedBytes < s.plan.limits.DerivedBytes {
 			if s.listeners != nil {
+				if s.listeners.effective != nil {
+					s.listeners.effective.submit(b, pos, pos+1)
+				}
 				s.listeners.raw.put(b)
 			}
 			s.stats.JoinedBytes++
@@ -434,7 +441,7 @@ func (s *GrammarStream) gramDecoderActive() bool {
 		return false
 	}
 	g := &s.listeners.grams
-	return g.plan != nil && g.plan.percent && g.plan.indexLimit > g.plan.limit && g.indexStatus == 0
+	return s.listeners.effective == nil && g.plan != nil && g.plan.percent && g.plan.indexLimit > g.plan.limit && g.indexStatus == 0
 }
 
 // Literal code points have the same byte spelling in both views. Keep
@@ -465,6 +472,9 @@ func (s *GrammarStream) derive(b byte, start, end int) {
 	}
 	s.stats.DerivedBytes++
 	if s.listeners != nil {
+		if s.listeners.effective != nil {
+			s.listeners.effective.submit(b, start, end)
+		}
 		s.listeners.decoded.put(b)
 	}
 	s.derived.consume(s, v, b, start, end)
@@ -485,7 +495,7 @@ func (s *GrammarStream) decode(b byte, pos int) {
 			if !s.derived.stopped {
 				s.field.Derived.Boundaries |= MorphBoundDecodeDelta | MorphBoundEncEscape
 			}
-			if s.listeners != nil && s.listeners.grams.plan != nil {
+			if s.listeners != nil && s.listeners.effective == nil && s.listeners.grams.plan != nil {
 				s.listeners.grams.encoded(e.high | byte(h))
 			}
 			s.derive(e.high|byte(h), e.start, pos+1)
