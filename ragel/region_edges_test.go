@@ -31,8 +31,7 @@ func TestRegionEdgeEvidence(t *testing.T) {
 			t.Fatal("invalid budget")
 		}
 	}
-	var d edgeDelivery
-	d.plan = plan
+	var d positionStream
 	var sc Scratch
 	validate := func(t *testing.T, x []byte, got EdgeResult) {
 		t.Helper()
@@ -72,10 +71,19 @@ func TestRegionEdgeEvidence(t *testing.T) {
 		}
 		sc.Stats.BytesTotal = len(x)
 		sc.Stats.RawByteMask = BuildByteSetMask(string(x))
-		if d.bind(x, &sc) == nil {
+		d.begin(positionSpec{edges: plan}, len(x))
+		for i, c := range x {
+			d.emit(c, i)
+		}
+		if d.token != (edgeTransfer{}) {
+			t.Fatal("transfer bytes retained through delivery")
+		}
+		d.suffix = 0 // a captured mask cannot depend on a live DFA state
+		v, ok := d.completeEdge(plan, &sc.Stats, len(x))
+		if !ok {
 			t.Fatal("not committed")
 		}
-		validate(t, x, d.facts)
+		validate(t, x, v)
 	}
 	b := NewBuilder()
 	b.ObserveLiterals(LiteralBit{Text: "ready"})
@@ -89,21 +97,24 @@ func TestRegionEdgeEvidence(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		cases := []string{"", "A", "42", "abc.doc", "abc.doc", "dxy", "XXcd", "XXcd", "YWJjZGVm", "YWJjZGVm", "YXo="}
+		cases := []string{"", "A", "42", "abc.doc", "abc.doc", "dxy", "XXcd", "XXcd", "a\xff.doc", "a\x00cd", "a\ncd", "A\rcd", "YWJjZGVm", "YWJjZGVm", "YXo="}
 		seen := 0
 		if err = scanner.Begin(0, StreamOptions{CollectMorphology: true}, RegionLimits{}, func(int, []byte, *Scratch) { t.Fatal("old visitor") }); err != nil {
 			t.Fatal(err)
 		}
 		if err = scanner.ResolveFields(func(o RegionOutput) RegionDemand {
 			x := []byte(cases[o.Index()])
-			v, ok := plan.EvalCommittedOn(o)
+			saved := o.delivery.activeData
+			o.delivery.activeData = nil
+			v, ok := plan.Capture(o.Facts())
+			o.delivery.activeData = saved
 			if ok != (len(x) >= 2 && bytes.IndexByte(x, '=') < 0) {
 				t.Fatalf("bad completeness %d %t %#v", o.Index(), ok, o.lane.Stats.RawByteMask)
 			}
 			if ok {
 				validate(t, x, v)
 			}
-			if _, ok := (*EdgePlan)(nil).EvalCommittedOn(o); ok {
+			if _, ok := (*EdgePlan)(nil).Capture(o.Facts()); ok {
 				t.Fatal("unbound facts")
 			}
 			if st := o.BorrowStats(); st != nil {

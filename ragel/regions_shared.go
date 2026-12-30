@@ -131,6 +131,7 @@ func (s *RegionScanner) scanShared(out []*Scratch) error {
 			sc := s.lanes[k]
 			sc.fieldRole = role
 			sc.roleSkipSubs = s.roleSkipFor(role)
+			sc.positionRequest = s.positions()
 			sc.fastPolicy = pol
 			out[i] = sc
 			inputs[n], lanes[n] = d, sc

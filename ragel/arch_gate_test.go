@@ -482,15 +482,15 @@ func TestArchGate(t *testing.T) {
 	t.Run("SurfaceBudgetGate", func(t *testing.T) {
 		const (
 			maxRegionOutputExportedMethods = 12
-			maxRescanViewMethods           = 4
+			maxRescanViewMethods           = 3
 			maxRegionFactsMethods          = 16
 			// Monotonic ratchets blocking EvalOn/rescan surface transfer bloat:
 			//   - maxEvalOnRescanCount caps ALL exported *On methods on non-RegionOutput
 			//     receivers that accept a RegionOutput parameter (covers *Plan.*On, *Spec.*On,
 			//     *Query.*On, *Classifier.*On).
 			//   - maxPlanOnRescanCount caps exported *Plan.*On(RegionOutput, ...) methods specifically.
-			maxEvalOnRescanCount = 18
-			maxPlanOnRescanCount = 12
+			maxEvalOnRescanCount = 16
+			maxPlanOnRescanCount = 10
 		)
 		roMethods := 0
 		rescanViewMethods := 0

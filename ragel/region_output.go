@@ -436,32 +436,27 @@ type outputBinding struct {
 }
 
 type regionDelivery struct {
-	lease        uint64 // Invalidates borrows even when the same storage is delivered again.
-	work         *regionWork
-	program      *Program
-	edges        edgeDelivery
-	committed    [maxArenaRegions]edgeMemo
-	short        shortDelivery
-	all          bool
-	commit       RegionCommit
-	owned        *octetDelivery
-	receiver     RegionReceiver
-	resolve      RegionResolver
-	refocus      RegionWindowRefocus
-	window       WindowGate
-	next         outputBinding
-	slots        [maxArenaRegions]outputBinding
-	activeData   []byte
-	activeLane   *Scratch
-	activeEdges  *edgeDelivery
-	activeSource RegionSource
-	focusLane    *Scratch
-	focus        *regionDelivery
-	views        *regionViewCache
-	activeFocus  RegionOutput
-	hasFocus     bool
-	edgesState   uint8
-	shortState   uint8
+	lease      uint64 // Invalidates borrows even when the same storage is delivered again.
+	work       *regionWork
+	program    *Program
+	positions  positionSpec
+	all        bool
+	commit     RegionCommit
+	owned      *octetDelivery
+	receiver   RegionReceiver
+	resolve    RegionResolver
+	refocus    RegionWindowRefocus
+	window     WindowGate
+	next       outputBinding
+	slots      [maxArenaRegions]outputBinding
+	activeData []byte
+	activeLane *Scratch
+
+	focusLane   *Scratch
+	focus       *regionDelivery
+	views       *regionViewCache
+	activeFocus RegionOutput
+	hasFocus    bool
 }
 
 func (d *regionDelivery) releaseOwned() {
@@ -479,11 +474,10 @@ func (d *regionDelivery) clearActive() {
 	d.lease++
 	d.activeData = nil
 	d.activeLane = nil
-	d.activeEdges = nil
+
 	d.activeFocus = RegionOutput{}
 	d.hasFocus = false
-	d.edgesState = 0
-	d.shortState = 0
+
 	if d.views != nil {
 		d.views.reset()
 	}
@@ -604,12 +598,10 @@ func (s *RegionScanner) deliverWithSource(slot, index int, data []byte, sc *Scra
 				d.record(WorkCommitted, ViewSpec{}, len(data))
 			}
 			d.activeLane = sc
-			d.activeSource = out.source
-			d.activeEdges = nil
+
 			d.activeFocus = RegionOutput{}
 			d.hasFocus = false
-			d.edgesState = 0
-			d.shortState = 0
+
 			if !sc.Stats.FastScalarCertified && d.refocus != nil && len(data) > 0 && len(data) == sc.Stats.BytesTotal {
 				s.prepareRefocus(d, index, b.field, data, sc, out)
 			}

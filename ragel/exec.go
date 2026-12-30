@@ -15,6 +15,8 @@ type scratchFixed struct {
 // Scratch holds reusable, zero-allocation per-goroutine buffers and scan results
 // for executing a compiled *Program.
 type Scratch struct {
+	positionRequest           positionSpec
+	positions                 positionStream
 	printableStore, printable *printableViews
 	references                *trackReferences
 	variantStorage, variants  *variantViews

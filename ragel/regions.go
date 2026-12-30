@@ -418,6 +418,7 @@ func (s *RegionScanner) Flush() error {
 		r := s.roles[i]
 		lanes[i].fieldRole = r
 		lanes[i].roleSkipSubs = s.roleSkipFor(r)
+		lanes[i].positionRequest = s.positions()
 		lanes[i].fastPolicy = s.fastPolicies[i]
 		if WorkEnabled {
 			s.workLane(lanes[i], s.ids[i])
@@ -545,6 +546,7 @@ func (s *RegionScanner) flushArena() error {
 			r := a.roles[i]
 			lanes[i].fieldRole = r
 			lanes[i].roleSkipSubs = s.roleSkipFor(r)
+			lanes[i].positionRequest = s.positions()
 			lanes[i].fastPolicy = a.policies[i]
 			if WorkEnabled {
 				s.workLane(lanes[i], a.ids[i])
@@ -598,6 +600,7 @@ func (s *RegionScanner) flushArena() error {
 			r := a.roles[i]
 			sc.fieldRole = r
 			sc.roleSkipSubs = s.roleSkipFor(r)
+			sc.positionRequest = s.positions()
 			sc.fastPolicy = a.policies[i]
 			if WorkEnabled {
 				s.workLane(sc, a.ids[i])
@@ -773,11 +776,8 @@ func (s *RegionScanner) abort() {
 		s.outputs.resolve = nil
 		s.outputs.commit = nil
 		s.outputs.all = false
-		s.outputs.short = shortDelivery{}
-		if s.outputs.edges.plan != nil {
-			clear(s.outputs.committed[:])
-			s.outputs.edges = edgeDelivery{}
-		}
+		s.outputs.positions = positionSpec{}
+
 		s.outputs.next = outputBinding{}
 	}
 	s.opts = StreamOptions{}

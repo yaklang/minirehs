@@ -70,9 +70,6 @@ func CompileEdges(s EdgeSpec) (*EdgePlan, error) {
 					return nil, errors.New("ragel: expected ASCII terminal")
 				}
 			}
-			for i, j := 0, len(v)-1; i < j; i, j = i+1, j-1 {
-				v[i], v[j] = v[j], v[i]
-			}
 			pattern := quoteRegexMeta(string(v))
 			if t.FoldASCII {
 				pattern = "(?i:" + pattern + ")"
@@ -82,7 +79,7 @@ func CompileEdges(s EdgeSpec) (*EdgePlan, error) {
 		}
 		for k, v := range grouped {
 			if len(v) != 0 {
-				patterns = append(patterns, strings.Join(v, "|"))
+				patterns = append(patterns, "[\\x00-\\x7f]*(?:"+strings.Join(v, "|")+")")
 				outputs = append(outputs, 1<<k)
 			}
 		}
@@ -105,167 +102,22 @@ type EdgeResult struct {
 	Transfer       uint32
 }
 
-type edgeDelivery struct {
-	plan  *EdgePlan
-	facts EdgeResult
-}
-
 func (s *RegionScanner) SelectEdges(p *EdgePlan) error {
-	if s == nil || !s.outputs.listening() || s.stats.Seen != 0 || s.outputs.edges.plan != nil {
+	if s == nil || !s.outputs.listening() || s.stats.Seen != 0 || s.outputs.positions.edges != nil {
 		return errRegionState
 	}
 	if p == nil {
 		return errRegionConfig
 	}
-	s.outputs.edges.plan = p
+	s.outputs.positions.edges = p
 	return nil
 }
 
-// EvalCommittedOn evaluates a subscribed EdgePlan over an active RegionOutput (bounded <=32B).
-func (p *EdgePlan) EvalCommittedOn(o RegionOutput) (EdgeResult, bool) {
-	d := o.delivery
-	if d == nil || p == nil || o.lane == nil || d.activeLane != o.lane || d.edges.plan != p {
+// Capture returns the prefix, suffix and transfer classes committed for
+// this physical field. Reused fields have no independent edge scan.
+func (p *EdgePlan) Capture(f RegionFacts) (EdgeResult, bool) {
+	if p == nil || f.delivery == nil || f.lane == nil || f.delivery.activeLane != f.lane || f.delivery.positions.edges != p {
 		return EdgeResult{}, false
 	}
-	if d.edgesState == 0 {
-		ed := d.edgeFacts(d.activeSource, d.activeData, d.activeLane)
-		if ed == nil {
-			d.edgesState = 1
-		} else {
-			d.activeEdges = ed
-			d.edgesState = 2
-		}
-	}
-	if d.edgesState != 2 || d.activeEdges == nil {
-		return EdgeResult{}, false
-	}
-	return d.activeEdges.facts, true
-}
-
-// EvalEdges evaluates any compiled EdgePlan over at most 32 leading and 32
-// trailing bytes of the committed track without exposing input slices.
-func (o RegionRescanViews) EvalEdges(t TrackKind, p *EdgePlan) (EdgeResult, bool) {
-	d := o.delivery
-	if d == nil || p == nil || o.lane == nil || d.activeLane != o.lane || o.lane.Stats.ZeroSignalCertified {
-		return EdgeResult{}, false
-	}
-	sc := o.lane
-	var data []byte
-	var mask [4]uint64
-	switch t {
-	case TrackRaw:
-		if len(d.activeData) == 0 || len(d.activeData) != sc.Stats.BytesTotal {
-			return EdgeResult{}, false
-		}
-		data = d.activeData
-		mask = sc.Stats.RawByteMask
-	case TrackDecoded:
-		if !sc.Stats.HasDecoded || sc.Stats.NormLen == 0 {
-			return EdgeResult{}, false
-		}
-		data = sc.NormBytes()
-		if len(data) != sc.Stats.NormLen {
-			return EdgeResult{}, false
-		}
-		mask = sc.Stats.NormByteMask
-	default:
-		return EdgeResult{}, false
-	}
-	return p.eval(data, mask)
-}
-
-// Source bytes are fetched at most once across both bounded windows.
-// All tests share those positions and one set of loose sextets.
-func (d *edgeDelivery) bind(raw []byte, sc *Scratch) *edgeDelivery {
-	p, n := d.plan, len(raw)
-	if n == 0 || n != sc.Stats.BytesTotal || sc.Stats.ZeroSignalCertified || p.reject != ([4]uint64{}) && sc.Stats.RawByteMask == ([4]uint64{}) {
-		return nil
-	}
-	result, ok := p.eval(raw, sc.Stats.RawByteMask)
-	if !ok {
-		return nil
-	}
-	d.facts = result
-	return d
-}
-
-func (p *EdgePlan) eval(raw []byte, mask [4]uint64) (EdgeResult, bool) {
-	n := len(raw)
-	if n < p.min || n > p.max || n == 0 || mask[0]&p.reject[0]|mask[1]&p.reject[1]|mask[2]&p.reject[2]|mask[3]&p.reject[3] != 0 {
-		return EdgeResult{}, false
-	}
-	var result EdgeResult
-	var lead [32]byte
-	limit := p.limit
-	if len(p.heads) > 0 && n >= 2 {
-		limit = max(limit, 12)
-	}
-	head := copy(lead[:min(n, limit)], raw)
-	if p.prefix != nil {
-		result.Prefix, _ = p.prefix.PrefixClasses(lead[:min(n, p.limit)])
-	}
-	if p.suffix != nil {
-		state := uint16(1)
-		for i := n - 1; i >= max(0, n-p.tail); i-- {
-			var c byte
-			if i < head {
-				c = lead[i]
-			} else {
-				c = raw[i]
-			}
-			state = p.suffix.next[state][c]
-			if state == 0 {
-				break
-			}
-			result.Suffix |= p.suffix.output[state]
-		}
-	}
-	if len(p.heads) != 0 && n >= 2 {
-		h := Base64Lookahead(lead[:min(n, 12)])
-		h.digits = n
-		for i, t := range p.heads {
-			ok := false
-			switch {
-			case t.Hex:
-				a, b := ASCIIHexValue(lead[0]), ASCIIHexValue(lead[1])
-				ok = a >= 0 && b >= 0 && t.Plan.hex[byte(a<<4|b)]
-			case t.Strict:
-				ok = h.groups != 0 && t.Plan.Groups(&h, 1) && (tokenSextets[lead[0]]|tokenSextets[lead[1]]|tokenSextets[lead[2]]|tokenSextets[lead[3]])&192 != 192
-			case t.UTF8:
-				ok = t.Plan.UTF8Prefix(&h)
-			default:
-				groups := int(t.Groups)
-				if groups == 0 {
-					groups = min(n/4, 3)
-				}
-				ok = t.Plan.Groups(&h, groups)
-			}
-			if ok {
-				result.Transfer |= 1 << i
-			}
-		}
-	}
-	return result, true
-}
-
-type edgeMemo struct {
-	epoch int
-	valid bool
-	facts edgeDelivery
-}
-
-func (d *regionDelivery) edgeFacts(key RegionSource, data []byte, s *Scratch) *edgeDelivery {
-	if key.slot == 0 || key.serial == 0 {
-		return d.edges.bind(data, s)
-	}
-	old := &d.committed[key.slot-1]
-	if old.epoch != key.serial {
-		old.epoch = key.serial
-		old.facts.plan = d.edges.plan
-		old.valid = old.facts.bind(data, s) != nil
-	}
-	if !old.valid {
-		return nil
-	}
-	return &old.facts
+	return f.lane.positions.completeEdge(p, &f.lane.Stats, f.width)
 }

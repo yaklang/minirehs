@@ -66,7 +66,7 @@ func TestRegionOutputSurfaceBudget(t *testing.T) {
 		"PrefixView":    true, // region_views.go (2 prod calls)
 
 		"EvalJSONStructure": true, // json_facts.go (1 prod call)
-		"EvalEdges":         true, // region_edges.go (3 prod calls, <=32B edge scan)
+
 	}
 
 	// Retired RegionOutput methods that must never be resurrected on RegionOutput.
@@ -143,12 +143,6 @@ func TestRegionOutputSurfaceBudget(t *testing.T) {
 	// that still have a merge shim on RegionOutput for forbidden callers.
 	coldShimToCanonical := map[string]string{}
 
-	// Bounded <=8B/<=32B committed layout/edge readers (not full-field rescans).
-	boundedCommittedEvalOn := map[string]bool{
-		"ShortLayoutPlan.EvalOn":   true,
-		"EdgePlan.EvalCommittedOn": true,
-	}
-
 	// Strict downward-only ratchets:
 	//   - RegionOutput exported methods:      77 -> 76 -> 75 -> 47 -> 44 -> 12 (target <= 12)
 	//   - RegionRescanViews exported methods: 4 (explicit HOT [RESCAN_BYTES] handle, downward-only)
@@ -157,10 +151,10 @@ func TestRegionOutputSurfaceBudget(t *testing.T) {
 	//   - HOT [RESCAN_BYTES] ops:             5 (1 on RegionOutput + 4 on RegionRescanViews)
 	const (
 		maxRegionOutputMethods      = 12 // strict ratchet: 77 -> 76 -> 75 -> 47 -> 44 -> 12
-		maxRescanViewMethods        = 4  // strict ratchet on explicit HOT rescan handle
+		maxRescanViewMethods        = 3  // strict ratchet on explicit HOT rescan handle
 		maxRegionFactsMethods       = 16 // strict ratchet on non-rescan read-only facts handle
-		maxDistinctRescanMethods    = 25 // strict ratchet: 36 -> 35 -> 34 -> 33 -> 32 -> 29 -> 28 -> 26 -> 25 (5 HOT + 20 COLD)
-		maxHotRescanMethods         = 5  // explicit hot rescan ceiling (no fake EvalOn hiding!)
+		maxDistinctRescanMethods    = 24 // strict ratchet: 36 -> 35 -> 34 -> 33 -> 32 -> 29 -> 28 -> 26 -> 25 (5 HOT + 20 COLD)
+		maxHotRescanMethods         = 4  // explicit hot rescan ceiling (no fake EvalOn hiding!)
 		maxRegionViewsROMethods     = 0  // was 14 -> 12 -> 5 -> 4 -> 0
 		maxRegionViewsRescanMethods = 3  // 3 HOT methods on RegionRescanViews in region_views.go
 		maxRegionViewsColdShims     = 0  // ALL B3/W2 merge shims physically deleted!
@@ -255,10 +249,8 @@ func TestRegionOutputSurfaceBudget(t *testing.T) {
 							t.Errorf("%s:%d: forbidden fake slimming of hot rescan %s.%s; promote to single-pass ObserveMasks/facts instead",
 								pf.name, fset.Position(d.Pos()).Line, recv, d.Name.Name)
 						}
-						if !boundedCommittedEvalOn[key] {
-							invertedEvalOns[key] = pf.name
-							distinctRescans[key] = pf.name
-						}
+						invertedEvalOns[key] = pf.name
+						distinctRescans[key] = pf.name
 					}
 				}
 			case *ast.GenDecl:

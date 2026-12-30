@@ -32,73 +32,44 @@ type ShortLayout struct {
 	Aligned, DirectTail bool
 }
 
-type shortDelivery struct {
-	plan  *ShortLayoutPlan
-	facts ShortLayout
-}
-
 func (s *RegionScanner) SelectShortLayout(p *ShortLayoutPlan) error {
-	if s == nil || !s.outputs.listening() || s.stats.Seen != 0 || s.outputs.short.plan != nil {
+	if s == nil || !s.outputs.listening() || s.stats.Seen != 0 || s.outputs.positions.short != nil {
 		return errRegionState
 	}
 	if p == nil {
 		return errRegionConfig
 	}
-	s.outputs.short.plan = p
+	s.outputs.positions.short = p
 	return nil
 }
 
-// EvalOn evaluates a committed ShortLayoutPlan over an active RegionOutput (bounded <=8B).
-func (p *ShortLayoutPlan) EvalOn(o RegionOutput) (ShortLayout, bool) {
-	d := o.delivery
-	if p == nil || d == nil || o.lane == nil || d.activeLane != o.lane || d.short.plan != p {
+// Capture reads subscribed positional masks. No source or decoded
+// storage is needed after the last decoder event.
+func (p *ShortLayoutPlan) Capture(f RegionFacts) (ShortLayout, bool) {
+	sc := f.lane
+	if p == nil || f.delivery == nil || sc == nil || f.delivery.activeLane != sc ||
+		f.delivery.positions.short != p || sc.positions.spec.short != p || sc.positions.width != f.width {
 		return ShortLayout{}, false
 	}
-	if d.shortState == 0 {
-		if d.short.bind(d.activeData, d.activeLane) == nil {
-			d.shortState = 1
-		} else {
-			d.shortState = 2
-		}
-	}
-	if d.shortState != 2 || d.short.facts.Width == 0 {
+	n, t := f.width, &sc.Stats
+	if n == 0 || n > 8 || n != t.BytesTotal || t.ZeroSignalCertified || t.FastScalarCertified ||
+		p.control && t.Ctrls == 0 && t.NullBytes == 0 && (!t.HasDecoded || t.NormByteMask[0]&0xffffffff == 0 && t.NormByteMask[1]>>63 == 0) {
 		return ShortLayout{}, false
 	}
-	return d.short.facts, true
-}
-
-func (d *shortDelivery) bind(raw []byte, sc *Scratch) *shortDelivery {
-	n := len(raw)
-	t := &sc.Stats
-	if n == 0 || n > 8 || n != t.BytesTotal || t.ZeroSignalCertified ||
-		d.plan.control && t.Ctrls == 0 && t.NullBytes == 0 && (!t.HasDecoded || t.NormByteMask[0]&0xffffffff == 0 && t.NormByteMask[1]>>63 == 0) {
-		return nil
-	}
-	d.facts = ShortLayout{Width: uint8(n)}
-	x := &d.facts
-	var view []byte
+	x := sc.positions.layout
 	if t.HasDecoded && t.NormLen == n {
-		view = sc.NormBytes()
 		x.Aligned = true
 		a, b := sc.NormRawRange(n-1, n)
 		x.DirectTail = a == n-1 && b == n
+	} else {
+		x.Decoded = [8]uint8{}
+		x.Equal = 0
 	}
-	// All classifications use the same bounded positions. No column is
-	// retained beyond delivery and no probe is scheduled for a long field.
-	for i, c := range raw {
-		d.mark(&x.Raw, c, i)
-		if view != nil {
-			d.mark(&x.Decoded, view[i], i)
-			if view[i] == c {
-				x.Equal |= 1 << i
-			}
-		}
-	}
-	return d
+	return x, true
 }
 
-func (d *shortDelivery) mark(out *[8]uint8, c byte, i int) {
-	b := d.plan.class[c]
+func (p *ShortLayoutPlan) mark(out *[8]uint8, c byte, i int) {
+	b := p.class[c]
 	for b != 0 {
 		k := bits.TrailingZeros8(b)
 		out[k] |= 1 << i

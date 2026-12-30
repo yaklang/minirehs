@@ -11,7 +11,7 @@ func TestShortLayoutDelivery(t *testing.T) {
 	groups[2] = BuildByteSetMask("abA")
 	justControl := CompileShortLayout(groups, true)
 	full := CompileShortLayout(groups, false)
-	inputs := [][]byte{{0, 0, 0, 'A'}, {'a', 0}, []byte("a b"), []byte("ab%20"), []byte("a\x00bcdefgh"), nil, []byte("blue\x00")}
+	inputs := [][]byte{{0, 0, 0, 'A'}, {'a', 0}, []byte("a b"), []byte("ab%20"), []byte("a\x00bcdefgh"), nil, []byte("blue\x00"), []byte("A\x00\x00ab\x00\x00\x00"), []byte("A\x00\x00ab\x00\x00\x00a")}
 	for _, engine := range []*Program{p, p.PureGoView()} {
 		s, e := engine.NewRegionScanner()
 		if e != nil {
@@ -53,8 +53,11 @@ func TestShortLayoutDelivery(t *testing.T) {
 				t.Fatal(err)
 			}
 			if err := s.ResolveFields(func(o RegionOutput) RegionDemand {
-				last, have = plan.EvalOn(o)
-				if _, ok := CompileShortLayout(groups, false).EvalOn(o); ok {
+				saved := o.delivery.activeData
+				o.delivery.activeData = nil
+				last, have = plan.Capture(o.Facts())
+				o.delivery.activeData = saved
+				if _, ok := CompileShortLayout(groups, false).Capture(o.Facts()); ok {
 					t.Fatal("foreign binding")
 				}
 				return RegionPending

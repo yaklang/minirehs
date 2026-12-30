@@ -2845,10 +2845,11 @@ func (p *Program) stepTrackSlice(sc *Scratch, tr *trackRuntime, trackKind TrackK
 			envelopes.start()
 		}
 	}
-	useC99 := tr.trailing.plan == nil && scope == nil && envelopes == nil && variants == nil && lang == nil && z == nil && p.hasC99Fast() && limit-cur >= c99MinChunk && len(trackBuf) <= 0x7fffffff
+	short := trackKind == TrackDecoded && sc.positions.spec.short != nil
+	useC99 := !short && tr.trailing.plan == nil && scope == nil && envelopes == nil && variants == nil && lang == nil && z == nil && p.hasC99Fast() && limit-cur >= c99MinChunk && len(trackBuf) <= 0x7fffffff
 	skipUntil := cur
 	end := min(limit, len(trackBuf)-1)
-	plain := tr.trailing.plan == nil && scope == nil && envelopes == nil && variants == nil && ref == nil && lang == nil && z == nil && !useC99 && p.plain != nil && tr.lexer.limit == 0 && tr.layout.limit == 0 && end-cur >= 6
+	plain := !short && tr.trailing.plan == nil && scope == nil && envelopes == nil && variants == nil && ref == nil && lang == nil && z == nil && !useC99 && p.plain != nil && tr.lexer.limit == 0 && tr.layout.limit == 0 && end-cur >= 6
 	for cur < limit {
 		if plain && cur > 0 && end-cur >= 6 && !tr.livePrefix() && tr.activeProdMask <= 3 && tr.activeDFAMask|tr.activeSubMask == 0 && len(tr.runners) == 0 && !tr.hasPendingTrim {
 			cur = p.advancePlain(trackBuf, cur, end, plainLine, tr, nil)
@@ -2883,6 +2884,9 @@ func (p *Program) stepTrackSlice(sc *Scratch, tr *trackRuntime, trackKind TrackK
 		}
 		if tr.trailing.plan != nil {
 			tr.trailing.put(trackBuf[cur], cur)
+		}
+		if short {
+			sc.positions.decoded(trackBuf[cur], cur)
 		}
 		if lang != nil {
 			lang.push(trackBuf[cur])
@@ -3140,7 +3144,7 @@ func (tr *trackRuntime) resetCleanTrack(p *Program) {
 // byte. Keep the inline decoder on that same cursor. Asking the native
 // decoder to advance one byte at a time would cross the ABI per action.
 func (sc *Scratch) needsStreamCursor() bool {
-	return sc.rawTrack.trailing.plan != nil || sc.printable != nil || sc.mapped != nil || sc.scopes != nil || sc.envelopes != nil || sc.variants != nil || sc.references != nil && !sc.references.raw.closed
+	return sc.positions.active || sc.rawTrack.trailing.plan != nil || sc.printable != nil || sc.mapped != nil || sc.scopes != nil || sc.envelopes != nil || sc.variants != nil || sc.references != nil && !sc.references.raw.closed
 }
 
 func (p *Program) prepareLane(data []byte, initCtx ContextFlag, opts *StreamOptions, sc *Scratch, lv *scanLoopVars, forceC99 bool, mode regionMode, k *regionKernel) {
@@ -3239,6 +3243,7 @@ func (p *Program) prepareLane(data []byte, initCtx ContextFlag, opts *StreamOpti
 	tr.positions.reset(opts.CollectChainPositions)
 	tr.pendingEdges = 0
 	tr.trailing.plan = nil
+	sc.positions.begin(sc.positionRequest, n)
 	if q := opts.Trailing; q != nil && n > 0 && q.initial[data[0]] {
 		tr.trailing.begin(q)
 	}
@@ -3407,7 +3412,7 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 			}
 			normView := sc.normBuf[:normOut]
 			decLim := normOut - decLookaheadLag
-			if sc.scopes == nil && sc.envelopes == nil && sc.variants == nil && sc.references == nil && sc.decodedLanguages == nil && sc.rawTrack.trailing.plan == nil && decLim-lv.decTrackCur >= c99MinChunk &&
+			if sc.positions.spec.short == nil && sc.scopes == nil && sc.envelopes == nil && sc.variants == nil && sc.references == nil && sc.decodedLanguages == nil && sc.rawTrack.trailing.plan == nil && decLim-lv.decTrackCur >= c99MinChunk &&
 				sc.decTrack.curMachine == MachineMain && len(sc.decTrack.runners) <= c99RunnerCapacity &&
 				(sc.decTrack.activeDFAMask&^p.cPureDFAMask) == 0 && sc.decTrack.activeSubMask == 0 &&
 				sc.decTrack.layout.limit == 0 {
@@ -3468,7 +3473,7 @@ func (p *Program) advanceRaw(data []byte, startI, n int, initCtx ContextFlag, op
 		if sc.references != nil && !sc.references.raw.closed {
 			ref = &sc.references.raw
 		}
-		plain := sc.rawTrack.trailing.plan == nil && sc.printable == nil && sc.mapped == nil && sc.scopes == nil && sc.envelopes == nil && sc.variants == nil && ref == nil && !sc.escaped.active && !sc.percentTerms.active && lv.bound == nil && n == len(data) && z == nil && batchSketch && p.plain != nil && opts.EnableInlineDecode == opts.EnableBase64Peek &&
+		plain := !sc.positions.active && sc.rawTrack.trailing.plan == nil && sc.printable == nil && sc.mapped == nil && sc.scopes == nil && sc.envelopes == nil && sc.variants == nil && ref == nil && !sc.escaped.active && !sc.percentTerms.active && lv.bound == nil && n == len(data) && z == nil && batchSketch && p.plain != nil && opts.EnableInlineDecode == opts.EnableBase64Peek &&
 			collectMorph && sc.rawTrack.lexer.limit == 0 &&
 			sc.rawTrack.layout.limit == 0 && sc.content.enabled == 0
 		for i := startI; i < n; i++ {
@@ -3499,7 +3504,7 @@ func (p *Program) advanceRaw(data []byte, startI, n int, initCtx ContextFlag, op
 							}
 							normView := sc.normBuf[:normOut]
 							decLim := normOut - decLookaheadLag
-							if sc.scopes == nil && sc.envelopes == nil && sc.variants == nil && sc.references == nil && sc.decodedLanguages == nil && sc.rawTrack.trailing.plan == nil && decLim-lv.decTrackCur >= c99MinChunk &&
+							if sc.positions.spec.short == nil && sc.scopes == nil && sc.envelopes == nil && sc.variants == nil && sc.references == nil && sc.decodedLanguages == nil && sc.rawTrack.trailing.plan == nil && decLim-lv.decTrackCur >= c99MinChunk &&
 								sc.decTrack.curMachine == MachineMain && len(sc.decTrack.runners) <= c99RunnerCapacity &&
 								(sc.decTrack.activeDFAMask&^p.cPureDFAMask) == 0 && sc.decTrack.activeSubMask == 0 &&
 								sc.decTrack.layout.limit == 0 {
@@ -3545,6 +3550,9 @@ func (p *Program) advanceRaw(data []byte, startI, n int, initCtx ContextFlag, op
 			b := data[i]
 			if sc.rawTrack.trailing.plan != nil {
 				sc.rawTrack.trailing.put(b, i)
+			}
+			if sc.positions.active {
+				sc.positions.emit(b, i)
 			}
 			if sc.variants != nil {
 				sc.variants.raw.before(b)
@@ -4155,6 +4163,10 @@ func (p *Program) finishDecodedAndB64Stage(data []byte, initCtx ContextFlag, opt
 
 	if !opts.SkipLegacyMaterialize {
 		p.materializeLegacyOutputs(sc)
+	}
+	if sc.positions.spec.short != nil {
+		// No consumer needs comparison bytes after both columns close.
+		sc.positions.equal = [8]byte{}
 	}
 }
 
@@ -5075,7 +5087,7 @@ func (p *Program) scanStreamArenaWS(inputs [][]byte, initCtx ContextFlag, opts S
 			}
 			lv.batchStarted = true
 			p.finishRawAndDecodeStage(ws.bData[k], newI, initCtx, &opts, sc, lv)
-			if sc.scopes == nil && sc.envelopes == nil && sc.variants == nil && sc.references == nil && opts.EnableInlineDecode && sc.Stats.HasDecoded && sc.Stats.NormLen-lv.decTrackCur >= minTrack &&
+			if sc.positions.spec.short == nil && sc.scopes == nil && sc.envelopes == nil && sc.variants == nil && sc.references == nil && opts.EnableInlineDecode && sc.Stats.HasDecoded && sc.Stats.NormLen-lv.decTrackCur >= minTrack &&
 				sc.decTrack.curMachine == MachineMain && len(sc.decTrack.runners) <= c99RunnerCapacity &&
 				(sc.decTrack.activeDFAMask&^p.cPureDFAMask) == 0 && sc.decTrack.activeSubMask == 0 {
 				ws.trackJobs[tCount] = c99TrackJob{idx: uint8(k), isB64: false}
