@@ -323,30 +323,24 @@ func (l *grammarLane) stepPostForkRawPct(s *GrammarStream, v *ViewFacts, b1, b2 
 	*m2 |= bit2
 	st.seen = seen2
 
-	s0 := shapeStep[l.lastKind&31]['%']
-	s1 := shapeStep[s0.kind&31][b1]
-	s2 := shapeStep[s1.kind&31][b2]
-	v.Atoms += int(s0.add) + int(s1.add) + int(s2.add)
-	v.Boundaries |= s0.bound | s1.bound | s2.bound
-	l.lastKind = s2.kind
-
+	// A validated escape begins with punctuation, followed by two
+	// ASCII hex symbols. Only the digit/letter transition inside the
+	// pair varies. The percent always creates its own atom, and the
+	// first hex digit always changes kind. Neither nibble scores in
+	// the syntax window, even when the triple straddles a block.
+	k1, k2 := b1>>6, b2>>6
+	v.Atoms += 2 + int(k1^k2)
+	v.Boundaries |= morphASCIIBound['%'] | MorphBoundTypeChange | uint32(k2&^k1)*MorphBoundNumIdent
+	l.lastKind = morphKindDigit + k2
 	t := s.plan.surface
 	v.Surface.Flags |= op0.surfFlags | op1.surfFlags | op2.surfFlags
 	if t.Syntax {
-		if i&31 <= 28 {
-			st.window.cur += op0.win + op1.win + op2.win
-		} else {
-			wins := [3]uint64{op0.win, op1.win, op2.win}
-			for k := 0; k < 3; k++ {
-				ik := i + k
-				st.window.cur += wins[k]
-				if ik&31 == 31 {
-					if ik >= 63 {
-						st.window.consider(ik + 1)
-					}
-					st.window.prev, st.window.cur = st.window.cur, 0
-				}
+		st.window.cur += op0.win
+		if i&31 >= 29 {
+			if end := (i | 31) + 1; end >= 64 {
+				st.window.consider(end)
 			}
+			st.window.prev, st.window.cur = st.window.cur, 0
 		}
 	}
 	if op0.total0 >= 0 {
@@ -409,7 +403,7 @@ func (l *grammarLane) stepPostForkRawPct(s *GrammarStream, v *ViewFacts, b1, b2 
 		}
 		l.candidate.valid = false
 		unbound := l.expr.value.kind == 0
-		if op0.hasExprOp {
+		if !unbound && op0.hasExprOp {
 			l.expr.operation(s, v, s.plan.expr.ops['%'].opChoices, GrammarSpan{p0, p0 + 1, i, i + 1})
 		} else if l.expr.top != 0 {
 			l.expr.boundary(s, v)
@@ -423,7 +417,13 @@ func (l *grammarLane) stepPostForkRawPct(s *GrammarStream, v *ViewFacts, b1, b2 
 				// The alphabet for an exponent or base prefix belongs
 				// to this expression plan, including non-default letters.
 				l.expr.number.start(GrammarSpan{p0 + 1, p0 + 2, i + 1, i + 2}, b1, false)
-				if l.expr.number.take(s.plan.expr, b2, GrammarSpan{p0 + 2, p0 + 3, i + 2, i + 3}) {
+				if b2 <= '9' {
+					// The two validated decimal digits cannot overflow.
+					num := &l.expr.number
+					num.value, num.digits = int64(b1-'0')*10+int64(b2-'0'), 2
+					num.span.RawEnd, num.span.End = p0+3, i+3
+					start = 0
+				} else if l.expr.number.take(s.plan.expr, b2, GrammarSpan{p0 + 2, p0 + 3, i + 2, i + 3}) {
 					start = 0
 				} else {
 					l.expr.endNumber(s, v)
@@ -918,6 +918,7 @@ func (s *GrammarStream) postForkSpan(a *spanProgram, row *machineRow, id uint16,
 		hr, hd = nhr, nhd
 	}
 
+	pair := s.pairedFolds(a)
 	n := 0
 	for n < len(src) && !s.derived.stopped {
 		if s.escape.n != 0 || s.json.pending() {
@@ -937,8 +938,8 @@ func (s *GrammarStream) postForkSpan(a *spanProgram, row *machineRow, id uint16,
 			continue
 		}
 
-		if a.sym[b] != 0 && n+1 < len(src) && a.sym[src[n+1]] != 0 {
-			if k, nextB := s.pairedSymbols(a, src[n:], b, pos+n, f, gap); k != 0 {
+		if pair.raw != nil && a.sym[b] != 0 && n+1 < len(src) && a.sym[src[n+1]] != 0 {
+			if k, nextB := s.pairedRun(a, &pair, src[n:], b, pos+n, f, gap); k != 0 {
 				n += k
 				if n == len(src) {
 					break
@@ -1155,112 +1156,153 @@ func (s *GrammarStream) postForkSpan(a *spanProgram, row *machineRow, id uint16,
 	return n, b
 }
 
-// After a spelling fork, advance both raw and derived lanes in lockstep
-// across non-forking identifier/quoted spans. Supports diverged lastKind
-// right after an escape, auto-attaching identifier state on byte 0, 3-byte
-// WordPlan convergence to a single lookup per byte, and selfMask Forms skipping.
-func (s *GrammarStream) pairedSymbols(a *spanProgram, src []byte, b byte, pos int, f *flowRuntime, gap bool) (int, byte) {
-	l, d := &s.raw, &s.derived
-	sr, m := &l.surfaceState, &d.surfaceState
-	if a.word == nil || d.stopped || a.sym[b] == 0 ||
-		l.escape || d.escape ||
-		l.expr.pending || d.expr.pending ||
-		sr.pending || sr.line || sr.block || sr.infix || (sr.utf8 != 0 && sr.utf8 != 12) ||
-		m.pending || m.line || m.block || m.infix || (m.utf8 != 0 && m.utf8 != 12) ||
-		s.json.pending() {
-		return 0, b
+// A self-loop on the entire span alphabet is invariant even when a
+// dictionary output ends the span early. An absorbing state needs no work.
+func (a *spanProgram) pairedSelf(forms *ASCIIClassifier, state uint16) bool {
+	if state == 0 {
+		return true
 	}
-	v, u := &s.field.Raw, &s.field.Derived
-	decR := l.expr.number.active
-	decD := d.expr.number.active
-	startDecR, startDecD := false, false
-	if decR {
-		if l.quote != 0 || l.haveIdent || l.expr.number.hex || l.expr.number.exp || b-'0' > 9 {
-			return 0, b
-		}
-	} else if !l.haveIdent && l.quote == 0 && b >= '0' && b <= '9' && v.Expr.State != Unsubscribed {
-		if len(src) < 2 || src[1]-'0' > 9 {
-			return 0, b
-		}
-		startDecR = true
+	if forms.flat == nil {
+		return false
 	}
-	if decD {
-		if d.quote != 0 || d.haveIdent || d.expr.number.hex || d.expr.number.exp || b-'0' > 9 {
-			return 0, b
-		}
-	} else if !d.haveIdent && d.quote == 0 && b >= '0' && b <= '9' && u.Expr.State != Unsubscribed {
-		if len(src) < 2 || src[1]-'0' > 9 {
-			return 0, b
-		}
-		startDecD = true
-	}
-	decimalOnly := decR || decD || startDecR || startDecD
-	active := s.field.Active
-	if !decR && !startDecR && !l.haveIdent && l.quote == 0 {
-		l.right = 0
-		if active&(ProjectGroups|ProjectIslands) != 0 {
-			if active&ProjectIslands != 0 {
-				l.candidate = grammarHead{valid: b < '0' || b > '9'}
-			}
-			l.identStart, l.identRaw = v.Bytes, pos
-			l.haveIdent = true
-		}
-		sr.maybeLine = false
-	}
-	if !decD && !startDecD && !d.haveIdent && d.quote == 0 {
-		d.right = 0
-		if active&(ProjectGroups|ProjectIslands) != 0 {
-			if active&ProjectIslands != 0 {
-				d.candidate = grammarHead{valid: b < '0' || b > '9'}
-			}
-			d.identStart, d.identRaw = u.Bytes, pos
-			d.haveIdent = true
-		}
-		m.maybeLine = false
-	}
+	mask := forms.selfMask[forms.stateID(state)]
+	return (a.symMask0&^mask[0])|(a.symMask1&^mask[1]) == 0
+}
 
-	tr, td := &l.terminal, &d.terminal
-	hr, hd := &l.aggregate, &d.aggregate
-	var rawAct *flowField
-	capSpan := len(src)
-	if remaining := s.plan.limits.DerivedBytes - s.stats.DerivedBytes; remaining < 1 {
-		return 0, b
-	} else if remaining < capSpan {
-		capSpan = remaining
+// pairedNumber advances a lane that still has a numeric operand.
+// Identifier letters may also be exponent or radix markers. Only the
+// declared number machine decides when the identifier can actually start.
+func (l *grammarLane) pairedNumber(s *GrammarStream, v *ViewFacts, b byte, raw, at int) bool {
+	num := &l.expr.number
+	if !num.active {
+		num.start(GrammarSpan{raw, raw + 1, at, at + 1}, b, false)
+		l.candidate.valid = false
+		return true
 	}
+	if num.take(s.plan.expr, b, GrammarSpan{raw, raw + 1, at, at + 1}) {
+		return true
+	}
+	l.expr.endNumber(s, v)
+	if s.field.Active&ProjectIslands != 0 {
+		l.candidate = grammarHead{valid: true}
+	}
+	l.identStart, l.identRaw, l.haveIdent = at, raw, true
+	return false
+}
+
+// Bind invariant observers once per self-loop, after the decoder fork.
+// Numeric, exact and phrase cursors remain independent and live. Only
+// the terminal alphabet and the addresses of the current folds are fixed.
+type pairedFolds struct {
+	raw, derived    *flowFold
+	hr, hd          *rollupState
+	act             *flowField
+	maxAction, keep int
+	dynamic         bool
+}
+
+func (s *GrammarStream) pairedFolds(a *spanProgram) pairedFolds {
+	tr, td := &s.raw.terminal, &s.derived.terminal
+	hr, hd := &s.raw.aggregate, &s.derived.aggregate
+	var pair pairedFolds
 	if x := s.listeners; x != nil {
-		if x.grams.plan != nil || x.stride.p != nil || (x.actions.plan != nil && x.effective == nil) {
-			return 0, b
+		if x.grams.plan != nil || x.stride.p != nil {
+			return pairedFolds{}
 		}
-		if x.actions.plan != nil {
-			probeCap := capSpan
-			if probeCap > 64 {
-				probeCap = 64
+		if actions := x.actions.plan; actions != nil {
+			if x.effective == nil || !x.actions.deferred || x.selActive || x.actions.status != 0 {
+				return pairedFolds{}
 			}
-			lim := x.fastActionPrefix(src[:probeCap], pos, true)
-			if lim == 0 {
-				return 0, b
+			pair.act = x
+			pair.maxAction = min(actions.max, cap(x.actions.raw))
+			if sel := actions.selection; sel != nil {
+				pair.keep = sel.Runs.keep
+				pair.maxAction = min(pair.maxAction, sel.Minimum-1)
+				if sel.sample != nil {
+					pair.maxAction = min(pair.maxAction, sel.sample.limit-1)
+				}
 			}
-			capSpan = lim
-			rawAct = x
 		}
 		tr, td = &x.raw, &x.decoded
 		hr, hd = tr.roll, td.roll
 	} else if !s.terminalActive {
+		return pairedFolds{}
+	}
+	if a.word == nil || hr == nil || hd == nil || tr.word != a.word || td.word != a.word ||
+		tr.forms == nil || tr.forms != td.forms || tr.dist != nil || td.dist != nil {
+		return pairedFolds{}
+	}
+	pair.raw, pair.derived, pair.hr, pair.hd = tr, td, hr, hd
+	pair.dynamic = tr.exact != nil || td.exact != nil || tr.phrase != nil || td.phrase != nil
+	return pair
+}
+
+func (s *GrammarStream) pairedSymbols(a *spanProgram, src []byte, b byte, pos int, f *flowRuntime, gap bool) (int, byte) {
+	pair := s.pairedFolds(a)
+	if pair.raw == nil || s.derived.stopped || s.json.pending() || a.sym[b] == 0 {
 		return 0, b
 	}
-	if hr == nil || hd == nil || tr.word != a.word || td.word != a.word ||
-		tr.forms == nil || td.forms == nil || tr.forms != td.forms ||
-		tr.dist != nil || td.dist != nil ||
-		tr.exact != nil && tr.node != 0 || td.exact != nil && td.node != 0 ||
-		tr.phrase != nil && !tr.phrase.stopped || td.phrase != nil && !td.phrase.stopped {
+	return s.pairedRun(a, &pair, src, b, pos, f, gap)
+}
+
+// Advance the two spellings on one cursor. Output edges are owned by
+// stepPostForkLane. A successful span has no pending output, so its
+// first byte resolves the two independent incoming shape histories.
+func (s *GrammarStream) pairedRun(a *spanProgram, pair *pairedFolds, src []byte, b byte, pos int, f *flowRuntime, gap bool) (int, byte) {
+	l, d := &s.raw, &s.derived
+	sr, m := &l.surfaceState, &d.surfaceState
+	if l.escape || d.escape ||
+		l.expr.pending || d.expr.pending ||
+		sr.pending || sr.line || sr.block || sr.infix || (sr.utf8 != 0 && sr.utf8 != 12) ||
+		m.pending || m.line || m.block || m.infix || (m.utf8 != 0 && m.utf8 != 12) {
 		return 0, b
+	}
+	v, u := &s.field.Raw, &s.field.Derived
+	digit := b-'0' <= 9
+	decR := v.Expr.State != Unsubscribed && l.quote == 0 && !l.haveIdent && (digit || l.expr.number.active)
+	decD := u.Expr.State != Unsubscribed && d.quote == 0 && !d.haveIdent && (digit || d.expr.number.active)
+	tr, td, hr, hd := pair.raw, pair.derived, pair.hr, pair.hd
+	if pair.dynamic {
+		if tr.exact != nil && tr.node != 0 || td.exact != nil && td.node != 0 ||
+			tr.phrase != nil && !tr.phrase.stopped || td.phrase != nil && !td.phrase.stopped {
+			return 0, b
+		}
+		pair.dynamic = false
+	}
+	capSpan := min(len(src), s.plan.limits.DerivedBytes-s.stats.DerivedBytes)
+	if capSpan <= 0 {
+		return 0, b
+	}
+	var action []byte
+	var carry int
+	rawAct := pair.act
+	if rawAct != nil {
+		x := rawAct
+		if x.selActive || !x.actions.deferred || x.actions.status != 0 || x.effective.nextPhysical != pos {
+			return 0, b
+		}
+		used := len(x.actions.raw)
+		capSpan = min(capSpan, pair.maxAction-used)
+		// A run wholly inside this span cannot exceed Keep. A run
+		// continuing the preceding spelling has only its remaining
+		// allowance, unless that symbol is excluded from selection.
+		if keep := pair.keep; keep != 0 {
+			if used != 0 && x.selLast == b {
+				carry = x.selRun
+				if !x.actions.plan.selection.Runs.skip[b] {
+					keep -= carry
+				}
+			}
+			capSpan = min(capSpan, keep)
+		}
+		if capSpan <= 0 {
+			return 0, b
+		}
+		action = x.actions.raw[used : used+capSpan]
 	}
 
 	var member *listScan
 	var spec *listActions
-	var specFlat []uint16
-	var specAlpha *[256]byte
 	var memberOffset int
 	if f != nil && f.linkedTail != nil && f.source.plainTail && !gap {
 		scan := &f.pair.pair
@@ -1269,73 +1311,31 @@ func (s *GrammarStream) pairedSymbols(a *spanProgram, src []byte, b byte, pos in
 			member = scan
 			if scan.forms {
 				spec = f.linkedTail.fields
-				if spec.forms != nil {
-					specFlat = spec.forms.flat
-					specAlpha = &spec.forms.alpha
-				}
 			}
 			f = nil
 		}
 	}
-
 	w, j := a.word, s.plan.lex.combined
 	acR, acD := l.ac[0], d.ac[0]
-	fsR, fsD := tr.state, td.state
 	forms := tr.forms
-	formsFlat := forms.flat
-	formsAlpha := &forms.alpha
-	stepFSR, stepFSD := fsR, fsD
-	keepFSR, keepFSD := false, false
-	if formsFlat != nil {
-		if stepFSR != 0 {
-			fid := uint16((uint64(stepFSR) * forms.magic) >> 32)
-			if (a.symMask0&^forms.selfMask[fid][0])|(a.symMask1&^forms.selfMask[fid][1]) == 0 {
-				keepFSR = true
-				stepFSR = 0
-			}
-		}
-		if stepFSD != 0 {
-			fid := uint16((uint64(stepFSD) * forms.magic) >> 32)
-			if (a.symMask0&^forms.selfMask[fid][0])|(a.symMask1&^forms.selfMask[fid][1]) == 0 {
-				keepFSD = true
-				stepFSD = 0
-			}
-		}
-	}
-	keepMemFS := false
-	if spec != nil && specFlat != nil && member.formState != 0 {
-		fid := uint16((uint64(member.formState) * spec.forms.magic) >> 32)
-		if (a.symMask0&^spec.forms.selfMask[fid][0])|(a.symMask1&^spec.forms.selfMask[fid][1]) == 0 {
-			keepMemFS = true
-		}
-	}
-	wideR, wideD := hr.histogram, hd.histogram
-	bothWide := wideR && wideD
-	baseR, prevR := tr.run.base, tr.run.prev
-	baseD, prevD := td.run.base, td.run.prev
-	atR, initR, hitsR := tr.at, tr.initial, tr.run.span.Hits
-	atD, initD, hitsD := td.at, td.initial, td.run.span.Hits
-	var spanHits, tags byte
-	var atomsR, atomsD, atomsCommon int
-	var shapeR, shapeD, shapeCommon uint32
-	var kind byte
-	var flags uint16
+	stepR, stepD := !a.pairedSelf(forms, tr.state), !a.pairedSelf(forms, td.state)
+	stepMember := spec != nil && !a.pairedSelf(spec.forms, member.formState)
+	wide := hr.histogram && hd.histogram
+	base, prev := tr.run.base, tr.run.prev
+	var tagsFlags uint32
+	var commonHits byte
 	var mask0, mask1 uint64
-	n := 0
-	prior, last := l.last, l.last
-
-	// 1. Peel up to 3 bytes until lastKind and WordPlan 2-byte trigram states converge across both lanes.
-	// A dictionary output may interrupt this prefix before the two
-	// histories agree. In that case the next symbol belongs to the
-	// caller, and each spelling must keep its own trigram state.
-	converged := false
+	// compileSymbolRun admits only ASCII letters and digits. Their
+	// high bit in the ASCII alphabet is the kind minus one. The two
+	// incoming edges can differ, but all internal edges are shared.
+	first := b
+	prevHi := uint64(b >> 6)
+	changes, n := 0, 0
+	prior, last := b, b
+	run := carry
 	for {
-		if n > 0 && atR >= 3 && atD >= 3 && prevR == prevD && baseR == baseD {
-			converged = true
-			break
-		}
 		op := a.sym[b]
-		if op == 0 || (decimalOnly && b-'0' > 9) {
+		if op == 0 {
 			break
 		}
 		alpha := int(j.alpha[b])
@@ -1348,357 +1348,208 @@ func (s *GrammarStream) pairedSymbols(a *spanProgram, src []byte, b byte, pos in
 			break
 		}
 		acR, acD = nextR, nextD
-		if decimalOnly {
-			if n == 0 {
-				if startDecR {
-					l.expr.number.start(GrammarSpan{pos, pos + 1, v.Bytes, v.Bytes + 1}, b, false)
-					l.candidate.valid = false
-					sr.maybeLine = false
-					decR = true
-				} else if decR {
-					l.expr.number.append(10, int64(b-'0'))
-					sr.maybeLine = false
+
+		if n == 0 && s.field.Active&(ProjectGroups|ProjectIslands) != 0 {
+			if !decR && !l.haveIdent && l.quote == 0 {
+				if s.field.Active&ProjectIslands != 0 {
+					l.candidate = grammarHead{valid: !digit}
 				}
-				if startDecD {
-					d.expr.number.start(GrammarSpan{pos, pos + 1, u.Bytes, u.Bytes + 1}, b, false)
-					d.candidate.valid = false
-					m.maybeLine = false
-					decD = true
-				} else if decD {
-					d.expr.number.append(10, int64(b-'0'))
-					m.maybeLine = false
+				l.identStart, l.identRaw, l.haveIdent = v.Bytes, pos, true
+			}
+			if !decD && !d.haveIdent && d.quote == 0 {
+				if s.field.Active&ProjectIslands != 0 {
+					d.candidate = grammarHead{valid: !digit}
 				}
-			} else {
-				if decR {
-					l.expr.number.append(10, int64(b-'0'))
-				}
-				if decD {
-					d.expr.number.append(10, int64(b-'0'))
-				}
+				d.identStart, d.identRaw, d.haveIdent = u.Bytes, pos, true
 			}
 		}
-
+		if decR {
+			if number := &l.expr.number; b-'0' <= 9 && number.active && !number.hex && !number.exp {
+				number.append(10, int64(b-'0'))
+				if number.point {
+					number.frac++
+				}
+				number.span.End, number.span.RawEnd = v.Bytes+n+1, pos+n+1
+			} else {
+				decR = l.pairedNumber(s, v, b, pos+n, v.Bytes+n)
+			}
+		}
+		if decD {
+			if number := &d.expr.number; b-'0' <= 9 && number.active && !number.hex && !number.exp {
+				number.append(10, int64(b-'0'))
+				if number.point {
+					number.frac++
+				}
+				number.span.End, number.span.RawEnd = u.Bytes+n+1, pos+n+1
+			} else {
+				decD = d.pairedNumber(s, u, b, pos+n, u.Bytes+n)
+			}
+		}
 		if f != nil {
 			f.put(b, pos+n, gap)
 		} else if spec != nil {
-			mAt := memberOffset + n
-			if spec.limit != 0 && mAt >= spec.limit {
+			at := memberOffset + n
+			if spec.limit != 0 && at >= spec.limit {
 				member.forms = false
 				member.event.Value = ListValue{}
 				spec = nil
 			} else {
-				if member.formState != 0 && !keepMemFS {
-					if specFlat != nil {
-						member.formState = specFlat[int(member.formState)+int(specAlpha[b])]
-					} else {
-						member.formState = spec.forms.next[member.formState][b]
-					}
+				if stepMember {
+					member.formState = spec.forms.stepOff(member.formState, b)
 				}
 				if h := spec.contains; h != nil {
 					member.words.step(h, b)
 				}
-				if mAt == member.marks.next {
+				if at == member.marks.next {
 					member.marks.consume(spec.windows, b)
 				}
 			}
 		}
-
-		if bothWide {
+		if wide {
 			hr.wide[b]++
 			hd.wide[b]++
 		} else {
-			if wideR {
-				hr.wide[b]++
-			} else {
-				hr.put(b)
-			}
-			if wideD {
-				hd.wide[b]++
-			} else {
-				hd.put(b)
-			}
+			hr.put(b)
+			hd.put(b)
 		}
-
+		if stepR {
+			tr.state = forms.stepOff(tr.state, b)
+		}
+		if stepD {
+			td.state = forms.stepOff(td.state, b)
+		}
 		fw := w.fast[b]
-		tags |= fw.tags
-		c := int(fw.code)
-		hR := w.out[baseR+c]
-		hitsR |= hR
-		if atR < 3 {
-			atR++
-			if atR == 3 {
-				initR = hR
+		hit := w.out[base+int(fw.code)]
+		base, prev = prev+int(fw.s1), int(fw.s2)
+		if n < 2 {
+			// Only the first two trigrams can depend on the spelling
+			// before the run. Do not publish a common history on a
+			// one-symbol exit, including an AC output on symbol two.
+			hdHit := w.out[td.run.base+int(fw.code)]
+			td.run.base, td.run.prev = td.run.prev+int(fw.s1), int(fw.s2)
+			tr.run.span.Hits |= hit
+			td.run.span.Hits |= hdHit
+			if tr.at == 2-byte(n) {
+				tr.initial = hit
 			}
-		}
-		baseR, prevR = prevR+int(fw.s1), int(fw.s2)
-
-		hD := w.out[baseD+c]
-		hitsD |= hD
-		if atD < 3 {
-			atD++
-			if atD == 3 {
-				initD = hD
+			if td.at == 2-byte(n) {
+				td.initial = hdHit
 			}
-		}
-		baseD, prevD = prevD+int(fw.s1), int(fw.s2)
-
-		if (stepFSR | stepFSD) != 0 {
-			if formsFlat != nil {
-				fa := int(formsAlpha[b])
-				if stepFSR != 0 {
-					stepFSR = formsFlat[int(stepFSR)+fa]
-				}
-				if stepFSD != 0 {
-					stepFSD = formsFlat[int(stepFSD)+fa]
-				}
-			} else {
-				if stepFSR != 0 {
-					stepFSR = forms.next[stepFSR][b]
-				}
-				if stepFSD != 0 {
-					stepFSD = forms.next[stepFSD][b]
-				}
-			}
-		}
-
-		if n == 0 {
-			dR := shapeStep[l.lastKind&31][b]
-			dD := shapeStep[d.lastKind&31][b]
-			atomsR, shapeR = int(dR.add), dR.bound
-			atomsD, shapeD = int(dD.add), dD.bound
-			kind = dR.kind
 		} else {
-			delta := shapeStep[kind&31][b]
-			kind = delta.kind
-			shapeCommon |= delta.bound
-			atomsCommon += int(delta.add)
+			commonHits |= hit
+			if n == 2 {
+				if tr.at == 0 {
+					tr.initial = hit
+				}
+				if td.at == 0 {
+					td.initial = hit
+				}
+			}
 		}
-
-		flags |= uint16(op)
 		bit := uint64(1) << (b & 63)
 		hi := uint64(b >> 6)
+		changes += int(prevHi ^ hi)
+		prevHi = hi
 		mask0 |= bit & (hi - 1)
 		mask1 |= bit & -hi
+		tagsFlags |= op
+		if rawAct != nil {
+			action[n] = b
+			if b != last {
+				run = 0
+			}
+			run++
+		}
 		prior, last = last, b
 		n++
 		if n == capSpan {
-			if n < len(src) {
-				b = src[n]
-			}
 			break
 		}
 		b = src[n]
-	}
-
-	// 2. Converged fast loop: single WordPlan lookup, zero-load morphology, selfMask Forms skip.
-	if converged && a.sym[b] != 0 && (!decimalOnly || b-'0' <= 9) {
-		if formsFlat != nil {
-			if stepFSR != 0 {
-				fid := uint16((uint64(stepFSR) * forms.magic) >> 32)
-				if (a.symMask0&^forms.selfMask[fid][0])|(a.symMask1&^forms.selfMask[fid][1]) == 0 {
-					fsR = stepFSR
-					keepFSR = true
-					stepFSR = 0
+		// The first three letters have committed both initial trigrams.
+		// Only share the matcher once the independent AC states agree.
+		if n == 3 && wide && f == nil && !decR && !decD && acR == acD &&
+			!stepR && !stepD && !stepMember && a.sym[b] != 0 {
+			var contains *listContains
+			if spec != nil {
+				offset := memberOffset + n
+				if spec.limit != 0 {
+					if offset >= spec.limit {
+						continue
+					}
+					capSpan = min(capSpan, spec.limit-memberOffset)
 				}
-			}
-			if stepFSD != 0 {
-				fid := uint16((uint64(stepFSD) * forms.magic) >> 32)
-				if (a.symMask0&^forms.selfMask[fid][0])|(a.symMask1&^forms.selfMask[fid][1]) == 0 {
-					fsD = stepFSD
-					keepFSD = true
-					stepFSD = 0
+				if member.marks.next == offset {
+					continue
 				}
+				if member.marks.next > offset {
+					capSpan = min(capSpan, member.marks.next-memberOffset)
+				}
+				contains = spec.contains
 			}
-		}
-		atomCommon0 := atomsCommon
-		prevHi := uint64(kind - 1)
-		var numIdent uint64
-		if bothWide && f == nil && spec == nil && (stepFSR|stepFSD) == 0 && !decimalOnly {
-			jNext := j.next
-			jAlpha := &j.alpha
-			wFast := &w.fast
-			wOut := w.out
-			sym := &a.sym
-			hrWide := &hr.wide
-			hdWide := &hd.wide
+			fast, out, next := &w.fast, w.out, j.next
+			histR, histD := &hr.wide, &hd.wide
 			for {
-				op := sym[b]
+				op := a.sym[b]
 				if op == 0 {
 					break
 				}
-				alpha := int(jAlpha[b])
-				nextR := jNext[int(acR)+alpha]
-				nextD := nextR
-				if acD != acR {
-					nextD = jNext[int(acD)+alpha]
-				}
-				if (nextR | nextD) >= 32768 {
+				state := next[int(acR)+int(j.alpha[b])]
+				if state >= 32768 {
 					break
 				}
-				acR, acD = nextR, nextD
-				hrWide[b]++
-				hdWide[b]++
-				fw := wFast[b]
-				tags |= fw.tags
-				spanHits |= wOut[baseR+int(fw.code)]
-				baseR, prevR = prevR+int(fw.s1), int(fw.s2)
-				flags |= uint16(op)
+				acR = state
+				histR[b]++
+				histD[b]++
+				fw := fast[b]
+				commonHits |= out[base+int(fw.code)]
+				base, prev = prev+int(fw.s1), int(fw.s2)
+				tagsFlags |= op
 				bit := uint64(1) << (b & 63)
 				hi := uint64(b >> 6)
-				atomsCommon += int(hi ^ prevHi)
-				numIdent |= (^prevHi) & hi
-				prevHi = hi
 				mask0 |= bit & (hi - 1)
 				mask1 |= bit & -hi
-				n++
-				if n == capSpan {
-					if n < len(src) {
-						b = src[n]
-					}
-					break
-				}
-				b = src[n]
-			}
-			last = src[n-1]
-			if n >= 2 {
-				prior = src[n-2]
-			}
-		} else {
-			for {
-				op := a.sym[b]
-				if op == 0 || (decimalOnly && b-'0' > 9) {
-					break
-				}
-				alpha := int(j.alpha[b])
-				nextR := j.next[int(acR)+alpha]
-				nextD := nextR
-				if acD != acR {
-					nextD = j.next[int(acD)+alpha]
-				}
-				if (nextR | nextD) >= 32768 {
-					break
-				}
-				acR, acD = nextR, nextD
-				if decimalOnly {
-					if decR {
-						l.expr.number.append(10, int64(b-'0'))
-					}
-					if decD {
-						d.expr.number.append(10, int64(b-'0'))
-					}
-				}
-
-				if f != nil {
-					f.put(b, pos+n, gap)
-				} else if spec != nil {
-					mAt := memberOffset + n
-					if spec.limit != 0 && mAt >= spec.limit {
-						member.forms = false
-						member.event.Value = ListValue{}
-						spec = nil
-					} else {
-						if member.formState != 0 && !keepMemFS {
-							if specFlat != nil {
-								member.formState = specFlat[int(member.formState)+int(specAlpha[b])]
-							} else {
-								member.formState = spec.forms.next[member.formState][b]
-							}
-						}
-						if h := spec.contains; h != nil {
-							member.words.step(h, b)
-						}
-						if mAt == member.marks.next {
-							member.marks.consume(spec.windows, b)
-						}
-					}
-				}
-
-				if bothWide {
-					hr.wide[b]++
-					hd.wide[b]++
-				} else {
-					if wideR {
-						hr.wide[b]++
-					} else {
-						hr.put(b)
-					}
-					if wideD {
-						hd.wide[b]++
-					} else {
-						hd.put(b)
-					}
-				}
-
-				fw := w.fast[b]
-				tags |= fw.tags
-				spanHits |= w.out[baseR+int(fw.code)]
-				baseR, prevR = prevR+int(fw.s1), int(fw.s2)
-
-				if (stepFSR | stepFSD) != 0 {
-					if formsFlat != nil {
-						fa := int(formsAlpha[b])
-						if stepFSR != 0 {
-							stepFSR = formsFlat[int(stepFSR)+fa]
-						}
-						if stepFSD != 0 {
-							stepFSD = formsFlat[int(stepFSD)+fa]
-						}
-					} else {
-						if stepFSR != 0 {
-							stepFSR = forms.next[stepFSR][b]
-						}
-						if stepFSD != 0 {
-							stepFSD = forms.next[stepFSD][b]
-						}
-					}
-				}
-
-				flags |= uint16(op)
-				bit := uint64(1) << (b & 63)
-				hi := uint64(b >> 6)
-				atomsCommon += int(hi ^ prevHi)
-				numIdent |= (^prevHi) & hi
+				changes += int(prevHi ^ hi)
 				prevHi = hi
-				mask0 |= bit & (hi - 1)
-				mask1 |= bit & -hi
+				if contains != nil {
+					member.words.step(contains, b)
+				}
+				if action != nil {
+					action[n] = b
+					if b != last {
+						run = 0
+					}
+					run++
+				}
 				prior, last = last, b
 				n++
 				if n == capSpan {
-					if n < len(src) {
-						b = src[n]
-					}
 					break
 				}
 				b = src[n]
 			}
+			acD = acR
+			break
 		}
-		kind = byte(1 + prevHi)
-		if atomsCommon > atomCommon0 {
-			shapeCommon |= MorphBoundTypeChange
-		}
-		if numIdent != 0 {
-			shapeCommon |= MorphBoundNumIdent
-		}
-		baseD, prevD = baseR, prevR
 	}
 
 	if n == 0 {
 		return 0, b
 	}
-	if decimalOnly {
-		if decR {
-			l.expr.number.span.End, l.expr.number.span.RawEnd = v.Bytes+n, pos+n
-			if !startDecR && l.expr.number.point {
-				l.expr.number.frac += n
-			}
-		}
-		if decD {
-			d.expr.number.span.End, d.expr.number.span.RawEnd = u.Bytes+n, pos+n
-			if !startDecD && d.expr.number.point {
-				d.expr.number.frac += n
-			}
-		}
+	if wide {
+		hr.out.Width += n
+		hd.out.Width += n
 	}
+	tr.run.base, tr.run.prev = base, prev
+	if n >= 2 {
+		td.run.base, td.run.prev = base, prev
+	}
+	tr.at = byte(min(3, int(tr.at)+n))
+	td.at = byte(min(3, int(td.at)+n))
+	tr.run.span.Hits |= commonHits
+	td.run.span.Hits |= commonHits
+	tr.run.span.Tags |= byte(tagsFlags >> 24)
+	td.run.span.Tags |= byte(tagsFlags >> 24)
 	v.Mask[0] |= mask0
 	v.Mask[1] |= mask1
 	u.Mask[0] |= mask0
@@ -1708,74 +1559,71 @@ func (s *GrammarStream) pairedSymbols(a *spanProgram, src []byte, b byte, pos in
 		member.right = false
 	}
 	if n == 1 {
-		m.previous = d.last
+		sr.previous, m.previous = l.last, d.last
 	} else {
-		m.previous = prior
-	}
-	sr.previous = prior
-
-	if !keepFSR {
-		fsR = stepFSR
-	}
-	if !keepFSD {
-		fsD = stepFSD
-	}
-	tr.state, td.state = fsR, fsD
-	tr.run.span.Tags |= tags
-	td.run.span.Tags |= tags
-	tr.run.span.Hits = hitsR | spanHits
-	td.run.span.Hits = hitsD | spanHits
-	tr.at, tr.initial = atR, initR
-	td.at, td.initial = atD, initD
-	tr.run.base, tr.run.prev = baseR, prevR
-	td.run.base, td.run.prev = baseD, prevD
-	if wideR {
-		hr.out.Width += n
-	}
-	if wideD {
-		hd.out.Width += n
+		sr.previous, m.previous = prior, prior
 	}
 
+	// A digit-to-letter edge exists on the first switch for a digit
+	// head, or on the second switch for a letter head. No separate
+	// per-symbol predicate or lookbehind is needed.
+	var shape uint32
+	if changes != 0 {
+		shape = MorphBoundTypeChange
+		if digit || changes > 1 {
+			shape |= MorphBoundNumIdent
+		}
+	}
+	firstR := shapeStep[l.lastKind&31][first]
+	firstD := shapeStep[d.lastKind&31][first]
+	kind := morphKindDigit + byte(prevHi)
+	l.last, l.lastKind, l.ac[0] = last, kind, acR
+	d.last, d.lastKind, d.ac[0] = last, kind, acD
+	l.prevIdent = ^(^l.prevIdent << uint(n))
+	d.prevIdent = ^(^d.prevIdent << uint(n))
+	l.suffix, l.right, d.suffix, d.right = 0, 0, 0, 0
+	v.Bytes += n
+	u.Bytes += n
+	v.Atoms += int(firstR.add) + changes
+	u.Atoms += int(firstD.add) + changes
+	v.Boundaries |= firstR.bound | shape
+	u.Boundaries |= firstD.bound | shape
+	if l.quote == 0 {
+		sr.maybeLine = false
+	}
+	if d.quote == 0 {
+		m.maybeLine = false
+	}
+	v.Surface.Flags |= uint16(tagsFlags)
+	u.Surface.Flags |= uint16(tagsFlags)
+	v.Surface.Trimmed = v.Bytes - sr.leading
+	u.Surface.Trimmed = u.Bytes - m.leading
+	for q := a.totals; q != 0; q &= q - 1 {
+		idx := bits.TrailingZeros8(q)
+		v.Surface.Totals[idx] += uint32(n)
+		u.Surface.Totals[idx] += uint32(n)
+	}
 	t := s.plan.surface
-	for lane := 0; lane < 2; lane++ {
-		ac := acR
-		laneAtoms := atomsR + atomsCommon
-		laneShape := shapeR | shapeCommon
-		if lane == 1 {
-			l, v, ac = d, u, acD
-			laneAtoms = atomsD + atomsCommon
-			laneShape = shapeD | shapeCommon
+	if v.Words&t.Interior != 0 {
+		sr.priorMarker = true
+	}
+	if u.Words&t.Interior != 0 {
+		m.priorMarker = true
+	}
+	if t.Syntax {
+		if (v.Bytes-n)|31 < v.Bytes {
+			sr.window.pairedAdvance(v.Bytes-n, v.Bytes)
 		}
-		l.last, l.lastKind, l.ac[0] = last, kind, ac
-		l.prevIdent = ^(^l.prevIdent << uint(n))
-		l.suffix, l.right = 0, 0
-		i := v.Bytes
-		v.Bytes += n
-		v.Atoms += laneAtoms
-		v.Boundaries |= laneShape
-		st := &l.surfaceState
-		if l.quote == 0 {
-			st.maybeLine = false
-		}
-		v.Surface.Flags |= flags
-		v.Surface.Trimmed = v.Bytes - st.leading
-		for q := a.totals; q != 0; q &= q - 1 {
-			v.Surface.Totals[bits.TrailingZeros8(q)] += uint32(n)
-		}
-		if v.Words&t.Interior != 0 {
-			st.priorMarker = true
-		}
-		if t.Syntax {
-			for q := i | 31; q < v.Bytes; q += 32 {
-				if q >= 63 {
-					st.window.consider(q + 1)
-				}
-				st.window.prev, st.window.cur = st.window.cur, 0
-			}
+		if (u.Bytes-n)|31 < u.Bytes {
+			m.window.pairedAdvance(u.Bytes-n, u.Bytes)
 		}
 	}
-	if rawAct != nil && n > 0 {
-		rawAct.commitFastActionSlice(src[:n], pos, true)
+	if rawAct != nil {
+		rawAct.effective.nextPhysical = pos + n
+		rawAct.actions.raw = rawAct.actions.raw[:len(rawAct.actions.raw)+n]
+		if rawAct.actions.plan.selection != nil {
+			rawAct.selLast, rawAct.selRun = last, run
+		}
 	}
 	s.field.RawEnd += n
 	s.stats.RawBytes += n
@@ -1785,4 +1633,15 @@ func (s *GrammarStream) pairedSymbols(a *spanProgram, src []byte, b byte, pos in
 		b = src[n]
 	}
 	return n, b
+}
+
+// The compiler excluded scoring characters. The windows still rotate
+// independently because transport escapes displace their boundaries.
+func (w *syntaxWindowAccum) pairedAdvance(start, end int) {
+	for at := start | 31; at < end; at += 32 {
+		if at >= 63 {
+			w.consider(at + 1)
+		}
+		w.prev, w.cur = w.cur, 0
+	}
 }
