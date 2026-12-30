@@ -176,33 +176,41 @@ func (w *Workspace) ProjectContentCoreVector() Semantic128 {
 }
 
 func (w *Workspace) projectVector(contentOnly, withSketch bool) Semantic128 {
-	var v Semantic128
+	// Preserve the public stream API. The read-only capture API never
+	// advances the parser or implicitly commits the end of a field.
 	if !w.finished {
 		w.Finish()
 	}
-
-	rawLn := &w.lanes[0]
-	effLn := rawLn
-	if w.DerivedChanged() {
-		effLn = &w.lanes[1]
+	var m semanticMeasures
+	lane := w.semanticMeasures(&m, !contentOnly, contentOnly)
+	v := m.project(&lane.semanticCounters, contentOnly)
+	if withSketch {
+		var counts structuralCounts
+		counts.observe(lane)
+		counts.project(&v)
 	}
+	return v
+}
 
-	bytesN := float64(maxU32(w.Ledger.BytesScanned, 1))
+func (m *semanticMeasures) project(effLn *semanticCounters, contentOnly bool) Semantic128 {
+	var v Semantic128
+	surface := &m.wire
+	bytesN := float64(maxU32(m.scanned, 1))
 	if contentOnly {
-		rawLn = effLn
-		bytesN = float64(maxU32(effLn.lexer.viewPos, 1))
+		surface = &m.content
+		bytesN = float64(maxU32(m.viewBytes, 1))
 	}
-	atomsN := float64(maxU32(effLn.totalAtoms, 1))
-	boundsN := float64(maxU32(effLn.totalBounds, 1))
+	atomsN := float64(maxU32(m.atoms, 1))
+	boundsN := float64(maxU32(m.boundaries, 1))
 	if contentOnly {
 		// Exactly one boundary per atom plus EOF. A transport flush
 		// isolates readers but is not part of the expression's density.
-		boundsN = float64(effLn.totalAtoms) + 1
+		boundsN = float64(m.atoms) + 1
 	}
 
 	// ---- [0..15] Layer 1: Basic Atom Distribution & Entropy ----
-	if effLn.totalAtoms > 0 {
-		v[0] = clampUnit(float64(effLn.totalAtoms) / bytesN * 2.0)
+	if m.atoms > 0 {
+		v[0] = clampUnit(float64(m.atoms) / bytesN * 2.0)
 
 		var entropy float64
 		var distinctKinds int
@@ -237,47 +245,33 @@ func (w *Workspace) projectVector(contentOnly, withSketch bool) Semantic128 {
 		v[11] = clampUnit(float64(ctrlC) / atomsN * 4.0)
 		v[12] = clampUnit(float64(numC) / float64(maxU32(numC+idC, 1)))
 
-		// Scan retained atoms for script & compatibility signals (O(1) bounded <= 128)
-		var cjkCount, mixedScriptTok, fullwidthTok uint32
-		for i := uint16(0); i < rawLn.retainedAtomN; i++ {
-			fl := rawLn.retainedAtoms[i].Flags
-			if fl&AtomFlagCJKOrIntlWord != 0 {
-				cjkCount++
-			}
-			if fl&AtomFlagMixedScriptToken != 0 {
-				mixedScriptTok++
-			}
-			if fl&AtomFlagFullwidthFolded != 0 {
-				fullwidthTok++
-			}
-		}
-		rawRetN := float64(maxU16(rawLn.retainedAtomN, 1))
-		v[13] = clampUnit(float64(cjkCount) / rawRetN)
-		v[14] = sat32(mixedScriptTok, 1.0)
-		v[15] = sat32(fullwidthTok, 1.5)
+		rawRetN := float64(maxU16(surface.retained, 1))
+		v[13] = clampUnit(float64(surface.international) / rawRetN)
+		v[14] = sat32(surface.mixed, 1.0)
+		v[15] = sat32(surface.wide, 1.5)
 	}
 
 	// ---- [16..31] Layer 2: Boundary Evidence & Raw/Decoded Delta ----
-	v[16] = clampUnit(float64(effLn.boundBitCounts[0]) / boundsN)         // BoundWhitespace
-	v[17] = clampUnit(float64(effLn.boundBitCounts[2]) / boundsN * 2.0)   // BoundLineBreak
-	v[18] = sat32(rawLn.boundBitCounts[3]+effLn.boundBitCounts[3], 1.5)   // BoundCommentCandidate
-	v[19] = clampUnit(float64(effLn.boundBitCounts[5]) / boundsN * 2.0)   // BoundQuote
-	v[20] = sat32(effLn.boundBitCounts[7], 1.0)                           // BoundNumIdent (1e0UNION!)
-	v[21] = clampUnit(float64(effLn.boundBitCounts[8]) / boundsN * 1.5)   // BoundOperator
-	v[22] = clampUnit(float64(effLn.boundBitCounts[9]) / boundsN * 2.0)   // BoundBracket
-	v[23] = sat32(effLn.boundBitCounts[10], 1.5)                          // BoundTag
-	v[24] = sat32(rawLn.boundBitCounts[11]+effLn.boundBitCounts[11], 1.0) // BoundControlChar (C0/C1/ZWSP/Bidi)
-	v[25] = sat32(rawLn.boundBitCounts[12], 1.5)                          // BoundUnicodeSeparator
+	v[16] = clampUnit(float64(effLn.boundBitCounts[0]) / boundsN)       // BoundWhitespace
+	v[17] = clampUnit(float64(effLn.boundBitCounts[2]) / boundsN * 2.0) // BoundLineBreak
+	v[18] = sat32(surface.comments+effLn.boundBitCounts[3], 1.5)        // BoundCommentCandidate
+	v[19] = clampUnit(float64(effLn.boundBitCounts[5]) / boundsN * 2.0) // BoundQuote
+	v[20] = sat32(effLn.boundBitCounts[7], 1.0)                         // BoundNumIdent (1e0UNION!)
+	v[21] = clampUnit(float64(effLn.boundBitCounts[8]) / boundsN * 1.5) // BoundOperator
+	v[22] = clampUnit(float64(effLn.boundBitCounts[9]) / boundsN * 2.0) // BoundBracket
+	v[23] = sat32(effLn.boundBitCounts[10], 1.5)                        // BoundTag
+	v[24] = sat32(surface.controls+effLn.boundBitCounts[11], 1.0)       // BoundControlChar (C0/C1/ZWSP/Bidi)
+	v[25] = sat32(surface.separators, 1.5)                              // BoundUnicodeSeparator
 	if !contentOnly {
 		v[26] = sat32(effLn.boundBitCounts[13], 2.0) // BoundEncodingEscape
-		if w.DerivedChanged() {
-			compDelta := absDiffU32(w.lanes[1].totalComps, w.lanes[0].totalComps)
-			atomDelta := absDiffU32(w.lanes[1].totalAtoms, w.lanes[0].totalAtoms)
+		if m.derived {
+			compDelta := absDiffU32(m.composites, m.rawComposites)
+			atomDelta := absDiffU32(m.atoms, m.rawAtoms)
 			v[27] = sat32(compDelta*2+effLn.decodedBounds, 2.0)
-			v[31] = clampUnit(float64(atomDelta) / float64(maxU32(w.lanes[1].totalAtoms, 1)))
+			v[31] = clampUnit(float64(atomDelta) / float64(maxU32(m.atoms, 1)))
 		}
 	}
-	v[28] = sat32(rawLn.lowConfBounds+effLn.lowConfBounds, 1.5)
+	v[28] = sat32(surface.lowConf+effLn.lowConfBounds, 1.5)
 	v[29] = clampUnit(float64(effLn.maxQuoteDepth) / 2.0)
 	v[30] = clampUnit(float64(effLn.maxBracketDepth) / 6.0)
 
@@ -296,13 +290,13 @@ func (w *Workspace) projectVector(contentOnly, withSketch bool) Semantic128 {
 	v[43] = sat32(effLn.compHist[CompClosedElement], 1.5)
 	v[44] = sat32(effLn.compHist[CompPipelineChain], 1.0)
 	v[45] = sat32(effLn.compHist[CompSubshellOrTemplate], 1.0)
-	if effLn.totalComps > 0 {
-		v[46] = clampUnit(float64(effLn.completeComps) / float64(effLn.totalComps))
-		v[47] = clampUnit(float64(effLn.nestedComps) / float64(effLn.totalComps))
+	if m.composites > 0 {
+		v[46] = clampUnit(float64(effLn.completeComps) / float64(m.composites))
+		v[47] = clampUnit(float64(effLn.nestedComps) / float64(m.composites))
 	}
 
 	// ---- [48..63] Layer 4 & 5: Partial AST, Truth, Identity & Top-K Island Pooling ----
-	fm := w.EffectiveFragments()
+	fm := m.fragments
 	v[48] = boolFloat(fm&fragBit(FragLeftOpenFragment) != 0)
 	v[49] = boolFloat(fm&fragBit(FragRightOpenFragment) != 0)
 	v[50] = boolFloat(fm&fragBit(FragIsolatedPredicate) != 0)
@@ -316,50 +310,22 @@ func (w *Workspace) projectVector(contentOnly, withSketch bool) Semantic128 {
 	v[57] = sat32(effLn.truthHist[TruthConstantFalse], 1.0)
 	v[58] = sat32(effLn.truthHist[TruthNull]+effLn.truthHist[TruthInvalid]+effLn.truthHist[TruthOverflow], 1.5)
 
-	var sameIdentRels uint32
-	for i := uint16(0); i < effLn.relationN; i++ {
-		if effLn.relations[i].StructKind == StructSameIdentity && effLn.relations[i].Flags&RelFlagExactByteVerified != 0 {
-			sameIdentRels++
-		}
-	}
-	v[59] = sat32(sameIdentRels, 1.0)
-
-	// Anti-dilution Top-K Grammar Island Max-Pooling (Section 10.6):
-	// Even inside a 32 KB prose paragraph, top1/top3 island salience stays crisp without attenuation!
-	islands := w.EffectiveIslands()
-	var top1, top2, top3 float32
-	for i := range islands {
-		s := islands[i].Salience
-		if contentOnly && islands[i].Head.Flags&CompFlagFromDecodedView != 0 {
-			head := islands[i].Head
-			head.Flags &^= CompFlagFromDecodedView
-			s = computeCompositeSalience(&head)
-		}
-		if s > top1 {
-			top3 = top2
-			top2 = top1
-			top1 = s
-		} else if s > top2 {
-			top3 = top2
-			top2 = s
-		} else if s > top3 {
-			top3 = s
-		}
-	}
+	v[59] = sat32(m.identities, 1.0)
+	top1 := surface.first
 	v[60] = top1
-	if len(islands) > 0 {
-		denom := float32(minInt(len(islands), 3))
-		v[61] = (top1 + top2 + top3) / denom
+	if m.islandCount != 0 {
+		denom := float32(minInt(int(m.islandCount), 3))
+		v[61] = (top1 + surface.second + surface.third) / denom
 	}
-	v[62] = sat32(uint32(len(islands)), 3.0)
-	if w.Status.HasOverflow() || w.Status&(StatusTruncated|StatusInvalidEncoding) != 0 {
+	v[62] = sat32(uint32(m.islandCount), 3.0)
+	if m.status.HasOverflow() || m.status&(StatusTruncated|StatusInvalidEncoding) != 0 {
 		v[63] = 1.0
-	} else if w.Status&StatusPartial != 0 {
+	} else if m.status&StatusPartial != 0 {
 		v[63] = 0.5
 	}
 
 	// ---- [64..79] Layer 6: Multi-Language Affinity & Global Context ----
-	ls := w.EffectiveLanguages()
+	ls := m.language
 	for i := LanguageID(0); i < NumLanguages; i++ {
 		v[64+int(i)] = ls.Affinity[i]
 	}
@@ -373,8 +339,8 @@ func (w *Workspace) projectVector(contentOnly, withSketch bool) Semantic128 {
 	}
 
 	// ---- [80..103] Layer 7D: Role-Family Markov Transitions (24 structural pairs) ----
-	if effLn.totalAtoms > 1 {
-		trDenom := float64(effLn.totalAtoms - 1)
+	if m.atoms > 1 {
+		trDenom := float64(m.atoms - 1)
 		pairs := [24][2]AtomFamily{
 			{FamilyNumeric, FamilyOperator},
 			{FamilyNumeric, FamilyIdentifier},
@@ -406,29 +372,28 @@ func (w *Workspace) projectVector(contentOnly, withSketch bool) Semantic128 {
 		}
 	}
 
-	if !withSketch {
-		return v
-	}
+	return v
+}
 
+func (s *structuralCounts) observe(effLn *laneState) {
 	// ---- [104..127] Layer 7C: Bounded Count-Sketch of Structural Composite & Atom-Kind Bigrams ----
 	// Uses ONLY structural Kind/Op/Truth/Boundary classes (NEVER literal number values or identifier spellings!)
 	// so isomorphic expressions (`123 = 123` vs `987654 = 987654`, `foo(a)` vs `bar(b)`) hash identically!
-	var sketch [24]float64
-	comps := w.EffectiveComposites()
+	comps := effLn.retainedComps[:effLn.retainedCompN]
 	for i := range comps {
 		c := &comps[i]
 		key := uint64(c.Kind)*1315423911 ^ uint64(c.Op)*2654435761 ^ uint64(c.Truth)*97531 ^ uint64(c.Frag)*40503
 		b1 := int(key % 24)
-		s1 := 1.0
+		s1 := int16(1)
 		if (key>>16)&1 != 0 {
-			s1 = -1.0
+			s1 = -1
 		}
-		sketch[b1] += s1
+		s.singles[b1] += s1
 		if i > 0 {
 			prev := &comps[i-1]
 			biKey := (uint64(prev.Kind)<<8 | uint64(c.Kind)) * 11400714819323198485
 			b2 := int((biKey >> 32) % 24)
-			sketch[b2] += 0.75
+			s.pairs[b2]++
 		}
 	}
 	atoms := effLn.retainedAtoms[:effLn.retainedAtomN]
@@ -438,16 +403,22 @@ func (w *Workspace) projectVector(contentOnly, withSketch bool) Semantic128 {
 		bclass := uint64(bounds[i].EffectiveKindMask() & (BoundCommentCandidate | BoundQuote | BoundNumIdent | BoundControlChar | BoundTag | BoundParameter))
 		key := (uint64(atoms[i-1].Kind.Family())<<16 | (bclass&0xff)<<8 | uint64(atoms[i].Kind.Family())) * 14695981039346656037
 		bucket := int((key >> 24) % 24)
-		sketch[bucket] += 0.35
+		s.boundaries[bucket]++
 	}
-	for i := 0; i < 24; i++ {
-		// Map signed sketch value smoothly into [0, 1] centered at 0.5 (0 -> 0 where inactive)
-		if sketch[i] != 0 {
-			v[104+i] = clampUnit(0.5 + 0.5*math.Tanh(sketch[i]/3.0))
+}
+
+func (s *structuralCounts) project(v *Semantic128) {
+	for i := range s.singles {
+		// Integer and quarter increments are exact. The later 0.35
+		// steps are not associative, especially on cancellation.
+		x := float64(s.singles[i]) + 0.75*float64(s.pairs[i])
+		for n := s.boundaries[i]; n > 0; n-- {
+			x += 0.35
+		}
+		if x != 0 {
+			v[104+i] = clampUnit(0.5 + 0.5*math.Tanh(x/3.0))
 		}
 	}
-
-	return v
 }
 
 func boolFloat(b bool) float32 {
