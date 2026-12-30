@@ -5,7 +5,6 @@ package ragel
 func (r *JSONContainerReader) startString(phase jsonPhase, direct bool) {
 	r.phase, r.plainUTF, r.pendingUTF = phase, 0, 0
 	spec := &r.p.spec
-	r.token.start(spec.TokenSpelling)
 	r.key = r.state.WantsKey() || phase == jsonBare
 	// In a damaged object an omitted comma can still be followed by a
 	// complete member. Prepare its spelling before seeing the colon,
@@ -13,6 +12,11 @@ func (r *JSONContainerReader) startString(phase jsonPhase, direct bool) {
 	if spec.Records != JSONQuotedRecord && r.state.AfterValue() && r.event.Scope >= 0 && !r.event.Array {
 		r.key = true
 	}
+	spelling := spec.TokenSpelling
+	if r.key && spec.KeySpelling != nil {
+		spelling = spec.KeySpelling
+	}
+	r.token.start(spelling)
 	p, size, role := spec.Strings, spec.MaxStringBytes, r.p.components.String
 	if r.key {
 		p, size, role = spec.Keys, spec.MaxKeyBytes, r.p.components.Key
@@ -112,6 +116,10 @@ func (r *JSONContainerReader) commitString(key bool) bool {
 		ok = r.state.Key()
 		r.member = JSONSpan{r.str.facts.Start, r.str.facts.End}
 	} else {
+		if r.p.spec.KeySpelling != nil {
+			// No colon. The speculative candidate is not a value fact.
+			r.token.plan = nil
+		}
 		r.event.Kind = JSONStringValue
 		ok = r.state.Value('v')
 		r.member, r.expect = JSONSpan{}, false

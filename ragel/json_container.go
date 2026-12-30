@@ -30,7 +30,12 @@ type JSONContainerSpec struct {
 	// TokenSpelling consumes the raw interior of each key and string,
 	// and the exact bytes of each scalar. Escapes are not folded into
 	// this view. Keys can be resolved after the closing quote.
-	TokenSpelling               *SpellingPlan
+	TokenSpelling *SpellingPlan
+	// KeySpelling subscribes only at member-name positions. It is
+	// mutually exclusive with TokenSpelling. Only a colon commits a
+	// candidate. A misplaced colon after a value cannot reclassify
+	// bytes that were never subscribed as a key.
+	KeySpelling                 *SpellingPlan
 	Keys, Strings               *JSONStringPlan
 	Scalars                     *JSONScalarPlan
 	Limits                      GrammarLimits
@@ -89,6 +94,9 @@ type JSONContainerPlan struct {
 }
 
 func CompileJSONContainer(s JSONContainerSpec) (*JSONContainerPlan, error) {
+	if s.KeySpelling != nil && (s.TokenSpelling != nil || s.Records == JSONQuotedRecord) {
+		return nil, errors.New("ragel: invalid JSON key spelling subscription")
+	}
 	if s.TokenSpelling != nil && s.Records == JSONQuotedRecord || s.Records > JSONQuotedRecord || s.Limits.Depth < 0 || s.Limits.Depth > maxJSONDepth ||
 		s.Limits.Events < 0 || s.Limits.DerivedBytes < 0 ||
 		s.MaxKeyBytes < 0 || s.MaxKeyBytes > maxJSONCopy || s.MaxStringBytes < 0 || s.MaxStringBytes > maxJSONCopy {
@@ -115,7 +123,7 @@ func CompileJSONContainer(s JSONContainerSpec) (*JSONContainerPlan, error) {
 	// A named string production may depend on raw tags even when
 	// value boundaries alone were requested. Decide eligibility once,
 	// before supplying default empty text plans.
-	borrow := s.TokenSpelling == nil && s.BoundariesOnly && !s.TextMarks && !s.Paths && !s.Loose &&
+	borrow := s.TokenSpelling == nil && s.KeySpelling == nil && s.BoundariesOnly && !s.TextMarks && !s.Paths && !s.Loose &&
 		!s.SingleQuotes && !s.BareKeys && s.Records == JSONSingle && s.FoldedKeySeed == 0 &&
 		s.Components == nil && s.Keys == nil && s.Strings == nil &&
 		s.MaxStringBytes == 0 && s.MaxKeyBytes == 0
