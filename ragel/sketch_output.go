@@ -1,7 +1,5 @@
 package ragel
 
-import "unsafe"
-
 // SketchBuffer12 accepts the selected folded gram stream from a region
 // scanner. The plan owns the storage bound. All deliveries for a lane
 // reuse the same storage. A normalized stream replaces raw only after EOF.
@@ -75,20 +73,26 @@ func (s *SketchBuffer12) DeferRegionCompactSketch12(t TrackKind, n int) []uint32
 }
 
 // DeferredSketch12 borrows a single committed view up to the end of
-// delivery. Use Keep to detach a ranking candidate before lane reuse.
+// delivery. Use KeepView to detach a ranking candidate before lane reuse.
 type DeferredSketch12 struct {
-	keys    []uint32
-	raw     []byte
-	norm    []byte
-	packed  uint16
-	decoded bool
-	lazy    bool
+	keys                  []uint32
+	rawCounts, normCounts *sketchAccum
+	generation            *uint64
+	lease                 uint64
+	packed                uint16
+	decoded               bool
 }
 
 func (s *SketchBuffer12) View() DeferredSketch12 { return s.view }
+func (d DeferredSketch12) valid() bool {
+	return d.generation == nil || *d.generation == d.lease
+}
 func (d DeferredSketch12) Width() int {
-	if d.lazy {
-		return len(d.raw)
+	if !d.valid() {
+		return 0
+	}
+	if d.rawCounts != nil {
+		return d.rawCounts.cnt
 	}
 	if d.packed != 0 {
 		return int(d.packed)
@@ -101,11 +105,11 @@ func (d DeferredSketch12) Width() int {
 func (d DeferredSketch12) Packed() bool  { return d.packed != 0 }
 func (d DeferredSketch12) Decoded() bool { return d.decoded }
 func (d DeferredSketch12) Matches(decoded bool) bool {
-	if d.lazy {
-		if decoded {
-			return len(d.norm) > 0
-		}
-		return len(d.raw) > 0
+	if !d.valid() {
+		return false
+	}
+	if d.rawCounts != nil {
+		return d.accumulator(decoded) != nil
 	}
 	return d.decoded == decoded && len(d.keys) != 0
 }
@@ -117,17 +121,29 @@ func (f RegionFacts) DeferredSketch() DeferredSketch12 {
 		return DeferredSketch12{}
 	}
 	if f.lane.spectrumPending&specWantSketch != 0 {
-		raw := f.activeRaw()
-		if len(raw) == 0 {
+		if f.lane.rawSketch.cnt != f.width {
 			return DeferredSketch12{}
 		}
-		return DeferredSketch12{
-			raw:  raw,
-			norm: f.activeNorm(),
-			lazy: true,
+		d := DeferredSketch12{rawCounts: &f.lane.rawSketch, lease: f.lease}
+		if f.delivery != nil {
+			d.generation = &f.delivery.lease
 		}
+		if st := &f.lane.Stats; st.HasDecoded && st.NormLen > 0 && st.NormLen == f.lane.decSketch.cnt {
+			d.normCounts = &f.lane.decSketch
+		}
+		if WorkEnabled {
+			f.delivery.record(WorkSketchAvailable, ViewSpec{Kind: ViewRaw}, f.width)
+			if d.normCounts != nil {
+				f.delivery.record(WorkSketchAvailable, ViewSpec{Kind: ViewDecoded}, d.normCounts.cnt)
+			}
+		}
+		return d
 	}
-	return f.lane.DeferredSketch()
+	d := f.lane.DeferredSketch()
+	if len(d.keys) > 0 && f.delivery != nil {
+		d.lease, d.generation = f.lease, &f.delivery.lease
+	}
+	return d
 }
 
 // DeferredSketch is the corresponding standalone observer adapter.
@@ -140,58 +156,59 @@ func (sc *Scratch) DeferredSketch() DeferredSketch12 {
 	return DeferredSketch12{}
 }
 
-// KeptSketch12 owns at most 126 rolling words or 504 compact positions.
-// Larger fields must be reduced during delivery. Empty means no work.
+// KeptSketch12 is a self-contained reduction. Neither source bytes nor
+// intermediate gram keys survive delivery. Write is constant time and can
+// be repeated after the original scanner has been reset or closed.
 type KeptSketch12 struct {
-	keys   [126]uint32
-	count  uint8
-	packed uint16
+	bins  [12]float32
+	ready bool
 }
 
+// Preserve the existing eligibility boundary for ranking candidates.
+// A caller can always reduce a wider field in the current delivery.
+const maxKeptSketchKeys = 126
+
 func (d DeferredSketch12) Keep(dst *KeptSketch12) bool {
-	if d.lazy || len(d.keys) == 0 || dst == nil || len(d.keys) > len(dst.keys) {
+	if dst == nil || d.rawCounts != nil || len(d.keys) == 0 || len(d.keys) > maxKeptSketchKeys || !d.valid() {
 		return false
 	}
-	dst.packed = d.packed
-	dst.count = uint8(copy(dst.keys[:], d.keys))
+	dst.bins = sketchKeyBins(d.keys, d.packed)
+	dst.ready = true
 	return true
 }
 
-// KeepView detaches the selected view (raw or decoded) into dst. For lazy
-// sketches up to 504 bytes, it copies raw bytes without hashing so evicted
-// ranking candidates pay zero sketch reduction cost.
+func (d DeferredSketch12) accumulator(decoded bool) *sketchAccum {
+	if decoded {
+		return d.normCounts
+	}
+	return d.rawCounts
+}
+
+// KeepView retains the signed bucket totals before normalization.
 func (d DeferredSketch12) KeepView(dst *KeptSketch12, decoded bool) bool {
 	if dst == nil {
 		return false
 	}
-	if !d.lazy {
+	if d.rawCounts == nil {
 		return d.decoded == decoded && d.Keep(dst)
 	}
-	src := d.raw
-	if decoded {
-		src = d.norm
-	}
-	if len(src) == 0 || len(src) > len(dst.keys)*4 {
+	if !d.valid() {
 		return false
 	}
-	dst.packed = 0x8000 | uint16(len(src))
-	dst.count = 1
-	copy(unsafe.Slice((*byte)(unsafe.Pointer(&dst.keys[0])), len(dst.keys)*4), src)
+	acc := d.accumulator(decoded)
+	if acc == nil || acc.cnt < 1 || acc.cnt > maxKeptSketchKeys*4 {
+		return false
+	}
+	dst.bins = acc.bins()
+	dst.ready = true
 	return true
 }
 
-// Write leaves dst unchanged if there are no retained keys.
 func (s *KeptSketch12) Write(dst *[12]float32) bool {
-	if s == nil || s.count == 0 || dst == nil {
+	if s == nil || !s.ready || dst == nil {
 		return false
 	}
-	if s.packed&0x8000 != 0 {
-		n := int(s.packed & 0x7fff)
-		src := unsafe.Slice((*byte)(unsafe.Pointer(&s.keys[0])), n)
-		writeSketch12Fast(dst, src)
-		return true
-	}
-	reduceSketch12(dst, s.keys[:s.count], s.packed)
+	normalizeSketch(dst, s.bins)
 	return true
 }
 
@@ -199,22 +216,18 @@ func (d DeferredSketch12) Write(dst *[12]float32, decoded bool) bool {
 	if dst == nil || !d.Matches(decoded) {
 		return false
 	}
-	if d.lazy {
-		src := d.raw
-		if decoded {
-			src = d.norm
-		}
-		writeSketch12Fast(dst, src)
+	if a := d.accumulator(decoded); a != nil {
+		a.finish(dst)
 		return true
 	}
-	reduceSketch12(dst, d.keys, d.packed)
+	normalizeSketch(dst, sketchKeyBins(d.keys, d.packed))
 	return true
 }
 
 // The native window commits folded trigrams and four-grams. Derive
 // intermediate gram IDs by joining adjacent packed keys. No input is
 // needed, even when a decoded key stream replaced the raw one.
-func reduceSketch12(dst *[12]float32, keys []uint32, packed uint16) {
+func sketchKeyBins(keys []uint32, packed uint16) [12]float32 {
 	var a sketchAccum
 	a.cnt = 3
 	prev := keys[0]
@@ -237,7 +250,7 @@ func reduceSketch12(dst *[12]float32, keys []uint32, packed uint16) {
 			left -= cnt
 		}
 	}
-	a.finish(dst)
+	return a.bins()
 }
 func (a *sketchAccum) reduceGram(next uint32) {
 	h, h4 := sketchHash3(a.g3), sketchHash4(uint64(next))

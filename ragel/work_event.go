@@ -27,6 +27,9 @@ const (
 	WorkRegionSymbols
 	WorkRegionReuse
 	WorkRegionMissing
+	// Availability of a numeric summary does not imply a byte visit.
+	WorkSketchAvailable
+	WorkWindowPublished
 )
 
 // WorkEvent contains identities and lengths only. Lo and Hi are offsets

@@ -1266,15 +1266,4 @@ void ragel_ensure_morpheme_fast(
     uint32_t hex_uni_esc
 );
 
-void ragel_ensure_spectrum_fast(
-    const uint8_t *raw, int32_t raw_n,
-    uint8_t want_win,
-    ragel_c_scan_state *st,
-    uint8_t *win24_freq256,
-    uint8_t want_raw_sketch,
-    ragel_c_sketch *out_raw_sk,
-    const uint8_t *norm, int32_t norm_n, ragel_c_sketch *out_norm_sk,
-    const uint8_t *b64, int32_t b64_n, ragel_c_sketch *out_b64_sk
-);
-
 #endif

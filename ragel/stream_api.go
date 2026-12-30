@@ -1602,10 +1602,10 @@ type StreamOptions struct {
 	// LazyMorpheme defers EnableMorpheme collection during ScanStream / ScanStreamBatch
 	// until Program.EnsureMorpheme(sc, raw) is explicitly requested on that lane.
 	LazyMorpheme bool
-	// LazySpectrum defers 24-byte sliding window entropy during scanning until
-	// RegionOutput.EnsureSpectrum() / Program.EnsureSpectrum() is called, while
-	// keeping NEON morphology and deferred sketch keys intact on the main pass.
-	// Disabled automatically when ContentMinBytes > 0.
+	// LazySpectrum defers publication of window entropy and reduction of
+	// gram counts. Gathering both is part of the original stream. Use
+	// RegionFacts.DeferredSketch inside a delivery, or Program.EnsureSpectrum
+	// for standalone statistics. Content subscribers request eager outputs.
 	LazySpectrum bool
 	// MinC99Bytes optionally raises the minimum input / arena byte floor required
 	// before crossing CGO into the C99 kernel (0 uses package default).

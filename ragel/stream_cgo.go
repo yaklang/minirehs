@@ -1694,9 +1694,7 @@ func (seed *nativeRegionStart) launch(sc *Scratch, lv *scanLoopVars) c99AutoMask
 	st.ctx = C.uint16_t(tr.ctx)
 	st.min_win_entropy = C.double(sc.Stats.MinWinEntropy)
 	st.enable_morpheme = boolToU8(lv.enableMorpheme)
-	if sc.spectrumPending&specWantSketch != 0 {
-		st.enable_sketch12 = 0
-	} else if sc.rawSketchKeys != nil || sc.preferNormSketch {
+	if sc.rawSketchKeys != nil || sc.preferNormSketch {
 		setRawSketchMode(st, sc)
 	}
 	resetInitialSets(st, len(tr.prodStates), seed.masks.dfa, seed.dfaEntered)
@@ -1725,7 +1723,7 @@ func (p *Program) marshalC99RawIn(sc *Scratch, startI int, opts *StreamOptions, 
 	st.collect_morph = boolToU8(lv.collectMorph)
 	st.has_role_lut = boolToU8(opts.RoleLUT != nil)
 	st.need_quote_bracket = boolToU8(lv.needQB)
-	st.enable_sketch12 = boolToU8(opts.EnableSketch12 && sc.spectrumPending&specWantSketch == 0)
+	st.enable_sketch12 = boolToU8(opts.EnableSketch12)
 	st.enable_b64 = boolToU8(opts.EnableBase64Peek)
 	st.enable_inline_decode = boolToU8(opts.EnableInlineDecode)
 	st.enable_morpheme = boolToU8(lv.enableMorpheme)
@@ -1736,7 +1734,7 @@ func (p *Program) marshalC99RawIn(sc *Scratch, startI int, opts *StreamOptions, 
 	st.min_win_entropy = C.double(sc.Stats.MinWinEntropy)
 	st.max_win_entropy = C.double(sc.Stats.MaxWinEntropy)
 
-	if opts.EnableSketch12 && sc.spectrumPending&specWantSketch == 0 {
+	if opts.EnableSketch12 {
 		setRawSketchMode(st, sc)
 	}
 	if fresh {
@@ -1790,7 +1788,7 @@ func (p *Program) marshalC99RawIn(sc *Scratch, startI int, opts *StreamOptions, 
 
 	*cgoMask(&st.raw_byte_mask) = sc.Stats.RawByteMask
 
-	if opts.EnableSketch12 && sc.spectrumPending&specWantSketch == 0 {
+	if opts.EnableSketch12 {
 		st.sketch.cnt = C.int32_t(sc.rawSketch.cnt)
 		st.sketch.b0 = C.uint8_t(sc.rawSketch.b0)
 		st.sketch.b1 = C.uint8_t(sc.rawSketch.b1)
@@ -1883,7 +1881,7 @@ func (p *Program) unmarshalC99RawOut(data []byte, sc *Scratch, startI int, opts 
 	sc.Stats.MaxWinEntropy = float64(st.max_win_entropy)
 	sc.Stats.RawByteMask = *cgoMask(&st.raw_byte_mask)
 
-	if opts.EnableSketch12 && sc.spectrumPending&specWantSketch == 0 {
+	if opts.EnableSketch12 {
 		if sc.rawSketchKeys != nil && sc.rawSketch.cnt < int(st.sketch.cnt) {
 			// A callback may split a gram anywhere. Copy only newly
 			// committed keys. The prefix belongs to the same Go lane.
@@ -1999,14 +1997,16 @@ func (p *Program) finishArenaCleanC99(data []byte, opts *StreamOptions, sc *Scra
 		sc.Stats.MinWinEntropy = float64(st.min_win_entropy)
 		sc.Stats.MaxWinEntropy = float64(st.max_win_entropy)
 	}
-	eagerSketch := opts.EnableSketch12 && sc.spectrumPending&specWantSketch == 0
-	if eagerSketch {
+	sc.parkWindow()
+	if opts.EnableSketch12 {
 		sc.rawSketch.cnt = int(st.sketch.cnt)
 		sc.rawSketch.b0 = byte(st.sketch.b0)
 		sc.rawSketch.b1 = byte(st.sketch.b1)
 		sc.rawSketch.g3 = uint64(st.sketch.g3)
 		sc.rawSketch.acc = *cgoSketch(&st.sketch.acc)
-		sc.rawSketch.finish(&sc.Stats.RawSketch12)
+		if sc.spectrumPending&specWantSketch == 0 {
+			sc.rawSketch.finish(&sc.Stats.RawSketch12)
+		}
 	}
 	ta := trimAccum{
 		firstNonWS:      int(st.first_non_ws),
@@ -2069,8 +2069,8 @@ func (p *Program) finishArenaCleanC99(data []byte, opts *StreamOptions, sc *Scra
 		sc.decTrackPristine = false
 		cgo.dec_fused, cgo.can_fuse_dec = 0, 0
 		// Native EOF already drained the decoder, including any eager sketch.
-		p.finishC99Decoder(sc, eagerSketch, &lv.decSketchCur, &lv.decSketchReady)
-		if eagerSketch {
+		p.finishC99Decoder(sc, opts.EnableSketch12, &lv.decSketchCur, &lv.decSketchReady)
+		if opts.EnableSketch12 && sc.spectrumPending&specWantSketch == 0 {
 			sc.decSketch.finish(&sc.Stats.NormSketch12)
 			sc.statsDirtyNormSketch = true
 		}
@@ -2966,82 +2966,4 @@ func (p *Program) ensureMorphemeC99(sc *Scratch, raw []byte) {
 		C.uint32_t(sc.Stats.HexUniEsc),
 	)
 	sc.morphemeDirty = true
-}
-
-func (p *Program) ensureSpectrumC99(sc *Scratch, raw []byte, pending uint8) {
-	n := len(raw)
-	var rawPtr *C.uint8_t
-	if n > 0 {
-		rawPtr = (*C.uint8_t)(unsafe.Pointer(&raw[0]))
-	}
-	wantWin := pending&specWantWin != 0 && n >= 48
-	var winSt *C.ragel_c_scan_state
-	var winFreq *C.uint8_t
-	if wantWin {
-		winSt = &sc.cgo.raw.st
-		winFreq = (*C.uint8_t)(unsafe.Pointer(&sc.win24Freq[0]))
-	}
-	wantSk := pending&specWantSketch != 0
-	wantB64Sk := pending&(specWantSketch|specWantB64Sketch) != 0
-	var rawSk, normSk, b64Sk C.ragel_c_sketch
-	var rawSkPtr, normSkPtr, b64SkPtr *C.ragel_c_sketch
-	var normPtr, b64Ptr *C.uint8_t
-	var normLen, b64Len C.int32_t
-	if wantSk {
-		if n > 0 {
-			rawSkPtr = &rawSk
-		}
-		if sc.Stats.HasDecoded && sc.Stats.NormLen > 0 && sc.Stats.NormLen <= len(sc.normBuf) {
-			normPtr = (*C.uint8_t)(unsafe.Pointer(&sc.normBuf[0]))
-			normLen = C.int32_t(sc.Stats.NormLen)
-			normSkPtr = &normSk
-		}
-	}
-	if wantB64Sk && sc.Stats.B64Len > 0 && sc.Stats.B64Len <= len(sc.b64Buf) {
-		b64Ptr = (*C.uint8_t)(unsafe.Pointer(&sc.b64Buf[0]))
-		b64Len = C.int32_t(sc.Stats.B64Len)
-		b64SkPtr = &b64Sk
-	}
-	if !wantWin && rawSkPtr == nil && normSkPtr == nil && b64SkPtr == nil {
-		return
-	}
-	C.ragel_ensure_spectrum_fast(
-		rawPtr, C.int32_t(n),
-		boolToU8(wantWin), winSt, winFreq,
-		boolToU8(rawSkPtr != nil), rawSkPtr,
-		normPtr, normLen, normSkPtr,
-		b64Ptr, b64Len, b64SkPtr,
-	)
-	if wantWin {
-		sc.Stats.HasWinEntropy = winSt.has_win_entropy != 0
-		sc.Stats.MinWinEntropy = float64(winSt.min_win_entropy)
-		sc.Stats.MaxWinEntropy = float64(winSt.max_win_entropy)
-	}
-	if rawSkPtr != nil {
-		sc.rawSketch.cnt = int(rawSk.cnt)
-		sc.rawSketch.b0 = byte(rawSk.b0)
-		sc.rawSketch.b1 = byte(rawSk.b1)
-		sc.rawSketch.g3 = uint64(rawSk.g3)
-		sc.rawSketch.acc = *cgoSketch(&rawSk.acc)
-		sc.rawSketch.finish(&sc.Stats.RawSketch12)
-		sc.statsDirtySketch = true
-	}
-	if normSkPtr != nil {
-		sc.decSketch.cnt = int(normSk.cnt)
-		sc.decSketch.b0 = byte(normSk.b0)
-		sc.decSketch.b1 = byte(normSk.b1)
-		sc.decSketch.g3 = uint64(normSk.g3)
-		sc.decSketch.acc = *cgoSketch(&normSk.acc)
-		sc.decSketch.finish(&sc.Stats.NormSketch12)
-		sc.statsDirtyNormSketch = true
-	}
-	if b64SkPtr != nil {
-		sc.b64Sketch.cnt = int(b64Sk.cnt)
-		sc.b64Sketch.b0 = byte(b64Sk.b0)
-		sc.b64Sketch.b1 = byte(b64Sk.b1)
-		sc.b64Sketch.g3 = uint64(b64Sk.g3)
-		sc.b64Sketch.acc = *cgoSketch(&b64Sk.acc)
-		sc.b64Sketch.finish(&sc.Stats.B64Sketch12)
-		sc.statsDirtyB64Sketch = true
-	}
 }

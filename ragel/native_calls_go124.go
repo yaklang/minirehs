@@ -10,8 +10,6 @@ package ragel
 #cgo nocallback ragel_form_drain
 #cgo noescape response_advance
 #cgo nocallback response_advance
-#cgo noescape ragel_sketch_block
-#cgo nocallback ragel_sketch_block
 #cgo noescape ragel_scan_raw_fast
 #cgo nocallback ragel_scan_raw_fast
 #cgo noescape ragel_scan_arena4_cgo
@@ -32,7 +30,5 @@ package ragel
 #cgo nocallback ragel_raw_prefix
 #cgo noescape ragel_ensure_morpheme_fast
 #cgo nocallback ragel_ensure_morpheme_fast
-#cgo noescape ragel_ensure_spectrum_fast
-#cgo nocallback ragel_ensure_spectrum_fast
 */
 import "C"

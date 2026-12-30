@@ -56,8 +56,6 @@ func (p *Program) rawPrefix(data []byte, sc *Scratch, lv *scanLoopVars) int { re
 
 func (p *Program) ensureMorphemeC99(_ *Scratch, _ []byte) {}
 
-func (p *Program) ensureSpectrumC99(_ *Scratch, _ []byte, _ uint8) {}
-
 type nativeRegionStart struct{}
 
 func (p *Program) compileNativeStart(_ *StreamOptions, _ *regionKernel) *nativeRegionStart {

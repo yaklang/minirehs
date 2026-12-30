@@ -99,6 +99,7 @@ type Scratch struct {
 	statsDirtyB64Sketch  bool
 	morphemeDirty        bool
 	spectrumPending      uint8
+	windowMin, windowMax float64
 	spectrumRoleLUT      *[256]uint8
 	regionLaneIndex      uint8 // Physical index within the owning RegionScanner.
 	witnessReady         bool

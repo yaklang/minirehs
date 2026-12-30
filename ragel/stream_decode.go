@@ -228,13 +228,13 @@ func (sa *sketchAccum) pushSlice(src []byte) {
 	}
 }
 
-func (sa *sketchAccum) finish(dst *[12]float32) {
+func (sa *sketchAccum) bins() (acc [12]float32) {
 	if sa.cnt == 0 {
-		*dst = [12]float32{}
+
 		return
 	}
 	if sa.cnt < 3 {
-		*dst = [12]float32{}
+
 		h := uint64(0x9e3779b97f4a7c15)
 		h = (h ^ uint64(sa.b0)) * 0xbf58476d1ce4e5b9
 		if sa.cnt == 2 {
@@ -242,16 +242,24 @@ func (sa *sketchAccum) finish(dst *[12]float32) {
 		}
 		b := int(h % 12)
 		if (h>>4)&1 == 0 {
-			dst[b] = 1.0
+			acc[b] = 1.0
 		} else {
-			dst[b] = -1.0
+			acc[b] = -1.0
 		}
 		return
 	}
-	acc := sa.acc
+	acc = sa.acc
 	h := sketchHash3(sa.g3)
 	bucket := int(h % 12)
 	acc[bucket] += signedGram(1.0, h>>5)
+	return
+}
+
+func (sa *sketchAccum) finish(dst *[12]float32) {
+	normalizeSketch(dst, sa.bins())
+}
+
+func normalizeSketch(dst *[12]float32, acc [12]float32) {
 	var sq float64
 	for i := 0; i < 12; i++ {
 		x := acc[i]

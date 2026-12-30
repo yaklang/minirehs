@@ -286,7 +286,9 @@ func BenchmarkSketchPushSlice(b *testing.B) {
 		})
 		b.Run(fmt.Sprintf("deferredWrite/%d", n), func(b *testing.B) {
 			b.SetBytes(int64(n))
-			d := DeferredSketch12{raw: raw, lazy: true}
+			var counts sketchAccum
+			counts.pushSlice(raw)
+			d := DeferredSketch12{rawCounts: &counts}
 			var dst [12]float32
 			for i := 0; i < b.N; i++ {
 				d.Write(&dst, false)
@@ -343,7 +345,7 @@ func TestSketchPushSliceParity(t *testing.T) {
 
 			if n > 0 {
 				var gotDef [12]float32
-				d := DeferredSketch12{raw: src, norm: src, lazy: true}
+				d := DeferredSketch12{rawCounts: &a, normCounts: &a}
 				if !d.Write(&gotDef, false) {
 					t.Fatalf("DeferredSketch12.Write(raw) failed for n=%d", n)
 				}

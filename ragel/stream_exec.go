@@ -3328,15 +3328,18 @@ func (p *Program) prepareLane(data []byte, initCtx ContextFlag, opts *StreamOpti
 		if m := p.deferredSketchMask & sc.rawTrack.subEnteredMask; m != 0 && sc.regionLane {
 			sc.rawSketchKeys = sc.deferredKeys(m, n, opts.EnableInlineDecode)
 		}
-		if lazySpec && sc.rawSketchKeys == nil && tr.fieldLex.profile == 0 {
-			sc.spectrumPending |= specWantSketch | specWantB64Sketch
-		} else {
-			if lazySpec {
-				sc.spectrumPending |= specWantB64Sketch
+		// Lazy publication defers the final, fixed-size reduction. The
+		// cursor always owns the rolling gram state, including any decoder
+		// handoff. A caller may release all spellings before materializing.
+		if lazySpec {
+			sc.spectrumPending |= specWantB64Sketch
+			if sc.rawSketchKeys == nil && tr.fieldLex.profile == 0 {
+				sc.spectrumPending |= specWantSketch
+				sc.preferNormSketch = false
 			}
-			sc.rawSketch.reset()
-			sc.statsDirtySketch = true
 		}
+		sc.rawSketch.reset()
+		sc.statsDirtySketch = sc.spectrumPending&specWantSketch == 0
 	}
 
 	if collectMorph && opts.EnableSketch12 && sc.spectrumPending&specWantSketch == 0 && n >= 16 && n <= int(tr.lexer.limit) {
@@ -3361,13 +3364,12 @@ func (p *Program) prepareLane(data []byte, initCtx ContextFlag, opts *StreamOpti
 	}
 	nextWinEnd := -1
 	if opts.EnableWindowEntropy && n >= 48 {
-		if lazyWin {
+		if lazyWin && !certifying {
 			sc.spectrumPending |= specWantWin
-		} else {
-			nextWinEnd = 23
-			sc.Stats.MinWinEntropy = 8.0
-			sc.Stats.MaxWinEntropy = 0.0
 		}
+		nextWinEnd = 23
+		sc.Stats.MinWinEntropy = 8
+		sc.Stats.MaxWinEntropy = 0
 	}
 
 	lv.n, lv.half, lv.decLimit, lv.winStep, lv.nextWinEnd = n, n/2, decLimit, winStep, nextWinEnd
@@ -3447,7 +3449,7 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 func (p *Program) advanceRaw(data []byte, startI, n int, initCtx ContextFlag, opts *StreamOptions, sc *Scratch, lv *scanLoopVars, resumeBatch bool) {
 	freq := &sc.rawFreq
 	roleLUT := opts.RoleLUT
-	eagerSketch := opts.EnableSketch12 && sc.spectrumPending&specWantSketch == 0
+	collectSketch := opts.EnableSketch12
 
 	if startI < n {
 		decLimit := lv.decLimit
@@ -3551,7 +3553,7 @@ func (p *Program) advanceRaw(data []byte, startI, n int, initCtx ContextFlag, op
 				sc.rawTrack.activeDFAMask|sc.rawTrack.activeSubMask == 0 &&
 				len(sc.rawTrack.runners) == 0 && !sc.rawTrack.hasPendingTrim && lv.utf8State == 0 {
 				advanced := p.plainPrefix(data, i, sketchBytes[buffered:], sc, lv, roleLUT, opts.EnableSyntaxWindow, opts.EnableInlineDecode)
-				if eagerSketch {
+				if collectSketch {
 					buffered += advanced - i
 				}
 				i = advanced
@@ -3786,7 +3788,7 @@ func (p *Program) advanceRaw(data []byte, startI, n int, initCtx ContextFlag, op
 			}
 
 			// 3. Online 12-d raw N-gram sketch
-			if eagerSketch {
+			if collectSketch {
 				if batchSketch {
 					sketchBytes[buffered] = b
 					buffered++
@@ -3907,7 +3909,7 @@ func (p *Program) advanceRaw(data []byte, startI, n int, initCtx ContextFlag, op
 			if opts.EnableInlineDecode && i < decLimit {
 				var normOut int
 				if useC99 {
-					normOut = p.stepC99DecoderByte(sc, data, i, eagerSketch, &lv.decSketchCur)
+					normOut = p.stepC99DecoderByte(sc, data, i, collectSketch, &lv.decSketchCur)
 				} else {
 					if !sc.sd.forked {
 						if escapeCandLUT[b] {
@@ -3922,7 +3924,7 @@ func (p *Program) advanceRaw(data []byte, startI, n int, initCtx ContextFlag, op
 					}
 					normOut = sc.sd.normOut
 					if normOut-lv.decSketchCur >= 128 {
-						if eagerSketch {
+						if collectSketch {
 							if !lv.decSketchReady {
 								sc.decSketch.reset()
 								lv.decSketchReady = true
@@ -3955,7 +3957,7 @@ func (p *Program) advanceRaw(data []byte, startI, n int, initCtx ContextFlag, op
 // sealRaw is called once per committed lane, after its last transition.
 func (p *Program) sealRaw(data []byte, initCtx ContextFlag, opts *StreamOptions, sc *Scratch, lv *scanLoopVars) {
 	n := lv.n
-	eagerSketch := opts.EnableSketch12 && sc.spectrumPending&specWantSketch == 0
+	collectSketch := opts.EnableSketch12
 	if sc.references != nil {
 		sc.references.raw.finish()
 	}
@@ -4032,7 +4034,8 @@ func (p *Program) sealRaw(data []byte, initCtx ContextFlag, opts *StreamOptions,
 		sc.Stats.LexUnclosedQuote = (sc.Stats.QuotesSingle&1) == 1 || (sc.Stats.QuotesDouble&1) == 1 || (sc.Stats.QuotesTick&1) == 1
 		sc.Stats.LexBracketImb = sc.Stats.RawBracketImb
 	}
-	if eagerSketch && sc.rawSketchKeys == nil && !sc.preferNormSketch {
+	sc.parkWindow()
+	if collectSketch && sc.rawSketchKeys == nil && !sc.preferNormSketch && sc.spectrumPending&specWantSketch == 0 {
 		if z := sc.activeZero(); z != nil {
 			z.rawSketch = true
 		} else {
@@ -4061,7 +4064,7 @@ func (p *Program) sealRaw(data []byte, initCtx ContextFlag, opts *StreamOptions,
 	// Drain remaining inline decoder stages & execute TrackDecoded through NormLen
 	if opts.EnableInlineDecode {
 		if lv.useC99 {
-			p.finishC99Decoder(sc, eagerSketch, &lv.decSketchCur, &lv.decSketchReady)
+			p.finishC99Decoder(sc, collectSketch, &lv.decSketchCur, &lv.decSketchReady)
 		} else {
 			sc.sd.finish(sc.normBuf, sc.normRawFrom, sc.normRawTo, &sc.Stats)
 		}
@@ -4079,23 +4082,25 @@ func (p *Program) sealRaw(data []byte, initCtx ContextFlag, opts *StreamOptions,
 	if opts.EnableInlineDecode {
 		// A late edit can produce empty output. Commit the complete raw
 		// fallback only after the decoder has drained its pending bytes.
-		if sc.preferNormSketch && eagerSketch && (!sc.Stats.HasDecoded || sc.Stats.NormLen == 0) {
+		if sc.preferNormSketch && collectSketch && (!sc.Stats.HasDecoded || sc.Stats.NormLen == 0) {
 			sc.rawSketch.finish(&sc.Stats.RawSketch12)
 		}
 		if sc.Stats.HasDecoded {
 			sc.statsDirtyNorm = true
-			if eagerSketch && (lv.decSketchCur != 0 || !sc.saveNormalizedKeys(sc.Stats.NormLen)) {
+			if collectSketch && (lv.decSketchCur != 0 || !sc.saveNormalizedKeys(sc.Stats.NormLen)) {
 				if !lv.decSketchReady {
 					sc.decSketch.reset()
 					lv.decSketchReady = true
 				}
 				sc.decSketch.pushSlice(sc.normBuf[lv.decSketchCur:sc.Stats.NormLen])
-				if z := sc.activeZero(); z != nil {
-					z.normSketch = true
-				} else {
-					sc.decSketch.finish(&sc.Stats.NormSketch12)
+				if sc.spectrumPending&specWantSketch == 0 {
+					if z := sc.activeZero(); z != nil {
+						z.normSketch = true
+					} else {
+						sc.decSketch.finish(&sc.Stats.NormSketch12)
+					}
+					sc.statsDirtyNormSketch = true
 				}
-				sc.statsDirtyNormSketch = true
 			}
 			if !lv.decTrackReady {
 				sc.decTrackClean = false
@@ -4125,11 +4130,13 @@ func (p *Program) prepareB64Stage(data []byte, opts *StreamOptions, sc *Scratch,
 				sc.b64Track.ctx = 0
 			}
 			b64Slice := sc.b64Buf[:sc.Stats.B64Len]
-			if opts.EnableSketch12 && sc.spectrumPending&(specWantSketch|specWantB64Sketch) == 0 {
+			if opts.EnableSketch12 {
 				sc.b64Sketch.reset()
 				sc.b64Sketch.pushSlice(b64Slice)
-				sc.b64Sketch.finish(&sc.Stats.B64Sketch12)
-				sc.statsDirtyB64Sketch = true
+				if sc.spectrumPending&specWantB64Sketch == 0 {
+					sc.b64Sketch.finish(&sc.Stats.B64Sketch12)
+					sc.statsDirtyB64Sketch = true
+				}
 			}
 		}
 	}
@@ -4894,75 +4901,45 @@ func (p *Program) ensureSubEOF(sc *Scratch, tr *trackRuntime, trackKind TrackKin
 	tr.subs[id].OnEOF(&sc.actx)
 }
 
-// EnsureSpectrum materializes any spectrum statistics deferred via StreamOptions.LazySpectrum
-// (24B window entropy and 12-d N-gram sketches).
-// Role counts and TokenSwitches are available immediately after scanning.
-func (p *Program) EnsureSpectrum(sc *Scratch, raw []byte) {
-	if p == nil || sc == nil || sc.spectrumPending == 0 {
-		return
+// EnsureSpectrum publishes the statistics collected during scanning.
+// The second parameter is retained for compatibility. No input is borrowed.
+func (p *Program) EnsureSpectrum(sc *Scratch, _ []byte) {
+	if p != nil && sc != nil && sc.spectrumPending != 0 {
+		sc.publishSpectrum(sc.spectrumPending)
 	}
-	p.ensureSpectrumMask(sc, raw, sc.spectrumPending)
 }
 
-func (p *Program) ensureSpectrumMask(sc *Scratch, raw []byte, mask uint8) {
-	pending := sc.spectrumPending & mask
-	if pending == 0 {
+// Delay visibility to the caller, not extraction of window features. Keep
+// only the extrema of the bounded lookbehind, never the source bytes.
+func (sc *Scratch) parkWindow() {
+	if sc.spectrumPending&specWantWin == 0 {
 		return
 	}
-	sc.spectrumPending &^= pending
-	if len(raw) > sc.Stats.BytesTotal {
-		raw = raw[:sc.Stats.BytesTotal]
-	}
-	if sc.Stats.B64Len == 0 {
-		pending &^= specWantB64Sketch
-		if pending == 0 {
-			return
-		}
-	}
-	if p.hasC99Fast() && len(raw) <= 0x7fffffff && len(raw) >= 2048 &&
-		(pending&specWantSketch != 0 || (pending&specWantB64Sketch != 0 && sc.Stats.B64Len >= 512)) {
-		p.ensureSpectrumC99(sc, raw, pending)
-		return
-	}
-	p.ensureSpectrumGo(sc, raw, pending)
-}
-
-func (p *Program) ensureSpectrumGo(sc *Scratch, raw []byte, pending uint8) {
-	n := len(raw)
 	st := &sc.Stats
-	if pending&specWantWin != 0 && n >= 48 {
-		st.MinWinEntropy = 8.0
-		st.MaxWinEntropy = 0.0
-		winStep := 12
-		if n > 512 {
-			winStep = n / 32
-		}
-		for wi := 23; wi < n; wi += winStep {
-			h := computeWin24EntropyBuf(raw[wi-23:wi+1], &sc.win24Freq)
-			st.observeWindowEntropy(h)
-		}
+	sc.windowMin, sc.windowMax = st.MinWinEntropy, st.MaxWinEntropy
+	st.HasWinEntropy = false
+	st.MinWinEntropy, st.MaxWinEntropy = 0, 0
+}
+
+func (sc *Scratch) publishSpectrum(mask uint8) {
+	pending := sc.spectrumPending & mask
+	sc.spectrumPending &^= pending
+	st := &sc.Stats
+	if pending&specWantWin != 0 {
+		st.HasWinEntropy = true
+		st.MinWinEntropy, st.MaxWinEntropy = sc.windowMin, sc.windowMax
 	}
-	if pending&specWantSketch != 0 {
-		if n > 0 {
-			sc.rawSketch.reset()
-			sc.rawSketch.pushSlice(raw)
-			sc.rawSketch.finish(&st.RawSketch12)
-			sc.statsDirtySketch = true
-		}
-		if st.HasDecoded && st.NormLen > 0 && st.NormLen <= len(sc.normBuf) {
-			sc.decSketch.reset()
-			sc.decSketch.pushSlice(sc.normBuf[:st.NormLen])
+	if pending&specWantSketch != 0 && st.BytesTotal > 0 {
+		sc.rawSketch.finish(&st.RawSketch12)
+		sc.statsDirtySketch = true
+		if st.HasDecoded && st.NormLen > 0 {
 			sc.decSketch.finish(&st.NormSketch12)
 			sc.statsDirtyNormSketch = true
 		}
 	}
-	if pending&(specWantSketch|specWantB64Sketch) != 0 {
-		if st.B64Len > 0 && st.B64Len <= len(sc.b64Buf) {
-			sc.b64Sketch.reset()
-			sc.b64Sketch.pushSlice(sc.b64Buf[:st.B64Len])
-			sc.b64Sketch.finish(&st.B64Sketch12)
-			sc.statsDirtyB64Sketch = true
-		}
+	if pending&specWantB64Sketch != 0 && st.B64Len > 0 {
+		sc.b64Sketch.finish(&st.B64Sketch12)
+		sc.statsDirtyB64Sketch = true
 	}
 }
 

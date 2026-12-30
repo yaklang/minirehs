@@ -404,13 +404,19 @@ func (o RegionOutput) Ensure(req EnsureRequest) {
 		return
 	}
 	d := o.delivery
-	if d == nil || d.activeLane != o.lane || d.program == nil || d.activeData == nil {
+	if d == nil || d.lease != o.lease || d.activeLane != o.lane || d.program == nil {
 		return
 	}
 	if req.Spectrum {
 		if mask := o.lane.spectrumPending &^ specWantSketch; mask != 0 {
-			d.program.ensureSpectrumMask(o.lane, d.activeData, mask)
+			o.lane.publishSpectrum(mask)
+			if WorkEnabled && mask&specWantWin != 0 {
+				d.record(WorkWindowPublished, ViewSpec{Kind: ViewRaw}, o.width)
+			}
 		}
+	}
+	if d.activeData == nil {
+		return
 	}
 	if req.Morpheme && o.width > 0 && !o.lane.morphemeDirty {
 		d.program.EnsureMorpheme(o.lane, d.activeData)

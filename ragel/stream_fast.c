@@ -6684,65 +6684,6 @@ void ragel_ensure_morpheme_fast(
     );
 }
 
-void ragel_ensure_spectrum_fast(
-    const uint8_t *raw, int32_t raw_n,
-    uint8_t want_win,
-    ragel_c_scan_state *st,
-    uint8_t *win24_freq256,
-    uint8_t want_raw_sketch,
-    ragel_c_sketch *out_raw_sk,
-    const uint8_t *norm, int32_t norm_n, ragel_c_sketch *out_norm_sk,
-    const uint8_t *b64, int32_t b64_n, ragel_c_sketch *out_b64_sk
-) {
-    if (want_win && raw != NULL && raw_n >= 48 && st != NULL && win24_freq256 != NULL) {
-        st->has_win_entropy = 0;
-        st->min_win_entropy = 8.0;
-        st->max_win_entropy = 0.0;
-        int32_t win_step = raw_n > 512 ? (raw_n / 32) : 12;
-        int32_t wi = 23;
-        while (wi >= 0 && wi < raw_n) {
-#ifdef RAGEL_BLOCK_STATS
-            if (win_step < raw_n - wi) {
-                if (win_step == 12 && raw_n - wi > 24) {
-#ifdef RAGEL_RAW_NEON
-                    if (raw_n <= 512 && raw_n - wi > 48) {
-                        int32_t windows = 1 + (raw_n - 1 - wi) / 12;
-                        ragel_win24_run(raw + (wi - 23), st, (unsigned)windows, NULL);
-                        wi += 12 * windows;
-                        break;
-                    }
-#endif
-                    int four = raw_n - wi > 36;
-                    int32_t advance = four ? 48 : 36;
-                    ragel_win24_overlap(raw + (wi - 23), st, four, NULL);
-                    wi = wi <= INT32_MAX - advance ? wi + advance : -1;
-                    continue;
-                }
-                int32_t next = wi + win_step;
-                ragel_win24_pair(raw + (wi - 23), raw + (next - 23), win24_freq256, st, NULL);
-                wi = win_step <= INT32_MAX - next ? next + win_step : -1;
-                continue;
-            }
-#endif
-            double h = ragel_win24_entropy(raw + (wi - 23), win24_freq256);
-            ragel_win24_commit(st, NULL, h);
-            wi = win_step <= INT32_MAX - wi ? wi + win_step : -1;
-        }
-    }
-    if (want_raw_sketch && raw != NULL && raw_n > 0 && out_raw_sk != NULL) {
-        memset(out_raw_sk, 0, sizeof(*out_raw_sk));
-        ragel_sketch_block(out_raw_sk, raw, (unsigned)raw_n);
-    }
-    if (norm != NULL && norm_n > 0 && out_norm_sk != NULL) {
-        memset(out_norm_sk, 0, sizeof(*out_norm_sk));
-        ragel_sketch_block(out_norm_sk, norm, (unsigned)norm_n);
-    }
-    if (b64 != NULL && b64_n > 0 && out_b64_sk != NULL) {
-        memset(out_b64_sk, 0, sizeof(*out_b64_sk));
-        ragel_sketch_block(out_b64_sk, b64, (unsigned)b64_n);
-    }
-}
-
 int32_t ragel_raw_prefix(const ragel_c_prog *p, const uint8_t *data, int32_t n, ragel_c_scan_state *st) {
     st->first_non_ws = st->last_non_ws = -1;
     st->blanks_seen = st->nl_seen = st->blanks_committed = st->nl_committed = 0;
