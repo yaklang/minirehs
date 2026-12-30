@@ -54,6 +54,8 @@ type scopeProgram struct {
 	lineRows, lineGroups uint64
 	pairs                *PairShapePlan
 	pairRoles            uint64
+	list                 *KVListPlan
+	listRoles            uint64
 }
 type scopeViews struct {
 	labels                      *[2]activationColumn
@@ -76,6 +78,7 @@ type scopeLane struct {
 	record     *recordColumn
 	lines      *lineShapeStream
 	pair       *pairColumn
+	list       *KVListReader
 	due        int
 }
 
@@ -109,6 +112,9 @@ func newScopeViews(p *scopeProgram, ac *acDFA) *scopeViews {
 	}
 	for _, x := range []*scopeLane{&set.raw, &set.norm, &set.escaped, &set.percent} {
 		x.scopes = ac.scopes
+		if p.list != nil && x != &set.percent {
+			x.list = new(KVListReader)
+		}
 		if p.record != nil && (x == &set.raw || x == &set.norm) {
 			x.record = &recordColumn{bank: make([]byte, 64*p.record.plan.keyLimit)}
 		}
@@ -139,6 +145,14 @@ func newScopeViews(p *scopeProgram, ac *acDFA) *scopeViews {
 	return set
 }
 func (v *scopeViews) reset(role FieldRole, n int) {
+	if v.raw.list != nil {
+		p := v.raw.plan.list
+		if v.raw.plan.listRoles&(uint64(1)<<role) == 0 {
+			p = nil
+		}
+		v.raw.list.Reset(p)
+		v.norm.list.Reset(p)
+	}
 	if v.pairs != nil {
 		if v.raw.plan.pairRoles&(uint64(1)<<role) != 0 {
 			v.raw.pair, v.norm.pair = &v.pairs[0], &v.pairs[1]
@@ -200,6 +214,9 @@ func (x *scopeLane) start() {
 }
 func (x *scopeLane) fork(prev *scopeLane, v ViewKind) {
 	x.fold.fork(&prev.fold, v)
+	if x.list != nil {
+		x.list.fork(prev.list)
+	}
 	x.width, x.done, x.idle = 0, false, prev.idle
 	x.elements.fork(&prev.elements)
 	if x.lines != nil {
@@ -222,7 +239,7 @@ func (x *scopeLane) fork(prev *scopeLane, v ViewKind) {
 // event, only the first non-blank byte and passive automaton outputs
 // matter. A completed cursor supplies the width even with no such output.
 func (x *scopeLane) needs(b byte, state, i int) bool {
-	return !x.idle || x.due == i || x.plan.wake[b] || x.scopes != nil && x.scopes[state] != nil
+	return !x.idle || x.list != nil && x.list.plan != nil && !x.list.cur.blocked && i < x.list.plan.limit || x.due == i || x.plan.wake[b] || x.scopes != nil && x.scopes[state] != nil
 }
 
 // Continuous subscriptions and punctuation-triggered ones have independent
@@ -234,6 +251,9 @@ func (x *scopeLane) push(b byte, state, i int) {
 		m = x.scopes[state]
 	}
 	x.idle = true
+	if k := x.list; k != nil && k.plan != nil && i < k.plan.limit {
+		k.push(b)
+	}
 	if p := x.plan.binary; p != nil && i < p.spec.Limit {
 		if i == x.due || b == p.prefix {
 			x.due = x.binary.advance(p, b, i)
@@ -281,6 +301,10 @@ func (x *scopeLane) push(b byte, state, i int) {
 }
 func (x *scopeLane) finish(n int) {
 	x.width = n
+	if k := x.list; k != nil && k.plan != nil {
+		k.cur.width = n
+		k.Finish()
+	}
 	if x.lines != nil {
 		x.lines.finish(n)
 	}

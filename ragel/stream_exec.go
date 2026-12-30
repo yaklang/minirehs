@@ -2832,6 +2832,9 @@ func (p *Program) stepTrackSlice(sc *Scratch, tr *trackRuntime, trackKind TrackK
 		variants = &sc.variants.decoded
 		if cur == 0 {
 			variants.start(p.viewTerms.variants, &p.machines[0].ac, false, sc.fieldRole, 0)
+			if sc.scopes != nil {
+				sc.scopes.norm.list.bindVariants(variants)
+			}
 		}
 	}
 	var scope *scopeLane
@@ -3199,6 +3202,9 @@ func (p *Program) prepareLane(data []byte, initCtx ContextFlag, opts *StreamOpti
 		c := &sc.variants.raw
 		c.start(p.viewTerms.variants, &p.machines[0].ac, linked, sc.fieldRole, n)
 		c.continuation = sc.followers
+		if sc.scopes != nil {
+			sc.scopes.raw.list.bindVariants(c)
+		}
 		sc.variants.decoded.sealed = false
 		if linked {
 			sc.percentTerms.tap = &c.tree[0][0]
@@ -3582,6 +3588,7 @@ func (p *Program) advanceRaw(data []byte, startI, n int, initCtx ContextFlag, op
 					if z := sc.followers; z != nil && z.plan != nil {
 						z.escaped = z.copyPrimary(&sc.percentTerms)
 						z.escaped.tap = nil
+						sc.attachEscapedList(z)
 						sc.escaped.policy, sc.escaped.follow = z.plan, &z.escaped
 					}
 					if sc.references != nil {
@@ -3612,6 +3619,9 @@ func (p *Program) advanceRaw(data []byte, startI, n int, initCtx ContextFlag, op
 					}
 					if z := sc.followers; z != nil && z.plan != nil {
 						sc.percentTerms.policy, sc.percentTerms.follow = z.plan, &z.strict
+						if sc.scopes != nil {
+							sc.scopes.raw.list.attachPrimary(&sc.percentTerms, z)
+						}
 					}
 					if sc.references != nil {
 						sc.references.percent.fork(&sc.references.raw)

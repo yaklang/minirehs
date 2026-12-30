@@ -107,7 +107,7 @@ func (b *Builder) ObserveSymbolFold(p *SymbolFold) error {
 // Read returns only a committed scalar for the requested role and track.
 // Invalid, partial, skipped and expired tracks cannot provide proof.
 func (p *SymbolFold) Read(f RegionFacts, view ViewKind) (uint64, bool) {
-	if p == nil || f.lane == nil || view > ViewJSON || p.roles[f.lane.fieldRole]&(1<<view) == 0 {
+	if p == nil || f.current() == nil || view > ViewJSON || p.roles[f.lane.fieldRole]&(1<<view) == 0 {
 		return 0, false
 	}
 	x := f.scope(ViewSpec{Kind: view, Percent: p.spec.Percent})

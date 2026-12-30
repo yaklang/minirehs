@@ -46,8 +46,8 @@ func (s *RegionScanner) SelectShortLayout(p *ShortLayoutPlan) error {
 // Capture reads subscribed positional masks. No source or decoded
 // storage is needed after the last decoder event.
 func (p *ShortLayoutPlan) Capture(f RegionFacts) (ShortLayout, bool) {
-	sc := f.lane
-	if p == nil || f.delivery == nil || sc == nil || f.delivery.activeLane != sc ||
+	sc := f.current()
+	if p == nil || sc == nil || f.delivery == nil ||
 		f.delivery.positions.short != p || sc.positions.spec.short != p || sc.positions.width != f.width {
 		return ShortLayout{}, false
 	}

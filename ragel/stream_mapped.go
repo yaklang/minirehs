@@ -87,8 +87,8 @@ func (r *mappedRun) push(b byte, utf uint8) {
 // Read copies committed bits only. A nil transform requests the physical
 // spelling. A non-nil transform must be the subscribed transport policy.
 func (m *MappedClassifier) Read(f RegionFacts, pct *PercentPlan) (uint64, bool) {
-	sc := f.lane
-	if m == nil || sc == nil || f.delivery == nil || f.delivery.activeLane != sc || sc.mapped == nil || sc.rawTrack.prog == nil ||
+	sc := f.current()
+	if m == nil || sc == nil || f.delivery == nil || sc.mapped == nil || sc.rawTrack.prog == nil ||
 		sc.Stats.FastScalarCertified || sc.Stats.ZeroSignalCertified || f.width != sc.Stats.BytesTotal || f.width <= 0 {
 		return 0, false
 	}

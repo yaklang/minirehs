@@ -15,19 +15,35 @@ func TestKVPairRuleMinNumericRatio(t *testing.T) {
 			{KeyRole: 1, MinNumericRatio: 20, OutBit: 2},
 		},
 	}
-	f5 := evalKVListBytes([]byte("price=100&price=10"), spec, nil)
+	plan, err := CompileKVList(*spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cursor KVListReader
+	run := func(s string) KVListFacts {
+		cursor.Reset(plan)
+		if err := cursor.Feed([]byte(s)); err != nil {
+			t.Fatal(err)
+		}
+		x := cursor.Finish()
+		if x.Status != 0 || x.Width != len(s) {
+			t.Fatal("incomplete list")
+		}
+		return x.Facts
+	}
+	f5 := run("price=100&price=10")
 	if f5.RuleHits&(1<<1) == 0 || f5.RuleHits&(1<<2) != 0 {
 		t.Fatalf("expected 5x hit only, got RuleHits=%#x", f5.RuleHits)
 	}
-	f25 := evalKVListBytes([]byte("price=250&price=10"), spec, nil)
+	f25 := run("price=250&price=10")
 	if f25.RuleHits&(1<<1) == 0 || f25.RuleHits&(1<<2) == 0 {
 		t.Fatalf("expected both 5x and 20x hits, got RuleHits=%#x", f25.RuleHits)
 	}
-	f2 := evalKVListBytes([]byte("price=20&price=10"), spec, nil)
+	f2 := run("price=20&price=10")
 	if f2.RuleHits != 0 {
 		t.Fatalf("expected no ratio hits, got RuleHits=%#x", f2.RuleHits)
 	}
-	fBigEq := evalKVListBytes([]byte("price=5000000000000000&price=5000000000000000"), spec, nil)
+	fBigEq := run("price=5000000000000000&price=5000000000000000")
 	if fBigEq.RuleHits != 0 {
 		t.Fatalf("overflow regression on equal large decimals: RuleHits=%#x", fBigEq.RuleHits)
 	}

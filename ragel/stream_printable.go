@@ -80,8 +80,8 @@ type PrintableFacts struct {
 }
 
 func printableAt(f RegionFacts, v GrammarView) (*PrintableToken, int, bool) {
-	s := f.lane
-	if s == nil || f.delivery == nil || f.delivery.activeLane != s || s.rawTrack.prog == nil || s.Stats.FastScalarCertified || s.Stats.ZeroSignalCertified ||
+	s := f.current()
+	if s == nil || f.delivery == nil || s.rawTrack.prog == nil || s.Stats.FastScalarCertified || s.Stats.ZeroSignalCertified ||
 		s.Stats.BytesTotal != f.width || f.width <= 0 || s.rawTrack.prog.viewTerms.printable&(1<<v) == 0 {
 		return nil, 0, false
 	}

@@ -116,7 +116,7 @@ func (s *RegionScanner) SelectEdges(p *EdgePlan) error {
 // Capture returns the prefix, suffix and transfer classes committed for
 // this physical field. Reused fields have no independent edge scan.
 func (p *EdgePlan) Capture(f RegionFacts) (EdgeResult, bool) {
-	if p == nil || f.delivery == nil || f.lane == nil || f.delivery.activeLane != f.lane || f.delivery.positions.edges != p {
+	if p == nil || f.delivery == nil || f.current() == nil || f.delivery.positions.edges != p {
 		return EdgeResult{}, false
 	}
 	return f.lane.positions.completeEdge(p, &f.lane.Stats, f.width)

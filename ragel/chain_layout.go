@@ -28,7 +28,7 @@ type ChainLayout struct {
 // FromRegion projects an active delivery. No input or state escapes the
 // current callback. A disabled collector differs from a zero-match track.
 func (p *ChainLayoutPlan) FromRegion(f RegionFacts, tr TrackKind) (ChainLayout, bool) {
-	return p.FromScratch(f.lane, f.activeRaw(), tr)
+	return p.FromScratch(f.current(), f.activeRaw(), tr)
 }
 
 // FromScratch projects a completed standalone scan with the same input

@@ -43,7 +43,7 @@ type RegionActivity struct {
 }
 
 func (f RegionFacts) Activity() RegionActivity {
-	return f.lane.RegionActivity()
+	return f.current().RegionActivity()
 }
 
 func (s *Scratch) RegionActivity() (a RegionActivity) {

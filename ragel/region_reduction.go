@@ -80,7 +80,7 @@ func (o RegionProducts) CopyPrintable(dst *PrintableToken, view GrammarView) boo
 	if o.source || !o.valid() || dst == nil {
 		return false
 	}
-	return dst.Capture(RegionFacts{delivery: o.delivery, lane: o.lane, width: o.width}, view)
+	return dst.Capture(RegionFacts{delivery: o.delivery, lane: o.lane, width: o.width, lease: o.lease}, view)
 }
 
 // Lookup can only return the result of this exact declared reduction.

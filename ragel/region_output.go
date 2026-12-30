@@ -176,6 +176,7 @@ func ReadRegionMeta(o RegionOutput) RegionMeta {
 // maps, and syntax views from a delivered RegionOutput without exposing raw
 // bytes, *Scratch, *RegionScanner, or performing byte rescans.
 type RegionFacts struct {
+	lease    uint64
 	delivery *regionDelivery
 	lane     *Scratch
 	width    int
@@ -186,6 +187,7 @@ type RegionFacts struct {
 // derived statistics, coordinate maps, sketches, and syntax views (no rescans).
 func (o RegionOutput) Facts() RegionFacts {
 	return RegionFacts{
+		lease:    o.lease,
 		delivery: o.delivery,
 		lane:     o.lane,
 		width:    o.width,
@@ -218,8 +220,19 @@ func (o RegionOutput) RescanViews() RegionRescanViews {
 	}
 }
 
+// current prevents an expired fact handle from observing a different field
+// when a later callback reuses the same storage and input width.
+func (f RegionFacts) current() *Scratch {
+	d := f.delivery
+	// Standalone in-package reductions can own a lane directly. Every
+	// borrowed output has a delivery and must match its current generation.
+	if d != nil && (f.lease != d.lease || d.activeLane != f.lane) {
+		return nil
+	}
+	return f.lane
+}
 func (f RegionFacts) length(t TrackKind) int {
-	if f.lane == nil || f.width == 0 || f.lane.Stats.ZeroSignalCertified {
+	if f.current() == nil || f.width == 0 || f.lane.Stats.ZeroSignalCertified {
 		return 0
 	}
 	switch t {
@@ -235,7 +248,7 @@ func (f RegionFacts) length(t TrackKind) int {
 
 func (f RegionFacts) activeRaw() []byte {
 	d := f.delivery
-	if d == nil || f.lane == nil || d.activeLane != f.lane || d.activeData == nil || f.width != len(d.activeData) {
+	if d == nil || f.current() == nil || d.activeData == nil || f.width != len(d.activeData) {
 		return nil
 	}
 	return d.activeData
@@ -331,7 +344,7 @@ func (f RegionFacts) Range(track TrackKind, start, end int) (GrammarSpan, bool) 
 // NormRawRange maps a half-open decoded track interval [from, to) back
 // to original raw byte offsets without exposing either slice.
 func (f RegionFacts) NormRawRange(from, to int) (int, int, bool) {
-	if f.lane == nil || !f.lane.Stats.HasDecoded || f.width != f.lane.Stats.BytesTotal || from < 0 || to < from || to > f.lane.Stats.NormLen {
+	if f.current() == nil || !f.lane.Stats.HasDecoded || f.width != f.lane.Stats.BytesTotal || from < 0 || to < from || to > f.lane.Stats.NormLen {
 		return 0, 0, false
 	}
 	if from == to {
@@ -367,7 +380,7 @@ func (f RegionFacts) Envelope(t TrackKind) (TrackTrimStats, bool) {
 
 // Narrowing returns single-pass UTF-16->8-bit narrowing facts for this region.
 func (f RegionFacts) Narrowing() NarrowingFacts {
-	if f.lane == nil || f.width == 0 || f.lane.Stats.ZeroSignalCertified {
+	if f.current() == nil || f.width == 0 || f.lane.Stats.ZeroSignalCertified {
 		return NarrowingFacts{}
 	}
 	return f.lane.Stats.Narrowing
@@ -376,7 +389,7 @@ func (f RegionFacts) Narrowing() NarrowingFacts {
 // MorphemeIfReady returns the morpheme summary only if it was already
 // computed during scanning, without triggering lazy EnsureMorpheme.
 func (f RegionFacts) MorphemeIfReady() (MorphemeSummary, bool) {
-	if f.lane == nil || f.width == 0 || f.lane.Stats.ZeroSignalCertified || !f.lane.morphemeDirty {
+	if f.current() == nil || f.width == 0 || f.lane.Stats.ZeroSignalCertified || !f.lane.morphemeDirty {
 		return MorphemeSummary{}, false
 	}
 	return f.lane.Morpheme, true

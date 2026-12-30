@@ -303,8 +303,8 @@ func (v *PercentProjection) FormSpelling(src []byte) FormSpelling {
 // declared percent producer. An identity view needs no transport symbols.
 // Its origin is a capability-free interval identifier, never a byte slice.
 func CommittedForm(f RegionFacts) FormSpelling {
-	sc, d := f.lane, f.delivery
-	if sc == nil || d == nil || d.activeLane != sc || f.width != len(d.activeData) || f.width <= 0 ||
+	sc, d := f.current(), f.delivery
+	if sc == nil || d == nil || f.width != len(d.activeData) || f.width <= 0 ||
 		sc.Stats.BytesTotal != f.width || sc.rawTrack.prog == nil || sc.Stats.FastScalarCertified || sc.Stats.ZeroSignalCertified {
 		return FormSpelling{}
 	}

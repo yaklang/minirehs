@@ -47,6 +47,7 @@ func (v *variantOrigins) reset() { v.emitted = 0; v.first = -1; v.shortened = 0 
 type variantViews struct{ raw, decoded variantStream }
 type variantStream struct {
 	formOnly, literalOnly bool
+	list                  *KVListReader
 	width                 int
 	continuation          *percentFollowers
 	p                     *VariantSpec
@@ -77,6 +78,7 @@ type variantNode struct {
 
 func (c *variantStream) start(p *VariantPlan, a *acDFA, linked bool, role FieldRole, width int) {
 	c.width = width
+	c.list = nil
 	c.formOnly = p.spec.FormOnly&(1<<role) != 0
 	c.literalOnly = p.spec.LiteralOnly&(1<<role) != 0
 	c.p = &p.spec
@@ -103,6 +105,14 @@ func (c *variantStream) open(lane, depth int, parent *variantSpelling) *variantN
 	v.text.fork(parent)
 	v.at = parent.n
 	v.cursor = percentTail{termPoint: termPoint{ac: parent.main.state}, active: true, tap: v}
+	if r := c.list; r != nil && lane == 0 && depth < 3 {
+		if depth == 0 {
+			r.shared = [3]bool{true, true, true}
+		}
+		if !c.linked || depth >= 2 {
+			v.cursor.list, v.cursor.level = r, uint8(depth)
+		}
+	}
 	if depth == 0 {
 		v.origins.reset()
 		if c.mayTail() {
@@ -139,6 +149,7 @@ func (v *variantNode) split() {
 				}
 			}
 			to.cursor.tap = to
+			to.cursor.list = nil
 			to.cursor.ac = from.text.main.state
 		}
 	}
@@ -159,7 +170,7 @@ func (v *variantNode) enter(b byte, plus bool, width int) {
 			other := &c.tree[1][v.depth]
 			other.cursor.push(c.a, c.p.Literal, termPoint{}, '+', nil)
 		}
-		if c.literalOnly {
+		if c.literalOnly && c.list == nil {
 			for lane := v.depth; lane < 4; lane++ {
 				c.tree[0][lane].enabled = false
 			}
@@ -195,13 +206,13 @@ func (c *variantStream) offer(depth int, literal bool, parent *variantSpelling, 
 		if l.enabled {
 			l.cursor.push(c.a, c.p.Literal, termPoint{}, b, nil)
 		}
-		if literal || c.literalOnly {
+		if literal || c.literalOnly && c.list == nil {
 			return
 		}
 	}
 	v := &c.tree[0][depth]
 	if !v.enabled {
-		if c.literalOnly && b == '+' {
+		if c.literalOnly && c.list == nil && b == '+' {
 			c.alias[depth] = true
 			return
 		}

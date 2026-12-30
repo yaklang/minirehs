@@ -17,13 +17,14 @@ type KVPairRule struct {
 
 // KVListSpec configures generic key=value list parsing (`&`, `;`, `,`, percent-escaped).
 type KVListSpec struct {
-	MaxBytes      int
-	KeyVocab      *TextVocabulary
-	KeyRoleByID   []uint64
-	ValClassifier *ASCIIClassifier
-	Percent       *PercentPlan
-	Rules         []KVPairRule
-	IsOuterList   bool
+	MaxBytes         int
+	KeyVocab         *TextVocabulary
+	KeyRoleByID      []uint64
+	ValClassifier    *ASCIIClassifier
+	Percent          *PercentPlan
+	Rules            []KVPairRule
+	IsOuterList      bool
+	ExcludedPrefixes []string
 }
 
 // KVListFacts reports generic structural properties of a key=value assignment list.
@@ -45,29 +46,17 @@ type KVListFacts struct {
 	RuleHits                  uint64
 }
 
-// EvalOn parses a delimited key=value list (`&`, `;`, `,`, or percent-escaped
-// separators) and evaluates caller-declared KVPairRules with zero heap allocations (cold <1% gated evaluator).
-func (spec *KVListSpec) EvalOn(o RegionOutput, v ViewSpec) (KVListFacts, bool) {
-	if spec == nil {
-		return KVListFacts{}, false
-	}
-	maxB := spec.MaxBytes
-	if maxB <= 0 {
-		maxB = 4096
-	}
-	raw, _, _, _, ok := o.resolveView(v)
-	if !ok || len(raw) < 5 || len(raw) > maxB {
-		return KVListFacts{}, false
-	}
-	return evalKVListBytes(raw, spec, o.delivery), true
-}
-
 func evalKVListBytes(raw []byte, spec *KVListSpec, d *regionDelivery) KVListFacts {
 	if spec == nil || len(raw) < 5 {
 		return KVListFacts{}
 	}
 	s := trimASCIISpace(raw)
-	if len(s) < 5 || hasPrefixFoldASCII(s, "http://") || hasPrefixFoldASCII(s, "https://") || hasPrefixFoldASCII(s, "data:") {
+	for _, prefix := range spec.ExcludedPrefixes {
+		if hasPrefixFoldASCII(s, prefix) {
+			return KVListFacts{}
+		}
+	}
+	if len(s) < 5 {
 		return KVListFacts{}
 	}
 	if bytes.IndexByte(s, '\n') >= 0 || bytes.IndexByte(s, '\r') >= 0 || bytes.IndexByte(s, '<') >= 0 {

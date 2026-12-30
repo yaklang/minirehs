@@ -44,7 +44,9 @@ func (t *termPoint) accept(a *acDFA, b byte) {
 // inherits its parent's exact search state, including suffix outputs.
 // A partial escape buffers at most the introducer and one hex digit.
 type percentTail struct {
-	tap *variantNode
+	list  *KVListReader
+	level uint8
+	tap   *variantNode
 	termPoint
 	next, first     byte
 	active, shorter bool
@@ -60,6 +62,12 @@ func (t *percentTail) emit(a *acDFA, p *PercentPlan, b byte, child *percentTail)
 	t.event(a, p, b, child, false, 1)
 }
 func (t *percentTail) event(a *acDFA, p *PercentPlan, b byte, child *percentTail, plus bool, width int) {
+	if t.list != nil {
+		t.list.unit(t.level, b, plus, width)
+		if a == nil {
+			return
+		}
+	}
 	tap := t.tap
 	if tap != nil && tap.enabled {
 		tap.enter(b, plus, width)
@@ -87,6 +95,9 @@ func (t *percentTail) push(a *acDFA, p *PercentPlan, base termPoint, b byte, chi
 			return
 		}
 		t.active = true
+		if t.list != nil {
+			t.list.shared[t.level] = true
+		}
 		t.termPoint = base
 	}
 	if t.next != 0 {
@@ -104,6 +115,9 @@ func (t *percentTail) push(a *acDFA, p *PercentPlan, base termPoint, b byte, chi
 			} else {
 				t.next = 0
 				t.shorter = true
+				if t.list != nil && t.level == 0 {
+					t.list.digits = [2]byte{t.first, b}
+				}
 				t.event(a, p, byte(p.escaped[code]), child, false, 3)
 			}
 			return
@@ -130,6 +144,8 @@ func (z *percentFollowers) fork(s *percentMaskState) {
 	z.alternate = z.copyPrimary(s)
 	z.second = z.strict
 	z.alternate.tap, s.tap = s.tap, nil
+	z.alternate.list, s.list = s.list, nil
+	z.strict.list = nil
 	z.strict.tap = nil
 }
 func (z *percentFollowers) advance(a *acDFA, s *percentMaskState, b byte) {

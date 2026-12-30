@@ -92,5 +92,5 @@ func (sc *Scratch) ReadInterpretations(dst *Interpretations, suffix bool) {
 }
 
 func (f RegionFacts) ReadInterpretations(dst *Interpretations, suffix bool) {
-	f.lane.ReadInterpretations(dst, suffix)
+	f.current().ReadInterpretations(dst, suffix)
 }

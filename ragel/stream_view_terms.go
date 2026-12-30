@@ -133,6 +133,7 @@ type viewTermLane struct {
 	mapped    *mappedRun
 	envelope  *envelopeColumn
 	tap       *variantNode
+	list      *KVListReader
 	reference *referenceLane
 	termPoint
 	follow          *percentTail
@@ -185,6 +186,9 @@ func (s *viewTermLane) byte(a *acDFA, b byte) {
 	s.publish(a, b, false, 1, UnitLiteral)
 }
 func (s *viewTermLane) publish(a *acDFA, b byte, plus bool, width int, src UnitSource) {
+	if s.list != nil {
+		s.list.unit(0, b, plus, width)
+	}
 	tap := s.tap
 	if tap != nil && tap.enabled {
 		tap.enter(b, plus, width)
@@ -270,6 +274,9 @@ func (s *percentMaskState) advance(a *acDFA, p *PercentPlan, b byte) {
 	v := byte(p.escaped[s.hi|x])
 	if s.literal != nil {
 		s.literal.push(v)
+	}
+	if s.list != nil {
+		s.list.digits = [2]byte{s.first, b}
 	}
 	s.publish(a, v, false, 3, UnitPercent)
 }
