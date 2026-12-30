@@ -4,7 +4,7 @@ package ragel
 // The shortest match of each kind at a given position is sufficient for
 // containment in an open interval. Longer outputs still reach their other
 // subscribers. These events never dispatch a machine action.
-const scopeTermSlots = 24
+const scopeTermSlots = binaryTermBase + 4
 
 type scopeSymbols struct {
 	width [scopeTermSlots]uint8
@@ -46,6 +46,7 @@ type scopeProgram struct {
 	declarations    declarationProgram
 	wake            [256]bool
 	elements        *ElementPlan
+	binary          *BinaryLayout
 }
 type scopeViews struct {
 	labels                      *[2]activationColumn
@@ -63,9 +64,14 @@ type scopeLane struct {
 	width      int
 	done       bool
 	elements   elementStream
+	binary     *binaryStream
+	due        int
 }
 
 func (p *scopeProgram) augment(a []acItem) []acItem {
+	if p.binary != nil {
+		a = p.binary.augment(a)
+	}
 	a = p.text.augment(a)
 	a = p.declarations.augment(a)
 	if p.elements != nil {
@@ -83,6 +89,9 @@ func newScopeViews(p *scopeProgram, ac *acDFA) *scopeViews {
 	}
 	for _, x := range []*scopeLane{&set.raw, &set.norm, &set.escaped, &set.percent} {
 		x.scopes = ac.scopes
+		if p.binary != nil {
+			x.binary = new(binaryStream)
+		}
 		if p.keys != nil && (x == &set.raw || x == &set.norm) {
 			x.keys = new(keyProjection)
 		}
@@ -135,6 +144,10 @@ func (v *scopeViews) reset(role FieldRole, n int) {
 func (x *scopeLane) start() {
 	x.width, x.done, x.idle = 0, false, false
 	x.elements.reset()
+	if x.binary != nil {
+		x.due = x.plan.binary.spec.Samples[0].At
+		x.binary.reset(x.due)
+	}
 	if x.text != nil {
 		x.text.begin(&x.plan.text)
 	}
@@ -146,6 +159,10 @@ func (x *scopeLane) fork(prev *scopeLane, v ViewKind) {
 	x.fold.fork(&prev.fold, v)
 	x.width, x.done, x.idle = 0, false, prev.idle
 	x.elements.fork(&prev.elements)
+	if x.binary != nil {
+		x.due = prev.due
+		*x.binary = *prev.binary
+	}
 	if x.text != nil {
 		*x.text = *prev.text
 	}
@@ -158,8 +175,8 @@ func (x *scopeLane) fork(prev *scopeLane, v ViewKind) {
 // independent per-byte counter for dormant grammars. Before an opening
 // event, only the first non-blank byte and passive automaton outputs
 // matter. A completed cursor supplies the width even with no such output.
-func (x *scopeLane) needs(b byte, state int) bool {
-	return !x.idle || x.plan.wake[b] || x.scopes != nil && x.scopes[state] != nil
+func (x *scopeLane) needs(b byte, state, i int) bool {
+	return !x.idle || x.due == i || x.plan.wake[b] || x.scopes != nil && x.scopes[state] != nil
 }
 
 // Continuous subscriptions and punctuation-triggered ones have independent
@@ -171,6 +188,14 @@ func (x *scopeLane) push(b byte, state, i int) {
 		m = x.scopes[state]
 	}
 	x.idle = true
+	if p := x.plan.binary; p != nil && i < p.spec.Limit {
+		if i == x.due || b == p.prefix {
+			x.due = x.binary.advance(p, b, i)
+		}
+		if m != nil {
+			x.binary.match(m, i+1)
+		}
+	}
 	if p := x.plan.elements; p != nil && i < p.spec.Limit {
 		z := &x.elements
 		if !z.nonblank || z.seen || b == '<' || m != nil && m.width[elementInDocument] != 0 {

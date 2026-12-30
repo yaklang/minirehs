@@ -197,7 +197,7 @@ func (s *viewTermLane) publish(a *acDFA, b byte, plus bool, width int, src UnitS
 		if x.fold.live {
 			x.step(b, src)
 		}
-		if x.needs(b, s.ac) {
+		if x.needs(b, s.ac, s.prefix+s.emitted) {
 			x.push(b, s.ac, s.prefix+s.emitted)
 		}
 	}

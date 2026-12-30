@@ -2901,7 +2901,7 @@ func (p *Program) stepTrackSlice(sc *Scratch, tr *trackRuntime, trackKind TrackK
 		if scope != nil && scope.activation != nil {
 			scope.activation.normalized(trackBuf[cur], cur, sc)
 		}
-		if scope != nil && scope.needs(trackBuf[cur], tr.acState) {
+		if scope != nil && scope.needs(trackBuf[cur], tr.acState, cur) {
 			scope.push(trackBuf[cur], tr.acState, cur)
 		}
 		if envelopes != nil && envelopes.active {
@@ -3854,7 +3854,7 @@ func (p *Program) advanceRaw(data []byte, startI, n int, initCtx ContextFlag, op
 				if z.raw.fold.live {
 					z.raw.step(b, UnitLiteral)
 				}
-				if z.raw.needs(b, sc.rawTrack.acState) {
+				if z.raw.needs(b, sc.rawTrack.acState, i) {
 					z.raw.push(b, sc.rawTrack.acState, i)
 				}
 			}
