@@ -739,11 +739,26 @@ func (a FlowActions) Results() ActionFacts {
 	}
 	return a.state.lane.Actions()
 }
-func (a FlowActions) Statistics() StreamStats {
-	if a.Status() != 0 || a.state.partitioned {
-		return StreamStats{}
+
+// CopyStatistics writes the committed column into caller-owned storage.
+// Reusing a destination never aliases the live lane. An unavailable or
+// partitioned column clears the previous value and returns false.
+func (a FlowActions) CopyStatistics(dst *StreamStats) bool {
+	if dst == nil {
+		return false
 	}
-	return a.state.lane.Stats
+	if a.Status() != 0 || a.state.partitioned || a.state.lane == nil {
+		*dst = StreamStats{}
+		return false
+	}
+	*dst = a.state.lane.Stats
+	return true
+}
+
+func (a FlowActions) Statistics() StreamStats {
+	var dst StreamStats
+	a.CopyStatistics(&dst)
+	return dst
 }
 func (a FlowActions) Coordinates() DecodedCoordinates {
 	if a.Status() != 0 || a.state.partitioned {

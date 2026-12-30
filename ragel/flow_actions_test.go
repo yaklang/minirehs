@@ -122,3 +122,29 @@ func TestFlowActionsIsolation(t *testing.T) {
 		}
 	}
 }
+
+func TestFlowActionsCopyStatisticsIsolation(t *testing.T) {
+	r := &flowActionReader{plan: &FlowActionPlan{}, lane: &Scratch{}}
+	a := FlowActions{r}
+	r.lane.Stats.BytesTotal = 5
+	r.lane.Stats.Freq[97] = 5
+	var dst StreamStats
+	if !a.CopyStatistics(&dst) || dst.BytesTotal != 5 || dst.Freq[97] != 5 || a.CopyStatistics(nil) {
+		t.Fatal("committed statistics")
+	}
+	dst.Freq[97] = 4
+	if a.Statistics().Freq[97] != 5 {
+		t.Fatal("output aliases the live lane")
+	}
+	r.lane.Stats.BytesTotal = 2
+	if dst.BytesTotal != 5 {
+		t.Fatal("reuse changed earlier statistics")
+	}
+	for _, s := range []FlowActions{{}, {&flowActionReader{plan: r.plan}}, {&flowActionReader{plan: r.plan, lane: r.lane, status: Overflow}}, {&flowActionReader{plan: r.plan, lane: r.lane, partitioned: true}}} {
+		dst.BytesTotal = 1
+		dst.Freq[97] = 2
+		if s.CopyStatistics(&dst) || dst.BytesTotal != 0 || dst.Freq[97] != 0 {
+			t.Fatal("stale statistics retained for unavailable column")
+		}
+	}
+}
