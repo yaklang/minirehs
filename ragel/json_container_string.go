@@ -6,6 +6,9 @@ func (r *JSONContainerReader) startString(phase jsonPhase, direct bool) {
 	r.phase, r.plainUTF, r.pendingUTF = phase, 0, 0
 	spec := &r.p.spec
 	r.key = r.state.WantsKey() || phase == jsonBare
+	if phase == jsonQuotedBody {
+		r.quotedState = 1
+	}
 	// In a damaged object an omitted comma can still be followed by a
 	// complete member. Prepare its spelling before seeing the colon,
 	// without granting it a valid transition or exporting its role.
@@ -204,6 +207,10 @@ func (r *JSONContainerReader) literalBytes(s *JSONStringReader, b []byte, final 
 	sink := jsonSink{text: &s.jsonStringState}
 	i := 0
 	quoted := r.phase == jsonQuotedBody || r.phase == jsonQuotedEnd
+	var form *ASCIIClassifier
+	if quoted {
+		form = r.p.quotedForm(r.key)
+	}
 	for ; i < len(b); i++ {
 		c := b[i]
 		if quoted && (r.phase == jsonQuotedEnd || c == '\\' || c == '"' || c < 0x20) {
@@ -256,6 +263,9 @@ func (r *JSONContainerReader) literalBytes(s *JSONStringReader, b []byte, final 
 		}
 		if r.lex != nil {
 			r.lex.acceptByte(c)
+		}
+		if form != nil && r.quotedState != 0 {
+			r.quotedState = form.next[r.quotedState][c]
 		}
 		s.facts.Tags |= uint16(s.plan.raw[c])
 		if r.phase == jsonSingleBody && s.key.recover && (c == '\\' || s.decoder.n != 0) {

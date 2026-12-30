@@ -3,6 +3,7 @@ package ragel
 import (
 	"errors"
 	"math/bits"
+	"strings"
 )
 
 // MediaScope defines the anchor for a media word. MediaWhole includes
@@ -37,13 +38,14 @@ type MediaSpec struct {
 }
 
 type MediaPlan struct {
-	syntax    qualifiedTable
-	lex       grammarLexicon
-	tags      [256]uint16
-	scopes    [3]uint64
-	intern    uint64
-	spellings [64]string
-	fast      [65]*mediaLiteral
+	syntax      qualifiedTable
+	lex         grammarLexicon
+	tags        [256]uint16
+	scopes      [3]uint64
+	anchorWidth [3]uint8
+	intern      uint64
+	spellings   [64]string
+	fast        [65]*mediaLiteral
 }
 
 func CompileMediaPlan(s MediaSpec) (*MediaPlan, error) {
@@ -72,6 +74,9 @@ func CompileMediaPlan(s MediaSpec) (*MediaPlan, error) {
 	for _, t := range s.Terms {
 		bit := idBit(uint64(t.ID))
 		p.scopes[t.Scope] |= bit
+		if t.Match != WordContains {
+			p.anchorWidth[t.Scope] = max(p.anchorWidth[t.Scope], p.lex.size[t.ID-1])
+		}
 		if t.Intern {
 			p.intern |= bit
 			p.spellings[t.ID-1] = asciiLowerString(t.Text)
@@ -126,6 +131,7 @@ type MediaFacts struct {
 	Classes                                Class
 	Canonical                              string
 	Tags                                   uint16
+	PrefixTags                             uint16 // Tags before the first parameter separator, including padding.
 	Status                                 GrammarStatus
 	Parameters, NonASCII, Upper            bool
 }
@@ -259,6 +265,9 @@ func (r *MediaReader) put(c byte, lower []byte) {
 		f.NonASCII = true
 	}
 	f.Tags |= p.tags[c]
+	if !f.Parameters && c != p.syntax.Separator {
+		f.PrefixTags |= p.tags[c]
+	}
 	if lower != nil {
 		if k := pos - f.Start; k < len(lower) {
 			lower[k] = low
@@ -340,6 +349,85 @@ func (r *MediaReader) put(c byte, lower []byte) {
 			f.Words |= bit
 		}
 	}
+}
+
+// UnicodeAnchors projects exact, prefix and suffix declarations onto the
+// Unicode-trimmed component edges of the same spelling. The whole-field and
+// contains occurrences are unchanged. No separator is searched again.
+// The spelling uses offsets relative to Start, without source padding.
+func (f *MediaFacts) UnicodeAnchors(spelling string) (Class, bool) {
+	if f == nil || f.plan == nil || len(spelling) != f.End-f.Start {
+		return 0, false
+	}
+	if !f.NonASCII {
+		return f.Classes, true
+	}
+	p := f.plan
+	words := f.Words
+	end := f.EssenceEnd - f.Start
+	if end < 0 || end > len(spelling) {
+		return 0, false
+	}
+	for scope := MediaEssence; scope <= MediaSubtype; scope++ {
+		width := int(p.anchorWidth[scope])
+		if width == 0 {
+			continue
+		}
+		start := f.EssenceStart - f.Start
+		if scope == MediaSubtype {
+			start = f.SubtypeStart - f.Start
+		}
+		if start < 0 || start > end {
+			return 0, false
+		}
+		s := spelling[start:end]
+		trimmed := strings.TrimSpace(s)
+		if len(s) == len(trimmed) {
+			continue
+		}
+		mask := p.scopes[scope] & (p.lex.modes[WordExact] | p.lex.modes[WordPrefix] | p.lex.modes[WordSuffix])
+		words &^= mask
+		// An anchor cannot consume bytes outside its compiled maximum length.
+		// Intersecting windows use one cursor. Disjoint windows restart exactly
+		// once at the suffix and never materialize or visit the interior.
+		n := len(trimmed)
+		if n <= 2*width {
+			words |= p.anchorHits(trimmed, mask, 0, n)
+		} else {
+			left := mask & p.lex.modes[WordPrefix]
+			right := mask & p.lex.modes[WordSuffix]
+			if left != 0 {
+				words |= p.anchorHits(trimmed, left, 0, width)
+			}
+			if right != 0 {
+				words |= p.anchorHits(trimmed, right, n-width, n)
+			}
+		}
+	}
+	if words == f.Words {
+		return f.Classes, true
+	}
+	return p.lex.classify(words), true
+}
+
+func (p *MediaPlan) anchorHits(s string, mask uint64, from, to int) (out uint64) {
+	var state uint16
+	for i := from; i < to; i++ {
+		var hits uint64
+		state, hits, _ = p.lex.ac[1].Step(state, s[i])
+		hits &= mask
+		if i+1 != len(s) {
+			hits &= p.lex.modes[WordPrefix]
+		}
+		out |= hits & p.lex.modes[WordSuffix]
+		for x := hits &^ p.lex.modes[WordSuffix]; x != 0; x &= x - 1 {
+			k := bits.TrailingZeros64(x)
+			if i+1 == int(p.lex.size[k]) {
+				out |= 1 << k
+			}
+		}
+	}
+	return out
 }
 
 // MediaReference is a message-level control fact. The first source

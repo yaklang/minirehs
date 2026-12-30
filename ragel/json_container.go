@@ -87,10 +87,11 @@ const (
 
 // JSONContainerPlan is immutable and safe to share between readers.
 type JSONContainerPlan struct {
-	spec         JSONContainerSpec
-	components   JSONComponents
-	borrowQuotes bool
-	native       *jsonPlanNative
+	spec                   JSONContainerSpec
+	components             JSONComponents
+	borrowQuotes           bool
+	quotedKey, quotedValue *ASCIIClassifier
+	native                 *jsonPlanNative
 }
 
 func CompileJSONContainer(s JSONContainerSpec) (*JSONContainerPlan, error) {
@@ -245,6 +246,8 @@ type jsonContainerState struct {
 	key, copied, deferredCopy                bool
 	capacity, pendingUTF                     int
 	plainUTF                                 uint32
+	quotedState                              uint16
+	quotedReady                              bool
 }
 
 // JSONContainerReader owns one document. The scratch is fixed-size.
@@ -400,13 +403,18 @@ func (r *JSONContainerReader) Summary() JSONSummary {
 // input and updates the summary. Errors leave the input unconsumed.
 func (r *JSONContainerReader) Next(chunk []byte, final bool, out *JSONEvent) (used int, ok bool, err error) {
 	if r.p == nil || out == nil || r.done && len(chunk) != 0 {
+		r.quotedReady = false
 		return 0, false, errGrammarLifecycle
 	}
 	if len(chunk) > int(^uint(0)>>1)-r.pos {
+		r.quotedReady = false
 		return 0, false, errGrammarOffset
 	}
 	base := r.pos
 	ok = r.next(chunk, final, out, nil)
+	if r.p.spec.Records == JSONQuotedRecord {
+		r.quotedReady = ok && (out.Kind == JSONKey || out.Kind == JSONStringValue) && out.Status&Invalid == 0 && r.str.facts.Closed
+	}
 	return r.pos - base, ok, nil
 }
 

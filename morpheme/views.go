@@ -312,57 +312,7 @@ func foldMathAlnum(r rune) (rune, bool) {
 	return r, false
 }
 
-// foldConfusableASCII maps visually confusable Cyrillic/Greek single-character runes
-// ONLY when normalizing mixed-script identifier tokens (never applied to pure non-Latin words).
-func foldConfusableASCII(r rune) (byte, bool) {
-	switch r {
-	case 0x0430, 0x03B1: // Cyrillic/Greek 'a'
-		return 'a', true
-	case 0x0441, 0x03F2: // Cyrillic/Greek 'c'
-		return 'c', true
-	case 0x0435, 0x03B5: // Cyrillic/Greek 'e'
-		return 'e', true
-	case 0x0456, 0x03B9: // Cyrillic/Greek 'i'
-		return 'i', true
-	case 0x043E, 0x03BF: // Cyrillic/Greek 'o'
-		return 'o', true
-	case 0x0440, 0x03C1: // Cyrillic/Greek 'p'
-		return 'p', true
-	case 0x0455: // Cyrillic 's'
-		return 's', true
-	case 0x0445, 0x03C7: // Cyrillic/Greek 'x'
-		return 'x', true
-	case 0x0443: // Cyrillic 'y'
-		return 'y', true
-	case 0x0410, 0x0391:
-		return 'A', true
-	case 0x0412, 0x0392:
-		return 'B', true
-	case 0x0421:
-		return 'C', true
-	case 0x0415, 0x0395:
-		return 'E', true
-	case 0x041D, 0x0397:
-		return 'H', true
-	case 0x0406, 0x0399:
-		return 'I', true
-	case 0x041A, 0x039A:
-		return 'K', true
-	case 0x041C, 0x039C:
-		return 'M', true
-	case 0x041E, 0x039F:
-		return 'O', true
-	case 0x0420, 0x03A1:
-		return 'P', true
-	case 0x0405:
-		return 'S', true
-	case 0x0422, 0x03A4:
-		return 'T', true
-	case 0x0425, 0x03A7:
-		return 'X', true
-	}
-	return 0, false
-}
+func foldConfusableASCII(r rune) (byte, bool) { return ragel.FoldConfusableASCII(r) }
 
 // decodeNamedHTMLEntity resolves common W3C HTML/XML named character entities
 // in bounded stack space with zero heap allocations.

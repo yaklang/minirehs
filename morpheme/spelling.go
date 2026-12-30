@@ -1,5 +1,7 @@
 package morpheme
 
+import "github.com/yaklang/minirehs/ragel"
+
 // ShortSpelling observes one decoded rune at a time. A spelling with
 // both Latin letters and visually similar letters in another script
 // has only a comparison form. It never supplies a symbol identity.
@@ -9,30 +11,19 @@ type ShortSpelling struct {
 	latin, other bool
 }
 
-// SpellingClass is the per-symbol contribution to a comparison form.
-// These flags may be accumulated over an already decoded sequence.
+// SpellingClass is shared with the grammar projection.
 type SpellingClass uint8
 
 const (
-	SpellingLatin SpellingClass = 1 << iota
-	SpellingOther
-	SpellingInvalid
+	SpellingLatin   SpellingClass = SpellingClass(ragel.SpellingLatin)
+	SpellingOther   SpellingClass = SpellingClass(ragel.SpellingOther)
+	SpellingInvalid SpellingClass = SpellingClass(ragel.SpellingInvalid)
 )
 
-// ComparisonSymbol is shared by the incremental consumer and by
-// grammars that compile this projection into their decoder tables.
+// ComparisonSymbol preserves the spelling class used by ShortSpelling.
 func ComparisonSymbol(r rune) (byte, SpellingClass) {
-	switch {
-	case isASCIIAlpha(r):
-		return byte(r), SpellingLatin
-	case isASCIIDigit(r) || r == '_' || r == '-':
-		return byte(r), 0
-	case r >= 128:
-		if b, ok := foldConfusableASCII(r); ok {
-			return b, SpellingOther
-		}
-	}
-	return byte(r), SpellingInvalid
+	b, c := ragel.ComparisonSymbol(r)
+	return b, SpellingClass(c)
 }
 
 func (s *ShortSpelling) Add(r rune) {

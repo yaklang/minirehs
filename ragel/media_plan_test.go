@@ -226,3 +226,58 @@ func TestMediaCompiledContinuation(t *testing.T) {
 		t.Fatalf("raw tags lost %+v", a)
 	}
 }
+
+func TestMediaComponentAnchors(t *testing.T) {
+	spec := MediaSpec{Syntax: fixtureQualified(), Terms: []MediaTerm{
+		{1, "a/", WordPrefix, MediaWhole, 1, false},
+		{2, "a/x", WordExact, MediaEssence, 2, false},
+		{3, "a/", WordPrefix, MediaEssence, 4, false},
+		{4, "+y", WordSuffix, MediaEssence, 8, false},
+		{5, "a", WordContains, MediaWhole, 16, false},
+		{6, "x", WordExact, MediaSubtype, 32, false},
+		{7, "x", WordPrefix, MediaSubtype, 64, false},
+		{8, "+y", WordSuffix, MediaSubtype, 128, false},
+	}}
+	spec.Tags['#'] = 1
+	spec.Tags[' '] = 2
+	p, err := CompileMediaPlan(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		s          string
+		classes    Class
+		head, tags uint16
+	}{
+		{"a/x;# ", 1 | 2 | 4 | 16 | 32 | 64, 0, 3},
+		{"\u2002A/x\u2003;#", 2 | 4 | 16 | 32 | 64, 0, 1},
+		{"a/\u00a0x\u00a0", 1 | 4 | 16 | 32 | 64, 0, 0},
+		{" a/x" + strings.Repeat("z", 300) + "+y\u2002;#", 4 | 8 | 16 | 64 | 128, 2, 3},
+		{"a/\u00a0x" + strings.Repeat("z", 300) + "+y\u2002", 1 | 4 | 8 | 16 | 64 | 128, 0, 0},
+		{"\u2002;# ", 0, 0, 3},
+	} {
+		var whole MediaFacts
+		p.ReadInto([]byte(tc.s), nil, &whole)
+		if whole.PrefixTags != tc.head || whole.Tags != tc.tags {
+			t.Fatal("tag domains", whole.PrefixTags, whole.Tags)
+		}
+		orig := whole
+		for cut := 0; cut <= len(tc.s); cut++ {
+			var r MediaReader
+			var got MediaFacts
+			if r.Reset(p, 17, nil) != nil || r.Feed([]byte(tc.s[:cut])) != nil || r.Feed([]byte(tc.s[cut:])) != nil || r.End(&got) != nil {
+				t.Fatal("delivery")
+			}
+			cl, ok := got.UnicodeAnchors(tc.s)
+			if !ok || cl != tc.classes || got.PrefixTags != tc.head || got.Tags != tc.tags {
+				t.Fatalf("length %d split %d classes %d want %d", len(tc.s), cut, cl, tc.classes)
+			}
+		}
+		if cl, ok := whole.UnicodeAnchors(tc.s); !ok || cl != tc.classes || whole != orig {
+			t.Fatal("mutated fact or inconsistent whole field")
+		}
+		if _, ok := whole.UnicodeAnchors(tc.s + "extra"); ok {
+			t.Fatal("mismatched spelling")
+		}
+	}
+}

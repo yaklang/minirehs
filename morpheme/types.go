@@ -12,6 +12,8 @@
 // verdicts (Tier 6) remain in the consuming application.
 package morpheme
 
+import "github.com/yaklang/minirehs/ragel"
+
 // EpistemicTier explicitly tags the epistemic status of an observation or summary.
 type EpistemicTier uint8
 
@@ -109,19 +111,19 @@ func (s AnalysisStatus) HasOverflow() bool {
 // Fixed compile-time upper bounds for Worker-local Workspace arrays.
 // All working memory is pre-allocated inline inside Workspace (O(1) space, 0 heap allocs/op).
 const (
-	AtomRingSize       = 64  // Rolling O(1) window of recent lexical atoms per lane
-	BoundaryRingSize   = 64  // Rolling O(1) window of recent first-class boundaries per lane
-	CompositeRingSize  = 64  // Rolling O(1) window of reduced composite atoms
-	MaxRetainedAtoms   = 128 // Prefix/salient retained atom evidence slots
-	MaxRetainedBounds  = 128 // Prefix/salient retained boundary evidence slots
-	MaxRetainedComps   = 96  // Retained composite atom slots
-	MaxExprStackDepth  = 16  // Maximum bounded shift-reduce stack depth
-	MaxGrammarIslands  = 24  // Top-K + recent streaming partial-AST grammar islands
-	MaxSymbolSlots     = 16  // Bounded local symbol / value-numbering slots
-	MaxRelations       = 48  // Retained proven local semantic relations
-	MaxActiveViews     = 2   // Primary raw lane + 1 incremental derived view lane
-	MaxVerifySpanBytes = 32  // Inline prefix bytes per symbol slot for collision-free identity check
-	MaxCarryBytes      = 16  // Cross-chunk UTF-8 and inline-escape state carry buffer
+	AtomRingSize       = 64                       // Rolling O(1) window of recent lexical atoms per lane
+	BoundaryRingSize   = 64                       // Rolling O(1) window of recent first-class boundaries per lane
+	CompositeRingSize  = 64                       // Rolling O(1) window of reduced composite atoms
+	MaxRetainedAtoms   = 128                      // Prefix/salient retained atom evidence slots
+	MaxRetainedBounds  = 128                      // Prefix/salient retained boundary evidence slots
+	MaxRetainedComps   = 96                       // Retained composite atom slots
+	MaxExprStackDepth  = 16                       // Maximum bounded shift-reduce stack depth
+	MaxGrammarIslands  = 24                       // Top-K + recent streaming partial-AST grammar islands
+	MaxSymbolSlots     = 16                       // Bounded local symbol / value-numbering slots
+	MaxRelations       = 48                       // Retained proven local semantic relations
+	MaxActiveViews     = 2                        // Primary raw lane + 1 incremental derived view lane
+	MaxVerifySpanBytes = ragel.ShortSpellingBytes // Inline prefix bytes per symbol slot for collision-free identity check
+	MaxCarryBytes      = 16                       // Cross-chunk UTF-8 and inline-escape state carry buffer
 )
 
 // ResourceBudget configures per-input hard ceilings (all capped by the fixed Workspace capacities
