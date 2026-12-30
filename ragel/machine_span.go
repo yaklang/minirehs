@@ -1042,7 +1042,6 @@ func (s *GrammarStream) surfaceWordsSpan(row *machineRow, id uint16, src []byte,
 	x := s.listeners
 	hasAct := false
 	hasEff := false
-	fastAct := false
 	capN := len(src)
 	if x != nil {
 		if x.grams.plan != nil || x.stride.p != nil {
@@ -1058,26 +1057,6 @@ func (s *GrammarStream) surfaceWordsSpan(row *machineRow, id uint16, src []byte,
 			hasEff = true
 		}
 		hasAct = x.actions.plan != nil
-		if hasAct {
-			probeCap := len(src)
-			if !row.universal {
-				if sel := x.actions.plan.selection; sel != nil {
-					if rem := sel.Runs.keep - x.selRun; rem > 0 {
-						if probeCap > rem {
-							probeCap = rem
-						}
-					} else if probeCap > 64 {
-						probeCap = 64
-					}
-				} else if probeCap > 120 {
-					probeCap = 120
-				}
-			}
-			if lim := x.fastActionPrefix(src[:probeCap], pos, true); lim > 0 {
-				fastAct = true
-				capN = lim
-			}
-		}
 	}
 	t := s.plan.surface
 	ops := &s.plan.laneOps
@@ -1093,7 +1072,7 @@ func (s *GrammarStream) surfaceWordsSpan(row *machineRow, id uint16, src []byte,
 		if row.table[b] != id {
 			break
 		}
-		if hasAct && !fastAct {
+		if hasAct {
 			s.field.RawEnd = pos + n
 			if hasEff {
 				x.effective.nextPhysical = pos + n + 1
@@ -1180,9 +1159,6 @@ func (s *GrammarStream) surfaceWordsSpan(row *machineRow, id uint16, src []byte,
 		n++
 	}
 	if n > 0 {
-		if fastAct {
-			x.commitFastActionSlice(src[:n], pos, true)
-		}
 		s.field.RawEnd = pos + n
 		s.stats.RawBytes += n
 		if s.plan.framing {
