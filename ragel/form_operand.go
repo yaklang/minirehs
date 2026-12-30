@@ -14,9 +14,10 @@ type FormOperandSpec struct {
 }
 
 type FormOperandPlan struct {
-	route flowRoute
-	id    FlowIdentity
-	trans [256]byte
+	exclusive bool
+	route     flowRoute
+	id        FlowIdentity
+	trans     [256]byte
 }
 
 func CompileFormOperand(d FormOperandSpec) (*FormOperandPlan, error) {
@@ -31,6 +32,16 @@ func CompileFormOperand(d FormOperandSpec) (*FormOperandPlan, error) {
 		p.trans[b] = out
 	}
 	return p, nil
+}
+
+// UnlessJoined returns a plan whose actions are activated only for
+// values not claimed by a joined spelling. The choice is made on the
+// delimiter, before the first value symbol. Field ordinals, component
+// grammar and quotas are independent of the chosen action stream.
+func (p *FormOperandPlan) UnlessJoined() *FormOperandPlan {
+	q := *p
+	q.exclusive = true
+	return &q
 }
 
 // FormOperandStats accounts for the mapped spelling only. A prefix

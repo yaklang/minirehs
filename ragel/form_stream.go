@@ -389,7 +389,7 @@ func (c *formScan) read(p *FormPlan, raw []byte, final bool, out *FormPair, inde
 					j.separator(out.Name, raw[i-1])
 				}
 				_ = lex.stream.Begin(lex.valueRole, lex.base+base+i)
-				if o := lex.operand; o != nil {
+				if o := lex.operand; o != nil && (!o.plan.exclusive || lex.joined == nil || !lex.joined.chosen) {
 					o.start(&lex.stream)
 				}
 			}
