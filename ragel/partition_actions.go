@@ -83,16 +83,18 @@ type intervalReader struct {
 }
 
 func (v *intervalReader) reset(p *partitionActionsPlan) {
-	if v.segment != nil {
+	// Retired children hold capacity only. Reset a live binding exactly
+	// once, including after an invalid or overflowing interval.
+	if v.segment != nil && v.segment.plan != nil {
 		v.segment.reset(nil)
 	}
-	if v.short != nil {
+	if v.short != nil && v.short.plan != nil {
 		v.short.reset(nil)
 	}
-	if v.tail != nil {
+	if v.tail != nil && v.tail.plan != nil {
 		v.tail.reset(nil)
 	}
-	if v.long != nil {
+	if v.long != nil && v.long.plan != nil {
 		v.long.reset(nil)
 	}
 	*v = intervalReader{limits: p, segment: v.segment, short: v.short, long: v.long, tail: v.tail}
@@ -155,13 +157,13 @@ func (a FlowActions) interval(i int, ctx ContextFlag, constrained bool) (FlowAct
 		r.segment = new(flowActionReader)
 	}
 	seg := r.segment
-	if r.tail != nil {
+	if r.tail != nil && r.tail.plan != nil {
 		r.tail.reset(nil)
 	}
-	if r.short != nil {
+	if r.short != nil && r.short.plan != nil {
 		r.short.reset(nil)
 	}
-	if r.long != nil {
+	if r.long != nil && r.long.plan != nil {
 		r.long.reset(nil)
 	}
 	seg.commitRange(x, r.limits.segment, r, ctx, part.Start, part.End, constrained)
