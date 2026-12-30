@@ -180,6 +180,14 @@ func (a *flowActionReader) resetContext(plan *FlowActionPlan, ctx ContextFlag) {
 }
 
 func (a *flowActionReader) start(plan *FlowActionPlan, ctx ContextFlag, parent *flowActionReader, lo, hi int) {
+	// A dormant subscription owns no results. Invalidate both old
+	// commitments even if this column never starts a language cursor.
+	if z := a.lang[TrackRaw]; z != nil {
+		z.closed = false
+	}
+	if z := a.lang[TrackDecoded]; z != nil {
+		z.closed = false
+	}
 	a.init, a.local, a.partitioned, a.sized = ctx, nil, false, false
 	if a.borrowed {
 		a.raw = nil
