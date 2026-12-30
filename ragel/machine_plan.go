@@ -163,6 +163,7 @@ type machineEdge struct {
 	width      uint8
 	delimWidth uint8
 	lexical    bool
+	touchTail  bool
 }
 
 func (e *machineEdge) compileFast() {

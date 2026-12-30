@@ -151,6 +151,13 @@ func (p *FlowPlan) bindSources(inputs []FlowSource, seen [flowParts]bool) error 
 		specialized := *s.plan
 		specialized.edges = append([]machineEdge(nil), s.plan.edges...)
 		specialized.compileProbes(s.ports, &p.fields)
+		if g := s.linkedTail; g != nil {
+			for _, port := range s.ports {
+				if port.List == g {
+					specialized.compileTailEdges(port.Next, g)
+				}
+			}
+		}
 		s.plan = &specialized
 		p.sources[src.Kind] = s
 	}
@@ -178,4 +185,29 @@ func (o FlowOutput) CopyItem(dst *ListEvent) bool {
 	}
 	*dst = *o.field.item
 	return true
+}
+
+// compileTailEdges proves that every edge in a pure take loop has
+// exactly the same final list effect once the value-specific readers
+// have stopped. The field grammar itself still consumes every symbol.
+func (p *MachinePlan) compileTailEdges(role Role, g *ListProgram) {
+	for i := range p.edges {
+		e := &p.edges[i]
+		if e.take != role || int(e.next) >= len(p.rows) {
+			continue
+		}
+		row := &p.rows[e.next]
+		allowed := false
+		for c, id := range row.table {
+			if int(id) != i {
+				continue
+			}
+			if g.fields.table[c]&(listTrim|listQuote) != 0 {
+				allowed = false
+				break
+			}
+			allowed = true
+		}
+		e.touchTail = allowed
+	}
 }

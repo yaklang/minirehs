@@ -137,6 +137,14 @@ func (c *MachineCursor) feed(src []byte, final bool) (int, error) {
 					stop = used + c.remaining - 1
 				}
 				start := used
+				var tail *listScan
+				if edge.touchTail && f != nil && f.linkedTail != nil && !c.gap {
+					x := &f.pair.pair
+					if c.pos-f.start > x.event.Equal+1 && !x.forms && !x.object && x.literal == 0 && x.event.ValueID == 0 {
+						tail = x
+						f = nil
+					}
+				}
 				if edge.width != 0 && s.field.Raw.Bytes == 1 && used < stop {
 					k, nextByte := c.proveWidth(edge, row, id, src[used:stop], b, f)
 					if k > 0 {
@@ -313,6 +321,10 @@ func (c *MachineCursor) feed(src []byte, final bool) (int, error) {
 						edge = &c.plan.edges[next]
 						break
 					}
+				}
+				if tail != nil && used > start {
+					tail.event.End = c.pos - c.flow.start
+					tail.right = false
 				}
 				if bounded {
 					c.remaining -= used - start
