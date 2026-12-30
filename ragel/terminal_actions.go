@@ -6,6 +6,8 @@ package ragel
 // affects only the action lane, never the grammar or the source span.
 type TerminalActionPlan struct {
 	actions *FlowActionPlan
+	width   int
+	runs    bool
 	table   [256]byte
 }
 
@@ -13,14 +15,36 @@ func CompileTerminalActions(actions *FlowActionPlan, mapping map[byte]byte) (*Te
 	if actions == nil || actions.prog == nil || actions.parts != nil || actions.selection != nil || actions.views != 0 {
 		return nil, errGrammarLifecycle
 	}
-	p := &TerminalActionPlan{actions: actions}
+	return terminalPlan(actions, actions.max, false, mapping), nil
+}
+
+// CompileTerminalRuns augments the selected spelling with exact equality
+// to the preceding claimed operand. A nil action plan requests only this
+// relation. The comparison and replacement of each byte happen together.
+func CompileTerminalRuns(actions *FlowActionPlan, width int, mapping map[byte]byte) (*TerminalActionPlan, error) {
+	if width <= 0 || width > 64 {
+		return nil, errGrammarLifecycle
+	}
+	if actions == nil {
+		return terminalPlan(nil, width, true, mapping), nil
+	}
+	p, err := CompileTerminalActions(actions, mapping)
+	if err != nil || width > actions.max {
+		return nil, errGrammarLifecycle
+	}
+	p.width, p.runs = width, true
+	return p, nil
+}
+
+func terminalPlan(actions *FlowActionPlan, width int, runs bool, mapping map[byte]byte) *TerminalActionPlan {
+	p := &TerminalActionPlan{actions: actions, width: width, runs: runs}
 	for i := range p.table {
 		p.table[i] = byte(i)
 	}
 	for a, b := range mapping {
 		p.table[a] = b
 	}
-	return p, nil
+	return p
 }
 
 type TerminalActionStats struct {
@@ -30,6 +54,9 @@ type TerminalActionStats struct {
 // TerminalActions belongs to one reader at a time. Bind again after
 // initializing a fresh projection. Output is valid up to the next Begin.
 type TerminalActions struct {
+	recent                 [64]byte
+	n, last, owner         int
+	equal, claimed         bool
 	plan                   *TerminalActionPlan
 	reader                 *flowActionReader
 	active, started, ready bool
@@ -62,14 +89,15 @@ func (p *ListProjection) SubscribeTerminal(plan *TerminalActionPlan, dst *Termin
 }
 
 func (s *GrammarStream) bindTerminal(slot **TerminalActions, g *GrammarPlan, role Role, plan *TerminalActionPlan, dst *TerminalActions) error {
-	if dst == nil || g == nil || g.selection == nil || g.selection.role != role || s.active || *slot != nil || s.stats.Fields != 0 || plan == nil || plan.actions == nil {
+	if dst == nil || g == nil || g.selection == nil || g.selection.role != role || s.active || *slot != nil || s.stats.Fields != 0 || plan == nil || plan.width == 0 {
 		return errGrammarLifecycle
 	}
-	if dst.reader == nil {
+	if plan.actions != nil && dst.reader == nil {
 		dst.reader = new(flowActionReader)
 	}
 	dst.plan, dst.stats = plan, TerminalActionStats{}
 	dst.forms = g.selection.forms
+	dst.claimed = false
 	dst.begin(false, 0)
 	*slot = dst
 	return nil
@@ -78,6 +106,11 @@ func (s *GrammarStream) bindTerminal(slot **TerminalActions, g *GrammarPlan, rol
 func (t *TerminalActions) begin(active bool, origin int) {
 	t.active, t.started, t.ready = active, false, false
 	t.start = origin
+	if active {
+		t.n = 0
+		t.equal = t.claimed
+		t.claimed = false
+	}
 }
 
 func (t *TerminalActions) step(b byte, live bool) {
@@ -90,16 +123,26 @@ func (t *TerminalActions) step(b byte, live bool) {
 		return
 	}
 	if !t.started {
-		t.reader.reset(t.plan.actions)
+		if t.plan.actions != nil {
+			t.reader.reset(t.plan.actions)
+		}
 		t.started = true
 		t.stats.Started++
 	}
-	if len(t.reader.raw) == t.plan.actions.max {
+	if t.n == t.plan.width {
 		t.active = false
 		t.stats.OverLimit++
 		return
 	}
-	t.reader.put(t.plan.table[b])
+	c := t.plan.table[b]
+	if t.plan.runs {
+		t.equal = t.equal && t.recent[t.n] == c
+		t.recent[t.n] = c
+	}
+	if t.plan.actions != nil {
+		t.reader.put(c)
+	}
+	t.n++
 	t.stats.Symbols++
 }
 
@@ -112,15 +155,30 @@ func (t *TerminalActions) close(f *FieldFacts) {
 		t.stats.Pruned++
 		return
 	}
-	t.reader.close(false, f.RawEnd-f.RawStart)
+	if t.plan.actions != nil {
+		t.reader.close(false, f.RawEnd-f.RawStart)
+	}
+	t.equal = t.equal && t.n == t.last
 	t.ready, t.end = true, f.RawEnd
 	t.stats.Committed++
 }
 
 func (t *TerminalActions) Output(start, end int) (FlowActions, bool) {
-	if t == nil || !t.ready || t.start != start || t.end != end {
+	if t == nil || !t.ready || t.plan.actions == nil || t.start != start || t.end != end {
 		return FlowActions{}, false
 	}
 	return FlowActions{t.reader}, true
 }
 func (t *TerminalActions) Stats() TerminalActionStats { return t.stats }
+
+// Claim records a terminal occurrence. The second result is true exactly
+// when this spelling is equal to that of the preceding consecutive claim.
+// A missing claim, dead prefix, partial spelling or rebind breaks a run.
+func (t *TerminalActions) Claim(ordinal, start, end int) (valid, same bool) {
+	if t == nil || !t.ready || !t.plan.runs || t.claimed || t.start != start || t.end != end || t.n != end-start || ordinal < 0 {
+		return false, false
+	}
+	same = t.equal && ordinal > 0 && t.owner == ordinal-1
+	t.claimed, t.owner, t.last = true, ordinal, t.n
+	return true, same
+}
