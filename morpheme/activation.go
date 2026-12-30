@@ -40,3 +40,13 @@ func (f *IdentifierField) OutputJSONKeys(plan *ragel.JSONKeyPlan, out ragel.Regi
 	}
 	return f.field.OutputJSONKeys(plan, out, useNormalized, layout)
 }
+
+// ReadActivation obtains a completed decision and optional projected
+// lexemes for one declared track. It has no access to the input.
+func ReadActivation(plan *ragel.ActivationPlan, facts ragel.RegionFacts, track ragel.TrackKind, words *IdentifierField, work *ragel.LexemeWork) (uint32, bool) {
+	mask, projection, ok := plan.Activation(facts, track, words != nil, work)
+	if words != nil {
+		*words = IdentifierField{field: projection}
+	}
+	return mask, ok
+}

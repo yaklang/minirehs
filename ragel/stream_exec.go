@@ -2898,6 +2898,9 @@ func (p *Program) stepTrackSlice(sc *Scratch, tr *trackRuntime, trackKind TrackK
 		if variants != nil {
 			variants.after(trackBuf[cur], tr.acState)
 		}
+		if scope != nil && scope.activation != nil {
+			scope.activation.normalized(trackBuf[cur], cur, sc)
+		}
 		if scope != nil && scope.needs(trackBuf[cur], tr.acState) {
 			scope.push(trackBuf[cur], tr.acState, cur)
 		}
@@ -3281,6 +3284,10 @@ func (p *Program) prepareLane(data []byte, initCtx ContextFlag, opts *StreamOpti
 			decCap = min(decCap, size)
 		}
 		ensureStreamDecodeBufs(sc, decCap, opts.CompactLargeOffsets)
+		if z := sc.scopes; z != nil && z.raw.activation != nil {
+			z.raw.activation.reserve(decLimit)
+			z.norm.activation.marks = z.raw.activation.marks
+		}
 		if useC99 {
 			p.initC99Decoder(sc, n, decLimit, decCap, mode&regionDecodeModeMask)
 		} else {
@@ -3841,6 +3848,9 @@ func (p *Program) advanceRaw(data []byte, startI, n int, initCtx ContextFlag, op
 				sc.variants.raw.after(b, sc.rawTrack.acState)
 			}
 			if z := sc.scopes; z != nil {
+				if z.raw.activation != nil {
+					z.raw.activation.step(b, i)
+				}
 				if z.raw.fold.live {
 					z.raw.step(b, UnitLiteral)
 				}
@@ -4132,6 +4142,9 @@ func (p *Program) finishDecodedAndB64Stage(data []byte, initCtx ContextFlag, opt
 		}
 		if u := sc.scopes; u != nil {
 			u.norm.finish(lv.decTrackCur)
+			if u.norm.activation != nil {
+				u.norm.activation.join(sc)
+			}
 		}
 		p.finalizeTrackEOF(sc, sc.decTrack.trackRuntime, TrackDecoded, data, normView)
 		var normMaskPtr, rawMaskPtr *[4]uint64

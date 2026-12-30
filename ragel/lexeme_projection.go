@@ -68,6 +68,12 @@ type LexemeBuffer struct {
 // producer and consumer run. All coordinates are absolute half-open spans.
 // Producers visit starts in increasing order. The zero value emits nothing.
 type LexemeField struct {
+	// A subscribed projection has no source reader. A lease and identity
+	// authorize only the same physical field during its delivery.
+	owner         *regionDelivery
+	lease         uint64
+	bound         FieldOrigin
+	units         FormSpelling
 	p             *LexemeProjection
 	buf           *LexemeBuffer
 	work          *LexemeWork
@@ -117,7 +123,7 @@ func (p *LexemeProjection) BeginOutput(o RegionOutput, useNormalized bool, buf *
 }
 
 func (f *LexemeField) live() bool {
-	return f != nil && f.p != nil && (f.buf == nil || f.buf.epoch == f.epoch)
+	return f != nil && f.p != nil && (f.buf == nil || f.buf.epoch == f.epoch) && (f.owner == nil || f.lease == f.owner.lease && f.bound.Owns(f.owner.activeData))
 }
 
 func (f *LexemeField) put(s lexemeSpan) {
@@ -319,7 +325,9 @@ func (f *LexemeField) horizontal(start int, keys *JSONKeyReader) int {
 }
 
 // HasSpans reports whether this projection has facts for a consumer.
-func (f *LexemeField) HasSpans() bool { return f.live() && (f.n > 0 || f.form != nil) }
+func (f *LexemeField) HasSpans() bool {
+	return f.live() && (f.n > 0 || f.form != nil || f.units.Valid())
+}
 
 // LexemeCursor is a forward-only consumer of a projection. A chunk may
 // use only facts fully visible inside its own byte and decoder budget.
@@ -335,11 +343,23 @@ func (f *LexemeField) Cursor(chunk []byte, start int) LexemeCursor {
 	if f == nil {
 		return LexemeCursor{}
 	}
-	source := f.src
-	if f.mapping != nil {
-		source = f.origin
+	// A delivered field lends only its identity to a bounded chunk.
+	// Both its beginning and end must lie within the current lease.
+	var valid bool
+	var form attachedForm
+	if f.owner != nil {
+		valid = f.live() && start >= 0 && len(chunk) > 0 && start <= f.bound.width-len(chunk) && &chunk[0] == &f.owner.activeData[start]
+		if valid {
+			form = attachedForm{chunk, f.units}
+		}
+	} else {
+		source := f.src
+		if f.mapping != nil {
+			source = f.origin
+		}
+		valid = f.live() && f.buf != nil && start >= f.base && len(chunk) != 0 && start-f.base <= len(source)-len(chunk) && &chunk[0] == &source[start-f.base]
 	}
-	if !f.live() || f.buf == nil || start < f.base || len(chunk) == 0 || start-f.base > len(source)-len(chunk) || &chunk[0] != &source[start-f.base] {
+	if !valid {
 		if f.work != nil {
 			f.work.Rejected++
 		}
@@ -359,7 +379,7 @@ func (f *LexemeField) Cursor(chunk []byte, start int) LexemeCursor {
 			}
 		}
 	}
-	return LexemeCursor{field: f, begin: start, end: start + len(chunk), i: first}
+	return LexemeCursor{field: f, begin: start, end: start + len(chunk), i: first, form: form}
 }
 
 func (c *LexemeCursor) take(kind byte, start, at, remaining int) *lexemeSpan {

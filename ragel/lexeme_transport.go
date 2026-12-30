@@ -105,13 +105,22 @@ func (c *LexemeCursor) FormByte(b []byte, at, view int) (value byte, width int) 
 	if len(b) < width {
 		return 0, 0
 	}
-	if c != nil && uint(view) < uint(len(c.form.value)) && uint(at) < uint(len(c.form.source)) && &b[0] == &c.form.source[at] && c.form.Valid() {
+	if c != nil && uint(view) < uint(len(c.form.value)) && c.sameFormSource(b, at, width) && c.form.Valid() {
+		if f := c.field; f != nil && f.work != nil && f.units.Valid() {
+			f.work.BorrowedFormUnits++
+		}
 		return c.form.value[view], width
 	}
 	if c != nil && c.field.live() && at >= c.begin && at < c.end {
 		f := c.field
 		offset := at - f.base
-		if f.mapping == nil && &f.src[offset] == &b[0] {
+		if f.owner != nil {
+			if c.sameFormSource(b, at, width) {
+				if s := c.take(spanForm, at, at, len(b)); s != nil {
+					return byte(s.raw), s.end - at
+				}
+			}
+		} else if f.mapping == nil && &f.src[offset] == &b[0] {
 			if width > c.end-at {
 				return 0, 0
 			}
@@ -153,4 +162,19 @@ func (c *LexemeCursor) FormByte(b []byte, at, view int) (value byte, width int) 
 type attachedForm struct {
 	source []byte
 	FormSpelling
+}
+
+// A whole-field attachment starts at zero. A projection prepared from
+// a chunk must not advance across the end of that chunk.
+func (c *LexemeCursor) sameFormSource(b []byte, at, width int) bool {
+	off := at
+	if f := c.field; f != nil && f.owner != nil {
+		if at < c.begin || at > c.end-width {
+			return false
+		}
+		if len(c.form.source) != f.bound.width {
+			off -= c.begin
+		}
+	}
+	return off >= 0 && off <= len(c.form.source)-width && &c.form.source[off] == &b[0]
 }

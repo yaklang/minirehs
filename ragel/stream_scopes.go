@@ -35,28 +35,32 @@ func scopeTerm(a []acItem, k int, text string) []acItem {
 // A fork inherits only bounded reducer state and already committed
 // symbols. No prefix of the source or derived spelling is fed twice.
 type scopeProgram struct {
-	keys         *JSONKeyPlan
-	keyRoles     uint64
-	fold         *SymbolFold
-	text         scopedTextPlan
-	declarations declarationProgram
-	wake         [256]bool
-	elements     *ElementPlan
+	activation      *ActivationPlan
+	activationRoles uint64
+	keys            *JSONKeyPlan
+	keyRoles        uint64
+	fold            *SymbolFold
+	text            scopedTextPlan
+	declarations    declarationProgram
+	wake            [256]bool
+	elements        *ElementPlan
 }
 type scopeViews struct {
+	labels                      *[2]activationColumn
 	raw, norm, escaped, percent scopeLane
 }
 type scopeLane struct {
-	keys     *keyProjection
-	fold     symbolLane
-	text     *scopedTextStream
-	decls    *declarationStream
-	plan     *scopeProgram
-	scopes   []*scopeSymbols
-	idle     bool
-	width    int
-	done     bool
-	elements elementStream
+	activation *activationColumn
+	keys       *keyProjection
+	fold       symbolLane
+	text       *scopedTextStream
+	decls      *declarationStream
+	plan       *scopeProgram
+	scopes     []*scopeSymbols
+	idle       bool
+	width      int
+	done       bool
+	elements   elementStream
 }
 
 func (p *scopeProgram) augment(a []acItem) []acItem {
@@ -69,6 +73,9 @@ func (p *scopeProgram) augment(a []acItem) []acItem {
 }
 func newScopeViews(p *scopeProgram, ac *acDFA) *scopeViews {
 	set := new(scopeViews)
+	if p.activation != nil {
+		set.labels = new([2]activationColumn)
+	}
 	for _, x := range []*scopeLane{&set.raw, &set.norm, &set.escaped, &set.percent} {
 		x.scopes = ac.scopes
 		if p.keys != nil && (x == &set.raw || x == &set.norm) {
@@ -92,6 +99,16 @@ func newScopeViews(p *scopeProgram, ac *acDFA) *scopeViews {
 	return set
 }
 func (v *scopeViews) reset(role FieldRole, n int) {
+	if v.labels != nil {
+		if v.raw.plan.activationRoles&(uint64(1)<<role) != 0 {
+			v.raw.activation, v.norm.activation = &v.labels[0], &v.labels[1]
+			v.raw.activation.start(v.raw.plan.activation)
+			v.raw.activation.marks = v.raw.activation.marks[:0]
+			v.norm.activation.start(v.raw.plan.activation)
+		} else {
+			v.raw.activation, v.norm.activation = nil, nil
+		}
+	}
 	v.raw.fold.start(v.raw.plan.fold, role, n)
 	if v.raw.keys != nil {
 		on := v.raw.plan.keyRoles&(uint64(1)<<role) != 0
@@ -162,6 +179,9 @@ func (x *scopeLane) push(b byte, state, i int) {
 }
 func (x *scopeLane) finish(n int) {
 	x.width = n
+	if x.activation != nil {
+		x.activation.scan.seal(n)
+	}
 	if x.keys != nil {
 		x.keys.finish(x.plan.keys, n)
 	}

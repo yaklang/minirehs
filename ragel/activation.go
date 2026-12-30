@@ -3,6 +3,7 @@ package ragel
 import (
 	"errors"
 	"math/bits"
+	"strconv"
 )
 
 // Classes used by an ActivationPlan's SymbolMap. The map, escapes, word
@@ -58,6 +59,7 @@ type ActivationSpec struct {
 // A field uses constant stack space, one token of lookahead and at most 32
 // first-occurrence witnesses. The projection buffer is optional.
 type ActivationPlan struct {
+	depthLabel string
 	activationDFA
 	byteClass                  [256]uint8
 	wordClass                  [64]uint8
@@ -93,7 +95,7 @@ func (p *LexemeProjection) CompileActivation(s ActivationSpec) (*ActivationPlan,
 			}
 		}
 	}
-	a := &ActivationPlan{source: p, byteClass: s.ByteClass,
+	a := &ActivationPlan{depthLabel: "depth>=" + strconv.Itoa(s.DepthLimit), source: p, byteClass: s.ByteClass,
 		word: s.Word, space: s.Space, number: s.Number, shift: s.WordShift,
 		attributes: s.AttributeWords, heads: s.HeadClasses, wide: s.WideTag,
 		initial: s.SlashInitial, depthLimit: s.DepthLimit, effects: s.Effects}
