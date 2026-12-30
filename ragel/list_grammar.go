@@ -24,6 +24,7 @@ const (
 
 type ListProgram struct {
 	sketch            *uint64
+	nameAux           *ASCIIClassifier
 	members           *memberProjection
 	values            *ExactWords
 	fields            *listActions
@@ -137,6 +138,7 @@ type ListReader struct {
 
 type listScan struct {
 	sketch                        uint64
+	auxiliary                     uint16
 	keySpelling, selectedSpelling ListFormEvidence
 	ledger                        *ListValues
 	slot                          uint8
@@ -283,6 +285,9 @@ func (r *ListReader) beginPair(at int, extra bool) {
 	if g.sketch != nil {
 		r.pair.sketch = *g.sketch
 	}
+	if g.nameAux != nil {
+		r.pair.auxiliary = 1
+	}
 	if m := g.members; m != nil {
 		r.pair.memberStart = at
 		r.pair.marks = m.terms.windows.start()
@@ -341,6 +346,9 @@ func (s *listScan) name(g *ListProgram, b byte, at int, space bool, proof *listC
 	s.hash = (s.hash ^ uint32(b)) * 16777619
 	if g.sketch != nil {
 		s.sketch = spellingNext(s.sketch, b)
+	}
+	if s.auxiliary != 0 {
+		s.auxiliary = g.nameAux.next[s.auxiliary][b]
 	}
 	if d := g.compact; d != nil {
 		s.head = d.step(s.head, d.symbol[b])
@@ -422,6 +430,9 @@ func (s *listScan) equal(g *ListProgram, at int, raw []byte, names *ListNames, s
 		e.NameClasses, e.NameForms = s.pendingClasses|last.nameEnd, last.forms
 		if d.nameSide != nil {
 			e.NameForms = d.nameSideOut[s.nameSideState]
+		}
+		if s.auxiliary != 0 {
+			e.NameForms |= g.nameAux.output[s.auxiliary]
 		}
 		e.NameMatch = s.actions&listHeadContains != 0 || last.exact
 		e.BadName = s.actions&listHeadInvalid != 0 || e.Start == at
