@@ -467,6 +467,10 @@ func (r *RollupReader) Put(b byte)          { r.state.put(b) }
 func (r *RollupReader) Finish() Rollup      { return r.state.finish() }
 
 func (r *rollupState) completeKnownSlice(chunk []byte, asciiOnly bool) {
+	_, _, _ = r.completeKnownSliceMask(chunk, asciiOnly)
+}
+
+func (r *rollupState) completeKnownSliceMask(chunk []byte, asciiOnly bool) (retM0, retM1 uint64, haveMask bool) {
 	p := r.plan
 	n := len(chunk)
 	out := &r.out
@@ -498,7 +502,12 @@ func (r *rollupState) completeKnownSlice(chunk []byte, asciiOnly bool) {
 			out.Entropy, out.Spread = 0, 0
 			out.Complete, out.EntropyKnown = true, true
 			r.finalized = true
-			return
+			if b0 < 128 {
+				bit := uint64(1) << (b0 & 63)
+				hi := uint64(b0 >> 6)
+				return bit & (hi - 1), bit & -hi, true
+			}
+			return 0, 0, false
 		}
 		b1 := chunk[1]
 		op1 := &p.symbols[b1]
@@ -530,7 +539,12 @@ func (r *rollupState) completeKnownSlice(chunk []byte, asciiOnly bool) {
 		out.Spread = 0
 		out.Complete, out.EntropyKnown = true, true
 		r.finalized = true
-		return
+		if (b0 | b1) < 128 {
+			bit0, hi0 := uint64(1)<<(b0&63), uint64(b0>>6)
+			bit1, hi1 := uint64(1)<<(b1&63), uint64(b1>>6)
+			return (bit0 & (hi0 - 1)) | (bit1 & (hi1 - 1)), (bit0 & -hi0) | (bit1 & -hi1), true
+		}
+		return 0, 0, false
 	}
 
 	mid := n >> 1
@@ -737,6 +751,7 @@ func (r *rollupState) completeKnownSlice(chunk []byte, asciiOnly bool) {
 			out.Entropy = max(0., fieldLog2[n]-sum/float64(n))
 		}
 		out.Spread = 0
+		retM0, retM1, haveMask = mask0, mask1, true
 	} else if countWin == 0 {
 		r.repeated = [4]uint64{}
 		r.used = 0
@@ -982,4 +997,5 @@ func (r *rollupState) completeKnownSlice(chunk []byte, asciiOnly bool) {
 	out.Complete = true
 	out.EntropyKnown = true
 	r.finalized = true
+	return retM0, retM1, haveMask
 }

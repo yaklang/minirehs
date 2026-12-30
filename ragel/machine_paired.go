@@ -123,6 +123,300 @@ func stepPostForkFold(r *flowFold, b byte) {
 	}
 }
 
+func stepPostForkFoldPair(tr, td *flowFold, b byte) {
+	if (tr.phrase != nil && !tr.phrase.stopped) || (tr.exact != nil && tr.node != 0) || tr.dist != nil ||
+		(td.phrase != nil && !td.phrase.stopped) || (td.exact != nil && td.node != 0) || td.dist != nil ||
+		tr.word != td.word || tr.forms != td.forms {
+		stepPostForkFold(tr, b)
+		stepPostForkFold(td, b)
+		return
+	}
+	if hr := tr.roll; hr != nil {
+		if hr.histogram {
+			hr.wide[b]++
+			hr.out.Width++
+		} else if hr.plan != nil && !hr.finalized {
+			hr.put(b)
+		}
+	}
+	if hd := td.roll; hd != nil {
+		if hd.histogram {
+			hd.wide[b]++
+			hd.out.Width++
+		} else if hd.plan != nil && !hd.finalized {
+			hd.put(b)
+		}
+	}
+	if w := tr.word; w != nil {
+		fw := w.fast[b]
+		if fw.code != 0 {
+			c := int(fw.code)
+			s1, s2 := int(fw.s1), int(fw.s2)
+			hR := w.out[tr.run.base+c]
+			hD := hR
+			if td.run.base != tr.run.base {
+				hD = w.out[td.run.base+c]
+			}
+			tr.run.span.Hits |= hR
+			tr.run.span.Tags |= fw.tags
+			tr.run.base, tr.run.prev = tr.run.prev+s1, s2
+			if tr.at < 3 {
+				tr.at++
+				if tr.at == 3 {
+					tr.initial = hR
+				}
+			}
+			td.run.span.Hits |= hD
+			td.run.span.Tags |= fw.tags
+			td.run.base, td.run.prev = td.run.prev+s1, s2
+			if td.at < 3 {
+				td.at++
+				if td.at == 3 {
+					td.initial = hD
+				}
+			}
+		} else {
+			tr.whole = false
+			td.whole = false
+			if w.followedBy[b>>6]&(1<<(b&63)) != 0 {
+				tr.followed |= tr.initial
+				td.followed |= td.initial
+			}
+			tr.at, tr.initial, tr.run.base, tr.run.prev = 0, 0, 0, 0
+			td.at, td.initial, td.run.base, td.run.prev = 0, 0, 0, 0
+		}
+	}
+	if fm := tr.forms; fm != nil && (tr.state|td.state) != 0 {
+		if fm.flat != nil {
+			fa := int(fm.alpha[b])
+			if tr.state != 0 {
+				tr.state = fm.flat[int(tr.state)+fa]
+			}
+			if td.state != 0 {
+				td.state = fm.flat[int(td.state)+fa]
+			}
+		} else {
+			if tr.state != 0 {
+				tr.state = fm.next[tr.state][b]
+			}
+			if td.state != 0 {
+				td.state = fm.next[td.state][b]
+			}
+		}
+	}
+}
+
+func stepPostForkFoldPct(r *flowFold, b1, b2 byte) {
+	if (r.phrase != nil && !r.phrase.stopped) || (r.exact != nil && r.node != 0) || r.dist != nil {
+		r.put('%')
+		r.put(b1)
+		r.put(b2)
+		return
+	}
+	if roll := r.roll; roll != nil {
+		if roll.histogram {
+			roll.wide['%']++
+			roll.wide[b1]++
+			roll.wide[b2]++
+			roll.out.Width += 3
+		} else if roll.plan != nil && !roll.finalized {
+			roll.put('%')
+			roll.put(b1)
+			roll.put(b2)
+		}
+	}
+	if w := r.word; w != nil {
+		fw0 := w.fast['%']
+		if fw0.code == 0 {
+			r.whole = false
+			if w.followedBy[0]&(1<<'%') != 0 {
+				r.followed |= r.initial
+			}
+			fw1 := w.fast[b1]
+			fw2 := w.fast[b2]
+			if fw1.code != 0 && fw2.code != 0 {
+				h1 := w.out[int(fw1.code)]
+				b := int(fw1.s2) + int(fw2.s1)
+				h2 := w.out[b+int(fw2.code)]
+				r.run.span.Hits |= h1 | h2
+				r.run.span.Tags |= fw1.tags | fw2.tags
+				r.run.base = b
+				r.run.prev = int(fw2.s2)
+				r.at, r.initial = 2, 0
+			} else {
+				r.at, r.initial, r.run.base, r.run.prev = 0, 0, 0, 0
+				r.projectWord(b1)
+				r.projectWord(b2)
+			}
+		} else {
+			r.projectWord('%')
+			r.projectWord(b1)
+			r.projectWord(b2)
+		}
+	}
+	if fm := r.forms; fm != nil && r.state != 0 {
+		if fm.flat != nil {
+			s := fm.flat[int(r.state)+int(fm.alpha['%'])]
+			if s != 0 {
+				s = fm.flat[int(s)+int(fm.alpha[b1])]
+				if s != 0 {
+					s = fm.flat[int(s)+int(fm.alpha[b2])]
+				}
+			}
+			r.state = s
+		} else {
+			s := fm.next[r.state]['%']
+			if s != 0 {
+				s = fm.next[s][b1]
+				if s != 0 {
+					s = fm.next[s][b2]
+				}
+			}
+			r.state = s
+		}
+	}
+}
+
+func (l *grammarLane) stepPostForkRawPct(s *GrammarStream, v *ViewFacts, b1, b2 byte, p0 int) bool {
+	st := &l.surfaceState
+	op0 := &s.plan.laneOps['%']
+	op1 := &s.plan.laneOps[b1]
+	op2 := &s.plan.laneOps[b2]
+	inQuote := l.quote != 0 && op0.fastInQuote && op1.fastInQuote && op2.fastInQuote && !st.line && !st.block && !st.infix && !l.escape && (st.utf8 == 0 || st.utf8 == 12)
+	cleanUnquoted := false
+	if !inQuote {
+		cleanUnquoted = l.quote == 0 && !l.haveIdent && !st.pending && !st.line && !st.block && !st.infix && (st.utf8 == 0 || st.utf8 == 12) && !l.escape &&
+			!l.expr.pending && !l.expr.number.active && op0.lookaheadPercent &&
+			v.Expr.State != Unsubscribed && l.expr.value.kind == 0 &&
+			s.plan.expr.ops['%'].before.code == 0
+		if !cleanUnquoted {
+			return false
+		}
+	}
+	j := s.plan.lex.combined
+	q0 := j.next[int(l.ac[0])+int(op0.lexAlpha)]
+	q1 := j.next[int(q0&32767)+int(op1.lexAlpha)]
+	q2 := j.next[int(q1&32767)+int(op2.lexAlpha)]
+	if (q0 | q1 | q2) >= 32768 {
+		return false
+	}
+
+	if l.right != 0 {
+		l.accept(s, v, l.right, p0)
+		l.right = 0
+	}
+	i := v.Bytes
+	const bit0 = uint64(1) << '%'
+	seen0 := v.Mask[0]&bit0 != 0
+	v.Mask[0] |= bit0
+	bit1 := uint64(1) << (b1 & 63)
+	m1 := &v.Mask[b1>>6]
+	seen1 := *m1&bit1 != 0
+	*m1 |= bit1
+	bit2 := uint64(1) << (b2 & 63)
+	m2 := &v.Mask[b2>>6]
+	seen2 := *m2&bit2 != 0
+	*m2 |= bit2
+	st.seen = seen2
+
+	s0 := shapeStep[l.lastKind&31]['%']
+	s1 := shapeStep[s0.kind&31][b1]
+	s2 := shapeStep[s1.kind&31][b2]
+	v.Atoms += int(s0.add) + int(s1.add) + int(s2.add)
+	v.Boundaries |= s0.bound | s1.bound | s2.bound
+	l.lastKind = s2.kind
+
+	t := s.plan.surface
+	v.Surface.Flags |= op0.surfFlags | op1.surfFlags | op2.surfFlags
+	if t.Syntax {
+		if i&31 <= 28 {
+			st.window.cur += op0.win + op1.win + op2.win
+		} else {
+			wins := [3]uint64{op0.win, op1.win, op2.win}
+			for k := 0; k < 3; k++ {
+				ik := i + k
+				st.window.cur += wins[k]
+				if ik&31 == 31 {
+					if ik >= 63 {
+						st.window.consider(ik + 1)
+					}
+					st.window.prev, st.window.cur = st.window.cur, 0
+				}
+			}
+		}
+	}
+	if op0.total0 >= 0 {
+		v.Surface.Totals[op0.total0]++
+		if op0.total1 >= 0 {
+			v.Surface.Totals[op0.total1]++
+			for m := op0.totalsMore; m != 0; m &= m - 1 {
+				v.Surface.Totals[bits.TrailingZeros8(m)]++
+			}
+		}
+	}
+	if op1.total0 >= 0 {
+		v.Surface.Totals[op1.total0]++
+		if op1.total1 >= 0 {
+			v.Surface.Totals[op1.total1]++
+			for m := op1.totalsMore; m != 0; m &= m - 1 {
+				v.Surface.Totals[bits.TrailingZeros8(m)]++
+			}
+		}
+	}
+	if op2.total0 >= 0 {
+		v.Surface.Totals[op2.total0]++
+		if op2.total1 >= 0 {
+			v.Surface.Totals[op2.total1]++
+			for m := op2.totalsMore; m != 0; m &= m - 1 {
+				v.Surface.Totals[bits.TrailingZeros8(m)]++
+			}
+		}
+	}
+	v.Surface.Trimmed = i + 3 - st.leading
+	if op0.counted {
+		v.Surface.Count++
+		if !seen0 {
+			v.Surface.Distinct++
+		}
+	}
+	if op1.counted {
+		v.Surface.Count++
+		if !seen1 {
+			v.Surface.Distinct++
+		}
+	}
+	if op2.counted {
+		v.Surface.Count++
+		if !seen2 {
+			v.Surface.Distinct++
+		}
+	}
+	if v.Words&t.Interior != 0 {
+		st.priorMarker = true
+	}
+	if cleanUnquoted {
+		st.maybeLine = false
+		if active := s.field.Active; active&(ProjectGroups|ProjectIslands) != 0 {
+			l.candidate.valid = false
+			if l.expr.top != 0 {
+				l.expr.boundary(s, v)
+			} else {
+				l.expr.value = exprOperand{}
+				l.expr.gap = 0
+			}
+		}
+	}
+	st.previous = b1
+	l.last = b2
+	l.ac[0] = q2
+	l.suffix = 0
+	l.prevIdent = (l.prevIdent << 3) | 3
+	v.Bytes = i + 3
+	s.field.RawEnd = p0 + 3
+	s.stats.MatcherSteps += 3
+	return true
+}
+
 func stepPostForkTermAgg(term *flowFold, agg *rollupState, b byte) {
 	term.projectWord(b)
 	if agg.histogram {
@@ -201,11 +495,23 @@ func (l *grammarLane) stepPostForkLane(s *GrammarStream, v *ViewFacts, b byte, s
 
 	t := s.plan.surface
 	fastKind := op.kind
-	inCleanQuote := l.quote != 0 && op.fastInQuote && !st.line && !st.block && !st.infix && !l.escape && st.utf8 == 0
-	cleanUnquoted := l.quote == 0 && !st.pending && !st.line && !st.block && !st.infix && st.utf8 == 0 && !l.escape && !l.expr.pending
+	inCleanQuote := l.quote != 0 && op.fastInQuote && !st.line && !st.block && !st.infix && !l.escape && (st.utf8 == 0 || st.utf8 == 12)
+	cleanUnquoted := l.quote == 0 && !st.pending && !st.line && !st.block && !st.infix && (st.utf8 == 0 || st.utf8 == 12) && !l.escape && !l.expr.pending
 	isEscCloseCancel := escMode == pfEscClose && s.escape.unbound && v.Expr.State != Unsubscribed && cleanUnquoted
+	numContinue := false
+	numEnded := false
+	if !inCleanQuote && !isEscCloseCancel && cleanUnquoted && l.expr.number.active {
+		if !l.expr.number.hex && !l.expr.number.exp && b-'0' <= 9 {
+			numContinue = true
+		} else if fastKind == lanePlainSpace || (fastKind == lanePlainPunct && b != '.' && b != '+' && b != '-') {
+			numEnded = true
+		} else if fastKind == laneSlow && hasNext && op.lookaheadPunct && b != '.' && b != '+' && b != '-' && s.plan.noTwoByteToken(b, nextB, l.last) {
+			fastKind = lanePlainPunct
+			numEnded = true
+		}
+	}
 	isEscOpenFast := false
-	if !inCleanQuote && !isEscCloseCancel && fastKind == laneSlow && cleanUnquoted && !l.expr.number.active {
+	if !inCleanQuote && !isEscCloseCancel && !numContinue && !numEnded && fastKind == laneSlow && cleanUnquoted && !l.expr.number.active {
 		if escMode == pfEscOpen && op.lookaheadPercent {
 			isEscOpenFast = true
 			fastKind = lanePlainPunct
@@ -213,7 +519,7 @@ func (l *grammarLane) stepPostForkLane(s *GrammarStream, v *ViewFacts, b byte, s
 			fastKind = lanePlainPunct
 		}
 	}
-	if inCleanQuote || isEscCloseCancel || (fastKind != laneSlow && cleanUnquoted && !l.expr.number.active) {
+	if inCleanQuote || isEscCloseCancel || numContinue || numEnded || (fastKind != laneSlow && cleanUnquoted && !l.expr.number.active) {
 		st.previous = l.last
 		v.Surface.Flags |= op.surfFlags
 		if t.Syntax {
@@ -255,8 +561,19 @@ func (l *grammarLane) stepPostForkLane(s *GrammarStream, v *ViewFacts, b byte, s
 			l.expr.number.active = false
 			l.haveIdent = false
 			l.candidate.valid = false
+		} else if numContinue {
+			st.maybeLine = false
+			num := &l.expr.number
+			num.append(10, int64(b-'0'))
+			if num.point {
+				num.frac++
+			}
+			num.span.End, num.span.RawEnd = i+1, end
 		} else if l.quote == 0 {
 			st.maybeLine = false
+			if numEnded {
+				l.expr.endNumber(s, v)
+			}
 			active := s.field.Active
 			switch fastKind {
 			case lanePlainAlpha:
@@ -477,45 +794,62 @@ func (s *GrammarStream) postForkSpan(a *spanProgram, row *machineRow, id uint16,
 				if h1 >= 0 && h2 >= 0 {
 					p0 := pos + n
 					if f != nil {
-						stepPostForkFlow1(f, '%', p0, gap)
-						stepPostForkFlow1(f, b1, p0+1, gap)
-						stepPostForkFlow1(f, b2, p0+2, gap)
+						if f.linkedTail != nil && f.source.plainTail && !gap {
+							scan := &f.pair.pair
+							at := p0 - f.start
+							if at-scan.event.Equal-1 > 0 && !scan.object && scan.literal == 0 && scan.event.ValueID == 0 && !scan.forms {
+								scan.event.End = at + 3
+								scan.right = false
+							} else {
+								stepPostForkFlow1(f, '%', p0, gap)
+								stepPostForkFlow1(f, b1, p0+1, gap)
+								stepPostForkFlow1(f, b2, p0+2, gap)
+							}
+						} else {
+							stepPostForkFlow1(f, '%', p0, gap)
+							stepPostForkFlow1(f, b1, p0+1, gap)
+							stepPostForkFlow1(f, b2, p0+2, gap)
+						}
 					}
-					s.field.RawEnd = p0 + 1
-					if hasListeners {
-						stepPostForkFold(tr, '%')
-					} else if termAgg {
-						stepPostForkTermAgg(&s.raw.terminal, hr, '%')
-					}
-					s.raw.stepPostForkLane(s, &s.field.Raw, '%', p0, p0+1, true, b1, pfEscOpen)
-					s.escape.start = p0
-					s.escape.n = 1
-
-					s.field.RawEnd = p0 + 2
-					if hasListeners {
-						stepPostForkFold(tr, b1)
-					} else if termAgg {
-						stepPostForkTermAgg(&s.raw.terminal, hr, b1)
-					}
-					s.escape.digit = int8(h1)
-					s.raw.stepPostForkLane(s, &s.field.Raw, b1, p0+1, p0+2, true, b2, pfEscNone)
-					s.escape.first, s.escape.firstAt, s.escape.high = b1, p0+1, byte(h1)<<4
-					s.escape.n = 2
-
-					s.field.RawEnd = p0 + 3
-					if hasListeners {
-						stepPostForkFold(tr, b2)
-					} else if termAgg {
-						stepPostForkTermAgg(&s.raw.terminal, hr, b2)
-					}
-					s.escape.digit = int8(h2)
 					has3 := n+3 < len(src) && row.table[src[n+3]] == id
 					var b3 byte
 					if has3 {
 						b3 = src[n+3]
 					}
-					s.raw.stepPostForkLane(s, &s.field.Raw, b2, p0+2, p0+3, has3, b3, pfEscClose)
-					s.escape.n = 0
+					if hasListeners && s.raw.stepPostForkRawPct(s, &s.field.Raw, b1, b2, p0) {
+						stepPostForkFoldPct(tr, b1, b2)
+					} else {
+						s.field.RawEnd = p0 + 1
+						if hasListeners {
+							stepPostForkFold(tr, '%')
+						} else if termAgg {
+							stepPostForkTermAgg(&s.raw.terminal, hr, '%')
+						}
+						s.raw.stepPostForkLane(s, &s.field.Raw, '%', p0, p0+1, true, b1, pfEscOpen)
+						s.escape.start = p0
+						s.escape.n = 1
+
+						s.field.RawEnd = p0 + 2
+						if hasListeners {
+							stepPostForkFold(tr, b1)
+						} else if termAgg {
+							stepPostForkTermAgg(&s.raw.terminal, hr, b1)
+						}
+						s.escape.digit = int8(h1)
+						s.raw.stepPostForkLane(s, &s.field.Raw, b1, p0+1, p0+2, true, b2, pfEscNone)
+						s.escape.first, s.escape.firstAt, s.escape.high = b1, p0+1, byte(h1)<<4
+						s.escape.n = 2
+
+						s.field.RawEnd = p0 + 3
+						if hasListeners {
+							stepPostForkFold(tr, b2)
+						} else if termAgg {
+							stepPostForkTermAgg(&s.raw.terminal, hr, b2)
+						}
+						s.escape.digit = int8(h2)
+						s.raw.stepPostForkLane(s, &s.field.Raw, b2, p0+2, p0+3, has3, b3, pfEscClose)
+						s.escape.n = 0
+					}
 
 					decB := byte(h1<<4 | h2)
 					s.field.Derived.Boundaries |= MorphBoundDecodeDelta | MorphBoundEncEscape
@@ -638,9 +972,10 @@ func (s *GrammarStream) postForkSpan(a *spanProgram, row *machineRow, id uint16,
 			}
 			s.field.RawEnd = p0 + 1
 			if hasListeners {
-				stepPostForkFold(tr, b)
+				stepPostForkFoldPair(tr, td, b)
 			} else if termAgg {
 				stepPostForkTermAgg(&s.raw.terminal, hr, b)
+				stepPostForkTermAgg(&s.derived.terminal, hd, b)
 			}
 			has1 := n+1 < len(src) && row.table[src[n+1]] == id
 			var b1 byte
@@ -649,11 +984,6 @@ func (s *GrammarStream) postForkSpan(a *spanProgram, row *machineRow, id uint16,
 			}
 			s.raw.stepPostForkLane(s, &s.field.Raw, b, p0, p0+1, has1, b1, pfEscNone)
 			s.stats.DerivedBytes++
-			if hasListeners {
-				stepPostForkFold(td, b)
-			} else if termAgg {
-				stepPostForkTermAgg(&s.derived.terminal, hd, b)
-			}
 			has1Der := has1 && isPlainPostForkByte(view, b1) && s.stats.DerivedBytes < limit
 			s.derived.stepPostForkLane(s, &s.field.Derived, b, p0, p0+1, has1Der, b1, pfEscNone)
 			s.stats.RawBytes++
@@ -695,20 +1025,39 @@ func (s *GrammarStream) pairedSymbols(a *spanProgram, src []byte, b byte, pos in
 	sr, m := &l.surfaceState, &d.surfaceState
 	if a.word == nil || d.stopped || a.sym[b] == 0 ||
 		l.escape || d.escape ||
-		l.expr.number.active || d.expr.number.active ||
 		l.expr.pending || d.expr.pending ||
-		sr.pending || sr.line || sr.block || sr.infix || sr.utf8 != 0 ||
-		m.pending || m.line || m.block || m.infix || m.utf8 != 0 ||
+		sr.pending || sr.line || sr.block || sr.infix || (sr.utf8 != 0 && sr.utf8 != 12) ||
+		m.pending || m.line || m.block || m.infix || (m.utf8 != 0 && m.utf8 != 12) ||
 		s.json.pending() {
 		return 0, b
 	}
 	v, u := &s.field.Raw, &s.field.Derived
-	active := s.field.Active
-	canStartIdent := b < '0' || b > '9' || v.Expr.State == Unsubscribed
-	if !l.haveIdent && l.quote == 0 {
-		if !canStartIdent {
+	decR := l.expr.number.active
+	decD := d.expr.number.active
+	startDecR, startDecD := false, false
+	if decR {
+		if l.quote != 0 || l.haveIdent || l.expr.number.hex || l.expr.number.exp || b-'0' > 9 {
 			return 0, b
 		}
+	} else if !l.haveIdent && l.quote == 0 && b >= '0' && b <= '9' && v.Expr.State != Unsubscribed {
+		if len(src) < 2 || src[1]-'0' > 9 {
+			return 0, b
+		}
+		startDecR = true
+	}
+	if decD {
+		if d.quote != 0 || d.haveIdent || d.expr.number.hex || d.expr.number.exp || b-'0' > 9 {
+			return 0, b
+		}
+	} else if !d.haveIdent && d.quote == 0 && b >= '0' && b <= '9' && u.Expr.State != Unsubscribed {
+		if len(src) < 2 || src[1]-'0' > 9 {
+			return 0, b
+		}
+		startDecD = true
+	}
+	decimalOnly := decR || decD || startDecR || startDecD
+	active := s.field.Active
+	if !decR && !startDecR && !l.haveIdent && l.quote == 0 {
 		l.right = 0
 		if active&(ProjectGroups|ProjectIslands) != 0 {
 			if active&ProjectIslands != 0 {
@@ -719,10 +1068,7 @@ func (s *GrammarStream) pairedSymbols(a *spanProgram, src []byte, b byte, pos in
 		}
 		sr.maybeLine = false
 	}
-	if !d.haveIdent && d.quote == 0 {
-		if !(b < '0' || b > '9' || u.Expr.State == Unsubscribed) {
-			return 0, b
-		}
+	if !decD && !startDecD && !d.haveIdent && d.quote == 0 {
 		d.right = 0
 		if active&(ProjectGroups|ProjectIslands) != 0 {
 			if active&ProjectIslands != 0 {
@@ -827,9 +1173,17 @@ func (s *GrammarStream) pairedSymbols(a *spanProgram, src []byte, b byte, pos in
 	prior, last := l.last, l.last
 
 	// 1. Peel up to 3 bytes until lastKind and WordPlan 2-byte trigram states converge across both lanes.
-	for n == 0 || atR < 3 || atD < 3 || prevR != prevD || baseR != baseD {
+	// A dictionary output may interrupt this prefix before the two
+	// histories agree. In that case the next symbol belongs to the
+	// caller, and each spelling must keep its own trigram state.
+	converged := false
+	for {
+		if n > 0 && atR >= 3 && atD >= 3 && prevR == prevD && baseR == baseD {
+			converged = true
+			break
+		}
 		op := a.sym[b]
-		if op == 0 {
+		if op == 0 || (decimalOnly && b-'0' > 9) {
 			break
 		}
 		alpha := int(j.alpha[b])
@@ -842,6 +1196,35 @@ func (s *GrammarStream) pairedSymbols(a *spanProgram, src []byte, b byte, pos in
 			break
 		}
 		acR, acD = nextR, nextD
+		if decimalOnly {
+			if n == 0 {
+				if startDecR {
+					l.expr.number.start(GrammarSpan{pos, pos + 1, v.Bytes, v.Bytes + 1}, b, false)
+					l.candidate.valid = false
+					sr.maybeLine = false
+					decR = true
+				} else if decR {
+					l.expr.number.append(10, int64(b-'0'))
+					sr.maybeLine = false
+				}
+				if startDecD {
+					d.expr.number.start(GrammarSpan{pos, pos + 1, u.Bytes, u.Bytes + 1}, b, false)
+					d.candidate.valid = false
+					m.maybeLine = false
+					decD = true
+				} else if decD {
+					d.expr.number.append(10, int64(b-'0'))
+					m.maybeLine = false
+				}
+			} else {
+				if decR {
+					l.expr.number.append(10, int64(b-'0'))
+				}
+				if decD {
+					d.expr.number.append(10, int64(b-'0'))
+				}
+			}
+		}
 
 		if f != nil {
 			f.put(b, pos+n, gap)
@@ -956,108 +1339,168 @@ func (s *GrammarStream) pairedSymbols(a *spanProgram, src []byte, b byte, pos in
 	}
 
 	// 2. Converged fast loop: single WordPlan lookup, zero-load morphology, selfMask Forms skip.
-	if n > 0 && n < capSpan && a.sym[b] != 0 {
+	if converged && a.sym[b] != 0 && (!decimalOnly || b-'0' <= 9) {
 		atomCommon0 := atomsCommon
 		prevHi := uint64(kind - 1)
 		var numIdent uint64
-		for {
-			op := a.sym[b]
-			if op == 0 {
-				break
+		if bothWide && f == nil && spec == nil && (stepFSR|stepFSD) == 0 && !decimalOnly {
+			jNext := j.next
+			jAlpha := &j.alpha
+			wFast := &w.fast
+			wOut := w.out
+			sym := &a.sym
+			hrWide := &hr.wide
+			hdWide := &hd.wide
+			for {
+				op := sym[b]
+				if op == 0 {
+					break
+				}
+				alpha := int(jAlpha[b])
+				nextR := jNext[int(acR)+alpha]
+				nextD := nextR
+				if acD != acR {
+					nextD = jNext[int(acD)+alpha]
+				}
+				if (nextR | nextD) >= 32768 {
+					break
+				}
+				acR, acD = nextR, nextD
+				hrWide[b]++
+				hdWide[b]++
+				fw := wFast[b]
+				tags |= fw.tags
+				spanHits |= wOut[baseR+int(fw.code)]
+				baseR, prevR = prevR+int(fw.s1), int(fw.s2)
+				flags |= uint16(op)
+				bit := uint64(1) << (b & 63)
+				hi := uint64(b >> 6)
+				atomsCommon += int(hi ^ prevHi)
+				numIdent |= (^prevHi) & hi
+				prevHi = hi
+				mask0 |= bit & (hi - 1)
+				mask1 |= bit & -hi
+				n++
+				if n == capSpan {
+					if n < len(src) {
+						b = src[n]
+					}
+					break
+				}
+				b = src[n]
 			}
-			alpha := int(j.alpha[b])
-			nextR := j.next[int(acR)+alpha]
-			nextD := nextR
-			if acD != acR {
-				nextD = j.next[int(acD)+alpha]
+			last = src[n-1]
+			if n >= 2 {
+				prior = src[n-2]
 			}
-			if (nextR | nextD) >= 32768 {
-				break
-			}
-			acR, acD = nextR, nextD
+		} else {
+			for {
+				op := a.sym[b]
+				if op == 0 || (decimalOnly && b-'0' > 9) {
+					break
+				}
+				alpha := int(j.alpha[b])
+				nextR := j.next[int(acR)+alpha]
+				nextD := nextR
+				if acD != acR {
+					nextD = j.next[int(acD)+alpha]
+				}
+				if (nextR | nextD) >= 32768 {
+					break
+				}
+				acR, acD = nextR, nextD
+				if decimalOnly {
+					if decR {
+						l.expr.number.append(10, int64(b-'0'))
+					}
+					if decD {
+						d.expr.number.append(10, int64(b-'0'))
+					}
+				}
 
-			if f != nil {
-				f.put(b, pos+n, gap)
-			} else if spec != nil {
-				mAt := memberOffset + n
-				if spec.limit != 0 && mAt >= spec.limit {
-					member.forms = false
-					member.event.Value = ListValue{}
-					spec = nil
-				} else {
-					if member.formState != 0 && !keepMemFS {
-						if specFlat != nil {
-							member.formState = specFlat[int(member.formState)+int(specAlpha[b])]
-						} else {
-							member.formState = spec.forms.next[member.formState][b]
+				if f != nil {
+					f.put(b, pos+n, gap)
+				} else if spec != nil {
+					mAt := memberOffset + n
+					if spec.limit != 0 && mAt >= spec.limit {
+						member.forms = false
+						member.event.Value = ListValue{}
+						spec = nil
+					} else {
+						if member.formState != 0 && !keepMemFS {
+							if specFlat != nil {
+								member.formState = specFlat[int(member.formState)+int(specAlpha[b])]
+							} else {
+								member.formState = spec.forms.next[member.formState][b]
+							}
+						}
+						if h := spec.contains; h != nil {
+							member.words.step(h, b)
+						}
+						if mAt == member.marks.next {
+							member.marks.consume(spec.windows, b)
 						}
 					}
-					if h := spec.contains; h != nil {
-						member.words.step(h, b)
-					}
-					if mAt == member.marks.next {
-						member.marks.consume(spec.windows, b)
-					}
 				}
-			}
 
-			if bothWide {
-				hr.wide[b]++
-				hd.wide[b]++
-			} else {
-				if wideR {
+				if bothWide {
 					hr.wide[b]++
-				} else {
-					hr.put(b)
-				}
-				if wideD {
 					hd.wide[b]++
 				} else {
-					hd.put(b)
-				}
-			}
-
-			fw := w.fast[b]
-			tags |= fw.tags
-			spanHits |= w.out[baseR+int(fw.code)]
-			baseR, prevR = prevR+int(fw.s1), int(fw.s2)
-
-			if (stepFSR | stepFSD) != 0 {
-				if formsFlat != nil {
-					fa := int(formsAlpha[b])
-					if stepFSR != 0 {
-						stepFSR = formsFlat[int(stepFSR)+fa]
+					if wideR {
+						hr.wide[b]++
+					} else {
+						hr.put(b)
 					}
-					if stepFSD != 0 {
-						stepFSD = formsFlat[int(stepFSD)+fa]
-					}
-				} else {
-					if stepFSR != 0 {
-						stepFSR = forms.next[stepFSR][b]
-					}
-					if stepFSD != 0 {
-						stepFSD = forms.next[stepFSD][b]
+					if wideD {
+						hd.wide[b]++
+					} else {
+						hd.put(b)
 					}
 				}
-			}
 
-			flags |= uint16(op)
-			bit := uint64(1) << (b & 63)
-			hi := uint64(b >> 6)
-			atomsCommon += int(hi ^ prevHi)
-			numIdent |= (^prevHi) & hi
-			prevHi = hi
-			mask0 |= bit & (hi - 1)
-			mask1 |= bit & -hi
-			prior, last = last, b
-			n++
-			if n == capSpan {
-				if n < len(src) {
-					b = src[n]
+				fw := w.fast[b]
+				tags |= fw.tags
+				spanHits |= w.out[baseR+int(fw.code)]
+				baseR, prevR = prevR+int(fw.s1), int(fw.s2)
+
+				if (stepFSR | stepFSD) != 0 {
+					if formsFlat != nil {
+						fa := int(formsAlpha[b])
+						if stepFSR != 0 {
+							stepFSR = formsFlat[int(stepFSR)+fa]
+						}
+						if stepFSD != 0 {
+							stepFSD = formsFlat[int(stepFSD)+fa]
+						}
+					} else {
+						if stepFSR != 0 {
+							stepFSR = forms.next[stepFSR][b]
+						}
+						if stepFSD != 0 {
+							stepFSD = forms.next[stepFSD][b]
+						}
+					}
 				}
-				break
+
+				flags |= uint16(op)
+				bit := uint64(1) << (b & 63)
+				hi := uint64(b >> 6)
+				atomsCommon += int(hi ^ prevHi)
+				numIdent |= (^prevHi) & hi
+				prevHi = hi
+				mask0 |= bit & (hi - 1)
+				mask1 |= bit & -hi
+				prior, last = last, b
+				n++
+				if n == capSpan {
+					if n < len(src) {
+						b = src[n]
+					}
+					break
+				}
+				b = src[n]
 			}
-			b = src[n]
 		}
 		kind = byte(1 + prevHi)
 		if atomsCommon > atomCommon0 {
@@ -1071,6 +1514,20 @@ func (s *GrammarStream) pairedSymbols(a *spanProgram, src []byte, b byte, pos in
 
 	if n == 0 {
 		return 0, b
+	}
+	if decimalOnly {
+		if decR {
+			l.expr.number.span.End, l.expr.number.span.RawEnd = v.Bytes+n, pos+n
+			if !startDecR && l.expr.number.point {
+				l.expr.number.frac += n
+			}
+		}
+		if decD {
+			d.expr.number.span.End, d.expr.number.span.RawEnd = u.Bytes+n, pos+n
+			if !startDecD && d.expr.number.point {
+				d.expr.number.frac += n
+			}
+		}
 	}
 	v.Mask[0] |= mask0
 	v.Mask[1] |= mask1

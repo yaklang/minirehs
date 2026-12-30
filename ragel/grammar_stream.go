@@ -225,6 +225,26 @@ type grammarEval struct {
 	truncated        bool
 }
 
+func clearDirtyView(v *ViewFacts) {
+	if v.HasTerminal {
+		v.Terminal = TerminalFacts{}
+		v.HasTerminal = false
+	}
+	v.Words, v.Islands = 0, 0
+	v.Surface = SurfaceFacts{}
+	if v.Expr.Activations != 0 || v.Expr.Numbers != 0 || v.Expr.Status != 0 {
+		v.Expr = ExpressionFacts{}
+	} else {
+		v.Expr.State = Unsubscribed
+	}
+	v.Classes = 0
+	v.Mask = [4]uint64{}
+	v.Boundaries = 0
+	v.Transform, v.Delivery, v.Status = 0, 0, 0
+	v.Bytes, v.Atoms, v.Groups = 0, 0, 0
+	v.View = RawView
+}
+
 var (
 	errGrammarLifecycle = errors.New("ragel: invalid grammar stream lifecycle")
 	errGrammarOffset    = errors.New("ragel: invalid or overflowing input offset")
@@ -306,7 +326,7 @@ func (s *GrammarStream) Begin(role Role, rawStart int) error {
 	r.Bytes, r.Atoms, r.Groups = 0, 0, 0
 	r.View = RawView
 	if s.derivedDirty {
-		f.Derived = ViewFacts{}
+		clearDirtyView(&f.Derived)
 		s.derivedDirty = false
 	}
 	sel := s.plan.selection
@@ -394,7 +414,7 @@ func (s *GrammarStream) beginFraming(role Role, rawStart int) {
 	r.Bytes, r.Atoms, r.Groups = 0, 0, 0
 	r.View = RawView
 	if s.derivedDirty {
-		f.Derived = ViewFacts{}
+		clearDirtyView(&f.Derived)
 		s.derivedDirty = false
 	}
 	if len(s.plan.rules) != 0 {
@@ -413,6 +433,10 @@ func (s *GrammarStream) beginFraming(role Role, rawStart int) {
 }
 
 func (s *GrammarStream) beginProbed(role Role, rawStart int, pr *edgeProbe) {
+	s.beginProbedHint(role, rawStart, pr, false)
+}
+
+func (s *GrammarStream) beginProbedHint(role Role, rawStart int, pr *edgeProbe, skipDerivedClear bool) {
 	s.guard, s.check = pr.guard, 1
 	if s.sequence != nil {
 		s.sequence.begin(role, rawStart)
@@ -445,7 +469,11 @@ func (s *GrammarStream) beginProbed(role Role, rawStart int, pr *edgeProbe) {
 	r.Bytes, r.Atoms, r.Groups = 0, 0, 0
 	r.View = RawView
 	if s.derivedDirty {
-		f.Derived = ViewFacts{}
+		if skipDerivedClear {
+			f.Derived.Status, f.Derived.Transform, f.Derived.Boundaries = 0, 0, 0
+		} else {
+			clearDirtyView(&f.Derived)
+		}
 		s.derivedDirty = false
 	}
 	s.terminalActive = s.listeners == nil && s.plan.terminal != nil
@@ -687,12 +715,28 @@ func (s *GrammarStream) gramDecoderActive() bool {
 // errors from the transport validator separate from the shared lexer.
 func (s *GrammarStream) aliasRaw(view GrammarView) {
 	v := &s.field.Derived
+	r := &s.field.Raw
 	st, transform, boundaries := v.Status, v.Transform, v.Boundaries
-	*v = s.field.Raw
+	if r.HasTerminal || v.HasTerminal {
+		v.Terminal = r.Terminal
+		v.HasTerminal = r.HasTerminal
+	}
+	v.Words, v.Islands = r.Words, r.Islands
+	v.Surface = r.Surface
+	if r.Expr.Activations != 0 || r.Expr.Numbers != 0 || r.Expr.Status != 0 ||
+		v.Expr.Activations != 0 || v.Expr.Numbers != 0 || v.Expr.Status != 0 {
+		v.Expr = r.Expr
+	} else {
+		v.Expr.State = r.Expr.State
+	}
+	v.Classes = r.Classes
+	v.Mask = r.Mask
+	v.Boundaries = r.Boundaries | boundaries
+	v.Transform = r.Transform | transform
+	v.Delivery = r.Delivery
+	v.Bytes, v.Atoms, v.Groups = r.Bytes, r.Atoms, r.Groups
 	v.View = view
-	v.Status |= st
-	v.Transform |= transform
-	v.Boundaries |= boundaries
+	v.Status = r.Status | st
 }
 
 func (s *GrammarStream) derive(b byte, start, end int) {
@@ -1093,10 +1137,10 @@ func (l *grammarLane) consumeLookahead(s *GrammarStream, v *ViewFacts, b byte, s
 	if t := s.plan.surface; t != nil || s.field.Active&(ProjectGroups|ProjectIslands) != 0 {
 		st := &l.surfaceState
 		fastKind := op.kind
-		if fastKind == laneSlow && hasNext && op.lookaheadPunct && l.quote == 0 && !st.pending && !st.line && !st.block && !st.infix && st.utf8 == 0 && !l.escape && !l.expr.pending && !l.expr.number.active && s.escape.n != 2 && s.plan.noTwoByteToken(b, nextB, l.last) {
+		if fastKind == laneSlow && hasNext && op.lookaheadPunct && l.quote == 0 && !st.pending && !st.line && !st.block && !st.infix && (st.utf8 == 0 || st.utf8 == 12) && !l.escape && !l.expr.pending && !l.expr.number.active && s.escape.n != 2 && s.plan.noTwoByteToken(b, nextB, l.last) {
 			fastKind = lanePlainPunct
 		}
-		if fastKind != laneSlow && !st.pending && !st.line && !st.block && !st.infix && st.utf8 == 0 && !l.escape && !l.expr.pending && !l.expr.number.active && s.escape.n != 2 {
+		if fastKind != laneSlow && !st.pending && !st.line && !st.block && !st.infix && (st.utf8 == 0 || st.utf8 == 12) && !l.escape && !l.expr.pending && !l.expr.number.active && s.escape.n != 2 {
 			st.previous = l.last
 			v.Surface.Flags |= op.surfFlags
 			if t.Syntax {
@@ -1241,19 +1285,9 @@ func (l *grammarLane) consumeLookahead(s *GrammarStream, v *ViewFacts, b byte, s
 // Row 0 represents a new field. Non-ASCII is a single run class.
 // Compile the scalar reference transition once per class and byte.
 type shapeDelta struct {
-	bound     uint32
-	kind, add byte
+	bound           uint32
+	kind, add, slot byte
 }
-
-var morphKind31 = func() (a [256]byte) {
-	for i := 0; i < 128; i++ {
-		a[i] = morphASCIIKind[i] & 31
-	}
-	for i := 128; i < 256; i++ {
-		a[i] = 31
-	}
-	return
-}()
 
 var morphKindRaw = func() (a [256]byte) {
 	for i := 0; i < 128; i++ {
@@ -1278,7 +1312,7 @@ var shapeStep = func() (a [32][256]shapeDelta) {
 		for i := range a[prev] {
 			var v ViewFacts
 			k := observeGrammarByte(&v, byte(i), pos, grammarIdent(byte(i)), last)
-			a[prev][i] = shapeDelta{v.Boundaries, k, byte(v.Atoms)}
+			a[prev][i] = shapeDelta{v.Boundaries, k, byte(v.Atoms), k & 31}
 		}
 	}
 	return
