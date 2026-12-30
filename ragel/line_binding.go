@@ -28,6 +28,7 @@ const (
 )
 
 type LineBindingPlan struct {
+	marker           string
 	literals         *LiteralMask
 	keys, values     *AtomPlan
 	trim             [256]bool
@@ -44,7 +45,7 @@ func CompileLineBinding(s LineBindingSpec) (*LineBindingPlan, error) {
 		s.MaxNames < 1 || s.MaxNames > maxBindingNames || s.MaxKeyBytes < 1 || s.MaxKeyBytes > 1<<20 {
 		return nil, errors.New("ragel: invalid line binding specification")
 	}
-	p := &LineBindingPlan{keys: s.Keys, values: s.Values, close: s.Close, maxNames: s.MaxNames, maxKey: s.MaxKeyBytes}
+	p := &LineBindingPlan{marker: s.Marker, keys: s.Keys, values: s.Values, close: s.Close, maxNames: s.MaxNames, maxKey: s.MaxKeyBytes}
 	for i := 0; i < len(s.Trim); i++ {
 		c := s.Trim[i]
 		if s.Values.chars[c] || s.Values.decimal > 0 && (c >= '0' && c <= '9' || c == '+' || c == '-' || c == '.') {
@@ -210,6 +211,10 @@ func (r *LineBindingReader) push(c byte, emit func(LineBinding)) {
 	var tags, marks uint64
 	r.ac, tags, marks = r.p.literals.Step(r.ac, c)
 	r.f.Marks |= marks
+	r.accept(pos, c, tags, emit)
+}
+
+func (r *LineBindingReader) accept(pos int, c byte, tags uint64, emit func(LineBinding)) {
 	switch r.state {
 	case bindingValue:
 		if r.p.trim[c] {

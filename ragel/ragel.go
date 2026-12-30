@@ -145,6 +145,7 @@ type Builder struct {
 	trackStarts     [3]uint64
 	passiveUsed     [FlagWords]uint8
 	lexical         []lexicalBinding
+	lineReducers    []lineReducerSlot
 	bounds          []*LiteralBoundsPlan
 	octets          *OctetSelection
 	flagNames       []string

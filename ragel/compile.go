@@ -73,6 +73,7 @@ type Program struct {
 	prefixTally    *prefixTable
 	trackStarts    [3]uint64
 	lexical        []lexicalBinding
+	lineReducers   []lineReducerSlot
 	bounds         []*LiteralBoundsPlan
 	octets         *OctetSelection
 	numSlots       int

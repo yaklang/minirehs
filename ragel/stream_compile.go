@@ -4194,6 +4194,7 @@ func (b *Builder) compileStreaming(opts ...minirehs.Option) (*Program, error) {
 		classifiers:        append([]trackBinding(nil), b.classifiers...),
 		trackStarts:        b.trackStarts,
 		lexical:            append([]lexicalBinding(nil), b.lexical...),
+		lineReducers:       append([]lineReducerSlot(nil), b.lineReducers...),
 		bounds:             append([]*LiteralBoundsPlan(nil), b.bounds...),
 		octets:             b.octets,
 		numSlots:           b.numSlots,
