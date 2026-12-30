@@ -68,6 +68,12 @@ func (o FlowOutput) Terminal(view GrammarView) (TerminalFacts, bool) {
 // Transformations and protocol parsing belong to FlowCursor. Consumers of
 // framed messages must obtain Terminal from their FlowOutput instead.
 func (p *FlowPlan) ProjectTerminal(part FlowPart, src []byte) (TerminalFacts, bool) {
+	return p.ProjectTerminalReduced(part, src, nil, 0)
+}
+
+// ProjectTerminalReduced delivers a bounded source reduction in the
+// same loop as the terminal DFA. The subscriber can outlive the DFA.
+func (p *FlowPlan) ProjectTerminalReduced(part FlowPart, src []byte, sink RegionReducer, variant uint64) (TerminalFacts, bool) {
 	if p == nil || part >= flowParts {
 		return TerminalFacts{}, false
 	}
@@ -80,11 +86,21 @@ func (p *FlowPlan) ProjectTerminal(part FlowPart, src []byte) (TerminalFacts, bo
 	var f flowFold
 	f.resetProjection(b)
 	f.roll = &state
-	for _, c := range src {
+	live := sink != nil
+	if live {
+		sink.BeginRegion(len(src), variant)
+	}
+	for i, c := range src {
+		if live {
+			live = sink.ConsumeSymbol(RegionSymbol{Byte: c, Offset: i})
+		}
 		f.put(c)
-		if f.state == 0 && !f.whole && state.plan == nil {
+		if !live && f.state == 0 && !f.whole && state.plan == nil {
 			break
 		}
+	}
+	if sink != nil {
+		sink.EndRegion()
 	}
 	return f.terminal(len(src))
 }

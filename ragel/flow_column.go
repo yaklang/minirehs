@@ -94,11 +94,14 @@ func (p *FlowPlan) ProjectColumn(part FlowPart, src []byte) (ColumnFacts, bool) 
 // source projections and an optional transformed sketch. No text bytes
 // are exposed through the committed output.
 type ColumnReader struct {
-	raw            flowFold
-	dist           DistributionReader
-	gram           uint32
-	view           [12]int16
-	forked, sketch bool
+	subscriber       RegionReducer
+	offset, expected int
+	retired          bool
+	raw              flowFold
+	dist             DistributionReader
+	gram             uint32
+	view             [12]int16
+	forked, sketch   bool
 }
 
 // ObserveColumn attaches the source column and a view sketch to the same
@@ -109,6 +112,7 @@ func (s *TextReader) ObserveColumn(plan *FlowPlan, part FlowPart, dst *ColumnRea
 	if route == nil || s.plan == nil || s.column != nil || s.RawBytes != 0 || s.status != 0 || s.done || dst == nil || width < 0 {
 		return errGrammarLifecycle
 	}
+	dst.subscriber, dst.offset, dst.expected, dst.retired = nil, 0, width, false
 	dst.raw = flowFold{dist: &dst.dist}
 	dst.raw.resetProjection(route)
 	if width > 0 {
@@ -122,7 +126,31 @@ func (s *TextReader) ObserveColumn(plan *FlowPlan, part FlowPart, dst *ColumnRea
 	s.column = dst
 	return nil
 }
+
+// ObserveColumnReduction declares a subscriber on the physical
+// spelling, before any escape projection. A partial feed never seals the
+// reduction. A width mismatch or failed reader cannot deliver a result.
+func (s *TextReader) ObserveColumnReduction(sink RegionReducer, variant uint64) error {
+	x := s.column
+	if x == nil || x.subscriber != nil || x.expected <= 0 || sink == nil || s.done || s.status != 0 || s.RawBytes != 0 {
+		return errGrammarLifecycle
+	}
+	x.subscriber = sink
+	sink.BeginRegion(x.expected, variant)
+	return nil
+}
+
+func (x *ColumnReader) nextSource(c byte) {
+	if !x.retired && x.offset < x.expected {
+		x.retired = !x.subscriber.ConsumeSymbol(RegionSymbol{Byte: c, Offset: x.offset})
+	}
+	x.offset++
+}
+
 func (x *ColumnReader) pushSource(c byte) {
+	if x.subscriber != nil {
+		x.nextSource(c)
+	}
 	if x.sketch && !x.forked && (c == '%' || c == '+') {
 		x.forked = true
 		x.gram = x.dist.gram

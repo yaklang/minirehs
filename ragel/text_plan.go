@@ -311,6 +311,9 @@ func (s *TextReader) Feed(chunk []byte, final bool, visit func(WordSpan)) Gramma
 	} else {
 		for _, c := range chunk {
 			if x := s.column; x != nil {
+				if x.subscriber != nil {
+					x.nextSource(c)
+				}
 				x.raw.put(c)
 			}
 			s.Mask[c>>6] |= 1 << (c & 63)
@@ -342,6 +345,17 @@ func (s *TextReader) Feed(chunk []byte, final bool, visit func(WordSpan)) Gramma
 		s.Words |= s.match.right | s.match.suffix
 	}
 	s.Classes = s.plan.lex.classify(s.Words)
+	if x := s.column; x != nil && x.subscriber != nil {
+		r := x.subscriber
+		x.subscriber = nil
+		if s.status == 0 {
+			if x.expected != x.offset {
+				s.status = Invalid
+			} else {
+				r.EndRegion()
+			}
+		}
+	}
 	return s.status
 }
 
