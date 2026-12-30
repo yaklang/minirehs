@@ -26,6 +26,7 @@ type languageRun struct {
 	wordShift           uint8
 	fs                  int
 	lead, leadMask      uint64
+	radix               *radixSeriesPlan
 	start               uint64
 	alwaysFirst         uint64
 	octets, lookbehind  int
@@ -61,6 +62,7 @@ func compileLanguageRun(p *LanguagePlan) *languageRun {
 	}
 	if p.radix != nil {
 		t.lead, t.leadMask = p.radix.lead, p.radix.leadMask
+		t.radix = p.radix
 	}
 	if p.inline != nil {
 		t.inline = p.inline.Views
@@ -172,6 +174,9 @@ func (r *languageCursor) passiveRoot(src []byte, forks uint16) int {
 	var shared uint16
 	earliest := k
 	if z.links != 0 {
+		if z.series.phase != seekPart && z.series.phase != donePart {
+			return 0
+		}
 		n := len(src)
 		shared, earliest, n = r.companions(z, n)
 		if shared == 0 || n == 0 {
@@ -184,7 +189,7 @@ func (r *languageCursor) passiveRoot(src []byte, forks uint16) int {
 	var forms uint64
 	hist := z.series.history
 	lead := q.lead
-	if z.series.phase == donePart {
+	if z.series.phase != seekPart {
 		lead = ^uint64(0)
 	}
 	var scope byte
@@ -243,6 +248,9 @@ func (r *languageCursor) passiveRoot(src []byte, forks uint16) int {
 		word, form, prefix = t, DFAState(u), v
 		hist = h
 		forms |= out
+		if z.series.phase != seekPart && z.series.phase != donePart {
+			z.series.put(q.radix, &f.Radix, b, k+i)
+		}
 		mask[b>>6] |= uint64(1) << (b & 63)
 		prev = fl&runHex != 0
 		if fl&(runOpen|runClose|runBefore|runAfter) != 0 {
@@ -297,13 +305,20 @@ func (r *languageCursor) passiveRoot(src []byte, forks uint16) int {
 func (p *LanguagePlan) canRun(z *languageFork) bool {
 	q := p.run
 	if q == nil || z.facts.Bytes < 2 || z.activeAfter != 0 || z.binding != nil || z.inSpan || z.anchor != 0 || z.remain != 0 || z.prior != 0 || z.facts.Forms&q.alwaysFirst != 0 ||
-		z.values != nil || z.octet.matched != nil || z.octet.count != 0 || z.octet.high ||
-		z.records.scan != nil || z.records.alias != nil || z.records.direct != nil ||
-		z.instructions.run != nil && !z.facts.Inline.Operands.End && z.facts.Inline.Status&Truncated == 0 || z.instructions.width != 0 || z.counted.begin != 0 || z.counted.body.phase != 0 ||
-		p.radix != nil && z.series.phase != seekPart && z.series.phase != donePart {
+		z.octet.matched != nil || z.octet.count != 0 || z.octet.high ||
+		z.records.direct != nil ||
+		z.instructions.run != nil && !z.facts.Inline.Operands.End && z.facts.Inline.Status&Truncated == 0 || z.instructions.width != 0 || z.counted.begin != 0 || z.counted.body.phase != 0 {
 		return false
 	}
 
+	// Completed captures remain readable until delivery. They no longer
+	// observe ordinary symbols once all tails and prefix snapshots are closed.
+	if w := &z.records; w.scan != nil && (w.scan.live != 0 || w.scan.active) || w.alias != nil && (w.alias.live != 0 || w.alias.active) {
+		return false
+	}
+	if w := z.values; w != nil && (w.count == 0 || w.rows[w.count-1].End == 0 || p.span.Values.Prefix >= z.facts.Bytes) {
+		return false
+	}
 	return true
 }
 
@@ -330,7 +345,11 @@ func (q *languageRun) one(z *languageFork, i int, b byte) bool {
 		return false
 	}
 	z.word, z.form, z.prefix = t, DFAState(u), v
-	z.series.history = h
+	if z.series.phase != seekPart && z.series.phase != donePart {
+		z.series.put(q.radix, &f.Radix, b, k)
+	} else {
+		z.series.history = h
+	}
 	f.Forms |= out
 	f.Mask[b>>6] |= uint64(1) << (b & 63)
 	f.Bytes++

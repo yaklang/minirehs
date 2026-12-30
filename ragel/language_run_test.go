@@ -125,6 +125,14 @@ func TestLanguageRunEquivalence(t *testing.T) {
 		}
 	}
 	cases := []string{
+		// A closed record can remain readable across an arbitrary ordinary
+		// suffix. Another header or a decoder split can reactivate the lane.
+		"YWJjYWJj! " + string(bytes.Repeat([]byte("xyz"), 39)) + "(YWJjYWJj) ",
+		"sep:item " + string(bytes.Repeat([]byte("long"), 22)) + "sep:value ",
+		"YWIw." + string(bytes.Repeat([]byte("Q3"), 71)) + ".tail",
+		"%31YWIw.Q2F0c2RvZ3M.p1 end",
+		"YWIw.Q2F0c2RvZ3M.%41%42%43 end",
+
 		"", "6120", " 6162 [a ", "head abcdef {abcz} YWI.a.v end",
 		"plain count open:3[aba] xopen:1[a]", "a' + 'b%5cx63d [[ab]] a' +  'b",
 		"xyxy/YWJj! (YWJjeg==) %20 %5c%5c%75", "ab~z [[[[x]a]] [",
