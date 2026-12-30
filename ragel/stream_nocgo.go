@@ -36,8 +36,6 @@ func (p *Program) runC99TrackFast(_ []byte, cur, _ int, _ *Scratch, _ *trackRunt
 	return cur, false
 }
 
-func (p *Program) prepareC99FastOnly(_ *Scratch, _ int, _ FastScalarPolicy, _ bool) {}
-
 func (p *Program) setC99JobFlags(_ *Scratch, _ FastScalarPolicy, _, _ bool) {}
 
 func (p *Program) checkC99FastCertified(_ *Scratch, _ bool) (ScalarClass, bool) {
@@ -49,9 +47,6 @@ func (p *Program) finishArenaCleanC99(_ []byte, _ *StreamOptions, _ *Scratch, _ 
 }
 
 func (p *Program) runC99ArenaFast(_ [][]byte, _ []*Scratch, _ []scanLoopVars, _ []bool, _ *StreamOptions) {
-}
-
-func (p *Program) runC99Batch8Fast(_ [][]byte, _ []*Scratch, _ []scanLoopVars, _ []c99AutoMasks, _ *StreamOptions) {
 }
 
 func (p *Program) runC99TracksBatchFast(_ []*Scratch, _ []scanLoopVars, _ []c99TrackJob) {

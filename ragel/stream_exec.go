@@ -4339,19 +4339,9 @@ func (p *Program) ScanStream(data []byte, initCtx ContextFlag, opts StreamOption
 	return p.scanStream(data, initCtx, opts, sc, regionAuto)
 }
 
-func isAlnumFast(b byte) bool {
-	lc := b | 32
-	return (lc >= 'a' && lc <= 'z') || (b >= '0' && b <= '9')
-}
-
 func isIdentEdgeByteFast(b byte) bool {
 	lc := b | 32
 	return (lc >= 'a' && lc <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
-}
-
-func isHexEdgeByteFast(b byte) bool {
-	lc := b | 32
-	return (b >= '0' && b <= '9') || (lc >= 'a' && lc <= 'f')
 }
 
 func mayBeFastScalarO1(data []byte, policy FastScalarPolicy) bool {
@@ -5011,10 +5001,6 @@ func (p *Program) scanStreamBatchWS(inputs [][]byte, initCtx ContextFlag, opts S
 		}
 	}
 	return p.scanStreamArenaWS(inputs, initCtx, opts, scratches, modeSlice, ws)
-}
-
-func (p *Program) scanStreamArena(inputs [][]byte, initCtx ContextFlag, opts StreamOptions, scratches []*Scratch, modes []regionMode) error {
-	return p.scanStreamArenaWS(inputs, initCtx, opts, scratches, modes, nil)
 }
 
 func (p *Program) scanStreamArenaWS(inputs [][]byte, initCtx ContextFlag, opts StreamOptions, scratches []*Scratch, modes []regionMode, ws *arenaExecWorkspace) error {

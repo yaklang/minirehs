@@ -8,8 +8,6 @@ package ragel
 #cgo amd64,!minirehs_no_avx2 CFLAGS: -DRAGEL_ENABLE_AVX2_RAW
 #cgo noescape ragel_scan_raw_fast
 #cgo nocallback ragel_scan_raw_fast
-#cgo noescape ragel_scan_raw_batch8_fast
-#cgo nocallback ragel_scan_raw_batch8_fast
 #cgo noescape ragel_scan_arena4_cgo
 #cgo nocallback ragel_scan_arena4_cgo
 #cgo noescape ragel_scan_arena8_cgo
@@ -2275,10 +2273,6 @@ func rawItemPtrs(data []byte, sc *Scratch, collectMorph, hasRoles, enableDec boo
 	return
 }
 
-func needsNativeSyntaxQueue(tr *trackRuntime) bool {
-	return tr.lexer.limit != 0 && !tr.localTokens && tr.fieldLex.profile != alternativeProfile
-}
-
 const (
 	maxC99SingleCallBytes     = 4096
 	maxC99StructuralCallBytes = 2048
@@ -2366,19 +2360,6 @@ func (p *Program) runC99RawFast(data []byte, i int, opts *StreamOptions, sc *Scr
 		dP, cgoP, tfP, sfP, rP, caP, nbP, nsP, dtfP, dcaP,
 	)
 	return p.unmarshalC99RawOut(data, sc, i, opts, lv, preProdMask)
-}
-
-func (p *Program) prepareC99FastOnly(sc *Scratch, n int, pol FastScalarPolicy, enableSyntax bool) {
-	c := &sc.cgo.raw
-	c.fast_policy = C.uint16_t(pol)
-	c.fast_only = 1
-	c.fast_certified = 0
-	c.scalar_class = 0
-	c.auto_morpheme = 0
-	c.fast_syntax = boolToU8(enableSyntax)
-	c.fast_len = C.int32_t(n)
-	c.fast_win_best = 0
-	c.fast_win_end = 0
 }
 
 func (p *Program) setC99JobFlags(sc *Scratch, pol FastScalarPolicy, autoMorpheme, enableSyntax bool) {
@@ -2669,94 +2650,6 @@ func (p *Program) runC99ArenaFast(bData [][]byte, bSc []*Scratch, bLV []scanLoop
 			d[62], cgo[62], tf[62], sf[62], r[62], ca[62], nb[62], ns[62], dtf[62], dca[62],
 			d[63], cgo[63], tf[63], sf[63], r[63], ca[63], nb[63], ns[63], dtf[63], dca[63],
 		)
-	}
-}
-
-func (p *Program) runC99Batch8Fast(bData [][]byte, bSc []*Scratch, bLV []scanLoopVars, _ []c99AutoMasks, opts *StreamOptions) {
-	total := len(bData)
-	if total == 0 {
-		return
-	}
-	var rolePtr *C.uint8_t
-	hasRoles := opts.RoleLUT != nil
-	if hasRoles {
-		rolePtr = (*C.uint8_t)(unsafe.Pointer(&opts.RoleLUT[0]))
-	}
-	if total == 1 {
-		d0, cgo0, tf0, sf0, r0, ca0, nb0, ns0, dtf0, dca0 := rawItemPtrs(
-			bData[0], bSc[0], bLV[0].collectMorph, hasRoles, opts.EnableInlineDecode,
-		)
-		callScanRawFastChunked(
-			(*C.ragel_c_prog)(p.cProg),
-			rolePtr,
-			d0, cgo0, tf0, sf0, r0, ca0, nb0, ns0, dtf0, dca0,
-		)
-		return
-	}
-	for off := 0; off < total; {
-		end := off + 1
-		chunkBytes := len(bData[off])
-		batchCap := maxC99SingleCallBytes
-		if needsNativeSyntaxQueue(&bSc[off].rawTrack) {
-			batchCap = maxC99StructuralCallBytes
-		}
-		for end < total && end-off < 8 {
-			if needsNativeSyntaxQueue(&bSc[end].rawTrack) && batchCap > maxC99StructuralCallBytes {
-				if chunkBytes > maxC99StructuralCallBytes {
-					break
-				}
-				batchCap = maxC99StructuralCallBytes
-			}
-			if chunkBytes+len(bData[end]) > batchCap {
-				break
-			}
-			chunkBytes += len(bData[end])
-			end++
-		}
-		cnt := end - off
-		if cnt == 1 {
-			d0, cgo0, tf0, sf0, r0, ca0, nb0, ns0, dtf0, dca0 := rawItemPtrs(
-				bData[off], bSc[off], bLV[off].collectMorph, hasRoles, opts.EnableInlineDecode,
-			)
-			callScanRawFastChunked(
-				(*C.ragel_c_prog)(p.cProg),
-				rolePtr,
-				d0, cgo0, tf0, sf0, r0, ca0, nb0, ns0, dtf0, dca0,
-			)
-			off = end
-			continue
-		}
-		var (
-			d   [8]*C.uint8_t
-			cgo [8]*C.ragel_c_cgo_scratch
-			tf  [8]*C.ragel_c_track_fixed
-			sf  [8]*C.ragel_c_scratch_fixed
-			r   [8]*C.int64_t
-			ca  [8]*C.int32_t
-			nb  [8]*C.uint8_t
-			ns  [8]*C.int32_t
-			dtf [8]*C.ragel_c_track_fixed
-			dca [8]*C.int32_t
-		)
-		for k := 0; k < cnt; k++ {
-			d[k], cgo[k], tf[k], sf[k], r[k], ca[k], nb[k], ns[k], dtf[k], dca[k] = rawItemPtrs(
-				bData[off+k], bSc[off+k], bLV[off+k].collectMorph, hasRoles, opts.EnableInlineDecode,
-			)
-		}
-		C.ragel_scan_raw_batch8_fast(
-			(*C.ragel_c_prog)(p.cProg),
-			rolePtr,
-			C.int32_t(cnt),
-			d[0], cgo[0], tf[0], sf[0], r[0], ca[0], nb[0], ns[0], dtf[0], dca[0],
-			d[1], cgo[1], tf[1], sf[1], r[1], ca[1], nb[1], ns[1], dtf[1], dca[1],
-			d[2], cgo[2], tf[2], sf[2], r[2], ca[2], nb[2], ns[2], dtf[2], dca[2],
-			d[3], cgo[3], tf[3], sf[3], r[3], ca[3], nb[3], ns[3], dtf[3], dca[3],
-			d[4], cgo[4], tf[4], sf[4], r[4], ca[4], nb[4], ns[4], dtf[4], dca[4],
-			d[5], cgo[5], tf[5], sf[5], r[5], ca[5], nb[5], ns[5], dtf[5], dca[5],
-			d[6], cgo[6], tf[6], sf[6], r[6], ca[6], nb[6], ns[6], dtf[6], dca[6],
-			d[7], cgo[7], tf[7], sf[7], r[7], ca[7], nb[7], ns[7], dtf[7], dca[7],
-		)
-		off = end
 	}
 }
 
