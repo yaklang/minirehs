@@ -226,33 +226,25 @@ func stepPostForkFoldPct(r *flowFold, b1, b2 byte) {
 		}
 	}
 	if w := r.word; w != nil {
-		fw0 := w.fast['%']
-		if fw0.code == 0 {
-			r.whole = false
-			if w.followedBy[0]&(1<<'%') != 0 {
-				r.followed |= r.initial
-			}
-			fw1 := w.fast[b1]
-			fw2 := w.fast[b2]
-			if fw1.code != 0 && fw2.code != 0 {
-				h1 := w.out[int(fw1.code)]
-				b := int(fw1.s2) + int(fw2.s1)
-				h2 := w.out[b+int(fw2.code)]
-				r.run.span.Hits |= h1 | h2
-				r.run.span.Tags |= fw1.tags | fw2.tags
-				r.run.base = b
-				r.run.prev = int(fw2.s2)
-				r.at, r.initial = 2, 0
-			} else {
-				r.at, r.initial, r.run.base, r.run.prev = 0, 0, 0, 0
-				r.projectWord(b1)
-				r.projectWord(b2)
-			}
-		} else {
+		a, b := w.fast[b1], w.fast[b2]
+		if w.fast['%'].code != 0 || a.code == 0 || b.code == 0 {
+			// projectWord also advances the forms DFA. It owns all
+			// three transitions in the nonstandard alphabet case.
 			r.projectWord('%')
 			r.projectWord(b1)
 			r.projectWord(b2)
+			return
 		}
+		r.whole = false
+		if w.followedBy[0]&(1<<'%') != 0 {
+			r.followed |= r.initial
+		}
+		// A delimiter resets the word. These two symbols seed the
+		// history for the next trigram but cannot be one themselves.
+		r.run.span.Tags |= a.tags | b.tags
+		r.run.base = int(a.s2) + int(b.s1)
+		r.run.prev = int(b.s2)
+		r.at, r.initial = 2, 0
 	}
 	if fm := r.forms; fm != nil && r.state != 0 {
 		if fm.flat != nil {
@@ -282,12 +274,16 @@ func (l *grammarLane) stepPostForkRawPct(s *GrammarStream, v *ViewFacts, b1, b2 
 	op0 := &s.plan.laneOps['%']
 	op1 := &s.plan.laneOps[b1]
 	op2 := &s.plan.laneOps[b2]
-	inQuote := l.quote != 0 && op0.fastInQuote && op1.fastInQuote && op2.fastInQuote && !st.line && !st.block && !st.infix && !l.escape && (st.utf8 == 0 || st.utf8 == 12)
+	if op0.trim || op1.trim || op2.trim || op1.kind == laneSlow || op2.kind == laneSlow {
+		return false
+	}
+	utf8Ready := st.utf8 == 0 || st.utf8 == 12
+	inQuote := l.quote != 0 && op0.fastInQuote && op1.fastInQuote && op2.fastInQuote && !st.line && !st.block && !st.infix && !l.escape && utf8Ready
 	cleanUnquoted := false
 	if !inQuote {
-		cleanUnquoted = l.quote == 0 && !l.haveIdent && !st.pending && !st.line && !st.block && !st.infix && (st.utf8 == 0 || st.utf8 == 12) && !l.escape &&
-			!l.expr.pending && !l.expr.number.active && op0.lookaheadPercent &&
-			v.Expr.State != Unsubscribed && l.expr.value.kind == 0 &&
+		cleanUnquoted = l.quote == 0 && !st.pending && !st.line && !st.block && !st.infix && utf8Ready && !l.escape &&
+			!l.expr.pending && op0.lookaheadPercent &&
+			v.Expr.State != Unsubscribed && s.field.Active&(ProjectGroups|ProjectIslands) != 0 &&
 			s.plan.expr.ops['%'].before.code == 0
 		if !cleanUnquoted {
 			return false
@@ -396,13 +392,42 @@ func (l *grammarLane) stepPostForkRawPct(s *GrammarStream, v *ViewFacts, b1, b2 
 	}
 	if cleanUnquoted {
 		st.maybeLine = false
-		if active := s.field.Active; active&(ProjectGroups|ProjectIslands) != 0 {
-			l.candidate.valid = false
-			if l.expr.top != 0 {
-				l.expr.boundary(s, v)
-			} else {
-				l.expr.value = exprOperand{}
-				l.expr.gap = 0
+		if l.expr.number.active {
+			l.expr.endNumber(s, v)
+		}
+		if l.haveIdent {
+			l.endIdentifier(s, v, p0)
+			l.haveIdent = false
+		}
+		l.candidate.valid = false
+		unbound := l.expr.value.kind == 0
+		if op0.hasExprOp {
+			l.expr.operation(s, v, s.plan.expr.ops['%'].opChoices, GrammarSpan{p0, p0 + 1, i, i + 1})
+		} else if l.expr.top != 0 {
+			l.expr.boundary(s, v)
+		} else {
+			l.expr.value = exprOperand{}
+			l.expr.gap = 0
+		}
+		if !unbound {
+			start := 1
+			if b1 <= '9' {
+				// The alphabet for an exponent or base prefix belongs
+				// to this expression plan, including non-default letters.
+				l.expr.number.start(GrammarSpan{p0 + 1, p0 + 2, i + 1, i + 2}, b1, false)
+				if l.expr.number.take(s.plan.expr, b2, GrammarSpan{p0 + 2, p0 + 3, i + 2, i + 3}) {
+					start = 0
+				} else {
+					l.expr.endNumber(s, v)
+					start = 2
+				}
+			}
+			if start != 0 {
+				if s.field.Active&ProjectIslands != 0 {
+					l.candidate = grammarHead{valid: true}
+				}
+				l.identStart, l.identRaw = i+start, p0+start
+				l.haveIdent = true
 			}
 		}
 	}
@@ -495,6 +520,13 @@ func (l *grammarLane) stepPostForkLane(s *GrammarStream, v *ViewFacts, b byte, s
 
 	t := s.plan.surface
 	fastKind := op.kind
+	if fastKind == lanePlainArg {
+		if l.expr.top == 0 {
+			fastKind = lanePlainPunct
+		} else {
+			fastKind = laneSlow
+		}
+	}
 	inCleanQuote := l.quote != 0 && op.fastInQuote && !st.line && !st.block && !st.infix && !l.escape && (st.utf8 == 0 || st.utf8 == 12)
 	cleanUnquoted := l.quote == 0 && !st.pending && !st.line && !st.block && !st.infix && (st.utf8 == 0 || st.utf8 == 12) && !l.escape && !l.expr.pending
 	isEscCloseCancel := escMode == pfEscClose && s.escape.unbound && v.Expr.State != Unsubscribed && cleanUnquoted
@@ -664,6 +696,174 @@ func (l *grammarLane) stepPostForkLane(s *GrammarStream, v *ViewFacts, b byte, s
 	l.last = b
 }
 
+//go:noinline
+func (s *GrammarStream) postForkInitRollup(view GrammarView, row *machineRow, id uint16, src []byte, remBudget int, hr, hd *rollupState) (tr, td *flowFold, outHR, outHD *rollupState) {
+	if s.joined {
+		wantR, wantD := false, false
+		if !s.json.pending() && hr != nil && !hr.histogram && hr.plan != nil && !hr.finalized && hr.plan.wideEntropy {
+			needR := hr.plan.limit + 1 - hr.out.Width
+			needD := needR
+			if needD > remBudget {
+				needD = 0
+			}
+			maxScan := needR
+			if needD > 0 && needD*3 > maxScan {
+				maxScan = needD * 3
+			}
+			rawK, derK := countGuaranteedPostFork(view, row, id, src, 0, maxScan, needD)
+			wantR = hr.out.Width+rawK > hr.plan.limit
+			wantD = wantR && needD > 0 && hr.out.Width+derK > hr.plan.limit
+			if wantD {
+				promoteRollupO1(hr)
+			}
+		}
+		s.joined = false
+		if s.listeners != nil {
+			s.listeners.fork()
+			tr, td = &s.listeners.raw, &s.listeners.decoded
+			hr, hd = tr.roll, td.roll
+		}
+		s.raw.forkTo(&s.derived, s)
+		s.aliasRaw(view)
+		if wantR && !wantD && hr != nil && !hr.histogram {
+			promoteRollupO1(hr)
+		}
+		return tr, td, hr, hd
+	}
+	if !s.json.pending() {
+		checkR := hr != nil && !hr.histogram && hr.plan != nil && !hr.finalized && hr.plan.wideEntropy
+		checkD := hd != nil && !hd.histogram && hd.plan != nil && !hd.finalized && hd.plan.wideEntropy && remBudget > hd.plan.limit-hd.out.Width
+		if checkR || checkD {
+			maxScan := 0
+			if checkR {
+				needR := hr.plan.limit + 1 - hr.out.Width
+				if needR > maxScan {
+					maxScan = needR
+				}
+			}
+			needD := 0
+			if checkD {
+				needD = hd.plan.limit + 1 - hd.out.Width
+				if needD*3 > maxScan {
+					maxScan = needD * 3
+				}
+			}
+			rawK, derK := countGuaranteedPostFork(view, row, id, src, s.escape.n, maxScan, needD)
+			if checkR && hr.out.Width+rawK > hr.plan.limit {
+				promoteRollupO1(hr)
+			}
+			if checkD && hd.out.Width+derK > hd.plan.limit {
+				promoteRollupO1(hd)
+			}
+		}
+	}
+	return nil, nil, hr, hd
+}
+
+//go:noinline
+func (s *GrammarStream) postForkSlowPct(tr *flowFold, hr *rollupState, hasListeners, termAgg bool, b1, b2 byte, h1, h2 int, p0 int, has3 bool, b3 byte) {
+	s.field.RawEnd = p0 + 1
+	if hasListeners {
+		stepPostForkFold(tr, '%')
+	} else if termAgg {
+		stepPostForkTermAgg(&s.raw.terminal, hr, '%')
+	}
+	s.raw.stepPostForkLane(s, &s.field.Raw, '%', p0, p0+1, true, b1, pfEscOpen)
+	s.escape.start = p0
+	s.escape.n = 1
+
+	s.field.RawEnd = p0 + 2
+	if hasListeners {
+		stepPostForkFold(tr, b1)
+	} else if termAgg {
+		stepPostForkTermAgg(&s.raw.terminal, hr, b1)
+	}
+	s.escape.digit = int8(h1)
+	s.raw.stepPostForkLane(s, &s.field.Raw, b1, p0+1, p0+2, true, b2, pfEscNone)
+	s.escape.first, s.escape.firstAt, s.escape.high = b1, p0+1, byte(h1)<<4
+	s.escape.n = 2
+
+	s.field.RawEnd = p0 + 3
+	if hasListeners {
+		stepPostForkFold(tr, b2)
+	} else if termAgg {
+		stepPostForkTermAgg(&s.raw.terminal, hr, b2)
+	}
+	s.escape.digit = int8(h2)
+	s.raw.stepPostForkLane(s, &s.field.Raw, b2, p0+2, p0+3, has3, b3, pfEscClose)
+	s.escape.n = 0
+}
+
+//go:noinline
+func (s *GrammarStream) postForkPlus(view GrammarView, row *machineRow, id uint16, src []byte, n, pos, limit int, f *flowRuntime, gap bool, hasListeners, termAgg bool, tr, td *flowFold, hr, hd *rollupState) {
+	p0 := pos + n
+	if f != nil {
+		stepPostForkFlow1(f, '+', p0, gap)
+	}
+	s.field.RawEnd = p0 + 1
+	if hasListeners {
+		stepPostForkFold(tr, '+')
+	} else if termAgg {
+		stepPostForkTermAgg(&s.raw.terminal, hr, '+')
+	}
+	has1 := n+1 < len(src) && row.table[src[n+1]] == id
+	var b1 byte
+	if has1 {
+		b1 = src[n+1]
+	}
+	s.raw.stepPostForkLane(s, &s.field.Raw, '+', p0, p0+1, has1, b1, pfEscNone)
+	s.field.Derived.Boundaries |= MorphBoundDecodeDelta
+	s.stats.DerivedBytes++
+	if hasListeners {
+		stepPostForkFold(td, ' ')
+	} else if termAgg {
+		stepPostForkTermAgg(&s.derived.terminal, hd, ' ')
+	}
+	has1Der := has1 && isPlainPostForkByte(view, b1) && s.stats.DerivedBytes < limit
+	s.derived.stepPostForkLane(s, &s.field.Derived, ' ', p0, p0+1, has1Der, b1, pfEscNone)
+	s.stats.RawBytes++
+}
+
+//go:noinline
+func (s *GrammarStream) postForkJSONEsc(view GrammarView, row *machineRow, id uint16, src []byte, n, pos, limit int, c, val byte, f *flowRuntime, gap bool, hasListeners, termAgg bool, tr, td *flowFold, hr, hd *rollupState) {
+	p0 := pos + n
+	if f != nil {
+		stepPostForkFlow1(f, '\\', p0, gap)
+		stepPostForkFlow1(f, c, p0+1, gap)
+	}
+	s.field.RawEnd = p0 + 1
+	if hasListeners {
+		stepPostForkFold(tr, '\\')
+	} else if termAgg {
+		stepPostForkTermAgg(&s.raw.terminal, hr, '\\')
+	}
+	s.raw.stepPostForkLane(s, &s.field.Raw, '\\', p0, p0+1, true, c, pfEscNone)
+
+	s.field.RawEnd = p0 + 2
+	if hasListeners {
+		stepPostForkFold(tr, c)
+	} else if termAgg {
+		stepPostForkTermAgg(&s.raw.terminal, hr, c)
+	}
+	has2 := n+2 < len(src) && row.table[src[n+2]] == id
+	var b2 byte
+	if has2 {
+		b2 = src[n+2]
+	}
+	s.raw.stepPostForkLane(s, &s.field.Raw, c, p0+1, p0+2, has2, b2, pfEscNone)
+
+	s.field.Derived.Boundaries |= MorphBoundDecodeDelta | MorphBoundEncEscape
+	s.stats.DerivedBytes++
+	if hasListeners {
+		stepPostForkFold(td, val)
+	} else if termAgg {
+		stepPostForkTermAgg(&s.derived.terminal, hd, val)
+	}
+	has2Der := has2 && isPlainPostForkByte(view, b2) && s.stats.DerivedBytes < limit
+	s.derived.stepPostForkLane(s, &s.field.Derived, val, p0, p0+2, has2Der, b2, pfEscNone)
+	s.stats.RawBytes += 2
+}
+
 // postForkSpan keeps a forked field (PercentView, FormView, or JSONView) inside
 // a single dual-lane loop across [A-Za-z0-9]+ runs, valid %HH / + / \x escapes,
 // and 1:1 ASCII punctuation without bouncing back to MachineCursor.Feed.
@@ -694,64 +894,12 @@ func (s *GrammarStream) postForkSpan(a *spanProgram, row *machineRow, id uint16,
 	limit := s.plan.limits.DerivedBytes
 	remBudget := limit - s.stats.DerivedBytes
 
-	if s.joined {
-		// Pre-fork O(1) Rollup promotion: if BOTH raw and derived are proven to exceed limit,
-		// promote once BEFORE fork so forkTo copies the wide histogram directly without index[256].
-		wantR, wantD := false, false
-		if !s.json.pending() && hr != nil && !hr.histogram && hr.plan != nil && !hr.finalized && hr.plan.wideEntropy {
-			needR := hr.plan.limit + 1 - hr.out.Width
-			needD := needR
-			if needD > remBudget {
-				needD = 0
-			}
-			maxScan := needR
-			if needD > 0 && needD*3 > maxScan {
-				maxScan = needD * 3
-			}
-			rawK, derK := countGuaranteedPostFork(view, row, id, src, 0, maxScan, needD)
-			wantR = hr.out.Width+rawK > hr.plan.limit
-			wantD = wantR && needD > 0 && hr.out.Width+derK > hr.plan.limit
-			if wantD {
-				promoteRollupO1(hr)
-			}
+	if s.joined || (!s.json.pending() && ((hr != nil && !hr.histogram && hr.plan != nil && !hr.finalized && hr.plan.wideEntropy) || (hd != nil && !hd.histogram && hd.plan != nil && !hd.finalized && hd.plan.wideEntropy))) {
+		ntr, ntd, nhr, nhd := s.postForkInitRollup(view, row, id, src, remBudget, hr, hd)
+		if ntr != nil {
+			tr, td = ntr, ntd
 		}
-		s.joined = false
-		if s.listeners != nil {
-			s.listeners.fork()
-			tr, td = &s.listeners.raw, &s.listeners.decoded
-			hr, hd = tr.roll, td.roll
-		}
-		s.raw.forkTo(&s.derived, s)
-		s.aliasRaw(view)
-		if wantR && !wantD && hr != nil && !hr.histogram {
-			promoteRollupO1(hr)
-		}
-	} else if !s.json.pending() {
-		checkR := hr != nil && !hr.histogram && hr.plan != nil && !hr.finalized && hr.plan.wideEntropy
-		checkD := hd != nil && !hd.histogram && hd.plan != nil && !hd.finalized && hd.plan.wideEntropy && remBudget > hd.plan.limit-hd.out.Width
-		if checkR || checkD {
-			maxScan := 0
-			if checkR {
-				needR := hr.plan.limit + 1 - hr.out.Width
-				if needR > maxScan {
-					maxScan = needR
-				}
-			}
-			needD := 0
-			if checkD {
-				needD = hd.plan.limit + 1 - hd.out.Width
-				if needD*3 > maxScan {
-					maxScan = needD * 3
-				}
-			}
-			rawK, derK := countGuaranteedPostFork(view, row, id, src, s.escape.n, maxScan, needD)
-			if checkR && hr.out.Width+rawK > hr.plan.limit {
-				promoteRollupO1(hr)
-			}
-			if checkD && hd.out.Width+derK > hd.plan.limit {
-				promoteRollupO1(hd)
-			}
-		}
+		hr, hd = nhr, nhd
 	}
 
 	n := 0
@@ -819,36 +967,7 @@ func (s *GrammarStream) postForkSpan(a *spanProgram, row *machineRow, id uint16,
 					if hasListeners && s.raw.stepPostForkRawPct(s, &s.field.Raw, b1, b2, p0) {
 						stepPostForkFoldPct(tr, b1, b2)
 					} else {
-						s.field.RawEnd = p0 + 1
-						if hasListeners {
-							stepPostForkFold(tr, '%')
-						} else if termAgg {
-							stepPostForkTermAgg(&s.raw.terminal, hr, '%')
-						}
-						s.raw.stepPostForkLane(s, &s.field.Raw, '%', p0, p0+1, true, b1, pfEscOpen)
-						s.escape.start = p0
-						s.escape.n = 1
-
-						s.field.RawEnd = p0 + 2
-						if hasListeners {
-							stepPostForkFold(tr, b1)
-						} else if termAgg {
-							stepPostForkTermAgg(&s.raw.terminal, hr, b1)
-						}
-						s.escape.digit = int8(h1)
-						s.raw.stepPostForkLane(s, &s.field.Raw, b1, p0+1, p0+2, true, b2, pfEscNone)
-						s.escape.first, s.escape.firstAt, s.escape.high = b1, p0+1, byte(h1)<<4
-						s.escape.n = 2
-
-						s.field.RawEnd = p0 + 3
-						if hasListeners {
-							stepPostForkFold(tr, b2)
-						} else if termAgg {
-							stepPostForkTermAgg(&s.raw.terminal, hr, b2)
-						}
-						s.escape.digit = int8(h2)
-						s.raw.stepPostForkLane(s, &s.field.Raw, b2, p0+2, p0+3, has3, b3, pfEscClose)
-						s.escape.n = 0
+						s.postForkSlowPct(tr, hr, hasListeners, termAgg, b1, b2, h1, h2, p0, has3, b3)
 					}
 
 					decB := byte(h1<<4 | h2)
@@ -876,32 +995,7 @@ func (s *GrammarStream) postForkSpan(a *spanProgram, row *machineRow, id uint16,
 		}
 
 		if view == FormView && b == '+' && s.stats.DerivedBytes < limit {
-			p0 := pos + n
-			if f != nil {
-				stepPostForkFlow1(f, '+', p0, gap)
-			}
-			s.field.RawEnd = p0 + 1
-			if hasListeners {
-				stepPostForkFold(tr, '+')
-			} else if termAgg {
-				stepPostForkTermAgg(&s.raw.terminal, hr, '+')
-			}
-			has1 := n+1 < len(src) && row.table[src[n+1]] == id
-			var b1 byte
-			if has1 {
-				b1 = src[n+1]
-			}
-			s.raw.stepPostForkLane(s, &s.field.Raw, '+', p0, p0+1, has1, b1, pfEscNone)
-			s.field.Derived.Boundaries |= MorphBoundDecodeDelta
-			s.stats.DerivedBytes++
-			if hasListeners {
-				stepPostForkFold(td, ' ')
-			} else if termAgg {
-				stepPostForkTermAgg(&s.derived.terminal, hd, ' ')
-			}
-			has1Der := has1 && isPlainPostForkByte(view, b1) && s.stats.DerivedBytes < limit
-			s.derived.stepPostForkLane(s, &s.field.Derived, ' ', p0, p0+1, has1Der, b1, pfEscNone)
-			s.stats.RawBytes++
+			s.postForkPlus(view, row, id, src, n, pos, limit, f, gap, hasListeners, termAgg, tr, td, hr, hd)
 			n++
 			if n == len(src) {
 				break
@@ -917,42 +1011,7 @@ func (s *GrammarStream) postForkSpan(a *spanProgram, row *machineRow, id uint16,
 			c := src[n+1]
 			val := jsonSimpleEscapes[c]
 			if row.table[c] == id && val != 0 {
-				p0 := pos + n
-				if f != nil {
-					stepPostForkFlow1(f, '\\', p0, gap)
-					stepPostForkFlow1(f, c, p0+1, gap)
-				}
-				s.field.RawEnd = p0 + 1
-				if hasListeners {
-					stepPostForkFold(tr, '\\')
-				} else if termAgg {
-					stepPostForkTermAgg(&s.raw.terminal, hr, '\\')
-				}
-				s.raw.stepPostForkLane(s, &s.field.Raw, '\\', p0, p0+1, true, c, pfEscNone)
-
-				s.field.RawEnd = p0 + 2
-				if hasListeners {
-					stepPostForkFold(tr, c)
-				} else if termAgg {
-					stepPostForkTermAgg(&s.raw.terminal, hr, c)
-				}
-				has2 := n+2 < len(src) && row.table[src[n+2]] == id
-				var b2 byte
-				if has2 {
-					b2 = src[n+2]
-				}
-				s.raw.stepPostForkLane(s, &s.field.Raw, c, p0+1, p0+2, has2, b2, pfEscNone)
-
-				s.field.Derived.Boundaries |= MorphBoundDecodeDelta | MorphBoundEncEscape
-				s.stats.DerivedBytes++
-				if hasListeners {
-					stepPostForkFold(td, val)
-				} else if termAgg {
-					stepPostForkTermAgg(&s.derived.terminal, hd, val)
-				}
-				has2Der := has2 && isPlainPostForkByte(view, b2) && s.stats.DerivedBytes < limit
-				s.derived.stepPostForkLane(s, &s.field.Derived, val, p0, p0+2, has2Der, b2, pfEscNone)
-				s.stats.RawBytes += 2
+				s.postForkJSONEsc(view, row, id, src, n, pos, limit, c, val, f, gap, hasListeners, termAgg, tr, td, hr, hd)
 				n += 2
 				if n == len(src) {
 					break
@@ -1340,6 +1399,24 @@ func (s *GrammarStream) pairedSymbols(a *spanProgram, src []byte, b byte, pos in
 
 	// 2. Converged fast loop: single WordPlan lookup, zero-load morphology, selfMask Forms skip.
 	if converged && a.sym[b] != 0 && (!decimalOnly || b-'0' <= 9) {
+		if formsFlat != nil {
+			if stepFSR != 0 {
+				fid := uint16((uint64(stepFSR) * forms.magic) >> 32)
+				if (a.symMask0&^forms.selfMask[fid][0])|(a.symMask1&^forms.selfMask[fid][1]) == 0 {
+					fsR = stepFSR
+					keepFSR = true
+					stepFSR = 0
+				}
+			}
+			if stepFSD != 0 {
+				fid := uint16((uint64(stepFSD) * forms.magic) >> 32)
+				if (a.symMask0&^forms.selfMask[fid][0])|(a.symMask1&^forms.selfMask[fid][1]) == 0 {
+					fsD = stepFSD
+					keepFSD = true
+					stepFSD = 0
+				}
+			}
+		}
 		atomCommon0 := atomsCommon
 		prevHi := uint64(kind - 1)
 		var numIdent uint64

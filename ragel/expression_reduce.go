@@ -155,15 +155,17 @@ func (x *exprCursor) finish(s *GrammarStream, v *ViewFacts) {
 	x.boundary(s, v)
 }
 func (x *exprCursor) boundary(s *GrammarStream, v *ViewFacts) {
-	x.drain(s, v, opDefinition{})
 	if x.top != 0 {
-		v.Expr.Status |= Invalid | Recovered
-		s.stats.Recoveries++
-		if v.Expr.State != Uncertain && v.Expr.State != Committed {
-			v.Expr.State = NoMatch
+		x.drain(s, v, opDefinition{})
+		if x.top != 0 {
+			v.Expr.Status |= Invalid | Recovered
+			s.stats.Recoveries++
+			if v.Expr.State != Uncertain && v.Expr.State != Committed {
+				v.Expr.State = NoMatch
+			}
 		}
+		x.top, x.groups = 0, 0
 	}
-	x.top, x.groups = 0, 0
 	x.value = exprOperand{}
 	x.gap = 0
 }
@@ -219,7 +221,12 @@ func (x *exprCursor) operation(s *GrammarStream, v *ViewFacts, c opChoices, at G
 		op = c.before
 	}
 	if op.code == 0 {
-		x.boundary(s, v)
+		if x.top != 0 {
+			x.boundary(s, v)
+		} else {
+			x.value = exprOperand{}
+			x.gap = 0
+		}
 		return
 	}
 	if x.value.kind != 0 {
@@ -361,12 +368,17 @@ func (x *exprCursor) symbolStep(s *GrammarStream, v *ViewFacts, l *grammarLane, 
 	case b == p.close:
 		x.close(s, v, sp)
 	case b == p.argument && b != 0:
-		x.drain(s, v, opDefinition{})
-		if x.top > 0 && x.stack[x.top-1].call {
+		if x.top != 0 {
+			x.drain(s, v, opDefinition{})
+			if x.top > 0 && x.stack[x.top-1].call {
+				x.value = exprOperand{}
+				x.gap = 0
+			} else {
+				x.boundary(s, v)
+			}
+		} else {
 			x.value = exprOperand{}
 			x.gap = 0
-		} else {
-			x.boundary(s, v)
 		}
 	case gapBit(b) != 0 || b < 32 || b == 127:
 		gap := GapSpace

@@ -980,6 +980,7 @@ const (
 	lanePlainDigit
 	lanePlainSpace
 	lanePlainPunct
+	lanePlainArg
 )
 
 type laneByteOp struct {
@@ -1065,8 +1066,9 @@ func (p *GrammarPlan) compileLaneOps() {
 				} else {
 					op.kind = lanePlainAlpha
 				}
-			} else if !op.ident && (p.expr == nil || (b != p.expr.open && b != p.expr.close && (b != p.expr.argument || b == 0))) {
-				if (op.islandGap != 0 || b < 32 || b == 127) && noCommentHead {
+			} else if !op.ident && (p.expr == nil || (b != p.expr.open && b != p.expr.close)) {
+				isArg := p.expr != nil && b == p.expr.argument && b != 0
+				if (op.islandGap != 0 || b < 32 || b == 127) && noCommentHead && !isArg {
 					g := GapSpace
 					if b == '\n' || b == '\r' {
 						g = GapLine
@@ -1076,18 +1078,24 @@ func (p *GrammarPlan) compileLaneOps() {
 					op.exprGap = g
 					op.kind = lanePlainSpace
 				} else if op.islandGap == 0 && b >= 32 && b != 127 {
-					if p.expr != nil {
-						c := p.expr.ops[b].opChoices
-						op.hasExprOp = c.before.code != 0 || c.after.code != 0
-					}
-					if b == '%' {
-						if noCommentHead && (p.expr == nil || (p.expr.numeric[b] != numPoint && p.expr.ops[b].tail == nil)) {
-							op.lookaheadPercent = true
+					if isArg {
+						if noCommentHead && p.expr.numeric[b] != numPoint {
+							op.kind = lanePlainArg
 						}
-					} else if noCommentHead && (p.expr == nil || (p.expr.numeric[b] != numPoint && p.expr.ops[b].tail == nil)) {
-						op.kind = lanePlainPunct
 					} else {
-						op.lookaheadPunct = true
+						if p.expr != nil {
+							c := p.expr.ops[b].opChoices
+							op.hasExprOp = c.before.code != 0 || c.after.code != 0
+						}
+						if b == '%' {
+							if noCommentHead && (p.expr == nil || (p.expr.numeric[b] != numPoint && p.expr.ops[b].tail == nil)) {
+								op.lookaheadPercent = true
+							}
+						} else if noCommentHead && (p.expr == nil || (p.expr.numeric[b] != numPoint && p.expr.ops[b].tail == nil)) {
+							op.kind = lanePlainPunct
+						} else {
+							op.lookaheadPunct = true
+						}
 					}
 				}
 			}
@@ -1137,6 +1145,13 @@ func (l *grammarLane) consumeLookahead(s *GrammarStream, v *ViewFacts, b byte, s
 	if t := s.plan.surface; t != nil || s.field.Active&(ProjectGroups|ProjectIslands) != 0 {
 		st := &l.surfaceState
 		fastKind := op.kind
+		if fastKind == lanePlainArg {
+			if l.expr.top == 0 {
+				fastKind = lanePlainPunct
+			} else {
+				fastKind = laneSlow
+			}
+		}
 		if fastKind == laneSlow && hasNext && op.lookaheadPunct && l.quote == 0 && !st.pending && !st.line && !st.block && !st.infix && (st.utf8 == 0 || st.utf8 == 12) && !l.escape && !l.expr.pending && !l.expr.number.active && s.escape.n != 2 && s.plan.noTwoByteToken(b, nextB, l.last) {
 			fastKind = lanePlainPunct
 		}
