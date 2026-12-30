@@ -472,9 +472,6 @@ func (a *flowActionReader) materializeMode(full bool, source *ViewFacts) {
 		if p.options.EnableInlineDecode {
 			a.closedDecisions(source, min(n, p.loop.decodeCap))
 		}
-		if p.runs != nil {
-			a.runHit = scanRunHit(a.raw[:n], p.runs)
-		}
 		return
 	}
 	needIntervals := p.intervals != nil
@@ -746,6 +743,12 @@ func (a *flowActionReader) seal() {
 	p, sc, lv := a.plan, a.lane, &a.state
 	p.prog.sealRaw(a.raw, a.init, &p.options, sc, lv)
 	p.prog.finishDecodedAndB64Stage(a.raw, a.init, &p.options, sc, lv)
+	if a.sized && p.runs != nil {
+		// A run of length k requires k-1 equal adjacent pairs.
+		if !lv.collectMorph || lv.repeatAdj >= p.runs.threshold-1 {
+			a.runHit = scanRunHit(a.raw, p.runs)
+		}
+	}
 	a.closeLanguages()
 }
 
