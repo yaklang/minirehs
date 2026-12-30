@@ -38,6 +38,9 @@ func (f *flowField) activateSelection() {
 	if n == 0 {
 		return
 	}
+	if f.selection.adoptPrefix(f, n) {
+		return
+	}
 	if cap(f.selBuf) < n {
 		f.selBuf = make([]byte, n)
 	}
@@ -58,13 +61,12 @@ func (f *flowField) putActionByte(b byte) {
 				if sel.sample != nil && sel.sample.limit < limit {
 					limit = sel.sample.limit
 				}
-				if n == 0 || b != f.selLast {
-					f.selLast = b
-					f.selRun = 1
-				} else {
-					f.selRun++
+				run := 1
+				if n > 0 && b == f.selLast {
+					run = f.selRun + 1
 				}
-				if n+1 < limit && (f.selRun <= sel.Runs.keep || sel.Runs.skip[b]) {
+				if n+1 < limit && (run <= sel.Runs.keep || sel.Runs.skip[b]) {
+					f.selLast, f.selRun = b, run
 					f.actions.put(b)
 					return
 				}

@@ -125,6 +125,34 @@ func (v *actionSelection) reset(p *actionSelectionPlan) {
 	}
 }
 
+// adoptPrefix transfers a spelling that is already in the action buffer.
+// All closed runs fit the selection policy. The open one has not yet
+// contributed to the run histogram. Only the actual action view is valid:
+// a derived spelling can have different counts at the same width.
+func (v *actionSelection) adoptPrefix(f *flowField, n int) bool {
+	if f.selRun < 1 || f.selRun > n || v.plan == nil || f.actions.status != 0 {
+		return false
+	}
+	src, roll := f.actionSource(), f.raw.roll
+	if src == &f.stream.field.Derived {
+		roll = f.decoded.roll
+	}
+	if roll == nil || !roll.histogram || roll.out.Width != n || src.Bytes != n || src.Status != 0 || src.Transform != 0 || roll.wide[f.selLast] < f.selRun {
+		return false
+	}
+	if p := v.sampler.plan; p != nil {
+		if n > p.first || n > p.MaxSource || (p.Run != 0 && src.containsByte(p.Toggle)) {
+			return false
+		}
+		v.sampler.n = n
+	}
+	c := &v.runs
+	c.at, c.start, c.last = n, n-f.selRun, f.selLast
+	c.counts = roll.wide
+	c.counts[c.last] -= f.selRun
+	return true
+}
+
 func (v *actionSelection) fork(f *flowField, s *GrammarStream) {
 	v.holding = true
 	// Only short-view partition selection needs the prefix's lexical
