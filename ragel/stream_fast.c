@@ -3206,7 +3206,7 @@ static RAGEL_NOINLINE void ragel_morph_bracket_quote(ragel_c_scan_state *st, uin
     }
 }
 
-#include "morph_block.h"
+
 
 #ifdef RAGEL_BLOCK_STATS
 #ifdef RAGEL_RAW_NEON
@@ -3822,6 +3822,8 @@ RAGEL_NOINLINE void ragel_sketch_block(ragel_c_sketch *s, const uint8_t *src, un
     }
     for (unsigned i = 0; i < len; ++i) sketch_byte(s, src[i]);
 }
+
+#include "morph_block.h"
 
 static inline void ragel_commit_raw(
     ragel_c_scan_state *st, const ragel_c_sd_state *sd, uint32_t *keys,
@@ -5803,14 +5805,25 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
         }
         // Keep histogram, role and syntax accumulation on one contiguous
         // committed span, including the first vector after a restart.
+        int fused_sketch = 0;
+#if defined(RAGEL_RAW_NEON) && defined(__aarch64__) && defined(__AARCH64EL__)
+        // Every increment is an integer number of quarters. Retain the
+        // scalar update order if the accumulator could lose integer precision.
+        unsigned sketch_limit = (1u << 24) / 7;
+        unsigned bytes = (unsigned)(i - commit_start);
+        fused_sketch = enable_sk && has_role_lut && !st->defer_raw_sketch &&
+            !(st->prefer_norm_sketch && sd && sd->s0_changed && sd->norm_out > 0) &&
+            bytes >= 32 && bytes <= sketch_limit &&
+            (unsigned)st->sketch.cnt <= sketch_limit - bytes;
+#endif
         ragel_morph_chunk(prog, st, freq256, roles48, has_role_lut ? role_lut : NULL,
-                          data + commit_start, commit_start, (unsigned)(i - commit_start), syntax);
+                          data + commit_start, commit_start, (unsigned)(i - commit_start), syntax, fused_sketch);
         if (b64_deferred && b64_cursor < i && b64_cursor < dec_limit &&
             !(b64_cursor == 0 && i >= dec_limit && ragel_b64_whole(prog, st, dec_limit, b64_fence))) {
             int32_t b64_end = i < dec_limit ? i : dec_limit;
             ragel_b64_range(prog, st, data, b64_cursor, b64_end, dec_limit, n, b64_fence, &b64_class);
         }
-        if (enable_sk) {
+        if (enable_sk && !fused_sketch) {
             ragel_commit_raw(st, sd, cgo->events.raw_keys, data + commit_start, (unsigned)(i - commit_start));
         }
     } else

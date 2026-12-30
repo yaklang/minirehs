@@ -360,7 +360,7 @@ static inline uint16x8_t ragel_count_roles(uint16x8_t acc, uint16x8_t masks) {
 static RAGEL_NOINLINE uint8x16_t ragel_morph_tile(
     const ragel_c_prog *p, ragel_c_scan_state *restrict st, uint32_t *restrict freq,
     int64_t *restrict roles, const uint8_t *restrict lut, const uint8_t *restrict d,
-    int32_t pos, int32_t n, int syntax, uint8x16_t history
+    int32_t pos, int32_t n, int syntax, uint8x16_t history, int fused_sketch
 ) {
     static const uint16_t index[8] = {0,1,2,3,4,5,6,7};
     uint16x8_t prior = vceqq_u16(vld1q_u16(index), vdupq_n_u16((uint16_t)st->prev_role));
@@ -368,11 +368,38 @@ static RAGEL_NOINLINE uint8x16_t ragel_morph_tile(
     uint8x16_t tags = vdupq_n_u8(0);
     uint64_t window = st->syntax_cur;
     int adjacent = n - (st->prev_role < 0);
+#if defined(__aarch64__) && defined(__AARCH64EL__)
+    int32_t bins[4][12];
+    uint64_t last = 0;
+    if (fused_sketch) {
+        memset(bins, 0, sizeof bins);
+        last = st->sketch.g3;
+    }
+#endif
     for (int32_t j = 0; j < n; j += 16) {
         int32_t at = pos + j;
         uint8x16_t b = vld1q_u8(d + j);
         ragel_morph_vector(p, st, d + j, at, b, history);
         history = b;
+#if defined(__aarch64__) && defined(__AARCH64EL__)
+        if (fused_sketch) {
+            uint8x16_t upper = vcltq_u8(vsubq_u8(b, vdupq_n_u8('A')), vdupq_n_u8(26));
+            uint8x16_t folded = vorrq_u8(b, vandq_u8(upper, vdupq_n_u8(32)));
+            uint32x4_t g = vreinterpretq_u32_u8(vrev32q_u8(folded));
+            if (st->sketch.cnt < 3) {
+                // A resumed range can arrive with a partial first trigram.
+                for (int k = 0; k < 4; k++) sketch_byte(&st->sketch, b[k]);
+                last = st->sketch.g3;
+            } else {
+                last = sketch_group4(bins, last, vgetq_lane_u32(g, 0));
+                st->sketch.cnt += 4;
+            }
+            last = sketch_group4(bins, last, vgetq_lane_u32(g, 1));
+            last = sketch_group4(bins, last, vgetq_lane_u32(g, 2));
+            last = sketch_group4(bins, last, vgetq_lane_u32(g, 3));
+            st->sketch.cnt += 12;
+        }
+#endif
         tags = ragel_morph_roles(lut, b, st->ascii_start > at);
         uint16x8_t masks = ragel_role_masks(tags);
         // Bit zero comes from the previous block's last role. A missing
@@ -422,6 +449,13 @@ static RAGEL_NOINLINE uint8x16_t ragel_morph_tile(
             }
         }
     }
+#if defined(__aarch64__) && defined(__AARCH64EL__)
+    if (fused_sketch) {
+        st->sketch.g3 = last & 0xffffff;
+        for (int k = 0; k < 12; k++)
+            st->sketch.acc[k] += (float)(bins[0][k] + bins[1][k] + bins[2][k] + bins[3][k]) * 0.25f;
+    }
+#endif
     st->syntax_cur = window;
     for (int r = 0; r < 6; ++r) {
         for (int c = 0; c < 6; ++c) roles[12 + r * 6 + c] += rows[r][c];
@@ -614,7 +648,7 @@ RAW_AVX
 #endif
 static RAGEL_NOINLINE void ragel_morph_chunk(
     const ragel_c_prog *p, ragel_c_scan_state *st, uint32_t *freq,
-    int64_t *roles, const uint8_t *lut, const uint8_t *d, int32_t pos, unsigned n, int syntax
+    int64_t *roles, const uint8_t *lut, const uint8_t *d, int32_t pos, unsigned n, int syntax, int fused_sketch
 ) {
     unsigned full = n & ~(RAGEL_RAW_WIDTH - 1u);
 #ifdef RAGEL_RAW_NEON
@@ -626,7 +660,7 @@ static RAGEL_NOINLINE void ragel_morph_chunk(
             unsigned size = full - at;
             if (size > 65520u) size = 65520u;
             history = ragel_morph_tile(p, st, freq, roles, lut, d + at,
-                                       pos + (int32_t)at, (int32_t)size, syntax, history);
+                                       pos + (int32_t)at, (int32_t)size, syntax, history, fused_sketch);
             at += size;
         }
         ragel_morph_occupancy(st, freq, pos);
@@ -714,8 +748,11 @@ static RAGEL_NOINLINE void ragel_morph_chunk(
                 prev = (prev << 9) | d[(int32_t)full - j];
         }
 #endif
-        for (unsigned j = full; j < n; ++j)
-            prev = ragel_observe_byte(st, d[j], pos + (int32_t)j, prev, freq, lut, roles, 1, lut != NULL, 0, syntax);
+        for (unsigned j = full; j < n; ++j) {
+            uint8_t b = d[j];
+            prev = ragel_observe_byte(st, b, pos + (int32_t)j, prev, freq, lut, roles, 1, lut != NULL, 0, syntax);
+            if (fused_sketch) sketch_byte(&st->sketch, b);
+        }
     }
 }
 #endif
