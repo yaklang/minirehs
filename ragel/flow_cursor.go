@@ -314,138 +314,80 @@ func (f *flowRuntime) acceptPlainKeySlice(chunk []byte, pos int) {
 	f.acceptPlainKeySliceAssign(chunk, pos, false)
 }
 
-// assignPlainKeyOneShot fuses resetFlowPair + plain key scan + equal('=') into a
-// single pass without initializing or clearing fragment-only listScan state.
-func (f *flowRuntime) assignPlainKeyOneShot(g *ListProgram, chunk []byte, separated bool) {
-	k := len(chunk)
+// A closed list key consumes the same symbols as the grammar. The
+// delimiter has already established its extent and name storage capacity.
+// Generic streaming name handling retains ownership on overflow.
+type probeKey struct {
+	program                        *ListProgram
+	store                          []byte
+	sketch                         uint64
+	hash, shape                    uint32
+	auxiliary, head, actions, side uint16
+	pending                        Class
+}
+
+func (f *flowRuntime) startProbeKey(g *ListProgram, n int, separated bool) probeKey {
 	r := &f.pair
 	r.proof.release()
 	r.started, r.memberReady, r.done = true, false, false
 	r.grammar, r.names, r.projection = g, &f.names, nil
 	r.pos, r.last, r.afterSeparator = 0, 0, separated
-
-	hasSketch := g.sketch != nil
-	var sketch uint64
-	if hasSketch {
-		sketch = *g.sketch
+	r.headStart = 0
+	z := probeKey{program: g, store: f.names.space[f.names.used : f.names.used+n], hash: 2166136261, side: 1}
+	if g.sketch != nil {
+		z.sketch = *g.sketch
 	}
-	var aux uint16
-	var auxFlat []uint16
-	var auxAlpha *[256]byte
 	if g.nameAux != nil {
-		aux = g.nameAux.initOff()
-		if g.nameAux.flat != nil {
-			auxFlat = g.nameAux.flat
-			auxAlpha = &g.nameAux.alpha
-		}
+		z.auxiliary = g.nameAux.initOff()
 	}
+	return z
+}
 
-	keys := &g.fields.names.key
-	var shape uint32
-	hash := uint32(2166136261)
-	var nameKnown, nameMatch, badName bool
-	var nameClasses Class
-	var nameForms uint64
-
-	if d := g.compact; d != nil {
-		r.headStart = 0
-		var head, actions uint16
-		var pending Class
-		nsState := uint16(1)
-		hasNS := d.nameSide != nil
-		for _, b := range chunk {
-			shape += keys[b].shape
-			hash = (hash ^ uint32(b)) * 16777619
-			if hasSketch {
-				sketch = spellingNext(sketch, b)
-			}
-			if aux != 0 {
-				if auxFlat != nil {
-					aux = auxFlat[int(aux)+int(auxAlpha[b])]
-				} else {
-					aux = g.nameAux.stepOff(aux, b)
-				}
-			}
-			head = d.step(head, d.symbol[b])
-			if hasNS && nsState != 0 {
-				nsState = d.nameSideNext[int(nsState)<<d.nameSideShift|int(d.nameSideClass[b])]
-			}
-			actions |= head
-			pending |= d.out[head&listHeadRow].nameHit
-		}
-		last := &d.out[head&listHeadRow]
-		nameKnown = d.names
-		nameClasses = pending | last.nameEnd
-		nameForms = last.forms
-		if hasNS {
-			nameForms = d.nameSideOut[nsState]
-		}
-		if aux != 0 {
-			nameForms |= g.nameAux.outOff(aux)
-		}
-		nameMatch = actions&listHeadContains != 0 || last.exact
-		badName = actions&listHeadInvalid != 0
-	} else {
-		r.headStart = 1
-		m := g.fields.names
-		var invalid uint8
-		var nameState, seen uint64
-		starts := m.starts | m.anchored
-		anchored := m.anchored
-		baseStarts := m.starts
-		for _, b := range chunk {
-			sym := &keys[b]
-			shape += sym.shape
-			hash = (hash ^ uint32(b)) * 16777619
-			if hasSketch {
-				sketch = spellingNext(sketch, b)
-			}
-			if aux != 0 {
-				if auxFlat != nil {
-					aux = auxFlat[int(aux)+int(auxAlpha[b])]
-				} else {
-					aux = g.nameAux.stepOff(aux, b)
-				}
-			}
-			invalid |= sym.invalid
-			nameState = (nameState<<1&^anchored | starts) & sym.positions
-			seen |= nameState
-			starts = baseStarts
-		}
-		nameMatch = seen&m.hit != 0 || nameState&m.exact != 0
-		badName = invalid != 0
+func (z *probeKey) step(i int, b byte) {
+	g := z.program
+	d := g.compact
+	z.store[i] = b
+	z.shape += g.fields.names.key[b].shape
+	z.hash = (z.hash ^ uint32(b)) * 16777619
+	if g.sketch != nil {
+		z.sketch = spellingNext(z.sketch, b)
 	}
-
-	avail := len(f.names.space) - f.names.used
-	var dup, dupUnk bool
-	if k <= avail {
-		v := f.names.space[f.names.used : f.names.used+k]
-		copy(v, chunk)
-		f.high = max(f.high, f.names.used+k)
-		dup, dupUnk = f.names.names.observe(v, hash)
-		if !dup && !dupUnk {
-			f.names.used += k
-		}
-	} else {
-		if avail > 0 {
-			copy(f.names.space[f.names.used:f.names.used+avail], chunk[:avail])
-			f.high = max(f.high, f.names.used+avail)
-		}
-		dupUnk = true
-		if f.maxName > avail {
-			for m := f.names.names.used; m != 0; m &= m - 1 {
-				if string(f.names.names.keys[bits.TrailingZeros64(m)]) == string(chunk) {
-					dup, dupUnk = true, false
-					break
-				}
-			}
-		}
+	if z.auxiliary != 0 {
+		z.auxiliary = g.nameAux.stepOff(z.auxiliary, b)
+	}
+	h := d.step(z.head, d.symbol[b])
+	z.head = h
+	if d.nameSide != nil && z.side != 0 {
+		z.side = d.nameSideNext[int(z.side)<<d.nameSideShift|int(d.nameSideClass[b])]
+	}
+	z.actions |= h
+	z.pending |= d.out[h&listHeadRow].nameHit
+}
+func (f *flowRuntime) finishProbeKey(z *probeKey) {
+	k, g, r := len(z.store), z.program, &f.pair
+	d := g.compact
+	separated := r.afterSeparator
+	last := &d.out[z.head&listHeadRow]
+	nameKnown := d.names
+	nameClasses := z.pending | last.nameEnd
+	nameForms := last.forms
+	if d.nameSide != nil {
+		nameForms = d.nameSideOut[z.side]
+	}
+	if z.auxiliary != 0 {
+		nameForms |= g.nameAux.outOff(z.auxiliary)
+	}
+	nameMatch := z.actions&listHeadContains != 0 || last.exact
+	badName := z.actions&listHeadInvalid != 0
+	f.high = max(f.high, f.names.used+k)
+	dup, dupUnk := f.names.names.observe(z.store, z.hash)
+	if !dup && !dupUnk {
+		f.names.used += k
 	}
 	if !dupUnk {
 		f.maxName = max(f.maxName, k)
 	}
 	f.candidates = 0
-
 	s := &r.pair
 	s.ledger, s.slot, s.mismatch, s.literal = nil, 0, false, 0
 	initForm := uint16(1)
@@ -468,12 +410,12 @@ func (f *flowRuntime) assignPlainKeyOneShot(g *ListProgram, chunk []byte, separa
 	}
 	s.extraState, s.extraEnd = 1, 1
 	var finalSketch uint64
-	if hasSketch {
-		finalSketch = sketch
+	if g.sketch != nil {
+		finalSketch = z.sketch
 	}
 	s.event = ListEvent{
 		NameSketch:   finalSketch,
-		SketchKnown:  hasSketch,
+		SketchKnown:  g.sketch != nil,
 		ValueIndexed: valIdx,
 		NameKnown:    nameKnown,
 		NameClasses:  nameClasses,
@@ -482,7 +424,7 @@ func (f *flowRuntime) assignPlainKeyOneShot(g *ListProgram, chunk []byte, separa
 			Start:            0,
 			Equal:            k,
 			End:              k + 1,
-			NameShape:        shape,
+			NameShape:        z.shape,
 			First:            !separated,
 			NameMatch:        nameMatch,
 			BadName:          badName,

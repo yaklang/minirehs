@@ -316,6 +316,12 @@ func (r *flowFold) resetProjection(p *flowRoute) {
 	r.state = p.forms.initOff()
 }
 func (r *flowFold) put(b byte) {
+	r.accumulate(b, r.roll, false)
+}
+
+// Closed columns may bind a separate aggregate and fuse the whole-word
+// reducer into the dictionary transition. All other effects are shared.
+func (r *flowFold) accumulate(b byte, roll *rollupState, wholeWord bool) {
 	if fp := r.phrase; fp != nil && !fp.stopped {
 		if fp.cursor.n == 0 && fp.cursor.row == 0 && fp.plan.dead0[b] {
 			fp.cursor.n = 1
@@ -327,13 +333,17 @@ func (r *flowFold) put(b byte) {
 	if p := r.exact; p != nil && r.node != 0 {
 		r.node = p.next[int(r.node)*p.width+int(p.class[b])]
 	}
-	if r.roll != nil && r.roll.plan != nil {
-		r.roll.put(b)
+	if roll != nil && roll.plan != nil {
+		roll.put(b)
 	}
 	if r.dist != nil {
 		r.dist.Put(b)
 	}
-	r.projectWord(b)
+	if !wholeWord {
+		r.projectWord(b)
+	} else if r.forms != nil && r.state != 0 {
+		r.state = r.forms.stepOff(r.state, b)
+	}
 }
 
 func (r *flowFold) projectWord(b byte) {

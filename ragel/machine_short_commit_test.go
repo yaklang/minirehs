@@ -1,6 +1,9 @@
 package ragel
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 // Commit publishes the consumed field at the separator's position. Its
 // observer sees preceding edge actions and the same facts at every cut.
@@ -61,6 +64,9 @@ func TestShortFieldFactParity(t *testing.T) {
 				"ttttttttttttttttttt|Test.G|Ta_G|x-y|a-b_c|1+|tag",
 				"é|Ab12|%f|%2D|\\uD800|a|tag|",
 				"[]| a |9==9|b|a|0|a@b|x|",
+				strings.Repeat("Ab7", 21) + "|" + strings.Repeat("x", 64) + "|" + strings.Repeat("Q", 65) + "|tag|",
+				strings.Repeat("A7", 24) + "|" + strings.Repeat("z", 23) + "|" + strings.Repeat("0", 24) + "|",
+				"x_9|A-B|g%32|tag/AbC|tag%30Z|a+B||tag|",
 			} {
 				data := []byte(str)
 				for cut := 0; cut <= len(data); cut++ {
@@ -157,7 +163,14 @@ func TestShortFieldLinkedFacts(t *testing.T) {
 	}
 	var a, b FlowCursor
 	l, r := shortFieldTrace{c: &a}, shortFieldTrace{c: &b}
-	for i, txt := range []string{"Blue@Tag|Blue@other|blue@tag|K@abc|bare|x@1|", "A@a+b|B@%41|x@|X@a@b|@Empty|x@2", "aa@T|bbb@983|ccc@d|dddd@3|eeeee@E|ffffff@9|bbb@33", "a@aaaa|a@aaaa|aa@AAAA|ZZ@%|A@é|z@ab12|a", "A@b|C@a|tag@G|x@%78|t@Z|", "zz@7|z@t|Blue@K|a@b"} {
+	for i, txt := range []string{"Blue@Tag|Blue@other|blue@tag|K@abc|bare|x@1|", "A@a+b|B@%41|x@|X@a@b|@Empty|x@2", "aa@T|bbb@983|ccc@d|dddd@3|eeeee@E|ffffff@9|bbb@33", "a@aaaa|a@aaaa|aa@AAAA|ZZ@%|A@é|z@ab12|a", "A@b|C@a|tag@G|x@%78|t@Z|", "zz@7|z@t|Blue@K|a@b",
+		// At, below and past the retained-name limit. A duplicate may be
+		// identified even after a different key exhausted the arena.
+		"abcdefghijklmnop@a|Q@R|abcdefghijklmnop@b|Z@x|",
+		"abcdefghij@x|abcdef@Y|abcdefghij@q|NoRoom@z|",
+		"A@a|" + strings.Repeat("X", 15) + "@2|A@b|B@c|",
+		"a@" + strings.Repeat("Ab4", 21) + "|z@" + strings.Repeat("R", 64) + "|x@" + strings.Repeat("7", 65) + "|",
+		"a@x+y|A@%2B|i@p.q@123|b@|Blue@Tag|Blue@again|"} {
 		data := []byte(txt)
 		for cut := 0; cut <= len(data); cut++ {
 			l.rows, r.rows = l.rows[:0], r.rows[:0]

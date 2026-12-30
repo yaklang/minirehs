@@ -394,7 +394,7 @@ func (c *MachineCursor) tryOneShotPlainIdent(edge, exitEdge *machineEdge, pr *ed
 	s.guard = nil
 
 	isPlainIdent := summary&probeNotPlainIdent == 0
-	fastListKeyAssign := false
+	var key probeKey
 	if f != nil {
 		f.port = port
 		linked := f.expect == role
@@ -402,9 +402,8 @@ func (c *MachineCursor) tryOneShotPlainIdent(edge, exitEdge *machineEdge, pr *ed
 			wasSep := f.separated
 			f.parent, f.group, f.start = f.stats.Fields, port, pos
 			if port.List != nil {
-				if isPlainIdent && link && f.source.plainKey && port.List.members == nil && port.List.fields.table[exitByte]&listAssign != 0 {
-					f.assignPlainKeyOneShot(port.List, chunk, wasSep)
-					fastListKeyAssign = true
+				if isPlainIdent && link && f.source.plainKey && port.List.compact != nil && port.List.members == nil && k <= len(f.names.space)-f.names.used && port.List.fields.table[exitByte]&listAssign != 0 {
+					key = f.startProbeKey(port.List, k, wasSep)
 				} else {
 					f.pair.resetFlowPair(port.List, &f.names, wasSep)
 					f.candidates = 0
@@ -514,12 +513,8 @@ func (c *MachineCursor) tryOneShotPlainIdent(edge, exitEdge *machineEdge, pr *ed
 			wFast = term.word
 		}
 	}
+	trackPair := f != nil && key.program == nil && (f.group.List != nil || port.Properties != nil)
 	var mask0, mask1 uint64
-	haveRollMask := false
-	if roll != nil && roll.plan != nil {
-		mask0, mask1, haveRollMask = roll.completeKnownSliceMask(chunk, true)
-	}
-
 	// Single-pass tight [0-9A-Za-z_]+ loop (zero s.raw state mutations, split wFast & fastIdent).
 	t := prog.surface
 	tFlags := &t.Flags
@@ -545,43 +540,24 @@ func (c *MachineCursor) tryOneShotPlainIdent(edge, exitEdge *machineEdge, pr *ed
 	if summary&probeNotFastIdent == 0 {
 		prevHi := uint64(b0 >> 6)
 		var numIdent uint64
-		if wFast == nil {
-			for i, b := range chunk {
-				bit := uint64(1) << (b & 63)
-				hi := uint64(b >> 6)
-				mask0 |= bit & (hi - 1)
-				mask1 |= bit & -hi
-				surfFlags |= tFlags[b]
-				atoms += int(hi ^ prevHi)
-				numIdent |= (^prevHi) & hi
-				prevHi = hi
-				q := jNext[int(acState)+int(jAlpha[b])]
-				acState = q & 32767
-				if q >= 32768 {
-					lastOutput = i
-					ws.prevIdent = ^(^uint64(0) << uint(i))
-					ws.right = 0
-					seen := words
-					if islands {
-						seen = 0
-					}
-					direct := ws.matchOutputs(&prog.lex, i, true, seen, j.hits[acState>>(j.shift&15)])
-					right, suffix = ws.right, ws.suffix
-					if direct != 0 {
-						words |= direct
-						if i < k-1 && words&t.Interior != 0 {
-							priorMarker = true
-						}
-					}
-				}
+		for i, b := range chunk {
+			if key.program != nil {
+				key.step(i, b)
+			} else if trackPair {
+				f.put(b, pos+i, false)
 			}
-		} else if haveRollMask {
-			for i, b := range chunk {
-				hi := uint64(b >> 6)
-				surfFlags |= tFlags[b]
-				atoms += int(hi ^ prevHi)
-				numIdent |= (^prevHi) & hi
-				prevHi = hi
+			if term != nil {
+				term.accumulate(b, roll, wFast != nil)
+			}
+			bit := uint64(1) << (b & 63)
+			hi := uint64(b >> 6)
+			mask0 |= bit & (hi - 1)
+			mask1 |= bit & -hi
+			surfFlags |= tFlags[b]
+			atoms += int(hi ^ prevHi)
+			numIdent |= (^prevHi) & hi
+			prevHi = hi
+			if wFast != nil {
 				fw := wFast.fast[b]
 				wTags |= fw.tags
 				h := wFast.out[wBase+int(fw.code)]
@@ -594,69 +570,28 @@ func (c *MachineCursor) tryOneShotPlainIdent(edge, exitEdge *machineEdge, pr *ed
 				}
 				wBase = wPrev + int(fw.s1)
 				wPrev = int(fw.s2)
-				q := jNext[int(acState)+int(jAlpha[b])]
-				acState = q & 32767
-				if q >= 32768 {
-					lastOutput = i
-					ws.prevIdent = ^(^uint64(0) << uint(i))
-					ws.right = 0
-					seen := words
-					if islands {
-						seen = 0
-					}
-					direct := ws.matchOutputs(&prog.lex, i, true, seen, j.hits[acState>>(j.shift&15)])
-					right, suffix = ws.right, ws.suffix
-					if direct != 0 {
-						words |= direct
-						if i < k-1 && words&t.Interior != 0 {
-							priorMarker = true
-						}
-					}
-				}
 			}
-		} else {
-			for i, b := range chunk {
-				bit := uint64(1) << (b & 63)
-				hi := uint64(b >> 6)
-				mask0 |= bit & (hi - 1)
-				mask1 |= bit & -hi
-				surfFlags |= tFlags[b]
-				atoms += int(hi ^ prevHi)
-				numIdent |= (^prevHi) & hi
-				prevHi = hi
-				fw := wFast.fast[b]
-				wTags |= fw.tags
-				h := wFast.out[wBase+int(fw.code)]
-				wHits |= h
-				if wAt < 3 {
-					wAt++
-					if wAt == 3 {
-						wInitial = h
-					}
+			q := jNext[int(acState)+int(jAlpha[b])]
+			acState = q & 32767
+			if q >= 32768 {
+				lastOutput = i
+				ws.prevIdent = ^(^uint64(0) << uint(i))
+				ws.right = 0
+				seen := words
+				if islands {
+					seen = 0
 				}
-				wBase = wPrev + int(fw.s1)
-				wPrev = int(fw.s2)
-				q := jNext[int(acState)+int(jAlpha[b])]
-				acState = q & 32767
-				if q >= 32768 {
-					lastOutput = i
-					ws.prevIdent = ^(^uint64(0) << uint(i))
-					ws.right = 0
-					seen := words
-					if islands {
-						seen = 0
-					}
-					direct := ws.matchOutputs(&prog.lex, i, true, seen, j.hits[acState>>(j.shift&15)])
-					right, suffix = ws.right, ws.suffix
-					if direct != 0 {
-						words |= direct
-						if i < k-1 && words&t.Interior != 0 {
-							priorMarker = true
-						}
+				direct := ws.matchOutputs(&prog.lex, i, true, seen, j.hits[acState>>(j.shift&15)])
+				right, suffix = ws.right, ws.suffix
+				if direct != 0 {
+					words |= direct
+					if i < k-1 && words&t.Interior != 0 {
+						priorMarker = true
 					}
 				}
 			}
 		}
+
 		if summary&probeNotAlpha != 0 && summary&probeNotDigit != 0 {
 			if atoms > 1 {
 				bd |= MorphBoundTypeChange
@@ -690,6 +625,14 @@ func (c *MachineCursor) tryOneShotPlainIdent(edge, exitEdge *machineEdge, pr *ed
 		atoms = 0
 		needShape := summary&probeNotAlpha != 0 && summary&probeNotDigit != 0
 		for i, b := range chunk {
+			if key.program != nil {
+				key.step(i, b)
+			} else if trackPair {
+				f.put(b, pos+i, false)
+			}
+			if term != nil {
+				term.accumulate(b, roll, wFast != nil)
+			}
 			bit := uint64(1) << (b & 63)
 			hi := uint64(b >> 6)
 			m0 := bit & (hi - 1)
@@ -795,45 +738,6 @@ func (c *MachineCursor) tryOneShotPlainIdent(edge, exitEdge *machineEdge, pr *ed
 		}
 	}
 
-	// Complete Flow / Terminal projections.
-	if term != nil {
-		if fp := term.phrase; fp != nil && !fp.stopped {
-			for i := 0; i < k; i++ {
-				if !fp.Put(chunk[i]) {
-					fp.stopped = true
-					break
-				}
-			}
-		}
-		if ex := term.exact; ex != nil && term.node != 0 {
-			node := term.node
-			ew := ex.width
-			for i := 0; i < k; i++ {
-				node = ex.next[int(node)*ew+int(ex.class[chunk[i]])]
-				if node == 0 {
-					break
-				}
-			}
-			term.node = node
-		}
-		if d := term.dist; d != nil {
-			for i := 0; i < k; i++ {
-				d.Put(chunk[i])
-			}
-		}
-		if fm := term.forms; fm != nil && term.state != 0 {
-			term.state = fm.advanceSpanOff(term.state, chunk, mask0, mask1)
-		}
-		if term.word != nil && wFast == nil {
-			savedForms := term.forms
-			term.forms = nil
-			for i := 0; i < k; i++ {
-				term.projectWord(chunk[i])
-			}
-			term.forms = savedForms
-		}
-	}
-
 	// Direct in-place ViewFacts & FieldFacts materialization (zero beginProbed/finish double-write).
 	ff := &s.field.FieldFacts
 	r := &ff.Raw
@@ -936,63 +840,9 @@ func (c *MachineCursor) tryOneShotPlainIdent(edge, exitEdge *machineEdge, pr *ed
 
 	// List / Properties step + direct Flow commit.
 	if f != nil {
-		if !fastListKeyAssign && (f.group.List != nil || port.Properties != nil) {
-			if isPlainIdent && f.linkedTail != nil && f.source.plainTail {
-				scan := &f.pair.pair
-				baseAt := pos - f.start
-				scan.linkedValue(f.linkedTail, b0, baseAt)
-				if k > 1 {
-					if !scan.object && scan.literal == 0 && scan.event.ValueID == 0 {
-						scan.event.End = baseAt + k
-						scan.right = false
-						if scan.forms {
-							spec := f.linkedTail.fields
-							if spec.limit != 0 && k > spec.limit {
-								scan.forms = false
-								scan.event.Value = ListValue{}
-							} else {
-								tail := chunk[1:]
-								if scan.formState != 0 {
-									scan.formState = spec.forms.advanceSpanOff(scan.formState, tail, mask0, mask1)
-								}
-								if h := spec.contains; h != nil && scan.words.seen&h.last == 0 {
-									wAct, wSeen := scan.words.active, scan.words.seen
-									for _, b := range tail {
-										wAct = (wAct<<1 | h.begin) & h.byteStep[b]
-										wSeen |= wAct
-									}
-									scan.words.active, scan.words.seen = wAct, wSeen
-								}
-								if scan.marks.next < k {
-									for i := 1; i < k; i++ {
-										if i == scan.marks.next {
-											scan.marks.consume(spec.windows, chunk[i])
-											if scan.marks.next >= k {
-												break
-											}
-										}
-									}
-								}
-							}
-						}
-					} else {
-						for i := 1; i < k; i++ {
-							scan.linkedValue(f.linkedTail, chunk[i], baseAt+i)
-						}
-					}
-				}
-			} else if isPlainIdent && f.group.List != nil && f.linkedTail == nil && f.source.plainKey {
-				knownAssign := f.pair.grammar.members == nil && f.pair.grammar.fields.table[exitByte]&listAssign != 0
-				f.acceptPlainKeySliceAssign(chunk, pos, knownAssign)
-			} else if isPlainIdent && f.group.List == nil && port.Properties != nil {
-				f.acceptPlainPropKeySlice(chunk, pos)
-			} else {
-				for i := 0; i < k; i++ {
-					f.put(chunk[i], pos+i, false)
-				}
-			}
+		if key.program != nil {
+			f.finishProbeKey(&key)
 		}
-
 		x := &f.field
 		x.keyEnd = -1
 		if port.ScopedBy != 0 {
@@ -1006,7 +856,7 @@ func (c *MachineCursor) tryOneShotPlainIdent(edge, exitEdge *machineEdge, pr *ed
 				f.owner, f.outer = port.Role, x.id.Property
 			}
 		}
-		if f.group.List != nil && !fastListKeyAssign {
+		if f.group.List != nil && key.program == nil {
 			if link {
 				f.accept(exitByte, pos+k)
 			} else {
