@@ -119,7 +119,11 @@ func (w *FormJoin) name(b byte) {
 
 func (w *FormJoin) separator(n NameFacts, b byte) {
 	p := w.plan
-	w.chosen = p.exact && n.Exact || p.contains && n.Contains
+	w.choose(p.exact && n.Exact || p.contains && n.Contains, b)
+}
+func (w *FormJoin) choose(selected bool, b byte) {
+	p := w.plan
+	w.chosen = selected
 	if !w.chosen {
 		return
 	}

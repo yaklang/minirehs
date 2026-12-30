@@ -82,7 +82,7 @@ func (p *FormProjection) SubscribeTerminal(plan *TerminalActionPlan, dst *Termin
 }
 
 func (p *ListProjection) SubscribeTerminal(plan *TerminalActionPlan, dst *TerminalActions) error {
-	if p == nil {
+	if p == nil || p.column != nil {
 		return errGrammarLifecycle
 	}
 	return p.stream.bindTerminal(&p.terminal, p.parts.Value.Plan, p.parts.Value.Role, plan, dst)

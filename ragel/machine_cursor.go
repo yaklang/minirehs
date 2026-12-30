@@ -285,29 +285,32 @@ func (c *MachineCursor) pad(role Role, b byte) {
 	c.padding.push(b, &c.stream, c.flow, c.gap)
 }
 func (a *pendingPadding) push(b byte, s *GrammarStream, f *flowRuntime, gap bool) {
-	a.pushTo(b, s, f, gap, nil)
+	a.pushTo(b, s, f, gap, nil, nil)
 }
-func (a *pendingPadding) pushTo(b byte, s *GrammarStream, f *flowRuntime, gap bool, t *TerminalActions) {
-
+func (a *pendingPadding) pushTo(b byte, s *GrammarStream, f *flowRuntime, gap bool, t *TerminalActions, q *ListColumn) {
 	if a.n > 0 && a.runs[a.n-1].value == b {
 		a.runs[a.n-1].n++
 		return
 	}
 	if a.n == len(a.runs) {
 		s.field.Status |= Overflow
-		a.drainTo(s, f, gap, t)
+		a.drainTo(s, f, gap, t, q)
 	}
 	a.runs[a.n].value, a.runs[a.n].n = b, 1
 	a.n++
 }
-func (a *pendingPadding) drain(s *GrammarStream, f *flowRuntime, gap bool) { a.drainTo(s, f, gap, nil) }
-func (a *pendingPadding) drainTo(s *GrammarStream, f *flowRuntime, gap bool, t *TerminalActions) {
-
+func (a *pendingPadding) drain(s *GrammarStream, f *flowRuntime, gap bool) {
+	a.drainTo(s, f, gap, nil, nil)
+}
+func (a *pendingPadding) drainTo(s *GrammarStream, f *flowRuntime, gap bool, t *TerminalActions, q *ListColumn) {
 	for i := 0; i < a.n; i++ {
 		x := &a.runs[i]
 		for j := 0; j < x.n; j++ {
 			if f != nil {
 				f.put(x.value, s.field.RawEnd, gap)
+			}
+			if q != nil {
+				q.advance(s, x.value)
 			}
 			s.acceptByte(x.value)
 			if t != nil {

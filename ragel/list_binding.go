@@ -13,6 +13,7 @@ type ListComponents struct {
 // spans exclude the delimiters. With TrimTail, interior padding is
 // delivered only when a following byte proves it belongs to this item.
 type ListProjection struct {
+	column     *ListColumn
 	terminal   *TerminalActions
 	padding    pendingPadding
 	stream     GrammarStream
@@ -36,6 +37,7 @@ func (r *ListReader) Project(x ListComponents, origin int, dst *ListProjection, 
 	dst.stream.Reset(x.Key.Plan, observer)
 	dst.parts = x
 	dst.terminal = nil
+	dst.column = nil
 	dst.origin = origin
 	dst.key, dst.value = FieldFacts{}, FieldFacts{}
 	r.projection = dst
@@ -51,6 +53,9 @@ func (c *ListCursor) Project(x ListComponents, origin int, dst *ListProjection, 
 
 func (p *ListProjection) start(pos int) {
 	p.key, p.value = FieldFacts{}, FieldFacts{}
+	if q := p.column; q != nil {
+		q.start(p.origin + pos)
+	}
 	p.padding.n = 0
 	if t := p.terminal; t != nil {
 		t.begin(false, 0)
@@ -59,22 +64,28 @@ func (p *ListProjection) start(pos int) {
 	_ = p.stream.Begin(p.parts.Key.Role, p.origin+pos)
 }
 
-func (p *ListProjection) push(b byte, pos int, assign, trim bool) {
+func (p *ListProjection) push(b byte, pos int, assign, trim, matched bool) {
 	if trim {
-		p.padding.pushTo(b, &p.stream, nil, false, p.terminal)
+		p.padding.pushTo(b, &p.stream, nil, false, p.terminal, p.column)
 		return
 	}
 	if p.padding.n != 0 {
-		p.padding.drainTo(&p.stream, nil, false, p.terminal)
+		p.padding.drainTo(&p.stream, nil, false, p.terminal, p.column)
 	}
 	if assign {
 		p.key, _ = p.stream.End()
 		p.stream.plan = p.parts.Value.Plan
 		_ = p.stream.Begin(p.parts.Value.Role, p.origin+pos+1)
+		if q := p.column; q != nil {
+			q.assign(&p.stream, b, matched)
+		}
 		if t := p.terminal; t != nil {
 			t.begin(true, p.origin+pos+1)
 		}
 	} else {
+		if q := p.column; q != nil {
+			q.advance(&p.stream, b)
+		}
 		p.stream.acceptByte(b)
 		if t := p.terminal; t != nil {
 			t.step(b, p.stream.terminalActive)
@@ -85,11 +96,14 @@ func (p *ListProjection) push(b byte, pos int, assign, trim bool) {
 
 func (p *ListProjection) commit(hasValue bool) {
 	if !p.parts.TrimTail && p.padding.n > 0 {
-		p.padding.drainTo(&p.stream, nil, false, p.terminal)
+		p.padding.drainTo(&p.stream, nil, false, p.terminal, p.column)
 	}
 	p.padding.n = 0
 	if hasValue {
 		p.value, _ = p.stream.End()
+		if q := p.column; q != nil {
+			q.finish(&p.value)
+		}
 		if t := p.terminal; t != nil {
 			t.close(&p.value)
 		}

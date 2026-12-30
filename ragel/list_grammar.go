@@ -255,10 +255,11 @@ func (r *ListReader) consume(chunk []byte, final, extra bool, out *ListEvent, ra
 		if trimRecord && space && at == r.pair.event.End && r.pair.event.Equal >= 0 {
 			tail = r.pair.valueEnd()
 		}
-		if r.projection != nil {
-			r.projection.push(b, at, r.pair.event.Equal < 0 && actions&listAssign != 0, space)
-		}
+		assign := r.pair.event.Equal < 0 && actions&listAssign != 0
 		r.acceptPairByte(b, at, space, raw, names)
+		if r.projection != nil {
+			r.projection.push(b, at, assign, space, r.pair.event.NameMatch)
+		}
 	}
 	if final {
 		r.done = true
