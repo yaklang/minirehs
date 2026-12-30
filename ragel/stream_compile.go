@@ -3139,12 +3139,7 @@ func compileParallelAndProductDFAs(specs []parallelDFASpec) (
 		if !hasCurProd {
 			return
 		}
-		pIdx := len(prodDFAs)
 		prodDFAs = append(prodDFAs, curProd)
-		for slot, compID := range curProd.compIDs {
-			prodOfDFA[compID] = int8(pIdx)
-			prodSlotOfDFA[compID] = int8(slot)
-		}
 		curBucket = curBucket[:0]
 		hasCurProd = false
 	}
@@ -3182,6 +3177,13 @@ func compileParallelAndProductDFAs(specs []parallelDFASpec) (
 		}
 	}
 	flushProduct()
+	prodDFAs = packTwoProducts(norms, prodDFAs, maxProductStates)
+	for ix, p := range prodDFAs {
+		for slot, id := range p.compIDs {
+			prodOfDFA[id] = int8(ix)
+			prodSlotOfDFA[id] = int8(slot)
+		}
+	}
 	return
 }
 
