@@ -303,7 +303,11 @@ func (a *flowActionReader) initEager(plan *FlowActionPlan, parent *flowActionRea
 			a.sized = true
 			closedLoop := plan.loop
 			closedLoop.native = plan.prog.hasC99Fast()
-			plan.prog.prepareLane(a.raw[:closedLen], a.init, &plan.options, a.lane, &a.state, false, regionAuto, &closedLoop)
+			// The column owns a fresh lane and may submit the entire
+			// spelling in one dispatch. Suspended states pay the ordinary
+			// import cost and retain the larger minimum chunk.
+			fresh := closedLen >= 5 && closedLen >= plan.options.MinC99Bytes
+			plan.prog.prepareLane(a.raw[:closedLen], a.init, &plan.options, a.lane, &a.state, fresh, regionAuto, &closedLoop)
 			// The closed root owns a newly prepared lane. Intervals and
 			// resumed columns may carry live automata even at offset zero.
 			a.state.initialColumn = true
