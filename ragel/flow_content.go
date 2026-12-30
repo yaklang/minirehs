@@ -55,6 +55,12 @@ func (o FlowOutput) SourceActions() (FlowActions, bool) {
 	if !ok || a.state.plan.options.ContentMinBytes == 0 {
 		return FlowActions{}, false
 	}
+	if !o.field.selActive {
+		if a.state.partitioned {
+			return FlowActions{}, false
+		}
+		return a, true
+	}
 	v := o.field.selection
 	if v != nil && v.minimumSource {
 		return FlowActions{v.minimum}, true
@@ -76,6 +82,7 @@ func (v *actionSelection) forkSource(a *flowActionReader) {
 	if v.sourceActive {
 		return
 	}
+	a.materializeFull()
 	v.sourceActive = true
 	if v.source == nil {
 		v.source = new(flowActionReader)

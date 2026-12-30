@@ -64,7 +64,7 @@ func (o FlowOutput) ActionSpelling() ActionSpelling {
 	if f == nil || f.actions.plan == nil {
 		return ActionSpelling{}
 	}
-	if f.actions.plan.selection != nil {
+	if f.selActive && f.actions.plan.selection != nil {
 		return f.selection.report
 	}
 	n := f.actionSource().Bytes
@@ -93,24 +93,34 @@ type actionSelection struct {
 }
 
 func (v *actionSelection) reset(p *actionSelectionPlan) {
-	clear(v.pending)
-	if v.source != nil {
+	if len(v.pending) != 0 {
+		clear(v.pending)
+		v.pending = v.pending[:0]
+	}
+	if v.source != nil && v.source.plan != nil {
 		v.source.reset(nil)
 	}
-	if v.minimum != nil {
+	if v.minimum != nil && v.minimum.plan != nil {
 		v.minimum.reset(nil)
 	}
-	if v.shadow != nil {
+	if v.shadow != nil && v.shadow.plan != nil {
 		v.shadow.Reset(nil, nil)
 	}
-	if v.fixed != nil {
+	if v.fixed != nil && v.fixed.width != 0 {
 		v.fixed.reset(nil, 0)
 	}
-	*v = actionSelection{source: v.source, fixed: v.fixed, sampler: v.sampler, plan: p, pending: v.pending[:0], shadow: v.shadow, boundary: v.boundary, minimum: v.minimum, runs: RunCursor{gaps: v.runs.gaps[:0]}}
+	v.plan = p
+	v.reduced = false
+	v.holding = false
+	v.minimumAvailable = false
+	v.minimumSource = false
+	v.sourceActive = false
+	v.report = ActionSpelling{}
 	if p != nil {
-		v.runs.plan = p.Runs
+		v.runs = RunCursor{plan: p.Runs, gaps: v.runs.gaps[:0]}
 		v.sampler.reset(p.sample)
 	} else {
+		v.runs = RunCursor{gaps: v.runs.gaps[:0]}
 		v.sampler.reset(nil)
 	}
 }
@@ -149,6 +159,93 @@ func (v *actionSelection) emit(f *flowField, b byte) {
 
 func (v *actionSelection) put(f *flowField, b byte) {
 	v.submit(f, f.stream, b)
+}
+
+// plainSliceLimit returns the longest prefix of src that can be ingested
+// in bulk without triggering run omission, holding, overflow, or source fork.
+func (v *actionSelection) plainSliceLimit(a *flowActionReader, src []byte) int {
+	p := v.plan
+	if len(src) == 0 || v.reduced || v.holding || v.fixed != nil || p == nil || p.source != nil || p.sample == nil || a.status != 0 {
+		return 0
+	}
+	capN := p.sample.MaxSource - v.sampler.n
+	if capN <= 0 {
+		return 0
+	}
+	if capN > len(src) {
+		capN = len(src)
+	}
+	keep := p.Runs.keep
+	skip := &p.Runs.skip
+	c := &v.runs
+	lead := 0
+	if c.at > 0 {
+		curRun := c.at - c.start
+		last := c.last
+		for lead < capN && src[lead] == last {
+			lead++
+		}
+		if !skip[last] && curRun+lead > keep {
+			rem := keep - curRun
+			if rem < 0 {
+				return 0
+			}
+			return rem
+		}
+	}
+	t := keep + 1
+	for pos := lead + t - 1; pos < capN; {
+		b := src[pos]
+		r := pos + 1
+		for r < capN && src[r] == b {
+			r++
+		}
+		if !skip[b] {
+			l := pos - 1
+			for l >= lead && src[l] == b {
+				l--
+			}
+			if r-(l+1) >= t {
+				return (l + 1) + keep
+			}
+		}
+		pos = r + t - 1
+	}
+	return capN
+}
+
+// submitPlainSlice ingests a validated run-free chunk directly into RunCursor
+// frequency counts and actionSample without per-byte submit overhead.
+func (v *actionSelection) submitPlainSlice(f *flowField, src []byte) {
+	n := len(src)
+	if n == 0 {
+		return
+	}
+	c := &v.runs
+	if c.at > 0 {
+		// Flush previous run counts up to c.at; re-open tail run below.
+		c.counts[c.last] += c.at - c.start
+	}
+	counts := &c.counts
+	for _, b := range src {
+		counts[b]++
+	}
+	last := src[n-1]
+	tail := 1
+	for i := n - 2; i >= 0 && src[i] == last; i-- {
+		tail++
+	}
+	prevAt := c.at
+	c.at = prevAt + n
+	if tail == n && prevAt > 0 && c.last == last {
+		// Tail run continues across boundary; back out its count into open run [c.start, c.at).
+		c.counts[last] -= c.at - c.start
+	} else {
+		c.start = c.at - tail
+		c.counts[last] -= tail
+	}
+	c.last = last
+	v.sampler.putSlice(&f.actions, src)
 }
 
 // A borrowed lexical prefix is needed only when a reduction actually

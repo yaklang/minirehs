@@ -2794,8 +2794,8 @@ func ensureStreamDecodeBufs(sc *Scratch, decCap int, compact bool) {
 }
 
 var (
-	c99MinBytes      = 48
-	c99MinChunk      = 48
+	c99MinBytes      = 16
+	c99MinChunk      = 16
 	c99ArenaMinBytes = 12
 	c99SkipBytes     = 1
 )
@@ -3456,8 +3456,8 @@ func (p *Program) advanceRaw(data []byte, startI, n int, initCtx ContextFlag, op
 		winStep := lv.winStep
 		collectMorph := lv.collectMorph
 		needQuoteBracket := lv.needQB
-		fork := n <= p.viewTerms.jsonLimit
-		pctFork := n <= p.viewTerms.pctLimit
+		fork := sc.regionLane && n <= p.viewTerms.jsonLimit
+		pctFork := sc.regionLane && n <= p.viewTerms.pctLimit
 		pct := p.viewTerms.percent
 		useC99 := lv.useC99
 		c99SkipUntil := startI
@@ -3492,7 +3492,7 @@ func (p *Program) advanceRaw(data []byte, startI, n int, initCtx ContextFlag, op
 			collectMorph && sc.rawTrack.lexer.limit == 0 &&
 			sc.rawTrack.layout.limit == 0 && sc.content.enabled == 0
 		for i := startI; i < n; i++ {
-			if useC99 && sc.printable == nil && sc.mapped == nil && sc.scopes == nil && sc.envelopes == nil && sc.variants == nil && ref == nil && !sc.escaped.active && !sc.percentTerms.active && i >= c99SkipUntil && n-i >= c99MinChunk &&
+			if useC99 && sc.printable == nil && sc.mapped == nil && sc.scopes == nil && sc.envelopes == nil && sc.variants == nil && ref == nil && i >= c99SkipUntil && n-i >= c99MinChunk &&
 				sc.rawTrack.curMachine == MachineMain && len(sc.rawTrack.runners) <= c99RunnerCapacity &&
 				(sc.rawTrack.activeDFAMask&^p.cPureDFAMask) == 0 && sc.rawTrack.activeSubMask == 0 {
 				newI := p.runC99RawFast(data, i, opts, sc, lv)
@@ -3507,6 +3507,26 @@ func (p *Program) advanceRaw(data []byte, startI, n int, initCtx ContextFlag, op
 				if newI == i {
 					c99SkipUntil = i + 1
 				} else if newI > i {
+					if sc.escaped.active {
+						ac0 := &p.machines[0].ac
+						for k := i; k < newI; k++ {
+							sc.escaped.advance(ac0, data[k])
+						}
+					}
+					if sc.percentTerms.active {
+						ac0 := &p.machines[0].ac
+						if z := sc.followers; z != nil && z.plan != nil {
+							for k := i; k < newI; k++ {
+								b := data[k]
+								z.advance(ac0, &sc.percentTerms, b)
+								sc.percentTerms.advance(ac0, pct, b)
+							}
+						} else {
+							for k := i; k < newI; k++ {
+								sc.percentTerms.advance(ac0, pct, data[k])
+							}
+						}
+					}
 					if opts.EnableInlineDecode && newI < n {
 						normOut := p.c99NormOut(sc)
 						if lv.decTrackCur+1024 <= normOut-decLookaheadLag {

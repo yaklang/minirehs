@@ -133,6 +133,7 @@ func (a FlowActions) Envelope() (PartitionEnvelope, bool) {
 	if a.Status() != 0 || a.state.plan.intervals == nil {
 		return PartitionEnvelope{}, false
 	}
+	a.state.ensureIntervals()
 	return a.state.intervals.envelope, true
 }
 
@@ -194,7 +195,11 @@ func (a FlowActions) prefixView(short bool) (FlowActions, bool) {
 	if *child != nil && (*child).plan != nil {
 		return FlowActions{*child}, true
 	}
-	n = x.directory.prefixLength(p, x.origin, n)
+	if x.dirDeferred || x.directory == nil || len(x.directory.pages) == 0 {
+		n = prefixLengthDirect(p, x.raw, n)
+	} else {
+		n = x.directory.prefixLength(p, x.origin, n)
+	}
 	if n <= 0 {
 		return a, true
 	}

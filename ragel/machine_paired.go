@@ -815,6 +815,9 @@ func (s *GrammarStream) postForkPlus(view GrammarView, row *machineRow, id uint1
 	s.field.Derived.Boundaries |= MorphBoundDecodeDelta
 	s.stats.DerivedBytes++
 	if hasListeners {
+		if x := s.listeners; x != nil && x.effective != nil {
+			x.effective.submit(' ', p0, p0+1)
+		}
 		stepPostForkFold(td, ' ')
 	} else if termAgg {
 		stepPostForkTermAgg(&s.derived.terminal, hd, ' ')
@@ -855,6 +858,9 @@ func (s *GrammarStream) postForkJSONEsc(view GrammarView, row *machineRow, id ui
 	s.field.Derived.Boundaries |= MorphBoundDecodeDelta | MorphBoundEncEscape
 	s.stats.DerivedBytes++
 	if hasListeners {
+		if x := s.listeners; x != nil && x.effective != nil {
+			x.effective.submit(val, p0, p0+2)
+		}
 		stepPostForkFold(td, val)
 	} else if termAgg {
 		stepPostForkTermAgg(&s.derived.terminal, hd, val)
@@ -879,10 +885,12 @@ func (s *GrammarStream) postForkSpan(a *spanProgram, row *machineRow, id uint16,
 	var hr, hd *rollupState
 	hasListeners := false
 	termAgg := false
+	hasEff := false
 	if x := s.listeners; x != nil {
-		if x.actions.plan != nil || x.grams.plan != nil || x.stride.p != nil || x.effective != nil {
+		if x.grams.plan != nil || x.stride.p != nil || (x.actions.plan != nil && x.effective == nil) {
 			return 0, b
 		}
+		hasEff = x.effective != nil
 		hasListeners = true
 		tr, td = &x.raw, &x.decoded
 		hr, hd = tr.roll, td.roll
@@ -974,6 +982,9 @@ func (s *GrammarStream) postForkSpan(a *spanProgram, row *machineRow, id uint16,
 					s.field.Derived.Boundaries |= MorphBoundDecodeDelta | MorphBoundEncEscape
 					s.stats.DerivedBytes++
 					if hasListeners {
+						if hasEff {
+							s.listeners.effective.submit(decB, p0, p0+3)
+						}
 						stepPostForkFold(td, decB)
 					} else if termAgg {
 						stepPostForkTermAgg(&s.derived.terminal, hd, decB)
@@ -1043,6 +1054,9 @@ func (s *GrammarStream) postForkSpan(a *spanProgram, row *machineRow, id uint16,
 			}
 			s.raw.stepPostForkLane(s, &s.field.Raw, b, p0, p0+1, has1, b1, pfEscNone)
 			s.stats.DerivedBytes++
+			if hasEff {
+				s.listeners.effective.submit(b, p0, p0+1)
+			}
 			has1Der := has1 && isPlainPostForkByte(view, b1) && s.stats.DerivedBytes < limit
 			s.derived.stepPostForkLane(s, &s.field.Derived, b, p0, p0+1, has1Der, b1, pfEscNone)
 			s.stats.RawBytes++
@@ -1141,9 +1155,24 @@ func (s *GrammarStream) pairedSymbols(a *spanProgram, src []byte, b byte, pos in
 
 	tr, td := &l.terminal, &d.terminal
 	hr, hd := &l.aggregate, &d.aggregate
+	var rawAct *flowField
+	capSpan := len(src)
+	if remaining := s.plan.limits.DerivedBytes - s.stats.DerivedBytes; remaining < 1 {
+		return 0, b
+	} else if remaining < capSpan {
+		capSpan = remaining
+	}
 	if x := s.listeners; x != nil {
-		if x.actions.plan != nil || x.grams.plan != nil || x.stride.p != nil {
+		if x.grams.plan != nil || x.stride.p != nil || (x.actions.plan != nil && x.effective == nil) {
 			return 0, b
+		}
+		if x.actions.plan != nil {
+			lim := x.fastActionPrefix(src[:capSpan], pos, true)
+			if lim == 0 {
+				return 0, b
+			}
+			capSpan = lim
+			rawAct = x
 		}
 		tr, td = &x.raw, &x.decoded
 		hr, hd = tr.roll, td.roll
@@ -1156,12 +1185,6 @@ func (s *GrammarStream) pairedSymbols(a *spanProgram, src []byte, b byte, pos in
 		tr.exact != nil && tr.node != 0 || td.exact != nil && td.node != 0 ||
 		tr.phrase != nil && !tr.phrase.stopped || td.phrase != nil && !td.phrase.stopped {
 		return 0, b
-	}
-	capSpan := len(src)
-	if remaining := s.plan.limits.DerivedBytes - s.stats.DerivedBytes; remaining < 1 {
-		return 0, b
-	} else if remaining < capSpan {
-		capSpan = remaining
 	}
 
 	var member *listScan
@@ -1680,6 +1703,9 @@ func (s *GrammarStream) pairedSymbols(a *spanProgram, src []byte, b byte, pos in
 				st.window.prev, st.window.cur = st.window.cur, 0
 			}
 		}
+	}
+	if rawAct != nil && n > 0 {
+		rawAct.commitFastActionSlice(src[:n], pos, true)
 	}
 	s.field.RawEnd += n
 	s.stats.RawBytes += n

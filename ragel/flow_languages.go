@@ -63,39 +63,47 @@ type FormOrder struct {
 	FirstThrough int
 }
 type LanguagePlan struct {
-	clipAt     int
-	clipLeaves uint16
-	inline     *InlineOperands
-	binding    *continuationRefPlan
-	counted    *LengthWord
-	orders     []FormOrder
-	clearOrder [256]uint64
-	openers    uint64
-	ends       uint64
-	octets     *octetSeriesPlan
-	after      []AfterTerm
-	triggers   uint64
-	firstAfter uint64
-	openAfter  [64]uint16
-	records    *radixRecordPlan
-	scope      *LanguageScope
-	terms      *LiteralMask
-	radix      *radixSeriesPlan
-	span       LanguageSpan
-	prefix     *LanguageHead
-	forms      []*asciiSubset
-	anchor     *ASCIIClassifier
-	nodes      []languageNode
-	heads      [2][256]uint64
+	clipAt      int
+	clipLeaves  uint16
+	inline      *InlineOperands
+	binding     *continuationRefPlan
+	counted     *LengthWord
+	orders      []FormOrder
+	clearOrder  [256]uint64
+	openers     uint64
+	ends        uint64
+	octets      *octetSeriesPlan
+	after       []AfterTerm
+	triggers    uint64
+	firstAfter  uint64
+	openAfter   [64]uint16
+	records     *radixRecordPlan
+	scope       *LanguageScope
+	terms       *LiteralMask
+	radix       *radixSeriesPlan
+	span        LanguageSpan
+	prefix      *LanguageHead
+	forms       []*asciiSubset
+	formsAlpha  [128]uint8
+	formsNext   []uint16
+	formsOut    []uint64
+	formsStride int
+	anchor      *ASCIIClassifier
+	nodes       []languageNode
+	heads       [2][256]uint64
+	native      *langPlanNative
 }
 type languageNode struct {
 	fold *termFoldPlan
 	LanguageView
 	// include all descendants in the activation set until a path
 	// diverges. A newly forked path borrows its parent's prior reduction.
-	forks   [256]uint16
-	subtree uint16
-	next    [16]uint8
+	forks     [256]uint16
+	passMask  [4]uint64
+	forkMask  [4]uint64
+	subtree   uint16
+	ancestors uint16
+	next      [16]uint8
 }
 
 func CompileLanguages(s LanguageSpec) (*LanguagePlan, error) {
@@ -236,6 +244,40 @@ func CompileLanguages(s LanguageSpec) (*LanguagePlan, error) {
 			return nil, errors.New("ragel: language search accepts empty")
 		}
 		p.forms = q
+		if len(q) > 0 && len(q) <= 65535 {
+			var reps []int
+			for b := 0; b < 128; b++ {
+				found := -1
+				for cls, rb := range reps {
+					same := true
+					for _, st := range q {
+						if st.next[b] != st.next[rb] {
+							same = false
+							break
+						}
+					}
+					if same {
+						found = cls
+						break
+					}
+				}
+				if found < 0 {
+					found = len(reps)
+					reps = append(reps, b)
+				}
+				p.formsAlpha[b] = uint8(found)
+			}
+			p.formsStride = len(reps)
+			p.formsNext = make([]uint16, len(q)*p.formsStride)
+			p.formsOut = make([]uint64, len(q))
+			for s, st := range q {
+				p.formsOut[s] = st.output
+				base := s * p.formsStride
+				for cls, rb := range reps {
+					p.formsNext[base+cls] = uint16(st.next[rb])
+				}
+			}
+		}
 		if s.AtStart != 0 {
 			a, err := budget.compile(expr, s.AtStart, s.MaxStates-len(q))
 			if err != nil {
@@ -333,6 +375,43 @@ func CompileLanguages(s LanguageSpec) (*LanguagePlan, error) {
 			}
 		}
 	}
+	p.nodes[0].ancestors = 1
+	for j := 1; j < len(p.nodes); j++ {
+		anc := uint16(1) << uint(j)
+		for cur := p.nodes[j].Parent; ; {
+			anc |= uint16(1) << uint(cur)
+			if cur == 0 {
+				break
+			}
+			cur = p.nodes[cur].Parent
+		}
+		p.nodes[j].ancestors = anc
+		for k := 0; k < 256; k++ {
+			if p.nodes[0].forks[k]&anc != 0 {
+				p.nodes[j].forkMask[k>>6] |= uint64(1) << (k & 63)
+			}
+		}
+		n := &p.nodes[j]
+		if n.fold == nil {
+			for b := 0; b < 256; b++ {
+				pass := true
+				switch {
+				case n.DropOpen != "":
+					pass = b != int(n.DropOpen[0])
+				case n.Omit != [4]uint64{}:
+					pass = n.Omit[b>>6]&(uint64(1)<<uint(b&63)) == 0
+				case n.Escape != nil:
+					pass = b != '\\'
+				case n.Percent != nil:
+					pass = b != '%' && n.Percent.literal[b] == uint16(b)
+				}
+				if pass {
+					n.passMask[b>>6] |= uint64(1) << uint(b&63)
+				}
+			}
+		}
+	}
+	p.native = buildLangPlanNative(p)
 	return p, nil
 }
 
@@ -433,15 +512,18 @@ type languageFork struct {
 	links    uint16
 }
 type languageCursor struct {
-	refBank     [16]*refState
-	operandBank [16]*operandScan
-	octets      [16]*octetBody
-	spans       [16]*spanValues
-	bank        [48]*radixRecordScan
-	plan        *LanguagePlan
-	cells       []languageFork
-	active      uint16
-	closed      bool
+	refBank      [16]*refState
+	operandBank  [16]*operandScan
+	octets       [16]*octetBody
+	spans        [16]*spanValues
+	bank         [48]*radixRecordScan
+	plan         *LanguagePlan
+	cells        []languageFork
+	native       *langNativeState
+	active       uint16
+	allowMask    uint16
+	computedMask uint16
+	closed       bool
 }
 
 func (r *languageCursor) reset(p *LanguagePlan) {
@@ -452,17 +534,147 @@ func (r *languageCursor) reset(p *LanguagePlan) {
 		cells = cells[:len(p.nodes)]
 		clear(cells)
 	}
-	*r = languageCursor{refBank: r.refBank, operandBank: r.operandBank, octets: r.octets, spans: r.spans, bank: r.bank, plan: p, cells: cells, active: 1}
+	*r = languageCursor{refBank: r.refBank, operandBank: r.operandBank, octets: r.octets, spans: r.spans, bank: r.bank, plan: p, cells: cells, native: r.native, active: 1, allowMask: ^uint16(0)}
 }
 func (r *languageCursor) push(b byte) {
 	if r != nil && !r.closed {
 		r.emit(0, b)
 	}
 }
+func (r *languageCursor) pushSpan(src []byte) {
+	if r == nil || r.closed || len(src) == 0 {
+		return
+	}
+	z0 := &r.cells[0]
+	i := 0
+	for i < len(src) {
+		rem := len(src) - i
+		if rem >= 48 {
+			if z0.links == 0 {
+				if k := r.runViewNative(0, src[i:]); k > 0 {
+					i += k
+					continue
+				}
+			} else if k := r.tryPassThroughSpan(src[i:]); k > 0 {
+				i += k
+				continue
+			}
+		}
+		r.emit(0, src[i])
+		i++
+	}
+}
+
+func (r *languageCursor) tryPassThroughSpan(src []byte) int {
+	p := r.plan
+	if p.native == nil {
+		return 0
+	}
+	var views [16]int
+	var foldViews [16]int
+	nv, nfv := 0, 0
+	combinedPass := [4]uint64{^uint64(0), ^uint64(0), ^uint64(0), ^uint64(0)}
+	queue := r.cells[0].links
+	for queue != 0 {
+		k := bits.TrailingZeros16(queue)
+		queue &^= 1 << uint(k)
+		nd := &p.nodes[k]
+		cell := &r.cells[k]
+		if nd.fold != nil {
+			if cell.fold.Status == 0 {
+				foldViews[nfv] = k
+				nfv++
+			}
+			continue
+		}
+		if cell.n != 0 || cell.inside {
+			return 0
+		}
+		combinedPass[0] &= nd.passMask[0]
+		combinedPass[1] &= nd.passMask[1]
+		combinedPass[2] &= nd.passMask[2]
+		combinedPass[3] &= nd.passMask[3]
+		views[nv] = k
+		nv++
+		queue |= cell.links
+	}
+	limit := len(src)
+	if p.clipAt > 0 && r.cells[0].facts.Bytes < p.clipAt {
+		if toClip := p.clipAt - r.cells[0].facts.Bytes - 1; toClip < limit {
+			limit = toClip
+		}
+	}
+	if limit < 48 {
+		return 0
+	}
+	unactive := ^r.active
+	if r.allowMask != 0 {
+		unactive &= r.allowMask
+	}
+	k := 0
+	for k < limit {
+		b := src[k]
+		if combinedPass[b>>6]&(uint64(1)<<uint(b&63)) == 0 {
+			break
+		}
+		if p.nodes[0].forks[b]&unactive != 0 {
+			break
+		}
+		bad := false
+		for j := 0; j < nv; j++ {
+			if p.nodes[views[j]].forks[b]&unactive != 0 {
+				bad = true
+				break
+			}
+		}
+		if bad {
+			break
+		}
+		k++
+	}
+	if k < 48 {
+		return 0
+	}
+	chunk := src[:k]
+	for j := 0; j < nfv; j++ {
+		fv := foldViews[j]
+		nd := &p.nodes[fv]
+		cell := &r.cells[fv]
+		for _, b := range chunk {
+			cell.foldStep(nd.fold, p.terms, b, false)
+			if cell.fold.Status != 0 {
+				r.cells[nd.Parent].links &^= 1 << uint(fv)
+				break
+			}
+		}
+	}
+	r.emitFlatSpan(0, chunk)
+	for j := 0; j < nv; j++ {
+		r.emitFlatSpan(views[j], chunk)
+	}
+	return k
+}
+
+func (r *languageCursor) emitFlatSpan(viewIdx int, chunk []byte) {
+	i := 0
+	for i < len(chunk) {
+		if len(chunk)-i >= 48 {
+			if k := r.runViewNative(viewIdx, chunk[i:]); k > 0 {
+				i += k
+				continue
+			}
+		}
+		savedLinks := r.cells[viewIdx].links
+		r.cells[viewIdx].links = 0
+		r.emit(viewIdx, chunk[i])
+		r.cells[viewIdx].links |= savedLinks
+		i++
+	}
+}
 func (r *languageCursor) emit(i int, b byte) {
 	p, z := r.plan, &r.cells[i]
 	// A child owns its path from the first nonidentity transition.
-	for mask := p.nodes[i].forks[b] &^ r.active; mask != 0; mask &= mask - 1 {
+	for mask := p.nodes[i].forks[b] & r.allowMask &^ r.active; mask != 0; mask &= mask - 1 {
 		k := bits.TrailingZeros16(mask)
 		parent := p.nodes[k].Parent
 		for r.active&(1<<parent) == 0 {
@@ -629,7 +841,7 @@ func (r *languageCursor) emit(i int, b byte) {
 // unfinished escapes, until finish drains its own pending events.
 // No later event (even a new opener) reaches this leaf.
 func (r *languageCursor) sealPrefixes(z *languageFork) {
-	m := r.plan.clipLeaves
+	m := r.plan.clipLeaves & r.allowMask
 	z.links &^= m
 	for v := m &^ r.active; v != 0; v &= v - 1 {
 		k := bits.TrailingZeros16(v)
@@ -812,19 +1024,244 @@ func (r *languageCursor) facts(i int, width int) (LanguageFacts, bool) {
 	return f, true
 }
 
+// runRootOnly evaluates only root view 0 without forking or running any
+// transformed child views, producing bit-identical facts for view 0.
+func (r *languageCursor) runRootOnly(data []byte) {
+	p, z := r.plan, &r.cells[0]
+	f := &z.facts
+	needOctets := p.octets != nil && p.octets.Views&1 != 0
+	records := p.records != nil && p.records.Views&1 != 0
+	directRec := records && p.records.Direct != 0
+	prefix := p.prefix
+	radix := p.radix
+	inline := p.inline
+	needInline := inline != nil && inline.Views&1 != 0
+	terms := p.terms
+	counted := p.counted
+	binding := p.binding
+	scope := p.scope
+	spanVal := p.span.Values
+	needSpanVal := spanVal != nil && spanVal.Views&1 != 0
+	spanWhole := p.span.Whole
+	forms := p.forms
+	hasForms := len(forms) > 0
+	anchor := p.anchor
+	hasFormsOrAnchor := hasForms || anchor != nil
+	endsOrOpeners := p.ends | p.openers
+
+	var termFast []uint16
+	var termAlpha *[256]byte
+	var termOut [][2]uint64
+	var termOutShift uint8
+	fastTerms := terms != nil && len(terms.fastTrans) > 0 && terms.rowShift == 0
+	if fastTerms {
+		termFast = terms.fastTrans
+		termAlpha = &terms.alpha
+		termOut = terms.output
+		termOutShift = terms.outputShift & literalShiftMask
+	}
+	var pfxNext [][256]uint16
+	var pfxOut []uint64
+	if prefix != nil {
+		pfxNext = prefix.Starts.next
+		pfxOut = prefix.Starts.output
+	}
+	m0, m1, m2, m3 := f.Mask[0], f.Mask[1], f.Mask[2], f.Mask[3]
+	nBytes := f.Bytes
+	savedAllow := r.allowMask
+	r.allowMask = 1
+	for idx := 0; idx < len(data); {
+		if p.native != nil && len(data)-idx >= 48 {
+			f.Bytes = nBytes
+			f.Mask[0], f.Mask[1], f.Mask[2], f.Mask[3] = m0, m1, m2, m3
+			if k := r.runViewNative(0, data[idx:]); k > 0 {
+				nBytes = f.Bytes
+				m0, m1, m2, m3 = f.Mask[0], f.Mask[1], f.Mask[2], f.Mask[3]
+				idx += k
+				continue
+			}
+		}
+		b := data[idx]
+		idx++
+		if needOctets {
+			f.Bytes = nBytes
+			r.octet(0, &z.octet, nBytes, b)
+		}
+		if prefix != nil && (f.Prefix == 0 || records) {
+			if nBytes == 0 {
+				z.prefix = 1
+			}
+			if z.remain != 0 {
+				if prefix.Continue[b>>6]&(1<<(b&63)) == 0 {
+					z.remain = 0
+				} else {
+					z.remain >>= 1
+				}
+			}
+			if b < 128 {
+				z.prefix = pfxNext[z.prefix][b]
+			} else {
+				z.prefix = 1
+			}
+			hits := pfxOut[z.prefix]
+			if records {
+				f.Bytes = nBytes
+				r.observeRecords(0, &z.records, b, nBytes, hits)
+			}
+			if q := prefix.Capture; q != nil {
+				z.capture.put(q, &f.Embedded, b, hits)
+				hits &^= q.Open | q.Again
+			}
+			z.remain |= hits
+			f.Prefix |= z.remain & 1
+		}
+		if radix != nil {
+			z.series.put(radix, &f.Radix, b, nBytes)
+		}
+		if nBytes < 2 {
+			f.Head |= p.heads[nBytes][b]
+		}
+		if directRec && (nBytes == 1 || z.records.direct != nil) {
+			f.Bytes = nBytes
+			r.directRecord(0, &z.records, nBytes, f.Head, b)
+		}
+		nBytes++
+		bit := uint64(1) << (b & 63)
+		if b < 128 {
+			if b < 64 {
+				m0 |= bit
+			} else {
+				m1 |= bit
+			}
+		} else if b < 192 {
+			m2 |= bit
+		} else {
+			m3 |= bit
+		}
+		if needInline && (b >= 128 || z.instructions.run != nil || z.instructions.width != 0 || inline.Start[b>>6]&bit != 0) {
+			f.Bytes = nBytes
+			r.observeInstruction(0, b, false)
+		}
+		if terms != nil {
+			var a, c uint64
+			if fastTerms {
+				x := termFast[int(z.word)|int(termAlpha[b])]
+				st := x & 0x7fff
+				z.word = st
+				if x >= 0x8000 {
+					v := &termOut[st>>termOutShift]
+					a, c = v[0], v[1]
+				}
+			} else {
+				z.word, a, c = terms.Step(z.word, b)
+			}
+			if a|c != 0 {
+				f.Repeated |= f.Terms[0] & a
+				f.Terms[0] |= a
+				f.Terms[1] |= c
+			}
+			if counted != nil {
+				if a == 0 && z.counted.body.phase == 0 && z.counted.begin == 0 {
+					z.counted.preceding = (z.counted.preceding << 1) | ((counted.Boundary[b>>6] >> (b & 63)) & 1)
+				} else {
+					z.counted.put(counted, b, a, nBytes, &f.Counted)
+				}
+			}
+			prior := z.activeAfter
+			var accepted uint64
+			if prior != 0 || p.triggers&a != 0 {
+				accepted = z.observeAfter(p, a, b)
+			}
+			if binding != nil && (z.binding != nil || prior&binding.lanes != 0) {
+				f.Bytes = nBytes
+				r.refStep(0, b, a, c, accepted, prior)
+			}
+			if scope != nil {
+				if z.inScope {
+					if scope.End[b>>6]&bit != 0 {
+						z.inScope = false
+					} else if a|c != 0 {
+						f.Scoped[0] |= a
+						f.Scoped[1] |= c
+					}
+				}
+				if scope.Begin[b>>6]&bit != 0 {
+					z.inScope = true
+				}
+			}
+			if needSpanVal {
+				if z.values == nil && a&p.span.After == 0 {
+					z.reject = z.reject<<1 | ((spanVal.Before[b>>6] >> (b & 63)) & 1)
+				} else {
+					f.Bytes = nBytes
+					r.spanSymbol(0, z, b, a)
+				}
+			}
+			if spanWhole != nil && (z.inSpan || a&p.span.After != 0) {
+				z.observeSpan(&p.span, a, b)
+			}
+		}
+		if hasFormsOrAnchor {
+			var out uint64
+			if hasForms {
+				if b < 128 {
+					z.form = forms[z.form].next[b]
+				} else {
+					z.form = 0
+				}
+				out = forms[z.form].output
+			}
+			if anchor != nil && (nBytes == 1 || z.anchor != 0) {
+				if nBytes == 1 {
+					z.anchor = 1
+				}
+				z.anchor = anchor.next[z.anchor][b]
+				out |= anchor.output[z.anchor]
+			}
+			if z.prior != 0 {
+				z.prior &^= p.clearOrder[b]
+			}
+			if out != 0 {
+				if out&endsOrOpeners != 0 {
+					for k, x := range p.orders {
+						ready := f.Forms&x.First != 0
+						current := out&x.First != 0
+						if x.FirstThrough != 0 || x.Reset != [4]uint64{} {
+							ready = z.prior&(1<<k) != 0
+							current = current && (x.FirstThrough == 0 || nBytes <= x.FirstThrough)
+							if current {
+								z.prior |= 1 << k
+							}
+						}
+						if out&x.Last != 0 && (ready || x.Coincident && current) {
+							f.Ordered |= 1 << k
+						}
+					}
+				}
+				f.Forms |= out
+			}
+		}
+	}
+	r.allowMask = savedAllow
+	f.Bytes = nBytes
+	f.Mask[0], f.Mask[1], f.Mask[2], f.Mask[3] = m0, m1, m2, m3
+	r.finish()
+}
+
 // Language returns the committed reductions of one declared path. Unknown
 // tracks or a source width mismatch never produce a negative certificate.
 func (a FlowActions) Language(t TrackKind, i int) (LanguageFacts, bool) {
-	n, ok := a.languageWidth(t)
+	n, ok := a.languageWidth(t, i)
 	if !ok {
 		return LanguageFacts{}, false
 	}
 	return a.state.lang[t].facts(i, n)
 }
-func (a FlowActions) languageWidth(t TrackKind) (int, bool) {
+func (a FlowActions) languageWidth(t TrackKind, view int) (int, bool) {
 	if a.Status() != 0 || a.state.partitioned || a.state.plan.languages == nil || t > TrackDecoded {
 		return 0, false
 	}
+	a.state.ensureLanguage(t, view)
 	n := a.state.cursor
 	if t == TrackDecoded {
 		if !a.state.lane.Stats.HasDecoded {

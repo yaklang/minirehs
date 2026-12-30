@@ -190,7 +190,8 @@ func (f *flowRuntime) open(s *GrammarStream, role Role, pos int) {
 		}
 		if f.expectedWidth > 0 && (x.effective == nil || s.field.Derived.View == RawView) {
 			x.grams.expect(f.expectedWidth)
-			if x.selection != nil {
+			if x.actions.plan != nil && x.actions.plan.selection != nil {
+				x.activateSelection()
 				x.selection.expect(f.expectedWidth)
 			}
 		}

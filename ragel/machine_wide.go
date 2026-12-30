@@ -22,6 +22,7 @@ type wideProgram struct {
 	nonASCIITotals       uint8
 	fastNonASCII         bool
 	fastNonASCIIRaw      bool
+	native               *widePlanNative
 }
 
 func (w *wideProgram) disable(b byte) {
@@ -35,6 +36,7 @@ func (w *wideProgram) disable(b byte) {
 		w.fastNonASCII = false
 		w.fastNonASCIIRaw = false
 	}
+	w.native.disableByte(b)
 }
 
 type wideMatchCtx struct {
@@ -149,6 +151,7 @@ func compileWide(a *spanProgram, k *GrammarPlan, row *machineRow, id uint16, dec
 	work.fastNonASCIIRaw = fastNonASCIIRaw
 	work.nonASCIIFlags = nonASCIIFlags
 	work.nonASCIITotals = nonASCIITotals
+	work.native = buildWidePlanNative(&work, a, k)
 	if dec == 0 {
 		a.universal = universal
 		a.wide = &work
@@ -332,9 +335,22 @@ func (s *GrammarStream) longRaw(a *spanProgram, row *wideProgram, src []byte, b 
 	}
 	l := &s.raw
 	r, hist := &l.terminal, &l.aggregate
+	var rawAct *flowField
+	var rawActAllowed bool
 	if x := s.listeners; x != nil {
-		if x.actions.plan != nil || x.stride.p != nil || x.grams.plan != nil {
+		if x.stride.p != nil || x.grams.plan != nil {
 			return 0, b
+		}
+		if x.actions.plan != nil {
+			rawActAllowed = x.effective == nil || s.field.Derived.View == RawView || s.joined
+			if rawActAllowed {
+				lim := x.fastActionPrefix(src[:capBytes], pos, true)
+				if lim == 0 {
+					return 0, b
+				}
+				capBytes = lim
+				rawAct = x
+			}
 		}
 		r = &x.raw
 		hist = r.roll
@@ -377,8 +393,12 @@ func (s *GrammarStream) longRaw(a *spanProgram, row *wideProgram, src []byte, b 
 	state := l.ac[0]
 	n := 0
 	t := s.plan.surface
-	if useWideHist && !s.joined && a.universal && member == nil && len(src) >= 640 && hist.out.Width == v.Bytes {
-		return s.longRawDelayed(a, row, src[:capBytes], b, pos, r, hist)
+	if useWideHist && !s.joined && a.universal && member == nil && capBytes >= 640 && hist.out.Width == v.Bytes {
+		dn, db := s.longRawDelayed(a, row, src[:capBytes], b, pos, r, hist)
+		if rawAct != nil && dn > 0 {
+			rawAct.commitFastActionSlice(src[:dn], pos, true)
+		}
+		return dn, db
 	}
 	st := &l.surfaceState
 	activeProj := s.field.Active
@@ -1032,6 +1052,9 @@ func (s *GrammarStream) longRaw(a *spanProgram, row *wideProgram, src []byte, b 
 		hist.out.Width += n
 	}
 	l.ac[0] = state
+	if rawAct != nil && n > 0 {
+		rawAct.commitFastActionSlice(src[:n], pos, true)
+	}
 	s.field.RawEnd += n
 	s.stats.RawBytes += n
 	s.stats.MatcherSteps += n
@@ -1067,6 +1090,21 @@ func (s *GrammarStream) longRawDelayed(a *spanProgram, row *wideProgram, src []b
 	n := 0
 
 	for {
+		if row.native != nil && capBytes-n >= 64 && l.expr.top == 0 && !l.expr.pending && !l.expr.number.active && !st.pending && !st.infix {
+			var k int
+			k, state, fs, prev, base, at, first, match, follow, tags = runWideDelayedNative(
+				row.native, s, src[n:capBytes], pos+n, r, hist,
+				state, fs, prev, base, at, first, match, follow, tags,
+			)
+			if k > 0 {
+				n += k
+				if n == capBytes {
+					break
+				}
+				b = src[n]
+				continue
+			}
+		}
 		// 0. Fast contiguous non-ASCII (>=128) run loop including byte 0:
 		// settles lastKind/state/fs/at/right/haveIdent once on entry, then
 		// every byte in the run only updates hist.wide[b]++ (and UTF-8 DFA until invalid 12).

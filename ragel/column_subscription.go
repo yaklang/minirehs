@@ -41,6 +41,8 @@ func (c *ColumnSubscription) Scan(p *Program, products *LanguagePlan, src []byte
 
 func (a *flowActionReader) openLanguages() {
 	a.lane.decodedLanguages = nil
+	a.langRawState = langStateFull
+	a.langDecState = langStateFull
 	if a.plan.languages == nil {
 		return
 	}
@@ -53,10 +55,25 @@ func (a *flowActionReader) openLanguages() {
 	a.lane.decodedLanguages = a.lang[TrackDecoded]
 }
 
+func (a *flowActionReader) openLanguagesDeferred() {
+	a.lane.decodedLanguages = nil
+	if a.plan.languages == nil {
+		a.langRawState = langStateFull
+		a.langDecState = langStateFull
+		return
+	}
+	a.langRawState = langStateDeferred
+	a.langDecState = langStateDeferred
+}
+
 func (a *flowActionReader) closeLanguages() {
 	if a.plan.languages != nil {
-		a.lang[0].finish()
-		a.lang[1].finish()
+		if a.langRawState == langStateFull {
+			a.lang[0].finish()
+		}
+		if a.langDecState == langStateFull {
+			a.lang[1].finish()
+		}
 		a.lane.decodedLanguages = nil
 	}
 }

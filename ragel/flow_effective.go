@@ -54,11 +54,7 @@ func (c *effectiveColumn) submit(b byte, start, end int) {
 		c.mapping = append(c.mapping, actionOrigin{f.actionSource().Bytes, start, end})
 	}
 	c.nextPhysical = end
-	if f.actions.plan.selection != nil {
-		f.selection.put(f, b)
-	} else {
-		f.actions.put(b)
-	}
+	f.putActionByte(b)
 	if g := &f.grams; g.plan != nil {
 		g.push(b)
 		// The sampled spelling itself may contain another percent escape.

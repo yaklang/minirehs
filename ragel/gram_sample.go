@@ -34,6 +34,7 @@ type gramTap struct {
 	count, width uint8
 	salt         uint64
 	weight       float32
+	weightBits   uint32
 }
 
 type GramSamplePlan struct {
@@ -61,7 +62,7 @@ func CompileGramSample(s GramSampleSpec) (*GramSamplePlan, error) {
 		if tap.Positions == 0 || math.IsNaN(float64(tap.Weight)) || math.IsInf(float64(tap.Weight), 0) || math.Abs(float64(tap.Weight)) > math.MaxFloat32/(4096*64) {
 			return nil, errors.New("ragel: invalid gram projection")
 		}
-		op := gramTap{salt: tap.Salt, weight: tap.Weight, width: uint8(bits.Len8(tap.Positions))}
+		op := gramTap{salt: tap.Salt, weight: tap.Weight, weightBits: math.Float32bits(tap.Weight), width: uint8(bits.Len8(tap.Positions))}
 		for b := tap.Positions; b != 0; b &= b - 1 {
 			op.at[op.count] = uint8(bits.TrailingZeros8(b))
 			op.count++
@@ -160,6 +161,63 @@ func (r *gramReader) push(b byte) {
 	r.units = append(r.units, p.normalized[b])
 }
 
+func (r *gramReader) pushSpan(src []byte) {
+	p := r.plan
+	if p == nil || len(src) == 0 {
+		return
+	}
+	if r.extent != 0 {
+		for _, b := range src {
+			r.push(b)
+		}
+		return
+	}
+	if r.indexStatus != 0 {
+		r.n += len(src)
+		return
+	}
+	rem := p.indexLimit - r.n
+	take := len(src)
+	if take > rem {
+		r.status |= Overflow
+		r.indexStatus |= Overflow
+		r.n += take
+		take = rem
+		if take <= 0 {
+			return
+		}
+	} else {
+		r.n += take
+		if r.n > p.limit {
+			r.status |= Overflow
+		}
+	}
+	need := len(r.units) + take
+	if need > cap(r.units) {
+		newCap := cap(r.units)
+		if newCap == 0 {
+			newCap = 64
+		}
+		for newCap < need {
+			newCap *= 2
+		}
+		if newCap > p.indexLimit {
+			newCap = p.indexLimit
+		}
+		buf := make([]uint16, len(r.units), newCap)
+		copy(buf, r.units)
+		clear(r.units)
+		r.units = buf
+	}
+	base := len(r.units)
+	dst := r.units[:base+take]
+	norm := &p.normalized
+	for i := 0; i < take; i++ {
+		dst[base+i] = norm[src[i]]
+	}
+	r.units = dst
+}
+
 // The only writer of substitutions is the active view decoder. Indexing
 // every source boundary also preserves an interior window which starts
 // midway through an escape.
@@ -183,16 +241,27 @@ func (r *gramReader) sample(status GrammarStatus) GramSample {
 	if status != 0 || p == nil {
 		return out
 	}
-	var ring [8]byte
+	var win uint64
 	used := 0
+	taps := p.taps
 	next := func() {
-		for _, op := range p.taps {
+		for ti := range taps {
+			op := &taps[ti]
 			if used < int(op.width) {
 				continue
 			}
 			var h uint64
-			for _, at := range op.at[:op.count] {
-				h = h<<8 | uint64(ring[at])
+			switch op.count {
+			case 2:
+				h = ((win>>(op.at[0]*8))&0xff)<<8 | ((win >> (op.at[1] * 8)) & 0xff)
+			case 3:
+				h = ((win>>(op.at[0]*8))&0xff)<<16 | ((win>>(op.at[1]*8))&0xff)<<8 | ((win >> (op.at[2] * 8)) & 0xff)
+			case 5:
+				h = ((win>>(op.at[0]*8))&0xff)<<32 | ((win>>(op.at[1]*8))&0xff)<<24 | ((win>>(op.at[2]*8))&0xff)<<16 | ((win>>(op.at[3]*8))&0xff)<<8 | ((win >> (op.at[4] * 8)) & 0xff)
+			default:
+				for j := uint8(0); j < op.count; j++ {
+					h = h<<8 | ((win >> (op.at[j] * 8)) & 0xff)
+				}
 			}
 			h ^= op.salt
 			h ^= h >> 30
@@ -200,25 +269,36 @@ func (r *gramReader) sample(status GrammarStatus) GramSample {
 			h ^= h >> 27
 			h *= 0x94d049bb133111eb
 			h ^= h >> 31
-			if h&(1<<9) == 0 {
-				out.Bins[h&63] += op.weight
-			} else {
-				out.Bins[h&63] -= op.weight
-			}
+			out.Bins[h&63] += math.Float32frombits(op.weightBits ^ ((uint32(h>>9) & 1) << 31))
 		}
-		copy(ring[:7], ring[1:8])
+		win >>= 8
 	}
 	offset := 0
 	take := func(i, n int) {
-		for i = max(i, offset); i < r.n && n > 0; n-- {
-			u := r.units[r.slot(i)]
-			i += int(u>>8) + 1
-			ring[used] = byte(u)
-			used++
-			out.Symbols++
-			if used == len(ring) {
-				next()
-				used--
+		units := r.units
+		if r.extent == 0 {
+			for i = max(i, offset); i < r.n && n > 0; n-- {
+				u := units[i]
+				i += int(u>>8) + 1
+				win |= uint64(byte(u)) << (uint(used) * 8)
+				used++
+				out.Symbols++
+				if used == 8 {
+					next()
+					used = 7
+				}
+			}
+		} else {
+			for i = max(i, offset); i < r.n && n > 0; n-- {
+				u := units[r.slot(i)]
+				i += int(u>>8) + 1
+				win |= uint64(byte(u)) << (uint(used) * 8)
+				used++
+				out.Symbols++
+				if used == 8 {
+					next()
+					used = 7
+				}
 			}
 		}
 		offset = i

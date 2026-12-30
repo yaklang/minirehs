@@ -1875,6 +1875,40 @@ func eligibleB64Classes(seg []byte, stats *StreamStats, haveHistogram bool) byte
 	return classes
 }
 
+// HasEligibleBase64 reports whether raw contains any Base64 candidate run
+// (>= 12 bytes) that can pass the stream decoder's printable Base64 peek
+// eligibility proof. A false result guarantees Base64 peek emits no bytes.
+func HasEligibleBase64(raw []byte) bool {
+	n := len(raw)
+	for i := 0; i < n; {
+		if !b64BodyLUT[raw[i]] {
+			i++
+			continue
+		}
+		start := i
+		i++
+		for i < n && b64BodyLUT[raw[i]] {
+			i++
+		}
+		pad := 0
+		for i < n && raw[i] == '=' && pad < 2 {
+			i++
+			pad++
+		}
+		seg := raw[start:i]
+		if len(seg) < 12 {
+			continue
+		}
+		if seg[0] == 'r' || (seg[0] == 'e' && seg[1] == 'y' && seg[2] == 'J') {
+			return true
+		}
+		if eligibleB64Classes(seg, nil, false) != 0 {
+			return true
+		}
+	}
+	return false
+}
+
 func (bt *b64Tracker) finish(raw []byte, limit int, b64Buf *[512]byte, stats *StreamStats, haveHistogram bool) bool {
 	if limit > len(raw) {
 		limit = len(raw)

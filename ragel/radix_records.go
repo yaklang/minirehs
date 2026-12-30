@@ -570,6 +570,7 @@ func (a FlowActions) recordView(t TrackKind, view int) (*recordWindow, bool) {
 	if a.Status() != 0 || a.state.partitioned || t > TrackDecoded || view < 0 {
 		return nil, false
 	}
+	a.state.ensureLanguage(t, view)
 	r := a.state.lang[t]
 	if r == nil || !r.closed || r.plan.records == nil || view >= len(r.cells) || r.plan.records.Views&(1<<view) == 0 {
 		return nil, false

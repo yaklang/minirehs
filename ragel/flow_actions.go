@@ -139,29 +139,45 @@ func CompileFlowActions(p *Program, s FlowActionSpec) (*FlowActionPlan, error) {
 }
 
 type flowActionReader struct {
-	stride           *GramStrideReader
-	directory        *rangeDirectory
-	borrowed         bool
-	origin           int
-	previous         byte
-	lang             [2]*languageCursor
-	intervals, local *intervalReader
-	partitioned      bool
-	init             ContextFlag
-	parts            *partitionCursor
-	index            *flowWindowIndex
-	short            shortDecisions
-	decode           flowDecodePolicy
-	run              int
-	runHit           bool
-	plan             *FlowActionPlan
-	owner            *Program
-	lane             *Scratch
-	state            scanLoopVars
-	raw, roles       []byte
-	windows          []float64
-	cursor, dropped  int
-	status           GrammarStatus
+	stride            *GramStrideReader
+	directory         *rangeDirectory
+	borrowed          bool
+	origin            int
+	previous          byte
+	lang              [2]*languageCursor
+	intervals, local  *intervalReader
+	partitioned       bool
+	init              ContextFlag
+	parts             *partitionCursor
+	index             *flowWindowIndex
+	short             shortDecisions
+	decode            flowDecodePolicy
+	run               int
+	runHit            bool
+	plan              *FlowActionPlan
+	owner             *Program
+	lane              *Scratch
+	state             scanLoopVars
+	raw, roles        []byte
+	windows           []float64
+	cursor, dropped   int
+	status            GrammarStatus
+	deferred          bool
+	partsReady        bool
+	indexDeferred     bool
+	dirDeferred       bool
+	intervalsDeferred bool
+	langRawState      uint8 // 0=full/eager, 1=deferred, 2=rootOnly
+	langDecState      uint8 // 0=full/eager, 1=deferred, 2=rootOnly
+}
+
+// ActionBuffer returns the currently buffered effective bytes for the active
+// field. The slice is borrowed until the next field or Reset.
+func (o FlowOutput) ActionBuffer() []byte {
+	if o.field == nil || o.field.actions.status != 0 || o.field.actions.dropped != 0 {
+		return nil
+	}
+	return o.field.actions.raw
 }
 
 func (a *flowActionReader) reset(plan *FlowActionPlan) {
@@ -181,17 +197,39 @@ func (a *flowActionReader) start(plan *FlowActionPlan, ctx ContextFlag, parent *
 	a.origin = 0
 	a.previous = 0
 	a.decode = flowDecodePolicy{}
+	if a.deferred {
+		a.raw = a.raw[:0]
+		a.cursor, a.dropped, a.status = 0, 0, 0
+		a.deferred = false
+	} else if a.plan != nil {
+		clear(a.raw)
+		a.raw = a.raw[:0]
+		a.roles = a.roles[:0]
+		a.cursor, a.dropped, a.status = 0, 0, 0
+	} else if len(a.raw) != 0 {
+		a.raw = a.raw[:0]
+		a.cursor, a.dropped, a.status = 0, 0, 0
+	}
+	a.indexDeferred, a.dirDeferred, a.intervalsDeferred, a.partsReady, a.langRawState, a.langDecState = false, false, false, false, 0, 0
+	if parent == nil && plan != nil && plan.intervals != nil {
+		if cap(a.raw) < plan.max {
+			a.raw = make([]byte, 0, plan.max)
+		}
+		a.plan = plan
+		a.short = shortDecisions{}
+		a.run, a.runHit = 0, false
+		a.deferred = true
+		return
+	}
+	a.initEager(plan, parent, lo, hi, 0)
+}
+
+func (a *flowActionReader) initEager(plan *FlowActionPlan, parent *flowActionReader, lo, hi int, closedLen int) {
 	if plan != nil && plan.intervals != nil {
 		if a.intervals == nil {
 			a.intervals = new(intervalReader)
 		}
 		a.intervals.reset(plan.intervals)
-	}
-	if a.plan != nil {
-		clear(a.raw)
-		a.raw = a.raw[:0]
-		a.roles = a.roles[:0]
-		a.cursor, a.dropped, a.status = 0, 0, 0
 	}
 	if plan != nil && plan.window != nil {
 		if a.index == nil {
@@ -201,7 +239,7 @@ func (a *flowActionReader) start(plan *FlowActionPlan, ctx ContextFlag, parent *
 	} else if a.index != nil {
 		a.index.reset(nil)
 	}
-	if plan != nil && plan.parts != nil {
+	if plan != nil && plan.parts != nil && !a.partsReady {
 		if a.parts == nil {
 			a.parts = new(partitionCursor)
 		}
@@ -230,8 +268,15 @@ func (a *flowActionReader) start(plan *FlowActionPlan, ctx ContextFlag, parent *
 		}
 		a.raw = parent.raw[lo:hi:hi]
 		a.state = scanLoopVars{}
-		plan.prog.prepareLane(a.raw, ctx, &plan.options, a.lane, &a.state, false, regionAuto, &plan.loop)
-		if plan.languages != nil || plan.runs != nil || plan.window != nil {
+		childLoop := plan.loop
+		if a.stride == nil {
+			childLoop.native = plan.prog.hasC99Fast()
+			plan.prog.prepareLane(a.raw, a.init, &plan.options, a.lane, &a.state, false, regionAuto, &childLoop)
+			a.indexDeferred = plan.window != nil
+			a.runHit = scanRunHit(a.raw, plan.runs)
+		} else {
+			childLoop.native = false
+			plan.prog.prepareLane(a.raw, a.init, &plan.options, a.lane, &a.state, false, regionAuto, &childLoop)
 			a.state.bound = a
 		}
 	} else {
@@ -251,12 +296,337 @@ func (a *flowActionReader) start(plan *FlowActionPlan, ctx ContextFlag, parent *
 			a.windows = make([]float64, plan.max)
 		}
 		a.state = scanLoopVars{}
-		plan.prog.prepareLane(a.raw[:plan.max], a.init, &plan.options, a.lane, &a.state, false, regionAuto, &plan.loop)
+		if closedLen > 0 {
+			closedLoop := plan.loop
+			closedLoop.native = plan.prog.hasC99Fast()
+			plan.prog.prepareLane(a.raw[:closedLen], a.init, &plan.options, a.lane, &a.state, false, regionAuto, &closedLoop)
+		} else {
+			plan.prog.prepareLane(a.raw[:plan.max], a.init, &plan.options, a.lane, &a.state, false, regionAuto, &plan.loop)
+		}
 		// Role membership in the two halves moves only to the right. When
 		// the second byte of each pair arrives, promote one prior role.
 		a.state.half = 0
 	}
-	a.openLanguages()
+	a.openLanguagesDeferred()
+}
+
+const (
+	langStateFull     uint8 = 0
+	langStateDeferred uint8 = 1
+	langStateRootOnly uint8 = 2
+)
+
+func (a *flowActionReader) ensureLanguage(t TrackKind, view int) {
+	if a.plan == nil || a.plan.languages == nil {
+		return
+	}
+	p := a.plan.languages
+	if view < 0 || view >= len(p.nodes) {
+		return
+	}
+	var state *uint8
+	var data []byte
+	if t == TrackRaw {
+		state = &a.langRawState
+		if *state == langStateFull {
+			return
+		}
+		n := a.cursor
+		if n > len(a.raw) {
+			n = len(a.raw)
+		}
+		data = a.raw[:n]
+	} else if t == TrackDecoded {
+		state = &a.langDecState
+		if *state == langStateFull || a.lane == nil {
+			return
+		}
+		if !a.lane.Stats.HasDecoded {
+			*state = langStateFull
+			return
+		}
+		n := a.lane.Stats.NormLen
+		if n > len(a.lane.normBuf) {
+			n = len(a.lane.normBuf)
+		}
+		data = a.lane.normBuf[:n]
+	} else {
+		return
+	}
+	if a.lang[t] == nil {
+		a.lang[t] = new(languageCursor)
+	}
+	r := a.lang[t]
+	bit := uint16(1) << uint(view)
+	if *state == langStateRootOnly && r.computedMask&bit != 0 {
+		return
+	}
+	if view == 0 && *state == langStateDeferred {
+		r.reset(p)
+		r.runRootOnly(data)
+		r.computedMask = 1
+		*state = langStateRootOnly
+		return
+	}
+	// If root view 0 is already computed, check if this view can possibly fork.
+	if view > 0 && *state == langStateRootOnly && r.computedMask&1 != 0 {
+		nd := &p.nodes[view]
+		if nd.fold == nil && (p.clipAt == 0 || len(data) < p.clipAt || p.clipLeaves&nd.ancestors == 0) {
+			fm := &nd.forkMask
+			m := &r.cells[0].facts.Mask
+			if m[0]&fm[0] == 0 && m[1]&fm[1] == 0 && m[2]&fm[2] == 0 && m[3]&fm[3] == 0 {
+				r.computedMask |= bit
+				return
+			}
+		}
+	}
+	wantMask := p.nodes[view].ancestors
+	if *state == langStateRootOnly {
+		wantMask |= r.computedMask
+	}
+	r.reset(p)
+	r.allowMask = wantMask
+	r.pushSpan(data)
+	r.finish()
+	r.computedMask = wantMask
+	if wantMask == (uint16(1)<<uint(len(p.nodes)))-1 {
+		*state = langStateFull
+	} else {
+		*state = langStateRootOnly
+	}
+}
+
+func (a *flowActionReader) ensureParts() {
+	if a.plan == nil || a.plan.parts == nil || a.partsReady {
+		return
+	}
+	if a.parts == nil {
+		a.parts = new(partitionCursor)
+	}
+	a.parts.reset(a.plan.parts)
+	a.partsReady = true
+}
+
+func (a *flowActionReader) materializePartitioned() {
+	if !a.deferred || a.plan == nil {
+		return
+	}
+	a.deferred = false
+	p := a.plan
+	if p.window != nil || p.intervals != nil {
+		if a.directory == nil {
+			a.directory = new(rangeDirectory)
+		}
+		a.directory.reset()
+		a.dirDeferred = true
+	}
+	if p.intervals != nil {
+		if a.intervals == nil {
+			a.intervals = new(intervalReader)
+		}
+		a.intervals.reset(p.intervals)
+		a.intervalsDeferred = true
+	}
+}
+
+func (a *flowActionReader) materialize() {
+	a.materializeMode(false)
+}
+
+func (a *flowActionReader) materializeFull() {
+	a.materializeMode(true)
+}
+
+func (a *flowActionReader) materializeMode(full bool) {
+	if !a.deferred || a.plan == nil {
+		return
+	}
+	a.deferred = false
+	p := a.plan
+	n := len(a.raw)
+	status, dropped := a.status, a.dropped
+	a.roles = a.roles[:0]
+	closedLen := 0
+	if !full && n > 0 && status == 0 {
+		closedLen = n
+	}
+	a.initEager(p, nil, 0, 0, closedLen)
+	a.status |= status
+	a.dropped = dropped
+	if a.status != 0 || n == 0 {
+		return
+	}
+	a.raw = a.raw[:n]
+	if !full {
+		a.indexDeferred = p.window != nil
+		a.dirDeferred = p.window != nil || p.intervals != nil
+		a.intervalsDeferred = p.intervals != nil
+		if p.options.EnableInlineDecode {
+			dlim := min(n, p.loop.decodeCap)
+			for idx := 0; idx < dlim; idx++ {
+				b := a.raw[idx]
+				k := idx + 1
+				a.short.push(b, k)
+				a.decode.put(a.local, b, k)
+			}
+		}
+		if p.options.RoleLUT != nil && p.options.CollectMorphology {
+			roleLUT := p.options.RoleLUT
+			half := n / 2
+			for _, b := range a.raw[:half] {
+				a.lane.Stats.HeadRoles[roleLUT[b]]++
+			}
+		}
+		if p.runs != nil {
+			a.runHit = scanRunHit(a.raw[:n], p.runs)
+		}
+		if p.windows != nil && n >= 48 {
+			stride := 12
+			if n > 512 {
+				stride = n / 32
+			}
+			for end := 23; end < n; end += stride {
+				a.windows[end] = computeWin24EntropyBuf(a.raw[end-23:end+1], &a.lane.win24Freq)
+			}
+		}
+		return
+	}
+	needIntervals := p.intervals != nil
+	needWindow := p.window != nil
+	needDir := needWindow || needIntervals
+	a.indexDeferred = false
+	a.dirDeferred = false
+	a.intervalsDeferred = false
+	needParts := p.parts != nil
+	needLang := p.languages != nil && a.langRawState == langStateFull
+	needDecode := p.options.EnableInlineDecode
+	decodeCap := p.loop.decodeCap
+	needRoles := p.options.RoleLUT != nil && p.options.CollectMorphology
+	roleLUT := p.options.RoleLUT
+	runs := p.runs
+	needRunsLoop := runs != nil && needWindow
+	for idx := 0; idx < n; idx++ {
+		b := a.raw[idx]
+		k := idx + 1
+		if needLang {
+			a.lang[TrackRaw].push(b)
+		}
+		if needDir {
+			a.directory.put(p.intervals, b, idx)
+		}
+		if needIntervals {
+			a.intervals.put(b, k)
+		}
+		if needParts && k > p.parts.Short && k&15 == 0 {
+			a.parts.advance(a.raw[:k], false)
+		}
+		if needRunsLoop {
+			if idx == 0 || a.raw[idx-1] != b {
+				a.run = 0
+			}
+			a.run++
+			long := a.run >= runs.threshold && !runs.skip[b]
+			a.runHit = a.runHit || long
+			a.index.put(b, a.run, long)
+		}
+		if needDecode && k <= decodeCap {
+			a.short.push(b, k)
+			a.decode.put(a.local, b, k)
+		}
+		if needRoles {
+			a.roles = append(a.roles, roleLUT[b])
+			if k&1 == 0 {
+				a.lane.Stats.HeadRoles[a.roles[k/2-1]]++
+			}
+		}
+	}
+	if runs != nil && !needWindow {
+		a.runHit = scanRunHit(a.raw[:n], runs)
+	}
+	if p.windows != nil {
+		for end := 23; end < n; end++ {
+			if p.windows[end] {
+				a.windows[end] = computeWin24EntropyBuf(a.raw[end-23:end+1], &a.lane.win24Freq)
+			}
+		}
+	}
+}
+
+func (a *flowActionReader) ensureIntervals() {
+	if !a.intervalsDeferred || a.plan == nil || a.plan.intervals == nil || a.intervals == nil {
+		return
+	}
+	a.intervalsDeferred = false
+	for i, b := range a.raw {
+		a.intervals.put(b, i+1)
+	}
+}
+
+func scanRunHit(raw []byte, runs *RunPlan) bool {
+	if runs == nil || runs.threshold <= 0 {
+		return false
+	}
+	t := runs.threshold
+	n := len(raw)
+	if n < t {
+		return false
+	}
+	if t == 1 {
+		for _, b := range raw {
+			if !runs.skip[b] {
+				return true
+			}
+		}
+		return false
+	}
+	for pos := t - 1; pos < n; {
+		b := raw[pos]
+		r := pos + 1
+		for r < n && raw[r] == b {
+			r++
+		}
+		if !runs.skip[b] {
+			l := pos - 1
+			for l >= 0 && raw[l] == b {
+				l--
+			}
+			if r-(l+1) >= t {
+				return true
+			}
+		}
+		pos = r + t - 1
+	}
+	return false
+}
+
+func (a *flowActionReader) ensureIndex() {
+	if !a.indexDeferred || a.plan == nil || a.plan.window == nil || a.index == nil {
+		return
+	}
+	a.indexDeferred = false
+	runs := a.plan.runs
+	run := 0
+	for i, b := range a.raw {
+		long := false
+		if runs != nil {
+			if i == 0 || a.raw[i-1] != b {
+				run = 0
+			}
+			run++
+			long = run >= runs.threshold && !runs.skip[b]
+		}
+		a.index.put(b, run, long)
+	}
+}
+
+func (a *flowActionReader) ensureDir() {
+	if !a.dirDeferred || a.plan == nil || a.directory == nil {
+		return
+	}
+	a.dirDeferred = false
+	for i, b := range a.raw {
+		a.directory.put(a.plan.intervals, b, i)
+	}
 }
 
 func (a *flowActionReader) put(b byte) {
@@ -269,10 +639,23 @@ func (a *flowActionReader) put(b byte) {
 		return
 	}
 	a.raw = append(a.raw, b)
-	if p.languages != nil {
-		a.lang[TrackRaw].push(b)
+	if a.deferred {
+		return
 	}
 	n := len(a.raw)
+	a.consumeByte(p, b, n)
+	// A short escape is conditioned on the completed column being
+	// shorter than 512 symbols. The finite production resolves on the
+	// 512th byte or at field close. No earlier decoder guesses that fact.
+	if p.intervals == nil && n > p.limit && n-a.cursor >= p.lag+16 && (!p.options.EnableInlineDecode || a.decode.ready(n, p.loop.decodeCap)) {
+		a.advance(n - p.lag)
+	}
+}
+
+func (a *flowActionReader) consumeByte(p *FlowActionPlan, b byte, n int) {
+	if p.languages != nil && a.langRawState == langStateFull {
+		a.lang[TrackRaw].push(b)
+	}
 	if p.window != nil || p.intervals != nil {
 		a.directory.put(p.intervals, b, n-1)
 	}
@@ -280,7 +663,7 @@ func (a *flowActionReader) put(b byte) {
 		a.intervals.put(b, n)
 	}
 	if p.parts != nil && n > p.parts.Short && n&15 == 0 {
-		a.parts.advance(a.raw, false)
+		a.parts.advance(a.raw[:n], false)
 	}
 	if z := p.runs; z != nil && (!a.runHit || p.window != nil) {
 		if n == 1 || a.raw[n-2] != b {
@@ -305,12 +688,6 @@ func (a *flowActionReader) put(b byte) {
 	}
 	if p.windows != nil && p.windows[n-1] {
 		a.windows[n-1] = computeWin24EntropyBuf(a.raw[n-24:n], &a.lane.win24Freq)
-	}
-	// A short escape is conditioned on the completed column being
-	// shorter than 512 symbols. The finite production resolves on the
-	// 512th byte or at field close. No earlier decoder guesses that fact.
-	if p.intervals == nil && n > p.limit && n-a.cursor >= p.lag+16 && (!p.options.EnableInlineDecode || a.decode.ready(n, p.loop.decodeCap)) {
-		a.advance(n - p.lag)
 	}
 }
 

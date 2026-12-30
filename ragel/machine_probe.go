@@ -1020,9 +1020,10 @@ func (c *MachineCursor) consumeProbedNewField(pr *edgeProbe, chunk []byte, summa
 	if fActive != nil && fActive.group.List == nil && fActive.port.Properties == nil {
 		fActive = nil
 	}
+	rawActAllowed := x != nil && x.actions.plan != nil && (x.effective == nil || s.field.Derived.View == RawView || s.joined)
 	if s.emitting() || s.guard != nil || s.sequence != nil ||
 		(s.joined && k > s.plan.limits.DerivedBytes-s.stats.DerivedBytes) ||
-		(x != nil && (x.actions.plan != nil || x.grams.plan != nil || x.stride.p != nil)) {
+		(x != nil && (x.grams.plan != nil || x.stride.p != nil || (x.actions.plan != nil && x.fastActionPrefix(chunk, pos, rawActAllowed) < k))) {
 		for i, b := range chunk {
 			if fActive != nil {
 				fActive.put(b, pos+i, c.gap)
@@ -1127,6 +1128,9 @@ func (c *MachineCursor) consumeProbedNewField(pr *edgeProbe, chunk []byte, summa
 		}
 		s.field.RawEnd = pos + i + 1
 		if x != nil {
+			if rawActAllowed {
+				x.commitFastActionByte(b, pos+i, true)
+			}
 			x.raw.put(b)
 		}
 		hasNext := i+1 < k
@@ -1568,6 +1572,9 @@ func (c *MachineCursor) consumePlainIdentPrefix(pr *edgeProbe, chunk []byte, pos
 	l.last = chunk[k-1]
 	v.Bytes = k
 	v.Surface.Trimmed = k
+	if x := s.listeners; x != nil && x.actions.plan != nil {
+		x.commitFastActionSlice(chunk, pos, x.effective == nil || s.field.Derived.View == RawView || s.joined)
+	}
 	s.field.RawEnd = pos + k
 	s.stats.RawBytes += k
 	s.stats.MatcherSteps += k

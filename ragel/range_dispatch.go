@@ -33,7 +33,11 @@ func (a *flowActionReader) commitRange(parent *flowActionReader, plan *FlowActio
 		if local != nil {
 			p = local.limits
 		}
-		a.directory.decisions(a, p, a.origin, width, limited)
+		if parent.dirDeferred || a.directory == nil || len(a.directory.pages) == 0 {
+			decisionsDirect(a, p, limited)
+		} else {
+			a.directory.decisions(a, p, a.origin, width, limited)
+		}
 	}
 	a.advance(width)
 	a.seal()
@@ -46,7 +50,7 @@ func (a *flowActionReader) observeBound(b byte) {
 		a.stride.accept(b)
 	}
 	p := a.plan
-	if p.languages != nil {
+	if p.languages != nil && a.langRawState == langStateFull {
 		a.lang[TrackRaw].push(b)
 	}
 	if z := p.runs; z != nil && (!a.runHit || p.window != nil) {

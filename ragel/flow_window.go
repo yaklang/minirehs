@@ -273,6 +273,7 @@ func (a FlowActions) WindowWork() WindowWork {
 	if a.state == nil || a.state.plan == nil || a.state.plan.window == nil || a.state.index == nil {
 		return WindowWork{}
 	}
+	a.state.ensureIndex()
 	w := a.state.index.work
 	w.Indexed = a.state.index.n
 	return w
@@ -286,6 +287,8 @@ func (a FlowActions) resolveWindow(q WindowRequest) (LocalWindow, bool) {
 		return LocalWindow{}, false
 	}
 	x := a.state
+	x.ensureIndex()
+	x.ensureDir()
 	r, p := x.index, x.plan.window
 	if r.done {
 		if q != r.request {

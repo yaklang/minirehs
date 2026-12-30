@@ -359,6 +359,7 @@ func (a FlowActions) spanAt(tr TrackKind, view, index int, prefix bool) (SpanVal
 	if a.Status() != 0 || a.state.partitioned || tr > TrackDecoded || view < 0 || index < 0 {
 		return SpanValue{}, 0, false
 	}
+	a.state.ensureLanguage(tr, view)
 	r := a.state.lang[tr]
 	if r == nil || !r.closed || view >= len(r.cells) || r.plan.span.Values == nil || r.plan.span.Values.Views&(1<<view) == 0 {
 		return SpanValue{}, 0, false

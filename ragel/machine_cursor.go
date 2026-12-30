@@ -271,6 +271,33 @@ func (c *MachineCursor) feed(src []byte, final bool) (int, error) {
 							continue
 						}
 					}
+					if !s.terminalActive && s.plan.surface != nil &&
+						s.field.Active&(ProjectGroups|ProjectIslands) == 0 && s.field.Derived.View == RawView &&
+						f == nil && !s.emitting() && s.guard == nil && s.sequence == nil && stop-used >= 8 {
+						var k int
+						var nextByte byte
+						if s.plan.lex.ids == 0 {
+							k, nextByte = s.surfaceOnlySpan(row, id, src[used:stop], b, c.pos)
+						} else if s.plan.lex.combined != nil {
+							k, nextByte = s.surfaceWordsSpan(row, id, src[used:stop], b, c.pos)
+						}
+						if k > 0 {
+							c.pos += k
+							used += k
+							if used == len(src) {
+								break
+							}
+							b = nextByte
+							if used == stop {
+								b = src[used]
+							}
+							if next := row.table[b]; next != id {
+								edge = &c.plan.edges[next]
+								break
+							}
+							continue
+						}
+					}
 					if f != nil {
 						f.put(b, c.pos, c.gap)
 					}

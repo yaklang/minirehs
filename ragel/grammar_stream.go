@@ -212,6 +212,7 @@ type GrammarStream struct {
 	joined         bool
 	terminalActive bool
 	derivedDirty   bool
+	wideNative     *wideNativeState
 }
 
 type grammarEval struct {
@@ -634,11 +635,7 @@ func (s *GrammarStream) acceptSymbol(b byte, transported bool) {
 	if v := s.listeners; v != nil {
 		if v.effective == nil {
 			if v.actions.plan != nil {
-				if v.actions.plan.selection != nil {
-					v.selection.put(v, b)
-				} else {
-					v.actions.put(b)
-				}
+				v.putActionByte(b)
 			}
 			if v.grams.plan != nil {
 				v.grams.push(b)

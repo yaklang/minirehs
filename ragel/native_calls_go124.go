@@ -30,5 +30,9 @@ package ragel
 #cgo nocallback ragel_raw_prefix
 #cgo noescape ragel_ensure_morpheme_fast
 #cgo nocallback ragel_ensure_morpheme_fast
+#cgo noescape ragel_wide_delayed_run
+#cgo nocallback ragel_wide_delayed_run
+#cgo noescape ragel_lang_view_run
+#cgo nocallback ragel_lang_view_run
 */
 import "C"

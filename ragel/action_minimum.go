@@ -20,7 +20,7 @@ func (p *FlowActionPlan) WithMinimumSource() (*FlowActionPlan, error) {
 // MinimumSource returns only the additional committed operand. It shares
 // the lifetime of the primary results. It never invokes a recognizer.
 func (o FlowOutput) MinimumSource() (FlowActions, bool) {
-	if o.field == nil || o.field.selection == nil || !o.field.selection.minimumAvailable {
+	if o.field == nil || !o.field.selActive || o.field.selection == nil || !o.field.selection.minimumAvailable {
 		return FlowActions{}, false
 	}
 	return FlowActions{o.field.selection.minimum}, true
@@ -30,10 +30,14 @@ func (o FlowOutput) MinimumSource() (FlowActions, bool) {
 // prefix's events, but the first matcher transition is still pending. A
 // branch inherits the summary and cursor positions, not a replay of bytes.
 func (dst *flowActionReader) forkPending(src *flowActionReader) bool {
+	if src != nil {
+		src.materializeFull()
+	}
 	if src == nil || src.plan == nil || src.cursor != 0 || src.status != 0 || src.intervals == nil || src.parts == nil {
 		return false
 	}
 	dst.resetContext(src.plan, src.init)
+	dst.materializeFull()
 	if dst.status != 0 {
 		return false
 	}
@@ -62,12 +66,18 @@ func (dst *flowActionReader) forkPending(src *flowActionReader) bool {
 		index.words = append(words[:0], src.index.words...)
 	}
 	if src.plan.languages != nil {
-		a, b := dst.lang[TrackRaw], src.lang[TrackRaw]
-		a.active = b.active
-		copy(a.cells, b.cells)
-		for k := range a.cells {
-			if a.active&(1<<k) != 0 {
-				a.bindFork(k, &a.cells[k])
+		dst.langDecState = src.langDecState
+		if src.langRawState != langStateFull {
+			dst.langRawState = langStateDeferred
+		} else {
+			dst.langRawState = langStateFull
+			a, b := dst.lang[TrackRaw], src.lang[TrackRaw]
+			a.active = b.active
+			copy(a.cells, b.cells)
+			for k := range a.cells {
+				if a.active&(1<<k) != 0 {
+					a.bindFork(k, &a.cells[k])
+				}
 			}
 		}
 	}

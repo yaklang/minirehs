@@ -164,6 +164,16 @@ func (o FlowOutput) Facts() FieldFacts {
 	return v
 }
 
+// FactsPtr returns a read-only pointer to the field's live FieldFacts and its
+// bound projection Role without copying the struct. Valid only during the
+// current field callback.
+func (o FlowOutput) FactsPtr() (*FieldFacts, Role) {
+	if o.field == nil {
+		return nil, 0
+	}
+	return &o.field.stream.field.FieldFacts, o.field.role
+}
+
 // SharedPrefix returns the number of logical derived octets inherited
 // from the raw track. These still count toward the declared view budget.
 func (o FlowOutput) SharedPrefix() int {

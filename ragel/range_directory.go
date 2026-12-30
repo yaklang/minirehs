@@ -1,6 +1,9 @@
 package ragel
 
-import "math/bits"
+import (
+	"bytes"
+	"math/bits"
+)
 
 // Facts at the end of each token. Offsets are relative to a physical
 // action spelling. Each child can select windows of the same directory
@@ -159,6 +162,73 @@ func (d *rangeDirectory) decisions(a *flowActionReader, p *partitionActionsPlan,
 	if x.guard && d.many(rangeDoubled, start, end, 2, 4) {
 		x.doubled = 4
 	}
+}
+
+func decisionsDirect(a *flowActionReader, p *partitionActionsPlan, limited bool) {
+	raw := a.raw
+	n := len(raw)
+	capN := a.plan.loop.decodeCap
+	if limited && p != nil && p.scale > 0 && n > p.prefix && p.prefix < capN {
+		need := 1 + (p.prefix-1)/p.scale
+		esc := &p.escapes
+		for i := 0; i < p.prefix; i++ {
+			if esc[raw[i]] {
+				need--
+				if need <= 0 {
+					a.decode.probe, a.decode.short = p.prefix, true
+					capN = p.prefix
+					break
+				}
+			}
+		}
+	}
+	end := min(n, capN)
+	sub := raw[:end]
+	a.decode.space = bytes.IndexByte(sub, ' ') >= 0
+	for i := 0; i+2 < end; {
+		idx := bytes.IndexByte(sub[i:end-2], '%')
+		if idx < 0 {
+			break
+		}
+		pos := i + idx
+		if isHexByte(sub[pos+1]) && isHexByte(sub[pos+2]) {
+			a.decode.hasHex = true
+			break
+		}
+		i = pos + 1
+	}
+	if end < 10 || end >= 512 {
+		return
+	}
+	shortEnd := min(n, a.plan.loop.decodeCap, 511)
+	for i := 0; i < shortEnd; i++ {
+		a.short.push(raw[i], i+1)
+	}
+}
+
+func prefixLengthDirect(p *partitionActionsPlan, raw []byte, n int) int {
+	if p.utf8 {
+		cut := -1
+		for i := n; i >= 0; i-- {
+			if raw[i]&0xc0 != 0x80 {
+				cut = i
+				break
+			}
+		}
+		if cut <= 0 {
+			return 0
+		}
+		n = cut
+	}
+	if p.width > 1 && n >= p.width-1 {
+		for i := n - 1; i >= n-p.width+1; i-- {
+			if raw[i] == p.continued {
+				n = i
+				break
+			}
+		}
+	}
+	return n
 }
 
 func (d *rangeDirectory) prefixLength(p *partitionActionsPlan, start, n int) int {

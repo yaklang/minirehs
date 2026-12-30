@@ -158,6 +158,7 @@ func (a FlowActions) Octets(tr TrackKind, view int) (OctetSeriesFacts, bool) {
 	if a.Status() != 0 || a.state.partitioned || tr > TrackDecoded || view < 0 {
 		return OctetSeriesFacts{}, false
 	}
+	a.state.ensureLanguage(tr, view)
 	r := a.state.lang[tr]
 	if r == nil || !r.closed || view >= len(r.cells) || r.plan.octets == nil || r.plan.octets.Views&(1<<view) == 0 {
 		return OctetSeriesFacts{}, false

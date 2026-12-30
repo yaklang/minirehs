@@ -18,6 +18,192 @@ type flowField struct {
 	forkAt        int
 	rawDirty      bool
 	subDirty      bool
+	selActive     bool
+	selLast       byte
+	selRun        int
+	selBuf        []byte
+}
+
+func (f *flowField) activateSelection() {
+	if f.selActive || f.actions.plan == nil || f.actions.plan.selection == nil {
+		return
+	}
+	f.selActive = true
+	if f.selection == nil {
+		f.selection = new(actionSelection)
+	}
+	f.selection.reset(f.actions.plan.selection)
+	n := len(f.actions.raw)
+	if n == 0 {
+		return
+	}
+	if cap(f.selBuf) < n {
+		f.selBuf = make([]byte, n)
+	}
+	prev := f.selBuf[:n]
+	copy(prev, f.actions.raw[:n])
+	f.actions.raw = f.actions.raw[:0]
+	for _, b := range prev {
+		f.selection.put(f, b)
+	}
+}
+
+func (f *flowField) putActionByte(b byte) {
+	if sel := f.actions.plan.selection; sel != nil {
+		if !f.selActive {
+			if f.actions.deferred {
+				n := len(f.actions.raw)
+				limit := sel.Minimum
+				if sel.sample != nil && sel.sample.limit < limit {
+					limit = sel.sample.limit
+				}
+				if n == 0 || b != f.selLast {
+					f.selLast = b
+					f.selRun = 1
+				} else {
+					f.selRun++
+				}
+				if n+1 < limit && (f.selRun <= sel.Runs.keep || sel.Runs.skip[b]) {
+					f.actions.put(b)
+					return
+				}
+			}
+			f.activateSelection()
+		}
+		f.selection.put(f, b)
+		return
+	}
+	f.actions.put(b)
+}
+
+// fastActionPrefix returns the maximum prefix length of chunk that can safely
+// bypass per-byte putActionByte when deferred action buffering is active.
+// It returns 0 if actions are non-deferred, selection is active, effective
+// physical offsets are discontinuous, or the first byte would trigger selection.
+func (f *flowField) fastActionPrefix(chunk []byte, pos int, rawAllowed bool) int {
+	if f.actions.plan == nil {
+		return len(chunk)
+	}
+	if !rawAllowed {
+		return len(chunk)
+	}
+	if f.effective != nil && f.effective.nextPhysical != pos {
+		return 0
+	}
+	a := &f.actions
+	if !a.deferred || f.selActive || a.status != 0 {
+		return 0
+	}
+	capN := a.plan.max - len(a.raw)
+	if capN <= 0 {
+		return 0
+	}
+	if capN > len(chunk) {
+		capN = len(chunk)
+	}
+	sel := a.plan.selection
+	if sel == nil {
+		return capN
+	}
+	limit := sel.Minimum
+	if sel.sample != nil && sel.sample.limit < limit {
+		limit = sel.sample.limit
+	}
+	rem := limit - 1 - len(a.raw)
+	if rem <= 0 {
+		return 0
+	}
+	if rem < capN {
+		capN = rem
+	}
+	keep := sel.Runs.keep
+	if len(a.raw) == 0 {
+		if capN <= keep {
+			return capN
+		}
+	} else if f.selRun+capN <= keep {
+		return capN
+	}
+	skip := &sel.Runs.skip
+	lead := 0
+	if len(a.raw) > 0 {
+		last := f.selLast
+		for lead < capN && chunk[lead] == last {
+			lead++
+		}
+		if !skip[last] && f.selRun+lead > keep {
+			if keep <= f.selRun {
+				return 0
+			}
+			return keep - f.selRun
+		}
+	}
+	t := keep + 1
+	for p := lead + t - 1; p < capN; {
+		b := chunk[p]
+		r := p + 1
+		for r < capN && chunk[r] == b {
+			r++
+		}
+		if !skip[b] {
+			l := p - 1
+			for l >= lead && chunk[l] == b {
+				l--
+			}
+			if r-(l+1) >= t {
+				return (l + 1) + keep
+			}
+		}
+		p = r + t - 1
+	}
+	return capN
+}
+
+// commitFastActionSlice appends a previously validated fastActionPrefix chunk
+// directly into deferred action storage and updates selection run state and
+// effective physical offset in O(1) amortized time.
+func (f *flowField) commitFastActionSlice(chunk []byte, pos int, rawAllowed bool) {
+	if f.actions.plan == nil || !rawAllowed || len(chunk) == 0 {
+		return
+	}
+	if f.effective != nil {
+		f.effective.nextPhysical = pos + len(chunk)
+	}
+	a := &f.actions
+	if a.plan.selection != nil {
+		// Reconstruct tail run length (bounded by Runs.keep).
+		n := len(chunk)
+		last := chunk[n-1]
+		run := 1
+		for i := n - 2; i >= 0 && chunk[i] == last; i-- {
+			run++
+		}
+		if run == n && len(a.raw) > 0 && f.selLast == last {
+			run += f.selRun
+		}
+		f.selLast = last
+		f.selRun = run
+	}
+	a.raw = append(a.raw, chunk...)
+}
+
+func (f *flowField) commitFastActionByte(b byte, pos int, rawAllowed bool) {
+	if f.actions.plan == nil || !rawAllowed {
+		return
+	}
+	if f.effective != nil {
+		f.effective.nextPhysical = pos + 1
+	}
+	a := &f.actions
+	if a.plan.selection != nil {
+		if len(a.raw) == 0 || b != f.selLast {
+			f.selLast = b
+			f.selRun = 1
+		} else {
+			f.selRun++
+		}
+	}
+	a.raw = append(a.raw, b)
 }
 
 func (f *flowField) open(s *GrammarStream, rec *flowRoute, id FlowIdentity) {
@@ -32,11 +218,16 @@ func (f *flowField) open(s *GrammarStream, rec *flowRoute, id FlowIdentity) {
 		f.actions.reset(rec.actions)
 	}
 	f.effective = nil
+	f.selActive = false
+	f.selRun = 0
 	if rec.actions != nil && rec.actions.selection != nil {
-		if f.selection == nil {
-			f.selection = new(actionSelection)
+		if !f.actions.deferred || rec.actions.selection.Minimum <= 1 || rec.actions.selection.Runs.keep <= 1 {
+			f.selActive = true
+			if f.selection == nil {
+				f.selection = new(actionSelection)
+			}
+			f.selection.reset(rec.actions.selection)
 		}
-		f.selection.reset(rec.actions.selection)
 	} else if f.selection != nil && f.selection.plan != nil {
 		f.selection.reset(nil)
 	}
@@ -92,16 +283,44 @@ func (f *flowField) fork() {
 	}
 }
 
+// ActionGate is an optional interface implemented by a FlowSink.
+// When SkipFieldActions returns true at field close using only the
+// already-committed Rollup/Forms/Word/Exact/Property facts from the
+// same single pass, the FlowActionPlan is skipped without materializing
+// or scanning the field.
+type ActionGate interface {
+	SkipFieldActions(FlowOutput) bool
+}
+
 func (f *flowField) close(sink FlowSink, a *FlowStats) {
+	selDone := false
+	var selWidth int
+	var selSurface SurfaceFacts
+	if f.actions.plan != nil {
+		if gate, ok := sink.(ActionGate); ok {
+			if f.selActive && f.actions.plan.selection != nil {
+				source := f.actionSource()
+				selWidth, selSurface = f.selection.finish(f, source.Surface)
+				selDone = true
+			}
+			if gate.SkipFieldActions(FlowOutput{field: f}) {
+				f.actions.plan = nil
+				f.actions.deferred = false
+			}
+		}
+	}
 	var fold ActionFold
 	if f.actions.plan != nil && f.actions.plan.views != 0 {
 		if s, ok := sink.(ActionSubscriber); ok {
 			fold = s.ColumnFold()
 		}
 	}
-	f.deliver(sink, a, fold)
+	f.deliverWithSel(sink, a, fold, selDone, selWidth, selSurface)
 }
 func (f *flowField) deliver(sink FlowSink, a *FlowStats, fold ActionFold) {
+	f.deliverWithSel(sink, a, fold, false, 0, SurfaceFacts{})
+}
+func (f *flowField) deliverWithSel(sink FlowSink, a *FlowStats, fold ActionFold, selDone bool, selWidth int, selSurface SurfaceFacts) {
 	facts := &f.stream.field.FieldFacts
 	if f.actions.plan != nil {
 		// Effective actions own the logical sequence of the production. A
@@ -109,45 +328,55 @@ func (f *flowField) deliver(sink FlowSink, a *FlowStats, fold ActionFold) {
 		gap := f.id.Discontinuous && f.effective == nil
 		source := f.actionSource()
 		width, surface := source.Bytes, source.Surface
-		if f.actions.plan.selection != nil {
-			width, surface = f.selection.finish(f, surface)
+		if f.selActive && f.actions.plan.selection != nil {
+			if selDone {
+				width, surface = selWidth, selSurface
+			} else {
+				width, surface = f.selection.finish(f, surface)
+			}
 			if f.selection.report.Reduced {
 				a.ReducedFields++
 				a.ReducedBytes += width
 			}
 		}
 		if f.actions.plan.parts != nil && f.actions.status == 0 {
+			f.actions.ensureParts()
 			f.actions.parts.finish(f.actions.raw, surface)
 		}
 		// A column with multiple committed intervals has no implicit
 		// whole-field action consumer. Diagnostic subscriptions are explicit.
-		wantWhole := f.actions.plan.options.ContentMinBytes != 0 && (f.selection == nil || !f.selection.sourceActive && !f.selection.minimumSource)
+		wantWhole := f.actions.plan.options.ContentMinBytes != 0 && (!f.selActive || f.selection == nil || !f.selection.sourceActive && !f.selection.minimumSource)
 		if f.actions.plan.intervals != nil && f.actions.parts.facts.Count() > 1 && f.actions.status == 0 && !gap && width == len(f.actions.raw) {
 			if s, ok := sink.(interface{ ObserveWholeActions() bool }); ok {
 				wantWhole = wantWhole || s.ObserveWholeActions()
 			}
 			f.actions.partitioned = !wantWhole
 		}
-		if !f.actions.partitioned {
+		if f.actions.partitioned {
+			f.actions.materializePartitioned()
+		} else {
+			f.actions.materialize()
 			f.actions.close(gap, width)
 			a.ActionStarts++
 		}
 		a.ActionBytes += f.actions.cursor
 		a.ActionDropped += f.actions.dropped
-		if v := f.selection; v != nil && v.sourceActive {
-			if v.source.plan.parts == nil {
-				v.source.sealSource(gap, source.Bytes)
-				a.SourceStarts++
-				a.SourceBytes += v.source.cursor
-			} else if gap || len(v.source.raw) != source.Bytes {
-				v.source.status |= Invalid
+		if f.selActive {
+			if v := f.selection; v != nil && v.sourceActive {
+				if v.source.plan.parts == nil {
+					v.source.sealSource(gap, source.Bytes)
+					a.SourceStarts++
+					a.SourceBytes += v.source.cursor
+				} else if gap || len(v.source.raw) != source.Bytes {
+					v.source.status |= Invalid
+				}
+				a.ActionDropped += v.source.dropped
 			}
-			a.ActionDropped += v.source.dropped
-		}
-		if v := f.selection; v != nil && (v.minimumAvailable || v.minimumSource) {
-			a.ActionStarts++
-			a.ActionBytes += v.minimum.cursor
-			a.ActionDropped += v.minimum.dropped
+			if v := f.selection; v != nil && (v.minimumAvailable || v.minimumSource) {
+				a.ActionStarts++
+				a.ActionBytes += v.minimum.cursor
+				a.ActionDropped += v.minimum.dropped
+			}
 		}
 	}
 	a.Fields++
@@ -165,9 +394,11 @@ func (f *flowField) deliver(sink FlowSink, a *FlowStats, fold ActionFold) {
 	}
 	if fold != nil {
 		f.dispatch(fold, a)
-		if v := f.selection; v != nil && v.sourceActive && v.source.plan.parts != nil && v.report.Reduced {
-			if dst, ok := sink.(SourceIntervalSubscriber); ok {
-				v.source.deliverIntervals(dst, a, FlowOutput{field: f})
+		if f.selActive {
+			if v := f.selection; v != nil && v.sourceActive && v.source.plan.parts != nil && v.report.Reduced {
+				if dst, ok := sink.(SourceIntervalSubscriber); ok {
+					v.source.deliverIntervals(dst, a, FlowOutput{field: f})
+				}
 			}
 		}
 	}

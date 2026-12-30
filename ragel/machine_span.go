@@ -189,9 +189,18 @@ func (s *GrammarStream) runSymbols(a *spanProgram, src []byte, b byte, pos int, 
 	}
 	var term *flowFold
 	var roll *rollupState
+	var rawAct *flowField
 	if x := s.listeners; x != nil {
-		if x.actions.plan != nil || x.grams.plan != nil || x.stride.p != nil {
+		if x.grams.plan != nil || x.stride.p != nil {
 			return 0, b
+		}
+		if x.actions.plan != nil && (x.effective == nil || s.field.Derived.View == RawView || s.joined) {
+			lim := x.fastActionPrefix(src[:capBytes], pos, true)
+			if lim == 0 {
+				return 0, b
+			}
+			capBytes = lim
+			rawAct = x
 		}
 		term = &x.raw
 	} else if s.terminalActive {
@@ -423,6 +432,9 @@ func (s *GrammarStream) runSymbols(a *spanProgram, src []byte, b byte, pos int, 
 			st.window.prev, st.window.cur = st.window.cur, 0
 		}
 	}
+	if rawAct != nil && n > 0 {
+		rawAct.commitFastActionSlice(src[:n], pos, true)
+	}
 	s.field.RawEnd += n
 	s.stats.RawBytes += n
 	s.stats.MatcherSteps += n
@@ -440,15 +452,26 @@ func (s *GrammarStream) lexicalSpan(src []byte, row *machineRow, id, padID uint1
 		return 0, b
 	}
 	var listener *flowFold
+	var rawAct *flowField
+	capBytes := len(src)
 	if x := s.listeners; x != nil {
-		if x.actions.plan != nil || x.grams.plan != nil || x.stride.p != nil {
+		if x.grams.plan != nil || x.stride.p != nil {
 			return 0, b
+		}
+		if x.actions.plan != nil && (x.effective == nil || s.field.Derived.View == RawView || s.joined) {
+			lim := x.fastActionPrefix(src, pos, true)
+			if lim == 0 {
+				return 0, b
+			}
+			capBytes = lim
+			rawAct = x
 		}
 		r := &x.raw
 		if r.word != nil || r.phrase != nil || r.dist != nil || r.roll != nil || r.exact != nil || r.forms != nil {
 			listener = r
 		}
 	}
+	src = src[:capBytes]
 	var propPlan *PropertyPlan
 	var kOff, kNode, lastStopNode uint16
 	var hasStopUpdate bool
@@ -672,9 +695,437 @@ func (s *GrammarStream) lexicalSpan(src []byte, row *machineRow, id, padID uint1
 	v.Atoms += delta
 	v.Boundaries |= bounds
 	l.ac[1], l.lastKind, l.last, l.suffix = ac, morphKindRaw[src[n-1]], src[n-1], suffix
+	if rawAct != nil && n > 0 {
+		rawAct.commitFastActionSlice(src[:n], pos, true)
+	}
 	s.stats.FramingSteps += n
 	s.stats.RawBytes += n
 	s.field.RawEnd += n
+	return n, b
+}
+
+// surfaceOnlySpan scans a contiguous raw Surface-only bulk span (no lexicon,
+// no terminal rollup, no islands/groups, no derived view) in one branch-lean
+// loop with bulk action/selection ingestion.
+func (s *GrammarStream) surfaceOnlySpan(row *machineRow, id uint16, src []byte, b byte, pos int) (int, byte) {
+	x := s.listeners
+	hasAct := false
+	hasEff := false
+	const (
+		actNone = iota
+		actPerByte
+		actFastDeferred
+		actPlainSelection
+	)
+	actMode := actNone
+	capN := len(src)
+	if x != nil {
+		if x.grams.plan != nil || x.stride.p != nil {
+			return 0, b
+		}
+		if x.raw.word != nil || x.raw.forms != nil || x.raw.roll != nil || x.raw.exact != nil || x.raw.phrase != nil || x.raw.dist != nil {
+			return 0, b
+		}
+		if x.effective != nil {
+			if x.effective.nextPhysical != pos {
+				return 0, b
+			}
+			hasEff = true
+		}
+		hasAct = x.actions.plan != nil
+		if hasAct {
+			if lim := x.fastActionPrefix(src, pos, true); lim > 0 {
+				actMode = actFastDeferred
+				capN = lim
+			} else if x.selActive && x.selection != nil {
+				if lim := x.selection.plainSliceLimit(&x.actions, src); lim > 0 {
+					actMode = actPlainSelection
+					capN = lim
+				} else {
+					actMode = actPerByte
+				}
+			} else {
+				actMode = actPerByte
+			}
+		}
+	}
+	universal := true
+	for i := 0; i < 256; i++ {
+		if row.table[i] != id {
+			universal = false
+			break
+		}
+	}
+	t := s.plan.surface
+	ops := &s.plan.laneOps
+	l := &s.raw
+	v := &s.field.Raw
+	st := &l.surfaceState
+	syntax := t.Syntax
+	n := 0
+	if universal && actMode != actPerByte {
+		m0, m1, m2, m3 := v.Mask[0], v.Mask[1], v.Mask[2], v.Mask[3]
+		atoms := v.Atoms
+		bounds := v.Boundaries
+		lastKind := l.lastKind
+		last := l.last
+		flags := v.Surface.Flags
+		trimmed := v.Surface.Trimmed
+		leading := st.leading
+		count := v.Surface.Count
+		distinct := v.Surface.Distinct
+		totals := &v.Surface.Totals
+		i := v.Bytes
+		for n < capN {
+			if !st.pending && !st.line && !st.block && !st.infix && (st.utf8 == 0 || st.utf8 == 12) && !l.escape && !l.expr.pending && !l.expr.number.active && s.escape.n != 2 {
+				winCur := st.window.cur
+				seen := st.seen
+				prev := st.previous
+				fastStart := n
+				for n < capN {
+					b = src[n]
+					op := &ops[b]
+					if op.kind == laneSlow {
+						break
+					}
+					bit := uint64(1) << (b & 63)
+					if b < 128 {
+						if b < 64 {
+							seen = m0&bit != 0
+							m0 |= bit
+						} else {
+							seen = m1&bit != 0
+							m1 |= bit
+						}
+					} else if b < 192 {
+						seen = m2&bit != 0
+						m2 |= bit
+					} else {
+						seen = m3&bit != 0
+						m3 |= bit
+					}
+					step := shapeStep[lastKind&31][b]
+					atoms += int(step.add)
+					bounds |= step.bound
+					lastKind = step.kind
+					prev = last
+					flags |= op.surfFlags
+					if syntax {
+						winCur += op.win
+						if i&31 == 31 {
+							if i >= 63 {
+								st.window.cur = winCur
+								st.window.consider(i + 1)
+							}
+							st.window.prev = winCur
+							winCur = 0
+						}
+					}
+					if op.total0 >= 0 {
+						totals[op.total0]++
+						if op.total1 >= 0 {
+							totals[op.total1]++
+							for m := op.totalsMore; m != 0; m &= m - 1 {
+								totals[bits.TrailingZeros8(m)]++
+							}
+						}
+					}
+					if op.trim {
+						if trimmed == 0 {
+							leading++
+						}
+					} else {
+						trimmed = i + 1 - leading
+					}
+					if op.counted {
+						count++
+						if !seen {
+							distinct++
+						}
+					}
+					i++
+					last = b
+					n++
+				}
+				if n > fastStart {
+					st.seen = seen
+					st.previous = prev
+					st.window.cur = winCur
+					if l.quote == 0 {
+						st.maybeLine = false
+					}
+				}
+				if n >= capN {
+					break
+				}
+			}
+			// Slow byte: flush hoisted state before calling l.structure.
+			b = src[n]
+			bit := uint64(1) << (b & 63)
+			var seen bool
+			if b < 128 {
+				if b < 64 {
+					seen = m0&bit != 0
+					m0 |= bit
+				} else {
+					seen = m1&bit != 0
+					m1 |= bit
+				}
+			} else if b < 192 {
+				seen = m2&bit != 0
+				m2 |= bit
+			} else {
+				seen = m3&bit != 0
+				m3 |= bit
+			}
+			step := shapeStep[lastKind&31][b]
+			atoms += int(step.add)
+			bounds |= step.bound
+			lastKind = step.kind
+			v.Mask[0], v.Mask[1], v.Mask[2], v.Mask[3] = m0, m1, m2, m3
+			v.Atoms, v.Boundaries, l.lastKind, l.last = atoms, bounds, lastKind, last
+			v.Surface.Flags, v.Surface.Trimmed, st.leading = flags, trimmed, leading
+			v.Surface.Count, v.Surface.Distinct = count, distinct
+			v.Bytes = i
+			st.seen = seen
+			l.structure(s, v, b, pos+n, pos+n+1)
+			flags, trimmed, leading = v.Surface.Flags, v.Surface.Trimmed, st.leading
+			count, distinct = v.Surface.Count, v.Surface.Distinct
+			i++
+			last = b
+			n++
+		}
+		v.Mask[0], v.Mask[1], v.Mask[2], v.Mask[3] = m0, m1, m2, m3
+		v.Atoms, v.Boundaries, l.lastKind, l.last = atoms, bounds, lastKind, last
+		v.Surface.Flags, v.Surface.Trimmed, st.leading = flags, trimmed, leading
+		v.Surface.Count, v.Surface.Distinct = count, distinct
+		v.Bytes = i
+	} else {
+		for n < capN {
+			b = src[n]
+			if !universal && row.table[b] != id {
+				break
+			}
+			if actMode == actPerByte {
+				s.field.RawEnd = pos + n
+				if hasEff {
+					x.effective.nextPhysical = pos + n + 1
+				}
+				x.putActionByte(b)
+			}
+			i := v.Bytes
+			bit := uint64(1) << (b & 63)
+			mask := &v.Mask[b>>6]
+			seen := *mask&bit != 0
+			st.seen = seen
+			*mask |= bit
+			step := shapeStep[l.lastKind&31][b]
+			v.Atoms += int(step.add)
+			v.Boundaries |= step.bound
+			l.lastKind = step.kind
+			op := &ops[b]
+			if op.kind != laneSlow && !st.pending && !st.line && !st.block && !st.infix && (st.utf8 == 0 || st.utf8 == 12) && !l.escape && !l.expr.pending && !l.expr.number.active && s.escape.n != 2 {
+				st.previous = l.last
+				v.Surface.Flags |= op.surfFlags
+				if syntax {
+					st.window.cur += op.win
+					if i&31 == 31 {
+						if i >= 63 {
+							st.window.consider(i + 1)
+						}
+						st.window.prev, st.window.cur = st.window.cur, 0
+					}
+				}
+				if op.total0 >= 0 {
+					v.Surface.Totals[op.total0]++
+					if op.total1 >= 0 {
+						v.Surface.Totals[op.total1]++
+						for m := op.totalsMore; m != 0; m &= m - 1 {
+							v.Surface.Totals[bits.TrailingZeros8(m)]++
+						}
+					}
+				}
+				if op.trim {
+					if v.Surface.Trimmed == 0 {
+						st.leading++
+					}
+				} else {
+					v.Surface.Trimmed = i + 1 - st.leading
+				}
+				if op.counted {
+					v.Surface.Count++
+					if !seen {
+						v.Surface.Distinct++
+					}
+				}
+				if l.quote == 0 {
+					st.maybeLine = false
+				}
+			} else {
+				l.structure(s, v, b, pos+n, pos+n+1)
+			}
+			v.Bytes = i + 1
+			l.last = b
+			n++
+		}
+	}
+	if n > 0 {
+		switch actMode {
+		case actFastDeferred:
+			x.commitFastActionSlice(src[:n], pos, true)
+		case actPlainSelection:
+			if hasEff {
+				x.effective.nextPhysical = pos + n
+			}
+			x.selection.submitPlainSlice(x, src[:n])
+		}
+		s.field.RawEnd = pos + n
+		s.stats.RawBytes += n
+	}
+	return n, b
+}
+
+// surfaceWordsSpan scans a contiguous raw Surface+Words span (no terminal
+// rollup, no islands/groups, no derived view) in one tight loop.
+func (s *GrammarStream) surfaceWordsSpan(row *machineRow, id uint16, src []byte, b byte, pos int) (int, byte) {
+	x := s.listeners
+	hasAct := false
+	hasEff := false
+	fastAct := false
+	capN := len(src)
+	if x != nil {
+		if x.grams.plan != nil || x.stride.p != nil {
+			return 0, b
+		}
+		if x.raw.word != nil || x.raw.forms != nil || x.raw.roll != nil || x.raw.exact != nil || x.raw.phrase != nil || x.raw.dist != nil {
+			return 0, b
+		}
+		if x.effective != nil {
+			if x.effective.nextPhysical != pos {
+				return 0, b
+			}
+			hasEff = true
+		}
+		hasAct = x.actions.plan != nil
+		if hasAct {
+			if lim := x.fastActionPrefix(src, pos, true); lim > 0 {
+				fastAct = true
+				capN = lim
+			}
+		}
+	}
+	t := s.plan.surface
+	ops := &s.plan.laneOps
+	lex := &s.plan.lex
+	j := lex.combined
+	l := &s.raw
+	v := &s.field.Raw
+	st := &l.surfaceState
+	syntax := t.Syntax
+	n := 0
+	for n < capN {
+		b = src[n]
+		if row.table[b] != id {
+			break
+		}
+		if hasAct && !fastAct {
+			s.field.RawEnd = pos + n
+			if hasEff {
+				x.effective.nextPhysical = pos + n + 1
+			}
+			x.putActionByte(b)
+		}
+		i := v.Bytes
+		op := &ops[b]
+		if l.right != 0 {
+			if !op.ident {
+				l.accept(s, v, l.right, pos+n)
+			}
+			l.right = 0
+		}
+		bit := uint64(1) << (b & 63)
+		mask := &v.Mask[b>>6]
+		seen := *mask&bit != 0
+		st.seen = seen
+		*mask |= bit
+		step := shapeStep[l.lastKind&31][b]
+		v.Atoms += int(step.add)
+		v.Boundaries |= step.bound
+		l.lastKind = step.kind
+		if op.kind != laneSlow && !st.pending && !st.line && !st.block && !st.infix && (st.utf8 == 0 || st.utf8 == 12) && !l.escape && !l.expr.pending && !l.expr.number.active && s.escape.n != 2 {
+			st.previous = l.last
+			v.Surface.Flags |= op.surfFlags
+			if syntax {
+				st.window.cur += op.win
+				if i&31 == 31 {
+					if i >= 63 {
+						st.window.consider(i + 1)
+					}
+					st.window.prev, st.window.cur = st.window.cur, 0
+				}
+			}
+			if op.total0 >= 0 {
+				v.Surface.Totals[op.total0]++
+				if op.total1 >= 0 {
+					v.Surface.Totals[op.total1]++
+					for m := op.totalsMore; m != 0; m &= m - 1 {
+						v.Surface.Totals[bits.TrailingZeros8(m)]++
+					}
+				}
+			}
+			if op.trim {
+				if v.Surface.Trimmed == 0 {
+					st.leading++
+				}
+			} else {
+				v.Surface.Trimmed = i + 1 - st.leading
+			}
+			if op.counted {
+				v.Surface.Count++
+				if !seen {
+					v.Surface.Distinct++
+				}
+			}
+			if v.Words&t.Interior != 0 {
+				st.priorMarker = true
+			}
+			if l.quote == 0 {
+				st.maybeLine = false
+			}
+		} else {
+			l.structure(s, v, b, pos+n, pos+n+1)
+		}
+		q := j.next[int(l.ac[0])+int(op.lexAlpha)]
+		l.ac[0] = q & 32767
+		var hits, direct uint64
+		if q >= 32768 {
+			hits = j.hits[(q&32767)>>(j.shift&15)]
+		}
+		if hits == 0 {
+			l.suffix = 0
+			l.pushIdent(op.ident)
+		} else {
+			direct = l.wordState.matchOutputs(lex, i, op.ident, v.Words, hits)
+		}
+		v.Bytes = i + 1
+		if direct != 0 {
+			l.accept(s, v, direct, pos+n+1)
+		}
+		l.last = b
+		n++
+	}
+	if n > 0 {
+		if fastAct {
+			x.commitFastActionSlice(src[:n], pos, true)
+		}
+		s.field.RawEnd = pos + n
+		s.stats.RawBytes += n
+		if s.plan.framing {
+			s.stats.FramingSteps += n
+		} else {
+			s.stats.MatcherSteps += n
+		}
+	}
 	return n, b
 }
 

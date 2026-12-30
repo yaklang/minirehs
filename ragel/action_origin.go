@@ -53,6 +53,7 @@ func (a FlowActions) GroupBounds(from, to int) (int, int, bool) {
 	if a.Status() != 0 || a.state.index == nil || a.state.index.p == nil || a.state.index.p.GroupGap == "" {
 		return 0, 0, false
 	}
+	a.state.ensureIndex()
 	r := a.state.index
 	if from < 0 || to < from || to > r.n {
 		return 0, 0, false

@@ -225,7 +225,7 @@ func (p *termFoldPlan) unescape(a []byte, end bool) (byte, int, bool) {
 
 // FoldedTerms returns only the declared leaf's completed result.
 func (a FlowActions) FoldedTerms(t TrackKind, view int) (FoldedTerms, bool) {
-	n, ok := a.languageWidth(t)
+	n, ok := a.languageWidth(t, view)
 	if !ok {
 		return FoldedTerms{}, false
 	}
