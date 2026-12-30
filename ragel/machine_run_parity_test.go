@@ -90,13 +90,20 @@ func TestRollupShortSliceEntropy(t *testing.T) {
 			mask[b>>6] |= 1 << (b & 63)
 			in := buf[:i+1]
 			closed.reset(p)
+			closed.bindWidth(len(in))
 			step.reset(p)
 			for _, v := range in {
 				step.put(v)
+				closed.put(v)
 			}
-			lo, hi, ok := closed.completeKnownSliceMask(in, true)
+			var observed [2]uint64
+			for j, ticket := range closed.index {
+				if byte(ticket>>8) == closed.gen {
+					observed[j>>6] |= 1 << (j & 63)
+				}
+			}
 			got := closed.finish()
-			if !ok || [2]uint64{lo, hi} != mask || got != step.finish() || math.Float64bits(got.Entropy) != math.Float64bits(testRollupBits(in, false)) {
+			if !closed.compactInit || observed != mask || got != step.finish() || math.Float64bits(got.Entropy) != math.Float64bits(testRollupBits(in, false)) {
 				t.Fatalf("closed slice mismatch at %d bytes, alphabet %q", len(in), letters)
 			}
 		}
@@ -191,6 +198,47 @@ func TestPercentFoldFormsOnce(t *testing.T) {
 		stepPostForkFoldPct(&x, 'A', '2')
 		if forms.outOff(x.state) != 1 {
 			t.Fatalf("custom=%q form mask=%d", custom, forms.outOff(x.state))
+		}
+	}
+}
+
+// Exercise both index encodings across generation wrap, skewed and full
+// alphabets, and widths on both sides of the first entropy window.
+func TestRollupBoundWidthReusesSingleCursor(t *testing.T) {
+	var closed, streamed rollupState
+	var groups [256]uint8
+	var seed uint32 = 5
+	for _, window := range []int{0, 8, 32} {
+		spec := testRollupSpec(window)
+		for i := range groups {
+			groups[i] = uint8(i % 6)
+			spec.AlternativeLag2[i] = i%5 == 0
+		}
+		spec.Partition = &groups
+		spec.WideEntropy = true
+		plan, err := CompileRollup(spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := 0; i < 4096; i++ {
+			n := 1 + i%67
+			closed.reset(plan)
+			closed.bindWidth(n)
+			streamed.reset(plan)
+			for j := 0; j < n; j++ {
+				seed = 1664525*seed + 1013904223
+				b := byte(seed >> 24)
+				if i%3 == 0 {
+					b = 0xff
+				} else if i%3 == 1 {
+					b &= 0xc3
+				}
+				closed.put(b)
+				streamed.put(b)
+			}
+			if closed.finish() != streamed.finish() || closed.frequencyOnly && closed.used != 0 {
+				t.Fatalf("iteration %d window %d width %d", i, window, n)
+			}
 		}
 	}
 }

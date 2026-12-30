@@ -1118,7 +1118,7 @@ func (l *grammarLane) consumeLookahead(s *GrammarStream, v *ViewFacts, b byte, s
 		} else if l.aggregate.histogram {
 			l.aggregate.wide[b]++
 			l.aggregate.out.Width++
-		} else if l.aggregate.plan != nil && !l.aggregate.finalized {
+		} else if l.aggregate.plan != nil {
 			l.aggregate.put(b)
 		}
 	}

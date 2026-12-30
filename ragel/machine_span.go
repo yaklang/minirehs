@@ -345,7 +345,7 @@ func (s *GrammarStream) runSymbols(a *spanProgram, src []byte, b byte, pos int, 
 		}
 		if wide != nil {
 			wide.wide[b]++
-		} else if roll != nil && roll.plan != nil && !roll.finalized {
+		} else if roll != nil && roll.plan != nil {
 			roll.put(b)
 		}
 		step := shapeStep[kind&31][b]
@@ -1214,7 +1214,7 @@ func (c *MachineCursor) proveWidth(e *machineEdge, row *machineRow, id uint16, s
 	} else if x := s.listeners; x != nil {
 		roll = x.raw.roll
 	}
-	if roll == nil || roll.plan == nil || roll.finalized || !roll.plan.wideEntropy || roll.plan.limit != int(e.width) || roll.out.Width != 1 {
+	if roll == nil || roll.plan == nil || !roll.plan.wideEntropy || roll.plan.limit != int(e.width) || roll.out.Width != 1 {
 		return 0, b
 	}
 	var head [entryWindow]byte

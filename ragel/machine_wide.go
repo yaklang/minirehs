@@ -161,7 +161,7 @@ func compileWide(a *spanProgram, k *GrammarPlan, row *machineRow, id uint16, dec
 }
 
 //go:noinline
-func (s *GrammarStream) longRawNonASCII(row *wideProgram, src []byte, b byte, pos int, r *flowFold, hist *rollupState, useWideHist bool, state, fs uint16) (int, byte, bool) {
+func (s *GrammarStream) longRawNonASCII(row *wideProgram, src []byte, b byte, pos int, r *flowFold, hist *rollupState, state, fs uint16) (int, byte, bool) {
 	l, v := &s.raw, &s.field.Raw
 	j := s.plan.lex.combined
 	ops := &row.ops
@@ -207,78 +207,41 @@ func (s *GrammarStream) longRawNonASCII(row *wideProgram, src []byte, b byte, po
 	var m2, m3 uint64
 	k := 0
 	if !t.CheckUTF8 || st.utf8 == 12 {
-		if useWideHist {
-			histWide := &hist.wide
-			for {
-				histWide[b]++
-				bit := uint64(1) << (b & 63)
-				hi := uint64((b >> 6) & 1)
-				m2 |= bit & (hi - 1)
-				m3 |= bit & -hi
-				k++
-				if k == capBytes {
-					break
-				}
-				b = src[k]
-				if b < 128 {
-					break
-				}
+		histWide := &hist.wide
+		for {
+			histWide[b]++
+			bit := uint64(1) << (b & 63)
+			hi := uint64((b >> 6) & 1)
+			m2 |= bit & (hi - 1)
+			m3 |= bit & -hi
+			k++
+			if k == capBytes {
+				break
 			}
-		} else {
-			for {
-				bit := uint64(1) << (b & 63)
-				hi := uint64((b >> 6) & 1)
-				m2 |= bit & (hi - 1)
-				m3 |= bit & -hi
-				k++
-				if k == capBytes {
-					break
-				}
-				b = src[k]
-				if b < 128 {
-					break
-				}
+			b = src[k]
+			if b < 128 {
+				break
 			}
 		}
 	} else {
 		utf8 := st.utf8
-		if useWideHist {
-			histWide := &hist.wide
-			for {
-				histWide[b]++
-				bit := uint64(1) << (b & 63)
-				hi := uint64((b >> 6) & 1)
-				m2 |= bit & (hi - 1)
-				m3 |= bit & -hi
-				if utf8 != 12 {
-					utf8 = utf8DFATrans[utf8+utf8DFAClass[b]]
-				}
-				k++
-				if k == capBytes {
-					break
-				}
-				b = src[k]
-				if b < 128 {
-					break
-				}
+		histWide := &hist.wide
+		for {
+			histWide[b]++
+			bit := uint64(1) << (b & 63)
+			hi := uint64((b >> 6) & 1)
+			m2 |= bit & (hi - 1)
+			m3 |= bit & -hi
+			if utf8 != 12 {
+				utf8 = utf8DFATrans[utf8+utf8DFAClass[b]]
 			}
-		} else {
-			for {
-				bit := uint64(1) << (b & 63)
-				hi := uint64((b >> 6) & 1)
-				m2 |= bit & (hi - 1)
-				m3 |= bit & -hi
-				if utf8 != 12 {
-					utf8 = utf8DFATrans[utf8+utf8DFAClass[b]]
-				}
-				k++
-				if k == capBytes {
-					break
-				}
-				b = src[k]
-				if b < 128 {
-					break
-				}
+			k++
+			if k == capBytes {
+				break
+			}
+			b = src[k]
+			if b < 128 {
+				break
 			}
 		}
 		st.utf8 = utf8
@@ -375,10 +338,9 @@ func (s *GrammarStream) longRaw(a *spanProgram, row *wideProgram, src []byte, b 
 	} else if !s.terminalActive {
 		return 0, b
 	}
-	if r.word != a.word || r.forms == nil || r.forms != a.forms || r.dist != nil || r.exact != nil && r.node != 0 || r.phrase != nil && !r.phrase.stopped || hist == nil || (!hist.histogram && !hist.finalized) {
+	if r.word != a.word || r.forms == nil || r.forms != a.forms || r.dist != nil || r.exact != nil && r.node != 0 || r.phrase != nil && !r.phrase.stopped || hist == nil || !hist.histogram {
 		return 0, b
 	}
-	useWideHist := hist.histogram
 	var member *listScan
 	var spec *listActions
 	var specFlat []uint16
@@ -411,7 +373,7 @@ func (s *GrammarStream) longRaw(a *spanProgram, row *wideProgram, src []byte, b 
 	state := l.ac[0]
 	n := 0
 	t := s.plan.surface
-	if selected == nil && useWideHist && !s.joined && a.universal && member == nil && capBytes >= 640 && hist.out.Width == v.Bytes {
+	if selected == nil && !s.joined && a.universal && member == nil && capBytes >= 640 && hist.out.Width == v.Bytes {
 		dn, db := s.longRawDelayed(a, row, src[:capBytes], b, pos, r, hist)
 		if rawAct != nil && dn > 0 {
 			rawAct.commitFastActionSlice(src[:dn], pos, true)
@@ -436,7 +398,7 @@ func (s *GrammarStream) longRaw(a *spanProgram, row *wideProgram, src []byte, b 
 
 		// Out-of-line fast contiguous non-ASCII (>=128) run handler (zero L1I bloat, zero register spills in longRaw).
 		if selected == nil && b >= 128 && row.fastNonASCIIRaw && member == nil && !l.escape && !st.pending && !st.infix && !l.expr.pending && !l.expr.number.active {
-			if k, nextB, ok := s.longRawNonASCII(row, src[n:capBytes], b, pos+n, r, hist, useWideHist, state, fs); ok {
+			if k, nextB, ok := s.longRawNonASCII(row, src[n:capBytes], b, pos+n, r, hist, state, fs); ok {
 				state, fs, at, first, prev, base = 0, 0, 0, 0, 0, 0
 				n += k
 				if n == capBytes {
@@ -488,9 +450,7 @@ func (s *GrammarStream) longRaw(a *spanProgram, row *wideProgram, src []byte, b 
 				peeled := false
 				for !peeled || at < 3 || (member != nil && member.forms && ((spec.limit != 0 && memberBaseOffset+n >= spec.limit) || memberBaseOffset+n == member.marks.next)) {
 					peeled = true
-					if useWideHist {
-						hist.wide[b]++
-					}
+					hist.wide[b]++
 					hit := w.out[base+int(op.code)]
 					match |= hit
 					if at < 3 {
@@ -594,7 +554,7 @@ func (s *GrammarStream) longRaw(a *spanProgram, row *wideProgram, src []byte, b 
 					ops := &row.ops
 					prevHi := uint64(kind - 1)
 					var numIdent uint64
-					if stepFS == 0 && stepMemFS == 0 && memContains == nil && useWideHist {
+					if stepFS == 0 && stepMemFS == 0 && memContains == nil {
 						for {
 							histWide[b]++
 							match |= wOut[base+int(op.code)]
@@ -629,7 +589,7 @@ func (s *GrammarStream) longRaw(a *spanProgram, row *wideProgram, src []byte, b 
 								break
 							}
 						}
-					} else if stepFS == 0 && stepMemFS == 0 && memContains != nil && useWideHist {
+					} else if stepFS == 0 && stepMemFS == 0 {
 						mcBegin := memContains.begin
 						mcStep := &memContains.byteStep
 						for {
@@ -670,9 +630,7 @@ func (s *GrammarStream) longRaw(a *spanProgram, row *wideProgram, src []byte, b 
 						}
 					} else {
 						for {
-							if useWideHist {
-								hist.wide[b]++
-							}
+							hist.wide[b]++
 							match |= wOut[base+int(op.code)]
 							base = prev + int(op.row)
 							prev = int(op.s2)
@@ -740,9 +698,7 @@ func (s *GrammarStream) longRaw(a *spanProgram, row *wideProgram, src []byte, b 
 					if decimal {
 						l.expr.number.append(10, int64(b-'0'))
 					}
-					if useWideHist {
-						hist.wide[b]++
-					}
+					hist.wide[b]++
 					hit := w.out[base+int(op.code)]
 					match |= hit
 					if at < 3 {
@@ -863,9 +819,7 @@ func (s *GrammarStream) longRaw(a *spanProgram, row *wideProgram, src []byte, b 
 		}
 
 		// Non-fastIdent single-byte step (punctuation, '_', digits starting numbers, quotes/comments, UTF-8).
-		if useWideHist {
-			hist.wide[b]++
-		}
+		hist.wide[b]++
 		if op.code != 0 {
 			hit := w.out[base+int(op.code)]
 			match |= hit
@@ -1087,9 +1041,7 @@ func (s *GrammarStream) longRaw(a *spanProgram, row *wideProgram, src []byte, b 
 	r.state = fs
 	r.run.prev, r.run.base = prev, base
 	r.at, r.initial, r.run.span.Hits, r.followed, r.run.span.Tags = at, first, match, follow, tags
-	if useWideHist {
-		hist.out.Width += n
-	}
+	hist.out.Width += n
 	l.ac[0] = state
 	if rawAct != nil && n > 0 {
 		rawAct.commitFastActionSlice(src[:n], pos, true)

@@ -87,7 +87,7 @@ func stepPostForkFold(r *flowFold, b byte) {
 		if roll.histogram {
 			roll.wide[b]++
 			roll.out.Width++
-		} else if roll.plan != nil && !roll.finalized {
+		} else if roll.plan != nil {
 			roll.put(b)
 		}
 	}
@@ -139,7 +139,7 @@ func stepPostForkFoldPairRoll(tr, td *flowFold, hr, hd *rollupState, b byte) {
 		if hr.histogram {
 			hr.wide[b]++
 			hr.out.Width++
-		} else if hr.plan != nil && !hr.finalized {
+		} else if hr.plan != nil {
 			hr.put(b)
 		}
 	}
@@ -147,7 +147,7 @@ func stepPostForkFoldPairRoll(tr, td *flowFold, hr, hd *rollupState, b byte) {
 		if hd.histogram {
 			hd.wide[b]++
 			hd.out.Width++
-		} else if hd.plan != nil && !hd.finalized {
+		} else if hd.plan != nil {
 			hd.put(b)
 		}
 	}
@@ -227,7 +227,7 @@ func stepPostForkFoldPctRoll(r *flowFold, roll *rollupState, b1, b2 byte) {
 			roll.wide[b1]++
 			roll.wide[b2]++
 			roll.out.Width += 3
-		} else if roll.plan != nil && !roll.finalized {
+		} else if roll.plan != nil {
 			roll.put('%')
 			roll.put(b1)
 			roll.put(b2)
@@ -455,7 +455,7 @@ func stepPostForkTermAgg(term *flowFold, agg *rollupState, b byte) {
 	if agg.histogram {
 		agg.wide[b]++
 		agg.out.Width++
-	} else if agg.plan != nil && !agg.finalized {
+	} else if agg.plan != nil {
 		agg.put(b)
 	}
 }
@@ -708,7 +708,7 @@ func (l *grammarLane) stepPostForkLane(s *GrammarStream, v *ViewFacts, b byte, s
 func (s *GrammarStream) postForkInitRollup(view GrammarView, row *machineRow, id uint16, src []byte, remBudget int, hr, hd *rollupState) (tr, td *flowFold, outHR, outHD *rollupState) {
 	if s.joined {
 		wantR, wantD := false, false
-		if !s.json.pending() && hr != nil && !hr.histogram && hr.plan != nil && !hr.finalized && hr.plan.wideEntropy {
+		if !s.json.pending() && hr != nil && !hr.histogram && hr.plan != nil && hr.plan.wideEntropy {
 			needR := hr.plan.limit + 1 - hr.out.Width
 			needD := needR
 			if needD > remBudget {
@@ -739,8 +739,8 @@ func (s *GrammarStream) postForkInitRollup(view GrammarView, row *machineRow, id
 		return tr, td, hr, hd
 	}
 	if !s.json.pending() {
-		checkR := hr != nil && !hr.histogram && hr.plan != nil && !hr.finalized && hr.plan.wideEntropy
-		checkD := hd != nil && !hd.histogram && hd.plan != nil && !hd.finalized && hd.plan.wideEntropy && remBudget > hd.plan.limit-hd.out.Width
+		checkR := hr != nil && !hr.histogram && hr.plan != nil && hr.plan.wideEntropy
+		checkD := hd != nil && !hd.histogram && hd.plan != nil && hd.plan.wideEntropy && remBudget > hd.plan.limit-hd.out.Width
 		if checkR || checkD {
 			maxScan := 0
 			if checkR {
@@ -910,7 +910,7 @@ func (s *GrammarStream) postForkSpan(a *spanProgram, row *machineRow, id uint16,
 	limit := s.plan.limits.DerivedBytes
 	remBudget := limit - s.stats.DerivedBytes
 
-	if s.joined || (!s.json.pending() && ((hr != nil && !hr.histogram && hr.plan != nil && !hr.finalized && hr.plan.wideEntropy) || (hd != nil && !hd.histogram && hd.plan != nil && !hd.finalized && hd.plan.wideEntropy))) {
+	if s.joined || (!s.json.pending() && ((hr != nil && !hr.histogram && hr.plan != nil && hr.plan.wideEntropy) || (hd != nil && !hd.histogram && hd.plan != nil && hd.plan.wideEntropy))) {
 		ntr, ntd, nhr, nhd := s.postForkInitRollup(view, row, id, src, remBudget, hr, hd)
 		if ntr != nil {
 			tr, td = ntr, ntd

@@ -84,7 +84,6 @@ type rollupEdge struct {
 type RollupPlan struct {
 	population  *Population
 	symbols     [256]rollupOp
-	splitGrp    [256]uint64
 	edges       [16][16]rollupEdge
 	windows     [64]uint64
 	counts      [65]uint8
@@ -94,7 +93,6 @@ type RollupPlan struct {
 	sketch      bool
 	partitioned bool
 	wideEntropy bool
-	group       [256]uint8
 }
 
 // CompileRollup snapshots the declaration. At width 64 even a lane
@@ -124,7 +122,7 @@ func CompileRollup(spec RollupSpec) (*RollupPlan, error) {
 			if g >= 6 {
 				return nil, errors.New("ragel: invalid rollup group")
 			}
-			p.group[b] = g
+			p.symbols[b].group = g
 		}
 		p.partitioned = true
 	}
@@ -161,12 +159,7 @@ func CompileRollup(spec RollupSpec) (*RollupPlan, error) {
 		if 'A' <= folded && folded <= 'Z' {
 			folded += 'a' - 'A'
 		}
-		sg := uint64(s.Split&1) | uint64(s.Split>>1)<<8
-		if p.partitioned {
-			sg |= uint64(1) << (16 + p.group[b]*8)
-		}
-		p.splitGrp[b] = sg
-		p.symbols[b] = rollupOp{lanes(s.Counts), s.Class, s.Tags, s.Split & 1, s.Split >> 1, folded, p.group[b], spec.AlternativeLag2[b]}
+		p.symbols[b] = rollupOp{lanes(s.Counts), s.Class, s.Tags, s.Split & 1, s.Split >> 1, folded, p.symbols[b].group, spec.AlternativeLag2[b]}
 	}
 	if !anyClass {
 		return nil, errors.New("ragel: empty rollup alphabet")
@@ -208,25 +201,23 @@ type rollupState struct {
 	positions [32]uint64
 }
 type compactRollup struct {
-	histogram   bool
-	finalized   bool
-	compactInit bool
-	plan        *RollupPlan
-	out         Rollup
-	halves      [2]uint64
-	groups      [6]uint64
-	repeated    [4]uint64
+	histogram     bool
+	frequencyOnly bool
+	compactInit   bool
+	plan          *RollupPlan
+	out           Rollup
+	halves        [2]uint64
+	groups        [6]uint64
+	repeated      [4]uint64
 
 	history, gram  uint32
 	previous, used uint8
 }
 
 func (r *rollupState) reset(p *RollupPlan) {
-	// Lazy reset: short known-final fields (completeKnownSlice) and wide
-	// fields (>64B) overwrite or ignore compact state without paying for
-	// 200+ bytes of dead zeroing per field.
+	// Never carry the width specialization across field boundaries.
 	r.histogram = false
-	r.finalized = false
+	r.frequencyOnly = false
 	r.compactInit = false
 	r.plan = p
 	r.out.Width = 0
@@ -279,10 +270,14 @@ func (r *rollupState) forkTo(dst *rollupState) {
 	}
 }
 
+// bindWidth specializes a fresh accumulator for a proven terminal span.
+// A compact field with no entropy windows needs multiplicities, not offsets.
+// Open spans, including chunk boundaries, keep the general representation.
+func (r *rollupState) bindWidth(n int) {
+	r.frequencyOnly = r.plan != nil && n <= r.plan.limit && r.plan.counts[n] == 0
+}
+
 func (r *rollupState) put(b byte) {
-	if r.finalized {
-		return
-	}
 	p, i := r.plan, r.out.Width
 	if i < math.MaxInt {
 		r.out.Width++
@@ -343,6 +338,15 @@ func (r *rollupState) compactByte(p *RollupPlan, i int, b byte) {
 	}
 	v := r.index[b]
 	tag := uint16(r.gen) << 8
+	if r.frequencyOnly {
+		if v>>8 != uint16(r.gen) {
+			r.index[b] = tag | 1
+		} else {
+			r.index[b] = v + 1
+			r.repeated[b>>6] |= 1 << (b & 63)
+		}
+		return
+	}
 	if v>>8 != uint16(r.gen) {
 		r.index[b] = tag | uint16(i+1)
 	} else if uint8(v)&rollupMultiple == 0 {
@@ -414,9 +418,6 @@ func endShortGram(dst *[12]int16, n int, gram uint32) {
 }
 
 func (r *rollupState) finish() Rollup {
-	if r.finalized {
-		return r.out
-	}
 	n, p := r.out.Width, r.plan
 	if p == nil || n == 0 {
 		return Rollup{Width: n}
@@ -443,7 +444,11 @@ func (r *rollupState) finish() Rollup {
 	for j, mask := range r.repeated {
 		for mask != 0 {
 			k := j*64 + bits.TrailingZeros64(mask)
-			sum += rollupWeight[bits.OnesCount64(r.positions[r.index[k]&31])]
+			count := int(uint8(r.index[k]))
+			if !r.frequencyOnly {
+				count = bits.OnesCount64(r.positions[count&31])
+			}
+			sum += rollupWeight[count]
 			mask &= mask - 1
 		}
 	}
@@ -465,587 +470,3 @@ type RollupReader struct{ state rollupState }
 func (r *RollupReader) Reset(p *RollupPlan) { r.state.reset(p) }
 func (r *RollupReader) Put(b byte)          { r.state.put(b) }
 func (r *RollupReader) Finish() Rollup      { return r.state.finish() }
-
-func (r *rollupState) completeKnownSlice(chunk []byte, asciiOnly bool) {
-	_, _, _ = r.completeKnownSliceMask(chunk, asciiOnly)
-}
-
-func (r *rollupState) completeKnownSliceMask(chunk []byte, asciiOnly bool) (retM0, retM1 uint64, haveMask bool) {
-	p := r.plan
-	n := len(chunk)
-	out := &r.out
-	doSketch := p.sketch
-	partitioned := p.partitioned
-	countWin := p.counts[n]
-
-	// Fast closed-form for 1-byte and 2-byte fields (zero loops, zero r.index touches, zero division).
-	if countWin == 0 && n <= 2 {
-		out.Sketch = [12]int16{}
-		b0 := chunk[0]
-		op0 := &p.symbols[b0]
-		e0 := p.edges[0][op0.class]
-		if n == 1 {
-			if doSketch {
-				endShortGram(&out.Sketch, 1, uint32(op0.folded))
-			}
-			out.Width = 1
-			out.Counts = op0.counts + e0.counts
-			out.Channels = e0.channels
-			out.Split[0] = RollupSplit{Head: 0, Total: op0.splitA}
-			out.Split[1] = RollupSplit{Head: 0, Total: op0.splitB}
-			out.Groups = [6]RollupSplit{}
-			if partitioned {
-				out.Groups[op0.group].Total = 1
-			}
-			out.Partitioned = partitioned
-			out.Adjacent, out.Lag3, out.Lag2Only, out.Tags = 0, 0, 0, op0.tags
-			out.Entropy, out.Spread = 0, 0
-			out.Complete, out.EntropyKnown = true, true
-			r.finalized = true
-			if b0 < 128 {
-				bit := uint64(1) << (b0 & 63)
-				hi := uint64(b0 >> 6)
-				return bit & (hi - 1), bit & -hi, true
-			}
-			return 0, 0, false
-		}
-		b1 := chunk[1]
-		op1 := &p.symbols[b1]
-		e1 := p.edges[op0.class][op1.class]
-		if doSketch {
-			endShortGram(&out.Sketch, 2, uint32(op0.folded)<<8|uint32(op1.folded))
-		}
-		out.Width = 2
-		out.Counts = op0.counts + e0.counts + op1.counts + e1.counts
-		out.Channels = e0.channels + e1.channels
-		out.Split[0] = RollupSplit{Head: op0.splitA, Total: op0.splitA + op1.splitA}
-		out.Split[1] = RollupSplit{Head: op0.splitB, Total: op0.splitB + op1.splitB}
-		out.Groups = [6]RollupSplit{}
-		if partitioned {
-			out.Groups[op0.group].Head = 1
-			out.Groups[op0.group].Total++
-			out.Groups[op1.group].Total++
-		}
-		out.Partitioned = partitioned
-		if b0 == b1 {
-			out.Adjacent = 1
-			out.Entropy = 0
-		} else {
-			out.Adjacent = 0
-			out.Entropy = 1
-		}
-		out.Lag3, out.Lag2Only = 0, 0
-		out.Tags = op0.tags | op1.tags
-		out.Spread = 0
-		out.Complete, out.EntropyKnown = true, true
-		r.finalized = true
-		if (b0 | b1) < 128 {
-			bit0, hi0 := uint64(1)<<(b0&63), uint64(b0>>6)
-			bit1, hi1 := uint64(1)<<(b1&63), uint64(b1>>6)
-			return (bit0 & (hi0 - 1)) | (bit1 & (hi1 - 1)), (bit0 & -hi0) | (bit1 & -hi1), true
-		}
-		return 0, 0, false
-	}
-
-	if countWin != 0 || !asciiOnly {
-		r.completeKnownSliceSlow(chunk, n, countWin)
-		return 0, 0, false
-	}
-
-	mid := n >> 1
-	var counts, channels uint64
-	var splitGrp, splitGrpHead uint64
-	var prevClass, tags, adj, lag3, lag2 uint8
-	var bPrev1, bPrev2, bPrev3 byte
-	var gram uint32
-	var sk [12]int16
-	var mask0, mask1, dup0, dup1 uint64
-	// Record the frequencies alongside the byte masks. The final
-	// reduction needs only the repeated symbols, never another pass
-	// over the input. A closed slice contains at most 64 octets.
-	var freq [128]uint8
-	if mid >= 3 {
-		b0, b1, b2 := chunk[0], chunk[1], chunk[2]
-		op0, op1, op2 := &p.symbols[b0], &p.symbols[b1], &p.symbols[b2]
-		e0 := p.edges[0][op0.class]
-		e1 := p.edges[op0.class][op1.class]
-		e2 := p.edges[op1.class][op2.class]
-		prevClass = op2.class
-		counts = op0.counts + e0.counts + op1.counts + e1.counts + op2.counts + e2.counts
-		channels = e0.channels + e1.channels + e2.channels
-		tags = op0.tags | op1.tags | op2.tags
-		splitGrp = p.splitGrp[b0] + p.splitGrp[b1] + p.splitGrp[b2]
-		if b0 == b1 {
-			adj++
-		}
-		if b1 == b2 {
-			adj++
-		}
-		if op2.alternate && b0 == b2 {
-			lag2++
-		}
-		bPrev3, bPrev2, bPrev1 = b0, b1, b2
-		if doSketch {
-			gram = uint32(op0.folded)<<16 | uint32(op1.folded)<<8 | uint32(op2.folded)
-			h3 := sketchHash3(uint64(gram))
-			sk[h3%12] += 4 - int16(h3>>5&1)*8
-		}
-		for _, b := range [3]byte{b0, b1, b2} {
-			freq[b&127]++
-			bit := uint64(1) << (b & 63)
-			hi := uint64(b >> 6)
-			m0 := bit & (hi - 1)
-			m1 := bit & -hi
-			dup0 |= mask0 & m0
-			dup1 |= mask1 & m1
-			mask0 |= m0
-			mask1 |= m1
-		}
-		for i := 3; i < mid; i++ {
-			b := chunk[i]
-			op := &p.symbols[b]
-			edge := p.edges[prevClass][op.class]
-			prevClass = op.class
-			counts += op.counts + edge.counts
-			channels += edge.channels
-			tags |= op.tags
-			splitGrp += p.splitGrp[b]
-			if bPrev1 == b {
-				adj++
-			}
-			if bPrev3 == b {
-				lag3++
-			} else if op.alternate && bPrev2 == b {
-				lag2++
-			}
-			bPrev3, bPrev2, bPrev1 = bPrev2, bPrev1, b
-			if doSketch {
-				g := gram<<8 | uint32(op.folded)
-				gram = g & 0xffffff
-				h4 := sketchHash4(uint64(g))
-				sk[h4%12] += 3 - int16(h4>>6&1)*6
-				h3 := sketchHash3(uint64(gram))
-				sk[h3%12] += 4 - int16(h3>>5&1)*8
-			}
-			freq[b&127]++
-			bit := uint64(1) << (b & 63)
-			hi := uint64(b >> 6)
-			m0 := bit & (hi - 1)
-			m1 := bit & -hi
-			dup0 |= mask0 & m0
-			dup1 |= mask1 & m1
-			mask0 |= m0
-			mask1 |= m1
-		}
-		splitGrpHead = splitGrp
-		for i := mid; i < n; i++ {
-			b := chunk[i]
-			op := &p.symbols[b]
-			edge := p.edges[prevClass][op.class]
-			prevClass = op.class
-			counts += op.counts + edge.counts
-			channels += edge.channels
-			tags |= op.tags
-			splitGrp += p.splitGrp[b]
-			if bPrev1 == b {
-				adj++
-			}
-			if bPrev3 == b {
-				lag3++
-			} else if op.alternate && bPrev2 == b {
-				lag2++
-			}
-			bPrev3, bPrev2, bPrev1 = bPrev2, bPrev1, b
-			if doSketch {
-				g := gram<<8 | uint32(op.folded)
-				gram = g & 0xffffff
-				h4 := sketchHash4(uint64(g))
-				sk[h4%12] += 3 - int16(h4>>6&1)*6
-				h3 := sketchHash3(uint64(gram))
-				sk[h3%12] += 4 - int16(h3>>5&1)*8
-			}
-			freq[b&127]++
-			bit := uint64(1) << (b & 63)
-			hi := uint64(b >> 6)
-			m0 := bit & (hi - 1)
-			m1 := bit & -hi
-			dup0 |= mask0 & m0
-			dup1 |= mask1 & m1
-			mask0 |= m0
-			mask1 |= m1
-		}
-	} else {
-		// n in {3, 4, 5}
-		for i := 0; i < mid; i++ {
-			b := chunk[i]
-			op := &p.symbols[b]
-			edge := p.edges[prevClass][op.class]
-			prevClass = op.class
-			counts += op.counts + edge.counts
-			channels += edge.channels
-			tags |= op.tags
-			splitGrp += p.splitGrp[b]
-			if i > 0 && bPrev1 == b {
-				adj++
-			}
-			bPrev3, bPrev2, bPrev1 = bPrev2, bPrev1, b
-			if doSketch {
-				gram = (gram<<8 | uint32(op.folded)) & 0xffffff
-			}
-			freq[b&127]++
-			bit := uint64(1) << (b & 63)
-			hi := uint64(b >> 6)
-			m0 := bit & (hi - 1)
-			m1 := bit & -hi
-			dup0 |= mask0 & m0
-			dup1 |= mask1 & m1
-			mask0 |= m0
-			mask1 |= m1
-		}
-		splitGrpHead = splitGrp
-		for i := mid; i < n; i++ {
-			b := chunk[i]
-			op := &p.symbols[b]
-			edge := p.edges[prevClass][op.class]
-			prevClass = op.class
-			counts += op.counts + edge.counts
-			channels += edge.channels
-			tags |= op.tags
-			splitGrp += p.splitGrp[b]
-			if bPrev1 == b {
-				adj++
-			}
-			if i >= 3 && bPrev3 == b {
-				lag3++
-			} else if i >= 2 && op.alternate && bPrev2 == b {
-				lag2++
-			}
-			bPrev3, bPrev2, bPrev1 = bPrev2, bPrev1, b
-			if doSketch {
-				g := gram<<8 | uint32(op.folded)
-				gram = g & 0xffffff
-				if i >= 3 {
-					h := sketchHash4(uint64(g))
-					sk[h%12] += 3 - int16(h>>6&1)*6
-				}
-				if i >= 2 {
-					h := sketchHash3(uint64(gram))
-					sk[h%12] += 4 - int16(h>>5&1)*8
-				}
-			}
-			freq[b&127]++
-			bit := uint64(1) << (b & 63)
-			hi := uint64(b >> 6)
-			m0 := bit & (hi - 1)
-			m1 := bit & -hi
-			dup0 |= mask0 & m0
-			dup1 |= mask1 & m1
-			mask0 |= m0
-			mask1 |= m1
-		}
-	}
-	if (dup0 | dup1) == 0 {
-		out.Entropy = fieldLog2[n]
-	} else if bits.OnesCount64(dup0)+bits.OnesCount64(dup1) == 1 {
-		distinct := bits.OnesCount64(mask0) + bits.OnesCount64(mask1)
-		out.Entropy = max(0., fieldLog2[n]-rollupWeight[n-distinct+1]/float64(n))
-	} else {
-		out.Entropy = rollupDupEntropy(&freq, n, dup0, dup1)
-	}
-	out.Spread = 0
-	out.Sketch = sk
-	out.Width = n
-	out.Counts = counts
-	out.Channels = channels
-	out.Split[0] = RollupSplit{Head: uint8(splitGrpHead), Total: uint8(splitGrp)}
-	out.Split[1] = RollupSplit{Head: uint8(splitGrpHead >> 8), Total: uint8(splitGrp >> 8)}
-	if partitioned {
-		for g := 0; g < 6; g++ {
-			shift := uint(16 + g*8)
-			out.Groups[g] = RollupSplit{Head: uint8(splitGrpHead >> shift), Total: uint8(splitGrp >> shift)}
-		}
-	} else {
-		out.Groups = [6]RollupSplit{}
-	}
-	out.Partitioned = partitioned
-	out.Adjacent = adj
-	out.Lag3 = lag3
-	out.Lag2Only = lag2
-	out.Tags = tags
-	out.Complete = true
-	out.EntropyKnown = true
-	r.finalized = true
-	return mask0, mask1, true
-}
-
-//go:noinline
-func rollupDupEntropy(cnt *[128]uint8, n int, dup0, dup1 uint64) float64 {
-	var sum float64
-	for m := dup0; m != 0; m &= m - 1 {
-		sum += rollupWeight[cnt[bits.TrailingZeros64(m)]]
-	}
-	for m := dup1; m != 0; m &= m - 1 {
-		sum += rollupWeight[cnt[64+bits.TrailingZeros64(m)]]
-	}
-	return max(0., fieldLog2[n]-sum/float64(n))
-}
-
-//go:noinline
-func (r *rollupState) completeKnownSliceSlow(chunk []byte, n int, countWin uint8) {
-	p := r.plan
-	out := &r.out
-	doSketch := p.sketch
-	partitioned := p.partitioned
-	mid := n >> 1
-	var counts, channels uint64
-	var splitGrp, splitGrpHead uint64
-	var prevClass, tags, adj, lag3, lag2 uint8
-	var bPrev1, bPrev2, bPrev3 byte
-	var gram uint32
-	var sk [12]int16
-	if countWin == 0 {
-		r.repeated = [4]uint64{}
-		r.used = 0
-		r.gen++
-		if r.gen == 0 {
-			clear(r.index[:])
-			r.gen = 1
-		}
-		tag := uint16(r.gen) << 8
-		var freq [32]uint8
-		for i := 0; i < mid; i++ {
-			b := chunk[i]
-			op := &p.symbols[b]
-			edge := p.edges[prevClass][op.class]
-			prevClass = op.class
-			counts += op.counts + edge.counts
-			channels += edge.channels
-			tags |= op.tags
-			splitGrp += p.splitGrp[b]
-			if i > 0 && bPrev1 == b {
-				adj++
-			}
-			if i >= 3 && bPrev3 == b {
-				lag3++
-			} else if i >= 2 && op.alternate && bPrev2 == b {
-				lag2++
-			}
-			bPrev3, bPrev2, bPrev1 = bPrev2, bPrev1, b
-			if doSketch {
-				g := gram<<8 | uint32(op.folded)
-				gram = g & 0xffffff
-				if i >= 3 {
-					h := sketchHash4(uint64(g))
-					sk[h%12] += 3 - int16(h>>6&1)*6
-				}
-				if i >= 2 {
-					h := sketchHash3(uint64(gram))
-					sk[h%12] += 4 - int16(h>>5&1)*8
-				}
-			}
-			v := r.index[b]
-			if v>>8 != uint16(r.gen) {
-				r.index[b] = tag | 1
-			} else if uint8(v)&rollupMultiple == 0 {
-				k := r.used & 31
-				r.used++
-				freq[k] = 2
-				r.index[b] = tag | uint16(rollupMultiple|k)
-				r.repeated[b>>6] |= 1 << (b & 63)
-			} else {
-				freq[v&31]++
-			}
-		}
-		splitGrpHead = splitGrp
-		for i := mid; i < n; i++ {
-			b := chunk[i]
-			op := &p.symbols[b]
-			edge := p.edges[prevClass][op.class]
-			prevClass = op.class
-			counts += op.counts + edge.counts
-			channels += edge.channels
-			tags |= op.tags
-			splitGrp += p.splitGrp[b]
-			if bPrev1 == b {
-				adj++
-			}
-			if i >= 3 && bPrev3 == b {
-				lag3++
-			} else if i >= 2 && op.alternate && bPrev2 == b {
-				lag2++
-			}
-			bPrev3, bPrev2, bPrev1 = bPrev2, bPrev1, b
-			if doSketch {
-				g := gram<<8 | uint32(op.folded)
-				gram = g & 0xffffff
-				if i >= 3 {
-					h := sketchHash4(uint64(g))
-					sk[h%12] += 3 - int16(h>>6&1)*6
-				}
-				if i >= 2 {
-					h := sketchHash3(uint64(gram))
-					sk[h%12] += 4 - int16(h>>5&1)*8
-				}
-			}
-			v := r.index[b]
-			if v>>8 != uint16(r.gen) {
-				r.index[b] = tag | 1
-			} else if uint8(v)&rollupMultiple == 0 {
-				k := r.used & 31
-				r.used++
-				freq[k] = 2
-				r.index[b] = tag | uint16(rollupMultiple|k)
-				r.repeated[b>>6] |= 1 << (b & 63)
-			} else {
-				freq[v&31]++
-			}
-		}
-		if r.used == 0 {
-			out.Entropy = fieldLog2[n]
-		} else {
-			var sum float64
-			for j, mask := range r.repeated {
-				for mask != 0 {
-					sym := j*64 + bits.TrailingZeros64(mask)
-					sum += rollupWeight[freq[r.index[sym]&31]]
-					mask &= mask - 1
-				}
-			}
-			out.Entropy = max(0., fieldLog2[n]-sum/float64(n))
-		}
-		out.Spread = 0
-	} else {
-		r.repeated = [4]uint64{}
-		r.used = 0
-		r.gen++
-		if r.gen == 0 {
-			clear(r.index[:])
-			r.gen = 1
-		}
-		tag := uint16(r.gen) << 8
-		for i := 0; i < mid; i++ {
-			b := chunk[i]
-			op := &p.symbols[b]
-			edge := p.edges[prevClass][op.class]
-			prevClass = op.class
-			counts += op.counts + edge.counts
-			channels += edge.channels
-			tags |= op.tags
-			splitGrp += p.splitGrp[b]
-			if i > 0 && bPrev1 == b {
-				adj++
-			}
-			if i >= 3 && bPrev3 == b {
-				lag3++
-			} else if i >= 2 && op.alternate && bPrev2 == b {
-				lag2++
-			}
-			bPrev3, bPrev2, bPrev1 = bPrev2, bPrev1, b
-			if doSketch {
-				g := gram<<8 | uint32(op.folded)
-				gram = g & 0xffffff
-				if i >= 3 {
-					h := sketchHash4(uint64(g))
-					sk[h%12] += 3 - int16(h>>6&1)*6
-				}
-				if i >= 2 {
-					h := sketchHash3(uint64(gram))
-					sk[h%12] += 4 - int16(h>>5&1)*8
-				}
-			}
-			v := r.index[b]
-			if v>>8 != uint16(r.gen) {
-				r.index[b] = tag | uint16(i+1)
-			} else if uint8(v)&rollupMultiple == 0 {
-				k := r.used & 31
-				r.used++
-				r.positions[k] = uint64(1)<<((uint8(v)-1)&63) | uint64(1)<<(i&63)
-				r.index[b] = tag | uint16(rollupMultiple|k)
-				r.repeated[b>>6] |= 1 << (b & 63)
-			} else {
-				r.positions[v&31] |= uint64(1) << (i & 63)
-			}
-		}
-		splitGrpHead = splitGrp
-		for i := mid; i < n; i++ {
-			b := chunk[i]
-			op := &p.symbols[b]
-			edge := p.edges[prevClass][op.class]
-			prevClass = op.class
-			counts += op.counts + edge.counts
-			channels += edge.channels
-			tags |= op.tags
-			splitGrp += p.splitGrp[b]
-			if bPrev1 == b {
-				adj++
-			}
-			if i >= 3 && bPrev3 == b {
-				lag3++
-			} else if i >= 2 && op.alternate && bPrev2 == b {
-				lag2++
-			}
-			bPrev3, bPrev2, bPrev1 = bPrev2, bPrev1, b
-			if doSketch {
-				g := gram<<8 | uint32(op.folded)
-				gram = g & 0xffffff
-				if i >= 3 {
-					h := sketchHash4(uint64(g))
-					sk[h%12] += 3 - int16(h>>6&1)*6
-				}
-				if i >= 2 {
-					h := sketchHash3(uint64(gram))
-					sk[h%12] += 4 - int16(h>>5&1)*8
-				}
-			}
-			v := r.index[b]
-			if v>>8 != uint16(r.gen) {
-				r.index[b] = tag | uint16(i+1)
-			} else if uint8(v)&rollupMultiple == 0 {
-				k := r.used & 31
-				r.used++
-				r.positions[k] = uint64(1)<<((uint8(v)-1)&63) | uint64(1)<<(i&63)
-				r.index[b] = tag | uint16(rollupMultiple|k)
-				r.repeated[b>>6] |= 1 << (b & 63)
-			} else {
-				r.positions[v&31] |= uint64(1) << (i & 63)
-			}
-		}
-		if r.used == 0 {
-			out.Entropy = fieldLog2[n]
-			out.Spread = 0
-		} else {
-			var sum float64
-			for j, mask := range r.repeated {
-				for mask != 0 {
-					sym := j*64 + bits.TrailingZeros64(mask)
-					sum += rollupWeight[bits.OnesCount64(r.positions[r.index[sym]&31])]
-					mask &= mask - 1
-				}
-			}
-			out.Entropy = max(0., fieldLog2[n]-sum/float64(n))
-			out.Spread = r.spread(p, countWin)
-		}
-	}
-	out.Sketch = sk
-	out.Width = n
-	out.Counts = counts
-	out.Channels = channels
-	out.Split[0] = RollupSplit{Head: uint8(splitGrpHead), Total: uint8(splitGrp)}
-	out.Split[1] = RollupSplit{Head: uint8(splitGrpHead >> 8), Total: uint8(splitGrp >> 8)}
-	if partitioned {
-		for g := 0; g < 6; g++ {
-			shift := uint(16 + g*8)
-			out.Groups[g] = RollupSplit{Head: uint8(splitGrpHead >> shift), Total: uint8(splitGrp >> shift)}
-		}
-	} else {
-		out.Groups = [6]RollupSplit{}
-	}
-	out.Partitioned = partitioned
-	out.Adjacent = adj
-	out.Lag3 = lag3
-	out.Lag2Only = lag2
-	out.Tags = tags
-	out.Complete = true
-	out.EntropyKnown = true
-	r.finalized = true
-}

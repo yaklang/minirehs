@@ -222,7 +222,6 @@ func (c *MachineCursor) tryProbeEntry(edge *machineEdge, rem []byte, first byte,
 	}
 	remSub := rem[:probeCap]
 	summary := a0
-	orBytes := first
 	var exitAttr uint8
 	var exitByte byte
 	k := 1
@@ -234,7 +233,6 @@ func (c *MachineCursor) tryProbeEntry(edge *machineEdge, rem []byte, first byte,
 			exitAttr = a
 			break
 		}
-		orBytes |= ch
 		summary |= a
 		k++
 	}
@@ -306,7 +304,7 @@ func (c *MachineCursor) tryProbeEntry(edge *machineEdge, rem []byte, first byte,
 		c.flow.open(s, edge.take, c.pos)
 		c.flow.field.id.Scope = c.nesting.scope()
 	}
-	c.consumeProbedNewField(pr, rem[:k:k], summary, orBytes < 128, knownFinal, forceWide, exitByte)
+	c.consumeProbedNewField(pr, rem[:k:k], summary, knownFinal, forceWide, exitByte)
 	c.pos += k
 	if knownFinal && (!bounded || k+1 < c.remaining) {
 		exitEdge := &c.plan.edges[c.plan.rows[c.state].table[exitByte]]
@@ -536,6 +534,9 @@ func (c *MachineCursor) tryOneShotPlainIdent(edge, exitEdge *machineEdge, pr *ed
 	var wBase, wPrev int
 	var wTags, wHits, wInitial, wAt byte
 	trimmedFinal := k
+	if roll != nil {
+		roll.bindWidth(k)
+	}
 
 	if summary&probeNotFastIdent == 0 {
 		prevHi := uint64(b0 >> 6)
@@ -913,7 +914,7 @@ func (c *MachineCursor) tryOneShotPlainIdent(edge, exitEdge *machineEdge, pr *ed
 	return n
 }
 
-func (c *MachineCursor) consumeProbedNewField(pr *edgeProbe, chunk []byte, summary uint8, asciiOnly, knownFinal, forceWide bool, exitByte byte) {
+func (c *MachineCursor) consumeProbedNewField(pr *edgeProbe, chunk []byte, summary uint8, knownFinal, forceWide bool, exitByte byte) {
 	k := len(chunk)
 	pos := c.pos
 	s := &c.stream
@@ -976,7 +977,7 @@ func (c *MachineCursor) consumeProbedNewField(pr *edgeProbe, chunk []byte, summa
 			roll.histogram = true
 			clear(roll.wide[:])
 		} else if knownFinal && summary&probeHasRollupZero == 0 {
-			roll.completeKnownSlice(chunk, asciiOnly)
+			roll.bindWidth(k)
 		}
 	}
 
@@ -987,7 +988,7 @@ func (c *MachineCursor) consumeProbedNewField(pr *edgeProbe, chunk []byte, summa
 	}
 
 	// Path P2: Mixed non-forking in-edge slice (no row.table re-checks, no fork checks).
-	wideReady := roll != nil && (roll.histogram || roll.finalized) && pr.span != nil && (fActive == nil || fActive.linkedTail != nil && fActive.source.plainTail && !c.gap)
+	wideReady := roll != nil && roll.histogram && pr.span != nil && (fActive == nil || fActive.linkedTail != nil && fActive.source.plainTail && !c.gap)
 	var wp *wideProgram
 	if wideReady {
 		wp = pr.span.wide
@@ -1081,7 +1082,7 @@ func (c *MachineCursor) consumePlainIdentPrefix(pr *edgeProbe, chunk []byte, pos
 	var acState uint16
 	lastOutput := -1
 	wideRoll := roll != nil && roll.histogram
-	stepRoll := roll != nil && roll.plan != nil && !roll.histogram && !roll.finalized
+	stepRoll := roll != nil && roll.plan != nil && !roll.histogram
 	needShapeLoop := summary&probeNotAlpha != 0 && summary&probeNotDigit != 0
 	var kind byte
 	var atoms int
@@ -1544,7 +1545,7 @@ func (c *MachineCursor) consumeDelimitedMiss(edge *machineEdge, row *machineRow,
 		} else if x := s.listeners; x != nil {
 			roll = x.raw.roll
 		}
-		if roll != nil && roll.plan != nil && !roll.finalized && roll.plan.wideEntropy && roll.plan.limit == int(edge.delimWidth) && roll.out.Width == 1 &&
+		if roll != nil && roll.plan != nil && roll.plan.wideEntropy && roll.plan.limit == int(edge.delimWidth) && roll.out.Width == 1 &&
 			(!s.joined || int(edge.delimWidth) <= s.plan.limits.DerivedBytes-s.stats.DerivedBytes) {
 			okWide := true
 			if s.joined {
