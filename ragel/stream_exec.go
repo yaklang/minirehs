@@ -3849,7 +3849,7 @@ func (p *Program) advanceRaw(data []byte, startI, n int, initCtx ContextFlag, op
 			}
 			if z := sc.scopes; z != nil {
 				if z.raw.activation != nil {
-					z.raw.activation.step(b, i)
+					z.raw.activation.step(b, i, sc)
 				}
 				if z.raw.fold.live {
 					z.raw.step(b, UnitLiteral)

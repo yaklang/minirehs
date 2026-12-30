@@ -50,3 +50,13 @@ func ReadActivation(plan *ragel.ActivationPlan, facts ragel.RegionFacts, track r
 	}
 	return mask, ok
 }
+
+// ReadSymbolActivation returns the submitted logical view and the physical
+// identifier facts that remain valid for the original field.
+func ReadSymbolActivation(plan *ragel.ActivationPlan, facts ragel.RegionFacts, d *ragel.SymbolPlan, words *IdentifierField, work *ragel.LexemeWork, hits *[]ragel.ActivationHit) (uint32, bool) {
+	mask, projection, ok := plan.SymbolActivation(facts, d, words != nil, work, hits)
+	if words != nil {
+		*words = IdentifierField{field: projection}
+	}
+	return mask, ok
+}

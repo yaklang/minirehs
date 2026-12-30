@@ -25,8 +25,9 @@ type activationToken struct {
 }
 type activationLexer struct {
 	activationState
-	token activationToken
-	spans *activationSpans
+	token  activationToken
+	spans  *activationSpans
+	shared *activationSpans
 	// An aligned track supplies the case of each literal through source marks.
 	aligned  bool
 	original byte
@@ -53,6 +54,7 @@ func (x *activationLexer) reset(p *ActivationPlan, decoded bool, tr *activationT
 	x.begin(p, decoded, tr)
 	x.token.end = 0
 	x.aligned = false
+	x.shared = nil
 	x.spans = spans
 	if spans != nil {
 		spans.reset()
@@ -227,7 +229,11 @@ func (x *activationLexer) commit(next Symbol) {
 		switch t.run {
 		case activationWordRun:
 			if t.physical {
-				s.put(lexemeSpan{start: t.first.Start, end: t.end, kind: spanWord, raw: t.raw, fold: t.fold, shape: t.shape, state: t.physicalState})
+				word := lexemeSpan{start: t.first.Start, end: t.end, kind: spanWord, raw: t.raw, fold: t.fold, shape: t.shape, state: t.physicalState}
+				s.put(word)
+				if x.shared != nil {
+					x.shared.put(word)
+				}
 			} else if !t.mixed {
 				s.logical++
 			}

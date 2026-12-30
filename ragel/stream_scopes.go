@@ -37,6 +37,7 @@ func scopeTerm(a []acItem, k int, text string) []acItem {
 type scopeProgram struct {
 	activation      *ActivationPlan
 	activationRoles uint64
+	transports      *activationTransports
 	keys            *JSONKeyPlan
 	keyRoles        uint64
 	fold            *SymbolFold
@@ -75,6 +76,9 @@ func newScopeViews(p *scopeProgram, ac *acDFA) *scopeViews {
 	set := new(scopeViews)
 	if p.activation != nil {
 		set.labels = new([2]activationColumn)
+		if t := p.transports; t != nil {
+			set.labels[0].branches = &activationBranches{views: make([]activationBranch, t.width)}
+		}
 	}
 	for _, x := range []*scopeLane{&set.raw, &set.norm, &set.escaped, &set.percent} {
 		x.scopes = ac.scopes
@@ -103,6 +107,9 @@ func (v *scopeViews) reset(role FieldRole, n int) {
 		if v.raw.plan.activationRoles&(uint64(1)<<role) != 0 {
 			v.raw.activation, v.norm.activation = &v.labels[0], &v.labels[1]
 			v.raw.activation.start(v.raw.plan.activation)
+			if g := v.raw.activation.branches; g != nil {
+				g.start(&v.raw.activation.scan, v.raw.plan.transports.roles[role])
+			}
 			v.raw.activation.marks = v.raw.activation.marks[:0]
 			v.norm.activation.start(v.raw.plan.activation)
 		} else {
@@ -181,6 +188,9 @@ func (x *scopeLane) finish(n int) {
 	x.width = n
 	if x.activation != nil {
 		x.activation.scan.seal(n)
+		if g := x.activation.branches; g != nil {
+			g.finish(n)
+		}
 	}
 	if x.keys != nil {
 		x.keys.finish(x.plan.keys, n)

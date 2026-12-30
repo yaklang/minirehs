@@ -2,8 +2,7 @@ package ragel
 
 import "errors"
 
-// ObserveActivation subscribes
-// eligible field roles to its outputs on the existing physical and
+// ObserveActivation subscribes eligible roles on the physical and
 // normalized cursors. No consumer can request a retroactive evaluation.
 func (b *Builder) ObserveActivation(p *ActivationPlan, roles uint64) error {
 	if p == nil || p.source == nil || roles == 0 {
@@ -23,9 +22,10 @@ func (b *Builder) ObserveActivation(p *ActivationPlan, roles uint64) error {
 }
 
 type activationColumn struct {
-	scan  activationLexer
-	marks []activationCase
-	spans activationSpans
+	branches *activationBranches
+	scan     activationLexer
+	marks    []activationCase
+	spans    activationSpans
 }
 
 func (c *activationColumn) start(p *ActivationPlan) {
@@ -45,7 +45,10 @@ func (c *activationColumn) reserve(n int) {
 	c.marks = c.marks[:size]
 	clear(c.marks)
 }
-func (c *activationColumn) step(b byte, i int) {
+func (c *activationColumn) step(b byte, i int, sc *Scratch) {
+	if c.branches != nil {
+		c.branches.step(&c.scan, b, i, sc)
+	}
 	if j := i >> 6; j < len(c.marks) {
 		if b-'A' <= 25 {
 			c.marks[j].upper |= 1 << uint(i&63)

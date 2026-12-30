@@ -144,10 +144,12 @@ type viewTermLane struct {
 	utf8            uint8
 }
 type jsonMaskState struct {
+	unit symbolUnitValue
 	viewTermLane
 	esc jsonUnitStream
 }
 type percentMaskState struct {
+	unit symbolUnitValue
 	// Both spellings use the very same decoder. Only the reference
 	// recognizer forks, and only on an actual unescaped plus.
 	literalTarget, literal *referenceLane
@@ -225,6 +227,7 @@ func (s *viewTermLane) publish(a *acDFA, b byte, plus bool, width int, src UnitS
 }
 
 func (s *percentMaskState) advance(a *acDFA, p *PercentPlan, b byte) {
+	s.unit.width = 0
 	if s.invalid {
 		return
 	}
@@ -263,6 +266,7 @@ func (s *percentMaskState) advance(a *acDFA, p *PercentPlan, b byte) {
 	}
 	s.next = 0
 	s.shorter = true
+	s.unit = symbolUnitValue{value: uint16(s.hi | x), width: 3}
 	v := byte(p.escaped[s.hi|x])
 	if s.literal != nil {
 		s.literal.push(v)
@@ -319,6 +323,7 @@ func (p *viewTermPlan) materialized(sc *Scratch, v ViewSpec, n int) (lane *viewT
 }
 
 func (s *jsonMaskState) advance(a *acDFA, b byte) {
+	s.unit.width = 0
 	q := &s.esc
 	if q.bad {
 		return
@@ -330,6 +335,11 @@ func (s *jsonMaskState) advance(a *acDFA, b byte) {
 	var buf [8]byte
 	state, high := q.state, q.high
 	n := q.push(b, &buf)
+	// Publish the UTF-16 code unit before any replacement policy. An
+	// unpaired surrogate may still be significant on a parallel track.
+	if state == 5 && !q.bad {
+		s.unit = symbolUnitValue{value: q.unit, width: 6}
+	}
 	if n == 0 {
 		return
 	}
@@ -341,6 +351,7 @@ func (s *jsonMaskState) advance(a *acDFA, b byte) {
 		switch b {
 		case '"', '\\', '/', 'n', 'r', 't', 'f', 'b':
 			source = UnitEscape
+			s.unit = symbolUnitValue{value: uint16(buf[n-1]), width: 2}
 		default:
 			source = UnitInvalid
 		}
