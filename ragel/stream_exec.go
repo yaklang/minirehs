@@ -2953,6 +2953,7 @@ type scanLoopVars struct {
 	collectMorph   bool
 	needQB         bool
 	useC99         bool
+	initialColumn  bool
 	enableMorpheme bool
 	batchStarted   bool
 	syntaxYield    bool

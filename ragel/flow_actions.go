@@ -296,6 +296,9 @@ func (a *flowActionReader) initEager(plan *FlowActionPlan, parent *flowActionRea
 			closedLoop := plan.loop
 			closedLoop.native = plan.prog.hasC99Fast()
 			plan.prog.prepareLane(a.raw[:closedLen], a.init, &plan.options, a.lane, &a.state, false, regionAuto, &closedLoop)
+			// The closed root owns a newly prepared lane. Intervals and
+			// resumed columns may carry live automata even at offset zero.
+			a.state.initialColumn = true
 			if plan.windows != nil && closedLen >= 48 {
 				a.state.nextWinEnd = 23
 				a.lane.Stats.MinWinEntropy, a.lane.Stats.MaxWinEntropy = 8, 0
