@@ -165,8 +165,17 @@ type FlowSink interface{ CommitField(FlowOutput) }
 // first component closes its own group. The interval is absolute, nested
 // offsets are relative to the group.
 func (o FlowOutput) Item() (ListEvent, bool) {
-	if o.field == nil || o.field.item == nil {
-		return ListEvent{}, false
+	var v ListEvent
+	ok := o.CopyItem(&v)
+	return v, ok
+}
+
+// CopyItem copies the current list event directly into subscriber storage.
+// For unrelated fields it returns false and leaves dst untouched.
+func (o FlowOutput) CopyItem(dst *ListEvent) bool {
+	if dst == nil || o.field == nil || o.field.item == nil {
+		return false
 	}
-	return *o.field.item, true
+	*dst = *o.field.item
+	return true
 }
