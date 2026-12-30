@@ -9,6 +9,7 @@ const scopeTermSlots = recordSuffix + 1
 type scopeSymbols struct {
 	width [scopeTermSlots]uint8
 	terms []uint16
+	lines []uint16
 }
 
 func (s *scopeSymbols) add(k int, n uint8) {
@@ -22,6 +23,7 @@ func (s *scopeSymbols) add(k int, n uint8) {
 }
 func (s *scopeSymbols) inherit(src *scopeSymbols) {
 	s.terms = append(s.terms, src.terms...)
+	s.lines = append(s.lines, src.lines...)
 	for k, n := range src.width {
 		if n != 0 {
 			s.add(k, n)
@@ -35,21 +37,23 @@ func scopeTerm(a []acItem, k int, text string) []acItem {
 // A fork inherits only bounded reducer state and already committed
 // symbols. No prefix of the source or derived spelling is fed twice.
 type scopeProgram struct {
-	activation      *ActivationPlan
-	activationRoles uint64
-	gates           [MaxFieldRoles]*activationGate
-	transports      *activationTransports
-	keys            *JSONKeyPlan
-	keyRoles        uint64
-	fold            *SymbolFold
-	text            scopedTextPlan
-	declarations    declarationProgram
-	wake            [256]bool
-	elements        *ElementPlan
-	binary          *BinaryLayout
-	record          *RecordSubscription
-	pairs           *PairShapePlan
-	pairRoles       uint64
+	activation           *ActivationPlan
+	activationRoles      uint64
+	gates                [MaxFieldRoles]*activationGate
+	transports           *activationTransports
+	keys                 *JSONKeyPlan
+	keyRoles             uint64
+	fold                 *SymbolFold
+	text                 scopedTextPlan
+	declarations         declarationProgram
+	wake                 [256]bool
+	elements             *ElementPlan
+	binary               *BinaryLayout
+	record               *RecordSubscription
+	lines                *LineShapePlan
+	lineRows, lineGroups uint64
+	pairs                *PairShapePlan
+	pairRoles            uint64
 }
 type scopeViews struct {
 	labels                      *[2]activationColumn
@@ -70,6 +74,7 @@ type scopeLane struct {
 	elements   elementStream
 	binary     *binaryStream
 	record     *recordColumn
+	lines      *lineShapeStream
 	pair       *pairColumn
 	due        int
 }
@@ -80,6 +85,9 @@ func (p *scopeProgram) augment(a []acItem) []acItem {
 	}
 	if p.record != nil {
 		a = p.record.augment(a)
+	}
+	if p.lines != nil {
+		a = p.lines.augment(a)
 	}
 	a = p.text.augment(a)
 	a = p.declarations.augment(a)
@@ -112,6 +120,9 @@ func newScopeViews(p *scopeProgram, ac *acDFA) *scopeViews {
 		}
 		if f := p.fold; f != nil && (x == &set.raw || x == &set.escaped && f.spec.EscapedRoles != 0 || x == &set.percent && f.spec.PercentRoles != 0) {
 			x.fold.reducer = f.spec.New()
+		}
+		if p.lines != nil {
+			x.lines = new(lineShapeStream)
 		}
 		if p.text.count != 0 {
 			x.text = new(scopedTextStream)
@@ -163,6 +174,10 @@ func (v *scopeViews) reset(role FieldRole, n int) {
 		v.raw.keys.reset(on)
 		v.norm.keys.reset(on)
 	}
+	if v.raw.lines != nil {
+		v.raw.lines.reset(v.raw.plan, role, n)
+		v.norm.lines.reset(v.raw.plan, role, n)
+	}
 	v.raw.start()
 	v.norm.start()
 }
@@ -187,6 +202,9 @@ func (x *scopeLane) fork(prev *scopeLane, v ViewKind) {
 	x.fold.fork(&prev.fold, v)
 	x.width, x.done, x.idle = 0, false, prev.idle
 	x.elements.fork(&prev.elements)
+	if x.lines != nil {
+		*x.lines = *prev.lines
+	}
 	if x.binary != nil {
 		x.due = prev.due
 		*x.binary = *prev.binary
@@ -252,6 +270,10 @@ func (x *scopeLane) push(b byte, state, i int) {
 			x.idle = false
 		}
 	}
+	if c := x.lines; c != nil && c.active && i < x.plan.lines.limit {
+		c.push(x.plan.lines, b, i, m)
+		x.idle = x.idle && !c.active
+	}
 	if x.text != nil {
 		x.text.accept(&x.plan.text, b, i+1, m)
 		x.idle = false
@@ -259,6 +281,9 @@ func (x *scopeLane) push(b byte, state, i int) {
 }
 func (x *scopeLane) finish(n int) {
 	x.width = n
+	if x.lines != nil {
+		x.lines.finish(n)
+	}
 	if x.activation != nil {
 		if c := x.activation; !c.closed || c.branches != nil && c.branches.attached != 0 {
 			c.scan.seal(n)

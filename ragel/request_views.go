@@ -261,3 +261,12 @@ func (spec RequestRecordEvalSpec) EvalOn(o RegionOutput, v ViewSpec, mode Reques
 	}
 	return out, true
 }
+
+func hasHTTPVersionToken(b []byte) bool {
+	for i := 0; i+7 <= len(b); i++ {
+		if b[i] == ' ' && hasPrefixFoldASCII(b[i+1:], "http/") && (b[i+6] == '1' || b[i+6] == '2') {
+			return true
+		}
+	}
+	return false
+}

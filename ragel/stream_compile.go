@@ -106,24 +106,24 @@ func orderCheckpointBindings(binds []patBinding, table []advanceEdge) []patBindi
 
 // acOutEntry describes a leaf match, a TrimSuffixFlag match, or a dormant Glushkov prefix wake-up stored in acDFA.outFlat.
 type acOutEntry struct {
-	scopedOnly         bool
-	eofOnly            bool
-	viewOnly, viewFork bool
-	isGlushkov         bool
-	isTrimSuffix       bool
-	caseExact          bool
-	hasPreClass        bool
-	instantAccept      bool
-	hasCondAccept      bool
-	canContinue        bool
-	leadZW             uint8
-	nword              uint8
-	suffixBit          uint8
-	litLen             uint16
-	targetIdx          uint16 // local pattern idx if !isGlushkov; glushkov idx if isGlushkov
-	rawBytes           []byte // non-nil iff caseExact
-	preClass           [4]uint64
-	initWords          [8]uint64
+	scopedOnly, lineOnly bool
+	eofOnly              bool
+	viewOnly, viewFork   bool
+	isGlushkov           bool
+	isTrimSuffix         bool
+	caseExact            bool
+	hasPreClass          bool
+	instantAccept        bool
+	hasCondAccept        bool
+	canContinue          bool
+	leadZW               uint8
+	nword                uint8
+	suffixBit            uint8
+	litLen               uint16
+	targetIdx            uint16 // local pattern idx if !isGlushkov; glushkov idx if isGlushkov
+	rawBytes             []byte // non-nil iff caseExact
+	preClass             [4]uint64
+	initWords            [8]uint64
 }
 
 // acDFA is a flat, case-folded, alphabet-compressed Aho-Corasick DFA.
@@ -2303,7 +2303,11 @@ func acBuildTrie(items []acItem, classes *[256]byte, estimate int) []acBuildNode
 			if nodes[u].scopes == nil {
 				nodes[u].scopes = new(scopeSymbols)
 			}
-			nodes[u].scopes.add(int(it.entry.targetIdx), uint8(len(it.keyBytes)))
+			if it.entry.lineOnly {
+				nodes[u].scopes.lines = append(nodes[u].scopes.lines, it.entry.targetIdx)
+			} else {
+				nodes[u].scopes.add(int(it.entry.targetIdx), uint8(len(it.keyBytes)))
+			}
 		} else if it.entry.viewOnly && it.entry.targetIdx >= envelopeBase {
 			nodes[u].envelopes = append(nodes[u].envelopes, it.entry.targetIdx-envelopeBase)
 		} else if it.entry.viewOnly && it.entry.targetIdx >= 64 {
