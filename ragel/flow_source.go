@@ -19,6 +19,10 @@ type FlowSource struct {
 type FlowPort struct {
 	// Inherit assigns a child the most recently committed property identity
 	// of this source role. It never changes the physical field identity.
+	// ScopedBy links a field to the latest key in the enclosing scope.
+	// A key names its own role. Children inherit that binding and can
+	// shadow it locally. Leaving a scope restores the enclosing identity.
+	ScopedBy   Role
 	Inherit    Role
 	Role       Role
 	Part       FlowPart
@@ -117,6 +121,9 @@ func (p *FlowPlan) bindSources(inputs []FlowSource, seen [flowParts]bool) error 
 		}
 		valid := func(r Role) bool { return r != 0 && int(r) < len(s.ports) && s.ports[r].Role != 0 }
 		for _, port := range src.Bindings {
+			if key := port.ScopedBy; key != 0 && (!valid(key) || s.ports[key].ScopedBy != key || port.Next != 0 || port.Inherit != 0) {
+				return errors.New("ragel: invalid scope key reference")
+			}
 			if port.Inherit != 0 && (!valid(port.Inherit) || s.ports[port.Inherit].Properties == nil || port.Inherit == port.Role) {
 				return errors.New("ragel: invalid property reference")
 			}

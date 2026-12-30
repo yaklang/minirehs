@@ -1,27 +1,28 @@
 package ragel
 
 type flowField struct {
-	effective     *effectiveColumn
-	stride        GramStrideReader
-	selection     *actionSelection
-	actions       flowActionReader
-	grams         gramReader
-	phrases       [2]flowPhrase
-	item          *ListEvent
-	role          Role
-	rolls         [2]rollupState
-	distributions [2]DistributionReader
-	id            FlowIdentity
-	raw, decoded  flowFold
-	stream        *GrammarStream
-	alias         GrammarView
-	forkAt        int
-	rawDirty      bool
-	subDirty      bool
-	selActive     bool
-	selLast       byte
-	selRun        int
-	selBuf        []byte
+	keyStart, keyEnd int
+	effective        *effectiveColumn
+	stride           GramStrideReader
+	selection        *actionSelection
+	actions          flowActionReader
+	grams            gramReader
+	phrases          [2]flowPhrase
+	item             *ListEvent
+	role             Role
+	rolls            [2]rollupState
+	distributions    [2]DistributionReader
+	id               FlowIdentity
+	raw, decoded     flowFold
+	stream           *GrammarStream
+	alias            GrammarView
+	forkAt           int
+	rawDirty         bool
+	subDirty         bool
+	selActive        bool
+	selLast          byte
+	selRun           int
+	selBuf           []byte
 }
 
 func (f *flowField) activateSelection() {

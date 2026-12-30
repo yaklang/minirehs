@@ -619,6 +619,10 @@ func (c *MachineCursor) commit(role Role, link bool, b byte) {
 	c.status |= status
 	c.last = f.Raw.Classes
 	if c.flow != nil {
+		c.flow.field.keyEnd = -1
+		if c.flow.port.ScopedBy != 0 {
+			c.bindScopeKey(c.flow, c.gap)
+		}
 		c.status |= c.flow.commit(link, b, c.pos, c.gap)
 	}
 	if s.stats.Fields > c.plan.limit {

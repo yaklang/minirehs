@@ -7,7 +7,12 @@ type Scope struct {
 	Depth, Tag uint8
 }
 
+type scopeKey struct {
+	role                Role
+	ordinal, start, end int
+}
 type machineFrame struct {
+	key   scopeKey
 	id    int
 	after uint16
 	tag   uint8
@@ -37,7 +42,11 @@ func (c *MachineCursor) enter(o *instruction) {
 		return
 	}
 	s.serial++
-	s.frames[s.depth] = machineFrame{id: s.serial, after: o.to, tag: uint8(o.arg)}
+	next := machineFrame{id: s.serial, after: o.to, tag: uint8(o.arg)}
+	if s.depth > 0 {
+		next.key = s.frames[s.depth-1].key
+	}
+	s.frames[s.depth] = next
 	s.depth++
 }
 func (c *MachineCursor) leave(o *instruction) {
@@ -53,4 +62,34 @@ func (c *MachineCursor) leave(o *instruction) {
 		c.status |= Invalid | Recovered
 	}
 	c.state = f.after
+}
+
+// Bind at the same close edge on the general and specialized paths.
+// Nothing is recovered by searching the source for a matching name.
+func (c *MachineCursor) bindScopeKey(f *flowRuntime, gap bool) {
+	s := &c.nesting
+	x := &f.field
+	if s.depth == 0 {
+		return
+	}
+	k := &s.frames[s.depth-1].key
+	if f.port.Role == f.port.ScopedBy {
+		*k = scopeKey{}
+		if !gap {
+			*k = scopeKey{role: f.port.Role, ordinal: x.id.Ordinal, start: x.stream.field.RawStart, end: x.stream.field.RawEnd}
+		}
+	} else if k.role == f.port.ScopedBy {
+		x.id.Parent = k.ordinal
+		x.keyStart, x.keyEnd = k.start, k.end
+	}
+}
+
+// ScopedKey returns the committed key interval for a scoped value.
+// Empty keys have a valid zero-width interval. A link is not a scope key.
+func (o FlowOutput) ScopedKey() (start, end int, ok bool) {
+	x := o.field
+	if x == nil || x.id.Parent == x.id.Ordinal || x.keyEnd < 0 {
+		return 0, 0, false
+	}
+	return x.keyStart, x.keyEnd, true
 }

@@ -994,6 +994,10 @@ func (c *MachineCursor) tryOneShotPlainIdent(edge, exitEdge *machineEdge, pr *ed
 		}
 
 		x := &f.field
+		x.keyEnd = -1
+		if port.ScopedBy != 0 {
+			c.bindScopeKey(f, false)
+		}
 		if link {
 			f.expect = port.Next
 			if p := port.Properties; p != nil {
