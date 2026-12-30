@@ -7,10 +7,14 @@ import "errors"
 // CommaList recovers the first unquoted value in a joined field.
 // ValueName selects an optional NamePlan over the original value bytes.
 type MIMEKey struct {
-	Name              string
-	Role              Role
-	Class             Class
-	ValueName         *NamePlan
+	Name      string
+	Role      Role
+	Class     Class
+	ValueName *NamePlan
+	// ValueSpelling consumes the same value interval as Name. When set,
+	// FoldedPrefix optionally subscribes to a second, lower-case sketch.
+	ValueSpelling     *SpellingPlan
+	FoldedPrefix      string
 	Unique, CommaList bool
 }
 
@@ -28,6 +32,7 @@ type MIMEPlan struct {
 	syntax          qualifiedTable
 	keys, essences  *FieldKeyPlan
 	entries         []MIMEKey
+	seeds           []uint64
 	tags            [256]uint16
 	maxParams       int
 	single, doubled bool
@@ -67,6 +72,19 @@ func CompileMIMEPlan(s MIMESpec) (*MIMEPlan, error) {
 		}
 	}
 	copy(p.entries[1:], s.Keys)
+	for i := range p.entries {
+		entry := &p.entries[i]
+		if entry.FoldedPrefix == "" {
+			continue
+		}
+		if entry.ValueSpelling == nil {
+			return nil, errors.New("ragel: folded sketch requires spelling")
+		}
+		if p.seeds == nil {
+			p.seeds = make([]uint64, len(p.entries))
+		}
+		p.seeds[i] = spellingSeed(entry.FoldedPrefix)
+	}
 	return p, nil
 }
 
@@ -84,6 +102,8 @@ type MIMEParameter struct {
 	Escaped, Duplicate, Terminated                              bool
 	ValueTags                                                   uint16
 	Name                                                        NameFacts
+	Spelling                                                    SpellingFacts
+	FoldedHash                                                  uint64
 	Status                                                      GrammarStatus
 }
 
@@ -117,6 +137,7 @@ type MIMEReader struct {
 	plan                            *MIMEPlan
 	facts                           MIMEFacts
 	param                           MIMEParameter
+	spelling                        mimeSpelling
 	key                             [32]byte
 	seen                            uint64
 	nameState, starts               uint64
@@ -212,6 +233,9 @@ func (r *MIMEReader) assign(pos int) {
 		r.seen |= bit
 	}
 	r.tags = 0
+	if p := k.ValueSpelling; p != nil {
+		r.spelling.reset(p, r.plan, e.ID)
+	}
 	if p := k.ValueName; p != nil {
 		r.nameState, r.starts, r.name = 0, p.starts|p.anchored, NameFacts{}
 	}
@@ -224,6 +248,9 @@ func (r *MIMEReader) assign(pos int) {
 func (r *MIMEReader) value(c byte, pos int, save bool) {
 	e := &r.param
 	r.tags |= r.plan.tags[c]
+	if p := r.plan.entries[e.ID].ValueSpelling; p != nil {
+		r.spelling.push(p, c, r.plan.syntax.pad[c])
+	}
 	if p := r.plan.entries[e.ID].ValueName; p != nil {
 		s := &p.key[c]
 		r.name.Shape += s.shape
@@ -315,6 +342,9 @@ func (r *MIMEReader) step(c byte, out *MIMEParameter) bool {
 		r.value(c, pos, !r.plan.syntax.pad[c])
 		if r.plan.entries[e.ID].CommaList && !r.plan.syntax.pad[c] && c != r.plan.syntax.Quote && c != r.plan.syntax.OtherQuote {
 			r.trim, r.trimName, r.trimTags = pos+1, e.Name, e.ValueTags
+			if r.plan.entries[e.ID].ValueSpelling != nil {
+				r.spelling.comma = r.spelling.live
+			}
 		}
 	case mimeQuoted:
 		if c == e.Quote {
@@ -413,6 +443,9 @@ func (r *MIMEReader) commit(end int, out *MIMEParameter) bool {
 		e.Status |= Partial | Invalid
 	}
 	e.End, e.Terminated = end, !r.done
+	if p := r.plan.entries[e.ID].ValueSpelling; p != nil {
+		r.spelling.publish(p, r.plan, e)
+	}
 	r.facts.Status |= e.Status
 	r.facts.Assignments++
 	if r.facts.Assignments > r.plan.maxParams {
