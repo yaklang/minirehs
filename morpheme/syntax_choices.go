@@ -76,7 +76,24 @@ type syntaxChoices struct {
 	n        int
 }
 
-func (q *syntaxChoices) reset() { q.primary = allSyntax; q.n = 0 }
+// Build the closure of the declared grammar groups once. In particular,
+// a consumer that always observes calls together with another operation
+// never needs the branch containing just that operation. Work is bounded
+// by 31 combinations per declaration, not two to the power of its size.
+func reachableSyntax(triggers []uint32) syntaxSet {
+	choices := syntaxSet(1) << 31
+	for _, mask := range triggers {
+		group := bits.TrailingZeros32(uint32(syntaxKey(mask)))
+		for seen := choices; seen != 0; seen &= seen - 1 {
+			k := bits.TrailingZeros32(uint32(seen))
+			choices |= 1 << (k | group)
+		}
+		choices |= 1 << group
+	}
+	return choices
+}
+
+func (q *syntaxChoices) reset(allowed syntaxSet) { q.primary = allowed; q.n = 0 }
 
 func (q *syntaxChoices) slot() *syntaxChoice {
 	if q.branches[q.n] == nil {

@@ -38,6 +38,7 @@ func (r FieldRequest) Selection() FieldSelection {
 }
 
 type FieldPlan struct {
+	syntax   syntaxSet
 	plan     *ragel.RegionReduction[*fieldAnalysis]
 	products FieldProducts
 }
@@ -47,6 +48,22 @@ const productShift = 8
 // CompileFieldPlan shares the structural prefix of the optional activation
 // dictionary. Anonymous fields need no dictionary subscription.
 func CompileFieldPlan(words *IdentifierPlan, products FieldProducts) (*FieldPlan, error) {
+	return compileFieldPlan(words, products, allSyntax)
+}
+
+// CompileFieldSelections specializes late grammar choices to a union
+// of independent consumer requirements. Each element describes the AST
+// bits activated together by a single trigger. The maximal grammar is
+// retained for diagnostics, full selections and budget observations.
+// A request outside the compiled set is explicitly unsupported.
+func CompileFieldSelections(words *IdentifierPlan, products FieldProducts, triggers []uint32) (*FieldPlan, error) {
+	if products&ProductConditionalSyntax == 0 {
+		return nil, errors.New("morpheme: selections require conditional syntax")
+	}
+	return compileFieldPlan(words, products, reachableSyntax(triggers))
+}
+
+func compileFieldPlan(words *IdentifierPlan, products FieldProducts, syntax syntaxSet) (*FieldPlan, error) {
 	if products&^allFieldProducts != 0 {
 		return nil, errors.New("morpheme: unknown field product")
 	}
@@ -55,12 +72,12 @@ func CompileFieldPlan(words *IdentifierPlan, products FieldProducts) (*FieldPlan
 		lex = words.Lexemes()
 	}
 	p, e := ragel.CompileRegionReduction(uint64(products)<<productShift|7, func() *fieldAnalysis {
-		return &fieldAnalysis{cursor: fieldCursor{lex: lex}}
+		return &fieldAnalysis{syntax: syntax, cursor: fieldCursor{lex: lex}}
 	})
 	if e != nil {
 		return nil, e
 	}
-	return &FieldPlan{plan: p, products: products}, nil
+	return &FieldPlan{plan: p, products: products, syntax: syntax}, nil
 }
 
 // SubscribeNext binds one field's declared transport and feasible
@@ -123,6 +140,7 @@ func (c *fieldCursor) space(l *laneLexer, ev runeEvent) {
 }
 
 type fieldAnalysis struct {
+	syntax          syntaxSet
 	limits          syntaxLimits
 	choices         [2]syntaxChoices
 	primary         Workspace
@@ -151,7 +169,7 @@ func (a *fieldAnalysis) BeginRegion(width int, variant uint64) {
 		a.cursor.limits = &a.limits
 		a.cursor.choices = &a.choices
 		for i := range a.choices {
-			a.choices[i].reset()
+			a.choices[i].reset(a.syntax)
 		}
 	}
 	if a.products&ProductLayout != 0 {
@@ -325,7 +343,7 @@ func (p *FieldPlan) Capture(dst *Workspace, out ragel.RegionProducts, mode Input
 		return false
 	}
 	a, w := p.state(out, mode, req.Hypothesis)
-	if w == nil || req.ActiveGrammars != 0 && a.products&ProductConditionalSyntax == 0 || req.Layout && a.products&ProductLayout == 0 || req.Columns && a.products&ProductColumns == 0 ||
+	if w == nil || req.ActiveGrammars != 0 && (a.products&ProductConditionalSyntax == 0 || p.syntax&syntaxKey(req.ActiveGrammars) == 0) || req.Layout && a.products&ProductLayout == 0 || req.Columns && a.products&ProductColumns == 0 ||
 		req.Compact && a.products&ProductCompact == 0 || !req.Compact && req.Operand && a.products&ProductOperand == 0 ||
 		!req.Compact && !req.Operand && req.Pair && a.products&ProductPair == 0 {
 		dst.Reset(DefaultConfig())
