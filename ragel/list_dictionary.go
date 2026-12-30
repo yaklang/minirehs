@@ -4,10 +4,11 @@ import "errors"
 
 // WithValueDictionary subscribes to exact, untransformed values under
 // ordinary names. Empty names and whole-pair projections are excluded.
+// This subscription is independent of value forms and masks.
 // Right-hand separator whitespace is outside the committed spelling.
 // A leading object marker selects the independent object production.
 func (g *ListProgram) WithValueDictionary(words *ExactWords) (*ListProgram, error) {
-	if g == nil || g.fields == nil || g.fields.forms == nil || g.extra != nil || g.values != nil ||
+	if g == nil || g.fields == nil || g.extra != nil || g.values != nil ||
 		words == nil || len(words.out) < 2 || g.fields.objects != nil && words.next[words.width+int(words.class['%'])] != 0 {
 		return nil, errors.New("ragel: invalid List value dictionary")
 	}

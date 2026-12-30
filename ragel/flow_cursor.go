@@ -404,7 +404,7 @@ func (f *flowRuntime) finishProbeKey(z *probeKey) {
 	forms := g.fields.forms != nil && !nameMatch
 	s.forms = forms
 	valIdx := false
-	if forms && g.values != nil {
+	if g.values != nil && !nameMatch {
 		s.literal = 1
 		valIdx = true
 	}

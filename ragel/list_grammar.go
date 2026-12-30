@@ -555,8 +555,9 @@ func (s *listScan) equal(g *ListProgram, at int, raw []byte, names *ListNames, s
 	if g.members == nil {
 		s.marks = g.fields.windows.start()
 	}
-	s.forms = g.fields.forms != nil && !e.NameMatch && at > e.Start
-	if s.forms && g.values != nil {
+	ordinary := !e.NameMatch && at > e.Start
+	s.forms = g.fields.forms != nil && ordinary
+	if g.values != nil && ordinary {
 		s.literal = 1
 		e.ValueIndexed = true
 	}
