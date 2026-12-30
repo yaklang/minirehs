@@ -120,3 +120,86 @@ func TestActivationSymbolsSharePrefix(t *testing.T) {
 		}
 	}
 }
+
+func TestActivationDemandDoesNotReopenClosedTracks(t *testing.T) {
+	words, err := CompileLexemeProjection(labelPlan(t), 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, err := words.CompileActivation(teaActivation())
+	if err != nil {
+		t.Fatal(err)
+	}
+	table, _ := CompileSymbolMap(SymbolValue{Class: ActivationNatural}, SymbolValue{Class: ActivationInvalid}, nil)
+	symbols, _ := CompileSymbolPlan(table, SymbolOptions{PercentUTF8: true, PlusAsSpace: true})
+	b := NewBuilder()
+	demand := ActivationDemand{RawUntilPercent: true}
+	demand.RawUntil[0] = 1 << '!'
+	demand.NormalizedUntil[0] = 1 << '!'
+	if b.RestrictActivation(plan, 1, demand) == nil {
+		t.Fatal("undeclared role bound")
+	}
+	if err = b.ObserveActivation(plan, 3); err != nil {
+		t.Fatal(err)
+	}
+	if err = b.ObserveActivationSymbols(plan, symbols, 3); err != nil {
+		t.Fatal(err)
+	}
+	if err = b.RestrictActivation(plan, 1, demand); err != nil {
+		t.Fatal(err)
+	}
+	if b.RestrictActivation(plan, 1, ActivationDemand{WithoutNormalized: true}) == nil {
+		t.Fatal("conflicting demand")
+	}
+	if err = b.RestrictActivation(plan, 2, ActivationDemand{WithoutNormalized: true}); err != nil {
+		t.Fatal(err)
+	}
+	flag := b.Flag("field")
+	b.OnMatch(b.Lit("note"), func(c *ActionCtx) { c.SetFlag(flag) })
+	prog, err := b.Compile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer prog.Close()
+	rs, err := prog.NewRegionScanner()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rs.Close()
+	for k, test := range []struct {
+		src              string
+		role             FieldRole
+		physical, normal bool
+	}{
+		{"Tea%3DBook!", 0, false, false},
+		{"!Tea%3DBook", 0, false, false},
+		{"Tea%3DBook", 0, false, true},
+		{"Tea%3DBook", 1, true, false},
+		{"Tea!", 0, false, false},
+		{"Tea", 0, true, false},
+	} {
+		delivered := false
+		err = rs.BeginOptionsOutputs(0, StreamOptions{EnableInlineDecode: true, CollectMorphology: true}, RegionLimits{}, func(out RegionOutput) {
+			delivered = true
+			f := out.Facts()
+			_, _, raw := plan.Activation(f, TrackRaw, true, nil)
+			_, _, norm := plan.Activation(f, TrackDecoded, true, nil)
+			got, _, ok := plan.SymbolActivation(f, symbols, true, nil, nil)
+			ref := words.Begin([]byte(test.src), 0, RunIndex{}, nil, nil)
+			want, _ := ref.Activate(plan, symbols, nil)
+			if !ok || got != want || raw != test.physical || norm != test.normal {
+				t.Fatalf("case %d physical=%v normal=%v symbols=%v/%d want=%d", k, raw, norm, ok, got, want)
+			}
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rs.SetNextFieldRole(test.role)
+		if _, err = rs.Push(0, []byte(test.src)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err = rs.Finish(); err != nil || !delivered {
+			t.Fatalf("delivery=%v err=%v", delivered, err)
+		}
+	}
+}

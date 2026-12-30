@@ -23,6 +23,8 @@ func (b *Builder) ObserveActivation(p *ActivationPlan, roles uint64) error {
 
 type activationColumn struct {
 	branches *activationBranches
+	gate     *activationGate
+	closed   bool
 	scan     activationLexer
 	marks    []activationCase
 	spans    activationSpans
@@ -30,6 +32,7 @@ type activationColumn struct {
 
 func (c *activationColumn) start(p *ActivationPlan) {
 	c.scan.reset(p, false, nil, &c.spans)
+	c.closed = false
 }
 
 // Aligned words may begin inside a physical run. Retain the case bit
@@ -46,6 +49,7 @@ func (c *activationColumn) reserve(n int) {
 	clear(c.marks)
 }
 func (c *activationColumn) step(b byte, i int, sc *Scratch) {
+	c.admit(b, sc)
 	if c.branches != nil {
 		c.branches.step(&c.scan, b, i, sc)
 	}
@@ -55,6 +59,9 @@ func (c *activationColumn) step(b byte, i int, sc *Scratch) {
 		} else if b == '+' {
 			c.marks[j].plus |= 1 << uint(i&63)
 		}
+	}
+	if c.closed && (c.branches == nil || c.branches.attached == 0) {
+		return
 	}
 	c.scan.push(Symbol{Start: i, End: i + 1, SymbolValue: SymbolValue{Byte: b}})
 }
@@ -117,7 +124,7 @@ func (p *ActivationPlan) Activation(f RegionFacts, track TrackKind, project bool
 		return 0, LexemeField{}, false
 	}
 	x := f.scope(view)
-	if x == nil || p == nil || p != x.plan.activation || x.activation == nil {
+	if x == nil || p == nil || p != x.plan.activation || x.activation == nil || x.activation.closed {
 		return 0, LexemeField{}, false
 	}
 	a := x.activation

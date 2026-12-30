@@ -37,6 +37,7 @@ func scopeTerm(a []acItem, k int, text string) []acItem {
 type scopeProgram struct {
 	activation      *ActivationPlan
 	activationRoles uint64
+	gates           [MaxFieldRoles]*activationGate
 	transports      *activationTransports
 	keys            *JSONKeyPlan
 	keyRoles        uint64
@@ -111,7 +112,13 @@ func (v *scopeViews) reset(role FieldRole, n int) {
 				g.start(&v.raw.activation.scan, v.raw.plan.transports.roles[role])
 			}
 			v.raw.activation.marks = v.raw.activation.marks[:0]
-			v.norm.activation.start(v.raw.plan.activation)
+			g := v.raw.plan.gates[role]
+			v.raw.activation.gate = g
+			if g != nil && g.noNorm {
+				v.norm.activation = nil
+			} else {
+				v.norm.activation.start(v.raw.plan.activation)
+			}
 		} else {
 			v.raw.activation, v.norm.activation = nil, nil
 		}
@@ -187,7 +194,9 @@ func (x *scopeLane) push(b byte, state, i int) {
 func (x *scopeLane) finish(n int) {
 	x.width = n
 	if x.activation != nil {
-		x.activation.scan.seal(n)
+		if c := x.activation; !c.closed || c.branches != nil && c.branches.attached != 0 {
+			c.scan.seal(n)
+		}
 		if g := x.activation.branches; g != nil {
 			g.finish(n)
 		}

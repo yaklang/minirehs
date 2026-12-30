@@ -3284,7 +3284,7 @@ func (p *Program) prepareLane(data []byte, initCtx ContextFlag, opts *StreamOpti
 			decCap = min(decCap, size)
 		}
 		ensureStreamDecodeBufs(sc, decCap, opts.CompactLargeOffsets)
-		if z := sc.scopes; z != nil && z.raw.activation != nil {
+		if z := sc.scopes; z != nil && z.norm.activation != nil {
 			z.raw.activation.reserve(decLimit)
 			z.norm.activation.marks = z.raw.activation.marks
 		}

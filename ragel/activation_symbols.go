@@ -11,9 +11,10 @@ import (
 const activationVariants = 4
 
 type activationRole struct {
-	plans [activationVariants]*SymbolPlan
-	fork  [256]uint8
-	n     int
+	splitTail bool
+	plans     [activationVariants]*SymbolPlan
+	fork      [256]uint8
+	n         int
 }
 type activationTransports struct {
 	roles [MaxFieldRoles]*activationRole
@@ -50,9 +51,13 @@ func (b *Builder) ObserveActivationSymbols(p *ActivationPlan, d *SymbolPlan, rol
 		}
 		r.plans[r.n] = d
 		for i, action := range d.action {
-			// Dot and colon are interpreted differently by the physical
-			// transition and the symbol transition even without an escape.
-			if action != symByte || i == '.' || i == ':' {
+			// Special transitions inspecting the last byte of a word
+			// need independent lookbehind. Ordinary letters share it.
+			c := byte(i)
+			if p.source.words.Accepts(c) && (p.pairs.base[c] != 0 || c == ']' || c == ' ' || c == '-' || c == ';' || c == '.' || c == '!' || c == '=') {
+				r.splitTail = true
+			}
+			if action != symByte {
 				r.fork[i] |= 1 << r.n
 			}
 		}
@@ -134,7 +139,10 @@ func (g *activationBranches) step(x *activationLexer, b byte, i int, sc *Scratch
 		split := g.role.fork[b] & g.attached
 		// A long logical identifier uses the last byte of its bounded
 		// witness as lookbehind. Physical tokens retain the actual tail.
-		if x.token.run == activationWordRun && x.token.count >= activationPrefixSize {
+		if g.role.splitTail && x.token.run == activationWordRun && x.token.count >= activationPrefixSize ||
+			(b == '/' || b == '\\') && x.token.first.Byte == '.' ||
+			b == ':' && (x.firstTrimLB == '\'' || x.firstTrimLB == '"' || x.token.first.Byte == '\'' || x.token.first.Byte == '"') {
+
 			split = g.attached
 		}
 		if split != 0 {
@@ -143,7 +151,11 @@ func (g *activationBranches) step(x *activationLexer, b byte, i int, sc *Scratch
 	}
 	for mask := g.active; mask != 0; mask &= mask - 1 {
 		v := &g.views[bits.TrailingZeros8(mask)]
-		v.input.step(b, i, sc, v.scan.push)
+		if v.input.n|v.input.count == 0 && v.input.high == 0 && v.input.p.action[b] == symByte {
+			v.scan.push(Symbol{SymbolValue: SymbolValue{Byte: b}, Start: i, End: i + 1})
+		} else {
+			v.input.step(b, i, sc, v.scan.push)
+		}
 	}
 }
 func (g *activationBranches) finish(n int) {
