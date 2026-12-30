@@ -6,6 +6,7 @@ import "bytes"
 // declared boundary shares it, including the fast path over opaque body
 // runs. A view only starts its own field grammar when its boundary opens.
 type MultipartReader struct {
+	bindings            *LineBindingReader
 	plan                *MultipartPlan
 	primary             multipartLane
 	alternate           *multipartLane
@@ -47,6 +48,16 @@ func (r *MultipartReader) Reset(p *MultipartPlan, base int, boundary, alternate 
 	}
 	if base < 0 {
 		return errGrammarOffset
+	}
+	if p.bindings != nil {
+		if r.bindings == nil {
+			r.bindings = new(LineBindingReader)
+		}
+		if err := r.bindings.Reset(p.bindings, base); err != nil {
+			return err
+		}
+	} else if r.bindings != nil {
+		r.bindings.erase()
 	}
 	r.plan = p
 	r.pos, r.line, r.previous = base, base, base
@@ -111,6 +122,15 @@ func (r *MultipartReader) snapshot(l *multipartLane) MultipartFacts {
 	return f
 }
 
+// Bindings returns the optional physical line summary for this message.
+// A disabled subscription cannot return the preceding message's facts.
+func (r *MultipartReader) Bindings() (LineBindingFacts, bool) {
+	if r.plan == nil || r.plan.bindings == nil {
+		return LineBindingFacts{}, false
+	}
+	return r.bindings.Facts(), true
+}
+
 // Feed consumes an arbitrary fragment including any epilogue. Use the
 // same sink throughout a message. An empty final fragment is permitted.
 // Offsets are checked before any event or state change.
@@ -121,14 +141,20 @@ func (r *MultipartReader) Feed(src []byte, final bool, sink MultipartSink) error
 	if len(src) > int(^uint(0)>>1)-r.pos {
 		return errGrammarOffset
 	}
+	bound := r.plan.bindings != nil
 	for len(src) > 0 {
 		if r.primary.facts.Closed && (r.alternate == nil || r.alternate.facts.Closed) {
+			if bound {
+				if err := r.bindings.Feed(src, false, sink.Binding); err != nil {
+					return err
+				}
+			}
 			r.pos += len(src)
 			break
 		}
 		// Only a physical line beginning can start a boundary. After a
 		// mismatch, skip the rest of an opaque line once for both views.
-		if !r.primary.busy() && (r.alternate == nil || !r.alternate.busy()) &&
+		if !bound && !r.primary.busy() && (r.alternate == nil || !r.alternate.busy()) &&
 			(!r.plan.recoverOpening || r.line != r.primary.facts.Start && r.probeLen == 0) {
 			n := bytes.IndexByte(src, '\n')
 			if n < 0 {
@@ -144,6 +170,9 @@ func (r *MultipartReader) Feed(src []byte, final bool, sink MultipartSink) error
 			}
 		}
 		c := src[0]
+		if bound {
+			r.bindings.push(c, sink.Binding)
+		}
 		src = src[1:]
 		pos := r.pos
 		r.pos++
@@ -170,6 +199,9 @@ func (r *MultipartReader) Feed(src []byte, final bool, sink MultipartSink) error
 		}
 		if r.line < r.pos {
 			r.endLine(r.pos, r.pos, &sink)
+		}
+		if bound {
+			r.bindings.finish(sink.Binding)
 		}
 		r.primary.finish(r.pos, &sink)
 		if r.alternate != nil {

@@ -20,6 +20,9 @@ type MultipartField struct {
 }
 
 type MultipartSpec struct {
+	// Bindings optionally observes physical lines on the same input cursor,
+	// independent of delimiter recovery, view count, and part selection.
+	Bindings                                        *LineBindingPlan
 	Headers                                         *PropertyPlan
 	Fields                                          []MultipartField
 	MaxBoundary, MaxParts, MaxHeaders, MaxFoldBytes int
@@ -42,6 +45,7 @@ type multipartFieldPlan struct {
 }
 
 type MultipartPlan struct {
+	bindings                                   *LineBindingPlan
 	headers                                    *PropertyPlan
 	fields                                     []multipartFieldPlan
 	maxBoundary, maxParts, maxHeaders, maxFold int
@@ -54,6 +58,9 @@ type MultipartPlan struct {
 // logical headers per part and 512 bytes per unfolded header. Nil
 // Headers selects boundary-only framing.
 func CompileMultipartPlan(s MultipartSpec) (*MultipartPlan, error) {
+	if s.Bindings != nil && s.Bindings.literals == nil {
+		return nil, errors.New("ragel: uninitialized line subscription")
+	}
 	if s.MaxBoundary < 0 || s.MaxBoundary > MaxMultipartBoundary || s.MaxParts < 0 || s.MaxHeaders < 0 || s.MaxFoldBytes < 0 || s.MaxFoldBytes > MaxMultipartFold {
 		return nil, errors.New("ragel: invalid multipart budget")
 	}
@@ -70,7 +77,7 @@ func CompileMultipartPlan(s MultipartSpec) (*MultipartPlan, error) {
 		s.MaxFoldBytes = MaxMultipartFold
 	}
 	p := &MultipartPlan{
-		headers: s.Headers, maxBoundary: s.MaxBoundary, maxParts: s.MaxParts,
+		bindings: s.Bindings, headers: s.Headers, maxBoundary: s.MaxBoundary, maxParts: s.MaxParts,
 		maxHeaders: s.MaxHeaders, maxFold: s.MaxFoldBytes,
 		recoverOpening: s.RecoverOpening, recordSeparators: s.RecordSeparators,
 	}
@@ -176,6 +183,7 @@ type MultipartFacts struct {
 // out, subject to RecordSeparators. Its Start/End are relative to the part body. The reader
 // retains no source slices. Do not reenter the reader from a callback.
 type MultipartSink struct {
+	Binding func(LineBinding)
 	// Admit optionally applies a caller's remaining part budget. A
 	// rejected part is framed without activating any field projections.
 	// Its presence counts toward Parts and sets PartsLimited/Overflow.
