@@ -371,6 +371,45 @@ func (p *SQLExprPlan) EvalFoldedRoleBytes(b []byte) SQLScalarRole {
 	}
 	var tmp [512]byte
 	r := p.fold.Apply(tmp[:p.maxBytes], b, nil)
+	return p.roleForFold(tmp[:], r)
+}
+
+// FoldedRoleColumn subscribes the existing bounded compatibility view
+// to the source cursor. The physical spelling is never requested at EOF.
+func (p *SQLExprPlan) FoldedRoleColumn() SourceClassifier {
+	return &foldedRoleColumn{plan: p}
+}
+
+type foldedRoleColumn struct {
+	plan   *SQLExprPlan
+	reader FoldReader
+	active bool
+	dst    [512]byte
+}
+
+func (c *foldedRoleColumn) BeginSource(n int) {
+	p := c.plan
+	c.active = p != nil && p.fold != nil && n > 0 && n <= p.maxBytes && p.maxBytes <= len(c.dst)
+	if c.active {
+		c.reader = p.fold.Start(c.dst[:p.maxBytes], nil)
+	}
+}
+func (c *foldedRoleColumn) ConsumeSource(b byte) {
+	if c.active {
+		f := c.reader.Feed([]byte{b}, false)
+		if f.Status&(Invalid|Overflow) != 0 {
+			c.active = false
+		}
+	}
+}
+func (c *foldedRoleColumn) EndSource() uint64 {
+	if !c.active {
+		return uint64(SQLRoleNone)
+	}
+	return uint64(c.plan.roleForFold(c.dst[:], c.reader.Feed(nil, true)))
+}
+
+func (p *SQLExprPlan) roleForFold(tmp []byte, r FoldResult) SQLScalarRole {
 	if r.Status != 0 || !r.Changed {
 		return SQLRoleNone
 	}

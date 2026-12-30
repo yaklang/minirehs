@@ -271,6 +271,12 @@ func (s *RegionScanner) push(index int, data []byte, mode regionMode) (bool, err
 	s.nextReduction = reductionKey{}
 	fastPolicy := s.nextFastPolicy
 	s.nextFastPolicy = 0
+	if reduction.source != nil {
+		if reduction.source.output != len(data) {
+			return false, errRegionConfig
+		}
+		fastPolicy = 0
+	}
 	if !s.active() {
 		return false, errRegionState
 	}

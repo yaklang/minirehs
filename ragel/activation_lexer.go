@@ -29,8 +29,9 @@ type activationLexer struct {
 	spans  *activationSpans
 	shared *activationSpans
 	// An aligned track supplies the case of each literal through source marks.
-	aligned  bool
-	original byte
+	aligned    bool
+	prefixOnly bool
+	original   byte
 }
 
 type activationSpans struct {
@@ -53,7 +54,7 @@ func (s *activationSpans) put(span lexemeSpan) {
 func (x *activationLexer) reset(p *ActivationPlan, decoded bool, tr *activationTrace, spans *activationSpans) {
 	x.begin(p, decoded, tr)
 	x.token.end = 0
-	x.aligned = false
+	x.aligned, x.prefixOnly = false, false
 	x.shared = nil
 	x.spans = spans
 	if spans != nil {
@@ -102,7 +103,7 @@ func (x *activationLexer) push(v Symbol) {
 		t.word = p.source.words.Start()
 		t.physicalState = 1
 		t.raw, t.fold, t.shape = lexemeOffset64, lexemeOffset64, 0
-		t.physical = x.spans != nil
+		t.physical = x.spans != nil || x.prefixOnly
 		x.wordByte(v)
 	case p.number:
 		t.run = activationNumericRun

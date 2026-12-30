@@ -31,6 +31,7 @@ func CompileRegionReduction[T RegionReducer](allowed uint64, factory func() T) (
 type reductionKey struct {
 	plan    *regionReductionSpec
 	variant uint64
+	source  *sourceBinding
 }
 
 // SubscribeNext applies to one Push, including budget skips. Fast scalar
@@ -42,7 +43,7 @@ func (p *RegionReduction[T]) SubscribeNext(s *RegionScanner, variant uint64) err
 	if s == nil || !s.outputs.listening() || s.nextReduction.plan != nil {
 		return errRegionState
 	}
-	s.nextReduction = reductionKey{p.spec, variant}
+	s.nextReduction = reductionKey{plan: p.spec, variant: variant}
 	return nil
 }
 
@@ -60,6 +61,7 @@ type RegionProducts struct {
 	lane         *Scratch
 	index, width int
 	lease        uint64
+	source       bool
 }
 
 // ProductsOf narrows a delivery to an opaque result lease. It neither obtains nor creates a view.
@@ -75,7 +77,7 @@ func (o RegionProducts) valid() bool {
 
 // CopyPrintable detaches a token that the primary stream already produced.
 func (o RegionProducts) CopyPrintable(dst *PrintableToken, view GrammarView) bool {
-	if !o.valid() || dst == nil {
+	if o.source || !o.valid() || dst == nil {
 		return false
 	}
 	return dst.Capture(RegionFacts{delivery: o.delivery, lane: o.lane, width: o.width}, view)
@@ -88,6 +90,12 @@ func (p *RegionReduction[T]) Lookup(o RegionProducts) (T, bool) {
 		return empty, false
 	}
 	r := &o.lane.reduction
+	if o.source {
+		if !r.sealed || !r.emitsSource || r.source == nil {
+			return empty, false
+		}
+		r = &r.source.product
+	}
 	if r.key.plan != p.spec || !r.sealed || r.width != o.width {
 		return empty, false
 	}
@@ -101,6 +109,8 @@ type regionReduction struct {
 	state          RegionReducer
 	width, seen    int
 	active, sealed bool
+	emitsSource    bool
+	source         *sourceLane
 }
 
 // Separate alternate subscriptions on the same spelling. This is
@@ -117,7 +127,7 @@ func (s *RegionScanner) reductionFor(i int) reductionKey {
 }
 func (r *regionReduction) begin(key reductionKey, n int) {
 	r.key = key
-	r.active, r.sealed = false, false
+	r.active, r.sealed, r.emitsSource = false, false, false
 	if key.plan == nil {
 		return
 	}
@@ -128,6 +138,13 @@ func (r *regionReduction) begin(key reductionKey, n int) {
 	r.width, r.seen = n, 0
 	r.state.BeginRegion(n, key.variant)
 	r.active = true
+	if key.source != nil {
+		if r.source == nil {
+			r.source = new(sourceLane)
+		}
+		r.emitsSource = true
+		r.source.start(key)
+	}
 }
 func (r *regionReduction) consume(b byte, i int, scopes *scopeViews) {
 	if r.seen != i {
@@ -136,19 +153,38 @@ func (r *regionReduction) consume(b byte, i int, scopes *scopeViews) {
 		return
 	}
 	r.seen++
+	if r.emitsSource {
+		r.source.step(b)
+	}
 	v := RegionSymbol{Byte: b, Offset: i}
 	if scopes != nil {
 		if a := scopes.raw.activation; a != nil && !a.closed && a.scan.token.end == i+1 {
 			v.token = &a.scan
 		}
 	}
-	r.active = r.state.ConsumeSymbol(v)
+	r.accept(v)
+}
+func (r *regionReduction) accept(v RegionSymbol) {
+	if !r.emitsSource || r.source.main {
+		r.active = r.state.ConsumeSymbol(v)
+		if r.emitsSource {
+			r.source.main = r.active
+			r.active = true
+		}
+	}
 }
 func (r *regionReduction) end() {
 	if r.key.plan == nil || r.sealed || r.active && r.seen != r.width {
 		return
 	}
 	r.state.EndRegion()
+	if r.emitsSource {
+		r.source.finish()
+		// Keep the origin identity in the alias key through the last
+		// borrow. A primary-only field may have identical normalized
+		// bytes. It must never acquire this secondary product.
+		r.key.source.edits = nil
+	}
 	r.active = false
 	r.sealed = true
 }
