@@ -365,7 +365,7 @@ func (f *flowField) deliverWithSel(sink FlowSink, a *FlowStats, fold ActionFold,
 		if f.actions.partitioned {
 			f.actions.materializePartitioned()
 		} else {
-			f.actions.materialize()
+			f.actions.materialize(source)
 			f.actions.close(gap, width)
 			a.ActionStarts++
 		}

@@ -147,6 +147,7 @@ type flowActionReader struct {
 	lang              [2]*languageCursor
 	intervals, local  *intervalReader
 	partitioned       bool
+	sized             bool // closed column with known length at the first transition
 	init              ContextFlag
 	parts             *partitionCursor
 	index             *flowWindowIndex
@@ -179,7 +180,7 @@ func (a *flowActionReader) resetContext(plan *FlowActionPlan, ctx ContextFlag) {
 }
 
 func (a *flowActionReader) start(plan *FlowActionPlan, ctx ContextFlag, parent *flowActionReader, lo, hi int) {
-	a.init, a.local, a.partitioned = ctx, nil, false
+	a.init, a.local, a.partitioned, a.sized = ctx, nil, false, false
 	if a.borrowed {
 		a.raw = nil
 		a.directory = nil
@@ -280,23 +281,31 @@ func (a *flowActionReader) initEager(plan *FlowActionPlan, parent *flowActionRea
 		if cap(a.raw) < plan.max {
 			a.raw = make([]byte, 0, plan.max)
 		}
-		if plan.options.RoleLUT != nil && cap(a.roles) < plan.max {
+		if closedLen == 0 && plan.options.RoleLUT != nil && cap(a.roles) < plan.max {
 			a.roles = make([]byte, 0, plan.max)
 		}
-		if plan.windows != nil && len(a.windows) < plan.max {
+		if closedLen == 0 && plan.windows != nil && len(a.windows) < plan.max {
 			a.windows = make([]float64, plan.max)
 		}
 		a.state = scanLoopVars{}
 		if closedLen > 0 {
+			// The final spelling length is known. Use the same transition to
+			// collect role halves and the selected entropy windows, including
+			// when a native span yields midway through the field.
+			a.sized = true
 			closedLoop := plan.loop
 			closedLoop.native = plan.prog.hasC99Fast()
 			plan.prog.prepareLane(a.raw[:closedLen], a.init, &plan.options, a.lane, &a.state, false, regionAuto, &closedLoop)
+			if plan.windows != nil && closedLen >= 48 {
+				a.state.nextWinEnd = 23
+				a.lane.Stats.MinWinEntropy, a.lane.Stats.MaxWinEntropy = 8, 0
+			}
 		} else {
 			plan.prog.prepareLane(a.raw[:plan.max], a.init, &plan.options, a.lane, &a.state, false, regionAuto, &plan.loop)
+			// While the column is open its middle can move. Promote one
+			// prior role on every second byte until the length is known.
+			a.state.half = 0
 		}
-		// Role membership in the two halves moves only to the right. When
-		// the second byte of each pair arrives, promote one prior role.
-		a.state.half = 0
 	}
 	a.openLanguagesDeferred()
 }
@@ -420,15 +429,15 @@ func (a *flowActionReader) materializePartitioned() {
 	}
 }
 
-func (a *flowActionReader) materialize() {
-	a.materializeMode(false)
+func (a *flowActionReader) materialize(source *ViewFacts) {
+	a.materializeMode(false, source)
 }
 
 func (a *flowActionReader) materializeFull() {
-	a.materializeMode(true)
+	a.materializeMode(true, nil)
 }
 
-func (a *flowActionReader) materializeMode(full bool) {
+func (a *flowActionReader) materializeMode(full bool, source *ViewFacts) {
 	if !a.deferred || a.plan == nil {
 		return
 	}
@@ -453,32 +462,10 @@ func (a *flowActionReader) materializeMode(full bool) {
 		a.dirDeferred = p.window != nil || p.intervals != nil
 		a.intervalsDeferred = p.intervals != nil
 		if p.options.EnableInlineDecode {
-			dlim := min(n, p.loop.decodeCap)
-			for idx := 0; idx < dlim; idx++ {
-				b := a.raw[idx]
-				k := idx + 1
-				a.short.push(b, k)
-				a.decode.put(a.local, b, k)
-			}
-		}
-		if p.options.RoleLUT != nil && p.options.CollectMorphology {
-			roleLUT := p.options.RoleLUT
-			half := n / 2
-			for _, b := range a.raw[:half] {
-				a.lane.Stats.HeadRoles[roleLUT[b]]++
-			}
+			a.closedDecisions(source, min(n, p.loop.decodeCap))
 		}
 		if p.runs != nil {
 			a.runHit = scanRunHit(a.raw[:n], p.runs)
-		}
-		if p.windows != nil && n >= 48 {
-			stride := 12
-			if n > 512 {
-				stride = n / 32
-			}
-			for end := 23; end < n; end += stride {
-				a.windows[end] = computeWin24EntropyBuf(a.raw[end-23:end+1], &a.lane.win24Freq)
-			}
 		}
 		return
 	}
@@ -724,6 +711,10 @@ func (a *flowActionReader) close(gap bool, n int) {
 		return
 	}
 	a.advance(n)
+	if a.sized {
+		a.seal()
+		return
+	}
 	p := a.plan
 	for j, x := range sc.Stats.HeadRoles {
 		sc.Stats.TailRoles[j] -= x
