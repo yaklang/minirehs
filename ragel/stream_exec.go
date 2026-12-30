@@ -3147,7 +3147,7 @@ func (tr *trackRuntime) resetCleanTrack(p *Program) {
 // byte. Keep the inline decoder on that same cursor. Asking the native
 // decoder to advance one byte at a time would cross the ABI per action.
 func (sc *Scratch) needsStreamCursor() bool {
-	return sc.positions.active || sc.rawTrack.trailing.plan != nil || sc.printable != nil || sc.mapped != nil || sc.scopes != nil || sc.envelopes != nil || sc.variants != nil || sc.references != nil && !sc.references.raw.closed
+	return sc.reduction.active || sc.positions.active || sc.rawTrack.trailing.plan != nil || sc.printable != nil || sc.mapped != nil || sc.scopes != nil || sc.envelopes != nil || sc.variants != nil || sc.references != nil && !sc.references.raw.closed
 }
 
 func (p *Program) prepareLane(data []byte, initCtx ContextFlag, opts *StreamOptions, sc *Scratch, lv *scanLoopVars, forceC99 bool, mode regionMode, k *regionKernel) {
@@ -3480,7 +3480,7 @@ func (p *Program) advanceRaw(data []byte, startI, n int, initCtx ContextFlag, op
 		if sc.references != nil && !sc.references.raw.closed {
 			ref = &sc.references.raw
 		}
-		plain := !sc.positions.active && sc.rawTrack.trailing.plan == nil && sc.printable == nil && sc.mapped == nil && sc.scopes == nil && sc.envelopes == nil && sc.variants == nil && ref == nil && !sc.escaped.active && !sc.percentTerms.active && lv.bound == nil && n == len(data) && z == nil && batchSketch && p.plain != nil && opts.EnableInlineDecode == opts.EnableBase64Peek &&
+		plain := !sc.reduction.active && !sc.positions.active && sc.rawTrack.trailing.plan == nil && sc.printable == nil && sc.mapped == nil && sc.scopes == nil && sc.envelopes == nil && sc.variants == nil && ref == nil && !sc.escaped.active && !sc.percentTerms.active && lv.bound == nil && n == len(data) && z == nil && batchSketch && p.plain != nil && opts.EnableInlineDecode == opts.EnableBase64Peek &&
 			collectMorph && sc.rawTrack.lexer.limit == 0 &&
 			sc.rawTrack.layout.limit == 0 && sc.content.enabled == 0
 		for i := startI; i < n; i++ {
@@ -3857,6 +3857,9 @@ func (p *Program) advanceRaw(data []byte, startI, n int, initCtx ContextFlag, op
 				if z.raw.needs(b, sc.rawTrack.acState, i) {
 					z.raw.push(b, sc.rawTrack.acState, i)
 				}
+			}
+			if sc.reduction.active {
+				sc.reduction.consume(b, i, sc.scopes)
 			}
 			if sc.envelopes != nil && sc.envelopes.raw.active {
 				sc.envelopes.raw.push(b, sc.rawTrack.acState)

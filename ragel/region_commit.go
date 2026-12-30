@@ -26,7 +26,7 @@ func (s *RegionScanner) SetCommit(fn RegionCommit) error {
 // As with Push, a rejected submission receives no notification.
 func (s *RegionScanner) PushCommitted(index int) (bool, error) {
 	d := s.outputs
-	if !s.active() || d == nil || d.commit == nil || d.next.active {
+	if !s.active() || d == nil || d.commit == nil || d.next.active || s.nextReduction.plan != nil {
 		return false, errRegionState
 	}
 	d.next = outputBinding{active: true, commitOnly: true}

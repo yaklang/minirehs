@@ -63,6 +63,9 @@ func (s *RegionScanner) scanShared(out []*Scratch) error {
 			if m.dirty {
 				*m = regionSharing{enabled: true}
 			}
+			for j, lane := range out {
+				lane.reduction.begin(s.reductionFor(j), len(data[j]))
+			}
 			return s.program.scanStreamBatchWS(data, s.ctx, s.opts, out, s.decoding, s.ensureExecWS())
 		}
 	}
@@ -84,12 +87,12 @@ func (s *RegionScanner) scanShared(out []*Scratch) error {
 		id := m.buckets[key]
 		if id > 8 {
 			j := int(id) - 9
-			if mode == s.decoding.at(j) && role == s.roles[j] && pol == s.fastPolicies[j] && bytes.Equal(d, data[j]) {
+			if mode == s.decoding.at(j) && role == s.roles[j] && pol == s.fastPolicies[j] && s.reductionFor(i) == s.reductionFor(j) && bytes.Equal(d, data[j]) {
 				ref[i] = id
 				duplicate = true
 				continue
 			}
-		} else if id != 0 && mode == m.modes[id-1] && role == m.roles[id-1] && pol == m.policies[id-1] && bytes.Equal(d, m.data[id-1]) {
+		} else if id != 0 && mode == m.modes[id-1] && role == m.roles[id-1] && pol == m.policies[id-1] && s.reductionFor(i) == s.lanes[id-1].reduction.key && bytes.Equal(d, m.data[id-1]) {
 			ref[i] = id
 			duplicate = true
 			free &^= 1 << (id - 1)
@@ -108,6 +111,9 @@ func (s *RegionScanner) scanShared(out []*Scratch) error {
 			m.data[i], m.modes[i], m.roles[i], m.policies[i] = d, s.decoding.at(i), s.roles[i], s.fastPolicies[i]
 			m.epochs[i] = s.stats.Scanned + i + 1
 			m.buckets[ref[i]-miss] = uint8(i + 1)
+		}
+		for j, lane := range out {
+			lane.reduction.begin(s.reductionFor(j), len(data[j]))
 		}
 		return s.program.scanStreamBatchWS(data, s.ctx, s.opts, out, s.decoding, s.ensureExecWS())
 	}
@@ -133,6 +139,7 @@ func (s *RegionScanner) scanShared(out []*Scratch) error {
 			sc.roleSkipSubs = s.roleSkipFor(role)
 			sc.positionRequest = s.positions()
 			sc.fastPolicy = pol
+			sc.reduction.begin(s.reductionFor(i), len(d))
 			out[i] = sc
 			inputs[n], lanes[n] = d, sc
 			modes |= regionModes(mode) << (n * 8)

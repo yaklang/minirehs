@@ -61,6 +61,7 @@ type regionArena struct {
 }
 
 type RegionScanner struct {
+	nextReduction   reductionKey
 	program         *Program
 	ctx             ContextFlag
 	opts            StreamOptions
@@ -266,6 +267,8 @@ func (s *RegionScanner) push(index int, data []byte, mode regionMode) (bool, err
 	s.nextSyntax = 0
 	role := s.nextRole
 	s.nextRole = 0
+	reduction := s.nextReduction
+	s.nextReduction = reductionKey{}
 	fastPolicy := s.nextFastPolicy
 	s.nextFastPolicy = 0
 	if !s.active() {
@@ -285,6 +288,7 @@ func (s *RegionScanner) push(index int, data []byte, mode regionMode) (bool, err
 			d.slots[curPending] = b
 			d.next = outputBinding{}
 		}
+		d.slots[curPending].reduction = reduction
 	}
 	if (s.limits.MaxRegions > 0 && s.stats.Scanned+curPending >= s.limits.MaxRegions) ||
 		(s.limits.MaxBytes > 0 && len(data) > s.limits.MaxBytes-s.stats.Bytes) {
@@ -420,6 +424,9 @@ func (s *RegionScanner) Flush() error {
 		lanes[i].roleSkipSubs = s.roleSkipFor(r)
 		lanes[i].positionRequest = s.positions()
 		lanes[i].fastPolicy = s.fastPolicies[i]
+		if !s.shared.enabled {
+			lanes[i].reduction.begin(s.reductionFor(i), len(s.data[i]))
+		}
 		if WorkEnabled {
 			s.workLane(lanes[i], s.ids[i])
 		}
@@ -548,6 +555,7 @@ func (s *RegionScanner) flushArena() error {
 			lanes[i].roleSkipSubs = s.roleSkipFor(r)
 			lanes[i].positionRequest = s.positions()
 			lanes[i].fastPolicy = a.policies[i]
+			lanes[i].reduction.begin(s.reductionFor(i), len(a.data[i]))
 			if WorkEnabled {
 				s.workLane(lanes[i], a.ids[i])
 			}
@@ -586,7 +594,7 @@ func (s *RegionScanner) flushArena() error {
 				h = arenaBucket128(d)
 				if a.bucketEpoch[h] == a.bucketGen {
 					j := a.buckets[h]
-					if a.modes[i] == a.modes[j] && a.roles[i] == a.roles[j] && a.policies[i] == a.policies[j] &&
+					if a.modes[i] == a.modes[j] && a.roles[i] == a.roles[j] && a.policies[i] == a.policies[j] && s.reductionFor(i) == s.reductionFor(int(j)) &&
 						bytes.Equal(d, a.data[j]) {
 						a.canonLane[i] = a.canonLane[j]
 						if WorkEnabled && s.outputs != nil && s.outputs.work != nil {
@@ -602,6 +610,7 @@ func (s *RegionScanner) flushArena() error {
 			sc.roleSkipSubs = s.roleSkipFor(r)
 			sc.positionRequest = s.positions()
 			sc.fastPolicy = a.policies[i]
+			sc.reduction.begin(s.reductionFor(i), len(d))
 			if WorkEnabled {
 				s.workLane(sc, a.ids[i])
 			}
@@ -730,6 +739,7 @@ func (s *RegionScanner) placeLongLanes(out *[8]*Scratch, first int) {
 }
 
 func (s *RegionScanner) abort() {
+	s.nextReduction = reductionKey{}
 	if s.shared.dirty {
 		s.shared = regionSharing{}
 	} else {

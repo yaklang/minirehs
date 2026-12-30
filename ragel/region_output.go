@@ -13,6 +13,7 @@ type RegionIdentity struct {
 // individual decisions and spans when retaining results past this point.
 // A zero output or a missing track never establishes absence.
 type RegionOutput struct {
+	lease     uint64
 	delivery  *regionDelivery
 	source    RegionSource
 	origin    FieldOrigin
@@ -430,6 +431,7 @@ type RegionReceiver func(RegionOutput)
 type RegionWindowRefocus func(out RegionOutput) (relFrom, relTo, minWidth int, tighten bool, opts StreamOptions, ok bool)
 
 type outputBinding struct {
+	reduction                     reductionKey
 	field                         RegionIdentity
 	fieldRole                     FieldRole
 	active, exclusive, commitOnly bool
@@ -586,7 +588,8 @@ func (s *RegionScanner) deliverWithSource(slot, index int, data []byte, sc *Scra
 					a.prepare(d, sc, data)
 				}
 			}
-			out := RegionOutput{delivery: d, index: index, field: b.field, width: len(data), fieldRole: b.fieldRole, lane: sc, origin: IdentifyField(data)}
+			sc.reduction.end()
+			out := RegionOutput{delivery: d, lease: d.lease, index: index, field: b.field, width: len(data), fieldRole: b.fieldRole, lane: sc, origin: IdentifyField(data)}
 			if arenaSrc.slot != 0 {
 				out.source = arenaSrc
 			} else if s.shared.dirty && sc.regionLaneIndex < 8 && s.shared.epochs[sc.regionLaneIndex] > 0 {
@@ -714,6 +717,7 @@ func (s *RegionScanner) prepareRefocus(d *regionDelivery, index int, field Regio
 	d.focus.activeData = sub
 	d.focus.activeLane = d.focusLane
 	d.activeFocus = RegionOutput{
+		lease:     d.focus.lease,
 		delivery:  d.focus,
 		index:     index,
 		field:     field,
