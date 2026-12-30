@@ -54,7 +54,21 @@ func CompileSourcePlan(p *ActivationPlan, symbols *SymbolPlan, factory func() So
 	return &SourcePlan{p, symbols, factory}, nil
 }
 
+// SpellingPatch contains one-to-one substitutions committed by a
+// downstream transport. A literal separator and a translated separator
+// can share a byte value but have different source identities.
+type SpellingPatch struct {
+	width int
+	edits []sourceEdit
+}
+
+func (p *SpellingPatch) reset(n int) { p.width = n; p.edits = p.edits[:0] }
+func (p *SpellingPatch) record(at int, c byte) {
+	p.edits = append(p.edits, sourceEdit{at: at, scalar: rune(c)})
+}
+
 type sourceBinding struct {
+	patch                []sourceEdit
 	plan                 *SourcePlan
 	start, width, output int
 	edits                []sourceEdit
@@ -64,6 +78,12 @@ type sourceBinding struct {
 // spelling of [start,end). The bounds must name complete units. Matching
 // normalized bytes alone cannot prove equality of two source spellings.
 func (t *SpellingTape) SubscribeNext(s *RegionScanner, start, end int, p *SourcePlan) error {
+	return t.SubscribePatched(s, start, end, p, nil)
+}
+
+// SubscribePatched selects a source window before a second, width-preserving
+// transformation. Edits from both sources are merged on the live cursor.
+func (t *SpellingTape) SubscribePatched(s *RegionScanner, start, end int, p *SourcePlan, patch *SpellingPatch) error {
 	if s == nil || !s.outputs.listening() || s.nextReduction.plan == nil || s.nextReduction.source != nil {
 		return errRegionState
 	}
@@ -82,7 +102,13 @@ func (t *SpellingTape) SubscribeNext(s *RegionScanner, start, end int, p *Source
 	if first > 0 {
 		delta -= edits[first-1].removed
 	}
+	if patch != nil && patch.width != end-start-delta {
+		return errRegionConfig
+	}
 	s.nextReduction.source = &sourceBinding{plan: p, start: start, width: end - start, output: end - start - delta, edits: edits[first:last:last]}
+	if patch != nil {
+		s.nextReduction.source.patch = patch.edits
+	}
 	return nil
 }
 
@@ -122,8 +148,12 @@ func (v *sourceLane) start(key reductionKey) {
 		v.classifier.BeginSource(b.width)
 	}
 }
-func (v *sourceLane) step(b byte) {
+func (v *sourceLane) step(b byte, i int) {
 	m := v.binding
+	if len(m.patch) != 0 && m.patch[0].at == i {
+		b = byte(m.patch[0].scalar)
+		m.patch = m.patch[1:]
+	}
 	if v.next < len(m.edits) {
 		e := m.edits[v.next]
 		if e.at-m.start == v.pos {
@@ -160,7 +190,7 @@ func (v *sourceLane) emit(c byte) {
 func (v *sourceLane) finish() {
 	b := v.binding
 	v.binding = nil
-	if v.pos != b.width || v.next != len(b.edits) {
+	if v.pos != b.width || v.next != len(b.edits) || len(b.patch) != 0 {
 		return
 	}
 	if v.plan != nil {

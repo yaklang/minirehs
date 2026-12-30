@@ -92,3 +92,66 @@ func TestSpellingProducts(t *testing.T) {
 		}
 	}
 }
+
+func TestSpellingPatch(t *testing.T) {
+	p, _ := regionProgram(t)
+	rs, err := p.NewRegionScanner()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rs.Close()
+	form, err := ragel.CompileFormPlan(ragel.FormSpec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	builds := 0
+	plan, err := ragel.CompileRegionReduction(1, func() *cursorSum { return &cursorSum{passes: &builds} })
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, text := range []string{"𝑎𝑏 + c", "𝑎𝑏+   +c", "+ +𝑎+𝑏++ + ++++++  + a + b++ +"} {
+		raw := []byte("k=" + text)
+		folded, _, _, tape := ragel.FoldMathSpelling(raw, nil, nil, true, nil)
+		clear(raw)
+		c := form.Read(folded)
+		var field ragel.FormPair
+		if !c.Next(&field, nil) {
+			t.Fatal("form")
+		}
+		var changes ragel.SpellingPatch
+		input := make([]byte, field.End-2)
+		if change, ok := c.CopyWithEdits(input, 2, field.End, &changes); !change || !ok {
+			t.Fatal("copy")
+		}
+		clear(folded)
+		seen := 0
+		if err = rs.BeginOptionsOutputs(0, ragel.StreamOptions{}, ragel.RegionLimits{}, func(out ragel.RegionOutput) {
+			seen++
+			x, ok := plan.Lookup(ragel.ProductsOf(out).Source())
+			var sum uint64
+			for _, b := range []byte(text) {
+				sum = sum*131 + uint64(b)
+			}
+			if !ok || x.sum != sum || x.position != len(text) {
+				t.Fatalf("inconsistent source width %d", len(text))
+			}
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err = plan.SubscribeNext(rs, 1); err != nil {
+			t.Fatal(err)
+		}
+		if err = tape.SubscribePatched(rs, 3, len(raw), nil, &changes); err == nil {
+			t.Fatal("split codepoint")
+		}
+		if err = tape.SubscribePatched(rs, 2, len(raw), nil, &changes); err != nil {
+			t.Fatal(err)
+		}
+		if ok, err := rs.Push(0, input); !ok || err != nil {
+			t.Fatal("push")
+		}
+		if _, err = rs.Finish(); err != nil || seen != 1 {
+			t.Fatal("expected one result")
+		}
+	}
+}

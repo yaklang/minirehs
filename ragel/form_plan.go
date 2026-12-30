@@ -147,6 +147,16 @@ func (c *FormCursor) Details() FormDetails { return c.details }
 // ledger fills, translate the remaining bytes while copying them, without
 // a second scan of the destination.
 func (c *FormCursor) Copy(dst []byte, start, end int) (changed, ok bool) {
+	return c.CopyWithEdits(dst, start, end, nil)
+}
+
+// CopyWithEdits records only actual substitutions during materialization.
+// The optional patch can be composed with an earlier width projection.
+// Positions are relative to this field. An invalid span does not emit edits.
+func (c *FormCursor) CopyWithEdits(dst []byte, start, end int, patch *SpellingPatch) (changed, ok bool) {
+	if patch != nil {
+		patch.reset(end - start)
+	}
 	if start < c.start || end < start || end > c.end || end-start > len(dst) {
 		return false, false
 	}
@@ -162,12 +172,18 @@ func (c *FormCursor) Copy(dst []byte, start, end int) (changed, ok bool) {
 	for _, pos := range c.plus[:c.count] {
 		if pos >= start && pos < end {
 			dst[pos-start] = ' '
+			if patch != nil {
+				patch.record(pos-start, '+')
+			}
 			changed = true
 		}
 	}
 	for i := split; i < end; i++ {
 		ch := c.data[i]
 		if ch == '+' {
+			if patch != nil {
+				patch.record(i-start, ch)
+			}
 			ch = ' '
 			changed = true
 		}

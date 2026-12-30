@@ -154,7 +154,7 @@ func (r *regionReduction) consume(b byte, i int, scopes *scopeViews) {
 	}
 	r.seen++
 	if r.emitsSource {
-		r.source.step(b)
+		r.source.step(b, i)
 	}
 	v := RegionSymbol{Byte: b, Offset: i}
 	if scopes != nil {
@@ -183,7 +183,7 @@ func (r *regionReduction) end() {
 		// Keep the origin identity in the alias key through the last
 		// borrow. A primary-only field may have identical normalized
 		// bytes. It must never acquire this secondary product.
-		r.key.source.edits = nil
+		r.key.source.edits, r.key.source.patch = nil, nil
 	}
 	r.active = false
 	r.sealed = true
