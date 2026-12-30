@@ -336,6 +336,7 @@ func (s *GrammarStream) longRaw(a *spanProgram, row *wideProgram, src []byte, b 
 	l := &s.raw
 	r, hist := &l.terminal, &l.aggregate
 	var rawAct *flowField
+	var selected *effectiveColumn
 	var rawActAllowed bool
 	if x := s.listeners; x != nil {
 		if x.stride.p != nil || x.grams.plan != nil {
@@ -344,6 +345,9 @@ func (s *GrammarStream) longRaw(a *spanProgram, row *wideProgram, src []byte, b 
 		if x.actions.plan != nil {
 			rawActAllowed = x.effective == nil || s.field.Derived.View == RawView || s.joined
 			if rawActAllowed {
+				selected = x.liveSelector(pos)
+			}
+			if rawActAllowed && selected == nil {
 				probeCap := capBytes
 				if !a.universal || s.joined || f != nil {
 					if sel := x.actions.plan.selection; sel != nil {
@@ -407,7 +411,7 @@ func (s *GrammarStream) longRaw(a *spanProgram, row *wideProgram, src []byte, b 
 	state := l.ac[0]
 	n := 0
 	t := s.plan.surface
-	if useWideHist && !s.joined && a.universal && member == nil && capBytes >= 640 && hist.out.Width == v.Bytes {
+	if selected == nil && useWideHist && !s.joined && a.universal && member == nil && capBytes >= 640 && hist.out.Width == v.Bytes {
 		dn, db := s.longRawDelayed(a, row, src[:capBytes], b, pos, r, hist)
 		if rawAct != nil && dn > 0 {
 			rawAct.commitFastActionSlice(src[:dn], pos, true)
@@ -431,7 +435,7 @@ func (s *GrammarStream) longRaw(a *spanProgram, row *wideProgram, src []byte, b 
 		}
 
 		// Out-of-line fast contiguous non-ASCII (>=128) run handler (zero L1I bloat, zero register spills in longRaw).
-		if b >= 128 && row.fastNonASCIIRaw && member == nil && !l.escape && !st.pending && !st.infix && !l.expr.pending && !l.expr.number.active {
+		if selected == nil && b >= 128 && row.fastNonASCIIRaw && member == nil && !l.escape && !st.pending && !st.infix && !l.expr.pending && !l.expr.number.active {
 			if k, nextB, ok := s.longRawNonASCII(row, src[n:capBytes], b, pos+n, r, hist, useWideHist, state, fs); ok {
 				state, fs, at, first, prev, base = 0, 0, 0, 0, 0, 0
 				n += k
@@ -531,6 +535,9 @@ func (s *GrammarStream) longRaw(a *spanProgram, row *wideProgram, src []byte, b 
 					if q >= 32768 {
 						s.longRawMatch(&mc, state, n)
 					}
+					if selected != nil {
+						selected.selectSymbol(b)
+					}
 					n++
 					if n == capBytes {
 						break
@@ -606,6 +613,9 @@ func (s *GrammarStream) longRaw(a *spanProgram, row *wideProgram, src []byte, b 
 							if q >= 32768 {
 								s.longRawMatch(&mc, state, n)
 							}
+							if selected != nil {
+								selected.selectSymbol(b)
+							}
 							n++
 							if n == fastCap {
 								if n < len(src) {
@@ -641,6 +651,9 @@ func (s *GrammarStream) longRaw(a *spanProgram, row *wideProgram, src []byte, b 
 							state = q & 32767
 							if q >= 32768 {
 								s.longRawMatch(&mc, state, n)
+							}
+							if selected != nil {
+								selected.selectSymbol(b)
 							}
 							n++
 							if n == fastCap {
@@ -685,6 +698,9 @@ func (s *GrammarStream) longRaw(a *spanProgram, row *wideProgram, src []byte, b 
 							state = q & 32767
 							if q >= 32768 {
 								s.longRawMatch(&mc, state, n)
+							}
+							if selected != nil {
+								selected.selectSymbol(b)
 							}
 							n++
 							if n == fastCap {
@@ -777,6 +793,9 @@ func (s *GrammarStream) longRaw(a *spanProgram, row *wideProgram, src []byte, b 
 					state = q & 32767
 					if q >= 32768 {
 						s.longRawMatch(&mc, state, n)
+					}
+					if selected != nil {
+						selected.selectSymbol(b)
 					}
 					n++
 					if n == capBytes {
@@ -1047,6 +1066,9 @@ func (s *GrammarStream) longRaw(a *spanProgram, row *wideProgram, src []byte, b 
 			v.Bytes++
 		}
 		l.last = b
+		if selected != nil {
+			selected.selectSymbol(b)
+		}
 		n++
 		if n == capBytes {
 			if n < len(src) {
@@ -1072,6 +1094,7 @@ func (s *GrammarStream) longRaw(a *spanProgram, row *wideProgram, src []byte, b 
 	if rawAct != nil && n > 0 {
 		rawAct.commitFastActionSlice(src[:n], pos, true)
 	}
+
 	s.field.RawEnd += n
 	s.stats.RawBytes += n
 	s.stats.MatcherSteps += n

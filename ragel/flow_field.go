@@ -488,3 +488,25 @@ func (f *flowField) deliverWithSel(sink FlowSink, a *FlowStats, fold ActionFold,
 	}
 
 }
+
+// liveSelector binds the existing run and sample subscriber to a
+// contiguous span. After the short partition has closed no new shadow
+// can need a copy of the in-progress lexical state. For shorter inputs
+// fork must still see the exact pre-transition state.
+func (f *flowField) liveSelector(pos int) *effectiveColumn {
+	c := f.effective
+	if !f.selActive || f.selection == nil || f.selection.plan == nil || !f.actions.deferred || f.actions.status != 0 ||
+		c == nil || c.owner != f || c.nextPhysical != pos ||
+		f.actions.plan.parts == nil || f.actionSource().Bytes < f.actions.plan.parts.Short {
+		return nil
+	}
+	return c
+}
+
+// selectSymbol is valid only for identity edges of an already bound
+// effective column. These never add an entry to the origin map.
+func (c *effectiveColumn) selectSymbol(b byte) {
+	f := c.owner
+	f.selection.put(f, b)
+	c.nextPhysical++
+}

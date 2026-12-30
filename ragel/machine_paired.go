@@ -1212,7 +1212,7 @@ func (s *GrammarStream) pairedFolds(a *spanProgram) pairedFolds {
 			return pairedFolds{}
 		}
 		if actions := x.actions.plan; actions != nil {
-			if x.effective == nil || !x.actions.deferred || x.selActive || x.actions.status != 0 {
+			if x.effective == nil || !x.actions.deferred || x.actions.status != 0 {
 				return pairedFolds{}
 			}
 			pair.act = x
@@ -1277,10 +1277,18 @@ func (s *GrammarStream) pairedRun(a *spanProgram, pair *pairedFolds, src []byte,
 	}
 	var action []byte
 	var carry int
+	var selected *effectiveColumn
 	rawAct := pair.act
+	if rawAct != nil && rawAct.selActive {
+		selected = rawAct.liveSelector(pos)
+		if selected == nil {
+			return 0, b
+		}
+		rawAct = nil
+	}
 	if rawAct != nil {
 		x := rawAct
-		if x.selActive || !x.actions.deferred || x.actions.status != 0 || x.effective.nextPhysical != pos || x.selCount || (x.selThreshold != 0 && a.sym[x.selToggle] != 0) {
+		if !x.actions.deferred || x.actions.status != 0 || x.effective.nextPhysical != pos || x.selCount || (x.selThreshold != 0 && a.sym[x.selToggle] != 0) {
 			return 0, b
 		}
 		used := len(x.actions.raw)
@@ -1463,6 +1471,9 @@ func (s *GrammarStream) pairedRun(a *spanProgram, pair *pairedFolds, src []byte,
 			run++
 		}
 		prior, last = last, b
+		if selected != nil {
+			selected.selectSymbol(b)
+		}
 		n++
 		if n == capSpan {
 			break
@@ -1524,6 +1535,9 @@ func (s *GrammarStream) pairedRun(a *spanProgram, pair *pairedFolds, src []byte,
 					run++
 				}
 				prior, last = last, b
+				if selected != nil {
+					selected.selectSymbol(b)
+				}
 				n++
 				if n == capSpan {
 					break
@@ -1627,6 +1641,7 @@ func (s *GrammarStream) pairedRun(a *spanProgram, pair *pairedFolds, src []byte,
 			rawAct.selLast, rawAct.selRun = last, run
 		}
 	}
+
 	s.field.RawEnd += n
 	s.stats.RawBytes += n
 	s.stats.DerivedBytes += n

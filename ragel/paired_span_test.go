@@ -317,3 +317,39 @@ func TestPairedInternalTransitions(t *testing.T) {
 		}
 	}
 }
+
+// A long identity span after activation still belongs to the live
+// selector. Exercise both an omitted run and a gap in its physical map.
+func TestPairedLiveSelectorAcrossShortBoundary(t *testing.T) {
+	p := pairedTestPlan(t, ProjectPercent, 4096, 4, 17)
+	var a, b FlowCursor
+	for _, esc := range []string{"", "%41"} {
+		for _, width := range []int{14, 15, 16, 17, 18, 63, 64, 65, 192, 1025} {
+			data := []byte("k@" + esc + strings.Repeat("vK7", (width+2)/3)[:width] + strings.Repeat("y", 17) + "%2A" + strings.Repeat("Ax8", 41) + strings.Repeat("Z", 37) + "|i@ok")
+			for _, cut := range []int{0, width - 1, width + 2, width + 9, width + 32, len(data)} {
+				var bulk, one pairedTrace
+				if a.Reset(p, 1, 43, &bulk) != nil || b.Reset(p, 1, 43, &one) != nil {
+					t.Fatal("reset")
+				}
+				for _, x := range [][2]int{{0, cut}, {cut, len(data)}} {
+					if x[1] == x[0] {
+						continue
+					}
+					buf := bytes.Clone(data[x[0]:x[1]])
+					if n, e := a.Feed(buf, x[1] == len(data)); n != len(buf) || e != nil {
+						t.Fatalf("block: %d %v", n, e)
+					}
+					clear(buf)
+				}
+				for i := range data {
+					if n, e := b.Feed(data[i:i+1], i+1 == len(data)); n != 1 || e != nil {
+						t.Fatalf("symbol: %d %v", n, e)
+					}
+				}
+				if !reflect.DeepEqual(bulk, one) || len(bulk.action) != 2 || !bulk.action[0].Reduced || a.Stats() != b.Stats() {
+					t.Fatalf("escape=%q width=%d cut=%d fields=%v spans=%v actions=%v counts=%v", esc, width, cut, reflect.DeepEqual(bulk.fields, one.fields), reflect.DeepEqual(bulk.spans, one.spans), reflect.DeepEqual(bulk.action, one.action), a.Stats() == b.Stats())
+				}
+			}
+		}
+	}
+}

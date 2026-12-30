@@ -190,21 +190,24 @@ func (s *GrammarStream) runSymbols(a *spanProgram, src []byte, b byte, pos int, 
 	var term *flowFold
 	var roll *rollupState
 	var rawAct *flowField
+	var selected *effectiveColumn
 	if x := s.listeners; x != nil {
 		if x.grams.plan != nil || x.stride.p != nil {
 			return 0, b
 		}
 		if x.actions.plan != nil && (x.effective == nil || s.field.Derived.View == RawView || s.joined) {
-			probeCap := capBytes
-			if probeCap > 64 {
-				probeCap = 64
+			if selected = x.liveSelector(pos); selected == nil {
+				probeCap := capBytes
+				if probeCap > 64 {
+					probeCap = 64
+				}
+				lim := x.fastActionPrefix(src[:probeCap], pos, true)
+				if lim == 0 {
+					return 0, b
+				}
+				capBytes = lim
+				rawAct = x
 			}
-			lim := x.fastActionPrefix(src[:probeCap], pos, true)
-			if lim == 0 {
-				return 0, b
-			}
-			capBytes = lim
-			rawAct = x
 		}
 		term = &x.raw
 	} else if s.terminalActive {
@@ -372,6 +375,9 @@ func (s *GrammarStream) runSymbols(a *spanProgram, src []byte, b byte, pos int, 
 				l.accept(s, v, direct, pos+n+1)
 			}
 		}
+		if selected != nil {
+			selected.selectSymbol(b)
+		}
 		n++
 		if n == len(src) {
 			break
@@ -439,6 +445,7 @@ func (s *GrammarStream) runSymbols(a *spanProgram, src []byte, b byte, pos int, 
 	if rawAct != nil && n > 0 {
 		rawAct.commitFastActionSlice(src[:n], pos, true)
 	}
+
 	s.field.RawEnd += n
 	s.stats.RawBytes += n
 	s.stats.MatcherSteps += n
