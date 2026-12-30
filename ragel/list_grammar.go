@@ -650,8 +650,8 @@ func (e *ListEvent) commitFragment(f *GrammarPlan, bounds uint32) {
 	if e.First {
 		role = ListFirstFragment
 	}
-	action := grammarEval{plan: f, field: FieldFacts{Role: role, Raw: ViewFacts{
-		Words: e.FragmentWords, Classes: f.lex.classify(e.FragmentWords), Boundaries: bounds | MorphBoundEOF}}}
+	action := grammarEval{plan: f, field: MachineField{FieldFacts: FieldFacts{Role: role, Raw: ViewFacts{
+		Words: e.FragmentWords, Classes: f.lex.classify(e.FragmentWords), Boundaries: bounds | MorphBoundEOF}}}}
 	action.commit()
 	e.FragmentFacts |= action.field.Facts
 }

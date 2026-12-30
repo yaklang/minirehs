@@ -182,6 +182,11 @@ func (l *surfaceCursor) surface(t *surfaceTable, v *ViewFacts, b byte) bool {
 	if v.Words&t.Interior != 0 {
 		st.priorMarker = true
 	}
+	return l.surfaceTransition(t, v, b, prev)
+}
+
+func (l *surfaceCursor) surfaceTransition(t *surfaceTable, v *ViewFacts, b, prev byte) bool {
+	st := &l.surfaceState
 	if st.line {
 		if b == t.LineEnd {
 			st.line = false
@@ -256,4 +261,29 @@ func (l *surfaceCursor) finishSurface(t *surfaceTable, v *ViewFacts) {
 	v.Surface.ValidUTF8 = t.CheckUTF8 && l.surfaceState.utf8 == 0
 	v.Surface.Unclosed = l.quote != 0
 	v.Surface.Marked = v.Words&t.Markers != 0 || l.surfaceState.priorMarker && v.Bytes >= t.Minimum
+}
+
+// All commutative properties are homomorphisms of the terminal histogram.
+// They are materialized before yielding the cursor. No input is replayed.
+func (h *frequencyTable) aggregateSurface(t *surfaceTable, v *ViewFacts) {
+	o := &v.Surface
+	o.Count, o.Distinct, o.Quotes = 0, 0, 0
+	o.Totals = [8]uint32{}
+	for i, n := range h {
+		if n == 0 {
+			continue
+		}
+		v.Mask[i>>6] |= 1 << (i & 63)
+		o.Flags |= t.Flags[i]
+		if t.Counted[i] {
+			o.Count += n
+			o.Distinct++
+		}
+		if t.flags[i]&surfaceQuote != 0 {
+			o.Quotes += n
+		}
+		for a := t.Totals[i]; a != 0; a &= a - 1 {
+			o.Totals[mbits.TrailingZeros8(a)] += uint32(n)
+		}
+	}
 }

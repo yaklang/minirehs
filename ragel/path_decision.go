@@ -41,9 +41,9 @@ func compilePathDecisions(p *GrammarPlan) (d pathDecisions) {
 }
 
 func (p *GrammarPlan) pathResult(role Role, prior, words uint64, classes Class, boundaries uint32) uint64 {
-	eval := grammarEval{plan: p, prior: prior, field: FieldFacts{Role: role, Raw: ViewFacts{
+	eval := grammarEval{plan: p, prior: prior, field: MachineField{FieldFacts: FieldFacts{Role: role, Raw: ViewFacts{
 		Words: words, Classes: classes, Boundaries: boundaries | MorphBoundEOF,
-	}}}
+	}}}}
 	eval.commit()
 	return eval.field.Facts
 }

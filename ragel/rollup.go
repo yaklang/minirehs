@@ -79,18 +79,14 @@ type rollupEdge struct {
 	counts, channels uint64
 }
 
-type rollupRow struct {
-	local [2]uint8
-	close uint8 // one-based lane closing at this byte, or zero
-}
-
-// RollupPlan is immutable after compilation. Rows hold one-based local
-// offsets in the two alternating windows, zero for an inactive window.
+// Each window is a mask over at most 64 committed positions.
+// No window work is needed if the final width cannot expose Spread.
 type RollupPlan struct {
 	population  *Population
 	symbols     [256]rollupOp
 	edges       [16][16]rollupEdge
-	rows        [64]rollupRow
+	windows     [64]uint64
+	counts      [65]uint8
 	limit       int
 	invWindow   float64
 	window      uint8
@@ -179,11 +175,11 @@ func CompileRollup(spec RollupSpec) (*RollupPlan, error) {
 	}
 	if w := spec.Window; w != 0 && 2*w <= p.limit {
 		p.invWindow = 1 / float64(w)
-		for start, lane := 0, 0; start+w <= p.limit; start, lane = start+w/2, 1-lane {
-			for i := 0; i < w; i++ {
-				p.rows[start+i].local[lane] = uint8(i + 1)
+		for i, base := 0, 0; base+w <= p.limit; i, base = i+1, base+w/2 {
+			p.windows[i] = (uint64(1)<<uint(w) - 1) << uint(base)
+			for n := max(base+w, 2*w); n <= p.limit; n++ {
+				p.counts[n] = uint8(i + 1)
 			}
-			p.rows[start+w-1].close = uint8(lane + 1)
 		}
 	} else {
 		p.window = 0
@@ -197,38 +193,30 @@ func CompileRollup(spec RollupSpec) (*RollupPlan, error) {
 // counter index. No symbol sequence or window contents are buffered.
 const rollupMultiple = 1 << 7
 
-type rollupBin struct {
-	frequency uint8
-	first     [2]uint8
-}
-
-type rollupWindow struct {
-	counts   [32]uint8
-	repeated uint32
-}
-
 type rollupState struct {
 	compactRollup
 	wide frequencyTable
+	// Initialized on second occurrence. Singletons use just the index.
+	positions [32]uint64
 }
 type compactRollup struct {
-	plan           *RollupPlan
-	out            Rollup
-	halves         [2]uint64
-	groups         [6]uint64
-	repeated       [4]uint64
-	low, high      float64
+	histogram bool
+	plan      *RollupPlan
+	out       Rollup
+	halves    [2]uint64
+	groups    [6]uint64
+	repeated  [4]uint64
+
 	history, gram  uint32
 	previous, used uint8
-	windows        [2]rollupWindow
-	index          [256]uint8
-	bins           [32]rollupBin
+
+	index [256]uint8
 }
 
 func (r *rollupState) reset(p *RollupPlan) {
 	// Wide counters are initialized at promotion only. Resetting a
 	// short column never pays for an unused wide alphabet.
-	r.compactRollup = compactRollup{plan: p, low: 8}
+	r.compactRollup = compactRollup{plan: p}
 }
 
 func (r *rollupState) put(b byte) {
@@ -241,7 +229,7 @@ func (r *rollupState) put(b byte) {
 	}
 	// Promotion commits the compact prefix once. The rest of the
 	// field only extends the full-width histogram.
-	if i > p.limit {
+	if r.histogram {
 		r.wide[b]++
 		return
 	}
@@ -255,6 +243,7 @@ func (r *rollupState) compactByte(p *RollupPlan, i int, b byte) {
 			return
 		}
 		r.promote()
+		r.histogram = true
 		r.wide[b]++
 		return
 	}
@@ -268,10 +257,10 @@ func (r *rollupState) compactByte(p *RollupPlan, i int, b byte) {
 	r.out.Counts += op.counts + edge.counts
 	r.out.Channels += edge.channels
 	r.out.Tags |= op.tags
-	r.halves[0] |= uint64(op.splitA) << i
-	r.halves[1] |= uint64(op.splitB) << i
+	r.halves[0] |= uint64(op.splitA) << (i & 63)
+	r.halves[1] |= uint64(op.splitB) << (i & 63)
 	if p.partitioned {
-		r.groups[p.group[b]] |= uint64(1) << i
+		r.groups[p.group[b]] |= uint64(1) << (i & 63)
 	}
 
 	if i > 0 && byte(r.history) == b {
@@ -286,32 +275,17 @@ func (r *rollupState) compactByte(p *RollupPlan, i int, b byte) {
 	if p.sketch {
 		pushFoldedGram(&r.out.Sketch, &r.gram, i, op.folded)
 	}
-	pos := uint8(i + 1)
-	row := p.rows[i&63]
-	if slot := r.index[b]; slot == 0 {
-		r.index[b] = pos
+	slot := r.index[b]
+	if slot == 0 {
+		r.index[b] = uint8(i + 1)
+	} else if slot&rollupMultiple == 0 {
+		k := r.used & 31
+		r.used++
+		r.positions[k] = uint64(1)<<((slot-1)&63) | uint64(1)<<(i&63)
+		r.index[b] = rollupMultiple | k
+		r.repeated[b>>6] |= 1 << (b & 63)
 	} else {
-		if slot&rollupMultiple == 0 {
-			// The initial offset applies to either window only if
-			// it still falls inside that window's current bounds.
-			k := r.used
-			r.used++
-			r.bins[k] = rollupBin{frequency: 1, first: [2]uint8{slot, slot}}
-			slot = rollupMultiple | k
-			r.index[b] = slot
-			r.repeated[b>>6] |= 1 << (b & 63)
-		}
-		bin := &r.bins[slot&31]
-		bin.frequency++
-		for lane, local := range row.local {
-			if local != 0 {
-				r.windows[lane].add(&bin.first[lane], pos, local)
-			}
-		}
-	}
-	// A new symbol can also be the final byte of a window.
-	if row.close != 0 {
-		r.closeWindow(&r.windows[row.close-1])
+		r.positions[slot&31] |= 1 << (i & 63)
 	}
 }
 
@@ -322,32 +296,30 @@ var rollupWeight = func() (a [len(fieldLog2)]float64) {
 	return
 }()
 
-func (w *rollupWindow) add(first *uint8, pos, local uint8) {
-	base := pos - local
-	if *first <= base {
-		*first = pos
-		return
+// The local sum has a defined order: first occurrence in that
+// particular window. Only repeated symbols contribute nonzero terms.
+func (r *rollupState) spread(p *RollupPlan, count uint8) float64 {
+	var scores [64]uint8
+	low, high := 8., 0.
+	for _, mask := range p.windows[:count] {
+		live := uint64(0)
+		for _, occ := range r.positions[:r.used] {
+			m := occ & mask
+			if m&(m-1) != 0 {
+				scores[bits.TrailingZeros64(m)&63] = uint8(bits.OnesCount64(m))
+				live |= m & -m
+			}
+		}
+		var sum float64
+		for live != 0 {
+			sum += rollupWeight[scores[bits.TrailingZeros64(live)&63]]
+			live &= live - 1
+		}
+		h := max(0., fieldLog2[p.window]-float64(sum*p.invWindow))
+		low = min(low, h)
+		high = max(high, h)
 	}
-	// Store only occurrences beyond the first. A prior use of this
-	// lane cleared every populated slot when that window closed.
-	k := (*first - base - 1) & 31
-	w.counts[k]++
-	w.repeated |= 1 << k
-}
-
-func (r *rollupState) closeWindow(w *rollupWindow) {
-	// Local entropy adds contributions in first-occurrence order. The
-	// bitmap skips singletons without changing floating-point order.
-	var sum float64
-	for mask := w.repeated; mask != 0; mask &= mask - 1 {
-		i := bits.TrailingZeros32(mask)
-		sum += rollupWeight[1+w.counts[i]]
-		w.counts[i] = 0
-	}
-	w.repeated = 0
-	h := max(0., fieldLog2[r.plan.window]-float64(sum*r.plan.invWindow))
-	r.low = min(r.low, h)
-	r.high = max(r.high, h)
+	return high - low
 }
 
 // At most 4096 bytes contribute to a declared distribution. Even if
@@ -401,13 +373,13 @@ func (r *rollupState) finish() Rollup {
 	for j, mask := range r.repeated {
 		for mask != 0 {
 			k := j*64 + bits.TrailingZeros64(mask)
-			sum += rollupWeight[r.bins[r.index[k]&31].frequency]
+			sum += rollupWeight[bits.OnesCount64(r.positions[r.index[k]&31])]
 			mask &= mask - 1
 		}
 	}
 	out.Entropy = max(0., fieldLog2[n]-sum/float64(n))
-	if n >= 2*int(p.window) && r.high > r.low {
-		out.Spread = r.high - r.low
+	if count := p.counts[n]; count != 0 && r.used != 0 {
+		out.Spread = r.spread(p, count)
 	}
 	if p.sketch && n < 3 {
 		endShortGram(&out.Sketch, n, r.gram)

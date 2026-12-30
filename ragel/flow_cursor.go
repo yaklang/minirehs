@@ -13,6 +13,7 @@ type FlowCursor struct {
 const maxFlowNames = 4096
 
 type flowRuntime struct {
+	linkedTail              *ListProgram
 	expectedWidth, keyWidth int
 	source                  *flowSource
 	plan                    *FlowPlan
@@ -157,6 +158,10 @@ func (f *flowRuntime) open(s *GrammarStream, role Role, pos int) {
 		f.property = PropertyLine{Delimiter: -1}
 		f.key.reset()
 	}
+	f.linkedTail = nil
+	if linked && f.group.List != nil && f.source.linkedTail == f.group.List && f.pair.pair.ledger == nil && f.pair.pair.event.Equal >= 0 && pos-f.start == f.pair.pair.event.Equal+1 {
+		f.linkedTail = f.group.List
+	}
 	f.expect = 0
 	id := FlowIdentity{Input: f.kind, Part: f.port.Part, Ordinal: f.stats.Fields, Parent: f.parent, Property: f.property.PropertyIdentity}
 	if f.owner != 0 && f.port.Inherit == f.owner {
@@ -190,6 +195,10 @@ func (f *flowRuntime) open(s *GrammarStream, role Role, pos int) {
 func (f *flowRuntime) put(b byte, pos int, gap bool) {
 	if f.group.List != nil {
 		if !gap {
+			if g := f.linkedTail; g != nil {
+				f.pair.pair.linkedValue(g, b, pos-f.start)
+				return
+			}
 			f.accept(b, pos)
 		}
 	} else if p := f.port.Properties; p != nil {
@@ -301,6 +310,10 @@ func (f *flowRuntime) endItem(pos int) {
 		raw = f.names.space[f.names.used : f.names.used+n]
 	}
 	e := &f.item
+	if f.linkedTail != nil && r.pair.forms {
+		mask := &f.field.stream.field.Raw.Mask
+		r.pair.event.Value.Mask = [2]uint64{mask[0], mask[1]}
+	}
 	r.complete(n, e, raw)
 	e.Start += f.start
 	e.End += f.start
@@ -312,4 +325,42 @@ func (f *flowRuntime) endItem(pos int) {
 		f.field.raw.committed, f.field.raw.hasCommitted = e.ValueID, true
 	}
 	f.separated = true
+}
+
+// A value-only continuation is reachable only after a committed
+// assignment. Preserve leading object handling and exact dictionary
+// transitions. Once the spelling is ruled out, only range-local facts
+// and the final quote position remain. The mask is inherited at commit.
+func (s *listScan) linkedValue(g *ListProgram, b byte, at int) {
+	p := g.fields
+	code := p.table[b]
+	space := code&listTrim != 0
+	i := at - s.event.Equal - 1
+	if !space {
+		s.event.End = at + 1
+	}
+	if i == 0 || s.object || s.literal != 0 || s.event.ValueID != 0 {
+		s.value(g, b, i, space)
+		return
+	}
+	if !space {
+		s.right = code&listQuote != 0
+	}
+	if !s.forms {
+		return
+	}
+	if b >= 128 || p.limit != 0 && i >= p.limit {
+		s.forms = false
+		s.event.Value = ListValue{}
+		return
+	}
+	if s.formState != 0 {
+		s.formState = p.forms.next[s.formState][b]
+	}
+	if i == s.marks.next {
+		s.marks.consume(p.windows, b)
+	}
+	if p.contains != nil {
+		s.words.step(p.contains, b)
+	}
 }

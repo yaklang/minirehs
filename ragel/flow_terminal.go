@@ -20,15 +20,22 @@ func (f *flowFold) terminal(n int) (TerminalFacts, bool) {
 }
 
 func (f *flowFold) snapshot(n int, roll *rollupState) (TerminalFacts, bool) {
+	return f.endColumn(n, roll, nil)
+}
+func (f *flowFold) endColumn(n int, roll *rollupState, alphabet *[4]uint64) (TerminalFacts, bool) {
 	if f.forms == nil || f.word == nil || roll == nil {
 		return TerminalFacts{}, false
 	}
-	out := TerminalFacts{Forms: f.forms.output[f.state], RunHits: f.hits | f.run.span.Hits, FollowedHits: f.followed}
+	out := TerminalFacts{Forms: f.forms.output[f.state], RunHits: f.run.span.Hits, FollowedHits: f.followed}
 	if f.whole && n != 0 {
 		out.Word = FlowWord{Tags: f.run.span.Tags, Hits: f.run.span.Hits, Whole: true}
 	}
 	if roll.plan != nil {
-		out.Rollup = roll.finish()
+		if alphabet != nil && n == roll.out.Width && roll.histogram && n > roll.plan.limit {
+			out.Rollup = Rollup{Width: n, EntropyKnown: true, Entropy: roll.wide.maskedEntropy(n, alphabet)}
+		} else {
+			out.Rollup = roll.finish()
+		}
 	} else {
 		out.Rollup.Width = n
 	}

@@ -325,7 +325,7 @@ func (r *JSONContainerReader) Field() FieldFacts {
 	if r.lex == nil || r.lex.active {
 		return FieldFacts{}
 	}
-	return r.lex.field
+	return r.lex.field.FieldFacts
 }
 func (r *JSONContainerReader) Decoded() []byte {
 	if !r.copied {

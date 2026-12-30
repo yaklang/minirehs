@@ -73,7 +73,7 @@ func (f *flowField) close(sink FlowSink, a *FlowStats) {
 	f.deliver(sink, a, fold)
 }
 func (f *flowField) deliver(sink FlowSink, a *FlowStats, fold ActionFold) {
-	facts := &f.stream.field
+	facts := &f.stream.field.FieldFacts
 	if f.actions.plan != nil {
 		width, surface := facts.Raw.Bytes, facts.Raw.Surface
 		if f.actions.plan.selection != nil {

@@ -135,7 +135,7 @@ func (p *GrammarPlan) specialize() {
 
 func (p *GrammarPlan) compileStart(static []grammarActivation) (a grammarStart) {
 	activate := func(role Role) (active Projection) {
-		e := grammarEval{plan: p, field: FieldFacts{Role: role}}
+		e := grammarEval{plan: p, field: MachineField{FieldFacts: FieldFacts{Role: role}}}
 		for _, t := range static {
 			if e.eval(t.node) == matched {
 				active |= t.enable

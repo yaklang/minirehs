@@ -138,9 +138,12 @@ func (o Op) Unless(bits uint64) Op     { o.exclude |= bits; return o }
 func (o Op) ForClass(classes Class) Op { o.class |= classes; return o }
 
 type machineEdge struct {
-	next uint16
-	take Role
-	ops  []instruction
+	ops     []instruction
+	span    *spanProgram
+	next    uint16
+	take    Role
+	width   uint8
+	lexical bool
 }
 type machineRow struct {
 	table [256]uint16
@@ -282,6 +285,7 @@ func CompileMachine(spec MachineSpec) (*MachinePlan, error) {
 			row.table[b] = fallback
 		}
 	}
+	p.compileSpans()
 	return p, nil
 }
 

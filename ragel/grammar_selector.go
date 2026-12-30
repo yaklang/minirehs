@@ -27,9 +27,9 @@ func CompileSelector(s Schema) (*GrammarPlan, error) {
 // It neither reopens the source nor retains the input facts.
 func (p *GrammarPlan) Project(role Role, raw ViewFacts, media MediaReference) FieldFacts {
 	raw.Classes = p.lex.classify(raw.Words)
-	v := grammarEval{plan: p, media: media, field: FieldFacts{Role: role, Raw: raw}}
+	v := grammarEval{plan: p, media: media, field: MachineField{FieldFacts: FieldFacts{Role: role, Raw: raw}}}
 	v.commit()
-	return v.field
+	return v.field.FieldFacts
 }
 
 // Add commits a single reference using the event origin.

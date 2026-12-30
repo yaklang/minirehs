@@ -214,9 +214,11 @@ type GrammarStream struct {
 }
 
 type grammarEval struct {
-	media            MediaReference
-	plan             *GrammarPlan
-	field            FieldFacts
+	media MediaReference
+	plan  *GrammarPlan
+	// Reserve the delivery header beside the committed facts. A framing
+	// cursor fills the header at emission; grammar-only users read the body.
+	field            MachineField
 	prior, uncertain uint64
 	evaluated        [maxGrammarNodes]grammarTruth
 	truncated        bool
@@ -252,7 +254,7 @@ func (s *GrammarStream) Begin(role Role, rawStart int) error {
 	s.active = true
 	s.truncated = false
 	s.joined = false
-	s.field = FieldFacts{Role: role, RawStart: rawStart, RawEnd: rawStart, Active: s.plan.start.forRole(role)}
+	s.field.FieldFacts = FieldFacts{Role: role, RawStart: rawStart, RawEnd: rawStart, Active: s.plan.start.forRole(role)}
 	sel := s.plan.selection
 	s.terminalActive = s.listeners == nil && s.plan.terminal != nil && (sel == nil || sel.role == role)
 	s.raw.begin(s)
@@ -273,25 +275,27 @@ func (s *GrammarStream) Begin(role Role, rawStart int) error {
 	switch s.field.Active & grammarDecoders {
 	case 0:
 	case ProjectPercent:
-		s.derived.begin(s)
-		s.field.Derived.Expr.State = s.field.Raw.Expr.State
 		s.field.Derived.View = PercentView
-		s.joined = s.field.Active&ProjectIslands != 0 || s.listeners != nil
 	case ProjectForm:
-		s.derived.begin(s)
-		s.field.Derived.Expr.State = s.field.Raw.Expr.State
 		s.field.Derived.View = FormView
-		s.joined = s.field.Active&ProjectIslands != 0 || s.listeners != nil
 	case ProjectJSON:
-		s.derived.begin(s)
-		s.field.Derived.Expr.State = s.field.Raw.Expr.State
 		s.field.Derived.View = JSONView
-		s.joined = s.field.Active&ProjectIslands != 0 || s.listeners != nil
 	default:
 		// Ambiguous transport. Raw evidence survives unchanged.
 		s.field.Status |= Invalid | Recovered
 		s.field.Active &^= grammarDecoders
 		s.stats.Recoveries++
+	}
+	if s.field.Derived.View != RawView {
+		s.field.Derived.Expr.State = s.field.Raw.Expr.State
+		s.joined = s.field.Active&ProjectIslands != 0 || s.listeners != nil
+		// Fork overwrites the whole lane. Joined readers can only ask if
+		// a view is stopped. Pending syntax is shared with the raw lane.
+		if s.joined {
+			s.derived.stopped = false
+		} else {
+			s.derived.begin(s)
+		}
 	}
 	return nil
 }
@@ -319,7 +323,7 @@ func (s *GrammarStream) Status() GrammarStatus {
 	st := s.field.Status | s.field.Raw.Status | s.field.Derived.Status | s.field.Raw.Delivery | s.field.Derived.Delivery
 	if s.active {
 		st |= Partial
-		if s.raw.pending() || s.escape.n != 0 || s.json.pending() || s.field.Derived.View != RawView && s.derived.pending() {
+		if s.raw.pending() || s.escape.n != 0 || s.json.pending() || !s.joined && s.field.Derived.View != RawView && s.derived.pending() {
 			st |= Pending
 		}
 	}
@@ -348,7 +352,11 @@ func (s *GrammarStream) Feed(chunk []byte) error {
 // acceptRaw commits the shared prefix once and reports if the caller
 // should deliver a distinct spelling. Framed streams have validated
 // offsets. They charge raw bytes at commit or at chunk boundaries.
-func (s *GrammarStream) acceptRaw(b byte) bool {
+// An enclosing string decoder may own the transport lane. The remaining
+// paths commit both spellings directly without a second view dispatch.
+func (s *GrammarStream) acceptRaw(b byte)  { s.acceptSymbol(b, true) }
+func (s *GrammarStream) acceptByte(b byte) { s.acceptSymbol(b, false) }
+func (s *GrammarStream) acceptSymbol(b byte, transported bool) {
 	if g := s.sequence; g != nil && g.active {
 		g.put(b)
 	}
@@ -382,7 +390,10 @@ func (s *GrammarStream) acceptRaw(b byte) bool {
 			s.stats.JoinedBytes++
 			s.stats.DerivedBytes++
 			s.raw.consume(s, &s.field.Raw, b, pos, pos+1)
-			return false
+			if !transported && view == JSONView && (b >= 128 || s.json.remaining != 0) {
+				s.json.rawUTF(jsonSink{stream: s}, b)
+			}
+			return
 		}
 		// Copy the finite automaton state at the first transformation. Prefix
 		// events were attributed to both views. No input prefix is retained.
@@ -401,7 +412,18 @@ func (s *GrammarStream) acceptRaw(b byte) bool {
 		s.escape.digit = int8(unhexByte(b))
 	}
 	s.raw.consume(s, &s.field.Raw, b, pos, pos+1)
-	return s.field.Derived.View != RawView && (!s.derived.stopped || s.gramDecoderActive())
+	if transported || s.field.Derived.View == RawView || s.derived.stopped && !s.gramDecoderActive() {
+		return
+	}
+	if s.field.Derived.View == JSONView {
+		s.json.step(jsonSink{stream: s}, b, pos)
+		return
+	}
+	if s.escape.n == 0 && b != '%' && (b != '+' || s.field.Derived.View != FormView) {
+		s.derive(b, pos, pos+1)
+		return
+	}
+	s.decode(b, pos)
 }
 
 // Ending a full derived lane does not retire a live position-index
@@ -425,19 +447,6 @@ func (s *GrammarStream) aliasRaw(view GrammarView) {
 	v.Status |= st
 	v.Transform |= transform
 	v.Boundaries |= boundaries
-}
-
-func (s *GrammarStream) acceptByte(b byte) {
-	pos := s.field.RawEnd
-	if s.acceptRaw(b) {
-		if s.field.Derived.View == JSONView {
-			s.json.step(jsonSink{stream: s}, b, pos)
-		} else {
-			s.decode(b, pos)
-		}
-	} else if s.joined && s.field.Derived.View == JSONView && (b >= 128 || s.json.remaining != 0) {
-		s.json.rawUTF(jsonSink{stream: s}, b)
-	}
 }
 
 func (s *GrammarStream) derive(b byte, start, end int) {
@@ -539,7 +548,7 @@ func (s *GrammarStream) End() (FieldFacts, error) {
 		return FieldFacts{}, errGrammarLifecycle
 	}
 	s.commitView()
-	return s.field, nil
+	return s.field.FieldFacts, nil
 }
 
 // Caller owns the field and has established that it is open. Commit in
@@ -549,7 +558,7 @@ func (s *GrammarStream) commitView() {
 	if s.joined {
 		alias = s.field.Derived.View
 	}
-	f := &s.field
+	f := &s.field.FieldFacts
 	if s.guard != nil && s.guard.output[s.check] == 0 {
 		f.Raw.Status |= Invalid | Recovered
 		s.stats.Recoveries++
@@ -593,7 +602,7 @@ func (s *GrammarStream) commitView() {
 	f.Status = s.Status()
 }
 func (s *grammarEval) commit() {
-	f := &s.field
+	f := &s.field.FieldFacts
 	for _, r := range s.plan.rules {
 		switch s.eval(r.node) {
 		case matched:
@@ -610,7 +619,7 @@ func (s *grammarEval) eval(id uint8) grammarTruth {
 		return z
 	}
 	x := &s.plan.nodes[id]
-	f := &s.field
+	f := &s.field.FieldFacts
 	t := unavailable
 	switch x.op {
 	case condFalse:
@@ -672,11 +681,14 @@ func grammarIdent(b byte) bool { return identClass[b] }
 
 func (l *grammarLane) consume(s *GrammarStream, v *ViewFacts, b byte, start, end int) {
 	if s.terminalActive {
-		l.terminal.put(b)
+		l.terminal.projectWord(b)
 		// A derived spelling may diverge first. Only the raw DFA can
 		// prove that neither fold has a consumer for any suffix.
 		if d := s.plan.selection; d != nil && l == &s.raw && !d.live[l.terminal.state] {
 			s.terminalActive = false
+		} else if l.aggregate.histogram {
+			l.aggregate.wide[b]++
+			l.aggregate.out.Width++
 		} else if l.aggregate.plan != nil {
 			l.aggregate.put(b)
 		}
@@ -706,13 +718,36 @@ func (l *grammarLane) consume(s *GrammarStream, v *ViewFacts, b byte, start, end
 		// Inside a quoted span an ordinary byte updates only surface
 		// counters. Infix, escaping and UTF-8 transitions still need the
 		// full automaton. Outside it the same fold extends an identifier.
-		plain := t != nil && t.plain[b] && !st.pending && !st.line && !st.block && !st.infix && st.utf8 == 0
+		plain := t != nil && t.plain[b] && !st.pending && !st.line && !st.block && !st.infix && (st.utf8 == 0 || st.utf8 == 12)
 		if plain && l.quote != 0 {
 			plain = !l.escape && t.Escape != b
 		} else if plain {
-			plain = !l.expr.pending && !l.expr.number.active && s.escape.n != 2
-			if plain && !l.haveIdent {
-				plain = (b < '0' || b > '9') && s.field.Active&(ProjectGroups|ProjectIslands) != 0 && (v.Expr.State == Unsubscribed || s.plan.expr.numeric[b] != numDigit)
+			// A terminal encoding atom has no pending numeric value. An
+			// observed stream must still emit its transport event. Preserve
+			// the local grammar for incomplete operators or ambiguous input.
+			number := &l.expr.number
+			switch {
+			case s.escape.n == 2:
+				plain = s.escape.unbound && s.escape.digit >= 0 && v.View == RawView && v.Expr.State != Unsubscribed && !s.emitting()
+				if plain {
+					number.active = false
+					l.haveIdent = false
+					l.candidate.valid = false
+				}
+			case l.expr.pending:
+				plain = false
+			case v.Expr.State != Unsubscribed && !l.haveIdent && b >= '0' && b <= '9':
+				sp := GrammarSpan{start, end, i, i + 1}
+				if number.active {
+					number.take(s.plan.expr, b, sp)
+				} else {
+					number.start(sp, b, false)
+				}
+				l.candidate.valid = false
+			case number.active:
+				plain = false
+			case !l.haveIdent:
+				plain = (b < '0' || b > '9') && s.field.Active&(ProjectGroups|ProjectIslands) != 0
 				if plain {
 					if s.field.Active&ProjectIslands != 0 {
 						l.candidate = grammarHead{valid: true}
@@ -932,9 +967,9 @@ func (l *grammarLane) finish(s *GrammarStream, v *ViewFacts, end int) {
 			if v.View != RawView && f.alias == RawView {
 				fold = &f.decoded
 			}
-			v.Terminal, v.HasTerminal = fold.terminal(v.Bytes)
+			v.Terminal, v.HasTerminal = fold.endColumn(v.Bytes, fold.roll, &v.Mask)
 		} else if d := s.plan.selection; s.terminalActive && (d == nil || s.raw.terminal.forms.output[s.raw.terminal.state]&d.forms != 0) {
-			v.Terminal, v.HasTerminal = l.terminal.snapshot(v.Bytes, &l.aggregate)
+			v.Terminal, v.HasTerminal = l.terminal.endColumn(v.Bytes, &l.aggregate, &v.Mask)
 		}
 	}
 	if pending := l.right | l.suffix; pending != 0 {
@@ -961,7 +996,6 @@ func (l *grammarLane) finish(s *GrammarStream, v *ViewFacts, end int) {
 // openers keep a frame. A malformed closer abandons local structure
 // without resetting the word history or replaying any prefix.
 func (l *grammarLane) structure(s *GrammarStream, v *ViewFacts, b byte, start, end int) {
-	i := v.Bytes
 	if t := s.plan.surface; t != nil {
 		wasQuote := l.quote != 0
 		if l.surface(t, v, b) {
@@ -983,6 +1017,10 @@ func (l *grammarLane) structure(s *GrammarStream, v *ViewFacts, b byte, start, e
 		}
 		return
 	}
+	l.structureSymbol(s, v, b, start, end)
+}
+func (l *grammarLane) structureSymbol(s *GrammarStream, v *ViewFacts, b byte, start, end int) {
+	i := v.Bytes
 	islands := s.field.Active&ProjectIslands != 0
 	if v.Expr.State != Unsubscribed {
 		if l.haveIdent && !grammarIdent(b) {

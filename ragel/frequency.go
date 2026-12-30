@@ -1,6 +1,9 @@
 package ragel
 
-import "math"
+import (
+	"math"
+	"math/bits"
+)
 
 // A field width fits in int. Counts never outgrow that width. A
 // deterministic sum in alphabet order preserves the narrow spelling's
@@ -12,11 +15,10 @@ func (t *frequencyTable) entropy(n int) float64 {
 		return 0
 	}
 	var sum float64
+	// The two first weights are exactly +0. Include them without
+	// branching around every empty or singleton bin.
 	for _, count := range t {
-		if count < 2 {
-			continue
-		}
-		if count < len(rollupWeight) {
+		if uint(count) < uint(len(rollupWeight)) {
 			sum += rollupWeight[count]
 		} else {
 			sum += float64(count) * math.Log2(float64(count))
@@ -34,7 +36,32 @@ func (r *rollupState) promote() {
 		} else if k&rollupMultiple == 0 {
 			r.wide[i] = 1
 		} else {
-			r.wide[i] = int(r.bins[k&31].frequency)
+			r.wide[i] = bits.OnesCount64(r.positions[k&31])
 		}
 	}
+}
+
+// Only a complete, identically bounded lane can supply this alphabet.
+// Short sparse alphabets avoid paying for all empty bins. Iterate the
+// set in ascending order so the floating-point result is unchanged.
+func (t *frequencyTable) maskedEntropy(n int, alphabet *[4]uint64) float64 {
+	if n < 2 {
+		return 0
+	}
+	if alphabet[2]|alphabet[3] != 0 || bits.OnesCount64(alphabet[0])+bits.OnesCount64(alphabet[1]) > 84 {
+		return t.entropy(n)
+	}
+	var sum float64
+	for i, mask := range alphabet[:2] {
+		for mask != 0 {
+			count := t[i*64+(bits.TrailingZeros64(mask)&63)]
+			if uint(count) < uint(len(rollupWeight)) {
+				sum += rollupWeight[count]
+			} else {
+				sum += float64(count) * math.Log2(float64(count))
+			}
+			mask &= mask - 1
+		}
+	}
+	return max(0, math.Log2(float64(n))-sum/float64(n))
 }

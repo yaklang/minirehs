@@ -137,7 +137,7 @@ func (o FlowOutput) Facts() FieldFacts {
 	if o.field == nil {
 		return FieldFacts{Status: Invalid}
 	}
-	v := o.field.stream.field
+	v := o.field.stream.field.FieldFacts
 	v.Role = o.field.role
 	return v
 }
@@ -244,19 +244,19 @@ func (o FlowOutput) Rollup(view GrammarView) (Rollup, bool) {
 }
 
 type flowFold struct {
-	phrase                      *flowPhrase
-	committed                   uint16
-	hasCommitted                bool
-	exact                       *ExactWords
-	node                        uint16
-	roll                        *rollupState
-	dist                        *DistributionReader
-	word                        *WordPlan
-	run                         wordRun
-	whole                       bool
-	hits, followed, initial, at uint8
-	forms                       *ASCIIClassifier
-	state                       uint16
+	phrase                *flowPhrase
+	committed             uint16
+	hasCommitted          bool
+	exact                 *ExactWords
+	node                  uint16
+	roll                  *rollupState
+	dist                  *DistributionReader
+	word                  *WordPlan
+	run                   wordRun
+	whole                 bool
+	followed, initial, at uint8
+	forms                 *ASCIIClassifier
+	state                 uint16
 }
 
 func (r *flowFold) reset(p *flowRoute, roll *rollupState, dist *DistributionReader) {
@@ -279,7 +279,7 @@ func (r *flowFold) resetProjection(p *flowRoute) {
 	r.exact, r.node = p.exact, 1
 	r.run = wordRun{}
 	r.whole = p.word != nil
-	r.hits, r.followed, r.initial, r.at = 0, 0, 0, 0
+	r.followed, r.initial, r.at = 0, 0, 0
 	r.forms = p.forms
 	r.state = 1
 }
@@ -296,12 +296,26 @@ func (r *flowFold) put(b byte) {
 	if r.dist != nil {
 		r.dist.Put(b)
 	}
+	r.projectWord(b)
+}
+
+func (r *flowFold) projectWord(b byte) {
+	// The full-field word is observable only up to the first
+	// delimiter. RunHits, however, is an OR over the whole field.
+	// Keep that reduction live across runs. A delimiter resets only
+	// the finite trigram lookbehind and the pending head match.
 	if w := r.word; w != nil {
-		if r.run.extend(w, w.alphabet[b]) {
+		e := w.alphabet[b]
+		if code := int(e.id()); code != 0 {
+			hit := w.out[r.run.base+code]
+			r.run.span.Hits |= hit
+			r.run.span.Tags |= e.tags()
+			r.run.base = (r.run.prev + code) * w.stride
+			r.run.prev = code * w.stride
 			if r.at < 3 {
 				r.at++
 				if r.at == 3 {
-					r.initial = r.run.span.Hits
+					r.initial = hit
 				}
 			}
 		} else {
@@ -309,9 +323,8 @@ func (r *flowFold) put(b byte) {
 			if w.followedBy[b>>6]&(1<<(b&63)) != 0 {
 				r.followed |= r.initial
 			}
-			r.hits |= r.run.span.Hits
 			r.at, r.initial = 0, 0
-			r.run = wordRun{}
+			r.run.base, r.run.prev = 0, 0
 		}
 	}
 	if r.forms != nil && r.state != 0 {

@@ -108,7 +108,7 @@ func (o *FormOperand) advance(s *GrammarStream, b byte) {
 			// mapped branch owns no message references, decoder or observers.
 			g := o.fork
 			g.raw = s.raw
-			g.field = FieldFacts{RawStart: s.field.RawStart, RawEnd: s.field.RawEnd, Role: s.field.Role, Raw: s.field.Raw, Active: s.field.Active &^ grammarDecoders}
+			g.field.FieldFacts = FieldFacts{RawStart: s.field.RawStart, RawEnd: s.field.RawEnd, Role: s.field.Role, Raw: s.field.Raw, Active: s.field.Active &^ grammarDecoders}
 			f.alias = RawView
 			o.mapped = true
 		}
@@ -138,7 +138,7 @@ func (o *FormOperand) close(source *FieldFacts) {
 		g.raw.finish(g, &g.field.Raw, g.field.RawEnd)
 		g.field.Status = g.field.Raw.Status | g.field.Raw.Delivery
 	} else {
-		o.fork.field = *source
+		o.fork.field.FieldFacts = *source
 	}
 	o.field.deliver(nil, &o.stats.FlowStats, o.fold)
 	o.ready, o.open = true, false

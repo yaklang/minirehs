@@ -28,9 +28,11 @@ type FlowPort struct {
 }
 
 type flowSource struct {
-	plan     *MachinePlan
-	ports    []FlowPort
-	maxNames int
+	plainTail  bool
+	linkedTail *ListProgram
+	plan       *MachinePlan
+	ports      []FlowPort
+	maxNames   int
 }
 
 // A role without a binding would silently discard facts. Reject the
@@ -62,6 +64,23 @@ func (p *FlowPlan) bindSources(inputs []FlowSource, seen [flowParts]bool) error 
 				return errors.New("ragel: invalid flow port")
 			}
 			if port.List != nil {
+				g := port.List
+				// The source owns at most one list. A simple linked value
+				// uses its parent cursor's byte mask, without another
+				// name/assignment/member interpreter on each symbol.
+				if g.members == nil && g.extra == nil && (g.fields.formLimit == 0 || g.fields.limit > 0 && g.fields.limit <= g.fields.formLimit) {
+					s.linkedTail = g
+					// The shared span consumes only ASCII identifier symbols.
+					// Prove once that none can trim the item's last byte or
+					// change the quote boundary at the right edge.
+					s.plainTail = true
+					for b := range 128 {
+						if grammarIdent(byte(b)) && g.fields.table[b]&(listTrim|listQuote) != 0 {
+							s.plainTail = false
+							break
+						}
+					}
+				}
 				lists++
 			}
 			if lists > 1 {

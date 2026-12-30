@@ -108,7 +108,65 @@ func (c *MachineCursor) Feed(src []byte, final bool) (used int, err error) {
 					stop = used + c.remaining - 1
 				}
 				start := used
+				if edge.width != 0 && s.field.Raw.Bytes == 1 && int(edge.width) <= stop-used {
+					k, nextByte := c.proveWidth(edge, row, id, src[used:], b, f)
+					if k > 0 {
+						used += k
+						b = nextByte
+						if used < len(src) && row.table[b] != id {
+							edge = &c.plan.edges[row.table[b]]
+							stop = used
+						}
+					}
+				}
+				if a := edge.span; f == nil && a != nil && a.wide != nil && s.field.Raw.Bytes > int(edge.width) && stop-used >= 12 {
+					if n, next := s.longRaw(a, src[used:stop], b, c.pos); n != 0 {
+						used += n
+						c.pos += n
+						if used < len(src) {
+							b = next
+							if used == stop {
+								b = src[used]
+							}
+							edge = &c.plan.edges[row.table[b]]
+						}
+						stop = used
+					}
+				}
+				if edge.lexical && s.plan == c.plan.fields && used < stop {
+					if k, nextByte := s.lexicalSpan(src[used:stop], row, id, b, c.pos, f, c.gap); k > 0 {
+						used += k
+						c.pos += k
+						if used < len(src) {
+							b = nextByte
+							if used == stop {
+								b = src[used]
+							}
+							edge = &c.plan.edges[row.table[b]]
+						}
+						stop = used
+					}
+				}
 				for used < stop {
+					if a := edge.span; a != nil && (s.raw.haveIdent || s.raw.quote != 0 || s.raw.expr.number.active && b-'0' <= 9) && a.sym[b] != 0 && stop-used >= 3 {
+						k, nextByte := s.symbolSpan(a, src[used:stop], b, c.pos, f, c.gap)
+						if k != 0 {
+							c.pos += k
+							used += k
+							if used == len(src) {
+								break
+							}
+							b = nextByte
+							if used == stop {
+								b = src[used]
+							}
+							if next := row.table[b]; next != id {
+								edge = &c.plan.edges[next]
+								break
+							}
+							continue
+						}
+					}
 					if f != nil {
 						f.put(b, c.pos, c.gap)
 					}
@@ -307,7 +365,10 @@ func (c *MachineCursor) commit(role Role, link bool, b byte) {
 		c.status |= Overflow
 		c.dropped++
 	} else if c.sink != nil {
-		c.sink(MachineField{Scope: c.nesting.scope(), FieldFacts: *f, Ordinal: s.stats.Fields - 1, Discontinuous: c.gap})
+		f.Scope = c.nesting.scope()
+		f.Ordinal = s.stats.Fields - 1
+		f.Discontinuous = c.gap
+		c.sink(*f)
 	}
 	c.gap = false
 }
