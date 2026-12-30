@@ -840,9 +840,11 @@ func (s *GrammarStream) commitView() {
 	// notification cannot change a completed numeric reduction.
 	f.Raw.Status |= f.Raw.Delivery
 	f.Derived.Status |= f.Derived.Delivery
-	s.commit()
-	s.prior |= f.Facts & s.plan.exports
-	s.uncertain = (s.uncertain | (s.plan.exports &^ f.Known)) &^ s.prior
+	if len(s.plan.rules) != 0 || s.plan.exports != 0 {
+		s.commit()
+		s.prior |= f.Facts & s.plan.exports
+		s.uncertain = (s.uncertain | (s.plan.exports &^ f.Known)) &^ s.prior
+	}
 	if g := s.sequence; g != nil && g.active {
 		g.close()
 	}
@@ -937,20 +939,22 @@ const (
 )
 
 type laneByteOp struct {
-	win            uint64
-	surfFlags      uint16
-	lexAlpha       uint8
-	kind           uint8
-	ident          bool
-	counted        bool
-	trim           bool
-	hasExprOp      bool
-	lookaheadPunct bool
-	total0         int8
-	total1         int8
-	totalsMore     uint8
-	islandGap      uint8
-	exprGap        GapFlags
+	win              uint64
+	surfFlags        uint16
+	lexAlpha         uint8
+	kind             uint8
+	ident            bool
+	counted          bool
+	trim             bool
+	hasExprOp        bool
+	fastInQuote      bool
+	lookaheadPunct   bool
+	lookaheadPercent bool
+	total0           int8
+	total1           int8
+	totalsMore       uint8
+	islandGap        uint8
+	exprGap          GapFlags
 }
 
 func (p *GrammarPlan) noTwoByteToken(b, nextB, prevLast byte) bool {
@@ -1006,7 +1010,8 @@ func (p *GrammarPlan) compileLaneOps() {
 			}
 		}
 		op.islandGap = gapBit(b)
-		if b < 128 && t.paren[b] == 0 && t.flags[b]&surfaceQuote == 0 && b != t.Escape &&
+		op.fastInQuote = b < 128 && t.paren[b] == 0 && t.flags[b]&surfaceQuote == 0 && b != t.Escape
+		if op.fastInQuote &&
 			b != '(' && b != '[' && b != '{' && b != ')' && b != ']' && b != '}' &&
 			(p.islands == nil || p.islands.groups[b] == nil) {
 			noCommentHead := (len(t.LineOpen) == 0 || b != t.LineOpen[0]) && (len(t.BlockOpen) == 0 || b != t.BlockOpen[0])
@@ -1026,12 +1031,16 @@ func (p *GrammarPlan) compileLaneOps() {
 					}
 					op.exprGap = g
 					op.kind = lanePlainSpace
-				} else if b != '%' && op.islandGap == 0 && b >= 32 && b != 127 {
+				} else if op.islandGap == 0 && b >= 32 && b != 127 {
 					if p.expr != nil {
 						c := p.expr.ops[b].opChoices
 						op.hasExprOp = c.before.code != 0 || c.after.code != 0
 					}
-					if noCommentHead && (p.expr == nil || (p.expr.numeric[b] != numPoint && p.expr.ops[b].tail == nil)) {
+					if b == '%' {
+						if noCommentHead && (p.expr == nil || (p.expr.numeric[b] != numPoint && p.expr.ops[b].tail == nil)) {
+							op.lookaheadPercent = true
+						}
+					} else if noCommentHead && (p.expr == nil || (p.expr.numeric[b] != numPoint && p.expr.ops[b].tail == nil)) {
 						op.kind = lanePlainPunct
 					} else {
 						op.lookaheadPunct = true
@@ -1236,6 +1245,26 @@ type shapeDelta struct {
 	kind, add byte
 }
 
+var morphKind31 = func() (a [256]byte) {
+	for i := 0; i < 128; i++ {
+		a[i] = morphASCIIKind[i] & 31
+	}
+	for i := 128; i < 256; i++ {
+		a[i] = 31
+	}
+	return
+}()
+
+var morphKindRaw = func() (a [256]byte) {
+	for i := 0; i < 128; i++ {
+		a[i] = morphASCIIKind[i]
+	}
+	for i := 128; i < 256; i++ {
+		a[i] = 255
+	}
+	return
+}()
+
 var shapeStep = func() (a [32][256]shapeDelta) {
 	for prev := range a {
 		last := byte(prev)
@@ -1378,7 +1407,9 @@ func (l *grammarLane) finish(s *GrammarStream, v *ViewFacts, end int) {
 			if v.View != RawView && f.alias == RawView {
 				fold = &f.decoded
 			}
-			v.Terminal, v.HasTerminal = fold.endColumn(v.Bytes, fold.roll, &v.Mask)
+			if fold.forms != nil && fold.word != nil && fold.roll != nil {
+				v.Terminal, v.HasTerminal = fold.endColumn(v.Bytes, fold.roll, &v.Mask)
+			}
 		} else if d := s.plan.selection; s.terminalActive && (d == nil || s.raw.terminal.forms.outOff(s.raw.terminal.state)&d.forms != 0) {
 			v.Terminal, v.HasTerminal = l.terminal.endColumn(v.Bytes, &l.aggregate, &v.Mask)
 		}
@@ -1390,7 +1421,13 @@ func (l *grammarLane) finish(s *GrammarStream, v *ViewFacts, end int) {
 		l.endIdentifier(s, v, end)
 	}
 	if v.Expr.State != Unsubscribed {
-		l.expr.finish(s, v)
+		if !l.expr.pending && !l.expr.number.active && l.expr.top == 0 {
+			l.expr.groups = 0
+			l.expr.value = exprOperand{}
+			l.expr.gap = 0
+		} else {
+			l.expr.finish(s, v)
+		}
 	}
 	if l.quote != 0 || l.depth != 0 {
 		v.Status |= Invalid | Recovered

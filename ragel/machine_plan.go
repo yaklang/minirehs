@@ -137,20 +137,93 @@ func (o Op) If(bits uint64) Op         { o.require |= bits; return o }
 func (o Op) Unless(bits uint64) Op     { o.exclude |= bits; return o }
 func (o Op) ForClass(classes Class) Op { o.class |= classes; return o }
 
+const (
+	edgeFastSlow uint8 = iota
+	edgeFastNop
+	edgeFastCommit
+)
+
 type machineEdge struct {
 	ops        []instruction
 	span       *spanProgram
 	delimSpan  *spanProgram
 	probe      *edgeProbe
+	fastMark   uint64
+	fastForget uint64
 	next       uint16
+	fastNext   uint16
 	lexLoopID  uint16
 	lexPadID   uint16
 	take       Role
 	delim      Role
+	fastRole   Role
+	fastReport GrammarStatus
+	fastKind   uint8
+	fastLink   bool
 	width      uint8
 	delimWidth uint8
 	lexical    bool
 }
+
+func (e *machineEdge) compileFast() {
+	if e.take != 0 {
+		return
+	}
+	next := e.next
+	var mark, forget uint64
+	var report GrammarStatus
+	hasCommit := false
+	var cRole Role
+	cLink := false
+	for i := range e.ops {
+		// A sink can inspect the cursor flags and status at the commit.
+		// Never hoist a later action over an observable notification.
+		if hasCommit {
+			return
+		}
+		o := &e.ops[i]
+		if o.require != 0 || o.exclude != 0 || o.class != 0 {
+			return
+		}
+		switch o.kind {
+		case opMark:
+			mark |= o.arg
+		case opForget:
+			forget |= o.arg
+			mark &^= o.arg
+		case opReport:
+			report |= GrammarStatus(o.arg)
+		case opJump:
+			next = o.to
+		case opEmit:
+			hasCommit = true
+			cRole = Role(o.arg)
+			cLink = false
+		case opLink:
+			hasCommit = true
+			cRole = Role(o.arg)
+			cLink = true
+		case opFlush:
+			hasCommit = true
+			cRole = 0
+			cLink = false
+		default:
+			return
+		}
+	}
+	e.fastMark = mark
+	e.fastForget = forget
+	e.fastReport = report
+	e.fastNext = next
+	if hasCommit {
+		e.fastKind = edgeFastCommit
+		e.fastRole = cRole
+		e.fastLink = cLink
+	} else {
+		e.fastKind = edgeFastNop
+	}
+}
+
 type machineRow struct {
 	table [256]uint16
 	eof   uint16

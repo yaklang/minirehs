@@ -149,6 +149,9 @@ func (p *MachinePlan) compileSpans() {
 			e.lexLoopID = foundID
 		}
 	}
+	for idx := 1; idx < len(p.edges); idx++ {
+		p.edges[idx].compileFast()
+	}
 	p.compileProbes(nil, nil)
 }
 
@@ -463,7 +466,7 @@ func (s *GrammarStream) lexicalSpan(src []byte, row *machineRow, id, padID uint1
 	l, v := &s.raw, &s.field.Raw
 	lex := &s.plan.lex
 	matcher := lex.ac[1]
-	ac, kind := l.ac[1], l.lastKind
+	ac, kind31 := l.ac[1], l.lastKind&31
 	n := 0
 	var delta int
 	var bounds uint32
@@ -503,10 +506,10 @@ func (s *GrammarStream) lexicalSpan(src []byte, row *machineRow, id, padID uint1
 		if listener != nil {
 			listener.put(b)
 		}
-		step := shapeStep[kind&31][b]
+		step := shapeStep[kind31][b]
+		kind31 = morphKind31[b]
 		delta += int(step.add)
 		bounds |= step.bound
-		kind = step.kind
 		if b < 64 {
 			m0 |= uint64(1) << (b & 63)
 		} else if b < 128 {
@@ -567,7 +570,7 @@ func (s *GrammarStream) lexicalSpan(src []byte, row *machineRow, id, padID uint1
 	v.Bytes = baseBytes + n
 	v.Atoms += delta
 	v.Boundaries |= bounds
-	l.ac[1], l.lastKind, l.last, l.suffix = ac, kind, src[n-1], suffix
+	l.ac[1], l.lastKind, l.last, l.suffix = ac, morphKindRaw[src[n-1]], src[n-1], suffix
 	s.stats.FramingSteps += n
 	s.stats.RawBytes += n
 	s.field.RawEnd += n
@@ -579,6 +582,9 @@ func (s *GrammarStream) lexicalSpan(src []byte, row *machineRow, id, padID uint1
 // the proved in-edge non-forking prefix once without re-testing row.table.
 func (c *MachineCursor) proveWidth(e *machineEdge, row *machineRow, id uint16, src []byte, b byte, f *flowRuntime) (int, byte) {
 	s := &c.stream
+	if !s.joined && s.field.Derived.View != RawView && !s.derived.stopped && e.span != nil {
+		return 0, b
+	}
 	if s.sequence != nil || s.emitting() || s.joined && int(e.width) > s.plan.limits.DerivedBytes-s.stats.DerivedBytes {
 		return 0, b
 	}

@@ -60,6 +60,7 @@ type flowRoute struct {
 	word         *WordPlan
 	exact        *ExactWords
 	emptyFold    bool
+	plain        bool
 }
 
 // FlowPlan is immutable. Dispatch does not search for a registration at
@@ -102,15 +103,18 @@ func CompileFlow(spec FlowSchema) (*FlowPlan, error) {
 			return nil, errors.New("ragel: ordered grams need a compiled single-field plan")
 		}
 		seen[b.Part] = true
+		emptyFold := b.Phrase == nil && b.Forms == nil && b.WholeWord == nil && b.Exact == nil && b.Rollup == nil && b.Distribution == nil
 		p.fields[b.Part] = flowRoute{
 			effective: b.Effective, actions: b.Actions, grams: b.GramSample, stride: b.GramStride, phrase: b.Phrase,
 			role: b.Role, forms: b.Forms, word: b.WholeWord, exact: b.Exact, rollup: b.Rollup, distribution: b.Distribution,
-			emptyFold: b.Phrase == nil && b.Forms == nil && b.WholeWord == nil && b.Exact == nil && b.Rollup == nil && b.Distribution == nil,
+			emptyFold: emptyFold,
+			plain:     emptyFold && !b.Effective && b.Actions == nil && b.GramSample == nil && b.GramStride == nil,
 		}
 	}
 	for i := range p.fields {
 		if !seen[i] {
 			p.fields[i].emptyFold = true
+			p.fields[i].plain = true
 		}
 	}
 	if err := p.bindSources(spec.Sources, seen); err != nil {

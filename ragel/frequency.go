@@ -30,6 +30,10 @@ func (t *frequencyTable) entropy(n int) float64 {
 // Promote the first occurrence table, including singleton bins. This
 // requires neither the original bytes nor a second prefix traversal.
 func (r *rollupState) promote() {
+	if !r.compactInit {
+		clear(r.wide[:])
+		return
+	}
 	gen := uint16(r.gen)
 	for i, v := range r.index {
 		if v>>8 != gen {

@@ -76,7 +76,7 @@ func (c *MachineCursor) Status() GrammarStatus {
 
 // Feed stops at the first completed record. The caller owns any suffix.
 // No transition runs twice on a byte, including length and recovery edges.
-func (c *MachineCursor) Feed(src []byte, final bool) (used int, err error) {
+func (c *MachineCursor) Feed(src []byte, final bool) (int, error) {
 	if c.plan == nil || c.running || c.done {
 		return 0, errGrammarLifecycle
 	}
@@ -85,6 +85,11 @@ func (c *MachineCursor) Feed(src []byte, final bool) (used int, err error) {
 	}
 	c.running = true
 	defer func() { c.running = false }()
+	return c.feed(src, final)
+}
+
+func (c *MachineCursor) feed(src []byte, final bool) (int, error) {
+	used := 0
 	for used < len(src) && !c.done {
 		b := src[used]
 		row := &c.plan.rows[c.state]
@@ -150,7 +155,7 @@ func (c *MachineCursor) Feed(src []byte, final bool) (used int, err error) {
 						}
 					}
 				}
-				if a := edge.span; a != nil && !s.joined && s.field.Derived.View != RawView && !s.derived.stopped && stop-used >= 2 {
+				if a := edge.span; a != nil && s.field.Derived.View != RawView && !s.derived.stopped && stop-used >= 2 && (!s.joined || isPostForkTrigger(s.field.Derived.View, b)) {
 					if k, nextByte := s.postForkSpan(a, row, id, src[used:stop], b, c.pos, f, c.gap); k > 0 {
 						used += k
 						c.pos += k
@@ -173,7 +178,7 @@ func (c *MachineCursor) Feed(src []byte, final bool) (used int, err error) {
 					if wp == nil {
 						wp = a.joinedWide
 					}
-					if wp != nil {
+					if wp != nil && wp.ops[b].in {
 						if n, next := s.longRaw(a, wp, src[used:stop], b, c.pos, f, c.gap); n != 0 {
 							used += n
 							c.pos += n
@@ -203,6 +208,50 @@ func (c *MachineCursor) Feed(src []byte, final bool) (used int, err error) {
 					}
 				}
 				for used < stop {
+					if a := edge.span; a != nil && s.field.Derived.View != RawView && !s.derived.stopped && stop-used >= 2 && (!s.joined || isPostForkTrigger(s.field.Derived.View, b)) {
+						if k, nextByte := s.postForkSpan(a, row, id, src[used:stop], b, c.pos, f, c.gap); k > 0 {
+							c.pos += k
+							used += k
+							if used == len(src) {
+								break
+							}
+							b = nextByte
+							if used == stop {
+								b = src[used]
+							}
+							if next := row.table[b]; next != id {
+								edge = &c.plan.edges[next]
+								break
+							}
+							continue
+						}
+					}
+					if a := edge.span; a != nil && s.field.Raw.Bytes > int(edge.width) && stop-used >= 8 &&
+						(s.joined || s.field.Derived.View == RawView || s.derived.stopped) &&
+						(f == nil || f.linkedTail != nil && f.source.plainTail && !c.gap) {
+						wp := a.wide
+						if wp == nil {
+							wp = a.joinedWide
+						}
+						if wp != nil && wp.ops[b].in {
+							if k, nextByte := s.longRaw(a, wp, src[used:stop], b, c.pos, f, c.gap); k != 0 {
+								c.pos += k
+								used += k
+								if used == len(src) {
+									break
+								}
+								b = nextByte
+								if used == stop {
+									b = src[used]
+								}
+								if next := row.table[b]; next != id {
+									edge = &c.plan.edges[next]
+									break
+								}
+								continue
+							}
+						}
+					}
 					if a := edge.span; a != nil && (s.raw.haveIdent || s.raw.quote != 0 || s.raw.expr.number.active && b-'0' <= 9) && a.sym[b] != 0 && used+1 < stop && a.sym[src[used+1]] != 0 {
 						k, nextByte := s.symbolSpan(a, src[used:stop], b, c.pos, f, c.gap)
 						if k != 0 {
@@ -258,6 +307,60 @@ func (c *MachineCursor) Feed(src []byte, final bool) (used int, err error) {
 			} else {
 				c.take(edge.take, b)
 			}
+		} else if edge.fastKind != edgeFastSlow {
+			c.state = edge.fastNext
+			c.flags = (c.flags &^ edge.fastForget) | edge.fastMark
+			c.status |= edge.fastReport
+			if edge.fastKind == edgeFastCommit {
+				var cb byte
+				if edge.fastLink {
+					cb = b
+				}
+				c.commit(edge.fastRole, edge.fastLink, cb)
+			}
+			c.pos++
+			used++
+			if bounded && !c.done {
+				c.remaining--
+				if c.remaining == 0 {
+					c.counted = false
+					if c.after == 0 {
+						c.end()
+						c.done = true
+					} else {
+						c.resume, c.state = c.state, c.after
+					}
+					continue
+				}
+			}
+			if !(c.envelope.open && c.resume == 0) && !c.done {
+				nopLimit := len(src)
+				if bounded {
+					if rem := used + c.remaining - 1; rem < nopLimit {
+						nopLimit = rem
+					}
+				}
+				if used < nopLimit {
+					startNop := used
+					for used < nopLimit {
+						ne := &c.plan.edges[c.plan.rows[c.state].table[src[used]]]
+						if ne.fastKind != edgeFastNop {
+							break
+						}
+						c.state = ne.fastNext
+						c.flags = (c.flags &^ ne.fastForget) | ne.fastMark
+						c.status |= ne.fastReport
+						used++
+					}
+					if adv := used - startNop; adv != 0 {
+						c.pos += adv
+						if bounded {
+							c.remaining -= adv
+						}
+					}
+				}
+			}
+			continue
 		} else if len(edge.ops) != 0 {
 			c.run(edge.ops, b)
 		}
@@ -322,6 +425,33 @@ func (c *MachineCursor) tryLexicalEntry(edge *machineEdge, rem []byte, bounded b
 		k = 1
 	}
 	c.pos += k
+	if k < maxScan && (!bounded || k+1 < c.remaining) {
+		exitByte := rem[k]
+		exitEdge := &c.plan.edges[c.plan.rows[c.state].table[exitByte]]
+		if exitEdge.fastKind == edgeFastCommit && (exitEdge.fastRole == 0 || exitEdge.fastRole == edge.take) {
+			c.state = exitEdge.fastNext
+			c.flags = (c.flags &^ exitEdge.fastForget) | exitEdge.fastMark
+			c.status |= exitEdge.fastReport
+			var cb byte
+			if exitEdge.fastLink {
+				cb = exitByte
+			}
+			c.commit(exitEdge.fastRole, exitEdge.fastLink, cb)
+			n := k + 1
+			for n < maxScan {
+				ne := &c.plan.edges[c.plan.rows[c.state].table[rem[n]]]
+				if ne.fastKind != edgeFastNop {
+					break
+				}
+				c.state = ne.fastNext
+				c.flags = (c.flags &^ ne.fastForget) | ne.fastMark
+				c.status |= ne.fastReport
+				n++
+			}
+			c.pos += n - k
+			return n
+		}
+	}
 	return k
 }
 

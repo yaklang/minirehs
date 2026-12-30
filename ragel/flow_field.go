@@ -17,10 +17,17 @@ type flowField struct {
 	alias         GrammarView
 	forkAt        int
 	rawDirty      bool
+	subDirty      bool
 }
 
 func (f *flowField) open(s *GrammarStream, rec *flowRoute, id FlowIdentity) {
 	f.stream, f.id, f.role, f.item = s, id, rec.role, nil
+	if rec.plain && !f.rawDirty && !f.subDirty {
+		f.effective = nil
+		f.forkAt = -1
+		f.alias = s.field.Derived.View
+		return
+	}
 	if rec.actions != nil || f.actions.plan != nil || f.actions.borrowed || f.actions.status != 0 {
 		f.actions.reset(rec.actions)
 	}
@@ -40,6 +47,7 @@ func (f *flowField) open(s *GrammarStream, rec *flowRoute, id FlowIdentity) {
 		f.grams.status = Invalid
 		f.grams.indexStatus = Invalid
 	}
+	f.subDirty = rec.actions != nil || rec.grams != nil || rec.stride != nil || rec.effective
 	if !rec.emptyFold || f.rawDirty {
 		f.raw.reset(rec, &f.rolls[0], &f.distributions[0])
 		if rec.phrase != nil {

@@ -137,6 +137,7 @@ func (f *flowRuntime) release() {
 	f.field.stride = GramStrideReader{keys: f.field.stride.keys[:0]}
 	f.field.raw = flowFold{node: 1}
 	f.field.rawDirty = false
+	f.field.subDirty = false
 	clear(f.storage[:f.high])
 	f.high, f.maxName, f.candidates = 0, 0, 0
 	f.names.Reset(nil)
@@ -171,25 +172,27 @@ func (f *flowRuntime) open(s *GrammarStream, role Role, pos int) {
 	x := &f.field
 	route := &f.plan.fields[f.port.Part]
 	x.open(s, route, id)
-	if route.effective {
-		f.column.open(x, s.field.RawStart)
-		x.effective = &f.column
-	}
-	if stride := route.stride; stride != nil {
-		n := stride.Capacity()
-		keys := x.stride.keys
-		if cap(keys) < n {
-			keys = make([]uint16, n)
+	if !route.plain {
+		if route.effective {
+			f.column.open(x, s.field.RawStart)
+			x.effective = &f.column
 		}
-		x.stride = stride.Start(f.keyWidth, keys[:n])
-		if f.expectedWidth == 0 {
-			x.stride.status = Invalid
+		if stride := route.stride; stride != nil {
+			n := stride.Capacity()
+			keys := x.stride.keys
+			if cap(keys) < n {
+				keys = make([]uint16, n)
+			}
+			x.stride = stride.Start(f.keyWidth, keys[:n])
+			if f.expectedWidth == 0 {
+				x.stride.status = Invalid
+			}
 		}
-	}
-	if f.expectedWidth > 0 && (x.effective == nil || s.field.Derived.View == RawView) {
-		x.grams.expect(f.expectedWidth)
-		if x.selection != nil {
-			x.selection.expect(f.expectedWidth)
+		if f.expectedWidth > 0 && (x.effective == nil || s.field.Derived.View == RawView) {
+			x.grams.expect(f.expectedWidth)
+			if x.selection != nil {
+				x.selection.expect(f.expectedWidth)
+			}
 		}
 	}
 	if linked && f.group.Properties != nil && f.property.Valid {
@@ -255,9 +258,62 @@ func (f *flowRuntime) accept(b byte, pos int) {
 	}
 }
 
+// acceptPlainPropKeySlice batches a plain identifier slice for a Properties key role.
+func (f *flowRuntime) acceptPlainPropKeySlice(chunk []byte, pos int) {
+	p := f.port.Properties.plan
+	relBase := pos - f.start
+	if len(p.keyFlat) == 0 {
+		for i, b := range chunk {
+			f.key.step(p, &f.property, b, relBase+i, p.trim[b])
+		}
+		return
+	}
+	kNode := f.key.node
+	kOff := uint16(int(kNode) * p.keys.width)
+	var lastStopNode uint16
+	hasStopUpdate := false
+	nameEnd := f.property.NameEnd
+	for i, b := range chunk {
+		ks := p.keySym[b]
+		if ks < 256 {
+			if kOff != 0 {
+				u := p.keyFlat[int(kOff)+int(ks)]
+				kOff = uint16(u)
+				kNode = uint16(u >> 16)
+			}
+			lastStopNode = kNode
+			hasStopUpdate = true
+			nameEnd = relBase + i + 1
+		} else {
+			f.key.node = kNode
+			if hasStopUpdate {
+				f.key.stop = p.keys.out[lastStopNode]
+				hasStopUpdate = false
+			}
+			f.property.NameEnd = nameEnd
+			f.key.step(p, &f.property, b, relBase+i, ks&propKeyTrim != 0)
+			kNode = f.key.node
+			kOff = uint16(int(kNode) * p.keys.width)
+			nameEnd = f.property.NameEnd
+		}
+	}
+	f.key.node = kNode
+	if hasStopUpdate {
+		f.key.stop = p.keys.out[lastStopNode]
+	}
+	f.property.NameEnd = nameEnd
+}
+
 // acceptPlainKeySlice batches a non-trimmed, non-assignment ASCII identifier
-// key prefix starting at byte 0 of a List field.
+// key prefix starting at byte 0 of a List field. When knownAssign is true,
+// the key is immediately followed by an assignment delimiter ('='), so all
+// fragment-only state (phrase checkpoint, tail/span, orphan, fragment words)
+// that equal() discards is pruned at compile/entry time.
 func (f *flowRuntime) acceptPlainKeySlice(chunk []byte, pos int) {
+	f.acceptPlainKeySliceAssign(chunk, pos, false)
+}
+
+func (f *flowRuntime) acceptPlainKeySliceAssign(chunk []byte, pos int, knownAssign bool) {
 	r := &f.pair
 	scan := &r.pair
 	if pos != f.start || scan.event.Equal >= 0 || scan.event.Start != 0 || r.names != &f.names {
@@ -286,16 +342,97 @@ func (f *flowRuntime) acceptPlainKeySlice(chunk []byte, pos int) {
 	}
 	scan.event.End = k
 	g := r.grammar
-	if d := g.compact; d != nil && (d.phrase == nil || scan.event.First) {
+	hasSketch := g.sketch != nil
+	sketch := scan.sketch
+	aux := scan.auxiliary
+	var auxFlat []uint16
+	var auxAlpha *[256]byte
+	if aux != 0 && g.nameAux != nil && g.nameAux.flat != nil {
+		auxFlat = g.nameAux.flat
+		auxAlpha = &g.nameAux.alpha
+	}
+
+	if knownAssign && g.members == nil {
+		keys := &g.fields.names.key
+		shape, hash := scan.shape, scan.hash
+		if d := g.compact; d != nil {
+			head, actions, pending := scan.head, scan.actions, scan.pendingClasses
+			nsState := scan.nameSideState
+			hasNS := d.nameSide != nil
+			for _, b := range chunk {
+				shape += keys[b].shape
+				hash = (hash ^ uint32(b)) * 16777619
+				if hasSketch {
+					sketch = spellingNext(sketch, b)
+				}
+				if aux != 0 {
+					if auxFlat != nil {
+						aux = auxFlat[int(aux)+int(auxAlpha[b])]
+					} else {
+						aux = g.nameAux.stepOff(aux, b)
+					}
+				}
+				head = d.step(head, d.symbol[b])
+				if hasNS && nsState != 0 {
+					nsState = d.nameSideNext[int(nsState)<<d.nameSideShift|int(d.nameSideClass[b])]
+				}
+				actions |= head
+				pending |= d.out[head&listHeadRow].nameHit
+			}
+			scan.head, scan.actions, scan.pendingClasses, scan.nameSideState = head, actions, pending, nsState
+		} else {
+			m := g.fields.names
+			invalid, nameState, seen, starts := scan.invalid, scan.nameState, scan.seen, scan.starts
+			anchored := m.anchored
+			baseStarts := m.starts
+			for _, b := range chunk {
+				sym := &keys[b]
+				shape += sym.shape
+				hash = (hash ^ uint32(b)) * 16777619
+				if hasSketch {
+					sketch = spellingNext(sketch, b)
+				}
+				if aux != 0 {
+					if auxFlat != nil {
+						aux = auxFlat[int(aux)+int(auxAlpha[b])]
+					} else {
+						aux = g.nameAux.stepOff(aux, b)
+					}
+				}
+				invalid |= sym.invalid
+				nameState = (nameState<<1&^anchored | starts) & sym.positions
+				seen |= nameState
+				starts = baseStarts
+			}
+			scan.invalid, scan.nameState, scan.seen, scan.starts = invalid, nameState, seen, starts
+		}
+		scan.shape, scan.hash, scan.sketch, scan.auxiliary = shape, hash, sketch, aux
+		return
+	}
+
+	if d := g.compact; d != nil {
 		keys := &g.fields.names.key
 		shape, hash, head, actions := scan.shape, scan.hash, scan.head, scan.actions
 		nsState := scan.nameSideState
 		hasNS := d.nameSide != nil
+		doPhrase := d.phrase != nil && !scan.event.First
 		for idx, b := range chunk {
 			shape += keys[b].shape
 			hash = (hash ^ uint32(b)) * 16777619
-			scan.nameSubscriptions(g, b)
+			if hasSketch {
+				sketch = spellingNext(sketch, b)
+			}
+			if aux != 0 {
+				if auxFlat != nil {
+					aux = auxFlat[int(aux)+int(auxAlpha[b])]
+				} else {
+					aux = g.nameAux.stepOff(aux, b)
+				}
+			}
 			head = d.step(head, d.symbol[b])
+			if doPhrase {
+				r.proof.phrases.outer(d.phrase, b, false)
+			}
 			if hasNS && nsState != 0 {
 				nsState = d.nameSideNext[int(nsState)<<d.nameSideShift|int(d.nameSideClass[b])]
 			}
@@ -319,6 +456,7 @@ func (f *flowRuntime) acceptPlainKeySlice(chunk []byte, pos int) {
 			scan.event.FragmentWords = scan.fragWords | out.fragment
 		}
 		scan.shape, scan.hash, scan.head, scan.actions, scan.nameSideState = shape, hash, head, actions, nsState
+		scan.sketch, scan.auxiliary = sketch, aux
 	} else {
 		for idx, b := range chunk {
 			scan.name(g, b, idx, false, &r.proof)

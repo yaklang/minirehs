@@ -111,6 +111,7 @@ func (p *FlowPlan) bindSources(inputs []FlowSource, seen [flowParts]bool) error 
 				}
 				field.forms, field.word, field.rollup = t.forms, t.word, t.rollup
 				field.emptyFold = field.phrase == nil && field.forms == nil && field.word == nil && field.exact == nil && field.rollup == nil && field.distribution == nil
+				field.plain = field.emptyFold && !field.effective && field.actions == nil && field.grams == nil && field.stride == nil
 			}
 			s.ports[port.Role] = port
 		}

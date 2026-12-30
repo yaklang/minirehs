@@ -118,7 +118,9 @@ type ListNameStore struct {
 }
 
 func (n *ListNameStore) Reset(storage []byte) {
-	*n = ListNameStore{space: storage}
+	n.names.Reset()
+	n.space = storage
+	n.used = 0
 }
 
 // ListReader can be resumed after any byte. Only a ListCursor borrows

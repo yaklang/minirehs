@@ -188,8 +188,9 @@ type ListValues struct {
 
 func (v *ListValues) Changed() bool { return v.changed != 0 }
 func (n *ListNames) Reset() {
-	if n.Values != nil {
-		*n.Values = ListValues{}
+	vals := n.Values
+	if vals != nil {
+		vals.changed = 0
 		n.Values = nil
 	}
 	if n.used == 0 {
@@ -199,6 +200,9 @@ func (n *ListNames) Reset() {
 		slot := bits.TrailingZeros64(used)
 		n.keys[slot] = nil
 		n.hashes[slot] = 0
+		if vals != nil {
+			vals.first[slot] = nil
+		}
 	}
 	n.used = 0
 }
