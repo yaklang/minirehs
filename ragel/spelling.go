@@ -130,9 +130,10 @@ func (g *ListProgram) WithNameSketch(prefix string) *ListProgram {
 // tokenSpelling is owned by the framing cursor and never points back
 // into the caller's input or a shared scratch.
 type tokenSpelling struct {
-	plan  *SpellingPlan
-	state spellingState
-	ready bool
+	column *TokenColumn
+	plan   *SpellingPlan
+	state  spellingState
+	ready  bool
 }
 
 func (t *tokenSpelling) start(p *SpellingPlan) {
@@ -142,7 +143,12 @@ func (t *tokenSpelling) start(p *SpellingPlan) {
 	}
 }
 
-func (t *tokenSpelling) step(b byte) { t.state.push(t.plan, b) }
+func (t *tokenSpelling) step(b byte) {
+	t.state.push(t.plan, b)
+	if c := t.column; c != nil {
+		c.put(b)
+	}
+}
 
 // WithAdditionalForms subscribes to an independent, bounded automaton
 // on the same spelling. The two outputs are combined at the same end

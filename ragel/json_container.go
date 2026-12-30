@@ -473,6 +473,9 @@ func (r *JSONContainerReader) commit(out *JSONEvent) bool {
 		switch r.event.Kind {
 		case JSONKey, JSONStringValue, JSONScalarValue:
 			r.token.ready = true
+			if c := r.token.column; c != nil {
+				c.close(r.event.Kind != JSONKey && r.summary.Events < r.p.spec.Limits.Events)
+			}
 		}
 	}
 	e, s := &r.event, &r.summary
@@ -723,6 +726,9 @@ type jsonProbe struct {
 }
 
 func (r *JSONContainerReader) next(b []byte, final bool, out *JSONEvent, probe *jsonProbe) bool {
+	if c := r.token.column; c != nil {
+		c.ready = false
+	}
 	base := r.pos
 	for !r.done {
 		i := r.pos - base
@@ -775,7 +781,7 @@ func (r *JSONContainerReader) next(b []byte, final bool, out *JSONEvent, probe *
 					if probe != nil && probe.end != 0 && r.borrowQuote(probe, b, base) {
 						break
 					}
-					if handoff && !r.key && r.lex == nil && r.summary.Events < spec.Limits.Events {
+					if handoff && !r.key && r.lex == nil && r.token.column == nil && r.summary.Events < spec.Limits.Events {
 						*out = r.event
 						out.Kind, out.End, out.Status = JSONPrefix, r.pos, Partial|Pending
 						return true
@@ -917,6 +923,14 @@ func (r *JSONContainerReader) clearExports() {
 // Token framing needs no grammar scratch until a component plan is
 // present. Keep component setup and export work off that common path.
 func (r *JSONContainerReader) beginField(role Role, start int) {
+	if c := r.token.column; c != nil {
+		switch r.phase {
+		case jsonLooseRun, jsonPrimitive:
+			c.begin(start, 1, false)
+		case jsonStringBody, jsonSingleBody, jsonBare:
+			c.begin(start, 0, r.key)
+		}
+	}
 	if r.lex != nil {
 		r.beginComponent(role, start)
 	}
