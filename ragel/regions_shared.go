@@ -83,7 +83,7 @@ func (s *RegionScanner) scanShared(out []*Scratch) error {
 		mode := s.decoding.at(i)
 		role := s.roles[i]
 		pol := s.fastPolicies[i]
-		key := regionBucket(d)
+		key := regionBucket(d) ^ (s.reductionFor(i).bucketSalt() & 63)
 		id := m.buckets[key]
 		if id > 8 {
 			j := int(id) - 9

@@ -274,7 +274,9 @@ func (w *Workspace) feedLaneInput(l *laneLexer, ev runeEvent, run *literalRun) {
 		l.viewPos++
 		l.tokViewEnd = l.viewPos
 		l.tokRawEnd = ev.rawEnd
-		l.appendIdentASCII(byte(ev.r))
+		if w.cursor == nil || !w.cursor.word(l, ev) {
+			l.appendIdentASCII(byte(ev.r))
+		}
 		return
 	}
 	if l.mode == lexFence && w.continueFence(l, ev) {
@@ -522,6 +524,9 @@ func (w *Workspace) feedIdleRune(l *laneLexer, ev runeEvent, vStart, vEnd uint32
 	var fullwidthFlag AtomFlags
 	if r >= ' ' && r < 0x7f {
 		if r == ' ' {
+			if w.cursor != nil {
+				w.cursor.space(l, ev)
+			}
 			l.addBoundaryRune(ev, vStart, vEnd, BoundWhitespace, 0)
 			return
 		}
@@ -545,7 +550,15 @@ func (w *Workspace) feedIdleRune(l *laneLexer, ev runeEvent, vStart, vEnd uint32
 				run.extra = l.openLiteral(run.b, ev.rawStart, vStart, run.tokens) - 1
 				return
 			}
-			l.startIdent(r, 0, ev, vStart, vEnd)
+			if w.cursor != nil && ev.transform == 0 && r < utf8.RuneSelf {
+				l.beginIdent(ev.rawStart, vStart, 0, ev.transform)
+				l.tokRawEnd, l.tokViewEnd = ev.rawEnd, vEnd
+				if !w.cursor.word(l, ev) {
+					l.appendIdentASCII(byte(r))
+				}
+			} else {
+				l.startIdent(r, 0, ev, vStart, vEnd)
+			}
 			return
 		}
 	} else {
@@ -662,7 +675,15 @@ func (w *Workspace) feedIdleRune(l *laneLexer, ev runeEvent, vStart, vEnd uint32
 
 		// 8. Non-ASCII Identifiers (CJK words, MathAlnum, etc.)
 		if isIdentStartRune(r) {
-			l.startIdent(r, 0, ev, vStart, vEnd)
+			if w.cursor != nil && ev.transform == 0 && r < utf8.RuneSelf {
+				l.beginIdent(ev.rawStart, vStart, 0, ev.transform)
+				l.tokRawEnd, l.tokViewEnd = ev.rawEnd, vEnd
+				if !w.cursor.word(l, ev) {
+					l.appendIdentASCII(byte(r))
+				}
+			} else {
+				l.startIdent(r, 0, ev, vStart, vEnd)
+			}
 			return
 		}
 	}

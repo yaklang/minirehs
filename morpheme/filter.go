@@ -33,7 +33,7 @@ func (w *Workspace) EffectiveScalarFilter() (ScalarFilter, bool) {
 // At the existing suffix reduction, match the complete comparison
 // already computed by the expression stack. Never infer an operand
 // from a nearby true comparison or a field-wide transform flag.
-func (ln *laneState) bindScalarFilter(end Atom, c CompositeAtom) {
+func (ln reductionLane) bindScalarFilter(end Atom, c CompositeAtom) {
 	n := int(ln.ringCount)
 	if n < 6 || end.FieldID != 0 || ln.sequences.filter.RawEnd != 0 {
 		return

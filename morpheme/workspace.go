@@ -13,18 +13,12 @@ type laneState struct {
 	active      bool
 	lexer       laneLexer
 	win         fixedWindowState
-	sr          shiftReduceState
-	obs         langObserverState
 	projection  projectionState
-	calls       callState
 	application WordApplication
 	arguments   ArgumentList
-	literals    literalState
 	strings     stringTable
 	lines       lineLayout
 	fences      fenceState
-	sequences   sequenceState
-	method      MemberCall
 	text        ragel.PrintableToken
 
 	// Rolling O(1) ring buffers + prefix/salient retained evidence arrays
@@ -34,19 +28,11 @@ type laneState struct {
 	ringCount   uint8
 	totalAtoms  uint32
 	totalBounds uint32
-	totalComps  uint32
-	totalRels   uint32
 
 	retainedAtoms  [MaxRetainedAtoms]Atom
 	retainedAtomN  uint16
 	retainedBounds [MaxRetainedBounds]BoundaryEvidence
 	retainedBoundN uint16
-	retainedComps  [MaxRetainedComps]CompositeAtom
-	retainedCompN  uint16
-	relations      [MaxRelations]SemanticRelation
-	relationN      uint16
-	islands        [MaxGrammarIslands]GrammarIsland
-	islandCount    uint8
 
 	// Bounded 16-slot collision-checked local symbol table
 	symbols       [MaxSymbolSlots]SymbolEntry
@@ -60,17 +46,19 @@ type laneState struct {
 	semanticCounters
 
 	langSummary LanguageSummary
+	syntaxProducts
 }
 
 // Workspace is a reusable, lock-free, worker-local streaming morpheme analyzer.
 // Steady-state calls to Reset() -> FeedChunk() -> Finish() allocate ZERO heap bytes.
 type Workspace struct {
+	cursor         *fieldCursor
+	branch         *syntaxChoice
 	cfg            Config
 	Status         AnalysisStatus
 	Ledger         ResourceLedger
 	finished       bool
 	transfer       bool
-	committedText  bool
 	observeOperand bool
 	observeColumns bool
 	observeLayout  bool
@@ -111,11 +99,12 @@ func (w *Workspace) Reset(cfg Config) {
 	if cfg.Budget.MaxInputBytes == 0 {
 		cfg.Budget = DefaultBudget()
 	}
+	w.cursor = nil
 	w.cfg = cfg
 	w.Status = 0
 	w.Ledger = ResourceLedger{}
 	w.finished = false
-	w.transfer, w.committedText = false, false
+	w.transfer = false
 	w.observeOperand = false
 	w.observeColumns = false
 	w.observeLayout = false
@@ -172,6 +161,9 @@ func (w *Workspace) isDerivedTriggerByte(b byte) bool {
 // first transform-triggering byte, avoiding duplicate scanning on pure unencoded ASCII inputs
 // while preserving 100% chunk-split determinism.
 func (w *Workspace) forkDerivedLaneFromRaw() {
+	if w.cursor != nil && w.cursor.choices != nil {
+		w.cursor.choices[1].fork(&w.cursor.choices[0], w.derivedView)
+	}
 	src := &w.lanes[0]
 	dst := &w.lanes[1]
 	dst.active = true
@@ -645,65 +637,71 @@ func (w *Workspace) feedChunk(chunk []byte, tokens *ragel.LexemeCursor) {
 				continue
 			}
 		}
-		pos := w.rawPos
-		w.rawPos++
-		w.Ledger.BytesScanned++
-		w.eventsByte = 0
+		w.advanceSymbol(b, wire, batchIdent, noObserverFast, pctSpecial, bsSpecial, ampSpecial, plusSpecial)
+	}
+}
 
-		// Lazily fork Derived Lane right before the first transform-candidate byte!
-		if w.derivedEnabled && !w.derivedForked && w.isDerivedTriggerByte(b) {
-			w.forkDerivedLaneFromRaw()
-		}
+// advanceSymbol consumes a committed physical byte. The standalone stream
+// and region subscribers share exactly the same UTF-8 and transform state.
+func (w *Workspace) advanceSymbol(b byte, wire, batchIdent, noObserverFast, pctSpecial, bsSpecial, ampSpecial, plusSpecial bool) {
+	pos := w.rawPos
+	w.rawPos++
+	w.Ledger.BytesScanned++
+	w.eventsByte = 0
 
-		if wire {
-			// 1. Primary Raw Lane (fast ASCII direct dispatch; multi-byte via utf8StreamState)
-			if b < 0x80 && w.rawUTF8.bufLen == 0 {
-				w.Ledger.RunesDecoded++
-				ev := runeEvent{r: rune(b), rawStart: pos, rawEnd: pos + 1, validUTF8: true}
-				if batchIdent && b >= ' ' {
-					if w.observeLayout && !w.layout.invalid && !(w.cfg.DeclaredOnly && w.derivedForked) {
-						w.layout.observe(&w.lanes[0].lexer, ev)
-					}
-					w.feedLaneRune(&w.lanes[0].lexer, ev)
-				} else {
-					w.feedInput(&w.lanes[0].lexer, ev)
+	// Lazily fork Derived Lane right before the first transform-candidate byte!
+	if w.derivedEnabled && !w.derivedForked && w.isDerivedTriggerByte(b) {
+		w.forkDerivedLaneFromRaw()
+	}
+
+	if wire {
+		// 1. Primary Raw Lane (fast ASCII direct dispatch; multi-byte via utf8StreamState)
+		if b < 0x80 && w.rawUTF8.bufLen == 0 {
+			w.Ledger.RunesDecoded++
+			ev := runeEvent{r: rune(b), rawStart: pos, rawEnd: pos + 1, validUTF8: true}
+			if batchIdent && b >= ' ' {
+				if w.observeLayout && !w.layout.invalid && !(w.cfg.DeclaredOnly && w.derivedForked) {
+					w.layout.observe(&w.lanes[0].lexer, ev)
 				}
+				w.feedLaneRune(&w.lanes[0].lexer, ev)
 			} else {
-				w.rawUTF8.feedByte(b, pos, w.emitRawUTF8Rune)
+				w.feedInput(&w.lanes[0].lexer, ev)
 			}
-
+		} else {
+			w.rawUTF8.feedByte(b, pos, w.emitRawUTF8Rune)
 		}
-		// 2. Simultaneous Incremental Derived View Lane (active only once forked!)
-		if w.lanes[1].active {
-			d := &w.derived
-			if b >= ' ' && b < 0x7f &&
-				!(pctSpecial && b == '%') && !(bsSpecial && b == '\\') &&
-				!(ampSpecial && b == '&') && !(plusSpecial && b == '+') &&
-				d.isPassthroughIdle() &&
-				(d.drv.maxBytes == 0 || d.drv.outBytes < d.drv.maxBytes) {
-				d.drv.outBytes++
-				w.Ledger.DerivedBytesDecoded++
-				ev := runeEvent{r: rune(b), rawStart: pos, rawEnd: pos + 1, validUTF8: true}
-				if noObserverFast {
-					if w.observeLayout && !w.layout.invalid && w.cfg.DeclaredOnly && w.derivedForked {
-						w.layout.observe(&w.lanes[1].lexer, ev)
-					}
-					w.feedLaneRune(&w.lanes[1].lexer, ev)
-				} else {
-					w.feedInput(&w.lanes[1].lexer, ev)
+
+	}
+	// 2. Simultaneous Incremental Derived View Lane (active only once forked!)
+	if w.lanes[1].active {
+		d := &w.derived
+		if b >= ' ' && b < 0x7f &&
+			!(pctSpecial && b == '%') && !(bsSpecial && b == '\\') &&
+			!(ampSpecial && b == '&') && !(plusSpecial && b == '+') &&
+			d.isPassthroughIdle() &&
+			(d.drv.maxBytes == 0 || d.drv.outBytes < d.drv.maxBytes) {
+			d.drv.outBytes++
+			w.Ledger.DerivedBytesDecoded++
+			ev := runeEvent{r: rune(b), rawStart: pos, rawEnd: pos + 1, validUTF8: true}
+			if noObserverFast {
+				if w.observeLayout && !w.layout.invalid && w.cfg.DeclaredOnly && w.derivedForked {
+					w.layout.observe(&w.lanes[1].lexer, ev)
 				}
+				w.feedLaneRune(&w.lanes[1].lexer, ev)
 			} else {
-				d.feedByte(b, pos, w.emitDerivedRune)
+				w.feedInput(&w.lanes[1].lexer, ev)
 			}
-			if d.drv.overflowed {
-				w.Status |= StatusOverflowViews | StatusPartial
-				w.lanes[1].active = false
-			}
+		} else {
+			d.feedByte(b, pos, w.emitDerivedRune)
 		}
+		if d.drv.overflowed {
+			w.Status |= StatusOverflowViews | StatusPartial
+			w.lanes[1].active = false
+		}
+	}
 
-		if w.eventsByte > w.Ledger.MaxEventsOnSingleByte {
-			w.Ledger.MaxEventsOnSingleByte = w.eventsByte
-		}
+	if w.eventsByte > w.Ledger.MaxEventsOnSingleByte {
+		w.Ledger.MaxEventsOnSingleByte = w.eventsByte
 	}
 }
 
@@ -779,6 +777,7 @@ func (w *Workspace) InsertTransportBoundary() {
 			FieldID:   w.curFieldID,
 		}
 		w.recordBoundaryOnly(i, tb)
+		w.closeChoices(i, tb, true)
 		w.flushShiftReduceAtBarrier(i, tb)
 		// Reset lexical, reducer, symbol, and transition carry. Counters and
 		// committed islands survive. No adjacency can jump a transport edge.
@@ -850,7 +849,7 @@ func (w *Workspace) Finish() {
 	if w.observeOperand && !w.operand.bad && !w.operand.closed &&
 		(w.operand.whole || w.operand.pair.active || w.operand.start != 0 && w.operand.end == w.rawPos) {
 		w.operand.close()
-		w.checkOperandBudget()
+		w.checkOperandBudget(&w.operand)
 	}
 
 	// Finalize each active lane at EOF
@@ -875,6 +874,7 @@ func (w *Workspace) Finish() {
 		eofBnd.ViewEnd = ln.lexer.viewPos
 		w.recordBoundaryOnly(i, eofBnd)
 		if w.cfg.grammarEnabled(GrammarShiftReduce) {
+			w.closeChoices(i, eofBnd, false)
 			w.flushShiftReduceAtBarrier(i, eofBnd)
 		}
 		if !w.overflowOnly && w.cfg.grammarEnabled(GrammarLangObservers) {
@@ -886,6 +886,14 @@ func (w *Workspace) Finish() {
 		}
 	}
 
+	if w.cursor != nil {
+		w.cursor.beforeSummary = w.Status &^ StatusAmbiguous
+		w.cursor.beforeDelta = w.lanes[1].decodedBounds
+	}
+	w.finalizeFieldSummary()
+}
+
+func (w *Workspace) finalizeFieldSummary() {
 	// Reconcile Raw vs Derived decode-layer boundary delta!
 	if w.lanes[1].active && w.derived.drv.changed {
 		if w.lanes[1].totalAtoms != w.lanes[0].totalAtoms || w.lanes[1].totalComps != w.lanes[0].totalComps {
@@ -1021,6 +1029,9 @@ func (w *Workspace) emitLaneAtom(l *laneLexer, atom Atom) {
 	}
 
 	// Advance Layer 3 / 4 / 5 / 6 streaming reduction
+	if w.cursor != nil && w.cursor.choices != nil {
+		w.cursor.choices[laneIdx].advance(w, laneIdx, bnd, atom)
+	}
 	if ln.sr.islandActive && ln.sr.curIsland.AtomCount < 0xffff {
 		ln.sr.curIsland.AtomCount++
 	}
@@ -1071,9 +1082,9 @@ func (w *Workspace) recordComposite(laneIdx int, comp CompositeAtom) {
 }
 
 func (w *Workspace) recordBoundComposite(laneIdx int, comp CompositeAtom, b Binding) {
-	ln := &w.lanes[laneIdx]
+	ln := w.reduction(laneIdx)
 	if w.cfg.Budget.MaxComposites > 0 && ln.totalComps >= w.cfg.Budget.MaxComposites {
-		w.Status |= StatusOverflowComposites | StatusPartial
+		w.limitSyntax(laneIdx, StatusOverflowComposites)
 		return
 	}
 	ln.totalComps++
@@ -1129,7 +1140,7 @@ func (w *Workspace) recordBoundComposite(laneIdx int, comp CompositeAtom, b Bind
 }
 
 func (w *Workspace) recordRelation(laneIdx int, rel SemanticRelation) {
-	ln := &w.lanes[laneIdx]
+	ln := w.reduction(laneIdx)
 	ln.totalRels++
 	w.Ledger.RelationsProven++
 	if int(ln.relationN) < MaxRelations {

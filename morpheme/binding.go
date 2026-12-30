@@ -54,7 +54,7 @@ func (ln *laneState) recentAtomCount(start, end uint32) uint16 {
 // and an operand follows. Numeric units and an isolated keyword cannot
 // establish a clause. Interpretation belongs to the caller.
 func (w *Workspace) reduceAdjacentClause(idx int, a Atom) {
-	ln := &w.lanes[idx]
+	ln := w.reduction(idx)
 	if ln.ringCount < 4 || a.Kind == AtomKeywordCandidate || a.Flags&AtomFlagComplete == 0 {
 		return
 	}
@@ -93,7 +93,7 @@ func (w *Workspace) reduceAdjacentClause(idx int, a Atom) {
 // pending arithmetic operator per dot and slash makes stack depth grow
 // with path length instead of syntax nesting.
 func (w *Workspace) reduceRelativeSegment(idx int, a Atom) bool {
-	ln := &w.lanes[idx]
+	ln := w.reduction(idx)
 	sr := &ln.sr
 	i := int(sr.depth)
 	at := a.RawStart
@@ -131,7 +131,7 @@ func (w *Workspace) reduceRelativeSegment(idx int, a Atom) bool {
 // Compact completed siblings, not open scopes. A bracketed member value
 // keeps its key on the opening frame. In particular an n-level mapping
 // uses n frames rather than 3*n frames before the first scalar.
-func (ln *laneState) prepareShift(node *exprStackNode) {
+func (ln reductionLane) prepareShift(node *exprStackNode) {
 	s := &ln.sr
 	d := int(s.depth)
 	if d == 0 {

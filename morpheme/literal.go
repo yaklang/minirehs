@@ -174,7 +174,7 @@ func (s *literalState) closeElement(c CompositeAtom) {
 	}
 }
 
-func (ln *laneState) bindLiteral(b BoundaryEvidence, a Atom) {
+func (ln reductionLane) bindLiteral(b BoundaryEvidence, a Atom) {
 	s := &ln.literals
 	if s.length == 0 || ln.sr.openTags == 0 || ln.ringCount < 5 || ln.lexer.inFenceRegion ||
 		a.Kind != AtomStringLiteralCandidate || a.Roles&(RoleQuoteSingle|RoleQuoteDouble) == 0 ||

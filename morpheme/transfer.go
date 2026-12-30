@@ -65,9 +65,17 @@ func (w *Workspace) feedInput(l *laneLexer, ev runeEvent) {
 		w.observeRecordInput(l, ev)
 	}
 	if w.observeOperand {
-		w.collectOperand(l, ev)
+		w.collectOperand(&w.operand, l, ev)
 	}
-	if w.transfer && !w.committedText {
+	if c := w.cursor; c != nil {
+		if c.compact != nil {
+			w.collectOperand(c.compact, l, ev)
+		}
+		if c.pair != nil {
+			w.collectOperand(c.pair, l, ev)
+		}
+	}
+	if w.transfer {
 		if l.fieldID != 0 {
 			w.transfer = false
 		} else {

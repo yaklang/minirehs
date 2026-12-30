@@ -52,7 +52,7 @@ func (s *callState) reduce(c CompositeAtom) {
 	}
 }
 
-func (ln *laneState) observeCall(b BoundaryEvidence, a Atom) {
+func (ln reductionLane) observeCall(b BoundaryEvidence, a Atom) {
 	s := &ln.calls
 	const broken = BoundCommentCandidate | BoundDocRegion | BoundLineBreak | BoundUnparseable | BoundTruncation
 	if ln.lexer.inFenceRegion || a.Flags&AtomFlagComplete == 0 || b.BlocksReduction() || b.KindMask&broken != 0 {

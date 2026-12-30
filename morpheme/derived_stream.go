@@ -603,12 +603,12 @@ func (w *Workspace) feedFormUnit(raw, drv *laneLexer, b []byte, tokens *ragel.Le
 		}
 	}
 	w.derived.applied |= xf
-	w.derived.drv.changed = true
 	w.derived.drv.outBytes++
 	w.eventsByte = 0
 	if raw != nil {
 		w.feedLaneRune(raw, runeEvent{r: rune(b[n-1]), rawStart: end - 1, rawEnd: end, validUTF8: true})
 	}
+	w.derived.drv.changed = true
 	w.feedLaneRune(drv, runeEvent{r: rune(value), rawStart: pos, rawEnd: end, transform: xf, validUTF8: true})
 	if w.eventsByte > w.Ledger.MaxEventsOnSingleByte {
 		w.Ledger.MaxEventsOnSingleByte = w.eventsByte

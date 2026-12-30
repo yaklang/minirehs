@@ -22,6 +22,11 @@ const (
 	WorkAlias
 	WorkFocus
 	WorkLegacyCallback
+	// Region symbols are committed by the same cursor as WorkCursor.
+	// They are a subscription count, never a second physical visit.
+	WorkRegionSymbols
+	WorkRegionReuse
+	WorkRegionMissing
 )
 
 // WorkEvent contains identities and lengths only. Lo and Hi are offsets

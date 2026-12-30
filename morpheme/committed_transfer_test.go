@@ -63,24 +63,24 @@ func TestCommittedTransferViews(t *testing.T) {
 		s := base64.StdEncoding.EncodeToString(x)
 		cases = append(cases, s, url.QueryEscape(s), strings.ReplaceAll(s, "=", "\\u003d"), s[:len(s)-1], "x"+s)
 	}
-	var scope RegionScope
+	plan, err := CompileFieldPlan(nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
 	a, b := NewWorkspace(), NewWorkspace()
-	scope.Begin(len(cases))
-	defer scope.Clear()
-	n := 0
 	positive := 0
-	var retained ragel.RegionFacts
-	src := make([][]byte, len(cases))
-	err = rs.BeginOptionsOutputs(0, ragel.StreamOptions{EnableInlineDecode: true, MaxDecodeBytes: 4096}, ragel.RegionLimits{}, func(o ragel.RegionOutput) {
-		i := o.Index()
-		n++
-		scope.Enter(o)
-		defer scope.Leave()
-		retained = o.Facts()
-		for _, mode := range []InputMode{ModeHTTPField, ModeQuery, ModeForm, ModeJSON} {
+	for _, mode := range []InputMode{ModeHTTPField, ModeQuery, ModeForm, ModeJSON} {
+		n := 0
+		var retained ragel.RegionFacts
+		src := make([][]byte, len(cases))
+		err = rs.BeginOptionsOutputs(0, ragel.StreamOptions{EnableInlineDecode: true, MaxDecodeBytes: 4096}, ragel.RegionLimits{}, func(o ragel.RegionOutput) {
+			i := o.Index()
+			n++
+			retained = o.Facts()
 			req := FieldRequest{Transfer: true}
 			a.ReduceField(src[i], mode, req)
-			if !scope.Reduce(b, o, mode, req) {
+			clear(src[i])
+			if !plan.Capture(b, ragel.ProductsOf(o), mode, req.Selection(), nil) {
 				t.Fatalf("binding %d", i)
 			}
 			xa, ka := a.TextTransfer()
@@ -91,38 +91,43 @@ func TestCommittedTransferViews(t *testing.T) {
 			if ka != kb || string(xa) != string(xb) || a.Status != b.Status {
 				t.Fatalf("row %d mode %d status %x/%x transfer %d/%d", i, mode, a.Status, b.Status, ka, kb)
 			}
-		}
-		clear(src[i])
-		for _, v := range []ragel.GrammarView{ragel.RawView, ragel.FormView} {
-			vdata := cases[i]
-			if v == ragel.FormView {
-				s, err := url.QueryUnescape(vdata)
-				if err != nil {
-					continue
+			for _, v := range []ragel.GrammarView{ragel.RawView, ragel.FormView} {
+				vdata := cases[i]
+				if v == ragel.FormView {
+					s, err := url.QueryUnescape(vdata)
+					if err != nil {
+						continue
+					}
+					vdata = s
 				}
-				vdata = s
+				want := MayHaveTextTransferASCII([]byte(vdata))
+				x, ok := ragel.ReadPrintable(o.Facts(), v)
+				if ok && x.Bytes != len(vdata) || want != (ok && x.Candidate) {
+					t.Fatalf("row %d view %d width %d/%d match %t/%t known %t", i, v, len(vdata), x.Bytes, want, x.Candidate, ok)
+				}
 			}
-			want := MayHaveTextTransferASCII([]byte(vdata))
-			x, ok := ragel.ReadPrintable(o.Facts(), v)
-			if ok && x.Bytes != len(vdata) || want != (ok && x.Candidate) {
-				t.Fatalf("row %d view %d width %d/%d match %t/%t known %t", i, v, len(vdata), x.Bytes, want, x.Candidate, ok)
-			}
-		}
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	for i, s := range cases {
-		src[i] = []byte(s)
-		scope.Bind(i, src[i])
-		if _, err = rs.Push(i, src[i]); err != nil {
+		})
+		if err != nil {
 			t.Fatal(err)
 		}
+		for i, s := range cases {
+			src[i] = []byte(s)
+			if e := plan.SubscribeNext(rs, mode, 0); e != nil {
+				t.Fatal(e)
+			}
+			if _, err = rs.Push(i, src[i]); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err = rs.Finish(); err != nil || n != len(cases) {
+			t.Fatal(n, err, positive)
+		}
+		if _, ok := ragel.ReadPrintable(retained, ragel.RawView); ok {
+			t.Fatal("stale delivery")
+		}
 	}
-	if _, err = rs.Finish(); err != nil || n != len(cases) || positive == 0 {
-		t.Fatal(n, err, positive)
-	}
-	if _, ok := ragel.ReadPrintable(retained, ragel.RawView); ok {
-		t.Fatal("stale delivery")
+
+	if positive == 0 {
+		t.Fatal("missing positive transfer controls")
 	}
 }

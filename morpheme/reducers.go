@@ -330,7 +330,7 @@ func isValueAtom(a *Atom) bool {
 
 // processAtomAndBoundary dispatches (BoundaryEvidence, Atom) into the configured Layer-3/4/5/6 route.
 func (w *Workspace) processAtomAndBoundary(laneIdx int, bnd *BoundaryEvidence, atom *Atom) {
-	ln := &w.lanes[laneIdx]
+	ln := w.reduction(laneIdx)
 
 	// After a declared transport transform, wire punctuation is still
 	// an L1/L2 observation but no longer application syntax. The fork
@@ -349,7 +349,7 @@ func (w *Workspace) processAtomAndBoundary(laneIdx int, bnd *BoundaryEvidence, a
 	}
 
 	// Idle observers have no pending production to cancel or advance.
-	if w.cfg.grammarEnabled(GrammarProjection) && (ln.projection.step != projOff || atom.Roles&RoleProjection != 0) {
+	if w.branch == nil && w.cfg.grammarEnabled(GrammarProjection) && (ln.projection.step != projOff || atom.Roles&RoleProjection != 0) {
 		ln.observeProjection(*bnd, *atom)
 	}
 	callsLit := w.cfg.grammarEnabled(GrammarCallsAndLiterals)
@@ -357,7 +357,7 @@ func (w *Workspace) processAtomAndBoundary(laneIdx int, bnd *BoundaryEvidence, a
 		ln.observeCall(*bnd, *atom)
 	}
 	if atom.Kind == AtomStringLiteralCandidate {
-		if callsLit || w.cfg.grammarEnabled(GrammarStringsOnly|GrammarApplication) {
+		if w.branch == nil && (callsLit || w.cfg.grammarEnabled(GrammarStringsOnly|GrammarApplication)) {
 			ln.observeString(*atom)
 		}
 		if callsLit {
@@ -392,7 +392,7 @@ func (w *Workspace) processAtomAndBoundary(laneIdx int, bnd *BoundaryEvidence, a
 // ============================================================================
 
 func (w *Workspace) reduceFixedWindowA(laneIdx int, bnd BoundaryEvidence, atom Atom) {
-	ln := &w.lanes[laneIdx]
+	ln := w.reduction(laneIdx)
 	win := &ln.win
 	if int(win.count) < len(win.atoms) {
 		win.atoms[win.count] = atom
@@ -486,7 +486,7 @@ func (w *Workspace) reduceFixedWindowA(laneIdx int, bnd BoundaryEvidence, atom A
 // ============================================================================
 
 func (w *Workspace) reduceShiftReduceB(laneIdx int, bnd *BoundaryEvidence, atom *Atom, notifyObservers bool) {
-	ln := &w.lanes[laneIdx]
+	ln := w.reduction(laneIdx)
 	sr := &ln.sr
 	lowConf := bnd.Flags&BoundFlagLowersConfidence != 0
 	decoded := atom.View != ViewRaw || atom.Transform != 0 || bnd.Flags&BoundFlagDecoded != 0
@@ -1085,7 +1085,7 @@ func (s *shiftReduceState) terminalSlot() *exprStackNode {
 }
 
 func (w *Workspace) pushStackNode(laneIdx int, node *exprStackNode) {
-	ln := &w.lanes[laneIdx]
+	ln := w.reduction(laneIdx)
 	sr := &ln.sr
 	ln.prepareShift(node)
 	maxD := int(w.cfg.Budget.MaxStackDepth)
@@ -1094,7 +1094,7 @@ func (w *Workspace) pushStackNode(laneIdx int, node *exprStackNode) {
 	}
 	if int(sr.depth) >= maxD {
 		// Explicit bounded overflow: record StatusOverflowDepth (NEVER silently pretend complete!)
-		w.Status |= StatusOverflowDepth | StatusPartial
+		w.limitSyntax(laneIdx, StatusOverflowDepth)
 		w.Ledger.StackOverflows++
 		// Force-collapse oldest interior frame to keep progress bounded in O(1) space
 		copy(sr.stack[:maxD-1], sr.stack[1:maxD])
@@ -1116,7 +1116,7 @@ func (w *Workspace) reduceStackToPrec(laneIdx int, minPrec uint8, notifyObserver
 }
 
 func (w *Workspace) reduceStackAbove(laneIdx int, floorIdx int, minPrec uint8, notifyObservers bool) {
-	ln := &w.lanes[laneIdx]
+	ln := w.reduction(laneIdx)
 	sr := &ln.sr
 
 	for {
@@ -1230,7 +1230,7 @@ func (w *Workspace) reduceStackAbove(laneIdx int, floorIdx int, minPrec uint8, n
 // The popped nodes stay readable until the final push. Materialize
 // the result before that push reuses the first free stack slot.
 func (w *Workspace) applyBinaryReduction(laneIdx int, lhs, opNode, rhs *exprStackNode, notifyObservers bool) {
-	ln := &w.lanes[laneIdx]
+	ln := w.reduction(laneIdx)
 	view := ln.lexer.view
 
 	var compKind CompositeKind
@@ -1465,7 +1465,7 @@ func isHTMLHandlerLike(w *Workspace, laneIdx int, symSlot uint8) bool {
 // accurately classifying incomplete calls, unclosed groups/tags, and trailing missing operands
 // WITHOUT hallucinating missing tokens.
 func (w *Workspace) flushShiftReduceAtBarrier(laneIdx int, bnd BoundaryEvidence) {
-	ln := &w.lanes[laneIdx]
+	ln := w.reduction(laneIdx)
 	sr := &ln.sr
 	if sr.depth == 0 {
 		if sr.islandActive {
@@ -1537,7 +1537,7 @@ func (w *Workspace) flushShiftReduceAtBarrier(laneIdx int, bnd BoundaryEvidence)
 // ============================================================================
 
 func (w *Workspace) observeLanguagesC(laneIdx int, bnd *BoundaryEvidence, atom *Atom, comp *CompositeAtom) {
-	ln := &w.lanes[laneIdx]
+	ln := w.reduction(laneIdx)
 	obs := &ln.obs
 
 	if comp != nil {
@@ -1773,7 +1773,7 @@ func computeCompositeSalience(c *CompositeAtom) float32 {
 }
 
 func (w *Workspace) touchIsland(laneIdx int, kind CompositeKind, rawStart, rawEnd uint32, lang LanguageID) {
-	ln := &w.lanes[laneIdx]
+	ln := w.reduction(laneIdx)
 	sr := &ln.sr
 	if !sr.islandActive {
 		sr.islandActive = true
@@ -1808,7 +1808,7 @@ func (w *Workspace) touchIsland(laneIdx int, kind CompositeKind, rawStart, rawEn
 }
 
 func (w *Workspace) commitCurrentIsland(laneIdx int) {
-	ln := &w.lanes[laneIdx]
+	ln := w.reduction(laneIdx)
 	sr := &ln.sr
 	if !sr.islandActive {
 		return

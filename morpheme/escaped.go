@@ -90,8 +90,7 @@ func (o *operandObserver) emit(ev runeEvent) {
 	o.n += uint16(utf8.EncodeRune(o.data[o.n:], ev.r))
 }
 
-func (w *Workspace) collectOperand(l *laneLexer, ev runeEvent) {
-	o := &w.operand
+func (w *Workspace) collectOperand(o *operandObserver, l *laneLexer, ev runeEvent) {
 	if o.bad || o.closed {
 		return
 	}
@@ -103,7 +102,7 @@ func (w *Workspace) collectOperand(l *laneLexer, ev runeEvent) {
 		return
 	}
 	if o.pair.active {
-		w.collectLinePair(l, ev)
+		w.collectLinePair(o, l, ev)
 		return
 	}
 	if l.fieldID != 0 || !ev.validUTF8 || ev.r < ' ' || ev.r >= 0x7f ||
@@ -143,11 +142,10 @@ func (w *Workspace) collectOperand(l *laneLexer, ev runeEvent) {
 		ev.transform = 0
 		o.decoder.feedRawRune(ev, o.emit)
 	}
-	w.checkOperandBudget()
+	w.checkOperandBudget(o)
 }
 
-func (w *Workspace) checkOperandBudget() {
-	o := &w.operand
+func (w *Workspace) checkOperandBudget(o *operandObserver) {
 	if o.decoder.drv.overflowed || w.cfg.Budget.MaxDecodeBytes != 0 && uint32(o.n) > w.cfg.Budget.MaxDecodeBytes {
 		w.Status |= StatusOverflowViews | StatusPartial
 		o.bad = true

@@ -311,7 +311,7 @@ func (s *sequenceState) observeCallWitness(h CompositeAtom, b Binding) {
 
 // At the suffix boundary the comparison and call have both reduced.
 // Consume only the edges between them, plus the verified input owner.
-func (ln *laneState) bindGuardedCall(end Atom, rel CompositeAtom) {
+func (ln reductionLane) bindGuardedCall(end Atom, rel CompositeAtom) {
 	s := &ln.sequences.guarded
 	n := int(ln.ringCount)
 	if s.RawEnd != 0 || n < 11 || end.FieldID != 0 || end.Kind != AtomCommentBoundary {

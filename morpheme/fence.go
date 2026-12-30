@@ -65,6 +65,7 @@ func (w *Workspace) finishFence(l *laneLexer, end uint32, lineEnd bool) {
 		l.pendBound.KindMask |= BoundDocRegion
 		return
 	}
+	w.closeChoices(idx, BoundaryEvidence{KindMask: BoundDocRegion, Strength: StrengthStructural, RawStart: run.first.rawStart, RawEnd: end, ViewStart: run.start, ViewEnd: l.viewPos, View: l.view, FieldID: l.fieldID}, true)
 	w.flushShiftReduceAtBarrier(idx, BoundaryEvidence{KindMask: BoundDocRegion, Strength: StrengthStructural, RawStart: run.first.rawStart, RawEnd: end, ViewStart: run.start, ViewEnd: l.viewPos, View: l.view, FieldID: l.fieldID})
 	ln.win.count = 0
 	ln.sr.reset()

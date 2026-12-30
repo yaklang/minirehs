@@ -49,9 +49,42 @@ func (p *RegionReduction[T]) SubscribeNext(s *RegionScanner, variant uint64) err
 // Read borrows a sealed result. It must not be modified or retained. A
 // borrowed output with a recycled index, width or lane is not sufficient.
 func (p *RegionReduction[T]) Read(o RegionOutput) (T, bool) {
+	return p.Lookup(ProductsOf(o))
+}
+
+// RegionProducts is a lease on completed reducers. Unlike RegionOutput it
+// has no path to deferred operations, decoded views, or mutable statistics.
+// A consumer may retain a copy of the resulting facts, never this lease.
+type RegionProducts struct {
+	delivery     *regionDelivery
+	lane         *Scratch
+	index, width int
+	lease        uint64
+}
+
+// ProductsOf narrows a delivery to an opaque result lease. It neither obtains nor creates a view.
+func ProductsOf(o RegionOutput) RegionProducts {
+	return RegionProducts{delivery: o.delivery, lane: o.lane, index: o.index, width: o.width, lease: o.lease}
+}
+func (o RegionProducts) Index() int { return o.index }
+func (o RegionProducts) Width() int { return o.width }
+
+func (o RegionProducts) valid() bool {
+	return o.lane != nil && o.delivery != nil && o.delivery.activeLane == o.lane && o.delivery.lease == o.lease
+}
+
+// CopyPrintable detaches a token that the primary stream already produced.
+func (o RegionProducts) CopyPrintable(dst *PrintableToken, view GrammarView) bool {
+	if !o.valid() || dst == nil {
+		return false
+	}
+	return dst.Capture(RegionFacts{delivery: o.delivery, lane: o.lane, width: o.width}, view)
+}
+
+// Lookup can only return the result of this exact declared reduction.
+func (p *RegionReduction[T]) Lookup(o RegionProducts) (T, bool) {
 	var empty T
-	if p == nil || p.spec == nil || o.lane == nil || o.delivery == nil ||
-		o.delivery.activeLane != o.lane || o.delivery.lease != o.lease {
+	if p == nil || p.spec == nil || !o.valid() {
 		return empty, false
 	}
 	r := &o.lane.reduction
@@ -68,6 +101,12 @@ type regionReduction struct {
 	state          RegionReducer
 	width, seen    int
 	active, sealed bool
+}
+
+// Separate alternate subscriptions on the same spelling. This is
+// only a bucket hint. Equality still checks the plan and full variant.
+func (k reductionKey) bucketSalt() uint8 {
+	return uint8((k.variant * 0x9e3779b97f4a7c15) >> 57)
 }
 
 func (s *RegionScanner) reductionFor(i int) reductionKey {

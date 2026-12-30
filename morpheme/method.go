@@ -50,7 +50,7 @@ func (w *Workspace) EffectiveMemberCall() *MemberCall {
 // Called at the existing call reduction. The bounded literal register
 // still belongs to the sole argument. An additional quote, expression
 // or statement cannot silently replace that register.
-func (ln *laneState) bindMethod(c CompositeAtom) {
+func (ln reductionLane) bindMethod(c CompositeAtom) {
 	n := int(ln.totalAtoms)
 	if c.RawStart != 0 || n != 6 && n != 8 || int(ln.ringCount) != n ||
 		c.Flags&(CompFlagComplete|CompFlagInsideDocFence) != CompFlagComplete || ln.lexer.literal.Len() == 0 {

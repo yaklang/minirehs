@@ -36,8 +36,7 @@ func (w *Workspace) ObserveEscapedLinePair() {
 	}
 }
 
-func (w *Workspace) collectLinePair(l *laneLexer, ev runeEvent) {
-	o := &w.operand
+func (w *Workspace) collectLinePair(o *operandObserver, l *laneLexer, ev runeEvent) {
 	const allowed = TransformURLPercent | TransformFormPlus | TransformJSONEscape
 	// Keep a declared interruption separate from the normalized
 	// spelling. It cannot create a line or bridge two input fields.
@@ -76,7 +75,7 @@ func (w *Workspace) collectLinePair(l *laneLexer, ev runeEvent) {
 		ev.transform = 0
 		o.decoder.feedRawRune(ev, o.emit)
 	}
-	w.checkOperandBudget()
+	w.checkOperandBudget(o)
 }
 
 func (o *operandObserver) emitLinePair(ev runeEvent) {

@@ -41,8 +41,10 @@ func TestRegionScopeEval(t *testing.T) {
 	ws := NewWorkspace()
 	var buf ragel.LexemeBuffer
 	var work ragel.LexemeWork
-	var scope RegionScope
-	scope.Begin(2)
+	scope, err := CompileFieldPlan(plan, ProductLayout)
+	if err != nil {
+		t.Fatal(err)
+	}
 	var (
 		reducedOK  bool
 		activated  bool
@@ -52,15 +54,14 @@ func TestRegionScopeEval(t *testing.T) {
 	)
 	var leaked ragel.RegionOutput
 	err = rs.BeginOptionsOutputs(0, ragel.StreamOptions{EnableInlineDecode: true}, ragel.RegionLimits{MaxRegions: 4, MaxBytes: 4096}, func(out ragel.RegionOutput) {
-		scope.Enter(out)
-		defer scope.Leave()
 		leaked = out
 		v, ok := limits.Read(out.Facts(), ragel.ViewPercent)
 		provenOK = ok && v == 1
-		reducedOK = scope.Reduce(ws, out, ModeQuery, FieldRequest{Layout: true})
+		reducedOK = scope.Capture(ws, ragel.ProductsOf(out), ModeQuery, FieldSelection{Layout: true}, nil)
 		_, activated = plan.BeginOutput(out, false, &buf, &work)
 		if out.Index() == 1 {
-			transferOK = scope.HasTextTransferASCII(out)
+			x, ok := ragel.ReadPrintable(out.Facts(), ragel.RawView)
+			transferOK = ok && x.Candidate
 		}
 	})
 	if err != nil {
@@ -68,19 +69,25 @@ func TestRegionScopeEval(t *testing.T) {
 	}
 	r0 := []byte("eval(x)")
 	r1 := []byte("ZWNobyAx")
-	scope.Bind(0, r0)
+	if err := scope.SubscribeNext(rs, ModeQuery, ProductLayout); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := rs.Push(0, r0); err != nil {
 		t.Fatal(err)
 	}
-	scope.Bind(1, r1)
+	if err := scope.SubscribeNext(rs, ModeQuery, ProductLayout); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := rs.Push(1, r1); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := rs.Finish(); err != nil {
 		t.Fatal(err)
 	}
-	scope.Clear()
-	outsideOK = scope.Reduce(ws, leaked, ModeQuery, FieldRequest{})
+	outsideOK = scope.Capture(ws, ragel.ProductsOf(leaked), ModeQuery, FieldSelection{}, nil)
+	if !ws.Status.IsIncomplete() || ws.EffectiveTotalAtoms() != 0 {
+		t.Fatal("expired lease retained evidence")
+	}
 	if !provenOK || !reducedOK || !activated || !transferOK || outsideOK {
 		t.Fatalf("proven=%v reduced=%v activated=%v transfer=%v outside=%v", provenOK, reducedOK, activated, transferOK, outsideOK)
 	}

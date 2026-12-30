@@ -49,7 +49,7 @@ func tailScalar(a *Atom) bool {
 
 // The suffix marker occupies slot zero in reverse order. Reduce at
 // most one short production in the existing ring, never source bytes.
-func (ln *laneState) bindStatementTail(end Atom) {
+func (ln reductionLane) bindStatementTail(end Atom) {
 	if end.FieldID != 0 || end.Roles&RoleSuffixOp == 0 || ln.ringCount < 6 || ln.fences.seen {
 		return
 	}

@@ -591,7 +591,7 @@ func (s *RegionScanner) flushArena() error {
 				!(syntaxOn && sc.rawTrack.grammar != nil && sc.rawTrack.grammar.opts.Languages != 0)
 			var h uint8
 			if eligible {
-				h = arenaBucket128(d)
+				h = arenaBucket128(d) ^ s.reductionFor(i).bucketSalt()
 				if a.bucketEpoch[h] == a.bucketGen {
 					j := a.buckets[h]
 					if a.modes[i] == a.modes[j] && a.roles[i] == a.roles[j] && a.policies[i] == a.policies[j] && s.reductionFor(i) == s.reductionFor(int(j)) &&

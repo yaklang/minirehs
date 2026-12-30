@@ -37,7 +37,7 @@ func (w *Workspace) EffectiveSequences() []StatementSequence {
 
 // At a suffix marker reduce up to one ring of typed predecessors. An
 // intervening marker ends the walk. No source bytes are revisited.
-func (ln *laneState) closeSequence(end Atom) {
+func (ln reductionLane) closeSequence(end Atom) {
 	ln.bindStatementTail(end)
 	s := &ln.sequences
 	c := s.relation

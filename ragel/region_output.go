@@ -588,6 +588,13 @@ func (s *RegionScanner) deliverWithSource(slot, index int, data []byte, sc *Scra
 					a.prepare(d, sc, data)
 				}
 			}
+			if WorkEnabled && d.work != nil && sc.reduction.key.plan != nil {
+				kind := WorkRegionSymbols
+				if sc.reduction.sealed {
+					kind = WorkRegionReuse
+				}
+				d.record(kind, ViewSpec{}, sc.reduction.seen)
+			}
 			sc.reduction.end()
 			out := RegionOutput{delivery: d, lease: d.lease, index: index, field: b.field, width: len(data), fieldRole: b.fieldRole, lane: sc, origin: IdentifyField(data)}
 			if arenaSrc.slot != 0 {

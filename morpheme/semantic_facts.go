@@ -165,18 +165,13 @@ type semanticCounters struct {
 	famHist         [NumAtomFamilies]uint32
 	famTrans        [NumAtomFamilies][NumAtomFamilies]uint32
 	boundBitCounts  [24]uint32
-	compHist        [NumCompositeKinds]uint32
-	truthHist       [6]uint32
-	fragMask        FragmentMask
 	lowConfBounds   uint32
 	decodedBounds   uint32
 	decodedAtoms    uint32
-	completeComps   uint32
-	partialComps    uint32
-	nestedComps     uint32
 	exactIdents     uint32
 	repeatedIdents  uint32
 	maxQuoteDepth   uint8
 	maxBracketDepth uint8
 	curBracketDepth uint8
+	syntaxMeasures
 }

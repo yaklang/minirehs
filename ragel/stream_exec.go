@@ -4804,7 +4804,9 @@ func (p *Program) scanColumn(data []byte, initCtx ContextFlag, opts StreamOption
 	}
 
 	start := 0
-	if column == nil && p.rawACMachine(opts) && sc.rawTrack.lexer.limit == 0 && sc.activeZero() == nil {
+	// The closed AC kernel can skip a whole run without publishing
+	// individual symbols. A per-field consumer needs the shared cursor.
+	if column == nil && p.rawACMachine(opts) && !sc.needsStreamCursor() && sc.rawTrack.lexer.limit == 0 && sc.activeZero() == nil {
 		p.scanRawAC(data, sc, &lv)
 		start = len(data)
 	}
