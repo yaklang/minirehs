@@ -144,12 +144,12 @@ func (r *JSONScalarReader) digit(b byte) {
 }
 
 func (r *JSONScalarReader) read(b []byte, final bool) int {
-	return r.readField(b, final, nil, false)
+	return r.readField(b, final, nil, false, nil)
 }
 
 // Only consumed bytes enter a component grammar. The separator which
 // terminated a number belongs to the outer container.
-func (r *JSONScalarReader) readField(b []byte, final bool, field *GrammarStream, quoted bool) int {
+func (r *JSONScalarReader) readField(b []byte, final bool, field *GrammarStream, quoted bool, token *tokenSpelling) int {
 	t := &r.token
 	i := 0
 	for i < len(b) {
@@ -191,6 +191,9 @@ func (r *JSONScalarReader) readField(b []byte, final bool, field *GrammarStream,
 			} else {
 				r.word = r.word[1:]
 				if len(r.word) == 0 {
+					if token != nil && token.plan != nil {
+						token.step(c)
+					}
 					if field != nil {
 						field.acceptByte(c)
 					}
@@ -259,6 +262,9 @@ func (r *JSONScalarReader) readField(b []byte, final bool, field *GrammarStream,
 				}
 				goto commit
 			}
+		}
+		if token != nil && token.plan != nil {
+			token.step(c)
 		}
 		if field != nil {
 			field.acceptByte(c)

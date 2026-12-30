@@ -53,7 +53,7 @@ func (c *JSONCursor) UseBatchBuf(b *JSONBatchBuf) {
 }
 
 func (p *JSONContainerPlan) rebuildNative() {
-	if p == nil || p.components.Plan != nil || p.spec.Records == JSONQuotedRecord {
+	if p == nil || p.components.Plan != nil || p.spec.TokenSpelling != nil || p.spec.Records == JSONQuotedRecord {
 		p.native = nil
 		return
 	}

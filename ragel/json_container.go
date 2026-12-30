@@ -27,6 +27,10 @@ const (
 // Limits bound nesting (default 32, maximum 128), delivered events and
 // total copied bytes (defaults 65536 and 128 KiB). No input is retained.
 type JSONContainerSpec struct {
+	// TokenSpelling consumes the raw interior of each key and string,
+	// and the exact bytes of each scalar. Escapes are not folded into
+	// this view. Keys can be resolved after the closing quote.
+	TokenSpelling               *SpellingPlan
 	Keys, Strings               *JSONStringPlan
 	Scalars                     *JSONScalarPlan
 	Limits                      GrammarLimits
@@ -85,7 +89,7 @@ type JSONContainerPlan struct {
 }
 
 func CompileJSONContainer(s JSONContainerSpec) (*JSONContainerPlan, error) {
-	if s.Records > JSONQuotedRecord || s.Limits.Depth < 0 || s.Limits.Depth > maxJSONDepth ||
+	if s.TokenSpelling != nil && s.Records == JSONQuotedRecord || s.Records > JSONQuotedRecord || s.Limits.Depth < 0 || s.Limits.Depth > maxJSONDepth ||
 		s.Limits.Events < 0 || s.Limits.DerivedBytes < 0 ||
 		s.MaxKeyBytes < 0 || s.MaxKeyBytes > maxJSONCopy || s.MaxStringBytes < 0 || s.MaxStringBytes > maxJSONCopy {
 		return nil, errors.New("ragel: unsupported JSON container limits or framing")
@@ -111,7 +115,7 @@ func CompileJSONContainer(s JSONContainerSpec) (*JSONContainerPlan, error) {
 	// A named string production may depend on raw tags even when
 	// value boundaries alone were requested. Decide eligibility once,
 	// before supplying default empty text plans.
-	borrow := s.BoundariesOnly && !s.TextMarks && !s.Paths && !s.Loose &&
+	borrow := s.TokenSpelling == nil && s.BoundariesOnly && !s.TextMarks && !s.Paths && !s.Loose &&
 		!s.SingleQuotes && !s.BareKeys && s.Records == JSONSingle && s.FoldedKeySeed == 0 &&
 		s.Components == nil && s.Keys == nil && s.Strings == nil &&
 		s.MaxStringBytes == 0 && s.MaxKeyBytes == 0
@@ -215,6 +219,7 @@ const (
 )
 
 type jsonContainerState struct {
+	token                                    tokenSpelling
 	delimiters                               jsonDelimiters
 	p                                        *JSONContainerPlan
 	pos, start                               int
@@ -303,6 +308,15 @@ func (r *JSONContainerReader) KeyView() JSONKeyView {
 		FoldedHash: k.hash, Active: true, Changed: k.changed, HashKnown: k.hashing && !k.invalid && k.n == 0,
 		QuoteEscapesOnly: f.Simple && !k.otherEscape && f.UnicodeUnits == 0 && f.Status&Invalid == 0,
 	}
+}
+
+// TokenSpelling returns observations of the last committed token only.
+// Skipping a delegated prefix invalidates the result for that token.
+func (r *JSONContainerReader) TokenSpelling() SpellingFacts {
+	if !r.token.ready || r.token.plan == nil {
+		return SpellingFacts{}
+	}
+	return r.token.state.finish(r.token.plan)
 }
 
 func (r *JSONContainerReader) Scalar() JSONScalar { return r.num.token }
@@ -397,6 +411,7 @@ func (r *JSONContainerReader) top() *jsonFrame {
 }
 
 func (r *JSONContainerReader) begin(c byte) {
+	r.token.ready = false
 	e := &r.event
 	// Initialize the pending event in place. The enclosing frame supplies
 	// its own scope and route, even for a one-byte delimiter.
@@ -446,6 +461,12 @@ func (r *JSONContainerReader) finish() {
 // Keep the normal transition inline. A false result requires commitSlow
 // to account for recovery or the event limit before reading another byte.
 func (r *JSONContainerReader) commit(out *JSONEvent) bool {
+	if r.token.plan != nil {
+		switch r.event.Kind {
+		case JSONKey, JSONStringValue, JSONScalarValue:
+			r.token.ready = true
+		}
+	}
 	e, s := &r.event, &r.summary
 	r.phase = jsonBetween
 	if !r.recovering && e.Status == 0 && s.Events < r.p.spec.Limits.Events {
@@ -468,6 +489,7 @@ func (r *JSONContainerReader) commitSlow(out *JSONEvent) bool {
 	}
 	s.Status |= e.Status
 	if s.Events >= r.p.spec.Limits.Events {
+		r.token.ready = false
 		s.Dropped++
 		s.Status |= Overflow
 		return false
@@ -679,6 +701,7 @@ func (c *JSONCursor) AdvancePrefix(end int) error {
 	}
 	c.probing, c.deferredCopy = false, false
 	if end != c.pos {
+		c.token.plan = nil
 		c.pos = end
 		c.str.facts.Start, c.str.facts.End = end, end
 		c.copied, c.capacity = false, 0
@@ -765,6 +788,7 @@ func (r *JSONContainerReader) next(b []byte, final bool, out *JSONEvent, probe *
 						if spec.Loose {
 							r.phase = jsonLooseRun
 						}
+						r.token.start(spec.TokenSpelling)
 						r.num = JSONScalarReader{plan: spec.Scalars, token: JSONScalar{Start: r.pos, End: r.pos}}
 						r.beginField(r.p.components.Scalar, r.pos)
 					case spec.Records == JSONQuotedRecord:
@@ -803,7 +827,7 @@ func (r *JSONContainerReader) next(b []byte, final bool, out *JSONEvent, probe *
 				return false
 			}
 		case jsonPrimitive:
-			r.pos += r.num.readField(b[i:], final, r.lex, r.p.spec.Records == JSONQuotedRecord)
+			r.pos += r.num.readField(b[i:], final, r.lex, r.p.spec.Records == JSONQuotedRecord, &r.token)
 			if r.num.phase != scalarDone {
 				return false
 			}
@@ -845,6 +869,9 @@ func (r *JSONContainerReader) continueRun(b []byte, final bool) bool {
 			r.phase == jsonTextRun && (c == '{' || c == '\n' || c == '\r') ||
 			r.phase == jsonLooseRun && (c == ',' || c == '}' || c == ']' || c <= ' ') {
 			break
+		}
+		if r.phase == jsonLooseRun && r.token.plan != nil {
+			r.token.step(c)
 		}
 		if r.delimiters.active && r.phase == jsonBrokenRun {
 			r.delimiters.fragment(c)

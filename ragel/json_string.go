@@ -506,7 +506,7 @@ func (r *JSONStringReader) consumeField(b []byte, final bool, field *GrammarStre
 			return i
 		}
 	}
-	return i + r.decodeField(b[i:], final, field, path)
+	return i + r.decodeField(b[i:], final, field, path, nil)
 }
 
 func (r *JSONStringReader) observeRaw(c byte, pos int) {
@@ -591,14 +591,15 @@ func (r *JSONStringReader) decodeSuffix(b []byte) {
 }
 
 // The same decoder supplies text facts and any active grammar lane.
-func (r *JSONStringReader) decodeField(b []byte, final bool, field *GrammarStream, path *uint64) int {
+func (r *JSONStringReader) decodeField(b []byte, final bool, field *GrammarStream, path *uint64, token *tokenSpelling) int {
 	i, base := 0, r.facts.End
 	t := jsonSink{text: &r.jsonStringState}
 	if field != nil && field.field.Derived.View == JSONView {
 		t.stream = field
 	}
-	plain := field == nil && path == nil && r.plainValue()
-	name := field == nil && path != nil && r.plan.names != nil
+	track := token != nil && token.plan != nil
+	plain := !track && field == nil && path == nil && r.plainValue()
+	name := !track && field == nil && path != nil && r.plan.names != nil
 	for ; i < len(b); i++ {
 		// Hand a boundary byte straight to the decoder. The run which
 		// stopped there has already classified it as exceptional.
@@ -626,6 +627,9 @@ func (r *JSONStringReader) decodeField(b []byte, final bool, field *GrammarStrea
 		if c == '"' && r.decoder.n != 1 {
 			r.facts.Closed = true
 			break
+		}
+		if track {
+			token.step(c)
 		}
 		if r.word.q != 0 {
 			r.word.feed(r.plan.words, c)
@@ -769,7 +773,7 @@ func (p *JSONStringPlan) readKeySuffix(b, dst []byte, v *JSONSpelling, path *uin
 	if dst != nil && copy(dst, b[:i]) < i {
 		r.facts.Status |= Overflow
 	}
-	r.decodeField(b[i:], true, nil, path)
+	r.decodeField(b[i:], true, nil, path, nil)
 	s.facts, s.key, s.marks = r.facts, r.key, r.marks
 }
 

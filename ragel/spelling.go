@@ -116,3 +116,20 @@ func (g *ListProgram) WithNameSketch(prefix string) *ListProgram {
 	n.sketch = &seed
 	return &n
 }
+
+// tokenSpelling is owned by the framing cursor and never points back
+// into the caller's input or a shared scratch.
+type tokenSpelling struct {
+	plan  *SpellingPlan
+	state spellingState
+	ready bool
+}
+
+func (t *tokenSpelling) start(p *SpellingPlan) {
+	t.plan, t.ready = p, false
+	if p != nil {
+		t.state = p.start()
+	}
+}
+
+func (t *tokenSpelling) step(b byte) { t.state.push(t.plan, b) }

@@ -5,6 +5,7 @@ package ragel
 func (r *JSONContainerReader) startString(phase jsonPhase, direct bool) {
 	r.phase, r.plainUTF, r.pendingUTF = phase, 0, 0
 	spec := &r.p.spec
+	r.token.start(spec.TokenSpelling)
 	r.key = r.state.WantsKey() || phase == jsonBare
 	// In a damaged object an omitted comma can still be followed by a
 	// complete member. Prepare its spelling before seeing the colon,
@@ -29,7 +30,7 @@ func (r *JSONContainerReader) startString(phase jsonPhase, direct bool) {
 	if r.key {
 		s.key = jsonKeyProjection{recover: spec.RecoverKeys, hashing: spec.FoldedKeySeed != 0, hash: spec.FoldedKeySeed}
 	}
-	if direct && r.lex == nil && p.words == nil {
+	if direct && r.token.plan == nil && r.lex == nil && p.words == nil {
 		// The contiguous readers replace all facts and marks before
 		// any suspension or prefix handoff can expose partial state.
 		s.facts.Start = r.pos
@@ -139,7 +140,7 @@ func (r *JSONContainerReader) stringBytes(b []byte, final bool, probe *jsonProbe
 	if s.plan.mapping != nil {
 		v = &r.spelling
 	}
-	if r.phase == jsonStringBody && final && r.pos == s.facts.Start && r.lex == nil && s.word.q == 0 {
+	if r.token.plan == nil && r.phase == jsonStringBody && final && r.pos == s.facts.Start && r.lex == nil && s.word.q == 0 {
 		// The fast contiguous reader carries its ASCII prefix state into
 		// the very same decoder. No search for the end precedes this call.
 		start := r.pos
@@ -166,7 +167,7 @@ func (r *JSONContainerReader) stringBytes(b []byte, final bool, probe *jsonProbe
 		return n
 	}
 	var prefix int
-	if r.phase == jsonStringBody && r.lex == nil {
+	if r.token.plan == nil && r.phase == jsonStringBody && r.lex == nil {
 		var handled bool
 		prefix, handled = s.consumeRun(b, final, dst, v, path)
 		if handled {
@@ -180,7 +181,7 @@ func (r *JSONContainerReader) stringBytes(b []byte, final bool, probe *jsonProbe
 	part.dest, part.spelling = dst, v
 	var n int
 	if r.phase == jsonStringBody {
-		n = part.decodeField(b, final, r.lex, path)
+		n = part.decodeField(b, final, r.lex, path, &r.token)
 	} else {
 		n = r.literalBytes(&part, b, final, path)
 	}
@@ -238,6 +239,9 @@ func (r *JSONContainerReader) literalBytes(s *JSONStringReader, b []byte, final 
 					s.facts.Wide = true
 				}
 			}
+		}
+		if r.token.plan != nil {
+			r.token.step(c)
 		}
 		if path != nil {
 			*path = (*path ^ uint64(c)) * jsonFNVPrime
