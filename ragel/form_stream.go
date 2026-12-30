@@ -145,6 +145,7 @@ func (r *FormReader) Next(chunk []byte, final bool, out *FormEvent) (used int, o
 
 type formScan struct {
 	spelling        spellingState
+	valueState      uint16
 	edge            assignmentEdgeState
 	origin          int
 	assignment      assignmentState
@@ -160,6 +161,7 @@ type formScan struct {
 func (c *formScan) begin(p *FormPlan, out *FormPair, index *FormIndex) {
 	c.count, c.extraAt = 0, 0
 	c.details = FormDetails{}
+	c.valueState = 0
 	if p.padded {
 		c.edge.AssignmentEdges = AssignmentEdges{}
 		c.edge.hi = 0
@@ -384,6 +386,10 @@ func (c *formScan) read(p *FormPlan, raw []byte, final bool, out *FormPair, inde
 		}
 		if i < len(raw) && raw[i] == '=' {
 			out.Equal = base + i
+			if out.Spelling.Forms&p.valueWhen != 0 {
+				c.valueState = 1
+				c.details.ValueKnown = true
+			}
 			out.Observed = true
 			i++
 			if lex != nil {
@@ -405,7 +411,7 @@ func (c *formScan) read(p *FormPlan, raw []byte, final bool, out *FormPair, inde
 		a, objs := p.assignment, p.objects
 		first := out.Equal + 1
 		flags, last := uint32(out.ValueFlags)|uint32(c.assignment.facts.ValueTags)<<16, c.last
-		if lex == nil && final && base+i == first {
+		if lex == nil && final && base+i == first && c.valueState == 0 {
 			if i == len(raw) || raw[i] == '&' {
 				goto valueEnd
 			}
@@ -448,10 +454,13 @@ func (c *formScan) read(p *FormPlan, raw []byte, final bool, out *FormPair, inde
 		}
 		// Share the first byte, including the root and the object opener.
 		// Without a lexer, assignment candidates continue separately below.
-		for i < len(raw) && (lex != nil || base+i == first || a == nil && c.object.candidate != 0) {
+		for i < len(raw) && (lex != nil || base+i == first || c.valueState != 0 || a == nil && c.object.candidate != 0) {
 			ch := raw[i]
 			if ch == '&' {
 				goto valueEnd
+			}
+			if c.valueState != 0 {
+				c.valueState = p.valueClass.next[c.valueState][ch]
 			}
 			if lex != nil {
 				if o := lex.operand; o != nil && o.open {
@@ -613,6 +622,9 @@ func (c *formScan) read(p *FormPlan, raw []byte, final bool, out *FormPair, inde
 			c.assignment.facts.ValueTokens |= c.assignment.deferred
 		}
 		n := base + i - first
+		if c.valueState != 0 {
+			c.details.ValueForms = p.valueClass.output[c.valueState]
+		}
 		c.details.PaddingOnly = n == 0 || n == 1 && last == '='
 		if c.object.depth != 0 {
 			// An encoded object prefix owns the hint even if a later byte

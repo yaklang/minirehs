@@ -38,6 +38,8 @@ const (
 // beyond a single pair. A nil FormIndex disables subscript projection.
 type FormPlan struct {
 	spelling            *SpellingPlan
+	valueClass          *ASCIIClassifier
+	valueWhen           uint64
 	assignment          *AssignmentPlan
 	names               *NamePlan
 	objects             *EncodedObjectPlan
@@ -103,6 +105,10 @@ type FormPair struct {
 // a name, without deciding whether the whole fragment is encoded data.
 // Introduced records a leading question mark in the raw name.
 type FormDetails struct {
+	// ValueForms is the final state of the conditional raw-value classifier.
+	// ValueKnown distinguishes a committed rejection from no subscription.
+	ValueForms                                  uint64
+	ValueKnown                                  bool
 	KeyPlus, ValuePlus, PaddingOnly, Introduced bool
 }
 
@@ -269,4 +275,16 @@ func (s *FormIndex) observe(c byte, plan *FormPlan, shape uint32) {
 		part.Slot = part.Slot*10 + uint32(c-'0')
 		part.Width++
 	}
+}
+
+// WithValueForms subscribes to a raw value DFA only when at least one of
+// the required spelling outputs was committed by the corresponding key.
+// A bare key never activates it. The original plan remains unchanged.
+func (p *FormPlan) WithValueForms(required uint64, value *ASCIIClassifier) (*FormPlan, error) {
+	if p == nil || p.spelling == nil || p.spelling.text == nil || p.spelling.text.forms == nil || required == 0 || value == nil || len(value.next) < 2 {
+		return nil, errors.New("ragel: value forms need a key classifier, output mask and value classifier")
+	}
+	n := *p
+	n.valueWhen, n.valueClass = required, value
+	return &n, nil
 }
