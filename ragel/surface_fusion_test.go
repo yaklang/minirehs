@@ -278,7 +278,10 @@ func (r *surfaceDelivery) CommitField(out FlowOutput) {
 	r.spelling = out.ActionSpelling()
 	if a, ok := out.Actions(); ok {
 		r.status = a.Status()
-		r.selected = bytes.Clone(out.ActionBuffer())
+		// Test the backend's internal storage without exposing it on FlowOutput.
+		if r.status == 0 && a.state.dropped == 0 {
+			r.selected = bytes.Clone(a.state.raw)
+		}
 	}
 	if a, ok := out.SourceActions(); ok {
 		a.ContentHistogram(TrackRaw, &r.source)
