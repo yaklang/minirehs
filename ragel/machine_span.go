@@ -168,7 +168,7 @@ func (s *GrammarStream) runSymbols(a *spanProgram, src []byte, b byte, pos int, 
 	if decimal && (l.haveIdent || l.quote != 0 || b-'0' > 9 || number.hex || number.exp || !s.joined && s.field.Derived.View != RawView) {
 		return 0, b
 	}
-	if s.guard != nil || s.sequence != nil || s.emitting() || st.pending || st.line || st.block || st.infix || st.utf8 != 0 || l.escape || l.expr.pending || s.escape.n != 0 || s.json.remaining != 0 {
+	if s.guard != nil || s.sequence != nil || s.emitting() || st.pending || st.line || st.block || st.infix || (st.utf8 != 0 && st.utf8 != 12) || l.escape || l.expr.pending || s.escape.n != 0 || s.json.remaining != 0 {
 		return 0, b
 	}
 	if !s.joined && s.field.Derived.View != RawView {
@@ -466,22 +466,70 @@ func (s *GrammarStream) lexicalSpan(src []byte, row *machineRow, id, padID uint1
 	l, v := &s.raw, &s.field.Raw
 	lex := &s.plan.lex
 	matcher := lex.ac[1]
+	fTrans := matcher.fastTrans
+	mAlpha := &matcher.alpha
+	rTab := &row.table
 	ac, kind31 := l.ac[1], l.lastKind&31
 	n := 0
 	var delta int
 	var bounds uint32
-	var m0, m1 uint64
+	var mask [4]uint64
 	var suffix uint64
 	lastMatchAt := -1
 	words := v.Words
 	var newWords uint64
 	baseBytes := v.Bytes
-	for {
-		if propPlan != nil {
-			ks := propPlan.keySym[b]
+
+	if propPlan == nil && f == nil && listener == nil {
+		for {
+			step := shapeStep[kind31][b]
+			kind31 = step.slot
+			delta += int(step.add)
+			bounds |= step.bound
+			mask[b>>6] |= uint64(1) << (b & 63)
+			next := fTrans[int(ac)|int(mAlpha[b])]
+			ac = next & 32767
+			if next >= 32768 {
+				hits := matcher.output[ac>>(matcher.outputShift&15)][0]
+				direct := l.wordState.matchOutputs(lex, baseBytes+n, false, words, hits)
+				suffix = l.suffix
+				lastMatchAt = n
+				if direct != 0 {
+					words |= direct
+					newWords |= direct
+				}
+			}
+			n++
+			if n == len(src) {
+				break
+			}
+			b = src[n]
+			if nextID := rTab[b]; nextID != id {
+				if padID == 0 || nextID != padID {
+					break
+				}
+				m := n + 1
+				maxPad := n + 8
+				if len(src) < maxPad {
+					maxPad = len(src)
+				}
+				for m < maxPad && rTab[src[m]] == padID {
+					m++
+				}
+				if m >= len(src) || rTab[src[m]] != id {
+					break
+				}
+			}
+		}
+	} else if propPlan != nil && listener == nil && padID == 0 {
+		kSym := &propPlan.keySym
+		kFlat := propPlan.keyFlat
+		kWidth := propPlan.keys.width
+		for {
+			ks := kSym[b]
 			if ks < 256 {
 				if kOff != 0 {
-					u := propPlan.keyFlat[int(kOff)+int(ks)]
+					u := kFlat[int(kOff)+int(ks)]
 					kOff = uint16(u)
 					kNode = uint16(u >> 16)
 				}
@@ -497,69 +545,122 @@ func (s *GrammarStream) lexicalSpan(src []byte, row *machineRow, id, padID uint1
 				f.property.NameEnd = nameEnd
 				f.key.step(propPlan, &f.property, b, relBase+n, ks&propKeyTrim != 0)
 				kNode = f.key.node
-				kOff = uint16(int(kNode) * propPlan.keys.width)
+				kOff = uint16(int(kNode) * kWidth)
 				nameEnd = f.property.NameEnd
 			}
-		} else if f != nil {
-			f.put(b, pos+n, gap)
-		}
-		if listener != nil {
-			listener.put(b)
-		}
-		step := shapeStep[kind31][b]
-		kind31 = morphKind31[b]
-		delta += int(step.add)
-		bounds |= step.bound
-		if b < 64 {
-			m0 |= uint64(1) << (b & 63)
-		} else if b < 128 {
-			m1 |= uint64(1) << (b & 63)
-		} else {
-			v.Mask[b>>6] |= uint64(1) << (b & 63)
-		}
-		next := matcher.fastTrans[int(ac)|int(matcher.alpha[b])]
-		ac = next & 32767
-		if next >= 32768 {
-			hits := matcher.output[ac>>(matcher.outputShift&15)][0]
-			direct := l.wordState.matchOutputs(lex, baseBytes+n, false, words, hits)
-			suffix = l.suffix
-			lastMatchAt = n
-			if direct != 0 {
-				words |= direct
-				newWords |= direct
+			step := shapeStep[kind31][b]
+			kind31 = step.slot
+			delta += int(step.add)
+			bounds |= step.bound
+			mask[b>>6] |= uint64(1) << (b & 63)
+			next := fTrans[int(ac)|int(mAlpha[b])]
+			ac = next & 32767
+			if next >= 32768 {
+				hits := matcher.output[ac>>(matcher.outputShift&15)][0]
+				direct := l.wordState.matchOutputs(lex, baseBytes+n, false, words, hits)
+				suffix = l.suffix
+				lastMatchAt = n
+				if direct != 0 {
+					words |= direct
+					newWords |= direct
+				}
 			}
-		}
-		n++
-		if n == len(src) {
-			break
-		}
-		b = src[n]
-		if nextID := row.table[b]; nextID != id {
-			if padID == 0 || nextID != padID {
+			n++
+			if n == len(src) {
 				break
 			}
-			m := n + 1
-			maxPad := n + 8
-			if len(src) < maxPad {
-				maxPad = len(src)
-			}
-			for m < maxPad && row.table[src[m]] == padID {
-				m++
-			}
-			if m >= len(src) || row.table[src[m]] != id {
+			b = src[n]
+			if rTab[b] != id {
 				break
 			}
 		}
-	}
-	if propPlan != nil {
 		f.key.node = kNode
 		if hasStopUpdate {
 			f.key.stop = propPlan.keys.out[lastStopNode]
 		}
 		f.property.NameEnd = nameEnd
+	} else {
+		for {
+			if propPlan != nil {
+				ks := propPlan.keySym[b]
+				if ks < 256 {
+					if kOff != 0 {
+						u := propPlan.keyFlat[int(kOff)+int(ks)]
+						kOff = uint16(u)
+						kNode = uint16(u >> 16)
+					}
+					lastStopNode = kNode
+					hasStopUpdate = true
+					nameEnd = relBase + n + 1
+				} else {
+					f.key.node = kNode
+					if hasStopUpdate {
+						f.key.stop = propPlan.keys.out[lastStopNode]
+						hasStopUpdate = false
+					}
+					f.property.NameEnd = nameEnd
+					f.key.step(propPlan, &f.property, b, relBase+n, ks&propKeyTrim != 0)
+					kNode = f.key.node
+					kOff = uint16(int(kNode) * propPlan.keys.width)
+					nameEnd = f.property.NameEnd
+				}
+			} else if f != nil {
+				f.put(b, pos+n, gap)
+			}
+			if listener != nil {
+				listener.put(b)
+			}
+			step := shapeStep[kind31][b]
+			kind31 = step.slot
+			delta += int(step.add)
+			bounds |= step.bound
+			mask[b>>6] |= uint64(1) << (b & 63)
+			next := fTrans[int(ac)|int(mAlpha[b])]
+			ac = next & 32767
+			if next >= 32768 {
+				hits := matcher.output[ac>>(matcher.outputShift&15)][0]
+				direct := l.wordState.matchOutputs(lex, baseBytes+n, false, words, hits)
+				suffix = l.suffix
+				lastMatchAt = n
+				if direct != 0 {
+					words |= direct
+					newWords |= direct
+				}
+			}
+			n++
+			if n == len(src) {
+				break
+			}
+			b = src[n]
+			if nextID := rTab[b]; nextID != id {
+				if padID == 0 || nextID != padID {
+					break
+				}
+				m := n + 1
+				maxPad := n + 8
+				if len(src) < maxPad {
+					maxPad = len(src)
+				}
+				for m < maxPad && rTab[src[m]] == padID {
+					m++
+				}
+				if m >= len(src) || rTab[src[m]] != id {
+					break
+				}
+			}
+		}
+		if propPlan != nil {
+			f.key.node = kNode
+			if hasStopUpdate {
+				f.key.stop = propPlan.keys.out[lastStopNode]
+			}
+			f.property.NameEnd = nameEnd
+		}
 	}
-	v.Mask[0] |= m0
-	v.Mask[1] |= m1
+	v.Mask[0] |= mask[0]
+	v.Mask[1] |= mask[1]
+	v.Mask[2] |= mask[2]
+	v.Mask[3] |= mask[3]
 	if newWords != 0 {
 		v.Words = words
 		v.Classes |= lex.classify(newWords)

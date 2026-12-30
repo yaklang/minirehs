@@ -313,6 +313,184 @@ func (f *flowRuntime) acceptPlainKeySlice(chunk []byte, pos int) {
 	f.acceptPlainKeySliceAssign(chunk, pos, false)
 }
 
+// assignPlainKeyOneShot fuses resetFlowPair + plain key scan + equal('=') into a
+// single pass without initializing or clearing fragment-only listScan state.
+func (f *flowRuntime) assignPlainKeyOneShot(g *ListProgram, chunk []byte, separated bool) {
+	k := len(chunk)
+	r := &f.pair
+	r.proof.release()
+	r.started, r.memberReady, r.done = true, false, false
+	r.grammar, r.names, r.projection = g, &f.names, nil
+	r.pos, r.last, r.afterSeparator = 0, 0, separated
+
+	hasSketch := g.sketch != nil
+	var sketch uint64
+	if hasSketch {
+		sketch = *g.sketch
+	}
+	var aux uint16
+	var auxFlat []uint16
+	var auxAlpha *[256]byte
+	if g.nameAux != nil {
+		aux = g.nameAux.initOff()
+		if g.nameAux.flat != nil {
+			auxFlat = g.nameAux.flat
+			auxAlpha = &g.nameAux.alpha
+		}
+	}
+
+	keys := &g.fields.names.key
+	var shape uint32
+	hash := uint32(2166136261)
+	var nameKnown, nameMatch, badName bool
+	var nameClasses Class
+	var nameForms uint64
+
+	if d := g.compact; d != nil {
+		r.headStart = 0
+		var head, actions uint16
+		var pending Class
+		nsState := uint16(1)
+		hasNS := d.nameSide != nil
+		for _, b := range chunk {
+			shape += keys[b].shape
+			hash = (hash ^ uint32(b)) * 16777619
+			if hasSketch {
+				sketch = spellingNext(sketch, b)
+			}
+			if aux != 0 {
+				if auxFlat != nil {
+					aux = auxFlat[int(aux)+int(auxAlpha[b])]
+				} else {
+					aux = g.nameAux.stepOff(aux, b)
+				}
+			}
+			head = d.step(head, d.symbol[b])
+			if hasNS && nsState != 0 {
+				nsState = d.nameSideNext[int(nsState)<<d.nameSideShift|int(d.nameSideClass[b])]
+			}
+			actions |= head
+			pending |= d.out[head&listHeadRow].nameHit
+		}
+		last := &d.out[head&listHeadRow]
+		nameKnown = d.names
+		nameClasses = pending | last.nameEnd
+		nameForms = last.forms
+		if hasNS {
+			nameForms = d.nameSideOut[nsState]
+		}
+		if aux != 0 {
+			nameForms |= g.nameAux.outOff(aux)
+		}
+		nameMatch = actions&listHeadContains != 0 || last.exact
+		badName = actions&listHeadInvalid != 0
+	} else {
+		r.headStart = 1
+		m := g.fields.names
+		var invalid uint8
+		var nameState, seen uint64
+		starts := m.starts | m.anchored
+		anchored := m.anchored
+		baseStarts := m.starts
+		for _, b := range chunk {
+			sym := &keys[b]
+			shape += sym.shape
+			hash = (hash ^ uint32(b)) * 16777619
+			if hasSketch {
+				sketch = spellingNext(sketch, b)
+			}
+			if aux != 0 {
+				if auxFlat != nil {
+					aux = auxFlat[int(aux)+int(auxAlpha[b])]
+				} else {
+					aux = g.nameAux.stepOff(aux, b)
+				}
+			}
+			invalid |= sym.invalid
+			nameState = (nameState<<1&^anchored | starts) & sym.positions
+			seen |= nameState
+			starts = baseStarts
+		}
+		nameMatch = seen&m.hit != 0 || nameState&m.exact != 0
+		badName = invalid != 0
+	}
+
+	avail := len(f.names.space) - f.names.used
+	var dup, dupUnk bool
+	if k <= avail {
+		v := f.names.space[f.names.used : f.names.used+k]
+		copy(v, chunk)
+		f.high = max(f.high, f.names.used+k)
+		dup, dupUnk = f.names.names.observe(v, hash)
+		if !dup && !dupUnk {
+			f.names.used += k
+		}
+	} else {
+		if avail > 0 {
+			copy(f.names.space[f.names.used:f.names.used+avail], chunk[:avail])
+			f.high = max(f.high, f.names.used+avail)
+		}
+		dupUnk = true
+		if f.maxName > avail {
+			for m := f.names.names.used; m != 0; m &= m - 1 {
+				if string(f.names.names.keys[bits.TrailingZeros64(m)]) == string(chunk) {
+					dup, dupUnk = true, false
+					break
+				}
+			}
+		}
+	}
+	if !dupUnk {
+		f.maxName = max(f.maxName, k)
+	}
+	f.candidates = 0
+
+	s := &r.pair
+	s.ledger, s.slot, s.mismatch, s.literal = nil, 0, false, 0
+	initForm := uint16(1)
+	if g.fields.forms != nil {
+		initForm = g.fields.forms.initOff()
+	}
+	s.listSpelling = listSpelling{formState: initForm, marks: g.fields.windows.start()}
+	s.memberStart = 0
+	s.left, s.right, s.extra = false, false, false
+	if s.object {
+		s.obj = objectStream{}
+		s.object = false
+	}
+	forms := g.fields.forms != nil && !nameMatch
+	s.forms = forms
+	valIdx := false
+	if forms && g.values != nil {
+		s.literal = 1
+		valIdx = true
+	}
+	s.extraState, s.extraEnd = 1, 1
+	var finalSketch uint64
+	if hasSketch {
+		finalSketch = sketch
+	}
+	s.event = ListEvent{
+		NameSketch:   finalSketch,
+		SketchKnown:  hasSketch,
+		ValueIndexed: valIdx,
+		NameKnown:    nameKnown,
+		NameClasses:  nameClasses,
+		NameForms:    nameForms,
+		ListPair: ListPair{
+			Start:            0,
+			Equal:            k,
+			End:              k + 1,
+			NameShape:        shape,
+			First:            !separated,
+			NameMatch:        nameMatch,
+			BadName:          badName,
+			Duplicate:        dup,
+			DuplicateUnknown: dupUnk,
+		},
+	}
+}
+
 func (f *flowRuntime) acceptPlainKeySliceAssign(chunk []byte, pos int, knownAssign bool) {
 	r := &f.pair
 	scan := &r.pair

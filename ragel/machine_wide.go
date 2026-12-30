@@ -213,6 +213,9 @@ func (s *GrammarStream) longRaw(a *spanProgram, row *wideProgram, src []byte, b 
 	st := &l.surfaceState
 	activeProj := s.field.Active
 	islands := activeProj&ProjectIslands != 0
+	var identRunTotal int
+	var fastSurfFlags uint16
+	histWide := &hist.wide
 
 	for {
 		op := &row.ops[b]
@@ -223,7 +226,7 @@ func (s *GrammarStream) longRaw(a *spanProgram, row *wideProgram, src []byte, b 
 		// Fused branch-pruned inner sub-loop for contiguous plain ASCII identifier or decimal runs,
 		// including runs inside non-infix, unescaped quotations.
 		decimal := l.expr.number.active
-		if op.fastIdent && !st.pending && !st.line && !st.block && !st.infix && st.utf8 == 0 && !l.escape && !l.expr.pending &&
+		if op.fastIdent && !st.pending && !st.line && !st.block && !st.infix && (st.utf8 == 0 || st.utf8 == 12) && !l.escape && !l.expr.pending &&
 			(!decimal && (l.quote != 0 || l.haveIdent || b < '0' || b > '9' || v.Expr.State == Unsubscribed) ||
 				decimal && l.quote == 0 && !l.haveIdent && b-'0' <= 9 && !l.expr.number.hex && !l.expr.number.exp) {
 			l.right = 0
@@ -253,7 +256,7 @@ func (s *GrammarStream) longRaw(a *spanProgram, row *wideProgram, src []byte, b 
 			var orAcc uint64
 			var mask0, mask1 uint64
 
-			if !decimal && formsFlat != nil && (member == nil || !member.forms || spec.forms == nil || specFlat != nil) {
+			if !decimal && (fs == 0 || formsFlat != nil) && (member == nil || !member.forms || spec.forms == nil || member.formState == 0 || specFlat != nil) {
 				var atom0 int
 				peeled := false
 				for !peeled || at < 3 || (member != nil && member.forms && ((spec.limit != 0 && memberBaseOffset+n >= spec.limit) || memberBaseOffset+n == member.marks.next)) {
@@ -361,14 +364,48 @@ func (s *GrammarStream) longRaw(a *spanProgram, row *wideProgram, src []byte, b 
 					ops := &row.ops
 					prevHi := uint64(kind - 1)
 					var numIdent uint64
-					if stepFS == 0 && stepMemFS == 0 && memContains == nil {
+					if stepFS == 0 && stepMemFS == 0 && memContains == nil && useWideHist {
 						for {
-							if useWideHist {
-								hist.wide[b]++
-							}
+							histWide[b]++
 							match |= wOut[base+int(op.code)]
 							base = prev + int(op.row)
 							prev = int(op.s2)
+							orAcc |= op.orBits
+							bit := uint64(1) << (b & 63)
+							hi := uint64(b >> 6)
+							atoms += int(hi ^ prevHi)
+							numIdent |= (^prevHi) & hi
+							prevHi = hi
+							mask0 |= bit & (hi - 1)
+							mask1 |= bit & -hi
+							q := jNext[int(state)+int(op.alpha)]
+							state = q & 32767
+							if q >= 32768 {
+								s.longRawMatch(&mc, state, n)
+							}
+							n++
+							if n == fastCap {
+								if n < len(src) {
+									b = src[n]
+								}
+								break
+							}
+							b = src[n]
+							op = &ops[b]
+							if !op.fastIdent {
+								break
+							}
+						}
+					} else if stepFS == 0 && stepMemFS == 0 && memContains != nil && useWideHist {
+						mcBegin := memContains.begin
+						mcStep := &memContains.byteStep
+						for {
+							histWide[b]++
+							match |= wOut[base+int(op.code)]
+							base = prev + int(op.row)
+							prev = int(op.s2)
+							wAct = (wAct<<1 | mcBegin) & mcStep[b]
+							wSeen |= wAct
 							orAcc |= op.orBits
 							bit := uint64(1) << (b & 63)
 							hi := uint64(b >> 6)
@@ -564,10 +601,8 @@ func (s *GrammarStream) longRaw(a *spanProgram, row *wideProgram, src []byte, b 
 			v.Surface.Trimmed = v.Bytes - st.leading
 			v.Mask[0] |= mask0
 			v.Mask[1] |= mask1
-			v.Surface.Flags |= uint16(orAcc)
-			for u := a.totals; u != 0; u &= u - 1 {
-				v.Surface.Totals[bits.TrailingZeros8(u)] += uint32(runLen)
-			}
+			fastSurfFlags |= uint16(orAcc)
+			identRunTotal += runLen
 			if t.Syntax {
 				for k := mc.runStartBytes | 31; k < v.Bytes; k += 32 {
 					if k >= 63 {
@@ -616,7 +651,14 @@ func (s *GrammarStream) longRaw(a *spanProgram, row *wideProgram, src []byte, b 
 			}
 		}
 		if member != nil {
-			member.linkedValue(f.linkedTail, b, pos-f.start+n)
+			if !member.forms {
+				if code := spec.table[b]; code&listTrim == 0 {
+					member.event.End = pos - f.start + n + 1
+					member.right = code&listQuote != 0
+				}
+			} else {
+				member.linkedValue(f.linkedTail, b, pos-f.start+n)
+			}
 		}
 		if l.right != 0 {
 			if !op.ident {
@@ -635,15 +677,28 @@ func (s *GrammarStream) longRaw(a *spanProgram, row *wideProgram, src []byte, b 
 		*m |= bit
 		lop := &s.plan.laneOps[b]
 		fastKind := lop.kind
-		inCleanQuote := l.quote != 0 && lop.fastInQuote && !st.line && !st.block && !st.infix && !l.escape && st.utf8 == 0
-		cleanUnquoted := l.quote == 0 && !st.pending && !st.line && !st.block && !st.infix && st.utf8 == 0 && !l.escape && !l.expr.pending && !l.expr.number.active
-		if !inCleanQuote && fastKind == laneSlow && lop.lookaheadPunct && n+1 < capBytes && row.ops[src[n+1]].in && cleanUnquoted && s.plan.noTwoByteToken(b, src[n+1], l.last) {
+		inCleanQuote := l.quote != 0 && lop.fastInQuote && !st.line && !st.block && !st.infix && !l.escape && (st.utf8 == 0 || st.utf8 == 12)
+		cleanBase := l.quote == 0 && !st.pending && !st.line && !st.block && !st.infix && (st.utf8 == 0 || st.utf8 == 12) && !l.escape && !l.expr.pending
+		cleanUnquoted := cleanBase && !l.expr.number.active
+		numEnded := false
+		if !inCleanQuote && cleanBase && l.expr.number.active {
+			if fastKind == lanePlainSpace || (fastKind == lanePlainPunct && b != '.' && b != '+' && b != '-') {
+				numEnded = true
+			} else if fastKind == laneSlow && lop.lookaheadPunct && n+1 < capBytes && row.ops[src[n+1]].in && b != '.' && b != '+' && b != '-' && s.plan.noTwoByteToken(b, src[n+1], l.last) {
+				fastKind = lanePlainPunct
+				numEnded = true
+			}
+		}
+		if !inCleanQuote && !numEnded && fastKind == laneSlow && lop.lookaheadPunct && n+1 < capBytes && row.ops[src[n+1]].in && cleanUnquoted && s.plan.noTwoByteToken(b, src[n+1], l.last) {
 			fastKind = lanePlainPunct
 		}
-		if inCleanQuote || (fastKind != laneSlow && cleanUnquoted) {
+		if inCleanQuote || numEnded || (fastKind != laneSlow && cleanUnquoted) {
 			st.previous = l.last
 			if !inCleanQuote {
 				st.maybeLine = false
+				if numEnded {
+					l.expr.endNumber(s, v)
+				}
 			}
 			v.Surface.Flags |= lop.surfFlags
 			i := v.Bytes
@@ -771,6 +826,12 @@ func (s *GrammarStream) longRaw(a *spanProgram, row *wideProgram, src []byte, b 
 		}
 		b = src[n]
 	}
+	if identRunTotal != 0 {
+		v.Surface.Flags |= fastSurfFlags
+		for u := a.totals; u != 0; u &= u - 1 {
+			v.Surface.Totals[bits.TrailingZeros8(u)] += uint32(identRunTotal)
+		}
+	}
 	r.state = fs
 	r.run.prev, r.run.base = prev, base
 	r.at, r.initial, r.run.span.Hits, r.followed, r.run.span.Tags = at, first, match, follow, tags
@@ -813,82 +874,117 @@ func (s *GrammarStream) longRawDelayed(a *spanProgram, row *wideProgram, src []b
 	n := 0
 
 	for {
-		// 0. Fast contiguous non-ASCII (>=128) run loop: once byte 0 settles
-		// lastKind=255, state=0, fs=0, at=0, every subsequent b>=128 only updates
-		// hist.wide[b]++ (plus UTF-8 DFA until invalid state 12).
-		if b >= 128 && row.fastNonASCII && l.lastKind == 255 && state == 0 && fs == 0 && at == 0 && l.right == 0 &&
-			!l.escape && !st.pending && !st.infix && !l.expr.pending && !l.expr.number.active &&
-			(l.quote != 0 || st.line || st.block || l.haveIdent || activeProj&(ProjectGroups|ProjectIslands) == 0) {
-			runStart := n
-			startBytes := v.Bytes
-			prevBefore := l.last
-			if !t.CheckUTF8 || st.utf8 == 12 {
-				for {
-					hist.wide[b]++
-					n++
-					if n == capBytes {
-						break
-					}
-					b = src[n]
-					if b < 128 {
-						break
-					}
+		// 0. Fast contiguous non-ASCII (>=128) run loop including byte 0:
+		// settles lastKind/state/fs/at/right/haveIdent once on entry, then
+		// every byte in the run only updates hist.wide[b]++ (and UTF-8 DFA until invalid 12).
+		if b >= 128 && row.fastNonASCII && !l.escape && !st.pending && !st.infix && !l.expr.pending && !l.expr.number.active {
+			canFast := state == 0 || jNext[int(state)+int(ops[b].alpha)] == 0
+			if canFast && fs != 0 {
+				var nfs uint16
+				if formsFlat != nil {
+					nfs = formsFlat[int(fs)+int(ops[b].formsAlpha)]
+				} else {
+					nfs = r.forms.next[fs][b]
 				}
-			} else {
-				utf8 := st.utf8
-				for {
-					hist.wide[b]++
-					if utf8 != 12 {
-						utf8 = utf8DFATrans[utf8+utf8DFAClass[b]]
-					}
-					n++
-					if n == capBytes {
-						break
-					}
-					b = src[n]
-					if b < 128 {
-						break
-					}
-				}
-				st.utf8 = utf8
-			}
-			runLen := n - runStart
-			v.Bytes = startBytes + runLen
-			v.Surface.Trimmed = v.Bytes - st.leading
-			if doSyntax {
-				for k := startBytes | 31; k < v.Bytes; k += 32 {
-					if k >= 63 {
-						st.window.consider(k + 1)
-					}
-					st.window.prev, st.window.cur = st.window.cur, 0
+				if nfs != 0 {
+					canFast = false
 				}
 			}
-			if v.Words&t.Interior != 0 {
-				st.priorMarker = true
+			if canFast {
+				state = 0
+				fs = 0
+				l.right = 0
+				if at != 0 {
+					first, at, prev, base = 0, 0, 0, 0
+				}
+				r.whole = false
+				if l.lastKind != 255 {
+					v.Atoms++
+					if v.Bytes > 0 {
+						v.Boundaries |= MorphBoundTypeChange
+					}
+					l.lastKind = 255
+				}
+				if l.quote == 0 && !st.line && !st.block {
+					st.maybeLine = false
+					if !l.haveIdent && activeProj&(ProjectGroups|ProjectIslands) != 0 {
+						if islands {
+							l.candidate = grammarHead{valid: true}
+						}
+						l.identStart, l.identRaw = v.Bytes, pos+n
+						l.haveIdent = true
+					}
+				}
+				runStart := n
+				startBytes := v.Bytes
+				prevBefore := l.last
+				if !t.CheckUTF8 || st.utf8 == 12 {
+					for {
+						hist.wide[b]++
+						n++
+						if n == capBytes {
+							break
+						}
+						b = src[n]
+						if b < 128 {
+							break
+						}
+					}
+				} else {
+					utf8 := st.utf8
+					for {
+						hist.wide[b]++
+						if utf8 != 12 {
+							utf8 = utf8DFATrans[utf8+utf8DFAClass[b]]
+						}
+						n++
+						if n == capBytes {
+							break
+						}
+						b = src[n]
+						if b < 128 {
+							break
+						}
+					}
+					st.utf8 = utf8
+				}
+				runLen := n - runStart
+				v.Bytes = startBytes + runLen
+				v.Surface.Trimmed = v.Bytes - st.leading
+				if doSyntax {
+					for k := startBytes | 31; k < v.Bytes; k += 32 {
+						if k >= 63 {
+							st.window.consider(k + 1)
+						}
+						st.window.prev, st.window.cur = st.window.cur, 0
+					}
+				}
+				if v.Words&t.Interior != 0 {
+					st.priorMarker = true
+				}
+				if st.block {
+					st.tail = false
+				}
+				l.suffix = 0
+				l.prevIdent = ^(^l.prevIdent << uint(runLen))
+				if runLen == 1 {
+					st.previous = prevBefore
+				} else {
+					st.previous = src[n-2]
+				}
+				l.last = src[n-1]
+				if n == capBytes {
+					break
+				}
+				continue
 			}
-			if st.block {
-				st.tail = false
-			}
-			r.whole = false
-			l.suffix = 0
-			l.prevIdent = ^(^l.prevIdent << uint(runLen))
-			if runLen == 1 {
-				st.previous = prevBefore
-			} else {
-				st.previous = src[n-2]
-			}
-			l.last = src[n-1]
-			if n == capBytes {
-				break
-			}
-			continue
 		}
 
 		op := &ops[b]
 
 		// 1. Minimal zero-spill [A-Za-z0-9]+ sub-loop for BOTH unquoted and non-infix quoted runs
 		// (zero shapeStep loads, zero Mask/Flags/Totals, split stepFS==0 tight loop).
-		if op.fastIdent && !st.line && !st.block && !st.infix && st.utf8 == 0 && !l.escape &&
+		if op.fastIdent && !st.line && !st.block && !st.infix && (st.utf8 == 0 || st.utf8 == 12) && !l.escape &&
 			(l.quote != 0 || (!st.pending && !l.expr.pending && !l.expr.number.active && (l.haveIdent || b < '0' || b > '9' || v.Expr.State == Unsubscribed))) {
 			l.right = 0
 			if l.quote == 0 {
@@ -1077,7 +1173,7 @@ func (s *GrammarStream) longRawDelayed(a *spanProgram, row *wideProgram, src []b
 
 		// 2. Fast interior quoted-string non-alnum loop (spaces, punctuation, '_' inside quotes;
 		// yields back to fastIdent on >=2-byte alphanumeric runs).
-		if quoteChar := l.quote; quoteChar != 0 && !st.infix && !l.escape && !st.line && !st.block && st.utf8 == 0 && b < 128 && b != quoteChar && b != escChar {
+		if quoteChar := l.quote; quoteChar != 0 && !st.infix && !l.escape && !st.line && !st.block && (st.utf8 == 0 || st.utf8 == 12) && b < 128 && b != quoteChar && b != escChar {
 			runStart := n
 			curBytes := v.Bytes
 			prevBefore := l.last
@@ -1249,7 +1345,7 @@ func (s *GrammarStream) longRawDelayed(a *spanProgram, row *wideProgram, src []b
 		} else if v.Surface.Trimmed == 0 {
 			st.leading++
 		}
-		if t.CheckUTF8 && (b >= 128 || st.utf8 != 0) {
+		if t.CheckUTF8 && st.utf8 != 12 && (b >= 128 || st.utf8 != 0) {
 			st.utf8 = stepUTF8State(st.utf8, b)
 		}
 		if c := t.paren[b]; c > 0 {
@@ -1264,10 +1360,10 @@ func (s *GrammarStream) longRawDelayed(a *spanProgram, row *wideProgram, src []b
 		}
 		lop := &s.plan.laneOps[b]
 		fastKind := lop.kind
-		if fastKind == laneSlow && lop.lookaheadPunct && n+1 < capBytes && l.quote == 0 && !st.pending && !st.line && !st.block && !st.infix && st.utf8 == 0 && !l.escape && !l.expr.pending && !l.expr.number.active && s.plan.noTwoByteToken(b, src[n+1], l.last) {
+		if fastKind == laneSlow && lop.lookaheadPunct && n+1 < capBytes && l.quote == 0 && !st.pending && !st.line && !st.block && !st.infix && (st.utf8 == 0 || st.utf8 == 12) && !l.escape && !l.expr.pending && !l.expr.number.active && s.plan.noTwoByteToken(b, src[n+1], l.last) {
 			fastKind = lanePlainPunct
 		}
-		if fastKind != laneSlow && l.quote == 0 && !st.pending && !st.line && !st.block && !st.infix && st.utf8 == 0 && !l.escape && !l.expr.pending && !l.expr.number.active {
+		if fastKind != laneSlow && l.quote == 0 && !st.pending && !st.line && !st.block && !st.infix && (st.utf8 == 0 || st.utf8 == 12) && !l.escape && !l.expr.pending && !l.expr.number.active {
 			st.maybeLine = false
 			i := v.Bytes
 			switch fastKind {
