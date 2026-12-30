@@ -37,11 +37,13 @@ type RadixRecords struct {
 	Gzip, Zlib                       bool
 }
 type RecordBoundary struct {
+	Interior      *RecordInterior
 	Before, After [4]uint64
 	Tail          *ASCIIClassifier
 }
 
 type radixRecordPlan struct {
+	interior *interiorPlan
 	RadixRecords
 	mask uint64
 }
@@ -83,6 +85,14 @@ func compileRadixRecords(s RadixRecords, n int) (*radixRecordPlan, error) {
 	if p.mask == 0 {
 		return nil, errors.New("ragel: no record heads")
 	}
+	if p.Boundary != nil {
+		q, err := compileInterior(p.Boundary.Interior, p.Widths, p.mask)
+		if err != nil {
+			return nil, err
+		}
+		p.interior = q
+		p.Boundary.Interior = nil
+	}
 	return p, nil
 }
 
@@ -107,6 +117,7 @@ type RadixRecord struct {
 	Status              GrammarStatus
 }
 type recordWindow struct {
+	interior               interiorState
 	firstBefore, lastAfter int
 	direct                 *radixRecordScan
 	prefix                 [32]byte
@@ -189,6 +200,9 @@ func (s *languageCursor) observeRecords(i int, w *recordWindow, b byte, at int, 
 		if a := w.alias; a != nil && a.live != 0 {
 			a.putTails(spec.Tail, b)
 		}
+	}
+	if p.interior != nil {
+		hits = w.interior.filter(p.interior, b, hits)
 	}
 	w.prefix[at&31] = b
 	q := w.scan

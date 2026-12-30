@@ -36,6 +36,10 @@ type LanguageSpec struct {
 	Head       [2][256]uint64
 }
 type LanguageView struct {
+	// InputLimit cuts a direct leaf's source before applying its transform.
+	// It declares the complete domain of the leaf, not a runtime budget.
+	// Zero observes the full source.
+	InputLimit          int
 	Fold                *TermFold
 	Omit                [4]uint64
 	Parent              int
@@ -59,6 +63,8 @@ type FormOrder struct {
 	FirstThrough int
 }
 type LanguagePlan struct {
+	clipAt     int
+	clipLeaves uint16
 	inline     *InlineOperands
 	binding    *continuationRefPlan
 	counted    *LengthWord
@@ -247,6 +253,16 @@ func CompileLanguages(s LanguageSpec) (*LanguagePlan, error) {
 		}
 		n := &p.nodes[i+1]
 		n.LanguageView = v
+		if p.nodes[v.Parent].InputLimit != 0 {
+			return nil, errors.New("ragel: a clipped spelling must be a leaf")
+		}
+		if v.InputLimit != 0 {
+			if v.InputLimit < 0 || v.Parent != 0 || v.Fold != nil || p.clipAt != 0 && p.clipAt != v.InputLimit {
+				return nil, errors.New("ragel: incompatible language input window")
+			}
+			p.clipAt = v.InputLimit
+			p.clipLeaves |= 1 << (i + 1)
+		}
 		if p.nodes[v.Parent].fold != nil {
 			return nil, errors.New("ragel: term fold must be a leaf")
 		}
@@ -323,6 +339,9 @@ func CompileLanguages(s LanguageSpec) (*LanguagePlan, error) {
 // LanguageFacts contains only declared classes. Bytes is the number of
 // committed output symbols. SourceBytes belongs to the original track.
 type LanguageFacts struct {
+	// Through is the half-open source end of the subscribed observation,
+	// before transformation. SourceBytes still counts the complete track.
+	Through int
 	Binding BindingFacts
 	Inline  InlineFacts
 	// EscapeLeads records only escape codes consumed on the incoming
@@ -600,7 +619,28 @@ func (r *languageCursor) emit(i int, b byte) {
 		}
 		f.Forms |= out
 	}
+	if i == 0 && p.clipAt == f.Bytes {
+		r.sealPrefixes(z)
+	}
 }
+
+// A leaf that has not diverged yet takes a fork of the source facts at
+// the boundary. A transformed leaf keeps its decoder state, including
+// unfinished escapes, until finish drains its own pending events.
+// No later event (even a new opener) reaches this leaf.
+func (r *languageCursor) sealPrefixes(z *languageFork) {
+	m := r.plan.clipLeaves
+	z.links &^= m
+	for v := m &^ r.active; v != 0; v &= v - 1 {
+		k := bits.TrailingZeros16(v)
+		dst := &r.cells[k]
+		dst.languageState = z.languageState
+		dst.facts.EscapeLeads = [4]uint64{}
+		r.bindFork(k, dst)
+	}
+	r.active |= m
+}
+
 func (r *languageCursor) transform(i int, b byte, end bool) {
 	n, s := &r.plan.nodes[i], &r.cells[i]
 	if n.fold != nil {
@@ -765,6 +805,10 @@ func (r *languageCursor) facts(i int, width int) (LanguageFacts, bool) {
 		f.Inline = InlineFacts{}
 	}
 	f.SourceBytes = width
+	f.Through = width
+	if limit := r.plan.nodes[subscribed].InputLimit; limit > 0 {
+		f.Through = min(width, limit)
+	}
 	return f, true
 }
 
