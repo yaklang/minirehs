@@ -85,6 +85,7 @@ type Scratch struct {
 	regionLane           bool
 	regionOutputsOnly    bool
 	hasRawEntropy        bool
+	actionEntropy        bool
 	lazyRawEntropy       bool
 	decTrackPristine     bool
 	decTrackPosOn        bool

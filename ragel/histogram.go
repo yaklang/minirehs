@@ -84,7 +84,7 @@ func (sc *Scratch) finishHistogram(n int) {
 	st, freq := &sc.Stats, &sc.rawFreq
 	if n <= 0xffff {
 		var a, b uint64
-		if sc.regionLane && n > 0 && n < regionLogLimit {
+		if (sc.regionLane || sc.actionEntropy) && n > 0 && n < regionLogLimit {
 			if sc.lazyRawEntropy {
 				a, b = sc.foldRegionBinsNoEntropy(0, st.RawByteMask[0], a, b)
 				a, b = sc.foldRegionBinsNoEntropy(64, st.RawByteMask[1], a, b)

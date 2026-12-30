@@ -21,8 +21,11 @@ type FlowActionSpec struct {
 	Partitions *PartitionPlan
 	// Runs subscribes a threshold only. Adjacent equal bytes are counted
 	// with the field, once, without requesting a normalized copy.
-	Window              *FlowWindowSpec
-	Runs                *RunPlan
+	Window *FlowWindowSpec
+	Runs   *RunPlan
+	// HistogramEntropy also commits Shannon entropy when the column's
+	// histogram fits the bounded log table. It does not request a scan.
+	HistogramEntropy    bool
 	Options             StreamOptions
 	MaxBytes, Lookahead int
 }
@@ -37,20 +40,21 @@ type ActionLimit struct {
 // FlowActionPlan is immutable. Only transitions, counters and evidence
 // are exposed to the subscriber. The field is never delivered as a slice.
 type FlowActionPlan struct {
-	views     ActionViews
-	selection *actionSelectionPlan
-	limit     int
-	long      *FlowActionPlan
-	languages *LanguagePlan
-	intervals *partitionActionsPlan
-	parts     *PartitionPlan
-	window    *windowPlan
-	runs      *RunPlan
-	prog      *Program
-	options   StreamOptions
-	loop      regionKernel
-	max, lag  int
-	windows   []bool
+	views            ActionViews
+	selection        *actionSelectionPlan
+	limit            int
+	long             *FlowActionPlan
+	languages        *LanguagePlan
+	intervals        *partitionActionsPlan
+	parts            *PartitionPlan
+	window           *windowPlan
+	runs             *RunPlan
+	prog             *Program
+	options          StreamOptions
+	loop             regionKernel
+	max, lag         int
+	windows          []bool
+	histogramEntropy bool
 }
 
 func CompileFlowActions(p *Program, s FlowActionSpec) (*FlowActionPlan, error) {
@@ -73,7 +77,7 @@ func CompileFlowActions(p *Program, s FlowActionSpec) (*FlowActionPlan, error) {
 		return nil, errors.New("ragel: missing action view dependency")
 	}
 	s.Views = 0
-	a := &FlowActionPlan{views: views, languages: s.Languages, parts: s.Partitions, runs: s.Runs, prog: p, max: s.MaxBytes, lag: s.Lookahead}
+	a := &FlowActionPlan{histogramEntropy: s.HistogramEntropy, views: views, languages: s.Languages, parts: s.Partitions, runs: s.Runs, prog: p, max: s.MaxBytes, lag: s.Lookahead}
 	if s.Selection != nil {
 		sel, err := compileActionSelection(s)
 		if err != nil {
@@ -260,6 +264,7 @@ func (a *flowActionReader) initEager(plan *FlowActionPlan, parent *flowActionRea
 		a.status = Invalid
 		return
 	}
+	a.lane.actionEntropy = plan.histogramEntropy
 	if parent != nil {
 		a.directory, a.origin = parent.directory, parent.origin+lo
 		if a.directory == nil || lo < 0 || hi <= lo || hi > len(parent.raw) || hi-lo > plan.max {
@@ -780,6 +785,17 @@ func (a FlowActions) CopyStatistics(dst *StreamStats) bool {
 	}
 	*dst = a.state.lane.Stats
 	return true
+}
+
+// HistogramEntropy returns a committed reduction. A false result means
+// there was no subscription, no complete histogram, or the column exceeded
+// the table bound. It never starts a reduction on demand.
+func (a FlowActions) HistogramEntropy() (float64, bool) {
+	if a.Status() != 0 || a.state.partitioned || a.state.lane == nil || !a.state.plan.histogramEntropy {
+		return 0, false
+	}
+	sc := a.state.lane
+	return sc.cachedRawEntropy, sc.hasRawEntropy
 }
 
 func (a FlowActions) Statistics() StreamStats {
