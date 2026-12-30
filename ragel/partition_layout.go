@@ -61,13 +61,25 @@ func (f LayoutFacts) CompactFlags() (uint16, bool) {
 // number of cuts. The embedded streaming API keeps its fixed MaxParts budget.
 // A positive target selects the primary policy with that spacing. The scan
 // never switches to a wider policy or restarts after finding a late marker.
-func (p *PartitionLayout) Append(src []byte, target int, dst []Partition) (out LayoutFacts) {
+func (p *PartitionLayout) Append(src []byte, target int, dst []Partition) LayoutFacts {
+	return p.AppendObserved(src, target, dst, nil, 0)
+}
+
+// AppendObserved attaches a whole-input reduction to the layout cursor.
+// Cuts affect interval output only. No symbol, including one skipped by
+// the partition rule, is skipped or delivered twice to a live subscriber.
+// A retired subscriber receives only the seal, even for empty input.
+func (p *PartitionLayout) AppendObserved(src []byte, target int, dst []Partition, rdx RegionReducer, variant uint64) (out LayoutFacts) {
 	if p == nil {
 		out.Parts.Status = Invalid
 		return
 	}
 	n := len(src)
 	if n == 0 {
+		if rdx != nil {
+			rdx.BeginRegion(0, variant)
+			rdx.EndRegion()
+		}
 		out.Parts.parts = dst[:0]
 		return
 	}
@@ -90,7 +102,14 @@ func (p *PartitionLayout) Append(src []byte, target int, dst []Partition) (out L
 	c := &r.primary
 	c.plan, c.lineStart = p.cuts, true
 	c.cuts = partitionCuts{parts: dst[:0], target: target, explicit: true}
+	live := rdx != nil
+	if live {
+		rdx.BeginRegion(n, variant)
+	}
 	for i, b := range src {
+		if live {
+			live = rdx.ConsumeSymbol(RegionSymbol{Byte: b, Offset: i})
+		}
 		envelope.put(b, i+1)
 		if short {
 			markers.acceptByte(b)
@@ -104,6 +123,9 @@ func (p *PartitionLayout) Append(src []byte, target int, dst []Partition) (out L
 		if i >= c.skip {
 			c.step(i, src)
 		}
+	}
+	if rdx != nil {
+		rdx.EndRegion()
 	}
 	var surface SurfaceFacts
 	if short {

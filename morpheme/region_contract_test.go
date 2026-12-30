@@ -16,11 +16,18 @@ import (
 // method set as well as the signatures accepted at the package boundary.
 func TestRegionProductCapabilities(t *testing.T) {
 	product := reflect.TypeOf(ragel.RegionProducts{})
-	allowed := map[string]bool{"Index": true, "Width": true, "CopyPrintable": true}
+	// Source is a second sealed receipt for the original spelling, not
+	// a slice or a reader. Check exact input and result capabilities.
+	allowed := map[string]reflect.Type{
+		"Index":         reflect.TypeFor[func(*ragel.RegionProducts) int](),
+		"Width":         reflect.TypeFor[func(*ragel.RegionProducts) int](),
+		"CopyPrintable": reflect.TypeFor[func(*ragel.RegionProducts, *ragel.PrintableToken, ragel.GrammarView) bool](),
+		"Source":        reflect.TypeFor[func(*ragel.RegionProducts) ragel.RegionProducts](),
+	}
 	ptr := reflect.PointerTo(product)
 	for i := 0; i < ptr.NumMethod(); i++ {
 		m := ptr.Method(i)
-		if !allowed[m.Name] {
+		if m.Type != allowed[m.Name] {
 			t.Errorf("unexpected capability %s", m.Name)
 		}
 	}
@@ -71,7 +78,7 @@ func productReads(src map[string]*ast.File) map[string]bool {
 					continue
 				}
 				v, ok := p.X.(*ast.Ident)
-				if ok && v.Name == "FieldPlan" && (x.Name.Name == "Capture" || x.Name.Name == "Overflow") {
+				if ok && (v.Name == "FieldPlan" && (x.Name.Name == "Capture" || x.Name.Name == "Overflow") || v.Name == "DocumentFacts") {
 					roots = append(roots, x)
 				}
 			}

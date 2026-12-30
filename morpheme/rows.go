@@ -15,10 +15,16 @@ type ScalarRows struct {
 // Whitespace in a name, missing cells, extra statements, a retained prefix
 // or any transform inside a cell invalidates the proof.
 func (w *Workspace) CompleteScalarRows(field []byte) (ScalarRows, bool) {
+	return w.scalarRows(len(field), len(field) >= 3 && string(field[:3]) == "\xef\xbb\xbf", func(pos uint32, b byte) bool { return field[pos] == b })
+}
+
+// scalarRows only needs a finite alphabet at token boundaries. The
+// document subscription supplies these observations without a source.
+func (w *Workspace) scalarRows(size int, bom bool, at func(uint32, byte) bool) (ScalarRows, bool) {
 	no := ScalarRows{}
 	l := &w.lanes[0]
 	if !w.finished || w.curFieldID != 0 || w.Status.IsIncomplete() || w.Status&StatusInvalidEncoding != 0 ||
-		len(field) != int(w.rawPos) || l.totalAtoms != uint32(l.retainedAtomN) || int(l.strings.count) > len(l.strings.words) {
+		size != int(w.rawPos) || l.totalAtoms != uint32(l.retainedAtomN) || int(l.strings.count) > len(l.strings.words) {
 		return no, false
 	}
 	a := w.PrimaryAtoms()
@@ -26,11 +32,11 @@ func (w *Workspace) CompleteScalarRows(field []byte) (ScalarRows, bool) {
 		return no, false
 	}
 	first := a[0].RawStart
-	if first != 0 && (first != 3 || string(field[:3]) != "\xef\xbb\xbf") {
+	if first != 0 && (first != 3 || !bom) {
 		return no, false
 	}
 	if a[0].Kind == AtomBracketOpen {
-		if !unsignedVector(a, field) {
+		if !unsignedVector(a, size, at) {
 			return no, false
 		}
 		return ScalarRows{Rows: 1, Columns: (len(a) - 1) / 2, Separator: OpComma, Numbered: true, Bracketed: true}, true
@@ -44,7 +50,7 @@ func (w *Workspace) CompleteScalarRows(field []byte) (ScalarRows, bool) {
 			return no, false
 		}
 		if t.RawStart != pos {
-			if needValue || (t.RawStart != pos+1 || field[pos] != '\n') && (t.RawStart != pos+2 || field[pos] != '\r' || field[pos+1] != '\n') {
+			if needValue || (t.RawStart != pos+1 || !at(pos, '\n')) && (t.RawStart != pos+2 || !at(pos, '\r') || !at(pos+1, '\n')) {
 				return no, false
 			}
 			if r.Rows == 1 {
@@ -71,7 +77,7 @@ func (w *Workspace) CompleteScalarRows(field []byte) (ScalarRows, bool) {
 			r.Quoted = false
 		case unsignedInteger(t):
 			numeric, r.Quoted = true, false
-		case t.Kind == AtomStringLiteralCandidate && field[t.RawStart] == '"' && literal < int(l.strings.count):
+		case t.Kind == AtomStringLiteralCandidate && at(t.RawStart, '"') && literal < int(l.strings.count):
 			s := &l.strings.words[literal]
 			literal++
 			if s.RawStart != t.RawStart || s.RawEnd != t.RawEnd || !s.IsName() && !s.digits {
@@ -105,17 +111,17 @@ func unsignedInteger(t Atom) bool {
 	return t.Kind == AtomInteger && t.Transform == 0 && t.Flags&AtomFlagNonASCII == 0 && t.Flags&(AtomFlagSignedNeg|AtomFlagSignedPos|AtomFlagNumericOverflow|AtomFlagLeadingZero) == 0
 }
 
-func unsignedVector(a []Atom, field []byte) bool {
-	if len(a) < 5 || len(a)%2 == 0 || field[a[0].RawStart] != '[' || a[len(a)-1].Kind != AtomBracketClose || field[len(field)-1] != ']' {
+func unsignedVector(a []Atom, size int, at func(uint32, byte) bool) bool {
+	if len(a) < 5 || len(a)%2 == 0 || !at(a[0].RawStart, '[') || a[len(a)-1].Kind != AtomBracketClose || !at(uint32(size-1), ']') {
 		return false
 	}
 	for i := 1; i < len(a); i++ {
 		t := a[i]
 		pos := a[i-1].RawEnd
-		if t.RawStart != pos && (t.RawStart != pos+1 || field[pos] != ' ') {
+		if t.RawStart != pos && (t.RawStart != pos+1 || !at(pos, ' ')) {
 			return false
 		}
-		if i%2 == 1 && !unsignedInteger(t) || i%2 == 0 && i != len(a)-1 && (t.Op != OpComma || t.RawEnd != t.RawStart+1 || field[t.RawStart] != ',') {
+		if i%2 == 1 && !unsignedInteger(t) || i%2 == 0 && i != len(a)-1 && (t.Op != OpComma || t.RawEnd != t.RawStart+1 || !at(t.RawStart, ',')) {
 			return false
 		}
 	}
