@@ -33,6 +33,7 @@ const (
 	partDeep
 	partOpenTail
 	partPlainStep
+	partQuotedStep
 )
 
 // CompilePartitions validates the maximum lookahead and compiles byte
@@ -61,6 +62,13 @@ func CompilePartitions(s PartitionSpec) (*PartitionPlan, error) {
 			if f&p.PlainStop == 0 {
 				p.flags[j] |= partPlainStep
 			}
+		}
+	}
+	// Inside a quoted plain run these bytes leave all lexical state
+	// unchanged. Escape and line boundaries still go through step.
+	for b, fl := range table.flags {
+		if fl&surfaceQuote == 0 && byte(b) != table.LineEnd && byte(b) != table.Escape {
+			p.flags[b] |= partQuotedStep
 		}
 	}
 	return p, nil
@@ -165,6 +173,14 @@ func (c *partitionCursor) advance(src []byte, final bool) {
 		end -= c.plan.ahead - 1
 	}
 	for c.at < end {
+		// While waiting for a width-sensitive transition both policies
+		// have the same state. After the fork a closed wide parent with
+		// no primary subscriber needs only the wide continuation.
+		if final && c.forked && !c.plan.retainPrimary {
+			c.wide.advanceClosed(src, c.at, c.anchors)
+			c.at = end
+			return
+		}
 		i := c.at
 		c.at++
 		if c.anchors != nil {
@@ -208,12 +224,18 @@ func (c *partitionCursor) advance(src []byte, final bool) {
 func (c *boundaryState) advanceClosed(src []byte, i int, anchors *intervalReader) {
 	p := c.plan
 	for i < len(src) {
-		if c.plain && !c.line && !c.block && !c.closing && c.quote == 0 && c.escapeCut == 0 && i >= c.skip && i >= c.cuts.start {
-			end := min(len(src), c.cuts.start+c.cuts.target)
+		if c.plain && !c.line && !c.block && !c.closing && !c.escaped && c.escapeCut == 0 && i >= c.skip && i >= c.cuts.start {
+			stop, allowed := c.cuts.start+c.cuts.target, partPlainStep
+			if c.quote != 0 {
+				// The symbol completing the double-width interval owns the cut.
+				stop += c.cuts.target - 1
+				allowed = partQuotedStep
+			}
+			end := min(len(src), stop)
 			for i < end {
 				b := src[i]
 				flags := p.flags[b]
-				if flags&partPlainStep == 0 {
+				if flags&allowed == 0 {
 					break
 				}
 				i++

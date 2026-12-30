@@ -2,6 +2,7 @@ package ragel
 
 import (
 	"bytes"
+	"math/rand/v2"
 	"slices"
 	"testing"
 )
@@ -89,6 +90,52 @@ func TestPartitionKnownWidthAndStreaming(t *testing.T) {
 					t.Fatalf("n=%d split=%d closed=%+v chunked=%+v", n, split, a, b)
 				}
 			}
+		}
+	}
+}
+
+// The byte-at-a-time primary subscriber keeps both policies alive.
+// It is an independent oracle for the closed wide continuation, including
+// cuts within escaped strings, protected suffixes and overflow.
+func TestPartitionQuotedWideContinuation(t *testing.T) {
+	spec := PartitionSpec{
+		Surface:   SurfaceSpec{Syntax: true, Quotes: "'\"", Escape: '\\', Pairs: "()[]", LineEnd: '\n', LineOpen: "//", BlockOpen: "/*", BlockClose: "*/"},
+		Statement: ';', Separator: ',', CR: '\r', Target: 32, WideTarget: 50, WideAfter: 91, MaxParts: 4, ParagraphMin: 15, MinRun: 3, MaxIndent: 3, Fence: "~", Indent: " ", Protected: "\\%", Backtrack: 8, PlainStop: 1,
+		Open: "<p", Close: "</p>", AfterOpen: ">",
+	}
+	for _, b := range []byte("\"'/;,\n\r()[]~<") {
+		spec.Surface.Flags[b] = 1
+	}
+	p, err := CompilePartitions(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	both := *p
+	both.retainPrimary = true
+	var x, y partitionCursor
+	rng := rand.New(rand.NewPCG(0x37a, 0x90e))
+	alphabet := []byte{'"', 39, '~', 10, 13, '/', 92, ';', ',', '%', '<', '(', ')', ' '}
+	for trial := 0; trial < 2048; trial++ {
+		n := spec.WideAfter + 1 + rng.IntN(521)
+		src := bytes.Repeat([]byte{'b'}, n)
+		src[0] = '"'
+		for i := rng.IntN(64); i < n; i += 1 + rng.IntN(23) {
+			src[i] = alphabet[rng.IntN(len(alphabet))]
+		}
+		x.reset(p)
+		y.reset(&both)
+		for i := 1; i <= n; i++ {
+			y.advance(src[:i], false)
+		}
+		if trial%2 != 0 {
+			x.advance(src[:rng.IntN(n)], false)
+		}
+		x.finish(src, SurfaceFacts{})
+		y.finish(src, SurfaceFacts{})
+		a, b := x.facts, y.facts
+		if a.Status != b.Status || a.Imbalance != b.Imbalance || a.Unclosed != b.Unclosed || !slices.Equal(a.parts, b.parts) {
+			t.Fatalf("trial=%d closed=%+v streaming=%+v", trial, a, b)
 		}
 	}
 }
