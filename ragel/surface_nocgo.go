@@ -12,10 +12,6 @@ func (s *GrammarStream) runSurfaceOnlyNative(row *machineRow, id uint16, univers
 	return 0
 }
 
-func (s *GrammarStream) runSurfaceOnlyNativeWithRun(row *machineRow, id uint16, universal bool, src []byte, sel *actionSelection) int {
-	return 0
-}
-
-func (s *GrammarStream) runSurfaceOnlyNativeDeferred(row *machineRow, id uint16, universal bool, src []byte, x *flowField) int {
+func (s *GrammarStream) runSurfaceOnlyNativeActions(row *machineRow, id uint16, universal bool, src []byte, x *flowField) int {
 	return 0
 }

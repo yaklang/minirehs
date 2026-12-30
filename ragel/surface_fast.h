@@ -8,30 +8,26 @@
 extern "C" {
 #endif
 
-#define RAGEL_SOP_FAST_LANE   (1u << 0)
-#define RAGEL_SOP_IDENT       (1u << 1)
-#define RAGEL_SOP_TRIM        (1u << 2)
-#define RAGEL_SOP_COUNTED     (1u << 3)
-#define RAGEL_SOP_QUOTE       (1u << 4)
-#define RAGEL_SOP_PREFIX      (1u << 5)
-#define RAGEL_SOP_ALPHA       (1u << 6)
-#define RAGEL_SOP_IDENT_OR_WS (1u << 7)
-
-#define RAGEL_SMORPH_WS_RUN      (1u << 1)
-#define RAGEL_SMORPH_NUM_IDENT   (1u << 7)
-#define RAGEL_SMORPH_TYPE_CHANGE (1u << 15)
+#define RAGEL_SOP_FAST_LANE (1u << 0)
+#define RAGEL_SOP_TRIM      (1u << 2)
+#define RAGEL_SOP_COUNTED   (1u << 3)
+#define RAGEL_SOP_QUOTE     (1u << 4)
+#define RAGEL_SOP_PREFIX    (1u << 5)
+#define RAGEL_SOP_ALPHA     (1u << 6)
+#define RAGEL_SURFACE_MARKERS 16u
 
 typedef struct {
     uint8_t flags;
     int8_t  paren;
     uint8_t morph_kind;
     uint8_t totals_mask;
+    uint32_t bound;
+    uint64_t win;
 } ragel_c_surface_fast;
 
 typedef struct {
     ragel_c_surface_fast fops[256];
-    uint32_t morph_bound[256];
-    uint64_t win_tab[256];
+    uint32_t delta[32][32];
     uint16_t surf_flags[256];
     uint8_t  utf8_class[256];
     uint8_t  utf8_trans[108];
@@ -47,9 +43,6 @@ typedef struct {
     uint8_t  has_block_open;
     uint8_t  block_open[2];
     uint8_t  block_close[2];
-    uint8_t  morph_digit;
-    uint8_t  morph_alpha;
-    uint8_t  morph_ws;
 } ragel_c_surface_plan;
 
 typedef struct {
@@ -89,11 +82,10 @@ typedef struct {
 } ragel_c_surface_state;
 
 typedef struct {
-    const uint8_t *skip;
-    intptr_t      *counts;
-    uint32_t       keep;
-    uint32_t       cur_run;
-    uint8_t        cur_last;
+    uint32_t keep, cur_run;
+    uint8_t cur_last, toggle, period, marker_count;
+    uint32_t markers[RAGEL_SURFACE_MARKERS];
+    uint32_t edge_offset;
 } ragel_c_surface_run;
 
 ragel_c_surface_plan *ragel_surface_plan_new(void);
@@ -106,7 +98,12 @@ int ragel_surface_only_run(
     const uint16_t * restrict row_table,
     uint16_t edge_id,
     ragel_c_surface_state * restrict st,
-    ragel_c_surface_run * restrict rc
+    ragel_c_surface_run * restrict rc,
+    uint8_t * restrict dst,
+    const uint8_t * restrict skip,
+    intptr_t * restrict run_counts,
+    const uint8_t * restrict classes,
+    uint64_t * restrict edges
 );
 
 #ifdef __cplusplus

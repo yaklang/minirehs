@@ -227,7 +227,11 @@ func (f *flowField) open(s *GrammarStream, rec *flowRoute, id FlowIdentity) {
 	f.selActive = false
 	f.selRun = 0
 	if rec.actions != nil && rec.actions.selection != nil {
-		if !f.actions.deferred || rec.actions.selection.Minimum <= 1 || rec.actions.selection.Runs.keep <= 1 {
+		// Surface-only spans share the source histogram and the open run
+		// from the first symbol. Waiting for Minimum would replay the
+		// deferred prefix, and would depend on how the chunk was split.
+		surfaceOnly := rec.emptyFold && rec.grams == nil && rec.stride == nil && s.plan != nil && s.plan.surface != nil && s.plan.lex.ids == 0
+		if surfaceOnly || !f.actions.deferred || rec.actions.selection.Minimum <= 1 || rec.actions.selection.Runs.keep <= 1 {
 			f.selActive = true
 			if f.selection == nil {
 				f.selection = new(actionSelection)

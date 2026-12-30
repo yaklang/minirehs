@@ -1,7 +1,6 @@
 package ragel
 
 import (
-	"bytes"
 	"errors"
 	"math/bits"
 	"sort"
@@ -90,126 +89,6 @@ func (r *actionSample) put(a *flowActionReader, b byte) {
 		return
 	}
 	r.index(b)
-}
-
-func (r *actionSample) putSlice(a *flowActionReader, src []byte) {
-	n := len(src)
-	if n == 0 {
-		return
-	}
-	p := r.plan
-	start := r.n
-	if start+n > p.MaxSource {
-		for _, b := range src {
-			r.put(a, b)
-		}
-		return
-	}
-	// 1. Toggle marker scan using SIMD bytes.IndexByte (skips entire chunk if Toggle absent).
-	if p.Run != 0 {
-		tog := p.Toggle
-		rem := src
-		off := start
-		if r.run > 0 {
-			for len(rem) > 0 && rem[0] == tog {
-				r.run++
-				if r.run == p.Run {
-					r.markers = append(r.markers, off+1-p.Run)
-				}
-				rem = rem[1:]
-				off++
-			}
-			if len(rem) > 0 {
-				r.run = 0
-			}
-		}
-		for len(rem) > 0 {
-			idx := bytes.IndexByte(rem, tog)
-			if idx < 0 {
-				r.run = 0
-				break
-			}
-			off += idx
-			rem = rem[idx:]
-			run := 0
-			for len(rem) > 0 && rem[0] == tog {
-				run++
-				if run == p.Run {
-					r.markers = append(r.markers, off+1-p.Run)
-				}
-				rem = rem[1:]
-				off++
-			}
-			if len(rem) == 0 {
-				r.run = run
-			} else {
-				r.run = 0
-			}
-		}
-	}
-	r.n = start + n
-	// 2. Any prefix before p.first goes directly into a.raw.
-	if start < p.first {
-		take := p.first - start
-		if take > n {
-			take = n
-		}
-		if a.deferred && a.status == 0 && len(a.raw)+take <= a.plan.max {
-			a.raw = append(a.raw, src[:take]...)
-		} else {
-			for _, b := range src[:take] {
-				a.put(b)
-			}
-		}
-		src = src[take:]
-		if len(src) == 0 {
-			return
-		}
-	}
-	// 3. Bulk-append suffix and pack 64-bit separator edge masks.
-	oldLen := len(r.suffix)
-	newLen := oldLen + len(src)
-	if cap(r.suffix) < newLen {
-		nc := max(newLen, cap(r.suffix)*2)
-		buf := make([]byte, newLen, nc)
-		copy(buf, r.suffix)
-		r.suffix = buf
-	} else {
-		r.suffix = r.suffix[:newLen]
-	}
-	copy(r.suffix[oldLen:], src)
-	needWords := (newLen + 63) >> 6
-	if cap(r.edges) < needWords {
-		nc := max(needWords, cap(r.edges)*2)
-		eb := make([][4]uint64, needWords, nc)
-		copy(eb, r.edges)
-		r.edges = eb
-	} else {
-		oldWords := len(r.edges)
-		r.edges = r.edges[:needWords]
-		clear(r.edges[oldWords:needWords])
-	}
-	classes := &p.classes
-	edges := r.edges
-	off := oldLen
-	i := 0
-	for i < len(src) {
-		word := off >> 6
-		bit := uint(off & 63)
-		lim := 64 - int(bit)
-		if lim > len(src)-i {
-			lim = len(src) - i
-		}
-		e := &edges[word]
-		sub := src[i : i+lim]
-		for k, b := range sub {
-			if c := classes[b]; c != 0 {
-				e[c-1] |= uint64(1) << (bit + uint(k))
-			}
-		}
-		off += lim
-		i += lim
-	}
 }
 
 func (r *actionSample) index(b byte) {
@@ -301,12 +180,23 @@ func (r *actionSample) toggle(lo, hi int) bool {
 	}
 	return n&1 != 0
 }
+
+// A deferred subscriber already owns the storage. Transfer only the
+// chosen interval without a second symbol dispatch over the sample.
+func (r *actionSample) commitBand(a *flowActionReader, from, to int) {
+	span := r.suffix[from:to]
+	if a.deferred && a.status == 0 && len(span) <= a.plan.max-len(a.raw) {
+		a.raw = append(a.raw, span...)
+		return
+	}
+	for _, b := range span {
+		a.put(b)
+	}
+}
 func (r *actionSample) finish(a *flowActionReader) bool {
 	p := r.plan
 	if r.n <= p.limit {
-		for _, b := range r.suffix {
-			a.put(b)
-		}
+		r.commitBand(a, 0, len(r.suffix))
 		return false
 	}
 	put := func(text string) {
@@ -342,9 +232,7 @@ func (r *actionSample) finish(a *flowActionReader) bool {
 		}
 		r.bands[r.count] = sampleBand{start, start + to - from, from}
 		r.count++
-		for _, b := range r.suffix[max(from-p.first, 0) : to-p.first] {
-			a.put(b)
-		}
+		r.commitBand(a, max(from-p.first, 0), to-p.first)
 		if r.toggle(from, to) {
 			open = !open
 		}

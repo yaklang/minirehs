@@ -174,6 +174,12 @@ func (v *actionSelection) plainSliceBudget(a *flowActionReader, srcLen int) int 
 	if p.source != nil && v.sourceActive {
 		return 0
 	}
+	// The first different byte must close an omitted run with closeRun,
+	// recording its gap before the next ordinary run can begin.
+	c := &v.runs
+	if c.at-c.start > p.Runs.keep && !p.Runs.skip[c.last] {
+		return 0
+	}
 	capN := p.sample.MaxSource - v.sampler.n
 	if p.source != nil {
 		if remSrc := p.sample.limit - v.runs.at; remSrc < capN {
@@ -187,93 +193,6 @@ func (v *actionSelection) plainSliceBudget(a *flowActionReader, srcLen int) int 
 		capN = srcLen
 	}
 	return capN
-}
-
-// plainSliceLimit returns the longest prefix of src that can be ingested
-// in bulk without triggering run omission, holding, overflow, or source fork.
-func (v *actionSelection) plainSliceLimit(a *flowActionReader, src []byte) int {
-	capN := v.plainSliceBudget(a, len(src))
-	if capN == 0 {
-		return 0
-	}
-	p := v.plan
-	keep := p.Runs.keep
-	skip := &p.Runs.skip
-	c := &v.runs
-	lead := 0
-	if c.at > 0 {
-		curRun := c.at - c.start
-		last := c.last
-		for lead < capN && src[lead] == last {
-			lead++
-		}
-		if !skip[last] && curRun+lead > keep {
-			rem := keep - curRun
-			if rem < 0 {
-				return 0
-			}
-			return rem
-		}
-	}
-	t := keep + 1
-	for pos := lead + t - 1; pos < capN; {
-		b := src[pos]
-		if b != src[pos-1] {
-			if pos+1 >= capN || src[pos+1] != b {
-				pos += t
-				continue
-			}
-		}
-		r := pos + 1
-		for r < capN && src[r] == b {
-			r++
-		}
-		if !skip[b] {
-			l := pos - 1
-			for l >= lead && src[l] == b {
-				l--
-			}
-			if r-(l+1) >= t {
-				return (l + 1) + keep
-			}
-		}
-		pos = r + t - 1
-	}
-	return capN
-}
-
-// submitPlainSlice ingests a validated run-free chunk directly into RunCursor
-// frequency counts and actionSample without per-byte submit overhead.
-func (v *actionSelection) submitPlainSlice(f *flowField, src []byte) {
-	n := len(src)
-	if n == 0 {
-		return
-	}
-	c := &v.runs
-	if c.at > 0 {
-		// Flush previous run counts up to c.at; re-open tail run below.
-		c.counts[c.last] += c.at - c.start
-	}
-	counts := &c.counts
-	for _, b := range src {
-		counts[b]++
-	}
-	last := src[n-1]
-	tail := 1
-	for i := n - 2; i >= 0 && src[i] == last; i-- {
-		tail++
-	}
-	prevAt := c.at
-	c.at = prevAt + n
-	if tail == n && prevAt > 0 && c.last == last {
-		// Tail run continues across boundary; back out its count into open run [c.start, c.at).
-		c.counts[last] -= c.at - c.start
-	} else {
-		c.start = c.at - tail
-		c.counts[last] -= tail
-	}
-	c.last = last
-	v.sampler.putSlice(&f.actions, src)
 }
 
 // A borrowed lexical prefix is needed only when a reduction actually

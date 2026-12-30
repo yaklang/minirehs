@@ -9,21 +9,13 @@ package ragel
 import "C"
 import (
 	"runtime"
+	"slices"
 	"unsafe"
 )
 
 type surfacePlanNative struct {
 	cp *C.ragel_c_surface_plan
 }
-
-var (
-	_ [MorphBoundWhitespaceRun - C.RAGEL_SMORPH_WS_RUN]byte
-	_ [C.RAGEL_SMORPH_WS_RUN - MorphBoundWhitespaceRun]byte
-	_ [MorphBoundNumIdent - C.RAGEL_SMORPH_NUM_IDENT]byte
-	_ [C.RAGEL_SMORPH_NUM_IDENT - MorphBoundNumIdent]byte
-	_ [MorphBoundTypeChange - C.RAGEL_SMORPH_TYPE_CHANGE]byte
-	_ [C.RAGEL_SMORPH_TYPE_CHANGE - MorphBoundTypeChange]byte
-)
 
 func buildSurfacePlanNative(t *surfaceTable, laneOps *[256]laneByteOp) *surfacePlanNative {
 	if t == nil || laneOps == nil {
@@ -33,27 +25,39 @@ func buildSurfacePlanNative(t *surfaceTable, laneOps *[256]laneByteOp) *surfaceP
 	if cp == nil {
 		return nil
 	}
+	var kinds [32]bool
 	for i := 0; i < 256; i++ {
 		b := byte(i)
-		lop := &laneOps[i]
-		cp.win_tab[i] = C.uint64_t(syntaxWindowTable[i])
+		cp.fops[i].win = C.uint64_t(syntaxWindowTable[i])
 		var mk byte = 255
 		if i < 128 {
-			cp.morph_bound[i] = C.uint32_t(morphASCIIBound[i])
+			cp.fops[i].bound = C.uint32_t(morphASCIIBound[i])
 			mk = morphASCIIKind[i]
 		}
 		cp.surf_flags[i] = C.uint16_t(t.Flags[i])
+		// Compress the same shape transitions as the scalar consumer.
+		// The byte contributes its own boundary bits, the pair of kinds
+		// determines only the contextual bits and atom increment.
+		for prev := range shapeStep {
+			d := shapeStep[prev][i]
+			code := C.uint32_t(d.bound&^uint32(cp.fops[i].bound) | uint32(d.add)<<31)
+			// If a later alphabet introduces distinct transitions for
+			// one kind, keep the scalar automaton instead of collapsing it.
+			if d.add > 1 || d.bound>>31 != 0 || kinds[mk&31] && cp.delta[mk&31][prev] != code {
+				C.ragel_surface_plan_free(cp)
+				return nil
+			}
+			cp.delta[mk&31][prev] = code
+		}
+		kinds[mk&31] = true
 
 		var fl C.uint8_t
-		if i < 128 && lop.kind != laneSlow && mk != 0 {
+		// This plan has no lexicon. Only actual structural introducers
+		// require the delimiter automaton. UTF-8 advances independently.
+		if t.paren[i] == 0 && t.flags[i]&surfaceQuote == 0 && (t.Escape == 0 || t.Escape != b) &&
+			(len(t.LineOpen) == 0 || b != t.LineOpen[0]) &&
+			(len(t.BlockOpen) == 0 || b != t.BlockOpen[0]) {
 			fl |= C.RAGEL_SOP_FAST_LANE
-		}
-		isId := grammarIdent(b)
-		if isId {
-			fl |= C.RAGEL_SOP_IDENT
-		}
-		if isId || mk == morphKindWhitespace {
-			fl |= C.RAGEL_SOP_IDENT_OR_WS
 		}
 		if t.Trim[i] {
 			fl |= C.RAGEL_SOP_TRIM
@@ -103,9 +107,6 @@ func buildSurfacePlanNative(t *surfaceTable, laneOps *[256]laneByteOp) *surfaceP
 		cp.block_close[0] = C.uint8_t(t.BlockClose[0])
 		cp.block_close[1] = C.uint8_t(t.BlockClose[1])
 	}
-	cp.morph_digit = C.uint8_t(morphKindDigit)
-	cp.morph_alpha = C.uint8_t(morphKindAlpha)
-	cp.morph_ws = C.uint8_t(morphKindWhitespace)
 
 	np := &surfacePlanNative{cp: cp}
 	runtime.SetFinalizer(np, func(x *surfacePlanNative) {
@@ -118,57 +119,91 @@ func buildSurfacePlanNative(t *surfaceTable, laneOps *[256]laneByteOp) *surfaceP
 }
 
 func (s *GrammarStream) runSurfaceOnlyNative(row *machineRow, id uint16, universal bool, src []byte) int {
-	return s.runSurfaceOnlyNativeCore(row, id, universal, src, nil)
+	return s.runSurfaceOnlyNativeCore(row, id, universal, src, nil, nil, nil, nil, nil, nil)
 }
 
-func (s *GrammarStream) runSurfaceOnlyNativeWithRun(row *machineRow, id uint16, universal bool, src []byte, sel *actionSelection) int {
-	c := &sel.runs
-	prevOpen := 0
-	var rc C.ragel_c_surface_run
-	rc.skip = (*C.uint8_t)(unsafe.Pointer(&sel.plan.Runs.skip[0]))
-	rc.counts = (*C.intptr_t)(unsafe.Pointer(&c.counts[0]))
-	rc.keep = C.uint32_t(sel.plan.Runs.keep)
-	if c.at > 0 {
-		prevOpen = c.at - c.start
-		c.counts[c.last] += prevOpen
-		rc.cur_run = C.uint32_t(prevOpen)
-		rc.cur_last = C.uint8_t(c.last)
-	}
-	n := s.runSurfaceOnlyNativeCore(row, id, universal, src, &rc)
-	if n == 0 {
-		if prevOpen > 0 {
-			c.counts[c.last] -= prevOpen
+// Storage is borrowed only during the call. Pass pointer-free arrays directly,
+// never pointers to Go slice headers or a Go object containing other pointers.
+func (s *GrammarStream) runSurfaceOnlyNativeActions(row *machineRow, id uint16, universal bool, src []byte, x *flowField) int {
+	a := &x.actions
+	if !x.selActive {
+		// No selection: deferred action symbols still have to be stored.
+		start := len(a.raw)
+		if !a.deferred || cap(a.raw)-start < len(src) {
+			return 0
 		}
-		return 0
+		dst := a.raw[start : start+len(src)]
+		n := s.runSurfaceOnlyNativeCore(row, id, universal, src, nil, &dst[0], nil, nil, nil, nil)
+		a.raw = a.raw[:start+n]
+		return n
 	}
-	c.at += n
-	curRun := int(rc.cur_run)
-	c.start = c.at - curRun
-	c.last = byte(rc.cur_last)
-	c.counts[c.last] -= curRun
-	return n
-}
-
-func (s *GrammarStream) runSurfaceOnlyNativeDeferred(row *machineRow, id uint16, universal bool, src []byte, x *flowField) int {
-	sel := x.actions.plan.selection
+	sel := x.selection
+	r, c := &sel.sampler, &sel.runs
+	p := r.plan
 	var rc C.ragel_c_surface_run
-	rc.skip = (*C.uint8_t)(unsafe.Pointer(&sel.Runs.skip[0]))
-	rc.keep = C.uint32_t(sel.Runs.keep)
-	if len(x.actions.raw) > 0 {
-		rc.cur_run = C.uint32_t(x.selRun)
-		rc.cur_last = C.uint8_t(x.selLast)
+	rc.keep = C.uint32_t(min(c.plan.keep, p.MaxSource))
+	rc.cur_run = C.uint32_t(c.at - c.start)
+	rc.cur_last = C.uint8_t(c.last)
+	rc.period = C.uint8_t(p.Run)
+	rc.toggle = C.uint8_t(p.Toggle)
+	var dst []byte
+	var edges *uint64
+	var classes *byte
+	if r.n < p.first {
+		if !a.deferred {
+			return 0
+		}
+		// No suffix can be committed until the first adjustable cut.
+		src = src[:min(len(src), p.first-r.n)]
+		if cap(a.raw)-len(a.raw) < len(src) {
+			return 0
+		}
+		dst = a.raw[len(a.raw) : len(a.raw)+len(src)]
+	} else {
+		// Avoid reserving an unbounded field when the current edge
+		// finishes early. The next span resumes at the committed cursor.
+		src = src[:min(len(src), 65536)]
+		off := len(r.suffix)
+		r.suffix = slices.Grow(r.suffix, len(src))
+		dst = r.suffix[off : off+len(src)]
+		words := (off + len(src) + 63) >> 6
+		r.edges = slices.Grow(r.edges, words-len(r.edges))
+		e := r.edges[:words]
+		rc.edge_offset = C.uint32_t(off & 63)
+		edges = &e[off>>6][0]
+		classes = &p.classes[0]
 	}
-	n := s.runSurfaceOnlyNativeCore(row, id, universal, src, &rc)
+	n := s.runSurfaceOnlyNativeCore(row, id, universal, src, &rc, &dst[0], &c.plan.skip[0], &c.counts[0], classes, edges)
 	if n == 0 {
 		return 0
 	}
-	x.selRun = int(rc.cur_run)
-	x.selLast = byte(rc.cur_last)
-	x.actions.raw = append(x.actions.raw, src[:n]...)
+	if edges != nil {
+		r.suffix = r.suffix[:len(r.suffix)+n]
+		r.edges = r.edges[:(len(r.suffix)+63)>>6]
+	} else {
+		a.raw = a.raw[:len(a.raw)+n]
+	}
+	// The physical histogram includes every accepted byte. Leave only
+	// the unfinished tail out of the RunCursor's closed-run ledger.
+	c.counts[c.last] += c.at - c.start
+	c.at += n
+	c.start = c.at - int(rc.cur_run)
+	c.last = byte(rc.cur_last)
+	c.counts[c.last] -= int(rc.cur_run)
+	if p.Run != 0 {
+		for i := 0; i < int(rc.marker_count); i++ {
+			r.markers = append(r.markers, r.n+int(rc.markers[i])-p.Run)
+		}
+		r.run = 0
+		if c.last == p.Toggle {
+			r.run = int(rc.cur_run)
+		}
+	}
+	r.n += n
 	return n
 }
 
-func (s *GrammarStream) runSurfaceOnlyNativeCore(row *machineRow, id uint16, universal bool, src []byte, rc *C.ragel_c_surface_run) int {
+func (s *GrammarStream) runSurfaceOnlyNativeCore(row *machineRow, id uint16, universal bool, src []byte, rc *C.ragel_c_surface_run, dst *byte, skip *bool, counts *int, classes *byte, edges *uint64) int {
 	np := s.plan.surfaceNative
 	if np == nil || np.cp == nil || len(src) == 0 {
 		return 0
@@ -250,7 +285,13 @@ func (s *GrammarStream) runSurfaceOnlyNativeCore(row *machineRow, id uint16, uni
 		C.uint16_t(id),
 		&cst,
 		rc,
+		(*C.uint8_t)(unsafe.Pointer(dst)),
+		(*C.uint8_t)(unsafe.Pointer(skip)),
+		(*C.intptr_t)(unsafe.Pointer(counts)),
+		(*C.uint8_t)(unsafe.Pointer(classes)),
+		(*C.uint64_t)(unsafe.Pointer(edges)),
 	))
+	runtime.KeepAlive(np)
 	if n == 0 {
 		return 0
 	}

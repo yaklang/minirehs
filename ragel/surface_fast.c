@@ -6,17 +6,10 @@ ragel_c_surface_plan *ragel_surface_plan_new(void) {
     return (ragel_c_surface_plan *)calloc(1, sizeof(ragel_c_surface_plan));
 }
 
-void ragel_surface_plan_free(ragel_c_surface_plan *p) {
-    free(p);
-}
+void ragel_surface_plan_free(ragel_c_surface_plan *p) { free(p); }
 
-static inline void surf_win_consider(
-    uint64_t win_prev,
-    uint64_t win_cur,
-    uint64_t *win_best,
-    int32_t *win_end,
-    uint32_t end
-) {
+static inline void surf_win_consider(uint64_t win_prev, uint64_t win_cur, uint64_t *win_best,
+                                     int32_t *win_end, uint32_t end) {
     uint64_t w = win_prev + win_cur;
     if (*win_end == 0 || (w >> 56) > (*win_best >> 56)) {
         *win_best = w;
@@ -28,388 +21,288 @@ static inline uint8_t surf_step_utf8(const ragel_c_surface_plan *p, uint8_t stat
     return p->utf8_trans[(uint32_t)state + (uint32_t)p->utf8_class[b]];
 }
 
-static int c_find_run_limit(
-    const uint8_t * restrict src,
-    int cap,
-    const uint8_t * restrict skip,
-    uint32_t keep,
-    uint32_t cur_run,
-    uint8_t cur_last
-) {
-    int lead = 0;
-    if (cur_run > 0u) {
-        while (lead < cap && src[lead] == cur_last) {
-            lead++;
-        }
-        if (!skip[cur_last] && cur_run + (uint32_t)lead > keep) {
-            if (cur_run >= keep) return 0;
-            return (int)(keep - cur_run);
-        }
-    }
-    int t = (int)keep + 1;
-    for (int pos = lead + t - 1; pos < cap;) {
-        uint8_t b = src[pos];
-        if (b != src[pos - 1]) {
-            if (pos + 1 >= cap || src[pos + 1] != b) {
-                pos += t;
-                continue;
-            }
-        }
-        int r = pos + 1;
-        while (r < cap && src[r] == b) r++;
-        if (!skip[b]) {
-            int l = pos - 1;
-            while (l >= lead && src[l] == b) l--;
-            if (r - (l + 1) >= t) {
-                return (l + 1) + (int)keep;
-            }
-        }
-        pos = r + t - 1;
-    }
-    return cap;
+// Only transitions touching a pending lexical state need the full
+// delimiter machine. The next ordinary symbol uses the same cursor.
+static inline int surface_pending(const ragel_c_surface_state *st) {
+    return st->pending | st->line | st->block | st->infix | st->escape |
+           (st->utf8 != 0u && st->utf8 != 12u);
 }
 
-int ragel_surface_only_run(
-    const ragel_c_surface_plan * restrict p,
-    const uint8_t * restrict src,
-    int cap,
-    const uint16_t * restrict row_table,
-    uint16_t edge_id,
-    ragel_c_surface_state * restrict st,
-    ragel_c_surface_run * restrict rc
-) {
-    if (cap <= 0) return 0;
-
-    if (rc != NULL) {
-        cap = c_find_run_limit(src, cap, rc->skip, rc->keep, rc->cur_run, rc->cur_last);
-        if (cap <= 0) return 0;
+static int surface_transition(const ragel_c_surface_plan *p, ragel_c_surface_state *st, uint8_t prev,
+                              uint8_t last, uint8_t b, ragel_c_surface_fast fop) {
+    if (p->check_utf8 && st->utf8 != 12u && (b >= 128u || st->utf8 != 0u)) {
+        st->utf8 = surf_step_utf8(p, st->utf8, b);
+    }
+    int8_t q = fop.paren;
+    if (q > 0) {
+        st->dirty_parens = 1;
+        uint32_t lv = ++st->levels[q - 1];
+        if (lv > st->v_depth) st->v_depth = lv;
+    } else if (q < 0 && st->levels[-q - 1] != 0u) {
+        st->levels[-q - 1]--;
+    }
+    if ((st->v_words & p->t_interior) != 0u) {
+        st->prior_marker = 1;
     }
 
-    const ragel_c_surface_fast * restrict fops = p->fops;
-    const uint32_t * restrict morph_bound = p->morph_bound;
-    const uint64_t * restrict win_tab = p->win_tab;
-    const uint16_t * restrict surf_flags_tab = p->surf_flags;
-    const uint8_t syntax = p->do_syntax;
-    const uint8_t check_utf8 = p->check_utf8;
-    const uint8_t esc_char = p->esc_char;
-    const uint8_t infix_char = p->infix_char;
-    const uint8_t has_line_open = p->has_line_open;
-    const uint8_t line_open0 = p->line_open[0];
-    const uint8_t line_open1 = p->line_open[1];
-    const uint8_t line_end = p->line_end;
-    const uint8_t except_before_line = p->except_before_line;
-    const uint8_t has_block_open = p->has_block_open;
-    const uint8_t block_open0 = p->block_open[0];
-    const uint8_t block_open1 = p->block_open[1];
-    const uint8_t block_close0 = p->block_close[0];
-    const uint8_t block_close1 = p->block_close[1];
-    const uint64_t t_interior = p->t_interior;
-    const uint8_t m_digit = p->morph_digit;
-    const uint8_t m_alpha = p->morph_alpha;
-    const uint8_t m_ws = p->morph_ws;
+    if (st->line) {
+        if (b == p->line_end) st->line = 0;
+    } else if (st->block) {
+        if (st->tail && b == p->block_close[1]) {
+            st->block = 0;
+            st->tail = 0;
+        } else {
+            st->tail = (uint8_t)(b == p->block_close[0]);
+        }
+    } else {
+        if (st->infix) {
+            st->infix = 0;
+            if (fop.flags & RAGEL_SOP_ALPHA) st->quote = 0;
+        }
+        if (st->quote != 0u) {
+            if (st->escape) {
+                st->escape = 0;
+            } else if (p->esc_char != 0u && b == p->esc_char) {
+                st->escape = 1;
+            } else if (b == st->quote) {
+                st->quote = 0;
+            }
+        } else {
+            int entered_comment = 0;
+            if (st->pending) {
+                st->pending = 0;
+                if (st->maybe_line && b == p->line_open[1]) {
+                    st->line = 1;
+                    entered_comment = 1;
+                } else if (p->has_block_open && last == p->block_open[0] && b == p->block_open[1]) {
+                    st->block = 1;
+                    entered_comment = 1;
+                }
+            }
+            if (!entered_comment) {
+                st->maybe_line =
+                    (uint8_t)(p->has_line_open && b == p->line_open[0] &&
+                              (p->except_before_line == 0u || last != p->except_before_line));
+                st->pending = (uint8_t)(st->maybe_line || (p->has_block_open && b == p->block_open[0]));
+                if (fop.flags & RAGEL_SOP_QUOTE) {
+                    st->quote = b;
+                    st->infix =
+                        (uint8_t)(b == p->infix_char && (p->fops[last].flags & RAGEL_SOP_ALPHA) != 0u &&
+                                  ((p->fops[last].flags & RAGEL_SOP_PREFIX) == 0u ||
+                                   (p->fops[prev].flags & RAGEL_SOP_ALPHA) != 0u));
+                } else if (q > 0) {
+                    st->dirty_parens = 1;
+                    st->counts[q - 1]++;
+                    st->v_imbalance++;
+                } else if (q < 0) {
+                    if (st->counts[-q - 1] > 0u) {
+                        st->counts[-q - 1]--;
+                        st->v_imbalance--;
+                    } else {
+                        st->v_imbalance++;
+                    }
+                }
+            }
+        }
+    }
+    return surface_pending(st);
+}
 
+int ragel_surface_only_run(const ragel_c_surface_plan *restrict p, const uint8_t *restrict src, int cap,
+                           const uint16_t *restrict row_table, uint16_t edge_id,
+                           ragel_c_surface_state *restrict st, ragel_c_surface_run *restrict rc,
+                           uint8_t *restrict dst, const uint8_t *restrict skip,
+                           intptr_t *restrict run_counts, const uint8_t *restrict classes,
+                           uint64_t *restrict edges) {
+    if (cap <= 0) return 0;
+
+    const ragel_c_surface_fast *restrict fops = p->fops;
+    const uint16_t *restrict surf_flags_tab = p->surf_flags;
+    const uint8_t check_utf8 = p->check_utf8;
+    const uint8_t syntax = p->do_syntax;
     uint32_t hist[256];
     memset(hist, 0, sizeof(hist));
 
     uint64_t win_prev = st->win_prev;
     uint64_t win_cur = st->win_cur;
     uint64_t win_best = st->win_best;
-    int32_t  win_end = st->win_end;
-    const uint64_t v_words = st->v_words;
-    const uint32_t start_bytes = st->v_bytes;
-    uint32_t i = start_bytes;
+    int32_t win_end = st->win_end;
+    int pending = surface_pending(st);
+    uint32_t i = st->v_bytes;
     uint32_t atoms = st->v_atoms;
     uint32_t bounds = st->v_bounds;
-    uint32_t depth = st->v_depth;
-    uint32_t imbalance = st->v_imbalance;
-    uint32_t * restrict levels = st->levels;
-    uint32_t * restrict counts = st->counts;
-    uint8_t  last_kind = st->last_kind;
-    uint8_t  last = st->last;
-    uint8_t  st_prev = st->st_prev;
-    uint8_t  utf8 = st->utf8;
-    uint8_t  quote = st->quote;
-    uint8_t  escape = st->escape;
-    uint8_t  line = st->line;
-    uint8_t  block = st->block;
-    uint8_t  pending = st->pending;
-    uint8_t  maybe_line = st->maybe_line;
-    uint8_t  tail = st->tail;
-    uint8_t  infix = st->infix;
-    uint8_t  prior_marker = st->prior_marker;
-    uint8_t  dirty_parens = st->dirty_parens;
+    uint8_t last_kind = st->last_kind;
+    uint8_t last = st->last;
+    uint8_t st_prev = st->st_prev;
+    uint32_t run = rc ? rc->cur_run : 0;
+    uint8_t run_last = rc ? rc->cur_last : 0;
+    const uint32_t keep = rc ? rc->keep : 0;
+    const uint32_t period = rc ? rc->period : 0;
+    const uint8_t toggle = rc ? rc->toggle : 0;
+    const uint32_t offset = rc ? rc->edge_offset : 0;
+    uint32_t leading = st->st_leading;
+    uint32_t trimmed = st->v_trimmed;
 
     int n = 0;
     while (n < cap) {
-        if (!pending && !line && !block && !infix && (utf8 == 0u || utf8 == 12u) && !escape) {
-            int fast_start = n;
-            if (row_table == NULL) {
-                while (n < cap) {
-                    int blk_end = cap;
-                    if (syntax) {
-                        int to_bnd = 32 - (int)(i & 31u);
-                        if (n + to_bnd < blk_end) blk_end = n + to_bnd;
-                    }
-                    int start_n = n;
-                    if (syntax) {
-                        while (n < blk_end) {
-                            uint8_t b = src[n];
-                            ragel_c_surface_fast fop = fops[b];
-                            if (!(fop.flags & RAGEL_SOP_FAST_LANE)) {
-                                break;
-                            }
-                            hist[b]++;
-                            win_cur += win_tab[b];
-                            bounds |= morph_bound[b];
-                            uint8_t k = fop.morph_kind;
-                            if (last_kind != k) {
-                                atoms++;
-                                if (last_kind != 0u) bounds |= RAGEL_SMORPH_TYPE_CHANGE;
-                                if (k == m_alpha && last_kind == m_digit) bounds |= RAGEL_SMORPH_NUM_IDENT;
-                                last_kind = k;
-                            } else if (!(fop.flags & RAGEL_SOP_IDENT_OR_WS)) {
-                                atoms++;
-                            } else if (k == m_ws) {
-                                bounds |= RAGEL_SMORPH_WS_RUN;
-                            }
-                            n++;
-                        }
-                    } else {
-                        while (n < blk_end) {
-                            uint8_t b = src[n];
-                            ragel_c_surface_fast fop = fops[b];
-                            if (!(fop.flags & RAGEL_SOP_FAST_LANE)) {
-                                break;
-                            }
-                            hist[b]++;
-                            bounds |= morph_bound[b];
-                            uint8_t k = fop.morph_kind;
-                            if (last_kind != k) {
-                                atoms++;
-                                if (last_kind != 0u) bounds |= RAGEL_SMORPH_TYPE_CHANGE;
-                                if (k == m_alpha && last_kind == m_digit) bounds |= RAGEL_SMORPH_NUM_IDENT;
-                                last_kind = k;
-                            } else if (!(fop.flags & RAGEL_SOP_IDENT_OR_WS)) {
-                                atoms++;
-                            } else if (k == m_ws) {
-                                bounds |= RAGEL_SMORPH_WS_RUN;
-                            }
-                            n++;
-                        }
-                    }
-                    i += (uint32_t)(n - start_n);
-                    if (n < blk_end) {
-                        break;
-                    }
-                    if (syntax && (i & 31u) == 0u) {
-                        if (i >= 64u) {
-                            surf_win_consider(win_prev, win_cur, &win_best, &win_end, i);
-                        }
-                        win_prev = win_cur;
-                        win_cur = 0;
-                    }
-                }
-            } else {
-                while (n < cap) {
-                    int blk_end = cap;
-                    if (syntax) {
-                        int to_bnd = 32 - (int)(i & 31u);
-                        if (n + to_bnd < blk_end) blk_end = n + to_bnd;
-                    }
-                    int start_n = n;
-                    int stopped_row = 0;
-                    while (n < blk_end) {
-                        uint8_t b = src[n];
-                        if (row_table[b] != edge_id) {
-                            stopped_row = 1;
-                            break;
-                        }
-                        ragel_c_surface_fast fop = fops[b];
-                        if (!(fop.flags & RAGEL_SOP_FAST_LANE)) {
-                            break;
-                        }
-                        hist[b]++;
-                        if (syntax) win_cur += win_tab[b];
-                        bounds |= morph_bound[b];
-                        uint8_t k = fop.morph_kind;
-                        if (last_kind != k) {
-                            atoms++;
-                            if (last_kind != 0u) bounds |= RAGEL_SMORPH_TYPE_CHANGE;
-                            if (k == m_alpha && last_kind == m_digit) bounds |= RAGEL_SMORPH_NUM_IDENT;
-                            last_kind = k;
-                        } else if (!(fop.flags & RAGEL_SOP_IDENT_OR_WS)) {
-                            atoms++;
-                        } else if (k == m_ws) {
-                            bounds |= RAGEL_SMORPH_WS_RUN;
-                        }
-                        n++;
-                    }
-                    i += (uint32_t)(n - start_n);
-                    if (stopped_row) {
-                        if (n > fast_start) {
-                            st_prev = (n - fast_start >= 2) ? src[n - 2] : last;
-                            last = src[n - 1];
-                            if (quote == 0u) maybe_line = 0;
-                        }
-                        goto finalize;
-                    }
-                    if (n < blk_end) {
-                        break;
-                    }
-                    if (syntax && (i & 31u) == 0u) {
-                        if (i >= 64u) {
-                            surf_win_consider(win_prev, win_cur, &win_best, &win_end, i);
-                        }
-                        win_prev = win_cur;
-                        win_cur = 0;
-                    }
-                }
-            }
-            if (n > fast_start) {
-                st_prev = (n - fast_start >= 2) ? src[n - 2] : last;
-                last = src[n - 1];
-                if (quote == 0u) maybe_line = 0;
-            }
-            if (n >= cap) {
-                break;
-            }
-        }
+        // One eight-byte load feeds every observer. A universal self edge
+        // and eight units of remaining run budget prove all bytes commit.
+        // No symbol in the group can cross the 32-byte window frontier.
+        // Eight consecutive bytes complete at most four distinct toggle runs.
+        if (syntax && row_table == NULL && cap - n >= 8 && !(i & 7u) &&
+            (rc == NULL || (run + 8u <= keep && rc->marker_count + 4u <= RAGEL_SURFACE_MARKERS))) {
+            uint64_t word;
+            memcpy(&word, src + n, 8);
+            if (dst) memcpy(dst + n, &word, 8);
+            const uint8_t *v = (const uint8_t *)&word;
 
-        uint8_t b = src[n];
-        if (row_table != NULL && row_table[b] != edge_id) {
-            break;
+            if (rc) {
+                // Separate the very sparse toggle events from the run length.
+                uint64_t eq = word ^ (0x0101010101010101ULL * toggle);
+                if (period && ((eq - 0x0101010101010101ULL) & ~eq & 0x8080808080808080ULL)) {
+                    for (int j = 0; j < 8; ++j) {
+                        run = v[j] == run_last ? run + 1 : 1;
+                        run_last = v[j];
+                        if (run == period && run_last == toggle)
+                            rc->markers[rc->marker_count++] = (uint32_t)n + j + 1;
+                    }
+                } else {
+                    uint8_t end = v[7];
+                    uint64_t diff = word ^ (0x0101010101010101ULL * end);
+                    if (!diff) run = (run_last == end ? run : 0u) + 8u;
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+                    else
+                        run = (uint32_t)__builtin_ctzll(diff) / 8u;
+#else
+                    else
+                        run = (uint32_t)__builtin_clzll(diff) / 8u;
+#endif
+                    run_last = end;
+                }
+                if (edges != NULL) {
+                    for (int j = 0; j < 8; j++) {
+                        uint32_t at = offset + (uint32_t)n + (uint32_t)j;
+                        uint64_t *e = &edges[(at >> 6) * 4u];
+                        if ((at & 63u) == 0) memset(e, 0, 4 * sizeof(*e));
+                        uint8_t c = classes[v[j]];
+                        if (c) e[c - 1] |= (uint64_t)1 << (at & 63);
+                    }
+                }
+            }
+            uint32_t slow = 0, kept = 0;
+            for (int j = 0; j < 8; j++) {
+                uint8_t b = v[j];
+                hist[b]++;
+                ragel_c_surface_fast fop = fops[b];
+                uint8_t k = fop.morph_kind;
+                uint32_t delta = p->delta[k & 31u][last_kind & 31u];
+                atoms += delta >> 31;
+                bounds |= fop.bound | (delta & 0x7fffffffu);
+                last_kind = k;
+                slow |= (uint32_t)!(fop.flags & RAGEL_SOP_FAST_LANE) << j;
+                kept |= (uint32_t)!(fop.flags & RAGEL_SOP_TRIM) << j;
+                win_cur += fop.win;
+            }
+            if (kept) {
+                if (!trimmed) leading += (uint32_t)__builtin_ctz(kept);
+                trimmed = i + 32u - (uint32_t)__builtin_clz(kept) - leading;
+            } else if (!trimmed)
+                leading += 8u;
+            if (check_utf8 && st->utf8 != 12u && (word & 0x8080808080808080ULL)) {
+                for (int j = 0; j < 8; j++) slow |= (uint32_t)(v[j] >> 7) << j;
+            }
+            // Only stateful transitions need the exact previous two
+            // symbols. While a transition is pending, advance by one.
+            if (pending || slow) {
+                unsigned j = 0;
+                while (j < 8) {
+                    if (!pending) {
+                        if (!slow) break;
+                        j = (unsigned)__builtin_ctz(slow);
+                    }
+                    const uint8_t prev = j < 2 ? (j ? last : st_prev) : v[j - 2];
+                    const uint8_t before = j == 0 ? last : v[j - 1];
+                    pending = surface_transition(p, st, prev, before, v[j], fops[v[j]]);
+                    slow &= ~(1u << j);
+                    j++;
+                }
+                if (j < 8 && !st->quote) st->maybe_line = 0;
+            } else if (!st->quote)
+                st->maybe_line = 0;
+            st_prev = v[6];
+            last = v[7];
+            i += 8;
+            n += 8;
+            if (!(i & 31u)) {
+                if (i >= 64u) surf_win_consider(win_prev, win_cur, &win_best, &win_end, i);
+                win_prev = win_cur;
+                win_cur = 0;
+            }
+            continue;
         }
+        uint8_t b = src[n];
+        if (row_table != NULL && row_table[b] != edge_id) break;
+        if (rc != NULL) {
+            uint32_t next = (b == run_last) ? run + 1u : 1u;
+            // Commit neither observer on a byte that can open a gap.
+            if (next > keep && !skip[b]) break;
+            if (next == period && b == toggle) {
+                if (rc->marker_count == RAGEL_SURFACE_MARKERS) break;
+                rc->markers[rc->marker_count++] = (uint32_t)n + 1u;
+            }
+            run = next;
+            run_last = b;
+            if (edges != NULL) {
+                uint32_t at = offset + (uint32_t)n;
+                uint64_t *e = &edges[(at >> 6) * 4u];
+                if ((at & 63u) == 0) memset(e, 0, 4 * sizeof(*e));
+                uint8_t c = classes[b];
+                if (c != 0) e[c - 1] |= (uint64_t)1 << (at & 63u);
+            }
+        }
+        if (dst != NULL) dst[n] = b;
         hist[b]++;
         ragel_c_surface_fast fop = fops[b];
-        if (b < 128u) {
-            uint8_t k = fop.morph_kind;
-            bounds |= morph_bound[b];
-            if (last_kind == 0u || k != last_kind || (!(fop.flags & RAGEL_SOP_IDENT) && k != m_ws)) {
-                atoms++;
-            }
-            if (last_kind != 0u && k != last_kind) {
-                bounds |= RAGEL_SMORPH_TYPE_CHANGE;
-            }
-            if (k == m_ws && last_kind == k) {
-                bounds |= RAGEL_SMORPH_WS_RUN;
-            }
-            if (k == m_alpha && last_kind == m_digit) {
-                bounds |= RAGEL_SMORPH_NUM_IDENT;
-            }
-            last_kind = k;
-        } else {
-            if (last_kind != 255u) {
-                atoms++;
-                if (last_kind != 0u) bounds |= RAGEL_SMORPH_TYPE_CHANGE;
-            }
-            last_kind = 255u;
-        }
-
-        uint8_t prev = st_prev;
-        st_prev = last;
+        uint8_t k = fop.morph_kind;
+        uint32_t delta = p->delta[k & 31u][last_kind & 31u];
+        atoms += delta >> 31;
+        bounds |= fop.bound | (delta & 0x7fffffffu);
+        last_kind = k;
+        if (!(fop.flags & RAGEL_SOP_TRIM))
+            trimmed = i + 1u - leading;
+        else if (!trimmed)
+            leading++;
         if (syntax) {
-            win_cur += win_tab[b];
+            win_cur += fop.win;
             if ((i & 31u) == 31u) {
-                if (i >= 63u) {
-                    surf_win_consider(win_prev, win_cur, &win_best, &win_end, i + 1u);
-                }
+                if (i >= 63u) surf_win_consider(win_prev, win_cur, &win_best, &win_end, i + 1u);
                 win_prev = win_cur;
                 win_cur = 0;
             }
         }
-        if (check_utf8 && utf8 != 12u && (b >= 128u || utf8 != 0u)) {
-            utf8 = surf_step_utf8(p, utf8, b);
+        uint8_t prev = st_prev;
+        st_prev = last;
+        if (pending || !(fop.flags & RAGEL_SOP_FAST_LANE) ||
+            (b >= 128 && check_utf8 && st->utf8 != 12u)) {
+            pending = surface_transition(p, st, prev, last, b, fop);
+        } else if (!st->quote) {
+            st->maybe_line = 0;
         }
-        int8_t q = fop.paren;
-        if (q > 0) {
-            dirty_parens = 1;
-            uint32_t lv = ++levels[q - 1];
-            if (lv > depth) depth = lv;
-        } else if (q < 0 && levels[-q - 1] != 0u) {
-            levels[-q - 1]--;
-        }
-        if ((v_words & t_interior) != 0u) {
-            prior_marker = 1;
-        }
-
-        if (line) {
-            if (b == line_end) line = 0;
-        } else if (block) {
-            if (tail && b == block_close1) {
-                block = 0;
-                tail = 0;
-            } else {
-                tail = (uint8_t)(b == block_close0);
-            }
-        } else {
-            if (infix) {
-                infix = 0;
-                if (fop.flags & RAGEL_SOP_ALPHA) quote = 0;
-            }
-            if (quote != 0u) {
-                if (escape) {
-                    escape = 0;
-                } else if (esc_char != 0u && b == esc_char) {
-                    escape = 1;
-                } else if (b == quote) {
-                    quote = 0;
-                }
-            } else {
-                int entered_comment = 0;
-                if (pending) {
-                    pending = 0;
-                    if (maybe_line && b == line_open1) {
-                        line = 1;
-                        entered_comment = 1;
-                    } else if (has_block_open && last == block_open0 && b == block_open1) {
-                        block = 1;
-                        entered_comment = 1;
-                    }
-                }
-                if (!entered_comment) {
-                    maybe_line = (uint8_t)(has_line_open && b == line_open0 &&
-                        (except_before_line == 0u || last != except_before_line));
-                    pending = (uint8_t)(maybe_line || (has_block_open && b == block_open0));
-                    if (fop.flags & RAGEL_SOP_QUOTE) {
-                        quote = b;
-                        infix = (uint8_t)(b == infix_char &&
-                            (fops[last].flags & RAGEL_SOP_ALPHA) != 0u &&
-                            ((fops[last].flags & RAGEL_SOP_PREFIX) == 0u ||
-                             (fops[prev].flags & RAGEL_SOP_ALPHA) != 0u));
-                    } else if (q > 0) {
-                        dirty_parens = 1;
-                        counts[q - 1]++;
-                        imbalance++;
-                    } else if (q < 0) {
-                        if (counts[-q - 1] > 0u) {
-                            counts[-q - 1]--;
-                            imbalance--;
-                        } else {
-                            imbalance++;
-                        }
-                    }
-                }
-            }
-        }
-        i++;
         last = b;
         n++;
+        i++;
     }
-
-finalize:
     if (n == 0) return 0;
 
     // Aggregate commutative histogram properties once at end of span.
-    uint64_t m[4] = { st->m0, st->m1, st->m2, st->m3 };
-    uint8_t last_b = src[n - 1];
-    uint8_t last_seen = (uint8_t)(((m[last_b >> 6] & (1ULL << (last_b & 63u))) != 0u) || hist[last_b] > 1u);
+    uint64_t m[4] = {st->m0, st->m1, st->m2, st->m3};
+    uint8_t last_seen = (uint8_t)(((m[last >> 6] & (1ULL << (last & 63u))) != 0u) || hist[last] > 1u);
 
     uint16_t sflags = st->surf_flags;
     uint32_t v_count = st->v_count;
     uint32_t v_distinct = st->v_distinct;
     uint32_t v_quotes = st->v_quotes;
-    uint32_t * restrict totals = st->totals;
-    intptr_t * restrict run_counts = rc ? rc->counts : NULL;
+    uint32_t *restrict totals = st->totals;
 
     for (int g = 0; g < 256; g += 4) {
         if ((hist[g] | hist[g + 1] | hist[g + 2] | hist[g + 3]) == 0u) continue;
@@ -441,39 +334,15 @@ finalize:
         }
     }
 
-    // Update trimmed / leading in O(leading + trailing) without per-byte branches.
-    uint32_t trimmed = st->v_trimmed;
-    uint32_t leading = st->st_leading;
-    if (trimmed == 0u) {
-        int j = 0;
-        while (j < n && (fops[src[j]].flags & RAGEL_SOP_TRIM)) j++;
-        leading += (uint32_t)j;
-        if (j < n) {
-            int e = n - 1;
-            while (e > j && (fops[src[e]].flags & RAGEL_SOP_TRIM)) e--;
-            trimmed = start_bytes + (uint32_t)e + 1u - leading;
-        }
-    } else {
-        int e = n - 1;
-        while (e >= 0 && (fops[src[e]].flags & RAGEL_SOP_TRIM)) e--;
-        if (e >= 0) {
-            trimmed = start_bytes + (uint32_t)e + 1u - leading;
-        }
-    }
-
     if (rc != NULL) {
-        uint8_t lb = src[n - 1];
-        int tr = 1;
-        while (tr < n && src[n - 1 - tr] == lb) tr++;
-        if (tr == n && rc->cur_run > 0u && rc->cur_last == lb) {
-            rc->cur_run += (uint32_t)n;
-        } else {
-            rc->cur_run = (uint32_t)tr;
-            rc->cur_last = lb;
-        }
+        rc->cur_run = run;
+        rc->cur_last = run_last;
     }
 
-    st->m0 = m[0]; st->m1 = m[1]; st->m2 = m[2]; st->m3 = m[3];
+    st->m0 = m[0];
+    st->m1 = m[1];
+    st->m2 = m[2];
+    st->m3 = m[3];
     st->win_prev = win_prev;
     st->win_cur = win_cur;
     st->win_best = win_best;
@@ -486,23 +355,10 @@ finalize:
     st->v_count = v_count;
     st->v_distinct = v_distinct;
     st->v_quotes = v_quotes;
-    st->v_depth = depth;
-    st->v_imbalance = imbalance;
     st->surf_flags = sflags;
     st->last_kind = last_kind;
     st->last = last;
     st->st_prev = st_prev;
-    st->utf8 = utf8;
-    st->quote = quote;
     st->seen = last_seen;
-    st->escape = escape;
-    st->line = line;
-    st->block = block;
-    st->pending = pending;
-    st->maybe_line = maybe_line;
-    st->tail = tail;
-    st->infix = infix;
-    st->prior_marker = prior_marker;
-    st->dirty_parens = dirty_parens;
     return n;
 }

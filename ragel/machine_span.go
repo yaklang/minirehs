@@ -724,23 +724,18 @@ func (s *GrammarStream) lexicalSpan(src []byte, row *machineRow, id, padID uint1
 // loop with bulk action/selection ingestion.
 func (s *GrammarStream) surfaceOnlySpan(row *machineRow, id uint16, src []byte, b byte, pos int) (int, byte) {
 	x := s.listeners
-	hasAct := false
-	hasEff := false
 	const (
 		actNone = iota
 		actPerByte
-		actFastDeferred
-		actPlainSelection
 		actSelectionOverflow
 	)
 	actMode := actNone
 	capN := len(src)
 	universal := row.universal && row.table[0] == id
+	hasEff := false
+	native := s.plan.surfaceNative != nil && s.field.Raw.Expr.State == Unsubscribed && s.escape.n != 2
 	if x != nil {
-		if x.grams.plan != nil || x.stride.p != nil {
-			return 0, b
-		}
-		if x.raw.word != nil || x.raw.forms != nil || x.raw.roll != nil || x.raw.exact != nil || x.raw.phrase != nil || x.raw.dist != nil {
+		if x.grams.plan != nil || x.stride.p != nil || x.raw.word != nil || x.raw.forms != nil || x.raw.roll != nil || x.raw.exact != nil || x.raw.phrase != nil || x.raw.dist != nil {
 			return 0, b
 		}
 		if x.effective != nil {
@@ -749,24 +744,22 @@ func (s *GrammarStream) surfaceOnlySpan(row *machineRow, id uint16, src []byte, 
 			}
 			hasEff = true
 		}
-		hasAct = x.actions.plan != nil
-		if hasAct {
-			if x.actions.deferred && !x.selActive && x.actions.status == 0 && x.actions.plan.selection != nil &&
-				s.plan.surfaceNative != nil && s.field.Raw.Expr.State == Unsubscribed && s.escape.n != 2 {
-				sel := x.actions.plan.selection
-				budget := x.actions.plan.max - len(x.actions.raw)
-				limit := sel.Minimum
-				if sel.sample != nil && sel.sample.limit < limit {
-					limit = sel.sample.limit
+		if a := &x.actions; a.plan != nil {
+			actMode = actPerByte
+			if a.status != 0 && (a.plan.selection == nil || x.selActive && x.selection.plan.source == nil) {
+				actMode = actSelectionOverflow
+			} else if native && a.status == 0 {
+				// A single reader owns the byte, including runs, action
+				// spelling and sampling. A structural transition or budget
+				// fence leaves the first uncommitted byte to the scalar lane.
+				budget := 0
+				if x.selActive && x.selection != nil {
+					budget = x.selection.plainSliceBudget(a, len(src))
+				} else if a.deferred && a.plan.selection == nil {
+					budget = min(a.plan.max-len(a.raw), len(src))
 				}
-				if rem := limit - 1 - len(x.actions.raw); rem < budget {
-					budget = rem
-				}
-				if budget > len(src) {
-					budget = len(src)
-				}
-				if budget >= 48 {
-					if n := s.runSurfaceOnlyNativeDeferred(row, id, universal, src[:budget], x); n > 0 {
+				if budget >= 24 {
+					if n := s.runSurfaceOnlyNativeActions(row, id, universal, src[:budget], x); n > 0 {
 						if n < len(src) {
 							b = src[n]
 						}
@@ -779,52 +772,8 @@ func (s *GrammarStream) surfaceOnlySpan(row *machineRow, id uint16, src []byte, 
 					}
 				}
 			}
-			if lim := x.fastActionPrefix(src, pos, true); lim > 0 {
-				actMode = actFastDeferred
-				capN = lim
-			} else if x.selActive && x.selection != nil {
-				if x.actions.status != 0 && x.selection.plan != nil && x.selection.plan.source == nil {
-					actMode = actSelectionOverflow
-				} else if s.plan.surfaceNative != nil && s.field.Raw.Expr.State == Unsubscribed && s.escape.n != 2 {
-					if budget := x.selection.plainSliceBudget(&x.actions, len(src)); budget >= 48 {
-						if n := s.runSurfaceOnlyNativeWithRun(row, id, universal, src[:budget], x.selection); n > 0 {
-							if n < len(src) {
-								b = src[n]
-							}
-							if hasEff {
-								x.effective.nextPhysical = pos + n
-							}
-							x.selection.sampler.putSlice(&x.actions, src[:n])
-							s.field.RawEnd = pos + n
-							s.stats.RawBytes += n
-							return n, b
-						}
-					}
-					if lim := x.selection.plainSliceLimit(&x.actions, src); lim > 0 {
-						actMode = actPlainSelection
-						capN = lim
-					} else {
-						actMode = actPerByte
-						if capN > 32 {
-							capN = 32
-						}
-					}
-				} else if lim := x.selection.plainSliceLimit(&x.actions, src); lim > 0 {
-					actMode = actPlainSelection
-					capN = lim
-				} else {
-					actMode = actPerByte
-					if capN > 32 {
-						capN = 32
-					}
-				}
-			} else if !x.selActive && x.actions.plan.selection != nil {
-				actMode = actPerByte
-				capN = 1
-			} else if x.actions.status != 0 {
-				actMode = actSelectionOverflow
-			} else {
-				actMode = actPerByte
+			if actMode == actPerByte && native && a.plan.selection != nil {
+				capN = min(capN, 32)
 			}
 		}
 	}
@@ -835,21 +784,13 @@ func (s *GrammarStream) surfaceOnlySpan(row *machineRow, id uint16, src []byte, 
 	st := &l.surfaceState
 	syntax := t.Syntax
 	n := 0
-	if actMode != actPerByte && capN >= 48 && v.Expr.State == Unsubscribed && s.escape.n != 2 && s.plan.surfaceNative != nil {
+	if actMode != actPerByte && capN >= 48 && native {
 		n = s.runSurfaceOnlyNative(row, id, universal, src[:capN])
 		if n > 0 {
 			if n < len(src) {
 				b = src[n]
 			}
-			switch actMode {
-			case actFastDeferred:
-				x.commitFastActionSlice(src[:n], pos, true)
-			case actPlainSelection:
-				if hasEff {
-					x.effective.nextPhysical = pos + n
-				}
-				x.selection.submitPlainSlice(x, src[:n])
-			case actSelectionOverflow:
+			if actMode == actSelectionOverflow {
 				if hasEff {
 					x.effective.nextPhysical = pos + n
 				}
@@ -1070,15 +1011,7 @@ func (s *GrammarStream) surfaceOnlySpan(row *machineRow, id uint16, src []byte, 
 		}
 	}
 	if n > 0 {
-		switch actMode {
-		case actFastDeferred:
-			x.commitFastActionSlice(src[:n], pos, true)
-		case actPlainSelection:
-			if hasEff {
-				x.effective.nextPhysical = pos + n
-			}
-			x.selection.submitPlainSlice(x, src[:n])
-		case actSelectionOverflow:
+		if actMode == actSelectionOverflow {
 			if hasEff {
 				x.effective.nextPhysical = pos + n
 			}
