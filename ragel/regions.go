@@ -787,6 +787,15 @@ func (s *RegionScanner) abort() {
 	}
 }
 
+// Cancel ends an unfinished message without delivering queued fields.
+// It retains the reusable lanes. Like Finish it must be called outside
+// the receiver, and has no effect after a successful Finish.
+func (s *RegionScanner) Cancel() {
+	if s != nil && s.active() {
+		s.abort()
+	}
+}
+
 // Finish flushes the tail and releases the visitor, retaining the lanes.
 func (s *RegionScanner) Finish() (RegionStats, error) {
 	if err := s.Flush(); err != nil {
