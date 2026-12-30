@@ -13,6 +13,7 @@ type ListComponents struct {
 // spans exclude the delimiters. With TrimTail, interior padding is
 // delivered only when a following byte proves it belongs to this item.
 type ListProjection struct {
+	terminal   *TerminalActions
 	padding    pendingPadding
 	stream     GrammarStream
 	parts      ListComponents
@@ -34,6 +35,7 @@ func (r *ListReader) Project(x ListComponents, origin int, dst *ListProjection, 
 	}
 	dst.stream.Reset(x.Key.Plan, observer)
 	dst.parts = x
+	dst.terminal = nil
 	dst.origin = origin
 	dst.key, dst.value = FieldFacts{}, FieldFacts{}
 	r.projection = dst
@@ -50,35 +52,47 @@ func (c *ListCursor) Project(x ListComponents, origin int, dst *ListProjection, 
 func (p *ListProjection) start(pos int) {
 	p.key, p.value = FieldFacts{}, FieldFacts{}
 	p.padding.n = 0
+	if t := p.terminal; t != nil {
+		t.begin(false, 0)
+	}
 	p.stream.plan = p.parts.Key.Plan
 	_ = p.stream.Begin(p.parts.Key.Role, p.origin+pos)
 }
 
 func (p *ListProjection) push(b byte, pos int, assign, trim bool) {
 	if trim {
-		p.padding.push(b, &p.stream, nil, false)
+		p.padding.pushTo(b, &p.stream, nil, false, p.terminal)
 		return
 	}
 	if p.padding.n != 0 {
-		p.padding.drain(&p.stream, nil, false)
+		p.padding.drainTo(&p.stream, nil, false, p.terminal)
 	}
 	if assign {
 		p.key, _ = p.stream.End()
 		p.stream.plan = p.parts.Value.Plan
 		_ = p.stream.Begin(p.parts.Value.Role, p.origin+pos+1)
+		if t := p.terminal; t != nil {
+			t.begin(true, p.origin+pos+1)
+		}
 	} else {
 		p.stream.acceptByte(b)
+		if t := p.terminal; t != nil {
+			t.step(b, p.stream.terminalActive)
+		}
 		p.stream.stats.RawBytes++
 	}
 }
 
 func (p *ListProjection) commit(hasValue bool) {
 	if !p.parts.TrimTail && p.padding.n > 0 {
-		p.padding.drain(&p.stream, nil, false)
+		p.padding.drainTo(&p.stream, nil, false, p.terminal)
 	}
 	p.padding.n = 0
 	if hasValue {
 		p.value, _ = p.stream.End()
+		if t := p.terminal; t != nil {
+			t.close(&p.value)
+		}
 	} else {
 		p.key, _ = p.stream.End()
 	}

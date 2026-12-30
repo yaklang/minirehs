@@ -80,7 +80,7 @@ func (r *FormReader) SubscribeOperand(p *FormOperandPlan, o *FormOperand, limit 
 	return r.components.subscribeOperand(p, o, limit)
 }
 func (c *formComponents) subscribeOperand(p *FormOperandPlan, o *FormOperand, limit int) error {
-	if p == nil || p.route.actions == nil || o == nil || c.operand != nil || limit <= 0 || c.stream.plan.surface == nil {
+	if p == nil || p.route.actions == nil || o == nil || c.operand != nil || c.terminal != nil || limit <= 0 || c.stream.plan.surface == nil {
 		return errGrammarLifecycle
 	}
 	o.plan, o.ordinal, o.limit, o.stats = p, 0, limit, FormOperandStats{}
