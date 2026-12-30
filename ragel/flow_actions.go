@@ -217,7 +217,7 @@ func (a *flowActionReader) start(plan *FlowActionPlan, ctx ContextFlag, parent *
 }
 
 func (a *flowActionReader) initEager(plan *FlowActionPlan, parent *flowActionReader, lo, hi int, closedLen int) {
-	if plan != nil && plan.intervals != nil {
+	if plan != nil && plan.intervals != nil && !a.boundEnvelope() {
 		if a.intervals == nil {
 			a.intervals = new(intervalReader)
 		}
@@ -372,6 +372,21 @@ func (a *flowActionReader) ensureLanguage(t TrackKind, view int) {
 	}
 }
 
+func (a *flowActionReader) boundEnvelope() bool {
+	return a.partsReady && a.parts.anchors != nil
+}
+
+func (a *flowActionReader) finishParts(surface SurfaceFacts) {
+	a.ensureParts()
+	if a.deferred && a.plan.intervals != nil && a.parts.at == 0 && !a.parts.plain(len(a.raw), surface) {
+		if a.intervals == nil {
+			a.intervals = new(intervalReader)
+		}
+		a.intervals.reset(a.plan.intervals)
+		a.parts.anchors = a.intervals
+	}
+	a.parts.finish(a.raw, surface)
+}
 func (a *flowActionReader) ensureParts() {
 	if a.plan == nil || a.plan.parts == nil || a.partsReady {
 		return
@@ -396,7 +411,7 @@ func (a *flowActionReader) materializePartitioned() {
 		a.directory.reset()
 		a.dirDeferred = true
 	}
-	if p.intervals != nil {
+	if p.intervals != nil && !a.boundEnvelope() {
 		if a.intervals == nil {
 			a.intervals = new(intervalReader)
 		}
@@ -436,7 +451,7 @@ func (a *flowActionReader) materializeMode(full bool, source *ViewFacts) {
 	if !full {
 		a.indexDeferred = p.window != nil
 		a.dirDeferred = p.window != nil || p.intervals != nil
-		a.intervalsDeferred = p.intervals != nil
+		a.intervalsDeferred = p.intervals != nil && !a.boundEnvelope()
 		if p.options.EnableInlineDecode {
 			a.closedDecisions(source, min(n, p.loop.decodeCap))
 		}

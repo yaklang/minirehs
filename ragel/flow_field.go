@@ -414,8 +414,7 @@ func (f *flowField) deliverWithSel(sink FlowSink, a *FlowStats, fold ActionFold,
 			}
 		}
 		if f.actions.plan.parts != nil && f.actions.status == 0 {
-			f.actions.ensureParts()
-			f.actions.parts.finish(f.actions.raw, surface)
+			f.actions.finishParts(surface)
 		}
 		// A column with multiple committed intervals has no implicit
 		// whole-field action consumer. Diagnostic subscriptions are explicit.

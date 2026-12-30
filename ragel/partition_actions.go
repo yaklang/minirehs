@@ -99,6 +99,20 @@ func (v *intervalReader) reset(p *partitionActionsPlan) {
 	}
 	*v = intervalReader{limits: p, segment: v.segment, short: v.short, long: v.long, tail: v.tail}
 }
+
+// Once both significant leading bytes and all anchored prefixes have
+// settled only the trailing boundary can change.
+func (v *intervalReader) capture(b byte, n int) {
+	if v.significant < 2 || v.pending != 0 {
+		v.put(b, n)
+		return
+	}
+	v.envelope.Width = n
+	if !v.limits.trim[b] {
+		v.envelope.Last = b
+		v.envelope.Trimmed = n - v.lead + 1
+	}
+}
 func (v *intervalReader) put(b byte, n int) {
 	p, e := v.limits, &v.envelope
 	e.Width = n

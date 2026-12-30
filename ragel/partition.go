@@ -134,6 +134,9 @@ type boundaryState struct {
 }
 
 type partitionCursor struct {
+	// One envelope belongs to the unbroken parent, shared by all cut
+	// policies. Neither skipped tokens nor the wide fork duplicate it.
+	anchors       *intervalReader
 	plan          *PartitionPlan
 	at            int
 	primary, wide boundaryState
@@ -154,7 +157,7 @@ func (c *partitionCursor) advance(src []byte, final bool) {
 	// Keep the common frontier through the exact width transition on
 	// wide inputs. A source subscriber may still need the primary lane.
 	if final && (end <= c.plan.WideAfter || c.plan.Target == c.plan.WideTarget) {
-		c.primary.advanceClosed(src, c.at)
+		c.primary.advanceClosed(src, c.at, c.anchors)
 		c.at = end
 		return
 	}
@@ -164,6 +167,9 @@ func (c *partitionCursor) advance(src []byte, final bool) {
 	for c.at < end {
 		i := c.at
 		c.at++
+		if c.anchors != nil {
+			c.anchors.capture(src[i], i+1)
+		}
 		// The prefix is common until a width-dependent transition is
 		// reachable. The second policy then needs only the boundary state.
 		if !c.forked && c.plan.Target != c.plan.WideTarget && i+1-c.primary.cuts.start >= c.plan.Target {
@@ -199,17 +205,21 @@ func (c *partitionCursor) advance(src []byte, final bool) {
 
 // advanceClosed fuses the plain self-loop with the last eligible
 // split position. The width boundary is tested before each transition.
-func (c *boundaryState) advanceClosed(src []byte, i int) {
+func (c *boundaryState) advanceClosed(src []byte, i int, anchors *intervalReader) {
 	p := c.plan
 	for i < len(src) {
 		if c.plain && !c.line && !c.block && !c.closing && c.quote == 0 && c.escapeCut == 0 && i >= c.skip && i >= c.cuts.start {
 			end := min(len(src), c.cuts.start+c.cuts.target)
 			for i < end {
-				flags := p.flags[src[i]]
+				b := src[i]
+				flags := p.flags[b]
 				if flags&partPlainStep == 0 {
 					break
 				}
 				i++
+				if anchors != nil {
+					anchors.capture(b, i)
+				}
 				if flags&partProtected == 0 {
 					c.safe = i
 				}
@@ -217,6 +227,9 @@ func (c *boundaryState) advanceClosed(src []byte, i int) {
 			if i == len(src) {
 				break
 			}
+		}
+		if anchors != nil {
+			anchors.capture(src[i], i+1)
 		}
 		if p.flags[src[i]]&partProtected == 0 {
 			c.safe = i + 1
@@ -228,9 +241,13 @@ func (c *boundaryState) advanceClosed(src []byte, i int) {
 	}
 }
 
+func (r *partitionCursor) plain(n int, short SurfaceFacts) bool {
+	return n <= r.plan.Short && short.Committed && !short.Marked
+}
+
 func (r *partitionCursor) finish(src []byte, short SurfaceFacts) {
 	p, n := r.plan, len(src)
-	if n <= p.Short && short.Committed && !short.Marked {
+	if r.plain(n, short) {
 		v := &r.primary.cuts
 		v.parts = v.parts[:0]
 		v.start = 0
