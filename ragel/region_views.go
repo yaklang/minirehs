@@ -634,49 +634,6 @@ type RecordSpanRule struct {
 	RejectMask      *LiteralMask
 }
 
-// EvalOn evaluates a compiled RecordPlan over the selected view (cold <1% gated evaluator).
-func (p *RecordPlan) EvalOn(o RegionOutput, v ViewSpec, spanRule *RecordSpanRule) (RecordViewFacts, bool) {
-	if p == nil {
-		return RecordViewFacts{}, false
-	}
-	data, _, _, _, ok := o.resolveView(v)
-	if !ok || len(data) < 2 {
-		return RecordViewFacts{}, false
-	}
-	if data[0] != '{' && data[0] != '[' {
-		return RecordViewFacts{}, true
-	}
-	r := p.Read(data)
-	var sv RecordString
-	out := RecordViewFacts{Checked: true}
-	// Span rules consume only the bounds and mask produced by Next.
-	// Do not drive optional per-string text reductions for this view.
-	for r.Next(&sv) {
-		out.SubspanCount++
-		if spanRule != nil {
-			if (sv.Mask[0]&spanRule.TriggerMask[0])|(sv.Mask[1]&spanRule.TriggerMask[1]) != 0 {
-				sub := data[sv.Start:sv.End]
-				if spanRule.RejectTerminals != nil && len(sub) >= 3 {
-					if lo, hi := spanRule.RejectTerminals.Terminal(sub[1:]); (lo | hi) != 0 {
-						out.SuspiciousSpan = true
-						return out, true
-					}
-				}
-				if spanRule.RejectMask != nil {
-					if lo, hi := spanRule.RejectMask.Matches(sub); (lo | hi) != 0 {
-						out.SuspiciousSpan = true
-						return out, true
-					}
-				}
-			}
-		}
-	}
-	out.AcceptedProfiles = r.AcceptedProfiles()
-	out.RootArray = r.RootArray()
-	out.HasRootScalar = r.HasRootScalar()
-	return out, true
-}
-
 // IPScope classifies a parsed IPv4/IPv6 authority address per RFC 1918/3927/4291/6598.
 type IPScope uint8
 

@@ -204,41 +204,24 @@ type recordFrame struct {
 // RecordReader advances strictly forward, with bounded stack space.
 // It borrows the input for one view. Do not share a reader across fields.
 type RecordReader struct {
-	live                 uint64
-	plan                 *RecordPlan
-	data                 []byte
-	pos, level           int
-	accepted, rootScalar bool
-	stack                [16]recordFrame
-	nkeys, total         uint8
-	// Packed key fingerprint, start and length. Collisions use exact
-	// folded comparison instead of discarding a distinct key.
-	keys [64]uint64
+	recordReducer
+	plan     *RecordPlan
+	data     []byte
+	pos      int
+	accepted bool
+	bank     [64 * 255]byte
 }
 
 func (p *RecordPlan) Read(data []byte) RecordReader {
-	r := RecordReader{plan: p, data: data, live: p.all}
+	var r RecordReader
 	n := len(data)
-	if n < 2 || n > p.maxBytes {
+	if n < 2 || n > p.maxBytes || data[0] == '[' && data[n-1] != ']' || data[0] == '{' && data[n-1] != '}' || !r.begin(p, data[0]) {
 		return r
 	}
-	first := data[0]
-	arr := first == '['
-	if arr {
-		if !p.rootArray || data[n-1] != ']' {
-			return r
-		}
-	} else if first != '{' || data[n-1] != '}' {
-		return r
-	}
-	r.stack[0].array = arr
+	r.data, r.plan, r.pos = data, p, 1
 	if n == 2 {
 		r.accepted = p.emptyRoot
-		return r
-	}
-	r.pos, r.level = 1, 1
-	if !arr {
-		r.stack[0].depth = 1
+		r.mode = recordOff
 	}
 	return r
 }
@@ -262,201 +245,6 @@ func (r *RecordReader) AcceptedProfiles() uint64 {
 	return r.live
 }
 
-func (r *RecordReader) spaces() {
-	if r.plan.spaces {
-		for r.pos < len(r.data) && r.data[r.pos] == ' ' {
-			r.pos++
-		}
-	}
-}
-
-func (r *RecordReader) key(first uint8) bool {
-	b, p := r.data, r.plan
-	start := r.pos + 1
-	if b[r.pos] != '"' || start >= len(b) || p.flags[b[start]]&recInitial == 0 ||
-		int(r.total) >= p.keysLim || int(r.nkeys) >= len(r.keys) {
-		return false
-	}
-	if p.choices != nil {
-		r.live &= p.choices.initial[b[start]]
-		if r.live == 0 {
-			return false
-		}
-	}
-	i := start
-	var state uint16
-	if p.keys != nil {
-		state, _, _ = p.keys.Step(0, 0)
-	}
-	hash := uint32(2166136261)
-	for i < len(b) && p.flags[b[i]]&recKey != 0 {
-		c := b[i]
-		if p.flags[c]&recDistinct != 0 {
-			r.live &= p.choices.key[c]
-			if r.live == 0 {
-				return false
-			}
-		}
-		if c >= 'A' && c <= 'Z' {
-			c |= 32
-		}
-		hash = (hash ^ uint32(c)) * 16777619
-		if p.keys != nil {
-			var matches uint64
-			state, matches, _ = p.keys.Step(state, c)
-			r.live &^= matches
-			if r.live == 0 {
-				return false
-			}
-		}
-		i++
-	}
-	if i == len(b) || b[i] != '"' || i-start > p.keyLimit {
-		return false
-	}
-	if p.keys != nil {
-		_, matches, _ := p.keys.Step(state, 0)
-		r.live &^= matches
-		if r.live == 0 {
-			return false
-		}
-	}
-	n := i - start
-	for j := first; j < r.nkeys; j++ {
-		k := r.keys[j]
-		if uint32(k) != hash || byte(k>>48) != byte(n) {
-			continue
-		}
-		at := int(uint16(k >> 32))
-		same := true
-		for x := 0; x < n; x++ {
-			u, v := b[at+x], b[start+x]
-			if u != v && !(u|32 == v|32 && u|32 >= 'a' && u|32 <= 'z') {
-				same = false
-				break
-			}
-		}
-		if same {
-			return false
-		}
-	}
-	r.keys[r.nkeys] = uint64(hash) | uint64(start)<<32 | uint64(n)<<48
-	r.nkeys++
-	r.total++
-	r.pos = i + 1
-	r.spaces()
-	if r.pos >= len(b) || b[r.pos] != ':' {
-		return false
-	}
-	r.pos++
-	r.spaces()
-	return r.pos < len(b)
-}
-
-func (r *RecordReader) scalar(array bool) bool {
-	b, p, i := r.data, r.plan, r.pos
-	switch b[i] {
-	case 't', 'n', 'f':
-		s := "true"
-		if b[i] == 'n' {
-			s = "null"
-		} else if b[i] == 'f' {
-			s = "false"
-		}
-		if len(b)-i < len(s) || string(b[i:i+len(s)]) != s {
-			return false
-		}
-		i += len(s)
-	default:
-		if b[i] == '-' && p.signed {
-			i++
-		}
-		start := i
-		for i < len(b) && b[i] >= '0' && b[i] <= '9' {
-			i++
-		}
-		if i == start || i-start > p.integer || i-start > 1 && b[start] == '0' && !(p.padded && array && r.level > 1) {
-			return false
-		}
-		if i < len(b) && b[i] == '.' {
-			limit := p.fraction
-			if array {
-				limit = p.elementFraction
-			}
-			i++
-			start = i
-			for i < len(b) && b[i] >= '0' && b[i] <= '9' {
-				i++
-			}
-			if start == i || i-start > limit {
-				return false
-			}
-		}
-	}
-	r.pos = i
-	return true
-}
-
-func (r *RecordReader) text(out *RecordString, array bool, x *recordTextState) bool {
-	b, p := r.data, r.plan
-	at := r.pos + 1
-	*out = RecordString{Start: at, Element: array}
-	allow := recMember
-	if array {
-		allow = recElement
-	}
-	var state uint16
-	if p.prefixes != nil {
-		state, _, _ = p.prefixes.Step(0, 0)
-	}
-	var active uint16
-	if x != nil {
-		x.begin(p.textPlan, array, len(b)-at-1)
-		active = recProject // first byte supplies the initial tags
-	}
-	var prev byte
-	for i := at; i < len(b); i++ {
-		c := b[i]
-		if c == '"' {
-			out.End = i
-			if x != nil && i != at {
-				x.finish(i-at, byte(p.flags[prev]>>8))
-			}
-			r.pos = i + 1
-			return true
-		}
-		f := p.flags[c]
-		if f&allow == 0 {
-			if !array || r.level != 1 || f&recInfix == 0 || p.flags[prev]&recAlnum == 0 || i+1 == len(b) || p.flags[b[i+1]]&recAlnum == 0 {
-				return false
-			}
-			if p.choices != nil {
-				r.live &= p.choices.infix[c]
-				if r.live == 0 {
-					return false
-				}
-			}
-		}
-		out.Mask[c>>6] |= 1 << (c & 63)
-		tag := byte(f >> 8)
-		out.Tags |= tag
-		if c == prev {
-			out.RepeatedAgain |= out.Repeated & tag
-			out.Repeated |= tag
-		}
-		if i-at < p.prefixLen {
-			var bits uint64
-			state, bits, _ = p.prefixes.Step(state, c)
-			out.Prefixes |= bits
-		}
-		if (f|active)&recProject != 0 && x != nil {
-			active = x.step(c, tag, i-at)
-		}
-		prev = c
-	}
-	return false
-}
-
 // Next returns each string value once. A false result is terminal.
 // Accepted distinguishes a complete match from an unsupported record.
 func (r *RecordReader) Next(out *RecordString) bool {
@@ -464,110 +252,20 @@ func (r *RecordReader) Next(out *RecordString) bool {
 }
 
 func (r *RecordReader) next(out *RecordString, x *recordTextState) bool {
-	if r.level == 0 {
-		return false
-	}
-	if r.advance(out, x) {
-		return true
-	}
-	r.level = 0
-	return false
-}
-
-func (r *RecordReader) advance(out *RecordString, x *recordTextState) bool {
-	b, p := r.data, r.plan
-	for r.pos < len(b) && r.level > 0 {
-		f := &r.stack[r.level-1]
-		r.spaces()
-		if r.pos >= len(b) {
-			return false
+	for r.mode != recordOff && r.pos < len(r.data) {
+		i := r.pos
+		c := r.data[i]
+		r.pos++
+		was := r.mode
+		if !r.step(r.plan, r.bank[:], c, i, len(r.data), x) {
+			r.mode = recordOff
+			break
 		}
-		closeByte := byte('}')
-		if f.array {
-			closeByte = ']'
-		}
-		c := b[r.pos]
-		if c == closeByte {
-			if f.used == 0 && (r.level == 1 || !f.array) {
-				return false
-			}
-			r.pos++
-			r.level--
-			if r.level == 0 {
-				r.accepted = r.pos == len(b)
-				return false
-			}
-			r.nkeys = f.first
-			if !f.array && r.stack[r.level-1].array {
-				r.total = f.saved
-			}
-			continue
-		}
-		if f.used > 0 {
-			if c != ',' {
-				return false
-			}
-			r.pos++
-			r.spaces()
-			if r.pos >= len(b) {
-				return false
-			}
-			if f.array && p.trailing && b[r.pos] == ']' {
-				continue
-			}
-		}
-		if !f.array {
-			if !r.key(f.first) {
-				return false
-			}
-		} else if int(f.used) >= p.elements || r.level == 1 && !p.rootScalars && b[r.pos] != '{' {
-			return false
-		}
-		if f.array && r.level == 1 && b[r.pos] != '{' {
-			r.rootScalar = true
-		}
-		f.used++
-		switch b[r.pos] {
-		case '"':
-			return r.text(out, f.array, x)
-		case '{':
-			if !f.array && r.pos+1 < len(b) && b[r.pos+1] == '}' {
-				r.pos += 2
-				continue
-			}
-			next := recordFrame{first: r.nkeys, depth: f.depth + 1, saved: r.total}
-			if f.array {
-				if r.level == 1 && int(f.used) > p.objectIndex || r.level > 1 && int(f.depth) > p.arrayDepth {
-					return false
-				}
-				next.depth = 1
-				r.total = 0
-			}
-			if int(next.depth) > p.depth || r.level >= len(r.stack) {
-				return false
-			}
-			r.stack[r.level] = next
-			r.level++
-			r.pos++
-		case '[':
-			if f.array {
-				return false
-			}
-			if r.pos+1 < len(b) && b[r.pos+1] == ']' {
-				r.pos += 2
-				continue
-			}
-			if !p.nested || r.level >= len(r.stack) {
-				return false
-			}
-			r.stack[r.level] = recordFrame{array: true, first: r.nkeys, depth: f.depth}
-			r.level++
-			r.pos++
-		default:
-			if !r.scalar(f.array) {
-				return false
-			}
+		if was == recordQuoted && c == '"' {
+			*out = r.field
+			return true
 		}
 	}
+	r.accepted = r.accepted || r.closed != 0 && r.closed == len(r.data)
 	return false
 }
