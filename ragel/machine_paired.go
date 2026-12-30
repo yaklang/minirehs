@@ -1109,6 +1109,11 @@ func (s *GrammarStream) postForkSpan(a *spanProgram, row *machineRow, id uint16,
 				stepPostForkFlow1(f, b, p0, gap)
 			}
 			s.field.RawEnd = p0 + 1
+			// Commit the effective symbol before its histogram step, as
+			// on split escapes and the scalar path.
+			if hasEff {
+				s.listeners.effective.submit(b, p0, p0+1)
+			}
 			if hasListeners {
 				stepPostForkFoldPairRoll(tr, td, tr.roll, td.roll, b)
 			} else if termAgg {
@@ -1121,9 +1126,6 @@ func (s *GrammarStream) postForkSpan(a *spanProgram, row *machineRow, id uint16,
 			}
 			s.raw.stepPostForkLane(s, &s.field.Raw, b, p0, p0+1, has1, b1, pfEscNone)
 			s.stats.DerivedBytes++
-			if hasEff {
-				s.listeners.effective.submit(b, p0, p0+1)
-			}
 			has1Der := has1 && isPlainPostForkByte(view, b1) && s.stats.DerivedBytes < limit
 			s.derived.stepPostForkLane(s, &s.field.Derived, b, p0, p0+1, has1Der, b1, pfEscNone)
 			s.stats.RawBytes++
@@ -1278,7 +1280,7 @@ func (s *GrammarStream) pairedRun(a *spanProgram, pair *pairedFolds, src []byte,
 	rawAct := pair.act
 	if rawAct != nil {
 		x := rawAct
-		if x.selActive || !x.actions.deferred || x.actions.status != 0 || x.effective.nextPhysical != pos {
+		if x.selActive || !x.actions.deferred || x.actions.status != 0 || x.effective.nextPhysical != pos || x.selCount || (x.selThreshold != 0 && a.sym[x.selToggle] != 0) {
 			return 0, b
 		}
 		used := len(x.actions.raw)

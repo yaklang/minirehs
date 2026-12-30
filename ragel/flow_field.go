@@ -22,7 +22,10 @@ type flowField struct {
 	selActive        bool
 	selLast          byte
 	selRun           int
-	selBuf           []byte
+	selCount         bool
+	selToggle        byte
+	selThreshold     int
+	selMarks         []int
 }
 
 func (f *flowField) activateSelection() {
@@ -38,17 +41,10 @@ func (f *flowField) activateSelection() {
 	if n == 0 {
 		return
 	}
-	if f.selection.adoptPrefix(f, n) {
-		return
-	}
-	if cap(f.selBuf) < n {
-		f.selBuf = make([]byte, n)
-	}
-	prev := f.selBuf[:n]
-	copy(prev, f.actions.raw[:n])
-	f.actions.raw = f.actions.raw[:0]
-	for _, b := range prev {
-		f.selection.put(f, b)
+	// Only complete wide distributions may defer. An incompatible
+	// handoff cannot be repaired by replaying the action spelling.
+	if !f.selection.adoptPrefix(f, n) {
+		f.actions.status |= Invalid
 	}
 }
 
@@ -66,7 +62,13 @@ func (f *flowField) putActionByte(b byte) {
 					run = f.selRun + 1
 				}
 				if n+1 < limit && (run <= sel.Runs.keep || sel.Runs.skip[b]) {
+					if f.selCount {
+						f.rolls[0].wide[b]++
+					}
 					f.selLast, f.selRun = b, run
+					if run == f.selThreshold && b == f.selToggle {
+						f.selMarks = append(f.selMarks, n+1-run)
+					}
 					f.actions.put(b)
 					return
 				}
@@ -180,6 +182,20 @@ func (f *flowField) commitFastActionSlice(chunk []byte, pos int, rawAllowed bool
 	}
 	a := &f.actions
 	if a.plan.selection != nil {
+		// In the uncommon case of a sampler switch, commit the marker
+		// and its spelling together. The source mask is already final
+		// for this span. No marker lives solely in the action buffer.
+		if f.selCount {
+			f.commitTracked(chunk)
+			return
+		}
+		if f.selThreshold > 0 {
+			v := f.actionSource()
+			if v.Bytes != len(a.raw)+len(chunk) || v.containsByte(f.selToggle) {
+				f.commitTracked(chunk)
+				return
+			}
+		}
 		// Reconstruct tail run length (bounded by Runs.keep).
 		n := len(chunk)
 		last := chunk[n-1]
@@ -196,6 +212,33 @@ func (f *flowField) commitFastActionSlice(chunk []byte, pos int, rawAllowed bool
 	a.raw = append(a.raw, chunk...)
 }
 
+// commitTracked records the unfinished run and sampling markers at the
+// same time as copying the spelling. With no terminal distribution it
+// also supplies the histogram required by a later selection.
+func (f *flowField) commitTracked(chunk []byte) {
+	a := &f.actions
+	last, run := f.selLast, f.selRun
+	off := len(a.raw)
+	a.raw = a.raw[:off+len(chunk)]
+	dst := a.raw[off:]
+	count, hist := f.selCount, &f.rolls[0].wide
+	for j, b := range chunk {
+		dst[j] = b
+		if count {
+			hist[b]++
+		}
+		if b == last {
+			run++
+		} else {
+			last, run = b, 1
+		}
+		if b == f.selToggle && run == f.selThreshold {
+			f.selMarks = append(f.selMarks, off+j+1-run)
+		}
+	}
+	f.selLast, f.selRun = last, run
+}
+
 func (f *flowField) commitFastActionByte(b byte, pos int, rawAllowed bool) {
 	if f.actions.plan == nil || !rawAllowed {
 		return
@@ -210,6 +253,12 @@ func (f *flowField) commitFastActionByte(b byte, pos int, rawAllowed bool) {
 			f.selRun = 1
 		} else {
 			f.selRun++
+		}
+		if f.selCount {
+			f.rolls[0].wide[b]++
+		}
+		if f.selRun == f.selThreshold && b == f.selToggle {
+			f.selMarks = append(f.selMarks, len(a.raw)+1-f.selRun)
 		}
 	}
 	a.raw = append(a.raw, b)
@@ -230,16 +279,28 @@ func (f *flowField) open(s *GrammarStream, rec *flowRoute, id FlowIdentity) {
 	f.selActive = false
 	f.selRun = 0
 	if rec.actions != nil && rec.actions.selection != nil {
-		// Surface-only spans share the source histogram and the open run
-		// from the first symbol. Waiting for Minimum would replay the
-		// deferred prefix, and would depend on how the chunk was split.
+		// The shortest possible handoff must have a complete histogram.
+		// Other bindings subscribe from the first symbol, including bindings
+		// with no terminal fold. There is no deferred source spelling replay.
+		f.selThreshold = 0
+		f.selMarks = f.selMarks[:0]
+		sel := rec.actions.selection
+		// A binding without a distribution can use its inactive roll slot.
+		// Bindings with a smaller sampled window must start online.
 		surfaceOnly := rec.emptyFold && rec.grams == nil && rec.stride == nil && s.plan != nil && s.plan.surface != nil && s.plan.lex.ids == 0
-		if surfaceOnly || !f.actions.deferred || rec.actions.selection.Minimum <= 1 || rec.actions.selection.Runs.keep <= 1 {
+		ready := !surfaceOnly && f.actions.deferred && sel.Minimum > 1 && sel.Runs.keep > 1 && (sel.sample == nil || (sel.Minimum-1 <= sel.sample.first && sel.Minimum-1 <= sel.sample.MaxSource))
+		f.selCount = ready && rec.rollup == nil
+		if f.selCount {
+			clear(f.rolls[0].wide[:])
+		}
+		if !ready || rec.rollup != nil && (!rec.rollup.wideEntropy || sel.Minimum-1 <= rec.rollup.limit || sel.Runs.keep <= rec.rollup.limit) {
 			f.selActive = true
 			if f.selection == nil {
 				f.selection = new(actionSelection)
 			}
 			f.selection.reset(rec.actions.selection)
+		} else if z := sel.sample; z != nil && z.Run > 0 {
+			f.selToggle, f.selThreshold = z.Toggle, z.Run
 		}
 	} else if f.selection != nil && f.selection.plan != nil {
 		f.selection.reset(nil)

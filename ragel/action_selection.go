@@ -137,14 +137,25 @@ func (v *actionSelection) adoptPrefix(f *flowField, n int) bool {
 	if src == &f.stream.field.Derived {
 		roll = f.decoded.roll
 	}
-	if roll == nil || !roll.histogram || roll.out.Width != n || src.Bytes != n || src.Status != 0 || src.Transform != 0 || roll.wide[f.selLast] < f.selRun {
+	if f.selCount {
+		roll = &f.rolls[0]
+	} else if roll == nil || !roll.histogram || roll.out.Width != n {
+		return false
+	}
+	if src.Bytes != n || roll.wide[f.selLast] < f.selRun {
 		return false
 	}
 	if p := v.sampler.plan; p != nil {
-		if n > p.first || n > p.MaxSource || (p.Run != 0 && src.containsByte(p.Toggle)) {
+		if n > p.first || n > p.MaxSource || (p.Run != 0 && src.containsByte(p.Toggle) && (f.selThreshold != p.Run || f.selToggle != p.Toggle)) {
 			return false
 		}
 		v.sampler.n = n
+		if p.Run != 0 && f.selThreshold == p.Run && f.selToggle == p.Toggle {
+			v.sampler.markers, f.selMarks = f.selMarks, v.sampler.markers[:0]
+			if f.selLast == p.Toggle {
+				v.sampler.run = f.selRun
+			}
+		}
 	}
 	c := &v.runs
 	c.at, c.start, c.last = n, n-f.selRun, f.selLast
