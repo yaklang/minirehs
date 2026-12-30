@@ -225,8 +225,9 @@ func (e *machineEdge) compileFast() {
 }
 
 type machineRow struct {
-	table [256]uint16
-	eof   uint16
+	table     [256]uint16
+	eof       uint16
+	universal bool
 }
 
 // MachinePlan contains no input, user callbacks or mutable cursor state.
@@ -363,6 +364,15 @@ func CompileMachine(spec MachineSpec) (*MachinePlan, error) {
 			}
 			row.table[b] = fallback
 		}
+		univ := true
+		id0 := row.table[0]
+		for b := 1; b < 256; b++ {
+			if row.table[b] != id0 {
+				univ = false
+				break
+			}
+		}
+		row.universal = univ
 	}
 	p.compileSpans()
 	return p, nil

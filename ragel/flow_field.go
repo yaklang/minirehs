@@ -141,6 +141,12 @@ func (f *flowField) fastActionPrefix(chunk []byte, pos int, rawAllowed bool) int
 	t := keep + 1
 	for p := lead + t - 1; p < capN; {
 		b := chunk[p]
+		if b != chunk[p-1] {
+			if p+1 >= capN || chunk[p+1] != b {
+				p += t
+				continue
+			}
+		}
 		r := p + 1
 		for r < capN && chunk[r] == b {
 			r++

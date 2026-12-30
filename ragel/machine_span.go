@@ -195,7 +195,11 @@ func (s *GrammarStream) runSymbols(a *spanProgram, src []byte, b byte, pos int, 
 			return 0, b
 		}
 		if x.actions.plan != nil && (x.effective == nil || s.field.Derived.View == RawView || s.joined) {
-			lim := x.fastActionPrefix(src[:capBytes], pos, true)
+			probeCap := capBytes
+			if probeCap > 64 {
+				probeCap = 64
+			}
+			lim := x.fastActionPrefix(src[:probeCap], pos, true)
 			if lim == 0 {
 				return 0, b
 			}
@@ -442,6 +446,9 @@ func (s *GrammarStream) runSymbols(a *spanProgram, src []byte, b byte, pos int, 
 		s.stats.JoinedBytes += n
 		s.stats.DerivedBytes += n
 	}
+	if n < len(src) {
+		b = src[n]
+	}
 	return n, b
 }
 
@@ -459,7 +466,11 @@ func (s *GrammarStream) lexicalSpan(src []byte, row *machineRow, id, padID uint1
 			return 0, b
 		}
 		if x.actions.plan != nil && (x.effective == nil || s.field.Derived.View == RawView || s.joined) {
-			lim := x.fastActionPrefix(src, pos, true)
+			probeCap := len(src)
+			if probeCap > 64 {
+				probeCap = 64
+			}
+			lim := x.fastActionPrefix(src[:probeCap], pos, true)
 			if lim == 0 {
 				return 0, b
 			}
@@ -471,6 +482,7 @@ func (s *GrammarStream) lexicalSpan(src []byte, row *machineRow, id, padID uint1
 			listener = r
 		}
 	}
+	origSrc := src
 	src = src[:capBytes]
 	var propPlan *PropertyPlan
 	var kOff, kNode, lastStopNode uint16
@@ -701,6 +713,9 @@ func (s *GrammarStream) lexicalSpan(src []byte, row *machineRow, id, padID uint1
 	s.stats.FramingSteps += n
 	s.stats.RawBytes += n
 	s.field.RawEnd += n
+	if n < len(origSrc) {
+		b = origSrc[n]
+	}
 	return n, b
 }
 
@@ -716,9 +731,11 @@ func (s *GrammarStream) surfaceOnlySpan(row *machineRow, id uint16, src []byte, 
 		actPerByte
 		actFastDeferred
 		actPlainSelection
+		actSelectionOverflow
 	)
 	actMode := actNone
 	capN := len(src)
+	universal := row.universal && row.table[0] == id
 	if x != nil {
 		if x.grams.plan != nil || x.stride.p != nil {
 			return 0, b
@@ -734,26 +751,81 @@ func (s *GrammarStream) surfaceOnlySpan(row *machineRow, id uint16, src []byte, 
 		}
 		hasAct = x.actions.plan != nil
 		if hasAct {
+			if x.actions.deferred && !x.selActive && x.actions.status == 0 && x.actions.plan.selection != nil &&
+				s.plan.surfaceNative != nil && s.field.Raw.Expr.State == Unsubscribed && s.escape.n != 2 {
+				sel := x.actions.plan.selection
+				budget := x.actions.plan.max - len(x.actions.raw)
+				limit := sel.Minimum
+				if sel.sample != nil && sel.sample.limit < limit {
+					limit = sel.sample.limit
+				}
+				if rem := limit - 1 - len(x.actions.raw); rem < budget {
+					budget = rem
+				}
+				if budget > len(src) {
+					budget = len(src)
+				}
+				if budget >= 48 {
+					if n := s.runSurfaceOnlyNativeDeferred(row, id, universal, src[:budget], x); n > 0 {
+						if n < len(src) {
+							b = src[n]
+						}
+						if hasEff {
+							x.effective.nextPhysical = pos + n
+						}
+						s.field.RawEnd = pos + n
+						s.stats.RawBytes += n
+						return n, b
+					}
+				}
+			}
 			if lim := x.fastActionPrefix(src, pos, true); lim > 0 {
 				actMode = actFastDeferred
 				capN = lim
 			} else if x.selActive && x.selection != nil {
-				if lim := x.selection.plainSliceLimit(&x.actions, src); lim > 0 {
+				if x.actions.status != 0 && x.selection.plan != nil && x.selection.plan.source == nil {
+					actMode = actSelectionOverflow
+				} else if s.plan.surfaceNative != nil && s.field.Raw.Expr.State == Unsubscribed && s.escape.n != 2 {
+					if budget := x.selection.plainSliceBudget(&x.actions, len(src)); budget >= 48 {
+						if n := s.runSurfaceOnlyNativeWithRun(row, id, universal, src[:budget], x.selection); n > 0 {
+							if n < len(src) {
+								b = src[n]
+							}
+							if hasEff {
+								x.effective.nextPhysical = pos + n
+							}
+							x.selection.sampler.putSlice(&x.actions, src[:n])
+							s.field.RawEnd = pos + n
+							s.stats.RawBytes += n
+							return n, b
+						}
+					}
+					if lim := x.selection.plainSliceLimit(&x.actions, src); lim > 0 {
+						actMode = actPlainSelection
+						capN = lim
+					} else {
+						actMode = actPerByte
+						if capN > 32 {
+							capN = 32
+						}
+					}
+				} else if lim := x.selection.plainSliceLimit(&x.actions, src); lim > 0 {
 					actMode = actPlainSelection
 					capN = lim
 				} else {
 					actMode = actPerByte
+					if capN > 32 {
+						capN = 32
+					}
 				}
+			} else if !x.selActive && x.actions.plan.selection != nil {
+				actMode = actPerByte
+				capN = 1
+			} else if x.actions.status != 0 {
+				actMode = actSelectionOverflow
 			} else {
 				actMode = actPerByte
 			}
-		}
-	}
-	universal := true
-	for i := 0; i < 256; i++ {
-		if row.table[i] != id {
-			universal = false
-			break
 		}
 	}
 	t := s.plan.surface
@@ -763,6 +835,34 @@ func (s *GrammarStream) surfaceOnlySpan(row *machineRow, id uint16, src []byte, 
 	st := &l.surfaceState
 	syntax := t.Syntax
 	n := 0
+	if actMode != actPerByte && capN >= 48 && v.Expr.State == Unsubscribed && s.escape.n != 2 && s.plan.surfaceNative != nil {
+		n = s.runSurfaceOnlyNative(row, id, universal, src[:capN])
+		if n > 0 {
+			if n < len(src) {
+				b = src[n]
+			}
+			switch actMode {
+			case actFastDeferred:
+				x.commitFastActionSlice(src[:n], pos, true)
+			case actPlainSelection:
+				if hasEff {
+					x.effective.nextPhysical = pos + n
+				}
+				x.selection.submitPlainSlice(x, src[:n])
+			case actSelectionOverflow:
+				if hasEff {
+					x.effective.nextPhysical = pos + n
+				}
+				if x.selActive && x.selection != nil {
+					x.selection.runs.at += n
+				}
+				x.actions.dropped += n
+			}
+			s.field.RawEnd = pos + n
+			s.stats.RawBytes += n
+			return n, b
+		}
+	}
 	if universal && actMode != actPerByte {
 		m0, m1, m2, m3 := v.Mask[0], v.Mask[1], v.Mask[2], v.Mask[3]
 		atoms := v.Atoms
@@ -978,9 +1078,20 @@ func (s *GrammarStream) surfaceOnlySpan(row *machineRow, id uint16, src []byte, 
 				x.effective.nextPhysical = pos + n
 			}
 			x.selection.submitPlainSlice(x, src[:n])
+		case actSelectionOverflow:
+			if hasEff {
+				x.effective.nextPhysical = pos + n
+			}
+			if x.selActive && x.selection != nil {
+				x.selection.runs.at += n
+			}
+			x.actions.dropped += n
 		}
 		s.field.RawEnd = pos + n
 		s.stats.RawBytes += n
+	}
+	if n < len(src) {
+		b = src[n]
 	}
 	return n, b
 }
@@ -1008,7 +1119,21 @@ func (s *GrammarStream) surfaceWordsSpan(row *machineRow, id uint16, src []byte,
 		}
 		hasAct = x.actions.plan != nil
 		if hasAct {
-			if lim := x.fastActionPrefix(src, pos, true); lim > 0 {
+			probeCap := len(src)
+			if !row.universal {
+				if sel := x.actions.plan.selection; sel != nil {
+					if rem := sel.Runs.keep - x.selRun; rem > 0 {
+						if probeCap > rem {
+							probeCap = rem
+						}
+					} else if probeCap > 64 {
+						probeCap = 64
+					}
+				} else if probeCap > 120 {
+					probeCap = 120
+				}
+			}
+			if lim := x.fastActionPrefix(src[:probeCap], pos, true); lim > 0 {
 				fastAct = true
 				capN = lim
 			}
@@ -1125,6 +1250,9 @@ func (s *GrammarStream) surfaceWordsSpan(row *machineRow, id uint16, src []byte,
 		} else {
 			s.stats.MatcherSteps += n
 		}
+	}
+	if n < len(src) {
+		b = src[n]
 	}
 	return n, b
 }

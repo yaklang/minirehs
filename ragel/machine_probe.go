@@ -353,14 +353,33 @@ func (c *MachineCursor) tryOneShotPlainIdent(edge, exitEdge *machineEdge, pr *ed
 	var roll *rollupState
 	role := edge.take
 	link := exitEdge.fastLink
+	var actPlan *FlowActionPlan
 	if f != nil {
 		port = f.source.ports[role]
 		route = &f.plan.fields[port.Part]
-		if route.actions != nil || route.grams != nil || route.stride != nil || route.effective ||
-			f.field.subDirty || f.expectedWidth != 0 ||
+		if route.grams != nil || route.stride != nil ||
+			f.expectedWidth != 0 ||
 			(route.rollup != nil && k > route.rollup.limit) ||
 			f.stats.Fields >= min(f.plan.maxFields, f.source.plan.limit) {
 			return 0
+		}
+		if ap := route.actions; ap != nil {
+			if ap.intervals == nil || k > ap.max {
+				return 0
+			}
+			if sel := ap.selection; sel != nil {
+				if sel.Minimum <= 1 || sel.Runs.keep <= 1 || k > sel.Runs.keep {
+					return 0
+				}
+				limit := sel.Minimum
+				if sel.sample != nil && sel.sample.limit < limit {
+					limit = sel.sample.limit
+				}
+				if k >= limit {
+					return 0
+				}
+			}
+			actPlan = ap
 		}
 	} else {
 		if prog.selection != nil || (prog.terminal != nil && prog.terminal.rollup != nil && k > prog.terminal.rollup.limit) {
@@ -411,7 +430,32 @@ func (c *MachineCursor) tryOneShotPlainIdent(edge, exitEdge *machineEdge, pr *ed
 		x.stream = s
 		x.role = route.role
 		x.item = nil
-		x.effective = nil
+		if actPlan != nil || x.subDirty {
+			if actPlan != nil || x.actions.plan != nil || x.actions.borrowed || x.actions.status != 0 {
+				x.actions.reset(actPlan)
+			} else if len(x.actions.raw) != 0 {
+				x.actions.raw = x.actions.raw[:0]
+			}
+			x.selActive = false
+			x.selRun = 0
+			if (actPlan == nil || actPlan.selection == nil) && x.selection != nil && x.selection.plan != nil {
+				x.selection.reset(nil)
+			}
+			if x.grams.plan != nil || x.grams.status != 0 || x.grams.indexStatus != 0 || len(x.grams.units) != 0 {
+				x.grams.reset(nil)
+			}
+			if actPlan != nil {
+				x.actions.raw = append(x.actions.raw[:0], chunk...)
+			}
+			x.subDirty = actPlan != nil || route.effective
+		}
+		if route.effective {
+			f.column.open(x, pos)
+			f.column.nextPhysical = pos + k
+			x.effective = &f.column
+		} else {
+			x.effective = nil
+		}
 		x.forkAt = -1
 		x.alias = pr.derivedView
 		x.id = FlowIdentity{
@@ -968,16 +1012,21 @@ func (c *MachineCursor) tryOneShotPlainIdent(edge, exitEdge *machineEdge, pr *ed
 		if x.item != nil {
 			c.status |= x.item.Status
 		}
-		f.stats.Fields++
-		f.stats.FieldBytes += k
-		if x.raw.phrase != nil {
-			x.accountPhrases(&f.stats)
-		}
-		if x.alias != RawView {
-			f.stats.SharedBytes += k
-		}
-		if f.sink != nil {
-			f.sink.CommitField(FlowOutput{field: x})
+		if actPlan != nil {
+			x.close(f.sink, &f.stats)
+			c.status |= x.actions.status
+		} else {
+			f.stats.Fields++
+			f.stats.FieldBytes += k
+			if x.raw.phrase != nil {
+				x.accountPhrases(&f.stats)
+			}
+			if x.alias != RawView {
+				f.stats.SharedBytes += k
+			}
+			if f.sink != nil {
+				f.sink.CommitField(FlowOutput{field: x})
+			}
 		}
 		if !link && f.group.Next != 0 {
 			s.prior, s.uncertain = 0, 0

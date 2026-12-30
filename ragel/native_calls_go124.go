@@ -34,5 +34,7 @@ package ragel
 #cgo nocallback ragel_wide_delayed_run
 #cgo noescape ragel_lang_view_run
 #cgo nocallback ragel_lang_view_run
+#cgo noescape ragel_surface_only_run
+#cgo nocallback ragel_surface_only_run
 */
 import "C"

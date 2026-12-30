@@ -1099,6 +1099,9 @@ func (p *GrammarPlan) compileLaneOps() {
 		}
 		p.laneOps[i] = op
 	}
+	if p.surface != nil && p.lex.ids == 0 {
+		p.surfaceNative = buildSurfacePlanNative(p.surface, &p.laneOps)
+	}
 }
 
 func (l *grammarLane) consume(s *GrammarStream, v *ViewFacts, b byte, start, end int) {

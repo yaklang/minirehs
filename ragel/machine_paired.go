@@ -124,6 +124,10 @@ func stepPostForkFold(r *flowFold, b byte) {
 }
 
 func stepPostForkFoldPair(tr, td *flowFold, b byte) {
+	stepPostForkFoldPairRoll(tr, td, tr.roll, td.roll, b)
+}
+
+func stepPostForkFoldPairRoll(tr, td *flowFold, hr, hd *rollupState, b byte) {
 	if (tr.phrase != nil && !tr.phrase.stopped) || (tr.exact != nil && tr.node != 0) || tr.dist != nil ||
 		(td.phrase != nil && !td.phrase.stopped) || (td.exact != nil && td.node != 0) || td.dist != nil ||
 		tr.word != td.word || tr.forms != td.forms {
@@ -131,7 +135,7 @@ func stepPostForkFoldPair(tr, td *flowFold, b byte) {
 		stepPostForkFold(td, b)
 		return
 	}
-	if hr := tr.roll; hr != nil {
+	if hr != nil {
 		if hr.histogram {
 			hr.wide[b]++
 			hr.out.Width++
@@ -139,7 +143,7 @@ func stepPostForkFoldPair(tr, td *flowFold, b byte) {
 			hr.put(b)
 		}
 	}
-	if hd := td.roll; hd != nil {
+	if hd != nil {
 		if hd.histogram {
 			hd.wide[b]++
 			hd.out.Width++
@@ -207,13 +211,17 @@ func stepPostForkFoldPair(tr, td *flowFold, b byte) {
 }
 
 func stepPostForkFoldPct(r *flowFold, b1, b2 byte) {
+	stepPostForkFoldPctRoll(r, r.roll, b1, b2)
+}
+
+func stepPostForkFoldPctRoll(r *flowFold, roll *rollupState, b1, b2 byte) {
 	if (r.phrase != nil && !r.phrase.stopped) || (r.exact != nil && r.node != 0) || r.dist != nil {
 		r.put('%')
 		r.put(b1)
 		r.put(b2)
 		return
 	}
-	if roll := r.roll; roll != nil {
+	if roll != nil {
 		if roll.histogram {
 			roll.wide['%']++
 			roll.wide[b1]++
@@ -953,9 +961,64 @@ func (s *GrammarStream) postForkSpan(a *spanProgram, row *machineRow, id uint16,
 						if f.linkedTail != nil && f.source.plainTail && !gap {
 							scan := &f.pair.pair
 							at := p0 - f.start
-							if at-scan.event.Equal-1 > 0 && !scan.object && scan.literal == 0 && scan.event.ValueID == 0 && !scan.forms {
-								scan.event.End = at + 3
-								scan.right = false
+							i := at - scan.event.Equal - 1
+							if i > 0 && !scan.object && scan.literal == 0 && scan.event.ValueID == 0 {
+								p := f.linkedTail.fields
+								if (p.table['%']|p.table[b1]|p.table[b2])&(listTrim|listQuote) == 0 {
+									scan.event.End = at + 3
+									scan.right = false
+									if scan.forms {
+										if p.limit != 0 && i+2 >= p.limit {
+											scan.forms = false
+											scan.event.Value = ListValue{}
+										} else {
+											if fs := scan.formState; fs != 0 {
+												if p.forms.flat != nil {
+													fs = p.forms.flat[int(fs)+int(p.forms.alpha['%'])]
+													if fs != 0 {
+														fs = p.forms.flat[int(fs)+int(p.forms.alpha[b1])]
+														if fs != 0 {
+															fs = p.forms.flat[int(fs)+int(p.forms.alpha[b2])]
+														}
+													}
+												} else {
+													fs = p.forms.next[fs]['%']
+													if fs != 0 {
+														fs = p.forms.next[fs][b1]
+														if fs != 0 {
+															fs = p.forms.next[fs][b2]
+														}
+													}
+												}
+												scan.formState = fs
+											}
+											if scan.marks.next <= i+2 {
+												if i == scan.marks.next {
+													scan.marks.consume(p.windows, '%')
+												}
+												if i+1 == scan.marks.next {
+													scan.marks.consume(p.windows, b1)
+												}
+												if i+2 == scan.marks.next {
+													scan.marks.consume(p.windows, b2)
+												}
+											}
+											if h := p.contains; h != nil && scan.words.seen&h.last == 0 {
+												act := (scan.words.active<<1 | h.begin) & h.byteStep['%']
+												seen := scan.words.seen | act
+												act = (act<<1 | h.begin) & h.byteStep[b1]
+												seen |= act
+												act = (act<<1 | h.begin) & h.byteStep[b2]
+												scan.words.active = act
+												scan.words.seen = seen | act
+											}
+										}
+									}
+								} else {
+									stepPostForkFlow1(f, '%', p0, gap)
+									stepPostForkFlow1(f, b1, p0+1, gap)
+									stepPostForkFlow1(f, b2, p0+2, gap)
+								}
 							} else {
 								stepPostForkFlow1(f, '%', p0, gap)
 								stepPostForkFlow1(f, b1, p0+1, gap)
@@ -972,8 +1035,12 @@ func (s *GrammarStream) postForkSpan(a *spanProgram, row *machineRow, id uint16,
 					if has3 {
 						b3 = src[n+3]
 					}
-					if hasListeners && s.raw.stepPostForkRawPct(s, &s.field.Raw, b1, b2, p0) {
-						stepPostForkFoldPct(tr, b1, b2)
+					if (hasListeners || termAgg) && s.raw.stepPostForkRawPct(s, &s.field.Raw, b1, b2, p0) {
+						if hasListeners {
+							stepPostForkFoldPctRoll(tr, tr.roll, b1, b2)
+						} else {
+							stepPostForkFoldPctRoll(&s.raw.terminal, hr, b1, b2)
+						}
 					} else {
 						s.postForkSlowPct(tr, hr, hasListeners, termAgg, b1, b2, h1, h2, p0, has3, b3)
 					}
@@ -1042,10 +1109,9 @@ func (s *GrammarStream) postForkSpan(a *spanProgram, row *machineRow, id uint16,
 			}
 			s.field.RawEnd = p0 + 1
 			if hasListeners {
-				stepPostForkFoldPair(tr, td, b)
+				stepPostForkFoldPairRoll(tr, td, tr.roll, td.roll, b)
 			} else if termAgg {
-				stepPostForkTermAgg(&s.raw.terminal, hr, b)
-				stepPostForkTermAgg(&s.derived.terminal, hd, b)
+				stepPostForkFoldPairRoll(&s.raw.terminal, &s.derived.terminal, hr, hd, b)
 			}
 			has1 := n+1 < len(src) && row.table[src[n+1]] == id
 			var b1 byte
@@ -1167,7 +1233,11 @@ func (s *GrammarStream) pairedSymbols(a *spanProgram, src []byte, b byte, pos in
 			return 0, b
 		}
 		if x.actions.plan != nil {
-			lim := x.fastActionPrefix(src[:capSpan], pos, true)
+			probeCap := capSpan
+			if probeCap > 64 {
+				probeCap = 64
+			}
+			lim := x.fastActionPrefix(src[:probeCap], pos, true)
 			if lim == 0 {
 				return 0, b
 			}
@@ -1711,5 +1781,8 @@ func (s *GrammarStream) pairedSymbols(a *spanProgram, src []byte, b byte, pos in
 	s.stats.RawBytes += n
 	s.stats.DerivedBytes += n
 	s.stats.MatcherSteps += n * 2
+	if n < len(src) {
+		b = src[n]
+	}
 	return n, b
 }

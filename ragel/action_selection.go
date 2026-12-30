@@ -161,20 +161,42 @@ func (v *actionSelection) put(f *flowField, b byte) {
 	v.submit(f, f.stream, b)
 }
 
-// plainSliceLimit returns the longest prefix of src that can be ingested
-// in bulk without triggering run omission, holding, overflow, or source fork.
-func (v *actionSelection) plainSliceLimit(a *flowActionReader, src []byte) int {
+// plainSliceBudget returns the O(1) upper bound of bytes that can enter
+// fused C99 plain-selection scanning without running a Go pre-scan.
+func (v *actionSelection) plainSliceBudget(a *flowActionReader, srcLen int) int {
 	p := v.plan
-	if len(src) == 0 || v.reduced || v.holding || v.fixed != nil || p == nil || p.source != nil || p.sample == nil || a.status != 0 {
+	if srcLen == 0 || v.holding || (v.fixed != nil && v.fixed.width != 0) || p == nil || p.sample == nil || a.status != 0 {
+		return 0
+	}
+	if v.reduced && v.shadow != nil && v.shadow.plan != nil && len(a.raw) < a.plan.parts.Short {
+		return 0
+	}
+	if p.source != nil && v.sourceActive {
 		return 0
 	}
 	capN := p.sample.MaxSource - v.sampler.n
+	if p.source != nil {
+		if remSrc := p.sample.limit - v.runs.at; remSrc < capN {
+			capN = remSrc
+		}
+	}
 	if capN <= 0 {
 		return 0
 	}
-	if capN > len(src) {
-		capN = len(src)
+	if capN > srcLen {
+		capN = srcLen
 	}
+	return capN
+}
+
+// plainSliceLimit returns the longest prefix of src that can be ingested
+// in bulk without triggering run omission, holding, overflow, or source fork.
+func (v *actionSelection) plainSliceLimit(a *flowActionReader, src []byte) int {
+	capN := v.plainSliceBudget(a, len(src))
+	if capN == 0 {
+		return 0
+	}
+	p := v.plan
 	keep := p.Runs.keep
 	skip := &p.Runs.skip
 	c := &v.runs
@@ -196,6 +218,12 @@ func (v *actionSelection) plainSliceLimit(a *flowActionReader, src []byte) int {
 	t := keep + 1
 	for pos := lead + t - 1; pos < capN; {
 		b := src[pos]
+		if b != src[pos-1] {
+			if pos+1 >= capN || src[pos+1] != b {
+				pos += t
+				continue
+			}
+		}
 		r := pos + 1
 		for r < capN && src[r] == b {
 			r++

@@ -344,7 +344,21 @@ func (s *GrammarStream) longRaw(a *spanProgram, row *wideProgram, src []byte, b 
 		if x.actions.plan != nil {
 			rawActAllowed = x.effective == nil || s.field.Derived.View == RawView || s.joined
 			if rawActAllowed {
-				lim := x.fastActionPrefix(src[:capBytes], pos, true)
+				probeCap := capBytes
+				if !a.universal || s.joined || f != nil {
+					if sel := x.actions.plan.selection; sel != nil {
+						if rem := sel.Runs.keep - x.selRun; rem > 0 {
+							if probeCap > rem {
+								probeCap = rem
+							}
+						} else if probeCap > 64 {
+							probeCap = 64
+						}
+					} else if probeCap > 120 {
+						probeCap = 120
+					}
+				}
+				lim := x.fastActionPrefix(src[:probeCap], pos, true)
 				if lim == 0 {
 					return 0, b
 				}
@@ -397,6 +411,9 @@ func (s *GrammarStream) longRaw(a *spanProgram, row *wideProgram, src []byte, b 
 		dn, db := s.longRawDelayed(a, row, src[:capBytes], b, pos, r, hist)
 		if rawAct != nil && dn > 0 {
 			rawAct.commitFastActionSlice(src[:dn], pos, true)
+		}
+		if dn < len(src) {
+			db = src[dn]
 		}
 		return dn, db
 	}
@@ -1698,6 +1715,9 @@ func (s *GrammarStream) longRawDelayed(a *spanProgram, row *wideProgram, src []b
 		b = src[n]
 	}
 
+	if n == 0 {
+		return 0, b
+	}
 	r.state = fs
 	r.run.prev, r.run.base = prev, base
 	r.at, r.initial, r.run.span.Hits, r.followed, r.run.span.Tags = at, first, match, follow, tags
