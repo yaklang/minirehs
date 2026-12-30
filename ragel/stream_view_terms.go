@@ -180,9 +180,9 @@ func (s *viewTermLane) begin(sc *Scratch, raw []byte, pos int, state uint8) {
 }
 
 func (s *viewTermLane) byte(a *acDFA, b byte) {
-	s.publish(a, b, false, 1)
+	s.publish(a, b, false, 1, UnitLiteral)
 }
-func (s *viewTermLane) publish(a *acDFA, b byte, plus bool, width int) {
+func (s *viewTermLane) publish(a *acDFA, b byte, plus bool, width int, src UnitSource) {
 	tap := s.tap
 	if tap != nil && tap.enabled {
 		tap.enter(b, plus, width)
@@ -191,8 +191,13 @@ func (s *viewTermLane) publish(a *acDFA, b byte, plus bool, width int) {
 		s.follow.push(a, s.policy, s.termPoint, b, nil)
 	}
 	s.accept(a, b)
-	if s.scope != nil && s.scope.needs(b, s.ac) {
-		s.scope.push(b, s.ac, s.prefix+s.emitted)
+	if x := s.scope; x != nil {
+		if x.fold.live {
+			x.step(b, src)
+		}
+		if x.needs(b, s.ac) {
+			x.push(b, s.ac, s.prefix+s.emitted)
+		}
 	}
 	if s.envelope != nil {
 		s.envelope.push(b, s.ac)
@@ -238,7 +243,11 @@ func (s *percentMaskState) advance(a *acDFA, p *PercentPlan, b byte) {
 				s.literal.push(b)
 			}
 		}
-		s.publish(a, byte(v), b == '+' && p.options.PlusAsSpace, 1)
+		source := UnitLiteral
+		if byte(v) != b {
+			source = UnitMapped
+		}
+		s.publish(a, byte(v), b == '+' && p.options.PlusAsSpace, 1, source)
 		return
 	}
 	x := syntaxBytes[b].hex
@@ -258,7 +267,7 @@ func (s *percentMaskState) advance(a *acDFA, p *PercentPlan, b byte) {
 	if s.literal != nil {
 		s.literal.push(v)
 	}
-	s.publish(a, v, false, 3)
+	s.publish(a, v, false, 3, UnitPercent)
 }
 
 func (s *viewTermLane) folded() [4]uint64 {
@@ -319,16 +328,47 @@ func (s *jsonMaskState) advance(a *acDFA, b byte) {
 		return
 	}
 	var buf [8]byte
+	state, high := q.state, q.high
 	n := q.push(b, &buf)
+	if n == 0 {
+		return
+	}
+	// Tag only the scalar's own bytes. An unpaired high surrogate
+	// may have emitted a replacement before the following scalar.
+	source := UnitLiteral
+	switch state {
+	case 1:
+		switch b {
+		case '"', '\\', '/', 'n', 'r', 't', 'f', 'b':
+			source = UnitEscape
+		default:
+			source = UnitInvalid
+		}
+	case 5:
+		source = UnitUnicode
+		if high != 0 && q.unit >= 0xdc00 && q.unit <= 0xdfff {
+			source = UnitSurrogate
+		}
+	}
+	if high != 0 && source != UnitSurrogate {
+		for _, v := range buf[:3] {
+			s.publish(a, v, false, 1, UnitInvalid)
+		}
+		copy(buf[:], buf[3:n])
+		n -= 3
+	}
+	if state == 5 && q.unit >= 0xdc00 && q.unit <= 0xdfff && source != UnitSurrogate {
+		source = UnitInvalid
+	}
 	for _, v := range buf[:n] {
-		s.byte(a, v)
+		s.publish(a, v, false, 1, source)
 	}
 }
 func (s *jsonMaskState) seal(a *acDFA) {
 	var buf [8]byte
 	n := s.esc.end(&buf)
 	for _, b := range buf[:n] {
-		s.byte(a, b)
+		s.publish(a, b, false, 1, UnitInvalid)
 	}
 	s.sealed = true
 	if s.envelope != nil {

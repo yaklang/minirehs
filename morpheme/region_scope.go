@@ -116,19 +116,6 @@ func (s *RegionScope) HasTextTransferASCII(out ragel.RegionOutput) bool {
 	return ok && x.Candidate
 }
 
-// ProveLimits runs bounded limit proof on the active delivered region.
-func (s *RegionScope) ProveLimits(out ragel.RegionOutput, mode InputMode, fullStats bool, words *IdentifierField, exactNext bool) bool {
-	raw, ok := s.current(out)
-	if !ok {
-		return false
-	}
-	var st *ragel.StreamStats
-	if fullStats {
-		st = out.BorrowStats()
-	}
-	return ProveFieldLimits(raw, mode, st, nil, words, exactNext)
-}
-
 // DeclaredOverflows checks whether declared-transport morpheme reduction overflows on the active region.
 func (s *RegionScope) DeclaredOverflows(ws *Workspace, out ragel.RegionOutput, mode InputMode, fullStats bool, words *IdentifierField, form ragel.FormSpelling) bool {
 	if ws == nil {

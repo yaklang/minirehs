@@ -35,6 +35,7 @@ func scopeTerm(a []acItem, k int, text string) []acItem {
 // A fork inherits only bounded reducer state and already committed
 // symbols. No prefix of the source or derived spelling is fed twice.
 type scopeProgram struct {
+	fold         *SymbolFold
 	text         scopedTextPlan
 	declarations declarationProgram
 	wake         [256]bool
@@ -44,6 +45,7 @@ type scopeViews struct {
 	raw, norm, escaped, percent scopeLane
 }
 type scopeLane struct {
+	fold     symbolLane
 	text     *scopedTextStream
 	decls    *declarationStream
 	plan     *scopeProgram
@@ -66,6 +68,9 @@ func newScopeViews(p *scopeProgram, ac *acDFA) *scopeViews {
 	set := new(scopeViews)
 	for _, x := range []*scopeLane{&set.raw, &set.norm, &set.escaped, &set.percent} {
 		x.scopes = ac.scopes
+		if f := p.fold; f != nil && (x == &set.raw || x == &set.escaped && f.spec.EscapedRoles != 0 || x == &set.percent && f.spec.PercentRoles != 0) {
+			x.fold.reducer = f.spec.New()
+		}
 		if p.text.count != 0 {
 			x.text = new(scopedTextStream)
 		}
@@ -80,7 +85,8 @@ func newScopeViews(p *scopeProgram, ac *acDFA) *scopeViews {
 	}
 	return set
 }
-func (v *scopeViews) reset() {
+func (v *scopeViews) reset(role FieldRole, n int) {
+	v.raw.fold.start(v.raw.plan.fold, role, n)
 	v.raw.start()
 	v.norm.start()
 }
@@ -94,7 +100,8 @@ func (x *scopeLane) start() {
 		x.decls.start(&x.plan.declarations)
 	}
 }
-func (x *scopeLane) fork(prev *scopeLane) {
+func (x *scopeLane) fork(prev *scopeLane, v ViewKind) {
+	x.fold.fork(&prev.fold, v)
 	x.width, x.done, x.idle = 0, false, prev.idle
 	x.elements.fork(&prev.elements)
 	if x.text != nil {
@@ -112,6 +119,10 @@ func (x *scopeLane) fork(prev *scopeLane) {
 func (x *scopeLane) needs(b byte, state int) bool {
 	return !x.idle || x.plan.wake[b] || x.scopes != nil && x.scopes[state] != nil
 }
+
+// Continuous subscriptions and punctuation-triggered ones have independent
+// clocks. A live fold must not wake unrelated structural machines per byte.
+func (x *scopeLane) step(b byte, src UnitSource) { x.fold.live = x.fold.reducer.Step(b, src) }
 func (x *scopeLane) push(b byte, state, i int) {
 	var m *scopeSymbols
 	if x.scopes != nil {
@@ -136,6 +147,10 @@ func (x *scopeLane) push(b byte, state, i int) {
 }
 func (x *scopeLane) finish(n int) {
 	x.width = n
+	if x.fold.views != 0 {
+		x.fold.value = x.fold.reducer.Seal()
+		x.fold.live = false
+	}
 	x.done = true
 	if x.decls != nil && n <= x.plan.declarations.limit {
 		x.decls.finish(&x.plan.declarations, n)

@@ -4031,7 +4031,7 @@ func (b *Builder) compileStreaming(opts ...minirehs.Option) (*Program, error) {
 		acItems = b.addEndings(acItems)
 		acItems = b.viewTerms.augment(acItems)
 		cm.ac = buildACDFA(acItems, b.acLookbehind && numMachines == 1 && cm.onAnyByte == nil)
-		if b.viewTerms.envelope != nil && b.viewTerms.envelope.escaped && cm.ac.viewBits == nil {
+		if (b.viewTerms.pctLimit != 0 || b.viewTerms.jsonLimit != 0 || b.viewTerms.envelope != nil && b.viewTerms.envelope.escaped) && cm.ac.viewBits == nil {
 			cm.ac.viewBits = make([]uint64, cm.ac.numStates)
 		}
 		cm.ac.endings = append([]endingBinding(nil), b.endings...)

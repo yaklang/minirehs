@@ -3179,7 +3179,7 @@ func (p *Program) prepareLane(data []byte, initCtx ContextFlag, opts *StreamOpti
 		sc.references.decoded.closed = false
 	}
 	if sc.scopes != nil {
-		sc.scopes.reset()
+		sc.scopes.reset(sc.fieldRole, n)
 	}
 	sc.escaped.reset()
 	sc.escaped.esc = jsonUnitStream{}
@@ -3307,7 +3307,7 @@ func (p *Program) prepareLane(data []byte, initCtx ContextFlag, opts *StreamOpti
 	sc.preferNormSketch = false
 	// A derived spelling inherits its source prefix mask and UTF-8 DFA.
 	// These are producer dependencies even for a terms-only subscriber.
-	collectMorph := opts.CollectMorphology || sc.content.enabled != 0 || sc.printable != nil || (len(p.viewTerms.bindings) != 0 || p.viewTerms.envelope != nil) && n <= max(p.viewTerms.jsonLimit, p.viewTerms.pctLimit)
+	collectMorph := opts.CollectMorphology || sc.content.enabled != 0 || sc.printable != nil || (len(p.viewTerms.bindings) != 0 || p.viewTerms.envelope != nil || p.viewTerms.scopes != nil && p.viewTerms.scopes.fold != nil) && n <= max(p.viewTerms.jsonLimit, p.viewTerms.pctLimit)
 	// The identity view can share the final statistics when the raw
 	// scan and syntax cover the same bytes. Alternatives still need a
 	// running prefix until their last possible fork.
@@ -3561,7 +3561,7 @@ func (p *Program) advanceRaw(data []byte, startI, n int, initCtx ContextFlag, op
 				if !sc.escaped.active {
 					sc.escaped.begin(sc, data, i, lv.utf8State)
 					if u := sc.scopes; u != nil {
-						u.escaped.fork(&u.raw)
+						u.escaped.fork(&u.raw, ViewJSON)
 						sc.escaped.scope = &u.escaped
 					}
 					if x := sc.printable; x != nil && i < MaxPrintableToken && p.viewTerms.printable&(1<<JSONView) != 0 {
@@ -3592,7 +3592,7 @@ func (p *Program) advanceRaw(data []byte, startI, n int, initCtx ContextFlag, op
 				if !sc.percentTerms.active {
 					sc.percentTerms.begin(sc, data, i, lv.utf8State)
 					if u := sc.scopes; u != nil {
-						u.percent.fork(&u.raw)
+						u.percent.fork(&u.raw, ViewPercent)
 						sc.percentTerms.scope = &u.percent
 					}
 					if x := sc.printable; x != nil && i < MaxPrintableToken && p.viewTerms.printable&(1<<FormView) != 0 {
@@ -3840,8 +3840,13 @@ func (p *Program) advanceRaw(data []byte, startI, n int, initCtx ContextFlag, op
 			if sc.variants != nil {
 				sc.variants.raw.after(b, sc.rawTrack.acState)
 			}
-			if sc.scopes != nil && sc.scopes.raw.needs(b, sc.rawTrack.acState) {
-				sc.scopes.raw.push(b, sc.rawTrack.acState, i)
+			if z := sc.scopes; z != nil {
+				if z.raw.fold.live {
+					z.raw.step(b, UnitLiteral)
+				}
+				if z.raw.needs(b, sc.rawTrack.acState) {
+					z.raw.push(b, sc.rawTrack.acState, i)
+				}
 			}
 			if sc.envelopes != nil && sc.envelopes.raw.active {
 				sc.envelopes.raw.push(b, sc.rawTrack.acState)

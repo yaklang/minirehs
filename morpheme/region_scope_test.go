@@ -11,6 +11,16 @@ func TestRegionScopeEval(t *testing.T) {
 	if err := b.ObservePrintableTokens(ragel.RawView); err != nil {
 		t.Fatal(err)
 	}
+	spec := LimitProofSpec()
+	spec.PercentRoles = 1
+	spec.Percent = ragel.CompilePercentPlan(ragel.PercentOptions{PlusAsSpace: true})
+	limits, err := ragel.CompileSymbolFold(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.ObserveSymbolFold(limits); err != nil {
+		t.Fatal(err)
+	}
 	f := b.Flag("eval")
 	b.OnMatch(b.Lit("eval"), func(c *ragel.ActionCtx) { c.SetFlag(f) })
 	prog, err := b.Compile()
@@ -45,7 +55,8 @@ func TestRegionScopeEval(t *testing.T) {
 		scope.Enter(out)
 		defer scope.Leave()
 		leaked = out
-		provenOK = scope.ProveLimits(out, ModeQuery, true, nil, true)
+		v, ok := limits.Read(out.Facts(), ragel.ViewPercent)
+		provenOK = ok && v == 1
 		reducedOK = scope.Reduce(ws, out, ModeQuery, FieldRequest{Layout: true})
 		_, activated = plan.BeginOutput(out, false, &buf, &work)
 		if out.Index() == 1 {
