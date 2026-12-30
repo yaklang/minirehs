@@ -77,6 +77,7 @@ const maxPhraseBanks = 4
 
 type PhrasePlan struct {
 	reject    [256]bool
+	dead0     [256]bool
 	entries   map[string]uint16
 	rows      []phraseRow
 	separator [256]bool
@@ -327,6 +328,13 @@ func CompilePhrase(s PhraseSpec) (*PhrasePlan, error) {
 			}
 		}
 	}
+	for c := 0; c < 256; c++ {
+		r := p.Start()
+		alive := r.Put(byte(c))
+		if !alive && !r.cursor.over && r.cursor.entered == 0 && !r.cursor.usedCall && !r.cursor.usedMarks {
+			p.dead0[c] = true
+		}
+	}
 	return p, nil
 }
 
@@ -345,21 +353,44 @@ type PhraseFacts struct {
 // A machine can be checkpointed by value at a grammar-owned endpoint.
 // It holds no chunks, token list, execution callbacks or string keys.
 type phraseCursor struct {
-	register         phraseRegister
-	marks            [phraseWindows]windowMark
-	word             phraseWord
-	entered          uint64
-	row, q, n, width uint16
-	qHi              [maxPhraseBanks - 1]uint16
-	tail, over       bool
-	lastSep          byte
-	call             callCursor
+	register                   phraseRegister
+	marks                      [phraseWindows]windowMark
+	word                       phraseWord
+	entered                    uint64
+	row, q, n, width           uint16
+	qHi                        [maxPhraseBanks - 1]uint16
+	tail, over                 bool
+	usedMarks, usedCall        bool
+	lastSep                    byte
+	call                       callCursor
+}
+
+func (s *phraseCursor) reset(entry uint16) {
+	s.register.size = 0
+	if s.usedMarks {
+		s.marks = [phraseWindows]windowMark{}
+		s.usedMarks = false
+	}
+	if s.usedCall {
+		s.call = callCursor{}
+		s.usedCall = false
+	}
+	s.word = phraseWord{}
+	s.entered = 0
+	s.row, s.q, s.n, s.width = entry, 0, 0, 0
+	s.qHi = [maxPhraseBanks - 1]uint16{}
+	s.tail, s.over = false, false
+	s.lastSep = 0
 }
 
 func (s *phraseCursor) resetStates(row *phraseRow) {
-	s.q = 1
+	if row.forms != nil {
+		s.q = row.forms.initOff()
+	} else {
+		s.q = 1
+	}
 	for k := range row.extra {
-		s.qHi[k] = 1
+		s.qHi[k] = row.extra[k].forms.initOff()
 	}
 }
 
@@ -408,6 +439,7 @@ func (s *phraseCursor) advance(p *PhrasePlan, b byte) {
 		return
 	}
 	if row.end != nil {
+		s.usedCall = true
 		s.width++
 		if plan := row.end.calls; plan != nil {
 			if s.width == 1 {
@@ -436,7 +468,7 @@ func (s *phraseCursor) cross(p *PhrasePlan, row *phraseRow, b byte, bank0Mask ui
 	if !s.referenceOK(row) {
 		return false
 	}
-	for edges := row.forms.output[s.q] & bank0Mask; edges != 0; edges &= edges - 1 {
+	for edges := row.forms.outOff(s.q) & bank0Mask; edges != 0; edges &= edges - 1 {
 		if s.takeEdge(p, row, b, bits.TrailingZeros64(edges)) {
 			return true
 		}
@@ -444,7 +476,7 @@ func (s *phraseCursor) cross(p *PhrasePlan, row *phraseRow, b byte, bank0Mask ui
 	if !extraSep {
 		for k := range row.extra {
 			eb := &row.extra[k]
-			for edges := eb.forms.output[s.qHi[k]] & eb.edges; edges != 0; edges &= edges - 1 {
+			for edges := eb.forms.outOff(s.qHi[k]) & eb.edges; edges != 0; edges &= edges - 1 {
 				if s.takeEdge(p, row, b, (k+1)*64+bits.TrailingZeros64(edges)) {
 					return true
 				}
@@ -458,14 +490,14 @@ func (s *phraseCursor) crossEarly(p *PhrasePlan, row *phraseRow, b byte) bool {
 	if !s.referenceOK(row) {
 		return false
 	}
-	for edges := row.forms.output[s.q] & row.early; edges != 0; edges &= edges - 1 {
+	for edges := row.forms.outOff(s.q) & row.early; edges != 0; edges &= edges - 1 {
 		if s.takeEdge(p, row, b, bits.TrailingZeros64(edges)) {
 			return true
 		}
 	}
 	for k := range row.extra {
 		eb := &row.extra[k]
-		for edges := eb.forms.output[s.qHi[k]] & eb.early; edges != 0; edges &= edges - 1 {
+		for edges := eb.forms.outOff(s.qHi[k]) & eb.early; edges != 0; edges &= edges - 1 {
 			if s.takeEdge(p, row, b, (k+1)*64+bits.TrailingZeros64(edges)) {
 				return true
 			}
@@ -501,7 +533,7 @@ func (s *phraseCursor) facts(p *PhrasePlan) PhraseFacts {
 	r := &p.rows[s.row]
 	q := s.q
 	if s.n == 0 {
-		q = 1
+		q = r.forms.initOff()
 	} else if !s.alive(r) {
 		return f
 	}
@@ -522,7 +554,7 @@ func (s *phraseCursor) facts(p *PhrasePlan) PhraseFacts {
 		}
 		return f
 	}
-	for hits := r.forms.output[q] & r.ends; hits != 0; hits &= hits - 1 {
+	for hits := r.forms.outOff(q) & r.ends; hits != 0; hits &= hits - 1 {
 		a := &r.actions[bits.TrailingZeros64(hits)]
 		if a.enabled(s, r) {
 			f.Output |= a.output
@@ -530,11 +562,11 @@ func (s *phraseCursor) facts(p *PhrasePlan) PhraseFacts {
 	}
 	for k := range r.extra {
 		qh := s.qHi[k]
-		if s.n == 0 {
-			qh = 1
-		}
 		eb := &r.extra[k]
-		for hits := eb.forms.output[qh] & eb.ends; hits != 0; hits &= hits - 1 {
+		if s.n == 0 {
+			qh = eb.forms.initOff()
+		}
+		for hits := eb.forms.outOff(qh) & eb.ends; hits != 0; hits &= hits - 1 {
 			a := &r.actions[(k+1)*64+bits.TrailingZeros64(hits)]
 			if a.enabled(s, r) {
 				f.Output |= a.output

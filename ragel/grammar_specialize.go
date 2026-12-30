@@ -5,10 +5,17 @@ package ragel
 // declaration, not the size of the Role namespace.
 type grammarStart struct {
 	other Projection
+	fast  [32]Projection
 	roles map[Role]Projection
 }
 
 func (a *grammarStart) forRole(role Role) Projection {
+	if int(role) < len(a.fast) && a.roles == nil {
+		return a.other
+	}
+	if int(role) < len(a.fast) {
+		return a.fast[role]
+	}
 	if a.roles != nil {
 		if active, ok := a.roles[role]; ok {
 			return active
@@ -156,12 +163,18 @@ func (p *GrammarPlan) compileStart(static []grammarActivation) (a grammarStart) 
 		other++
 	}
 	a.other = activate(other)
+	for i := range a.fast {
+		a.fast[i] = a.other
+	}
 	for role := range roles {
 		if v := activate(role); v != a.other {
 			if a.roles == nil {
 				a.roles = make(map[Role]Projection)
 			}
 			a.roles[role] = v
+			if int(role) < len(a.fast) {
+				a.fast[role] = v
+			}
 		}
 	}
 	return

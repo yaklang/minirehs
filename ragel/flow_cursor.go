@@ -135,6 +135,8 @@ func (f *flowRuntime) release() {
 	}
 	f.field.grams.reset(nil)
 	f.field.stride = GramStrideReader{keys: f.field.stride.keys[:0]}
+	f.field.raw = flowFold{node: 1}
+	f.field.rawDirty = false
 	clear(f.storage[:f.high])
 	f.high, f.maxName, f.candidates = 0, 0, 0
 	f.names.Reset(nil)
@@ -147,9 +149,7 @@ func (f *flowRuntime) open(s *GrammarStream, role Role, pos int) {
 	if !linked {
 		f.parent, f.group, f.start = f.stats.Fields, f.port, pos
 		if f.group.List != nil {
-			f.pair = f.group.List.Reader(&f.names)
-			f.pair.afterSeparator = f.separated
-			f.pair.beginPair(0, false)
+			f.pair.resetFlowPair(f.group.List, &f.names, f.separated)
 			f.candidates = 0
 			if f.maxName > len(f.names.space)-f.names.used {
 				f.candidates = f.names.names.used
@@ -193,7 +193,10 @@ func (f *flowRuntime) open(s *GrammarStream, role Role, pos int) {
 		}
 	}
 	if linked && f.group.Properties != nil && f.property.Valid {
-		x.raw.exact = f.group.Properties.actions[f.property.ID].exact
+		if ex := f.group.Properties.actions[f.property.ID].exact; ex != nil {
+			x.raw.exact, x.raw.node = ex, 1
+			x.rawDirty = true
+		}
 	}
 }
 
@@ -217,8 +220,20 @@ func (f *flowRuntime) accept(b byte, pos int) {
 	code := r.grammar.fields.table[b]
 	assignment := r.pair.event.Equal < 0 && code&listAssign != 0
 	if r.pair.event.Equal < 0 {
+		// Non-delimiters with a live name store are committed by the key
+		// reducer itself. No value/member machine is subscribed here.
 		if !assignment && i < len(f.names.space)-f.names.used {
-			f.high = max(f.high, f.names.used+i+1)
+			used := f.names.used + i
+			f.high = max(f.high, used+1)
+			if f.candidates == 0 && r.grammar.members == nil && r.names == &f.names && r.pair.event.Start == 0 {
+				f.names.space[used] = b
+				space := code&listTrim != 0
+				if !space {
+					r.pair.event.End = i + 1
+				}
+				r.pair.name(r.grammar, b, i, space, &r.proof)
+				return
+			}
 		}
 		for m := f.candidates; m != 0; m &= m - 1 {
 			k := f.names.names.keys[bits.TrailingZeros64(m)]
@@ -237,6 +252,77 @@ func (f *flowRuntime) accept(b byte, pos int) {
 			f.maxName = max(f.maxName, i)
 		}
 		f.candidates = 0
+	}
+}
+
+// acceptPlainKeySlice batches a non-trimmed, non-assignment ASCII identifier
+// key prefix starting at byte 0 of a List field.
+func (f *flowRuntime) acceptPlainKeySlice(chunk []byte, pos int) {
+	r := &f.pair
+	scan := &r.pair
+	if pos != f.start || scan.event.Equal >= 0 || scan.event.Start != 0 || r.names != &f.names {
+		for i, b := range chunk {
+			f.accept(b, pos+i)
+		}
+		return
+	}
+	k := len(chunk)
+	avail := len(f.names.space) - f.names.used
+	if avail > 0 {
+		nCopy := k
+		if nCopy > avail {
+			nCopy = avail
+		}
+		copy(f.names.space[f.names.used:f.names.used+nCopy], chunk[:nCopy])
+		f.high = max(f.high, f.names.used+nCopy)
+	}
+	if f.candidates != 0 {
+		for m := f.candidates; m != 0; m &= m - 1 {
+			key := f.names.names.keys[bits.TrailingZeros64(m)]
+			if len(key) < k || string(key[:k]) != string(chunk) {
+				f.candidates &^= m & -m
+			}
+		}
+	}
+	scan.event.End = k
+	g := r.grammar
+	if d := g.compact; d != nil && (d.phrase == nil || scan.event.First) {
+		keys := &g.fields.names.key
+		shape, hash, head, actions := scan.shape, scan.hash, scan.head, scan.actions
+		nsState := scan.nameSideState
+		hasNS := d.nameSide != nil
+		for idx, b := range chunk {
+			shape += keys[b].shape
+			hash = (hash ^ uint32(b)) * 16777619
+			scan.nameSubscriptions(g, b)
+			head = d.step(head, d.symbol[b])
+			if hasNS && nsState != 0 {
+				nsState = d.nameSideNext[int(nsState)<<d.nameSideShift|int(d.nameSideClass[b])]
+			}
+			actions |= head
+			out := &d.out[head&listHeadRow]
+			if scan.tail != 0 {
+				scan.tail = d.advanceTail(&scan.event, &scan.seen, scan.tail, b, false, hash, idx, &r.proof)
+			} else if out.resume != 0 {
+				scan.tail, scan.seen = out.resume, out.fragmentFacts&d.prefixFacts
+				d.observePrefix(&scan.event, hash, scan.seen)
+				if scan.tail>>listSpanShift != 0 {
+					scan.tail = d.span.start(&scan.event, scan.tail, idx, b)
+				}
+			}
+			scan.pendingClasses |= out.nameHit
+			scan.fragWords |= out.fragment & d.sticky
+			if head&listHeadPrefix != 0 && d.out[scan.lastHead&listHeadRow].orphan {
+				scan.prefixAt = idx
+			}
+			scan.lastHead = head
+			scan.event.FragmentWords = scan.fragWords | out.fragment
+		}
+		scan.shape, scan.hash, scan.head, scan.actions, scan.nameSideState = shape, hash, head, actions, nsState
+	} else {
+		for idx, b := range chunk {
+			scan.name(g, b, idx, false, &r.proof)
+		}
 	}
 }
 
@@ -341,6 +427,7 @@ func (f *flowRuntime) endItem(pos int) {
 	f.field.item = e
 	if r.grammar.values != nil && e.Equal > e.Start {
 		f.field.raw.committed, f.field.raw.hasCommitted = e.ValueID, true
+		f.field.rawDirty = true
 	}
 	f.separated = true
 }
@@ -359,6 +446,10 @@ func (s *listScan) linkedValue(g *ListProgram, b byte, at int) {
 	}
 	if i == 0 || s.object || s.literal != 0 || s.event.ValueID != 0 {
 		s.value(g, b, i, space)
+		// An absent candidate before the prefix completes is permanent.
+		if s.object && s.obj.candidate == 0 {
+			s.object = false
+		}
 		return
 	}
 	if !space {
@@ -373,7 +464,7 @@ func (s *listScan) linkedValue(g *ListProgram, b byte, at int) {
 		return
 	}
 	if s.formState != 0 {
-		s.formState = p.forms.next[s.formState][b]
+		s.formState = p.forms.stepOff(s.formState, b)
 	}
 	if i == s.marks.next {
 		s.marks.consume(p.windows, b)

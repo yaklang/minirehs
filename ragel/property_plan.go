@@ -37,11 +37,19 @@ type propertyEntry struct {
 	name string
 }
 
+const (
+	propKeyDelim uint16 = 1 << 8
+	propKeyBad   uint16 = 1 << 9
+	propKeyTrim  uint16 = 1 << 10
+)
+
 type PropertyPlan struct {
 	basic     *PropertyProgram
 	fields    []propertyEntry
 	keys      *ExactWords
 	tokens    *FoldedTokenPlan
+	keyFlat   []uint32
+	keySym    [256]uint16
 	value     [256]uint16
 	trim      [256]bool
 	end, tail byte
@@ -83,6 +91,25 @@ func CompilePropertyPlan(s PropertySpec) (*PropertyPlan, error) {
 	var err error
 	if p.keys, err = CompileExactWords(names); err != nil {
 		return nil, err
+	}
+	if q := p.keys; q.width <= 255 && len(q.next) <= 65535 {
+		p.keyFlat = make([]uint32, len(q.next))
+		for i, nxt := range q.next {
+			p.keyFlat[i] = uint32(int(nxt)*q.width) | uint32(nxt)<<16
+		}
+		for c := 0; c < 256; c++ {
+			sym := uint16(q.class[asciiLowerLUT[c]])
+			if byte(c) == s.Assign {
+				sym |= propKeyDelim
+			}
+			if p.tokens.fold[c] == 0 {
+				sym |= propKeyBad
+			}
+			if p.trim[c] {
+				sym |= propKeyTrim
+			}
+			p.keySym[c] = sym
+		}
 	}
 	var occupied uint16
 	for _, m := range s.Marks {

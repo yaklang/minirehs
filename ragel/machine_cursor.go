@@ -93,6 +93,30 @@ func (c *MachineCursor) Feed(src []byte, final bool) (used int, err error) {
 		bounded := c.counted
 		if c.envelope.open && c.resume == 0 {
 			c.envelope.put(b, c.pos)
+		} else if !c.stream.active && edge.take != 0 && edge.probe != nil && c.padding.n == 0 {
+			if k := c.tryProbeEntry(edge, src[used:], b, bounded); k > 0 {
+				used += k
+				if bounded {
+					c.remaining -= k
+				}
+				continue
+			}
+		} else if !c.stream.active && edge.lexLoopID != 0 && c.padding.n == 0 {
+			if k := c.tryLexicalEntry(edge, src[used:], bounded); k > 0 {
+				used += k
+				if bounded {
+					c.remaining -= k
+				}
+				continue
+			}
+		} else if edge.delim != 0 && edge.next == c.state && c.padding.n == 0 {
+			if k := c.consumeDelimitedMiss(edge, row, id, src[used:], b, bounded); k > 0 {
+				used += k
+				if bounded {
+					c.remaining -= k
+				}
+				continue
+			}
 		} else if edge.take != 0 && edge.next == c.state && c.padding.n == 0 {
 			s := &c.stream
 			if s.active && s.field.Role == edge.take && s.field.RawEnd == c.pos {
@@ -108,33 +132,64 @@ func (c *MachineCursor) Feed(src []byte, final bool) (used int, err error) {
 					stop = used + c.remaining - 1
 				}
 				start := used
-				if edge.width != 0 && s.field.Raw.Bytes == 1 && int(edge.width) <= stop-used {
-					k, nextByte := c.proveWidth(edge, row, id, src[used:], b, f)
+				if edge.width != 0 && s.field.Raw.Bytes == 1 && used < stop {
+					k, nextByte := c.proveWidth(edge, row, id, src[used:stop], b, f)
 					if k > 0 {
 						used += k
-						b = nextByte
-						if used < len(src) && row.table[b] != id {
-							edge = &c.plan.edges[row.table[b]]
+						if used < len(src) {
+							b = nextByte
+							if used == stop {
+								b = src[used]
+							}
+							if row.table[b] != id {
+								edge = &c.plan.edges[row.table[b]]
+								stop = used
+							}
+						} else {
 							stop = used
 						}
 					}
 				}
-				if a := edge.span; f == nil && a != nil && a.wide != nil && s.field.Raw.Bytes > int(edge.width) && stop-used >= 12 {
-					if n, next := s.longRaw(a, src[used:stop], b, c.pos); n != 0 {
-						used += n
-						c.pos += n
+				if a := edge.span; a != nil && !s.joined && s.field.Derived.View != RawView && !s.derived.stopped && stop-used >= 2 {
+					if k, nextByte := s.postForkSpan(a, row, id, src[used:stop], b, c.pos, f, c.gap); k > 0 {
+						used += k
+						c.pos += k
 						if used < len(src) {
-							b = next
+							b = nextByte
 							if used == stop {
 								b = src[used]
 							}
-							edge = &c.plan.edges[row.table[b]]
+							if row.table[b] != id {
+								edge = &c.plan.edges[row.table[b]]
+								stop = used
+							}
+						} else {
+							stop = used
 						}
-						stop = used
+					}
+				}
+				if a := edge.span; a != nil && s.field.Raw.Bytes > int(edge.width) && stop-used >= 8 && (f == nil || f.linkedTail != nil && f.source.plainTail && !c.gap) {
+					wp := a.wide
+					if wp == nil {
+						wp = a.joinedWide
+					}
+					if wp != nil {
+						if n, next := s.longRaw(a, wp, src[used:stop], b, c.pos, f, c.gap); n != 0 {
+							used += n
+							c.pos += n
+							if used < len(src) {
+								b = next
+								if used == stop {
+									b = src[used]
+								}
+								edge = &c.plan.edges[row.table[b]]
+							}
+							stop = used
+						}
 					}
 				}
 				if edge.lexical && s.plan == c.plan.fields && used < stop {
-					if k, nextByte := s.lexicalSpan(src[used:stop], row, id, b, c.pos, f, c.gap); k > 0 {
+					if k, nextByte := s.lexicalSpan(src[used:stop], row, id, edge.lexPadID, b, c.pos, f, c.gap); k > 0 {
 						used += k
 						c.pos += k
 						if used < len(src) {
@@ -148,7 +203,7 @@ func (c *MachineCursor) Feed(src []byte, final bool) (used int, err error) {
 					}
 				}
 				for used < stop {
-					if a := edge.span; a != nil && (s.raw.haveIdent || s.raw.quote != 0 || s.raw.expr.number.active && b-'0' <= 9) && a.sym[b] != 0 && stop-used >= 3 {
+					if a := edge.span; a != nil && (s.raw.haveIdent || s.raw.quote != 0 || s.raw.expr.number.active && b-'0' <= 9) && a.sym[b] != 0 && used+1 < stop && a.sym[src[used+1]] != 0 {
 						k, nextByte := s.symbolSpan(a, src[used:stop], b, c.pos, f, c.gap)
 						if k != 0 {
 							c.pos += k
@@ -230,6 +285,44 @@ func (c *MachineCursor) Feed(src []byte, final bool) (used int, err error) {
 		c.done = true
 	}
 	return used, nil
+}
+
+func (c *MachineCursor) tryLexicalEntry(edge *machineEdge, rem []byte, bounded bool) int {
+	maxScan := len(rem)
+	if bounded {
+		if c.remaining <= 1 {
+			return 0
+		}
+		if c.remaining-1 < maxScan {
+			maxScan = c.remaining - 1
+		}
+	}
+	if maxScan < 1 {
+		return 0
+	}
+	s := &c.stream
+	if s.emitting() || s.sequence != nil || (int(edge.take) < len(c.plan.bindings) && c.plan.bindings[edge.take] != nil) {
+		return 0
+	}
+	c.state = edge.next
+	c.beginFraming(edge.take)
+	f := c.flow
+	if f != nil && f.group.List == nil && f.port.Properties == nil {
+		f = nil
+	}
+	b0 := rem[0]
+	loopID := edge.lexLoopID
+	k, _ := s.lexicalSpan(rem[:maxScan], &c.plan.rows[c.state], loopID, c.plan.edges[loopID].lexPadID, b0, c.pos, f, c.gap)
+	if k == 0 {
+		if f != nil {
+			f.put(b0, c.pos, c.gap)
+		}
+		s.acceptByte(b0)
+		s.stats.RawBytes++
+		k = 1
+	}
+	c.pos += k
+	return k
 }
 
 func (c *MachineCursor) end() {

@@ -208,6 +208,7 @@ type GrammarPlan struct {
 	triggers  []grammarActivation
 	start     grammarStart
 	exports   uint64
+	laneOps   [256]laneByteOp
 }
 
 type grammarLexicon struct {
@@ -407,6 +408,7 @@ func compileSchemaGraph(s Schema) (*GrammarPlan, error) {
 			}
 		}
 	}
+	p.compileLaneOps()
 	return p, nil
 }
 

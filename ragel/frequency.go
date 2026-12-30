@@ -30,13 +30,14 @@ func (t *frequencyTable) entropy(n int) float64 {
 // Promote the first occurrence table, including singleton bins. This
 // requires neither the original bytes nor a second prefix traversal.
 func (r *rollupState) promote() {
-	for i, k := range r.index {
-		if k == 0 {
+	gen := uint16(r.gen)
+	for i, v := range r.index {
+		if v>>8 != gen {
 			r.wide[i] = 0
-		} else if k&rollupMultiple == 0 {
+		} else if uint8(v)&rollupMultiple == 0 {
 			r.wide[i] = 1
 		} else {
-			r.wide[i] = bits.OnesCount64(r.positions[k&31])
+			r.wide[i] = bits.OnesCount64(r.positions[v&31])
 		}
 	}
 }

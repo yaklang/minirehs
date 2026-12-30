@@ -59,6 +59,7 @@ type flowRoute struct {
 	forms        *ASCIIClassifier
 	word         *WordPlan
 	exact        *ExactWords
+	emptyFold    bool
 }
 
 // FlowPlan is immutable. Dispatch does not search for a registration at
@@ -101,7 +102,16 @@ func CompileFlow(spec FlowSchema) (*FlowPlan, error) {
 			return nil, errors.New("ragel: ordered grams need a compiled single-field plan")
 		}
 		seen[b.Part] = true
-		p.fields[b.Part] = flowRoute{effective: b.Effective, actions: b.Actions, grams: b.GramSample, stride: b.GramStride, phrase: b.Phrase, role: b.Role, forms: b.Forms, word: b.WholeWord, exact: b.Exact, rollup: b.Rollup, distribution: b.Distribution}
+		p.fields[b.Part] = flowRoute{
+			effective: b.Effective, actions: b.Actions, grams: b.GramSample, stride: b.GramStride, phrase: b.Phrase,
+			role: b.Role, forms: b.Forms, word: b.WholeWord, exact: b.Exact, rollup: b.Rollup, distribution: b.Distribution,
+			emptyFold: b.Phrase == nil && b.Forms == nil && b.WholeWord == nil && b.Exact == nil && b.Rollup == nil && b.Distribution == nil,
+		}
+	}
+	for i := range p.fields {
+		if !seen[i] {
+			p.fields[i].emptyFold = true
+		}
 	}
 	if err := p.bindSources(spec.Sources, seen); err != nil {
 		return nil, err
@@ -168,7 +178,7 @@ func (o FlowOutput) Forms(view GrammarView) (uint64, bool) {
 	if l == nil || l.forms == nil {
 		return 0, false
 	}
-	return l.forms.output[l.state], true
+	return l.forms.outOff(l.state), true
 }
 
 func (o FlowOutput) track(view GrammarView) *flowFold {
@@ -289,11 +299,16 @@ func (r *flowFold) resetProjection(p *flowRoute) {
 	r.whole = p.word != nil
 	r.followed, r.initial, r.at = 0, 0, 0
 	r.forms = p.forms
-	r.state = 1
+	r.state = p.forms.initOff()
 }
 func (r *flowFold) put(b byte) {
-	if r.phrase != nil && !r.phrase.stopped {
-		r.phrase.stopped = !r.phrase.Put(b)
+	if fp := r.phrase; fp != nil && !fp.stopped {
+		if fp.cursor.n == 0 && fp.cursor.row == 0 && fp.plan.dead0[b] {
+			fp.cursor.n = 1
+			fp.stopped = true
+		} else {
+			fp.stopped = !fp.Put(b)
+		}
 	}
 	if p := r.exact; p != nil && r.node != 0 {
 		r.node = p.next[int(r.node)*p.width+int(p.class[b])]
@@ -313,13 +328,13 @@ func (r *flowFold) projectWord(b byte) {
 	// Keep that reduction live across runs. A delimiter resets only
 	// the finite trigram lookbehind and the pending head match.
 	if w := r.word; w != nil {
-		e := w.alphabet[b]
-		if code := int(e.id()); code != 0 {
-			hit := w.out[r.run.base+code]
+		fw := w.fast[b]
+		if fw.code != 0 {
+			hit := w.out[r.run.base+int(fw.code)]
 			r.run.span.Hits |= hit
-			r.run.span.Tags |= e.tags()
-			r.run.base = (r.run.prev + code) * w.stride
-			r.run.prev = code * w.stride
+			r.run.span.Tags |= fw.tags
+			r.run.base = r.run.prev + int(fw.s1)
+			r.run.prev = int(fw.s2)
 			if r.at < 3 {
 				r.at++
 				if r.at == 3 {
@@ -336,7 +351,7 @@ func (r *flowFold) projectWord(b byte) {
 		}
 	}
 	if r.forms != nil && r.state != 0 {
-		r.state = r.forms.next[r.state][b]
+		r.state = r.forms.stepOff(r.state, b)
 	}
 }
 

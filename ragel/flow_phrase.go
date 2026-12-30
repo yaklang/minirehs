@@ -6,8 +6,10 @@ type flowPhrase struct {
 }
 
 func (r *flowPhrase) start(p *PhrasePlan) *flowPhrase {
-	r.PhraseReader = p.Start()
+	r.plan = p
+	r.done = false
 	r.stopped = false
+	r.cursor.reset(0)
 	return r
 }
 

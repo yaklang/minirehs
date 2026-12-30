@@ -45,7 +45,7 @@ func (f *flowFold) column() (ColumnFacts, bool) {
 	if f == nil || f.dist == nil || f.forms == nil || f.word == nil {
 		return ColumnFacts{}, false
 	}
-	v := ColumnFacts{Forms: f.forms.output[f.state], Distribution: f.dist.Finish()}
+	v := ColumnFacts{Forms: f.forms.outOff(f.state), Distribution: f.dist.Finish()}
 	if f.exact != nil && v.Distribution.Complete {
 		v.Exact = f.exact.out[f.node]
 	}

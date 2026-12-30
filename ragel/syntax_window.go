@@ -94,6 +94,19 @@ func ObserveSyntax(data []byte, forms *ASCIIClassifier, mask *[4]uint64) (Syntax
 		}
 		return a.finish(len(data)), 0
 	}
+	if forms.flat != nil {
+		off := forms.startOff
+		for i, b := range data {
+			if off != 0 {
+				off = forms.flat[int(off)+int(forms.alpha[b])]
+			}
+			if mask != nil {
+				mask[b>>6] |= uint64(1) << (b & 63)
+			}
+			a.push(i, b)
+		}
+		return a.finish(len(data)), forms.outOff(off)
+	}
 	state := uint16(1)
 	for i, b := range data {
 		state = forms.next[state][b]

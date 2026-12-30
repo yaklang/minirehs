@@ -28,7 +28,11 @@ func (p *GrammarPlan) WithView(view GrammarView) (*GrammarPlan, error) {
 		return p, nil
 	}
 	child := *p
-	child.start.other |= [...]Projection{0, ProjectPercent, ProjectForm, ProjectJSON}[view]
+	proj := [...]Projection{0, ProjectPercent, ProjectForm, ProjectJSON}[view]
+	child.start.other |= proj
+	for i := range child.start.fast {
+		child.start.fast[i] |= proj
+	}
 	return &child, nil
 }
 
@@ -86,6 +90,16 @@ func (c *MachineCursor) begin(role Role) {
 	}
 	if c.flow != nil {
 		c.flow.open(&c.stream, role, c.pos)
+		c.flow.field.id.Scope = c.nesting.scope()
+	}
+}
+
+func (c *MachineCursor) beginFraming(role Role) {
+	s := &c.stream
+	s.plan = c.plan.fields
+	s.beginFraming(role, c.pos)
+	if c.flow != nil {
+		c.flow.open(s, role, c.pos)
 		c.flow.field.id.Scope = c.nesting.scope()
 	}
 }

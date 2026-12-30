@@ -74,6 +74,7 @@ type ListSpec struct {
 
 // listActions is immutable. Read creates an independent cursor per field.
 type listActions struct {
+	plainTail        bool
 	names            *NamePlan
 	orphans          *ASCIIClassifier
 	objects          *EncodedObjectPlan
@@ -96,6 +97,13 @@ func compileListActions(spec ListSpec) (*listActions, error) {
 		return nil, err
 	}
 	p := &listActions{syntax: spec.Syntax, table: table, objects: spec.Objects, forms: spec.Forms, limit: spec.MaxValueBytes, formLimit: spec.MaxFormBytes}
+	p.plainTail = p.formLimit == 0 || p.limit > 0 && p.limit <= p.formLimit
+	for i := range 128 {
+		if grammarIdent(byte(i)) && table[i]&(listSplit|listQuote|listTrim|listAssign) != 0 {
+			p.plainTail = false
+			break
+		}
+	}
 	for _, group := range [][]string{spec.NameContains, spec.NameExact} {
 		for _, pattern := range group {
 			for i := 0; i < len(pattern); i++ {

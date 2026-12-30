@@ -29,6 +29,7 @@ type FlowPort struct {
 
 type flowSource struct {
 	plainTail  bool
+	plainKey   bool
 	linkedTail *ListProgram
 	plan       *MachinePlan
 	ports      []FlowPort
@@ -65,6 +66,15 @@ func (p *FlowPlan) bindSources(inputs []FlowSource, seen [flowParts]bool) error 
 			}
 			if port.List != nil {
 				g := port.List
+				if g.members == nil {
+					s.plainKey = true
+					for b := range 128 {
+						if grammarIdent(byte(b)) && g.fields.table[b]&(listAssign|listTrim) != 0 {
+							s.plainKey = false
+							break
+						}
+					}
+				}
 				// The source owns at most one list. A simple linked value
 				// uses its parent cursor's byte mask, without another
 				// name/assignment/member interpreter on each symbol.
@@ -100,6 +110,7 @@ func (p *FlowPlan) bindSources(inputs []FlowSource, seen [flowParts]bool) error 
 					return errors.New("ragel: conflicting terminal declarations")
 				}
 				field.forms, field.word, field.rollup = t.forms, t.word, t.rollup
+				field.emptyFold = field.phrase == nil && field.forms == nil && field.word == nil && field.exact == nil && field.rollup == nil && field.distribution == nil
 			}
 			s.ports[port.Role] = port
 		}
@@ -129,6 +140,10 @@ func (p *FlowPlan) bindSources(inputs []FlowSource, seen [flowParts]bool) error 
 				}
 			}
 		}
+		specialized := *s.plan
+		specialized.edges = append([]machineEdge(nil), s.plan.edges...)
+		specialized.compileProbes(s.ports, &p.fields)
+		s.plan = &specialized
 		p.sources[src.Kind] = s
 	}
 	return nil

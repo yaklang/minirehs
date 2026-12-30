@@ -24,13 +24,15 @@ func (p *GrammarPlan) WithTerminalSelection(role Role, forms uint64) (*GrammarPl
 	}
 	child := *p
 	child.selection = &terminalSelection{role: role, forms: forms, live: d.livePrefixes(forms)}
+	child.selection.inactive = compileSymbolRun(p, &machineRow{}, 0, false, nil)
 	return &child, nil
 }
 
 type terminalSelection struct {
-	role  Role
-	forms uint64
-	live  []bool
+	inactive *spanProgram
+	role     Role
+	forms    uint64
+	live     []bool
 }
 
 // Walk the DFA backwards at compilation. A dead prefix has no accepting

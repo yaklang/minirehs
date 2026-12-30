@@ -225,7 +225,34 @@ func (r *ListReader) consume(chunk []byte, final, extra bool, out *ListEvent, ra
 	var tail listValueEnd
 	trimRecord := frame != nil && r.grammar.trimRecordPadding
 	tab := &r.grammar.fields.table
-	for _, b := range chunk {
+	var run *spanProgram
+	// The selected column binds its own lexical actions before commit.
+	// An inactive terminal does not imply that a paired or value column
+	// is inactive. In that case use the shared per-symbol transition.
+	if q := r.projection; q != nil && q.column == nil && r.grammar.extra == nil && r.grammar.fields.plainTail {
+		if sel := q.parts.Value.Plan.selection; sel != nil {
+			run = sel.inactive
+			if frame != nil && run != nil && (run.sym[frame.End] != 0 || run.sym[frame.Tail] != 0) {
+				run = nil
+			}
+		}
+	}
+	for used < len(chunk) {
+		b := chunk[used]
+		if run != nil && r.started && r.pair.event.Equal >= 0 && run.sym[b] != 0 && len(chunk)-used >= 3 {
+			n, next := r.runValue(run, chunk[used:], b)
+			if n != 0 {
+				used += n
+				r.pos += n
+				if frame != nil {
+					frame.last, frame.end = r.pos, r.pos
+				}
+				if used == len(chunk) {
+					break
+				}
+				b = next
+			}
+		}
 		at := r.pos
 		if frame != nil && frame.take(at, b, tab[b]&listTrim != 0) {
 			final = true
@@ -276,22 +303,76 @@ func (r *ListReader) consume(chunk []byte, final, extra bool, out *ListEvent, ra
 	return used, false
 }
 
+func (r *ListReader) resetFlowPair(g *ListProgram, names *ListNameStore, separated bool) {
+	r.proof.release()
+	r.memberReady = false
+	r.grammar = g
+	r.names = names
+	r.projection = nil
+	r.pos = 0
+	r.last = 0
+	r.afterSeparator = separated
+	r.done = false
+	r.headStart = 0
+	if g != nil && g.compact == nil {
+		r.headStart = 1
+	}
+	r.beginPair(0, false)
+}
+
 func (r *ListReader) beginPair(at int, extra bool) {
 	g := r.grammar
 	r.started = true
 	m := g.fields.names
-	r.pair = listScan{event: ListEvent{ListPair: ListPair{Start: at, Equal: -1, First: !r.afterSeparator}},
-		starts: m.starts | m.anchored, hash: 2166136261, prefixAt: -1, head: r.headStart, nameSideState: 1, listSpelling: listSpelling{formState: 1},
-		extra: extra && g.extra != nil}
+	s := &r.pair
+	// Reset both optional observations even when the next plan
+	// does not subscribe. A reader is reused across programs.
+	s.sketch, s.auxiliary = 0, 0
 	if g.sketch != nil {
-		r.pair.sketch = *g.sketch
+		s.sketch = *g.sketch
 	}
 	if g.nameAux != nil {
-		r.pair.auxiliary = 1
+		s.auxiliary = g.nameAux.initOff()
+	}
+	s.keySpelling, s.selectedSpelling = ListFormEvidence{}, ListFormEvidence{}
+	s.ledger = nil
+	s.slot = 0
+	s.mismatch = false
+	s.literal = 0
+	initForm := uint16(1)
+	if g.members != nil {
+		initForm = g.members.terms.forms.initOff()
+	} else if g.fields.forms != nil {
+		initForm = g.fields.forms.initOff()
+	}
+	s.listSpelling = listSpelling{formState: initForm}
+	s.memberStart = 0
+	s.nameSideState = 1
+	s.event = ListEvent{ListPair: ListPair{Start: at, Equal: -1, First: !r.afterSeparator}}
+	s.head, s.actions = r.headStart, 0
+	s.tail = 0
+	s.pendingClasses = 0
+	s.nameState, s.starts = 0, m.starts|m.anchored
+	s.seen = 0
+	s.shape, s.hash = 0, 2166136261
+	s.invalid = 0
+	s.lastHead = 0
+	s.prefixAt = -1
+	if g.fragment != nil && g.compact == nil {
+		s.fragment = wordState{}
+		s.bounds, s.trimBounds = 0, 0
+		s.lastKind = 0
+	}
+	s.fragWords = 0
+	s.left, s.right, s.forms, s.extra = false, false, false, extra && g.extra != nil
+	s.extraState, s.extraEnd = 0, 0
+	if s.object {
+		s.obj = objectStream{}
+		s.object = false
 	}
 	if m := g.members; m != nil {
-		r.pair.memberStart = at
-		r.pair.marks = m.terms.windows.start()
+		s.memberStart = at
+		s.marks = m.terms.windows.start()
 	}
 }
 
@@ -326,7 +407,7 @@ func (r *ListReader) acceptPairByte(b byte, at int, space bool, raw []byte, name
 				}
 			} else {
 				s.memberStart = at + 1
-				s.listSpelling = listSpelling{formState: 1, marks: m.terms.windows.start()}
+				s.listSpelling = listSpelling{formState: m.terms.forms.initOff(), marks: m.terms.windows.start()}
 			}
 		}
 		r.proof.release()
@@ -340,17 +421,23 @@ func (r *ListReader) acceptPairByte(b byte, at int, space bool, raw []byte, name
 	}
 }
 
+// A compact key prefix and a scalar key consume the same spelling
+// subscribers. Offsets from the compressed alphabet remain private.
+func (s *listScan) nameSubscriptions(g *ListProgram, b byte) {
+	if g.sketch != nil {
+		s.sketch = spellingNext(s.sketch, b)
+	}
+	if s.auxiliary != 0 {
+		s.auxiliary = g.nameAux.stepOff(s.auxiliary, b)
+	}
+}
+
 func (s *listScan) name(g *ListProgram, b byte, at int, space bool, proof *listCheckpoint) {
 	m := g.fields.names
 	sym := &m.key[b]
 	s.shape += sym.shape
 	s.hash = (s.hash ^ uint32(b)) * 16777619
-	if g.sketch != nil {
-		s.sketch = spellingNext(s.sketch, b)
-	}
-	if s.auxiliary != 0 {
-		s.auxiliary = g.nameAux.next[s.auxiliary][b]
-	}
+	s.nameSubscriptions(g, b)
 	if d := g.compact; d != nil {
 		s.head = d.step(s.head, d.symbol[b])
 		if d.phrase != nil && !s.event.First {
@@ -433,7 +520,7 @@ func (s *listScan) equal(g *ListProgram, at int, raw []byte, names *ListNames, s
 			e.NameForms = d.nameSideOut[s.nameSideState]
 		}
 		if s.auxiliary != 0 {
-			e.NameForms |= g.nameAux.output[s.auxiliary]
+			e.NameForms |= g.nameAux.outOff(s.auxiliary)
 		}
 		e.NameMatch = s.actions&listHeadContains != 0 || last.exact
 		e.BadName = s.actions&listHeadInvalid != 0 || e.Start == at
@@ -488,6 +575,9 @@ func (s *listScan) value(g *ListProgram, b byte, i int, space bool) {
 	if i == 0 {
 		s.left = p.table[b]&listQuote != 0
 		s.object = b == '%' && p.objects != nil
+		if s.object {
+			s.obj = objectStream{}
+		}
 	}
 	if !space {
 		s.right = p.table[b]&listQuote != 0
@@ -599,7 +689,7 @@ func (r *ListReader) complete(end int, out *ListEvent, raw []byte) {
 				e.Value = ListValue{}
 			} else {
 				e.Value.Known, e.Value.FormsKnown = true, true
-				e.Value.Forms = p.forms.output[s.formState]
+				e.Value.Forms = p.forms.outOff(s.formState)
 				g.object.publish(e, s.extraState)
 			}
 			if e.Value.FormsKnown {
@@ -680,4 +770,53 @@ func (e *ListEvent) commitFragment(f *GrammarPlan, bounds uint32) {
 		Words: e.FragmentWords, Classes: f.lex.classify(e.FragmentWords), Boundaries: bounds | MorphBoundEOF}}}}
 	action.commit()
 	e.FragmentFacts |= action.field.Facts
+}
+
+// The source value and the selected member may start at different
+// offsets. Bound a span by BOTH subscriptions. The selection cursor
+// advances the member-relative form and window state. The parent
+// owns the actual field end, spelling mask and member endpoint.
+func (r *ListReader) runValue(run *spanProgram, src []byte, b byte) (int, byte) {
+	p := r.projection
+	s := &p.stream
+	if s.terminalActive || p.terminal != nil && p.terminal.active || s.listeners != nil || p.padding.n != 0 || s.sequence != nil ||
+		!s.raw.haveIdent && s.raw.quote == 0 && !s.raw.expr.number.active {
+		return 0, b
+	}
+	l := &r.pair
+	offset := r.pos - l.event.Equal - 1
+	if offset <= 0 || s.field.Raw.Bytes != offset || l.literal != 0 || l.event.ValueID != 0 ||
+		l.ledger != nil && l.event.Duplicate && !l.mismatch || l.object || l.extra {
+		return 0, b
+	}
+	var spec *listActions
+	stop, at := len(src), offset
+	if l.forms {
+		spec = r.grammar.fields
+		if spec.limit != 0 {
+			stop = min(stop, spec.limit-offset)
+		}
+	}
+	if m := r.grammar.members; m != nil {
+		at = r.pos - l.memberStart
+		spec = m.terms
+		stop = min(stop, m.limit-at)
+		if spec.limit != 0 {
+			stop = min(stop, spec.limit-at)
+		}
+	}
+	if stop < 3 {
+		return 0, b
+	}
+	n, next := s.runSymbols(run, src[:stop], b, s.field.RawEnd, nil, false, l, spec, at)
+	if n > 0 {
+		l.event.End = r.pos + n
+		if l.forms {
+			l.event.Value.Mask = [2]uint64{s.field.Raw.Mask[0], s.field.Raw.Mask[1]}
+		}
+		if n == stop && stop < len(src) {
+			next = src[n]
+		}
+	}
+	return n, next
 }

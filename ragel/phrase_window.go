@@ -55,9 +55,13 @@ func (w *phraseWindow) configure(s PhraseWindow, limit int) error {
 }
 
 func (s *phraseCursor) putLexical(p *PhrasePlan, row *phraseRow, b byte) {
-	s.q = row.forms.next[s.q][b]
+	if s.q != 0 {
+		s.q = row.forms.stepOff(s.q, b)
+	}
 	for k := range row.extra {
-		s.qHi[k] = row.extra[k].forms.next[s.qHi[k]][b]
+		if s.qHi[k] != 0 {
+			s.qHi[k] = row.extra[k].forms.stepOff(s.qHi[k], b)
+		}
 	}
 	s.width++
 	if s.q != 0 && len(row.windows) != 0 {
@@ -69,7 +73,8 @@ func (s *phraseCursor) putLexical(p *PhrasePlan, row *phraseRow, b byte) {
 }
 
 func (s *phraseCursor) advanceWindows(row *phraseRow, b byte) {
-	out := row.forms.output[s.q]
+	s.usedMarks = true
+	out := row.forms.outOff(s.q)
 	for i := range row.windows {
 		w, x := &row.windows[i], &s.marks[i]
 		if x.closed {
@@ -77,10 +82,10 @@ func (s *phraseCursor) advanceWindows(row *phraseRow, b byte) {
 		}
 		if !x.active {
 			if w.start == 0 {
-				x.active, x.q = true, 1
+				x.active, x.q = true, w.m.initOff()
 			} else {
 				if out&w.start != 0 {
-					x.active, x.q, x.lo, x.hi = true, 1, s.width, s.width
+					x.active, x.q, x.lo, x.hi = true, w.m.initOff(), s.width, s.width
 				}
 				continue
 			}
@@ -100,8 +105,8 @@ func (s *phraseCursor) advanceWindows(row *phraseRow, b byte) {
 		if w.name {
 			x.label.push(b)
 		}
-		if w.m != nil {
-			x.q = w.m.next[x.q][b]
+		if w.m != nil && x.q != 0 {
+			x.q = w.m.stepOff(x.q, b)
 		}
 	}
 }
@@ -113,7 +118,7 @@ func (s *phraseCursor) selected(row *phraseRow, required uint8) bool {
 		}
 		w, x := &row.windows[i], &s.marks[i]
 		n := x.hi - x.lo
-		if !x.active || n < w.min || n > w.max || w.name && !x.label.qualified(n) || w.m != nil && w.m.output[x.q] == 0 {
+		if !x.active || n < w.min || n > w.max || w.name && !x.label.qualified(n) || w.m != nil && w.m.outOff(x.q) == 0 {
 			return false
 		}
 	}

@@ -16,28 +16,36 @@ type flowField struct {
 	stream        *GrammarStream
 	alias         GrammarView
 	forkAt        int
+	rawDirty      bool
 }
 
 func (f *flowField) open(s *GrammarStream, rec *flowRoute, id FlowIdentity) {
 	f.stream, f.id, f.role, f.item = s, id, rec.role, nil
-	f.actions.reset(rec.actions)
+	if rec.actions != nil || f.actions.plan != nil || f.actions.borrowed || f.actions.status != 0 {
+		f.actions.reset(rec.actions)
+	}
 	f.effective = nil
 	if rec.actions != nil && rec.actions.selection != nil {
 		if f.selection == nil {
 			f.selection = new(actionSelection)
 		}
 		f.selection.reset(rec.actions.selection)
-	} else if f.selection != nil {
+	} else if f.selection != nil && f.selection.plan != nil {
 		f.selection.reset(nil)
 	}
-	f.grams.reset(rec.grams)
+	if rec.grams != nil || f.grams.plan != nil || f.grams.status != 0 || f.grams.indexStatus != 0 || len(f.grams.units) != 0 {
+		f.grams.reset(rec.grams)
+	}
 	if !rec.effective && rec.grams != nil && rec.grams.percent && s.field.Derived.View != PercentView {
 		f.grams.status = Invalid
 		f.grams.indexStatus = Invalid
 	}
-	f.raw.reset(rec, &f.rolls[0], &f.distributions[0])
-	if rec.phrase != nil {
-		f.raw.phrase = f.phrases[0].start(rec.phrase)
+	if !rec.emptyFold || f.rawDirty {
+		f.raw.reset(rec, &f.rolls[0], &f.distributions[0])
+		if rec.phrase != nil {
+			f.raw.phrase = f.phrases[0].start(rec.phrase)
+		}
+		f.rawDirty = !rec.emptyFold
 	}
 	f.forkAt = -1
 	f.alias = s.field.Derived.View
@@ -48,7 +56,17 @@ func (f *flowField) fork() {
 	f.alias = RawView
 	f.decoded = f.raw
 	if x := f.raw.phrase; x != nil {
-		f.phrases[1] = *x
+		if x.stopped && !x.cursor.usedCall {
+			f.phrases[1].plan = x.plan
+			f.phrases[1].done = x.done
+			f.phrases[1].stopped = true
+			f.phrases[1].cursor.reset(x.cursor.row)
+			f.phrases[1].cursor.entered = x.cursor.entered
+			f.phrases[1].cursor.over = x.cursor.over
+			f.phrases[1].cursor.n = x.cursor.n
+		} else {
+			f.phrases[1] = *x
+		}
 		f.decoded.phrase = &f.phrases[1]
 	}
 	if d := f.raw.dist; d != nil {
@@ -58,9 +76,10 @@ func (f *flowField) fork() {
 	if roll := f.raw.roll; roll != nil {
 		f.decoded.roll = &f.rolls[1]
 		if roll.plan != nil {
-			f.rolls[1] = *roll
+			roll.forkTo(&f.rolls[1])
 		} else {
 			f.rolls[1].plan = nil
+			f.rolls[1].histogram = false
 		}
 	}
 }

@@ -39,7 +39,7 @@ func (p *listActions) valueFacts(n int, state uint16, lo, hi uint64, words listW
 	v := ListValue{Known: true, Mask: [2]uint64{lo, hi}}
 	if state == 0 || p.formLimit == 0 || n <= p.formLimit {
 		v.FormsKnown = true
-		v.Forms = p.forms.output[state] | flags
+		v.Forms = p.forms.outOff(state) | flags
 		words.publish(p.contains, &v)
 	}
 	return v

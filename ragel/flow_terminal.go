@@ -26,7 +26,7 @@ func (f *flowFold) endColumn(n int, roll *rollupState, alphabet *[4]uint64) (Ter
 	if f.forms == nil || f.word == nil || roll == nil {
 		return TerminalFacts{}, false
 	}
-	out := TerminalFacts{Forms: f.forms.output[f.state], RunHits: f.run.span.Hits, FollowedHits: f.followed}
+	out := TerminalFacts{Forms: f.forms.outOff(f.state), RunHits: f.run.span.Hits, FollowedHits: f.followed}
 	if f.whole && n != 0 {
 		out.Word = FlowWord{Tags: f.run.span.Tags, Hits: f.run.span.Hits, Whole: true}
 	}

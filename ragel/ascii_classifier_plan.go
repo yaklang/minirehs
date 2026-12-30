@@ -26,12 +26,60 @@ func compileClassifier(states []*asciiSubset) *ASCIIClassifier {
 		class[c] = id
 	}
 	group, roots := classifierClasses(states, reps[1:])
-	m := &ASCIIClassifier{next: make([][256]uint16, len(roots)), output: make([]uint64, len(roots))}
+	m := &ASCIIClassifier{
+		next:     make([][256]uint16, len(roots)),
+		output:   make([]uint64, len(roots)),
+		selfMask: make([][2]uint64, len(roots)),
+	}
+	m.selfMask[0] = [2]uint64{^uint64(0), ^uint64(0)}
 	for id := 1; id < len(roots); id++ {
 		s := states[roots[id]]
 		m.output[id] = s.output
+		var sm0, sm1 uint64
 		for c, dst := range s.next {
-			m.next[id][c] = group[classifierRow(dst)]
+			to := group[classifierRow(dst)]
+			m.next[id][c] = to
+			if to == uint16(id) {
+				if c < 64 {
+					sm0 |= uint64(1) << uint(c)
+				} else {
+					sm1 |= uint64(1) << uint(c-64)
+				}
+			}
+		}
+		m.selfMask[id] = [2]uint64{sm0, sm1}
+	}
+	// Re-intern columns on the minimized DFA and build pre-multiplied flat table
+	// whenever len(roots)*numClasses fits in uint16.
+	minBuf := make([]byte, 2*len(roots))
+	minCols := map[string]byte{string(minBuf): 0}
+	minReps := []byte{128}
+	for c := 0; c < 128; c++ {
+		for id := 0; id < len(roots); id++ {
+			binary.LittleEndian.PutUint16(minBuf[2*id:], m.next[id][c])
+		}
+		cid, ok := minCols[string(minBuf)]
+		if !ok {
+			cid = byte(len(minReps))
+			minCols[string(minBuf)] = cid
+			minReps = append(minReps, byte(c))
+		}
+		m.alpha[c] = cid
+	}
+	w := len(minReps)
+	if len(roots) >= 2 && w >= 1 && len(roots)*w <= 65535 {
+		m.stride = uint16(w)
+		m.startOff = uint16(w)
+		m.magic = ((uint64(1) << 32) + uint64(w) - 1) / uint64(w)
+		m.flat = make([]uint16, len(roots)*w)
+		for id := 1; id < len(roots); id++ {
+			base := id * w
+			for cid, rep := range minReps {
+				if cid == 0 {
+					continue
+				}
+				m.flat[base+cid] = m.next[id][rep] * uint16(w)
+			}
 		}
 	}
 	m.blocks = compileClassifierBlocks(m.next, class, reps, len(states)+1-len(roots))

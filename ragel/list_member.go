@@ -48,7 +48,7 @@ type listSpelling struct {
 
 func (s *listSpelling) step(p *listActions, i int, b byte) {
 	if s.formState != 0 {
-		s.formState = p.forms.next[s.formState][b]
+		s.formState = p.forms.stepOff(s.formState, b)
 	}
 	s.marks.step(p.windows, i, b)
 	if p.contains != nil {
@@ -64,7 +64,7 @@ func (s *listSpelling) result(m *memberProjection, n int) ListFormEvidence {
 		return ListFormEvidence{Overflow: true}
 	}
 	p := m.terms
-	v := ListValue{FormsKnown: true, Forms: p.forms.output[s.formState] | s.marks.bits}
+	v := ListValue{FormsKnown: true, Forms: p.forms.outOff(s.formState) | s.marks.bits}
 	s.words.publish(p.contains, &v)
 	return ListFormEvidence{Flags: v.Forms, Known: true}
 }

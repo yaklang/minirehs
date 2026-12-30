@@ -211,6 +211,7 @@ type GrammarStream struct {
 	active         bool
 	joined         bool
 	terminalActive bool
+	derivedDirty   bool
 }
 
 type grammarEval struct {
@@ -234,7 +235,30 @@ func (s *GrammarStream) Reset(p *GrammarPlan, observe func(GrammarEvent)) {
 	if p == nil {
 		observe = nil
 	}
-	*s = GrammarStream{grammarEval: grammarEval{plan: p}, observe: observe}
+	s.guard, s.check = nil, 0
+	s.observe = observe
+	s.tree = nil
+	s.listeners = nil
+	s.sequence = nil
+	s.stats = GrammarStats{}
+	s.escape = grammarEscape{}
+	s.json = jsonDecoder{}
+	s.active, s.joined, s.terminalActive = false, false, false
+	s.media = MediaReference{}
+	s.plan = p
+	s.prior, s.uncertain = 0, 0
+	s.truncated = false
+	if s.derivedDirty {
+		s.field.Derived = ViewFacts{}
+		s.derivedDirty = false
+	}
+	s.field.Raw = ViewFacts{}
+	s.field.RawStart, s.field.RawEnd = 0, 0
+	s.field.Known, s.field.Facts = 0, 0
+	s.field.Role, s.field.Active, s.field.Status = 0, 0, 0
+	s.field.Scope = Scope{}
+	s.field.Ordinal = 0
+	s.field.Discontinuous = false
 }
 func (s *GrammarStream) Stats() GrammarStats { return s.stats }
 
@@ -254,41 +278,78 @@ func (s *GrammarStream) Begin(role Role, rawStart int) error {
 	s.active = true
 	s.truncated = false
 	s.joined = false
-	s.field.FieldFacts = FieldFacts{Role: role, RawStart: rawStart, RawEnd: rawStart, Active: s.plan.start.forRole(role)}
-	sel := s.plan.selection
-	s.terminalActive = s.listeners == nil && s.plan.terminal != nil && (sel == nil || sel.role == role)
-	s.raw.begin(s)
-	s.escape = grammarEscape{}
-	s.json = jsonDecoder{}
-	clear(s.evaluated[:len(s.plan.nodes)])
-	for _, tr := range s.plan.triggers {
-		switch s.eval(tr.node) {
-		case matched:
-			s.field.Active |= tr.enable
-		case unavailable:
-			s.field.Status |= Invalid
+	active := s.plan.start.forRole(role)
+	f := &s.field.FieldFacts
+	f.RawStart, f.RawEnd = rawStart, rawStart
+	f.Known, f.Facts = 0, 0
+	f.Role, f.Active, f.Status = role, active, 0
+	r := &f.Raw
+	if r.HasTerminal {
+		r.Terminal = TerminalFacts{}
+		r.HasTerminal = false
+	}
+	r.Words, r.Islands = 0, 0
+	if s.plan.surface != nil || r.Surface.Committed {
+		r.Surface = SurfaceFacts{}
+	}
+	if s.plan.expr != nil || r.Expr.State != Unsubscribed {
+		if r.Expr.Activations != 0 || r.Expr.Numbers != 0 || r.Expr.Status != 0 {
+			r.Expr = ExpressionFacts{}
+		} else {
+			r.Expr.State = Unsubscribed
 		}
 	}
-	if s.plan.expr != nil && s.field.Active&ProjectIslands != 0 {
-		s.field.Raw.Expr.State = Dormant
+	r.Classes = 0
+	r.Mask = [4]uint64{}
+	r.Boundaries = 0
+	r.Transform, r.Delivery, r.Status = 0, 0, 0
+	r.Bytes, r.Atoms, r.Groups = 0, 0, 0
+	r.View = RawView
+	if s.derivedDirty {
+		f.Derived = ViewFacts{}
+		s.derivedDirty = false
 	}
-	switch s.field.Active & grammarDecoders {
+	sel := s.plan.selection
+	s.terminalActive = s.listeners == nil && s.plan.terminal != nil && (sel == nil || sel.role == role)
+	if len(s.plan.triggers) != 0 || len(s.plan.rules) != 0 {
+		clear(s.evaluated[:len(s.plan.nodes)])
+		for _, tr := range s.plan.triggers {
+			switch s.eval(tr.node) {
+			case matched:
+				f.Active |= tr.enable
+			case unavailable:
+				f.Status |= Invalid
+			}
+		}
+	}
+	s.raw.begin(s)
+	if s.plan.expr != nil && f.Active&ProjectIslands != 0 {
+		r.Expr.State = Dormant
+	}
+	switch f.Active & grammarDecoders {
 	case 0:
 	case ProjectPercent:
-		s.field.Derived.View = PercentView
+		f.Derived.View = PercentView
+		s.escape = grammarEscape{}
 	case ProjectForm:
-		s.field.Derived.View = FormView
+		f.Derived.View = FormView
+		s.escape = grammarEscape{}
 	case ProjectJSON:
-		s.field.Derived.View = JSONView
+		f.Derived.View = JSONView
+		s.json = jsonDecoder{}
 	default:
 		// Ambiguous transport. Raw evidence survives unchanged.
-		s.field.Status |= Invalid | Recovered
-		s.field.Active &^= grammarDecoders
+		f.Status |= Invalid | Recovered
+		f.Active &^= grammarDecoders
 		s.stats.Recoveries++
 	}
-	if s.field.Derived.View != RawView {
-		s.field.Derived.Expr.State = s.field.Raw.Expr.State
-		s.joined = s.field.Active&ProjectIslands != 0 || s.listeners != nil
+	if s.escape.n != 0 || s.escape.unbound {
+		s.escape = grammarEscape{}
+	}
+	if f.Derived.View != RawView {
+		s.derivedDirty = true
+		f.Derived.Expr.State = r.Expr.State
+		s.joined = f.Active&ProjectIslands != 0 || s.listeners != nil
 		// Fork overwrites the whole lane. Joined readers can only ask if
 		// a view is stopped. Pending syntax is shared with the raw lane.
 		if s.joined {
@@ -298,6 +359,134 @@ func (s *GrammarStream) Begin(role Role, rawStart int) error {
 		}
 	}
 	return nil
+}
+
+func (s *GrammarStream) beginFraming(role Role, rawStart int) {
+	s.guard, s.check = nil, 1
+	s.active = true
+	s.truncated = false
+	s.joined = false
+	s.terminalActive = false
+	f := &s.field.FieldFacts
+	f.RawStart, f.RawEnd = rawStart, rawStart
+	f.Known, f.Facts = 0, 0
+	f.Role, f.Active, f.Status = role, 0, 0
+	r := &f.Raw
+	if r.HasTerminal {
+		r.Terminal = TerminalFacts{}
+		r.HasTerminal = false
+	}
+	r.Words, r.Islands = 0, 0
+	if r.Surface.Committed {
+		r.Surface = SurfaceFacts{}
+	}
+	if r.Expr.State != Unsubscribed {
+		if r.Expr.Activations != 0 || r.Expr.Numbers != 0 || r.Expr.Status != 0 {
+			r.Expr = ExpressionFacts{}
+		} else {
+			r.Expr.State = Unsubscribed
+		}
+	}
+	r.Classes = 0
+	r.Mask = [4]uint64{}
+	r.Boundaries = 0
+	r.Transform, r.Delivery, r.Status = 0, 0, 0
+	r.Bytes, r.Atoms, r.Groups = 0, 0, 0
+	r.View = RawView
+	if s.derivedDirty {
+		f.Derived = ViewFacts{}
+		s.derivedDirty = false
+	}
+	if len(s.plan.rules) != 0 {
+		clear(s.evaluated[:len(s.plan.nodes)])
+	}
+	if s.escape.n != 0 || s.escape.unbound {
+		s.escape = grammarEscape{}
+	}
+	l := &s.raw
+	l.ac = [2]uint16{}
+	l.prevIdent, l.right, l.suffix = 0, 0, 0
+	l.last, l.lastKind, l.quote = 0, 0, 0
+	l.haveIdent, l.escape, l.stopped = false, false, false
+	l.depth = 0
+	l.expr.pending, l.expr.number.active, l.expr.top = false, false, 0
+}
+
+func (s *GrammarStream) beginProbed(role Role, rawStart int, pr *edgeProbe) {
+	s.guard, s.check = pr.guard, 1
+	if s.sequence != nil {
+		s.sequence.begin(role, rawStart)
+	}
+	s.active = true
+	s.truncated = false
+	s.joined = false
+	f := &s.field.FieldFacts
+	f.RawStart, f.RawEnd = rawStart, rawStart
+	f.Known, f.Facts = 0, 0
+	f.Role, f.Active, f.Status = role, pr.active, 0
+	r := &f.Raw
+	if r.HasTerminal {
+		r.Terminal = TerminalFacts{}
+		r.HasTerminal = false
+	}
+	r.Words, r.Islands = 0, 0
+	r.Surface = SurfaceFacts{}
+	if s.plan.expr != nil || r.Expr.State != Unsubscribed {
+		if r.Expr.Activations != 0 || r.Expr.Numbers != 0 || r.Expr.Status != 0 {
+			r.Expr = ExpressionFacts{}
+		} else {
+			r.Expr.State = Unsubscribed
+		}
+	}
+	r.Classes = 0
+	r.Mask = [4]uint64{}
+	r.Boundaries = 0
+	r.Transform, r.Delivery, r.Status = 0, 0, 0
+	r.Bytes, r.Atoms, r.Groups = 0, 0, 0
+	r.View = RawView
+	if s.derivedDirty {
+		f.Derived = ViewFacts{}
+		s.derivedDirty = false
+	}
+	s.terminalActive = s.listeners == nil && s.plan.terminal != nil
+	if pr.hasRules {
+		clear(s.evaluated[:len(s.plan.nodes)])
+	}
+	s.raw.begin(s)
+	if s.plan.expr != nil && pr.active&ProjectIslands != 0 {
+		r.Expr.State = Dormant
+	}
+	switch pr.derivedView {
+	case RawView:
+		if s.escape.n != 0 || s.escape.unbound {
+			s.escape = grammarEscape{}
+		}
+	case JSONView:
+		f.Derived.View = JSONView
+		s.json = jsonDecoder{}
+		if s.escape.n != 0 || s.escape.unbound {
+			s.escape = grammarEscape{}
+		}
+		s.derivedDirty = true
+		f.Derived.Expr.State = r.Expr.State
+		s.joined = pr.active&ProjectIslands != 0 || s.listeners != nil
+		if s.joined {
+			s.derived.stopped = false
+		} else {
+			s.derived.begin(s)
+		}
+	default:
+		f.Derived.View = pr.derivedView
+		s.escape = grammarEscape{}
+		s.derivedDirty = true
+		f.Derived.Expr.State = r.Expr.State
+		s.joined = pr.active&ProjectIslands != 0 || s.listeners != nil
+		if s.joined {
+			s.derived.stopped = false
+		} else {
+			s.derived.begin(s)
+		}
+	}
 }
 
 // begin only clears live state. No inactive history or group can be
@@ -312,9 +501,59 @@ func (l *grammarLane) begin(s *GrammarStream) {
 	l.last, l.lastKind, l.quote = 0, 0, 0
 	l.haveIdent, l.escape, l.stopped = false, false, false
 	l.depth = 0
-	l.candidate = grammarHead{}
-	l.surfaceState = surfaceState{}
-	l.expr.reset()
+	if s.plan.surface != nil || s.field.Active&(ProjectGroups|ProjectIslands) != 0 {
+		l.candidate = grammarHead{}
+		st := &l.surfaceState
+		st.window = syntaxWindowAccum{}
+		st.seen = false
+		st.utf8 = 0
+		st.leading = 0
+		if st.dirtyParens {
+			st.levels = [8]int{}
+			st.counts = [8]int{}
+			st.dirtyParens = false
+		}
+		st.previous = 0
+		st.line, st.block, st.pending, st.maybeLine, st.tail, st.infix, st.priorMarker = false, false, false, false, false, false, false
+		if s.plan.expr != nil {
+			l.expr.reset()
+		}
+	}
+}
+
+func (l *grammarLane) forkTo(dst *grammarLane, s *GrammarStream) {
+	if s.terminalActive {
+		dst.terminal = l.terminal
+		l.aggregate.forkTo(&dst.aggregate)
+	}
+	dst.wordState = l.wordState
+	if s.emitting() {
+		dst.rawStarts = l.rawStarts
+	}
+	dst.lastKind = l.lastKind
+	dst.haveIdent = l.haveIdent
+	dst.candidate = l.candidate
+	dst.surfaceCursor = l.surfaceCursor
+	if s.plan.expr != nil {
+		dst.expr.top, dst.expr.groups = l.expr.top, l.expr.groups
+		if l.expr.top > 0 {
+			copy(dst.expr.stack[:l.expr.top], l.expr.stack[:l.expr.top])
+		}
+		dst.expr.value = l.expr.value
+		dst.expr.number = l.expr.number
+		dst.expr.pending = l.expr.pending
+		dst.expr.token = l.expr.token
+		dst.expr.symbol = l.expr.symbol
+		dst.expr.gap = l.expr.gap
+		dst.expr.quote = l.expr.quote
+		dst.expr.headRef, dst.expr.bodyRef = l.expr.headRef, l.expr.bodyRef
+	}
+	dst.identStart, dst.identRaw = l.identStart, l.identRaw
+	if l.depth > 0 {
+		copy(dst.groups[:l.depth], l.groups[:l.depth])
+	}
+	dst.depth = l.depth
+	dst.stopped = l.stopped
 }
 
 // Status reports whether more bytes could change a pending boundary,
@@ -408,7 +647,7 @@ func (s *GrammarStream) acceptSymbol(b byte, transported bool) {
 		if s.listeners != nil {
 			s.listeners.fork()
 		}
-		s.derived = s.raw
+		s.raw.forkTo(&s.derived, s)
 		s.aliasRaw(view)
 	}
 	if s.listeners != nil {
@@ -689,22 +928,142 @@ var identClass = func() (a [256]bool) {
 
 func grammarIdent(b byte) bool { return identClass[b] }
 
+const (
+	laneSlow uint8 = iota
+	lanePlainAlpha
+	lanePlainDigit
+	lanePlainSpace
+	lanePlainPunct
+)
+
+type laneByteOp struct {
+	win            uint64
+	surfFlags      uint16
+	lexAlpha       uint8
+	kind           uint8
+	ident          bool
+	counted        bool
+	trim           bool
+	hasExprOp      bool
+	lookaheadPunct bool
+	total0         int8
+	total1         int8
+	totalsMore     uint8
+	islandGap      uint8
+	exprGap        GapFlags
+}
+
+func (p *GrammarPlan) noTwoByteToken(b, nextB, prevLast byte) bool {
+	t := p.surface
+	if len(t.LineOpen) == 2 && b == t.LineOpen[0] && nextB == t.LineOpen[1] && (t.ExceptBeforeLine == 0 || prevLast != t.ExceptBeforeLine) {
+		return false
+	}
+	if len(t.BlockOpen) == 2 && b == t.BlockOpen[0] && nextB == t.BlockOpen[1] {
+		return false
+	}
+	if ep := p.expr; ep != nil {
+		if ep.numeric[b] == numPoint && ep.numeric[nextB] == numDigit {
+			return false
+		}
+		if tail := ep.ops[b].tail; tail != nil && tail[nextB] != (opChoices{}) {
+			return false
+		}
+	}
+	return true
+}
+
+func (p *GrammarPlan) compileLaneOps() {
+	t := p.surface
+	j := p.lex.combined
+	for i := 0; i < 256; i++ {
+		b := byte(i)
+		op := laneByteOp{
+			ident:  grammarIdent(b),
+			total0: -1,
+			total1: -1,
+		}
+		if j != nil {
+			op.lexAlpha = j.alpha[b]
+		}
+		if t == nil {
+			p.laneOps[i] = op
+			continue
+		}
+		if t.Syntax {
+			op.win = syntaxWindowTable[b]
+		}
+		op.surfFlags = t.Flags[b]
+		op.counted = t.Counted[b]
+		op.trim = t.Trim[b]
+		if mask := t.Totals[b]; mask != 0 {
+			b0 := bits.TrailingZeros8(mask)
+			op.total0 = int8(b0)
+			mask &= mask - 1
+			if mask != 0 {
+				b1 := bits.TrailingZeros8(mask)
+				op.total1 = int8(b1)
+				op.totalsMore = mask & (mask - 1)
+			}
+		}
+		op.islandGap = gapBit(b)
+		if b < 128 && t.paren[b] == 0 && t.flags[b]&surfaceQuote == 0 && b != t.Escape &&
+			b != '(' && b != '[' && b != '{' && b != ')' && b != ']' && b != '}' &&
+			(p.islands == nil || p.islands.groups[b] == nil) {
+			noCommentHead := (len(t.LineOpen) == 0 || b != t.LineOpen[0]) && (len(t.BlockOpen) == 0 || b != t.BlockOpen[0])
+			if op.ident && !op.trim && noCommentHead {
+				if b >= '0' && b <= '9' {
+					op.kind = lanePlainDigit
+				} else {
+					op.kind = lanePlainAlpha
+				}
+			} else if !op.ident && (p.expr == nil || (b != p.expr.open && b != p.expr.close && (b != p.expr.argument || b == 0))) {
+				if (op.islandGap != 0 || b < 32 || b == 127) && noCommentHead {
+					g := GapSpace
+					if b == '\n' || b == '\r' {
+						g = GapLine
+					} else if b != ' ' && b != '\t' {
+						g = GapControl
+					}
+					op.exprGap = g
+					op.kind = lanePlainSpace
+				} else if b != '%' && op.islandGap == 0 && b >= 32 && b != 127 {
+					if p.expr != nil {
+						c := p.expr.ops[b].opChoices
+						op.hasExprOp = c.before.code != 0 || c.after.code != 0
+					}
+					if noCommentHead && (p.expr == nil || (p.expr.numeric[b] != numPoint && p.expr.ops[b].tail == nil)) {
+						op.kind = lanePlainPunct
+					} else {
+						op.lookaheadPunct = true
+					}
+				}
+			}
+		}
+		p.laneOps[i] = op
+	}
+}
+
 func (l *grammarLane) consume(s *GrammarStream, v *ViewFacts, b byte, start, end int) {
+	l.consumeLookahead(s, v, b, start, end, false, 0)
+}
+
+func (l *grammarLane) consumeLookahead(s *GrammarStream, v *ViewFacts, b byte, start, end int, hasNext bool, nextB byte) {
 	if s.terminalActive {
 		l.terminal.projectWord(b)
 		// A derived spelling may diverge first. Only the raw DFA can
 		// prove that neither fold has a consumer for any suffix.
-		if d := s.plan.selection; d != nil && l == &s.raw && !d.live[l.terminal.state] {
+		if d := s.plan.selection; d != nil && l == &s.raw && !d.live[l.terminal.forms.stateID(l.terminal.state)] {
 			s.terminalActive = false
 		} else if l.aggregate.histogram {
 			l.aggregate.wide[b]++
 			l.aggregate.out.Width++
-		} else if l.aggregate.plan != nil {
+		} else if l.aggregate.plan != nil && !l.aggregate.finalized {
 			l.aggregate.put(b)
 		}
 	}
 	lex := &s.plan.lex
-	ident := grammarIdent(b)
+	op := &s.plan.laneOps[b]
+	ident := op.ident
 	if l.right != 0 {
 		if !ident {
 			l.accept(s, v, l.right, start)
@@ -714,7 +1073,8 @@ func (l *grammarLane) consume(s *GrammarStream, v *ViewFacts, b byte, start, end
 	i := v.Bytes
 	bit := uint64(1) << (b & 63)
 	mask := &v.Mask[b>>6]
-	l.surfaceState.seen = *mask&bit != 0
+	seen := *mask&bit != 0
+	l.surfaceState.seen = seen
 	*mask |= bit
 	step := shapeStep[l.lastKind&31][b]
 	v.Atoms += int(step.add)
@@ -722,72 +1082,109 @@ func (l *grammarLane) consume(s *GrammarStream, v *ViewFacts, b byte, start, end
 	l.lastKind = step.kind
 
 	if t := s.plan.surface; t != nil || s.field.Active&(ProjectGroups|ProjectIslands) != 0 {
-		// Skip structural transitions only for an identifier start or
-		// continuation free of pending grammar or encoding actions.
 		st := &l.surfaceState
-		// Inside a quoted span an ordinary byte updates only surface
-		// counters. Infix, escaping and UTF-8 transitions still need the
-		// full automaton. Outside it the same fold extends an identifier.
-		plain := t != nil && t.plain[b] && !st.pending && !st.line && !st.block && !st.infix && (st.utf8 == 0 || st.utf8 == 12)
-		if plain && l.quote != 0 {
-			plain = !l.escape && t.Escape != b
-		} else if plain {
-			// A terminal encoding atom has no pending numeric value. An
-			// observed stream must still emit its transport event. Preserve
-			// the local grammar for incomplete operators or ambiguous input.
-			number := &l.expr.number
-			switch {
-			case s.escape.n == 2:
-				plain = s.escape.unbound && s.escape.digit >= 0 && v.View == RawView && v.Expr.State != Unsubscribed && !s.emitting()
-				if plain {
-					number.active = false
-					l.haveIdent = false
-					l.candidate.valid = false
-				}
-			case l.expr.pending:
-				plain = false
-			case v.Expr.State != Unsubscribed && !l.haveIdent && b >= '0' && b <= '9':
-				sp := GrammarSpan{start, end, i, i + 1}
-				if number.active {
-					number.take(s.plan.expr, b, sp)
-				} else {
-					number.start(sp, b, false)
-				}
-				l.candidate.valid = false
-			case number.active:
-				plain = false
-			case !l.haveIdent:
-				plain = (b < '0' || b > '9') && s.field.Active&(ProjectGroups|ProjectIslands) != 0
-				if plain {
-					if s.field.Active&ProjectIslands != 0 {
-						l.candidate = grammarHead{valid: true}
-					}
-					l.haveIdent = true
-					l.identStart, l.identRaw = i, start
-				}
-			}
+		fastKind := op.kind
+		if fastKind == laneSlow && hasNext && op.lookaheadPunct && l.quote == 0 && !st.pending && !st.line && !st.block && !st.infix && st.utf8 == 0 && !l.escape && !l.expr.pending && !l.expr.number.active && s.escape.n != 2 && s.plan.noTwoByteToken(b, nextB, l.last) {
+			fastKind = lanePlainPunct
 		}
-		if plain {
+		if fastKind != laneSlow && !st.pending && !st.line && !st.block && !st.infix && st.utf8 == 0 && !l.escape && !l.expr.pending && !l.expr.number.active && s.escape.n != 2 {
 			st.previous = l.last
-			if l.quote == 0 {
-				st.maybeLine = false
-			}
-			v.Surface.Flags |= t.Flags[b]
+			v.Surface.Flags |= op.surfFlags
 			if t.Syntax {
-				st.window.push(i, b)
+				st.window.cur += op.win
+				if i&31 == 31 {
+					if i >= 63 {
+						st.window.consider(i + 1)
+					}
+					st.window.prev, st.window.cur = st.window.cur, 0
+				}
 			}
-			v.Surface.Trimmed = i + 1 - st.leading
-			for totals := t.Totals[b]; totals != 0; totals &= totals - 1 {
-				v.Surface.Totals[bits.TrailingZeros8(totals)]++
+			if op.total0 >= 0 {
+				v.Surface.Totals[op.total0]++
+				if op.total1 >= 0 {
+					v.Surface.Totals[op.total1]++
+					for m := op.totalsMore; m != 0; m &= m - 1 {
+						v.Surface.Totals[bits.TrailingZeros8(m)]++
+					}
+				}
 			}
-			if t.Counted[b] {
+			if op.trim {
+				if v.Surface.Trimmed == 0 {
+					st.leading++
+				}
+			} else {
+				v.Surface.Trimmed = i + 1 - st.leading
+			}
+			if op.counted {
 				v.Surface.Count++
-				if !st.seen {
+				if !seen {
 					v.Surface.Distinct++
 				}
 			}
 			if v.Words&t.Interior != 0 {
 				st.priorMarker = true
+			}
+			if l.quote == 0 {
+				st.maybeLine = false
+				active := s.field.Active
+				switch fastKind {
+				case lanePlainAlpha:
+					if !l.haveIdent && active&(ProjectGroups|ProjectIslands) != 0 {
+						if active&ProjectIslands != 0 {
+							l.candidate = grammarHead{valid: true}
+						}
+						l.identStart, l.identRaw = i, start
+						l.haveIdent = true
+					}
+				case lanePlainDigit:
+					if !l.haveIdent {
+						if v.Expr.State != Unsubscribed {
+							l.expr.number.start(GrammarSpan{start, end, i, i + 1}, b, false)
+							l.candidate.valid = false
+						} else if active&(ProjectGroups|ProjectIslands) != 0 {
+							if active&ProjectIslands != 0 {
+								l.candidate = grammarHead{valid: false}
+							}
+							l.identStart, l.identRaw = i, start
+							l.haveIdent = true
+						}
+					}
+				case lanePlainSpace:
+					if active&(ProjectGroups|ProjectIslands) != 0 {
+						if l.haveIdent && (v.Expr.State != Unsubscribed || active&ProjectIslands != 0) {
+							l.endIdentifier(s, v, start)
+						}
+						l.haveIdent = false
+						if v.Expr.State != Unsubscribed {
+							l.expr.addGap(s, v, op.exprGap, end-start != 1)
+						}
+						if active&ProjectIslands != 0 && l.candidate.valid {
+							if op.islandGap != 0 {
+								l.candidate.gaps |= op.islandGap
+							} else {
+								l.candidate.valid = false
+							}
+						}
+					}
+				case lanePlainPunct:
+					if active&(ProjectGroups|ProjectIslands) != 0 {
+						if l.haveIdent && (v.Expr.State != Unsubscribed || active&ProjectIslands != 0) {
+							l.endIdentifier(s, v, start)
+						}
+						l.haveIdent = false
+						l.candidate.valid = false
+						if v.Expr.State != Unsubscribed {
+							if op.hasExprOp {
+								l.expr.operation(s, v, s.plan.expr.ops[b].opChoices, GrammarSpan{start, end, i, i + 1})
+							} else if l.expr.top != 0 {
+								l.expr.boundary(s, v)
+							} else {
+								l.expr.value = exprOperand{}
+								l.expr.gap = 0
+							}
+						}
+					}
+				}
 			}
 		} else {
 			l.structure(s, v, b, start, end)
@@ -808,7 +1205,11 @@ func (l *grammarLane) consume(s *GrammarStream, v *ViewFacts, b byte, start, end
 		}
 		var hits, direct uint64
 		if j := lex.combined; j != nil {
-			hits = l.wordState.advanceJoint(j, b)
+			q := j.next[int(l.ac[0])+int(op.lexAlpha)]
+			l.ac[0] = q & 32767
+			if q >= 32768 {
+				hits = j.hits[(q&32767)>>(j.shift&15)]
+			}
 		} else {
 			hits = l.wordState.advancePair(lex, b)
 		}
@@ -978,7 +1379,7 @@ func (l *grammarLane) finish(s *GrammarStream, v *ViewFacts, end int) {
 				fold = &f.decoded
 			}
 			v.Terminal, v.HasTerminal = fold.endColumn(v.Bytes, fold.roll, &v.Mask)
-		} else if d := s.plan.selection; s.terminalActive && (d == nil || s.raw.terminal.forms.output[s.raw.terminal.state]&d.forms != 0) {
+		} else if d := s.plan.selection; s.terminalActive && (d == nil || s.raw.terminal.forms.outOff(s.raw.terminal.state)&d.forms != 0) {
 			v.Terminal, v.HasTerminal = l.terminal.endColumn(v.Bytes, &l.aggregate, &v.Mask)
 		}
 	}

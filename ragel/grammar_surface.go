@@ -128,14 +128,14 @@ type surfaceCursor struct {
 	escape       bool
 }
 type surfaceState struct {
-	window                                                    syntaxWindowAccum
-	seen                                                      bool
-	utf8                                                      uint8
-	leading                                                   int
-	levels                                                    [8]int
-	counts                                                    [8]int
-	previous                                                  byte
-	line, block, pending, maybeLine, tail, infix, priorMarker bool
+	window                                                                 syntaxWindowAccum
+	seen                                                                   bool
+	utf8                                                                   uint8
+	leading                                                                int
+	levels                                                                 [8]int
+	counts                                                                 [8]int
+	previous                                                               byte
+	line, block, pending, maybeLine, tail, infix, priorMarker, dirtyParens bool
 }
 
 // surface updates the quote state shared by local groups and counters.
@@ -171,6 +171,7 @@ func (l *surfaceCursor) surface(t *surfaceTable, v *ViewFacts, b byte) bool {
 		}
 	}
 	if q := t.paren[b]; q > 0 {
+		st.dirtyParens = true
 		st.levels[q-1]++
 		v.Surface.Depth = max(v.Surface.Depth, st.levels[q-1])
 	} else if q < 0 && st.levels[-q-1] != 0 {
@@ -238,6 +239,7 @@ func (l *surfaceCursor) surfaceTransition(t *surfaceTable, v *ViewFacts, b, prev
 	}
 	k := t.paren[b]
 	if k > 0 {
+		st.dirtyParens = true
 		st.counts[k-1]++
 		v.Surface.Imbalance++
 	} else if k < 0 {

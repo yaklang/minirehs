@@ -10,10 +10,16 @@ type numberState struct {
 }
 
 func (n *numberState) start(at GrammarSpan, b byte, point bool) {
-	*n = numberState{span: at, active: true, point: point}
+	n.span = at
+	n.frac, n.exponent = 0, 0
+	n.active, n.point = true, point
+	n.wide, n.hex, n.exp, n.sign, n.minus, n.expDigits = false, false, false, false, false, false
 	if !point {
 		n.value = int64(b - '0')
 		n.digits = 1
+	} else {
+		n.value = 0
+		n.digits = 0
 	}
 }
 

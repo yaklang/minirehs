@@ -11,10 +11,77 @@ import (
 // for framing or choosing a scan plan before allocating a full Scratch.
 type ASCIIClassifier struct {
 	// State zero absorbs all input. High bytes always transition to zero.
+	alpha       [256]byte
+	flat        []uint16
 	next        [][256]uint16
 	output      []uint64
+	selfMask    [][2]uint64
 	blocks      *classifierBlocks
+	magic       uint64
+	stride      uint16
+	startOff    uint16
 	maxLenLimit int // 0 = unbounded/cyclic; >0 = rejects len(input) >= maxLenLimit
+}
+
+func (m *ASCIIClassifier) initOff() uint16 {
+	if m == nil || len(m.next) < 2 {
+		return 0
+	}
+	if m.flat != nil {
+		return m.startOff
+	}
+	return 1
+}
+
+func (m *ASCIIClassifier) stepOff(off uint16, b byte) uint16 {
+	if m.flat != nil {
+		return m.flat[int(off)+int(m.alpha[b])]
+	}
+	return m.next[off][b]
+}
+
+func (m *ASCIIClassifier) stateID(off uint16) uint16 {
+	if m.flat != nil {
+		return uint16((uint64(off) * m.magic) >> 32)
+	}
+	return off
+}
+
+func (m *ASCIIClassifier) outOff(off uint16) uint64 {
+	if m.flat != nil {
+		return m.output[(uint64(off)*m.magic)>>32]
+	}
+	return m.output[off]
+}
+
+// advanceSpanOff advances pre-scaled state offset across an ASCII (<128) slice
+// whose exact byte presence bitmap is (mask0, mask1), stopping in O(1) as soon
+// as state enters dead state 0 or any state that self-loops on every byte in chunk.
+func (m *ASCIIClassifier) advanceSpanOff(off uint16, chunk []byte, mask0, mask1 uint64) uint16 {
+	sm := m.selfMask
+	id := m.stateID(off)
+	if int(id) < len(sm) && (mask0&^sm[id][0])|(mask1&^sm[id][1]) == 0 {
+		return off
+	}
+	if flat := m.flat; flat != nil {
+		alpha := &m.alpha
+		magic := m.magic
+		for _, b := range chunk {
+			off = flat[int(off)+int(alpha[b])]
+			id = uint16((uint64(off) * magic) >> 32)
+			if (mask0&^sm[id][0])|(mask1&^sm[id][1]) == 0 {
+				break
+			}
+		}
+		return off
+	}
+	for _, b := range chunk {
+		off = m.next[off][b]
+		if (mask0&^sm[off][0])|(mask1&^sm[off][1]) == 0 {
+			break
+		}
+	}
+	return off
 }
 
 // CompileASCIIClassifier builds one DFA for 1 to 64 whole-field expressions.
@@ -108,6 +175,19 @@ func (m *ASCIIClassifier) Classify(data []byte) uint64 {
 	if n == 0 {
 		return m.output[1]
 	}
+	if m.flat != nil && (n < 16 || m.blocks == nil) {
+		off := m.flat[int(m.startOff)+int(m.alpha[data[0]])]
+		if off == 0 {
+			return 0
+		}
+		for i := 1; i < n; i++ {
+			off = m.flat[int(off)+int(m.alpha[data[i]])]
+			if off == 0 {
+				return 0
+			}
+		}
+		return m.outOff(off)
+	}
 	state := m.next[1][data[0]]
 	if state == 0 {
 		return 0
@@ -147,6 +227,19 @@ func (m *ASCIIClassifier) ClassifyString(text string) uint64 {
 	if n == 0 {
 		return m.output[1]
 	}
+	if m.flat != nil {
+		off := m.flat[int(m.startOff)+int(m.alpha[text[0]])]
+		if off == 0 {
+			return 0
+		}
+		for i := 1; i < n; i++ {
+			off = m.flat[int(off)+int(m.alpha[text[i]])]
+			if off == 0 {
+				return 0
+			}
+		}
+		return m.outOff(off)
+	}
 	state := m.next[1][text[0]]
 	if state == 0 {
 		return 0
@@ -169,6 +262,16 @@ func (m *ASCIIClassifier) ClassifyWithMask(data []byte) (uint64, [4]uint64) {
 			mask[c>>6] |= uint64(1) << (c & 63)
 		}
 		return 0, mask
+	}
+	if m.flat != nil {
+		off := m.startOff
+		for _, c := range data {
+			if off != 0 {
+				off = m.flat[int(off)+int(m.alpha[c])]
+			}
+			mask[c>>6] |= uint64(1) << (c & 63)
+		}
+		return m.outOff(off), mask
 	}
 	state := uint16(1)
 	for _, c := range data {
@@ -196,6 +299,20 @@ func (m *ASCIIClassifier) PrefixClasses(data []byte) (bits uint64, end int) {
 func (m *ASCIIClassifier) prefixes(data []byte, keep uint64) (bits uint64, end int) {
 	if m == nil || len(m.next) < 2 {
 		return 0, 0
+	}
+	if m.flat != nil {
+		off := m.startOff
+		bits = m.output[1]
+		for i, c := range data {
+			off = m.flat[int(off)+int(m.alpha[c])]
+			if off == 0 {
+				break
+			}
+			if accepted := m.outOff(off); accepted != 0 {
+				bits, end = bits&keep|accepted, i+1
+			}
+		}
+		return bits, end
 	}
 	state := uint16(1)
 	bits = m.output[state]

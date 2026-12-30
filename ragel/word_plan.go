@@ -34,9 +34,17 @@ func (e wordEntry) count() int  { return int(e >> 6 & 1) }
 func (e wordEntry) tags() byte  { return byte(e >> 8) }
 func (e wordEntry) row() uint16 { return uint16(e >> 16) }
 
+type wordFastOp struct {
+	s2   uint32
+	s1   uint16
+	code uint8
+	tags uint8
+}
+
 // WordPlan is an immutable compiled word projection. The table fuses
 // overlapping trigram declarations into one lookup per input symbol.
 type WordPlan struct {
+	fast       [256]wordFastOp
 	alphabet   [256]wordEntry
 	stride     int
 	out        []byte
@@ -96,6 +104,18 @@ func CompileWordPlan(spec WordSpec) (*WordPlan, error) {
 		}
 		p.second[row-1][pair.Second] |= pair.Bits
 	}
+	s := p.stride
+	s2 := uint32(s * s)
+	for i := 0; i < 256; i++ {
+		e := p.alphabet[i]
+		c := e.id()
+		p.fast[i] = wordFastOp{
+			s2:   uint32(c) * s2,
+			s1:   uint16(int(c) * s),
+			code: c,
+			tags: e.tags(),
+		}
+	}
 	return p, nil
 }
 
@@ -105,18 +125,16 @@ func (p *WordPlan) MatchWord(data []byte) (tags, hits byte, ok bool) {
 	if p == nil || len(data) == 0 {
 		return 0, 0, false
 	}
-	n := p.stride
 	prev, base := 0, 0
 	for _, b := range data {
-		e := p.alphabet[b]
-		if e.id() == 0 {
+		fw := p.fast[b]
+		if fw.code == 0 {
 			return 0, 0, false
 		}
-		tags |= e.tags()
-		v := int(e.id())
-		hits |= p.out[base+v]
-		base = (prev + v) * n
-		prev = v * n
+		tags |= fw.tags
+		hits |= p.out[base+int(fw.code)]
+		base = prev + int(fw.s1)
+		prev = int(fw.s2)
 	}
 	return tags, hits, true
 }
@@ -152,7 +170,6 @@ func (s *WordCursor) Next() (WordSpan, bool) {
 		return WordSpan{}, false
 	}
 	start, prev, base := s.pos, 0, 0
-	n := p.stride
 	var tags, hits byte
 	count := s.Count
 	for i := s.pos; i < len(s.data); i++ {
@@ -164,7 +181,8 @@ func (s *WordCursor) Next() (WordSpan, bool) {
 			s.Pairs |= p.second[s.prev-1][b]
 		}
 		s.prev = e.row()
-		if e.id() == 0 {
+		fw := p.fast[b]
+		if fw.code == 0 {
 			if start < i {
 				s.pos, s.Count = i+1, count
 				return WordSpan{start, i, tags, hits}, true
@@ -172,11 +190,10 @@ func (s *WordCursor) Next() (WordSpan, bool) {
 			start = i + 1
 			continue
 		}
-		tags |= e.tags()
-		v := int(e.id())
-		hits |= p.out[base+v]
-		base = (prev + v) * n
-		prev = v * n
+		tags |= fw.tags
+		hits |= p.out[base+int(fw.code)]
+		base = prev + int(fw.s1)
+		prev = int(fw.s2)
 	}
 	s.pos, s.Count = len(s.data), count
 	if start == s.pos {
@@ -193,21 +210,33 @@ type wordRun struct {
 }
 
 func (s *wordRun) step(w *WordPlan, c byte, pos int, visit func(WordSpan)) {
-	if !s.extend(w, w.alphabet[c]) {
+	if !s.extendFast(w, w.fast[c]) {
 		s.delimit(pos, visit)
 	}
 }
 
+func (s *wordRun) extendFast(w *WordPlan, fw wordFastOp) bool {
+	if fw.code == 0 {
+		return false
+	}
+	s.span.Tags |= fw.tags
+	s.span.Hits |= w.out[s.base+int(fw.code)]
+	s.base = s.prev + int(fw.s1)
+	s.prev = int(fw.s2)
+	return true
+}
+
 // Keep callback dispatch off the path for bytes within a word.
 func (s *wordRun) extend(w *WordPlan, e wordEntry) bool {
-	if e.id() == 0 {
+	code := int(e.id())
+	if code == 0 {
 		return false
 	}
 	s.span.Tags |= e.tags()
-	v := int(e.id())
-	s.span.Hits |= w.out[s.base+v]
-	s.base = (s.prev + v) * w.stride
-	s.prev = v * w.stride
+	s.span.Hits |= w.out[s.base+code]
+	st := w.stride
+	s.base = s.prev + code*st
+	s.prev = code * st * st
 	return true
 }
 

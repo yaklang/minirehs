@@ -85,8 +85,12 @@ func (v *listCheckpoint) release() {
 	}
 	v.mismatch = false
 	v.mark = listMark{}
-	if v.phrases.whole.n != 0 {
-		v.phrases = listPhrases{}
+	if v.phrases.whole.n != 0 || v.phrases.span.n != 0 || v.phrases.pendingSpace {
+		v.phrases.whole.reset(0)
+		v.phrases.span.reset(0)
+		v.phrases.previous, v.phrases.selected = listPhraseEnd{}, listPhraseEnd{}
+		v.phrases.beforeSpace = PhraseFacts{}
+		v.phrases.pendingSpace = false
 	}
 }
 
