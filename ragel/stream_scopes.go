@@ -48,9 +48,12 @@ type scopeProgram struct {
 	elements        *ElementPlan
 	binary          *BinaryLayout
 	record          *RecordSubscription
+	pairs           *PairShapePlan
+	pairRoles       uint64
 }
 type scopeViews struct {
 	labels                      *[2]activationColumn
+	pairs                       *[2]pairColumn
 	raw, norm, escaped, percent scopeLane
 }
 type scopeLane struct {
@@ -67,6 +70,7 @@ type scopeLane struct {
 	elements   elementStream
 	binary     *binaryStream
 	record     *recordColumn
+	pair       *pairColumn
 	due        int
 }
 
@@ -86,6 +90,9 @@ func (p *scopeProgram) augment(a []acItem) []acItem {
 }
 func newScopeViews(p *scopeProgram, ac *acDFA) *scopeViews {
 	set := new(scopeViews)
+	if p.pairs != nil {
+		set.pairs = new([2]pairColumn)
+	}
 	if p.activation != nil {
 		set.labels = new([2]activationColumn)
 		if t := p.transports; t != nil {
@@ -121,6 +128,16 @@ func newScopeViews(p *scopeProgram, ac *acDFA) *scopeViews {
 	return set
 }
 func (v *scopeViews) reset(role FieldRole, n int) {
+	if v.pairs != nil {
+		if v.raw.plan.pairRoles&(uint64(1)<<role) != 0 {
+			v.raw.pair, v.norm.pair = &v.pairs[0], &v.pairs[1]
+			v.raw.pair.reset(v.raw.plan.pairs)
+			v.norm.pair.reset(v.raw.plan.pairs)
+		} else {
+			v.raw.pair, v.norm.pair = nil, nil
+		}
+	}
+
 	if v.labels != nil {
 		if v.raw.plan.activationRoles&(uint64(1)<<role) != 0 {
 			v.raw.activation, v.norm.activation = &v.labels[0], &v.labels[1]
@@ -230,6 +247,11 @@ func (x *scopeLane) push(b byte, state, i int) {
 		}
 		x.idle = x.idle && !c.active
 	}
+	if c := x.pair; c != nil {
+		if c.push(x.plan.pairs, b, i) {
+			x.idle = false
+		}
+	}
 	if x.text != nil {
 		x.text.accept(&x.plan.text, b, i+1, m)
 		x.idle = false
@@ -251,6 +273,9 @@ func (x *scopeLane) finish(n int) {
 	if x.fold.views != 0 {
 		x.fold.value = x.fold.reducer.Seal()
 		x.fold.live = false
+	}
+	if x.pair != nil {
+		x.pair.finish(x.plan.pairs, n)
 	}
 	x.done = true
 	if x.decls != nil && n <= x.plan.declarations.limit {
