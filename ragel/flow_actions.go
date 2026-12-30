@@ -317,82 +317,55 @@ const (
 )
 
 func (a *flowActionReader) ensureLanguage(t TrackKind, view int) {
-	if a.plan == nil || a.plan.languages == nil {
+	if a.plan == nil || a.plan.languages == nil || t > TrackDecoded {
 		return
 	}
 	p := a.plan.languages
 	if view < 0 || view >= len(p.nodes) {
 		return
 	}
-	var state *uint8
-	var data []byte
-	if t == TrackRaw {
-		state = &a.langRawState
-		if *state == langStateFull {
-			return
-		}
-		n := a.cursor
-		if n > len(a.raw) {
-			n = len(a.raw)
-		}
-		data = a.raw[:n]
-	} else if t == TrackDecoded {
+	state := &a.langRawState
+	if t == TrackDecoded {
 		state = &a.langDecState
-		if *state == langStateFull || a.lane == nil {
-			return
-		}
-		if !a.lane.Stats.HasDecoded {
-			*state = langStateFull
-			return
-		}
-		n := a.lane.Stats.NormLen
-		if n > len(a.lane.normBuf) {
-			n = len(a.lane.normBuf)
-		}
-		data = a.lane.normBuf[:n]
-	} else {
-		return
 	}
-	if a.lang[t] == nil {
-		a.lang[t] = new(languageCursor)
+	if *state == langStateFull {
+		return
 	}
 	r := a.lang[t]
-	bit := uint16(1) << uint(view)
-	if *state == langStateRootOnly && r.computedMask&bit != 0 {
-		return
-	}
-	if view == 0 && *state == langStateDeferred {
-		r.reset(p)
-		r.runRootOnly(data)
-		r.computedMask = 1
-		*state = langStateRootOnly
-		return
-	}
-	// If root view 0 is already computed, check if this view can possibly fork.
-	if view > 0 && *state == langStateRootOnly && r.computedMask&1 != 0 {
-		nd := &p.nodes[view]
-		if nd.fold == nil && (p.clipAt == 0 || len(data) < p.clipAt || p.clipLeaves&nd.ancestors == 0) {
-			fm := &nd.forkMask
-			m := &r.cells[0].facts.Mask
-			if m[0]&fm[0] == 0 && m[1]&fm[1] == 0 && m[2]&fm[2] == 0 && m[3]&fm[3] == 0 {
-				r.computedMask |= bit
+	if *state == langStateDeferred {
+		var data []byte
+		if t == TrackRaw {
+			data = a.raw[:min(a.cursor, len(a.raw))]
+		} else {
+			if a.lane == nil {
 				return
 			}
+			if !a.lane.Stats.HasDecoded {
+				if r != nil {
+					r.closed = false
+				}
+				*state = langStateFull
+				return
+			}
+			data = a.lane.normBuf[:min(a.lane.Stats.NormLen, len(a.lane.normBuf))]
 		}
-	}
-	wantMask := p.nodes[view].ancestors
-	if *state == langStateRootOnly {
-		wantMask |= r.computedMask
-	}
-	r.reset(p)
-	r.allowMask = wantMask
-	r.pushSpan(data)
-	r.finish()
-	r.computedMask = wantMask
-	if wantMask == (uint16(1)<<uint(len(p.nodes)))-1 {
-		*state = langStateFull
-	} else {
+		if r == nil {
+			r = new(languageCursor)
+			a.lang[t] = r
+		}
+		// The first subscriber commits this track, including the paths
+		// that diverge. Later requests only select committed results.
+		r.reset(p)
+		r.pushSpan(data)
+		r.finish()
+		r.available, r.active = r.active, 1
 		*state = langStateRootOnly
+	}
+	// RecordStats counts only requested lanes and their ancestors, even
+	// when other branches have already committed their private facts.
+	r.active |= r.available & p.nodes[view].ancestors
+	if r.active == r.available {
+		*state = langStateFull
 	}
 }
 

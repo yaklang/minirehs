@@ -63,6 +63,7 @@ type FormOrder struct {
 	FirstThrough int
 }
 type LanguagePlan struct {
+	run         *languageRun
 	clipAt      int
 	clipLeaves  uint16
 	inline      *InlineOperands
@@ -94,16 +95,20 @@ type LanguagePlan struct {
 	native      *langPlanNative
 }
 type languageNode struct {
-	fold *termFoldPlan
+	ancestors uint16
+	fold      *termFoldPlan
 	LanguageView
 	// include all descendants in the activation set until a path
 	// diverges. A newly forked path borrows its parent's prior reduction.
-	forks     [256]uint16
-	passMask  [4]uint64
-	forkMask  [4]uint64
-	subtree   uint16
-	ancestors uint16
-	next      [16]uint8
+	forks   [256]uint16
+	subtree uint16
+	next    [16]uint8
+}
+
+func (n *languageNode) transforms(i int) bool {
+	return n.fold != nil && n.fold.starts(byte(i)) || n.Omit[i>>6]&(1<<(i&63)) != 0 ||
+		n.Escape != nil && i == '\\' || n.Percent != nil && n.Percent.literal[i] != uint16(i) ||
+		n.DropOpen != "" && i == int(n.DropOpen[0])
 }
 
 func CompileLanguages(s LanguageSpec) (*LanguagePlan, error) {
@@ -365,53 +370,24 @@ func CompileLanguages(s LanguageSpec) (*LanguagePlan, error) {
 		parent := &p.nodes[n.Parent]
 		parent.subtree |= n.subtree
 		for k, f := range n.forks {
-			switch {
-			case n.fold != nil && n.fold.starts(byte(k)), n.Omit[k>>6]&(1<<(k&63)) != 0, n.Escape != nil && k == '\\', n.Percent != nil && n.Percent.literal[k] != uint16(k), n.DropOpen != "" && k == int(n.DropOpen[0]):
+			if n.transforms(k) {
 				// The parent gets the first chance to transform a symbol.
 				// Descendants see its output, never the consumed symbol.
 				parent.forks[k] |= bit
-			default:
+			} else {
 				parent.forks[k] |= f
 			}
 		}
 	}
 	p.nodes[0].ancestors = 1
-	for j := 1; j < len(p.nodes); j++ {
-		anc := uint16(1) << uint(j)
-		for cur := p.nodes[j].Parent; ; {
-			anc |= uint16(1) << uint(cur)
-			if cur == 0 {
-				break
-			}
-			cur = p.nodes[cur].Parent
-		}
-		p.nodes[j].ancestors = anc
-		for k := 0; k < 256; k++ {
-			if p.nodes[0].forks[k]&anc != 0 {
-				p.nodes[j].forkMask[k>>6] |= uint64(1) << (k & 63)
-			}
-		}
-		n := &p.nodes[j]
-		if n.fold == nil {
-			for b := 0; b < 256; b++ {
-				pass := true
-				switch {
-				case n.DropOpen != "":
-					pass = b != int(n.DropOpen[0])
-				case n.Omit != [4]uint64{}:
-					pass = n.Omit[b>>6]&(uint64(1)<<uint(b&63)) == 0
-				case n.Escape != nil:
-					pass = b != '\\'
-				case n.Percent != nil:
-					pass = b != '%' && n.Percent.literal[b] == uint16(b)
-				}
-				if pass {
-					n.passMask[b>>6] |= uint64(1) << uint(b&63)
-				}
-			}
-		}
+	for i := 1; i < len(p.nodes); i++ {
+		n := &p.nodes[i]
+		n.ancestors = 1<<i | p.nodes[n.Parent].ancestors
 	}
-	p.native = buildLangPlanNative(p)
+	p.run = compileLanguageRun(p)
+	if p.run == nil {
+		p.native = buildLangPlanNative(p)
+	}
 	return p, nil
 }
 
@@ -504,7 +480,9 @@ type languageState struct {
 	anchor                   uint16
 }
 type languageFork struct {
-	fold termFoldState
+	event languageTransition
+	idle  bool
+	fold  termFoldState
 	languageState
 	buf      [16]byte
 	n, close uint8
@@ -512,18 +490,19 @@ type languageFork struct {
 	links    uint16
 }
 type languageCursor struct {
-	refBank      [16]*refState
-	operandBank  [16]*operandScan
-	octets       [16]*octetBody
-	spans        [16]*spanValues
-	bank         [48]*radixRecordScan
-	plan         *LanguagePlan
-	cells        []languageFork
-	native       *langNativeState
-	active       uint16
-	allowMask    uint16
-	computedMask uint16
-	closed       bool
+	bulk                *languageRun
+	available, identity uint16
+	refBank             [16]*refState
+	operandBank         [16]*operandScan
+	octets              [16]*octetBody
+	spans               [16]*spanValues
+	bank                [48]*radixRecordScan
+	plan                *LanguagePlan
+	cells               []languageFork
+	native              *langNativeState
+	active              uint16
+	allowMask           uint16
+	closed              bool
 }
 
 func (r *languageCursor) reset(p *LanguagePlan) {
@@ -532,7 +511,7 @@ func (r *languageCursor) reset(p *LanguagePlan) {
 		cells = make([]languageFork, len(p.nodes))
 	} else {
 		cells = cells[:len(p.nodes)]
-		clear(cells)
+		clear(cells[:1])
 	}
 	*r = languageCursor{refBank: r.refBank, operandBank: r.operandBank, octets: r.octets, spans: r.spans, bank: r.bank, plan: p, cells: cells, native: r.native, active: 1, allowMask: ^uint16(0)}
 }
@@ -541,140 +520,123 @@ func (r *languageCursor) push(b byte) {
 		r.emit(0, b)
 	}
 }
+
+// pushSpan consumes a closed interval. Conditional branches are identified
+// on the current transition. Do not find a common span in a separate walk.
 func (r *languageCursor) pushSpan(src []byte) {
-	if r == nil || r.closed || len(src) == 0 {
+	if r == nil || r.closed {
 		return
 	}
-	z0 := &r.cells[0]
-	i := 0
-	for i < len(src) {
-		rem := len(src) - i
-		if rem >= 48 {
-			if z0.links == 0 {
-				if k := r.runViewNative(0, src[i:]); k > 0 {
-					i += k
-					continue
-				}
-			} else if k := r.tryPassThroughSpan(src[i:]); k > 0 {
-				i += k
-				continue
+	p, z := r.plan, &r.cells[0]
+	r.bulk = p.run
+	for len(src) > 0 {
+		if len(src) >= 8 && (p.run == nil && z.links == 0 || z.idle) {
+			n := 0
+			if p.run != nil {
+				n = r.passiveRoot(src, ^r.active)
+			} else if len(src) >= 48 && p.native != nil {
+				n = r.runViewNative(0, src)
+			}
+			src = src[n:]
+			if len(src) == 0 {
+				return
 			}
 		}
-		r.emit(0, src[i])
-		i++
+		b := src[0]
+		m := p.nodes[0].forks[b] &^ r.active
+		if m != 0 {
+			m = r.liveStarts(src, m)
+		}
+		r.emitStarts(0, b, m)
+		src = src[1:]
 	}
 }
 
-func (r *languageCursor) tryPassThroughSpan(src []byte) int {
+// One bounded lookahead distinguishes literal punctuation from a possible
+// transform. A layered alternative still gets its own chance to consume
+// the byte. On uncertainty, keep the declared incremental decoder.
+func (r *languageCursor) liveStarts(src []byte, starts uint16) uint16 {
 	p := r.plan
-	if p.native == nil {
-		return 0
-	}
-	var views [16]int
-	var foldViews [16]int
-	nv, nfv := 0, 0
-	combinedPass := [4]uint64{^uint64(0), ^uint64(0), ^uint64(0), ^uint64(0)}
-	queue := r.cells[0].links
-	for queue != 0 {
-		k := bits.TrailingZeros16(queue)
-		queue &^= 1 << uint(k)
-		nd := &p.nodes[k]
-		cell := &r.cells[k]
-		if nd.fold != nil {
-			if cell.fold.Status == 0 {
-				foldViews[nfv] = k
-				nfv++
-			}
+	b := src[0]
+	for m := starts; m != 0; m &= m - 1 {
+		k := bits.TrailingZeros16(m)
+		n := &p.nodes[k]
+		if n.ancestors&r.active != 1 || n.forks[b] != 0 && n.Escape == nil || n.Parent != 0 && p.records != nil && p.records.Views&(1<<k) != 0 {
 			continue
 		}
-		if cell.n != 0 || cell.inside {
-			return 0
-		}
-		combinedPass[0] &= nd.passMask[0]
-		combinedPass[1] &= nd.passMask[1]
-		combinedPass[2] &= nd.passMask[2]
-		combinedPass[3] &= nd.passMask[3]
-		views[nv] = k
-		nv++
-		queue |= cell.links
-	}
-	limit := len(src)
-	if p.clipAt > 0 && r.cells[0].facts.Bytes < p.clipAt {
-		if toClip := p.clipAt - r.cells[0].facts.Bytes - 1; toClip < limit {
-			limit = toClip
-		}
-	}
-	if limit < 48 {
-		return 0
-	}
-	unactive := ^r.active
-	if r.allowMask != 0 {
-		unactive &= r.allowMask
-	}
-	k := 0
-	for k < limit {
-		b := src[k]
-		if combinedPass[b>>6]&(uint64(1)<<uint(b&63)) == 0 {
-			break
-		}
-		if p.nodes[0].forks[b]&unactive != 0 {
-			break
-		}
-		bad := false
-		for j := 0; j < nv; j++ {
-			if p.nodes[views[j]].forks[b]&unactive != 0 {
-				bad = true
-				break
+		// A parent may turn an ordinary byte into an operator, escape
+		// or part of the opening sequence. Do not inspect across it.
+		if n.Parent != 0 {
+			window := max(8, len(n.DropOpen))
+			up := n.ancestors &^ (1 << k)
+			unsafe := false
+			for _, x := range src[1:min(window, len(src))] {
+				if p.nodes[0].forks[x]&up != 0 {
+					unsafe = true
+					break
+				}
 			}
-		}
-		if bad {
-			break
-		}
-		k++
-	}
-	if k < 48 {
-		return 0
-	}
-	chunk := src[:k]
-	for j := 0; j < nfv; j++ {
-		fv := foldViews[j]
-		nd := &p.nodes[fv]
-		cell := &r.cells[fv]
-		for _, b := range chunk {
-			cell.foldStep(nd.fold, p.terms, b, false)
-			if cell.fold.Status != 0 {
-				r.cells[nd.Parent].links &^= 1 << uint(fv)
-				break
-			}
-		}
-	}
-	r.emitFlatSpan(0, chunk)
-	for j := 0; j < nv; j++ {
-		r.emitFlatSpan(views[j], chunk)
-	}
-	return k
-}
-
-func (r *languageCursor) emitFlatSpan(viewIdx int, chunk []byte) {
-	i := 0
-	for i < len(chunk) {
-		if len(chunk)-i >= 48 {
-			if k := r.runViewNative(viewIdx, chunk[i:]); k > 0 {
-				i += k
+			if unsafe {
 				continue
 			}
 		}
-		savedLinks := r.cells[viewIdx].links
-		r.cells[viewIdx].links = 0
-		r.emit(viewIdx, chunk[i])
-		r.cells[viewIdx].links |= savedLinks
-		i++
+		switch {
+		case n.fold != nil:
+			if n.fold.couldJoin(src) {
+				continue
+			}
+		case n.DropOpen != "":
+			if len(src) < len(n.DropOpen) || string(src[1:len(n.DropOpen)]) == n.DropOpen[1:] {
+				continue
+			}
+		case n.Escape != nil:
+			if len(src) < 2 || src[1] == '\\' || n.Escape.action[src[1]] != escapeLiteral {
+				continue
+			}
+			// Nested translations can reuse a literal escape only if every
+			// affected edge consumes it literally as well.
+			if n.forks[b] != 0 {
+				alias := p.literalEscapes(n.forks[b], src[1])
+				if alias == 0 {
+					continue
+				}
+				r.identity |= alias
+			}
+		case n.Percent != nil && b == '%':
+			if len(src) < 3 || syntaxBytes[src[1]].hex|syntaxBytes[src[2]].hex < 16 {
+				continue
+			}
+		default:
+			continue
+		}
+		r.identity |= 1 << k
+		starts &^= 1 << k
 	}
+	return starts
 }
+
+func (p *LanguagePlan) literalEscapes(mask uint16, code byte) uint16 {
+	var same uint16
+	for mask != 0 {
+		k := bits.TrailingZeros16(mask)
+		mask &= mask - 1
+		n := &p.nodes[k]
+		if n.Escape == nil || n.Escape.action[code] != escapeLiteral {
+			return 0
+		}
+		same |= 1 << k
+		mask |= n.forks['\\']
+	}
+	return same
+}
+
 func (r *languageCursor) emit(i int, b byte) {
+	r.emitStarts(i, b, r.plan.nodes[i].forks[b]&^r.active)
+}
+func (r *languageCursor) emitStarts(i int, b byte, mask uint16) {
 	p, z := r.plan, &r.cells[i]
 	// A child owns its path from the first nonidentity transition.
-	for mask := p.nodes[i].forks[b] & r.allowMask &^ r.active; mask != 0; mask &= mask - 1 {
+	for ; mask != 0; mask &= mask - 1 {
 		k := bits.TrailingZeros16(mask)
 		parent := p.nodes[k].Parent
 		for r.active&(1<<parent) == 0 {
@@ -684,6 +646,7 @@ func (r *languageCursor) emit(i int, b byte) {
 			continue
 		}
 		dst := &r.cells[k]
+		*dst = languageFork{}
 		if leaf := p.nodes[k].fold; leaf != nil {
 			width := z.facts.Bytes
 			dst.fold.input = width
@@ -707,9 +670,21 @@ func (r *languageCursor) emit(i int, b byte) {
 	}
 	if z.links != 0 {
 		for m := z.links; m != 0; m &= m - 1 {
-			r.transform(bits.TrailingZeros16(m), b, false)
+			k := bits.TrailingZeros16(m)
+			r.transform(k, b, false)
+			if p.nodes[k].fold != nil && r.cells[k].fold.Status != 0 {
+				z.links &^= 1 << k
+			}
 		}
 	}
+	if z.idle && !z.event.ready && r.bulk.one(z, i, b) {
+		if i == 0 && z.facts.Bytes == p.clipAt {
+			r.sealPrefixes(z)
+		}
+		return
+	}
+	event := z.event
+	z.event.ready = false
 	f := &z.facts
 	if p.octets != nil && p.octets.Views&(1<<i) != 0 {
 		r.octet(i, &z.octet, f.Bytes, b)
@@ -726,7 +701,9 @@ func (r *languageCursor) emit(i int, b byte) {
 				z.remain >>= 1
 			}
 		}
-		if b < 128 {
+		if event.ready {
+			z.prefix = event.prefix
+		} else if b < 128 {
 			z.prefix = x.Starts.next[z.prefix][b]
 		} else {
 			z.prefix = 1
@@ -757,8 +734,14 @@ func (r *languageCursor) emit(i int, b byte) {
 		r.observeInstruction(i, b, false)
 	}
 	if p.terms != nil {
-		next, a, c := p.terms.Step(z.word, b)
-		z.word = next
+		var a, c uint64
+		if event.ready {
+			z.word = event.word
+			values := p.terms.output[event.word>>(p.terms.outputShift&literalShiftMask)]
+			a, c = values[0], values[1]
+		} else {
+			z.word, a, c = p.terms.Step(z.word, b)
+		}
 		f.Repeated |= f.Terms[0] & a
 		f.Terms[0] |= a
 		f.Terms[1] |= c
@@ -796,7 +779,9 @@ func (r *languageCursor) emit(i int, b byte) {
 	if len(p.forms) > 0 || p.anchor != nil {
 		var out uint64
 		if len(p.forms) > 0 {
-			if b < 128 {
+			if event.ready {
+				z.form = DFAState(event.form)
+			} else if b < 128 {
 				z.form = p.forms[z.form].next[b]
 			} else {
 				z.form = 0
@@ -831,6 +816,9 @@ func (r *languageCursor) emit(i int, b byte) {
 		}
 		f.Forms |= out
 	}
+	if r.bulk != nil {
+		z.idle = p.canRun(z)
+	}
 	if i == 0 && p.clipAt == f.Bytes {
 		r.sealPrefixes(z)
 	}
@@ -846,6 +834,7 @@ func (r *languageCursor) sealPrefixes(z *languageFork) {
 	for v := m &^ r.active; v != 0; v &= v - 1 {
 		k := bits.TrailingZeros16(v)
 		dst := &r.cells[k]
+		*dst = languageFork{}
 		dst.languageState = z.languageState
 		dst.facts.EscapeLeads = [4]uint64{}
 		r.bindFork(k, dst)
@@ -985,6 +974,29 @@ func (r *languageCursor) finish() {
 			}
 		}
 	}
+	// A decoder that has only seen literal transitions shares all of
+	// its parent's results. Preserve per-view record accounting without
+	// replaying the prefix or starting an additional codec.
+	if p := r.plan.records; p != nil {
+		for m := p.Views & r.identity &^ r.active; m != 0; m &= m - 1 {
+			k := bits.TrailingZeros16(m)
+			j := r.plan.nodes[k].Parent
+			for r.active&(1<<j) == 0 {
+				j = r.plan.nodes[j].Parent
+			}
+			src := &r.cells[j]
+			if src.records.scan == nil && src.records.alias == nil && src.records.direct == nil {
+				continue
+			}
+			dst := &r.cells[k]
+			*dst = languageFork{languageState: src.languageState}
+			dst.facts.EscapeLeads = [4]uint64{}
+			if r.plan.octets != nil && r.plan.octets.Views&(1<<k) == 0 {
+				dst.octet.matched = nil
+			}
+			r.active |= 1 << k
+		}
+	}
 	r.closed = true
 }
 func (r *languageCursor) facts(i int, width int) (LanguageFacts, bool) {
@@ -1010,6 +1022,10 @@ func (r *languageCursor) facts(i int, width int) (LanguageFacts, bool) {
 		f.FinalForms |= q.output[z.anchor]
 	}
 	f.HexRun = z.octet.matched != nil
+	// An elided identity decoder can still narrow the set of subscribers.
+	if subscribed != i && r.plan.octets != nil && r.identity&r.plan.nodes[subscribed].ancestors&^r.plan.octets.Views != 0 {
+		f.HexRun = false
+	}
 	if z.inSpan {
 		f.Span.add(r.plan.span.Whole.output[z.span])
 	}
@@ -1022,230 +1038,6 @@ func (r *languageCursor) facts(i int, width int) (LanguageFacts, bool) {
 		f.Through = min(width, limit)
 	}
 	return f, true
-}
-
-// runRootOnly evaluates only root view 0 without forking or running any
-// transformed child views, producing bit-identical facts for view 0.
-func (r *languageCursor) runRootOnly(data []byte) {
-	p, z := r.plan, &r.cells[0]
-	f := &z.facts
-	needOctets := p.octets != nil && p.octets.Views&1 != 0
-	records := p.records != nil && p.records.Views&1 != 0
-	directRec := records && p.records.Direct != 0
-	prefix := p.prefix
-	radix := p.radix
-	inline := p.inline
-	needInline := inline != nil && inline.Views&1 != 0
-	terms := p.terms
-	counted := p.counted
-	binding := p.binding
-	scope := p.scope
-	spanVal := p.span.Values
-	needSpanVal := spanVal != nil && spanVal.Views&1 != 0
-	spanWhole := p.span.Whole
-	forms := p.forms
-	hasForms := len(forms) > 0
-	anchor := p.anchor
-	hasFormsOrAnchor := hasForms || anchor != nil
-	endsOrOpeners := p.ends | p.openers
-
-	var termFast []uint16
-	var termAlpha *[256]byte
-	var termOut [][2]uint64
-	var termOutShift uint8
-	fastTerms := terms != nil && len(terms.fastTrans) > 0 && terms.rowShift == 0
-	if fastTerms {
-		termFast = terms.fastTrans
-		termAlpha = &terms.alpha
-		termOut = terms.output
-		termOutShift = terms.outputShift & literalShiftMask
-	}
-	var pfxNext [][256]uint16
-	var pfxOut []uint64
-	if prefix != nil {
-		pfxNext = prefix.Starts.next
-		pfxOut = prefix.Starts.output
-	}
-	m0, m1, m2, m3 := f.Mask[0], f.Mask[1], f.Mask[2], f.Mask[3]
-	nBytes := f.Bytes
-	savedAllow := r.allowMask
-	r.allowMask = 1
-	for idx := 0; idx < len(data); {
-		if p.native != nil && len(data)-idx >= 48 {
-			f.Bytes = nBytes
-			f.Mask[0], f.Mask[1], f.Mask[2], f.Mask[3] = m0, m1, m2, m3
-			if k := r.runViewNative(0, data[idx:]); k > 0 {
-				nBytes = f.Bytes
-				m0, m1, m2, m3 = f.Mask[0], f.Mask[1], f.Mask[2], f.Mask[3]
-				idx += k
-				continue
-			}
-		}
-		b := data[idx]
-		idx++
-		if needOctets {
-			f.Bytes = nBytes
-			r.octet(0, &z.octet, nBytes, b)
-		}
-		if prefix != nil && (f.Prefix == 0 || records) {
-			if nBytes == 0 {
-				z.prefix = 1
-			}
-			if z.remain != 0 {
-				if prefix.Continue[b>>6]&(1<<(b&63)) == 0 {
-					z.remain = 0
-				} else {
-					z.remain >>= 1
-				}
-			}
-			if b < 128 {
-				z.prefix = pfxNext[z.prefix][b]
-			} else {
-				z.prefix = 1
-			}
-			hits := pfxOut[z.prefix]
-			if records {
-				f.Bytes = nBytes
-				r.observeRecords(0, &z.records, b, nBytes, hits)
-			}
-			if q := prefix.Capture; q != nil {
-				z.capture.put(q, &f.Embedded, b, hits)
-				hits &^= q.Open | q.Again
-			}
-			z.remain |= hits
-			f.Prefix |= z.remain & 1
-		}
-		if radix != nil {
-			z.series.put(radix, &f.Radix, b, nBytes)
-		}
-		if nBytes < 2 {
-			f.Head |= p.heads[nBytes][b]
-		}
-		if directRec && (nBytes == 1 || z.records.direct != nil) {
-			f.Bytes = nBytes
-			r.directRecord(0, &z.records, nBytes, f.Head, b)
-		}
-		nBytes++
-		bit := uint64(1) << (b & 63)
-		if b < 128 {
-			if b < 64 {
-				m0 |= bit
-			} else {
-				m1 |= bit
-			}
-		} else if b < 192 {
-			m2 |= bit
-		} else {
-			m3 |= bit
-		}
-		if needInline && (b >= 128 || z.instructions.run != nil || z.instructions.width != 0 || inline.Start[b>>6]&bit != 0) {
-			f.Bytes = nBytes
-			r.observeInstruction(0, b, false)
-		}
-		if terms != nil {
-			var a, c uint64
-			if fastTerms {
-				x := termFast[int(z.word)|int(termAlpha[b])]
-				st := x & 0x7fff
-				z.word = st
-				if x >= 0x8000 {
-					v := &termOut[st>>termOutShift]
-					a, c = v[0], v[1]
-				}
-			} else {
-				z.word, a, c = terms.Step(z.word, b)
-			}
-			if a|c != 0 {
-				f.Repeated |= f.Terms[0] & a
-				f.Terms[0] |= a
-				f.Terms[1] |= c
-			}
-			if counted != nil {
-				if a == 0 && z.counted.body.phase == 0 && z.counted.begin == 0 {
-					z.counted.preceding = (z.counted.preceding << 1) | ((counted.Boundary[b>>6] >> (b & 63)) & 1)
-				} else {
-					z.counted.put(counted, b, a, nBytes, &f.Counted)
-				}
-			}
-			prior := z.activeAfter
-			var accepted uint64
-			if prior != 0 || p.triggers&a != 0 {
-				accepted = z.observeAfter(p, a, b)
-			}
-			if binding != nil && (z.binding != nil || prior&binding.lanes != 0) {
-				f.Bytes = nBytes
-				r.refStep(0, b, a, c, accepted, prior)
-			}
-			if scope != nil {
-				if z.inScope {
-					if scope.End[b>>6]&bit != 0 {
-						z.inScope = false
-					} else if a|c != 0 {
-						f.Scoped[0] |= a
-						f.Scoped[1] |= c
-					}
-				}
-				if scope.Begin[b>>6]&bit != 0 {
-					z.inScope = true
-				}
-			}
-			if needSpanVal {
-				if z.values == nil && a&p.span.After == 0 {
-					z.reject = z.reject<<1 | ((spanVal.Before[b>>6] >> (b & 63)) & 1)
-				} else {
-					f.Bytes = nBytes
-					r.spanSymbol(0, z, b, a)
-				}
-			}
-			if spanWhole != nil && (z.inSpan || a&p.span.After != 0) {
-				z.observeSpan(&p.span, a, b)
-			}
-		}
-		if hasFormsOrAnchor {
-			var out uint64
-			if hasForms {
-				if b < 128 {
-					z.form = forms[z.form].next[b]
-				} else {
-					z.form = 0
-				}
-				out = forms[z.form].output
-			}
-			if anchor != nil && (nBytes == 1 || z.anchor != 0) {
-				if nBytes == 1 {
-					z.anchor = 1
-				}
-				z.anchor = anchor.next[z.anchor][b]
-				out |= anchor.output[z.anchor]
-			}
-			if z.prior != 0 {
-				z.prior &^= p.clearOrder[b]
-			}
-			if out != 0 {
-				if out&endsOrOpeners != 0 {
-					for k, x := range p.orders {
-						ready := f.Forms&x.First != 0
-						current := out&x.First != 0
-						if x.FirstThrough != 0 || x.Reset != [4]uint64{} {
-							ready = z.prior&(1<<k) != 0
-							current = current && (x.FirstThrough == 0 || nBytes <= x.FirstThrough)
-							if current {
-								z.prior |= 1 << k
-							}
-						}
-						if out&x.Last != 0 && (ready || x.Coincident && current) {
-							f.Ordered |= 1 << k
-						}
-					}
-				}
-				f.Forms |= out
-			}
-		}
-	}
-	r.allowMask = savedAllow
-	f.Bytes = nBytes
-	f.Mask[0], f.Mask[1], f.Mask[2], f.Mask[3] = m0, m1, m2, m3
-	r.finish()
 }
 
 // Language returns the committed reductions of one declared path. Unknown
