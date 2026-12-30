@@ -52,3 +52,43 @@ func TestPartitionLayoutOutput(t *testing.T) {
 		t.Fatal("empty layout retained an interval")
 	}
 }
+
+// A final spelling can retire the second width hypothesis. If positions
+// already committed on partial chunks, the surviving cuts must be identical.
+func TestPartitionKnownWidthAndStreaming(t *testing.T) {
+	spec := PartitionSpec{
+		Surface:   SurfaceSpec{Syntax: true, Quotes: "'\"", Escape: '\\', Pairs: "()[]", LineEnd: '\n', LineOpen: "//", BlockOpen: "/*", BlockClose: "*/"},
+		Statement: ';', Separator: ',', CR: '\r', Target: 32, WideTarget: 50, WideAfter: 91, MaxParts: 4, ParagraphMin: 15, MinRun: 3, MaxIndent: 3, Fence: "~", Indent: " ", Protected: "\\%", Backtrack: 8, PlainStop: 1,
+		Open: "<p", Close: "</p>", AfterOpen: ">",
+	}
+	for _, b := range []byte("\"'/;,\n\r()[]~<") {
+		spec.Surface.Flags[b] = 1
+	}
+	p, err := CompilePartitions(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var x, y partitionCursor
+	for _, s := range []string{"abc1234", "q\\", "line\r\n~~~abc\n~~\n\n", "name; //note\nparagraph\n\n", "<p>text</p>\n", "(ab/*note*/ st,\"b\\\"z\");\n", "a~[u]'x%\n"} {
+		data := bytes.Repeat([]byte(s), 301/len(s)+1)
+		for _, n := range []int{31, 32, 33, 63, 64, 65, 90, 91, 92, 99, 170, 300} {
+			source := data[:n]
+			x.reset(p)
+			x.finish(source, SurfaceFacts{})
+			if n <= spec.WideAfter && x.forked {
+				t.Fatalf("unobserved width evaluated at %d", n)
+			}
+			for _, split := range []int{1, 7, 23, 31, n} {
+				y.reset(p)
+				for end := split; end <= n; end += split {
+					y.advance(source[:end], false)
+				}
+				y.finish(source, SurfaceFacts{})
+				a, b := x.facts, y.facts
+				if a.Status != b.Status || a.Imbalance != b.Imbalance || a.Unclosed != b.Unclosed || !slices.Equal(a.parts, b.parts) {
+					t.Fatalf("n=%d split=%d closed=%+v chunked=%+v", n, split, a, b)
+				}
+			}
+		}
+	}
+}

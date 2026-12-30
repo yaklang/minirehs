@@ -32,6 +32,7 @@ const (
 	partProtected
 	partDeep
 	partOpenTail
+	partPlainStep
 )
 
 // CompilePartitions validates the maximum lookahead and compiles byte
@@ -53,6 +54,13 @@ func CompilePartitions(s PartitionSpec) (*PartitionPlan, error) {
 	for i, set := range []string{s.Fence, s.Indent, s.Padding, s.Whitespace, s.Protected, s.DeepPairs, s.AfterOpen} {
 		for j := 0; j < len(set); j++ {
 			p.flags[set[j]] |= 1 << i
+		}
+	}
+	if p.PlainStop != 0 {
+		for j, f := range table.Flags {
+			if f&p.PlainStop == 0 {
+				p.flags[j] |= partPlainStep
+			}
 		}
 	}
 	return p, nil
@@ -142,6 +150,14 @@ func (c *partitionCursor) reset(p *PartitionPlan) {
 
 func (c *partitionCursor) advance(src []byte, final bool) {
 	end := len(src)
+	// A closed input no longer needs speculative cuts for both widths.
+	// Keep the common frontier through the exact width transition on
+	// wide inputs. A source subscriber may still need the primary lane.
+	if final && (end <= c.plan.WideAfter || c.plan.Target == c.plan.WideTarget) {
+		c.primary.advanceClosed(src, c.at)
+		c.at = end
+		return
+	}
 	if !final {
 		end -= c.plan.ahead - 1
 	}
@@ -162,7 +178,7 @@ func (c *partitionCursor) advance(src []byte, final bool) {
 			}
 		}
 		safe := c.plan.flags[src[i]]&partProtected == 0
-		if !c.forked || i < c.plan.WideAfter || c.plan.retainPrimary {
+		if !c.forked || !final && i < c.plan.WideAfter || c.plan.retainPrimary {
 			if safe {
 				c.primary.safe = i + 1
 			}
@@ -180,6 +196,38 @@ func (c *partitionCursor) advance(src []byte, final bool) {
 		}
 	}
 }
+
+// advanceClosed fuses the plain self-loop with the last eligible
+// split position. The width boundary is tested before each transition.
+func (c *boundaryState) advanceClosed(src []byte, i int) {
+	p := c.plan
+	for i < len(src) {
+		if c.plain && !c.line && !c.block && !c.closing && c.quote == 0 && c.escapeCut == 0 && i >= c.skip && i >= c.cuts.start {
+			end := min(len(src), c.cuts.start+c.cuts.target)
+			for i < end {
+				flags := p.flags[src[i]]
+				if flags&partPlainStep == 0 {
+					break
+				}
+				i++
+				if flags&partProtected == 0 {
+					c.safe = i
+				}
+			}
+			if i == len(src) {
+				break
+			}
+		}
+		if p.flags[src[i]]&partProtected == 0 {
+			c.safe = i + 1
+		}
+		if i >= c.skip {
+			c.step(i, src)
+		}
+		i++
+	}
+}
+
 func (r *partitionCursor) finish(src []byte, short SurfaceFacts) {
 	p, n := r.plan, len(src)
 	if n <= p.Short && short.Committed && !short.Marked {
