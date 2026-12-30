@@ -24,7 +24,7 @@ func (t *frequencyTable) entropy(n int) float64 {
 			sum += float64(count) * math.Log2(float64(count))
 		}
 	}
-	return max(0, math.Log2(float64(n))-sum/float64(n))
+	return max(0, fieldCountLog2(n)-sum/float64(n))
 }
 
 // Promote the first occurrence table, including singleton bins. This
@@ -68,5 +68,5 @@ func (t *frequencyTable) maskedEntropy(n int, alphabet *[4]uint64) float64 {
 			mask &= mask - 1
 		}
 	}
-	return max(0, math.Log2(float64(n))-sum/float64(n))
+	return max(0, fieldCountLog2(n)-sum/float64(n))
 }
