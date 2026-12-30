@@ -120,7 +120,7 @@ func (s *elementAttributes) endName(p *ElementSpec) {
 func (s *elementAttributes) value(p *ElementSpec, b byte, m *scopeSymbols) {
 	s.n++
 	if s.name&AttributeSignal != 0 {
-		if m != nil && m[elementInBody] != 0 && int(m[elementInBody]) <= s.n {
+		if m != nil && m.width[elementInBody] != 0 && int(m.width[elementInBody]) <= s.n {
 			s.body = true
 		}
 		if b == '(' {

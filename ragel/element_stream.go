@@ -64,7 +64,7 @@ type elementCursor struct {
 }
 
 func (s *elementStream) accept(p *ElementPlan, b byte, i int, marks *scopeSymbols) {
-	if marks != nil && marks[elementInDocument] != 0 {
+	if marks != nil && marks.width[elementInDocument] != 0 {
 		s.matched = true
 	}
 	if !s.seen {
@@ -87,8 +87,8 @@ func (s *elementStream) accept(p *ElementPlan, b byte, i int, marks *scopeSymbol
 		z.lastBody = b == '>'
 	}
 	if marks != nil {
-		if marks[elementInBody] != 0 {
-			start := i + 1 - int(marks[elementInBody])
+		if marks.width[elementInBody] != 0 {
+			start := i + 1 - int(marks.width[elementInBody])
 			if z.deferred >= 0 && start >= z.deferred {
 				z.active(z.deferred, z.deferredEnd)
 			}
@@ -97,7 +97,7 @@ func (s *elementStream) accept(p *ElementPlan, b byte, i int, marks *scopeSymbol
 			}
 		}
 		for j := range p.spec.Markers {
-			if n := marks[elementMarkers+j]; n > 0 {
+			if n := marks.width[elementMarkers+j]; n > 0 {
 				bit := uint16(1) << j
 				if i+1-int(n) == s.first {
 					z.out.Head |= bit
@@ -269,7 +269,7 @@ func (z *elementCursor) attribute(p *ElementPlan, b byte, i int, m *scopeSymbols
 	if !scopeSpace(b) {
 		z.attrTerm = true
 	}
-	if m != nil && m[elementInAttributes] > 0 && i+1-int(m[elementInAttributes]) >= z.attrBegin {
+	if m != nil && m.width[elementInAttributes] > 0 && i+1-int(m.width[elementInAttributes]) >= z.attrBegin {
 		a.matched = true
 	}
 	a.step(&p.spec, b, i, m)

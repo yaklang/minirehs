@@ -489,7 +489,7 @@ func TestArchGate(t *testing.T) {
 			//     receivers that accept a RegionOutput parameter (covers *Plan.*On, *Spec.*On,
 			//     *Query.*On, *Classifier.*On).
 			//   - maxPlanOnRescanCount caps exported *Plan.*On(RegionOutput, ...) methods specifically.
-			maxEvalOnRescanCount = 16
+			maxEvalOnRescanCount = 15
 			maxPlanOnRescanCount = 10
 		)
 		roMethods := 0

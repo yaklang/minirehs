@@ -341,7 +341,7 @@ func (r *declarationRow) consume(p *DeclarationPlan, refs *[4]uint8, b byte, m *
 	r.value.push(d.ValClassifier, b)
 	if m != nil {
 		for j, k := range refs {
-			if k != 0 && m[k] != 0 && int(m[k]) <= r.value.width {
+			if k != 0 && m.width[k] != 0 && int(m.width[k]) <= r.value.width {
 				r.masks[j] = 1
 			}
 		}

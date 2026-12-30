@@ -176,40 +176,94 @@ func TestRegionViewsTextProjection(t *testing.T) {
 		return p
 	}
 	p, other := compile(words), compile(words[1:])
-	d, sc := &regionDelivery{views: new(regionViewCache)}, new(Scratch)
-	check := func(o RegionOutput, kind ViewKind, text string, plan *TextPlan) {
+	// Both dictionaries bind before the first field. Fetching p, other,
+	// p again must leave each view independent, even after erasing the
+	// backing bytes while the committed facts are still borrowed.
+	b := NewBuilder()
+	for _, q := range []*TextPlan{p, other, p} {
+		if e := b.ObserveTextViews(q); e != nil {
+			t.Fatal(e)
+		}
+	}
+	if b.viewTerms.scopes.text.count != 2 {
+		t.Fatal("duplicate subscription")
+	}
+	marker, err := CompileLiteralMask([]LiteralBit{{Text: "Ab"}})
+	if err != nil || b.ObserveJSONMasks(512, marker) != nil {
+		t.Fatal("JSON subscription")
+	}
+	prog, err := b.Compile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer prog.Close()
+	missing := compile(words)
+	check := func(f RegionFacts, kind ViewKind, text string, plan *TextPlan) {
 		t.Helper()
 		r := plan.Start(nil)
 		status := r.Feed([]byte(text), true, nil)
 		want := TextViewFacts{Bytes: r.Bytes, Words: r.Words, Forms: r.Forms, Classes: r.Classes, Mask: r.Mask, Status: status}
-		if got, ok := plan.EvalOn(o, ViewSpec{Kind: kind}, nil, nil, nil); !ok || got != want {
-			t.Fatalf("view %d %q got %+v, want %+v", kind, text, got, want)
+		if got, ok := plan.Capture(f, ViewSpec{Kind: kind}); !ok || got != want {
+			t.Fatalf("view %d %q got %+v (%v), want %+v", kind, text, got, ok, want)
 		}
 	}
-	for _, text := range []string{"Abc", "xAb", "aBC", "Abc()Ab\xff", strings.Repeat("z", 64) + strings.Repeat("Q", 65)} {
-		o := bindViewTracks(d, sc, text, "ABC")
-		check(o, ViewRaw, text, p)
-		check(o, ViewDecoded, "ABC", p)
-		check(o, ViewRaw, text, p)
-		if d.views.text[ViewRaw].plan != p || d.views.text[ViewDecoded].plan != p {
-			t.Fatal("missing per-track memo")
+	for _, pr := range []*Program{prog, prog.PureGoView()} {
+		rs, e := pr.NewRegionScanner()
+		if e != nil {
+			t.Fatal(e)
 		}
-		if _, ok := p.EvalOn(o, ViewSpec{Kind: ViewRaw, MaxBytes: len(text) - 1}, nil, nil, nil); ok {
-			t.Fatal("cached view exceeded limit")
+		defer rs.Close()
+		var text string
+		seen := 0
+		consume := func(o RegionOutput) {
+			seen++
+			f := o.Facts()
+			raw, dec, esc := o.delivery.activeData, o.lane.normBuf, o.lane.escaped.data
+			norm := string(o.lane.NormBytes())
+			o.delivery.activeData, o.lane.normBuf, o.lane.escaped.data = nil, nil, nil
+			check(f, ViewRaw, text, p)
+			if len(norm) > 0 {
+				check(f, ViewDecoded, norm, p)
+			}
+			if text == "\\u0041bc" {
+				check(f, ViewJSON, "Abc", p)
+			}
+			if text == "A\\u0062c" {
+				check(f, ViewJSON, "Abc", other)
+			}
+			if _, ok := p.Capture(f, ViewSpec{Kind: ViewRaw, MaxBytes: len(text) - 1}); ok {
+				t.Fatal("view exceeded limit")
+			}
+			if _, ok := missing.Capture(f, ViewSpec{Kind: ViewRaw}); ok {
+				t.Fatal("missing subscription")
+			}
+			check(f, ViewRaw, text, other)
+			check(f, ViewRaw, text, p)
+			if n := testing.AllocsPerRun(100, func() {
+				if _, ok := p.Capture(f, ViewSpec{Kind: ViewRaw}); !ok {
+					t.Fatal("unavailable text view")
+				}
+			}); n != 0 {
+				t.Fatalf("view allocated %g", n)
+			}
+			o.delivery.activeData, o.lane.normBuf, o.lane.escaped.data = raw, dec, esc
 		}
-		check(o, ViewRaw, text, other)
-		check(o, ViewRaw, text, p)
-	}
-	o := bindViewTracks(d, sc, `\u0041bc`, "")
-	check(o, ViewRaw, `\u0041bc`, p)
-	check(o, ViewJSON, "Abc", p)
-	check(o, ViewRaw, `\u0041bc`, p)
-	if n := testing.AllocsPerRun(100, func() {
-		if _, ok := p.EvalOn(o, ViewSpec{Kind: ViewRaw}, nil, nil, nil); !ok {
-			t.Fatal("unavailable text view")
+		cases := []string{"Abc", "xAb", "aBC", "Abc()Ab\xff", strings.Repeat("z", 64) + strings.Repeat("Q", 65), "%41BC", "\\u0041bc", "A\\u0062c", "Abc", "ABc", "abc", "abc%61bc"}
+		for i, tc := range cases {
+			text = tc
+			if e := rs.BeginOptionsOutputs(0, StreamOptions{EnableInlineDecode: true, CollectMorphology: true}, RegionLimits{}, consume); e != nil {
+				t.Fatal(e)
+			}
+			if _, e := rs.Push(i, []byte(tc)); e != nil {
+				t.Fatal(e)
+			}
+			if _, e := rs.Finish(); e != nil {
+				t.Fatal(e)
+			}
 		}
-	}); n != 0 {
-		t.Fatalf("cached view allocated %g", n)
+		if seen != len(cases) {
+			t.Fatal("missing fields")
+		}
 	}
 }
 

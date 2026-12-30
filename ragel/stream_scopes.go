@@ -4,15 +4,25 @@ package ragel
 // The shortest match of each kind at a given position is sufficient for
 // containment in an open interval. Longer outputs still reach their other
 // subscribers. These events never dispatch a machine action.
-type scopeSymbols [24]uint8
+const scopeTermSlots = 24
+
+type scopeSymbols struct {
+	width [scopeTermSlots]uint8
+	terms []uint16
+}
 
 func (s *scopeSymbols) add(k int, n uint8) {
-	if s[k] == 0 || n < s[k] {
-		s[k] = n
+	if k >= scopeTermSlots {
+		s.terms = append(s.terms, uint16(k-scopeTermSlots))
+		return
+	}
+	if s.width[k] == 0 || n < s.width[k] {
+		s.width[k] = n
 	}
 }
 func (s *scopeSymbols) inherit(src *scopeSymbols) {
-	for k, n := range src {
+	s.terms = append(s.terms, src.terms...)
+	for k, n := range src.width {
 		if n != 0 {
 			s.add(k, n)
 		}
@@ -25,6 +35,7 @@ func scopeTerm(a []acItem, k int, text string) []acItem {
 // A fork inherits only bounded reducer state and already committed
 // symbols. No prefix of the source or derived spelling is fed twice.
 type scopeProgram struct {
+	text         scopedTextPlan
 	declarations declarationProgram
 	wake         [256]bool
 	elements     *ElementPlan
@@ -33,6 +44,7 @@ type scopeViews struct {
 	raw, norm, escaped, percent scopeLane
 }
 type scopeLane struct {
+	text     *scopedTextStream
 	decls    *declarationStream
 	plan     *scopeProgram
 	scopes   []*scopeSymbols
@@ -43,6 +55,7 @@ type scopeLane struct {
 }
 
 func (p *scopeProgram) augment(a []acItem) []acItem {
+	a = p.text.augment(a)
 	a = p.declarations.augment(a)
 	if p.elements != nil {
 		a = p.elements.augment(a)
@@ -53,6 +66,9 @@ func newScopeViews(p *scopeProgram, ac *acDFA) *scopeViews {
 	set := new(scopeViews)
 	for _, x := range []*scopeLane{&set.raw, &set.norm, &set.escaped, &set.percent} {
 		x.scopes = ac.scopes
+		if p.text.count != 0 {
+			x.text = new(scopedTextStream)
+		}
 		x.plan = p
 		if p.declarations.size != 0 {
 			x.decls = new(declarationStream)
@@ -71,6 +87,9 @@ func (v *scopeViews) reset() {
 func (x *scopeLane) start() {
 	x.width, x.done, x.idle = 0, false, false
 	x.elements.reset()
+	if x.text != nil {
+		x.text.begin(&x.plan.text)
+	}
 	if x.decls != nil {
 		x.decls.start(&x.plan.declarations)
 	}
@@ -78,6 +97,9 @@ func (x *scopeLane) start() {
 func (x *scopeLane) fork(prev *scopeLane) {
 	x.width, x.done, x.idle = 0, false, prev.idle
 	x.elements.fork(&prev.elements)
+	if x.text != nil {
+		*x.text = *prev.text
+	}
 	if x.decls != nil {
 		x.decls.fork(&x.plan.declarations, prev.decls)
 	}
@@ -98,7 +120,7 @@ func (x *scopeLane) push(b byte, state, i int) {
 	x.idle = true
 	if p := x.plan.elements; p != nil && i < p.spec.Limit {
 		z := &x.elements
-		if !z.nonblank || z.seen || b == '<' || m != nil && m[elementInDocument] != 0 {
+		if !z.nonblank || z.seen || b == '<' || m != nil && m.width[elementInDocument] != 0 {
 			z.accept(p, b, i, m)
 			x.idle = z.nonblank && !z.seen
 		}
@@ -106,6 +128,10 @@ func (x *scopeLane) push(b byte, state, i int) {
 	if s := x.decls; s != nil && i < x.plan.declarations.limit {
 		s.accept(&x.plan.declarations, b, m, i)
 		x.idle = x.idle && s.active == 0 && s.pending == 0
+	}
+	if x.text != nil {
+		x.text.accept(&x.plan.text, b, i+1, m)
+		x.idle = false
 	}
 }
 func (x *scopeLane) finish(n int) {

@@ -44,13 +44,7 @@ type cachedViewEntry struct {
 	data    []byte
 }
 
-type textViewMemo struct {
-	plan  *TextPlan
-	facts TextViewFacts
-}
-
 type regionViewCache struct {
-	text       [2]textViewMemo
 	entries    [viewCacheSlots]cachedViewEntry
 	count      int
 	bufs       [viewCacheSlots][]byte
@@ -64,7 +58,6 @@ func (c *regionViewCache) reset() {
 		c.entries[i] = cachedViewEntry{}
 	}
 	c.count = 0
-	c.text[0].plan, c.text[1].plan = nil, nil
 }
 
 func computeFoldedViewMask(b []byte) (m [4]uint64) {
@@ -456,61 +449,6 @@ func (o RegionRescanViews) MatchViewMask(v ViewSpec, m *LiteralMask) ([2]uint64,
 		lo, hi = m.Matches(data)
 	}
 	return [2]uint64{lo, hi}, true
-}
-
-// TextViewFacts captures the typed summary emitted by TextPlan over a view.
-type TextViewFacts struct {
-	Bytes      int
-	Words      uint64
-	Forms      uint64
-	Classes    Class
-	Status     GrammarStatus
-	WordReject bool
-	Mask       [4]uint64
-}
-
-// EvalOn evaluates a compiled TextPlan (optionally with WordPlan prefix
-// admission) over the selected view without exposing input bytes (cold <1% gated evaluator).
-func (p *TextPlan) EvalOn(o RegionOutput, v ViewSpec, words *WordPlan, prefixForms *ASCIIClassifier, accept func(WordFacts) bool) (TextViewFacts, bool) {
-	if p == nil {
-		return TextViewFacts{}, false
-	}
-	data, _, _, _, ok := o.resolveView(v)
-	if !ok {
-		return TextViewFacts{}, false
-	}
-	// Only complete, callback-free projections have no consumer state.
-	// Check the view limit before reuse and never allocate a scratch cache
-	// just for a text projection.
-	if words == nil && prefixForms == nil && p.forms == nil && p.fields == nil && p.contains == nil &&
-		p.lex.ids == p.lex.modes[WordPrefix]|p.lex.modes[WordContains] {
-		if cache := o.delivery.views; cache != nil && v.Kind <= ViewDecoded {
-			m := &cache.text[v.Kind]
-			if m.plan != p {
-				m.facts = p.lex.prefixContainsView(data)
-				m.plan = p
-			}
-			return m.facts, true
-		}
-		return p.lex.prefixContainsView(data), true
-	}
-	r := p.Start(words)
-	var rej bool
-	var status GrammarStatus
-	if prefixForms != nil {
-		rej, status = r.FeedWordPrefixes(data, true, prefixForms, accept)
-	} else {
-		status = r.Feed(data, true, nil)
-	}
-	return TextViewFacts{
-		Bytes:      r.Bytes,
-		Words:      r.Words,
-		Forms:      r.Forms,
-		Classes:    r.Classes,
-		Status:     status,
-		WordReject: rej,
-		Mask:       r.Mask,
-	}, true
 }
 
 // FormViewOptions parameterizes generic key=value assignment analysis over a view.

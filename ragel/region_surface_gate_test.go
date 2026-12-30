@@ -153,7 +153,7 @@ func TestRegionOutputSurfaceBudget(t *testing.T) {
 		maxRegionOutputMethods      = 12 // strict ratchet: 77 -> 76 -> 75 -> 47 -> 44 -> 12
 		maxRescanViewMethods        = 3  // strict ratchet on explicit HOT rescan handle
 		maxRegionFactsMethods       = 16 // strict ratchet on non-rescan read-only facts handle
-		maxDistinctRescanMethods    = 24 // strict ratchet: 36 -> 35 -> 34 -> 33 -> 32 -> 29 -> 28 -> 26 -> 25 (5 HOT + 20 COLD)
+		maxDistinctRescanMethods    = 23 // strict ratchet: 36 -> 35 -> 34 -> 33 -> 32 -> 29 -> 28 -> 26 -> 25 (5 HOT + 20 COLD)
 		maxHotRescanMethods         = 4  // explicit hot rescan ceiling (no fake EvalOn hiding!)
 		maxRegionViewsROMethods     = 0  // was 14 -> 12 -> 5 -> 4 -> 0
 		maxRegionViewsRescanMethods = 3  // 3 HOT methods on RegionRescanViews in region_views.go

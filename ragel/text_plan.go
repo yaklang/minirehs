@@ -19,12 +19,13 @@ type TextSpec struct {
 
 // TextPlan is immutable. It borrows a compiled DFA, never input bytes.
 type TextPlan struct {
-	open, close byte
-	wordStats   bool
-	forms       *ASCIIClassifier
-	lex         grammarLexicon
-	contains    *literalPositions
-	fields      *[2]fieldPositions
+	declarations []Word // immutable input for linked track subscriptions
+	open, close  byte
+	wordStats    bool
+	forms        *ASCIIClassifier
+	lex          grammarLexicon
+	contains     *literalPositions
+	fields       *[2]fieldPositions
 }
 
 // WithForms specializes the whole-view classifier without compiling the
@@ -42,7 +43,7 @@ func CompileTextPlan(s TextSpec) (*TextPlan, error) {
 	if s.Forms != nil && len(s.Forms.next) < 2 {
 		return nil, errors.New("ragel: uninitialized text classifier")
 	}
-	p := &TextPlan{forms: s.Forms, wordStats: s.WordStats}
+	p := &TextPlan{forms: s.Forms, wordStats: s.WordStats, declarations: append([]Word(nil), s.Words...)}
 	if s.Brackets != "" {
 		if len(s.Brackets) != 2 || s.Brackets[0] == s.Brackets[1] {
 			return nil, errors.New("ragel: expected distinct opening and closing bytes")
