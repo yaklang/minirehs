@@ -51,6 +51,10 @@ type FormPlan struct {
 }
 
 func CompileFormPlan(s FormSpec) (*FormPlan, error) {
+	return compileFormPlan(s, false)
+}
+
+func compileFormPlan(s FormSpec, literalPlus bool) (*FormPlan, error) {
 	if s.MaxDepth < 0 || s.MaxDepth > len(FormIndex{}.Parts) || s.MaxPartBytes < 0 || s.MaxPartBytes > 255 ||
 		(s.MaxDepth > 0) != (s.MaxPartBytes > 0) || s.Root == '&' || s.Root == '+' {
 		return nil, errors.New("ragel: invalid form path bounds or root")
@@ -63,7 +67,12 @@ func CompileFormPlan(s FormSpec) (*FormPlan, error) {
 	for c, v := range s.ValueFlags {
 		p.value[c] = uint64(v)
 	}
-	p.value['+'] = p.value[' '] | formActionPlus
+	p.literalPlus = literalPlus
+	if literalPlus {
+		p.value['+'] |= formActionPlus
+	} else {
+		p.value['+'] = p.value[' '] | formActionPlus
+	}
 	p.value['&'] |= formActionEnd
 	p.value['='] |= formKeyEqual
 	p.value['?'] |= formKeyQuestion
@@ -76,14 +85,7 @@ func CompileFormPlan(s FormSpec) (*FormPlan, error) {
 // CompileQueryPlan keeps literal pluses in the raw name, projected value
 // and Copy. Use CompileFormPlan when the query has form semantics.
 func CompileQueryPlan(spec FormSpec) (*FormPlan, error) {
-	p, err := CompileFormPlan(spec)
-	if err != nil {
-		return nil, err
-	}
-	p.literalPlus = true
-	p.value['+'] = uint64(spec.ValueFlags['+']) | formActionPlus
-	p.rebuildNative()
-	return p, nil
+	return compileFormPlan(spec, true)
 }
 
 // FormPair holds offsets in the original input. End excludes '&'. Equal

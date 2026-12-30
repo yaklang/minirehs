@@ -19,6 +19,7 @@ func (p *FormPlan) WithAssignmentPadding(alphabet [256]bool) (*FormPlan, error) 
 			q.value[i] |= formActionPadding
 		}
 	}
+	q.rebuildNative()
 	return &q, nil
 }
 

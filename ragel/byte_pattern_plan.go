@@ -25,15 +25,15 @@ type BytePatternSpec struct {
 // automaton supporting single-pass scanning, earliest-offset search, prefix,
 // suffix, exact matching, and independent non-overlapping per-ID counting.
 type BytePatternPlan struct {
-	exact      *byteAC
-	folded     *byteAC
-	exactPre   *byteTrie
-	foldedPre  *byteTrie
-	exactSuf   *byteTrie
-	foldedSuf  *byteTrie
-	maxLen     int
-	patCount   int
-	idCount    int
+	exact     *byteAC
+	folded    *byteAC
+	exactPre  *byteTrie
+	foldedPre *byteTrie
+	exactSuf  *byteTrie
+	foldedSuf *byteTrie
+	maxLen    int
+	patCount  int
+	idCount   int
 }
 
 type byteACOut struct {

@@ -150,6 +150,7 @@ func (p *FormPlan) WithAssignments(a *AssignmentPlan) *FormPlan {
 			}
 		}
 	}
+	clone.rebuildNative()
 	return &clone
 }
 

@@ -619,103 +619,103 @@ func TestCompiledPlanDualBackendTDD(t *testing.T) {
 				// Reuse the same cursors across all cases & chunk modes to verify workspace reuse!
 				var optCur, refCur FlowCursor
 				for _, emitEvents := range []bool{false, true} {
-				for ci, raw := range cases {
-					data := []byte(raw)
-					// Chunk modes: 0=whole, 1=byte-by-byte, 2=random cuts + empty chunks
-					var baselineSnap fullFlowCapture
-					var baselineStats FlowStats
-					var baselineWork MachineStats
-					var baselineStatus GrammarStatus
+					for ci, raw := range cases {
+						data := []byte(raw)
+						// Chunk modes: 0=whole, 1=byte-by-byte, 2=random cuts + empty chunks
+						var baselineSnap fullFlowCapture
+						var baselineStats FlowStats
+						var baselineWork MachineStats
+						var baselineStatus GrammarStatus
 
-					for mode := 0; mode < 3; mode++ {
-						var got, want fullFlowCapture
-						if err := optCur.Reset(compiled, 1, 19, &got); err != nil {
-							t.Fatal(err)
-						}
-						if err := refCur.Reset(reference, 1, 19, &want); err != nil {
-							t.Fatal(err)
-						}
-						if emitEvents {
-							if err := optCur.ObserveGrammar(got.Observe); err != nil {
+						for mode := 0; mode < 3; mode++ {
+							var got, want fullFlowCapture
+							if err := optCur.Reset(compiled, 1, 19, &got); err != nil {
 								t.Fatal(err)
 							}
-							if err := refCur.ObserveGrammar(want.Observe); err != nil {
+							if err := refCur.Reset(reference, 1, 19, &want); err != nil {
 								t.Fatal(err)
 							}
-						}
+							if emitEvents {
+								if err := optCur.ObserveGrammar(got.Observe); err != nil {
+									t.Fatal(err)
+								}
+								if err := refCur.ObserveGrammar(want.Observe); err != nil {
+									t.Fatal(err)
+								}
+							}
 
-						if len(data) == 0 {
-							n1, e1 := optCur.Feed(nil, false)
-							n2, e2 := refCur.Feed(nil, false)
-							if n1 != n2 || e1 != e2 {
-								t.Fatalf("empty non-final feed mismatch")
-							}
-							n1, e1 = optCur.Feed(nil, true)
-							n2, e2 = refCur.Feed(nil, true)
-							if n1 != n2 || e1 != e2 {
-								t.Fatalf("empty final feed mismatch")
-							}
-						} else {
-							for pos := 0; pos < len(data) && !optCur.Done(); {
-								end := len(data)
-								switch mode {
-								case 1:
-									end = pos + 1
-								case 2:
-									if rng.Intn(5) == 0 {
-										// Inject zero-length non-final chunk
-										if _, err := optCur.Feed(data[pos:pos], false); err != nil {
-											t.Fatal(err)
+							if len(data) == 0 {
+								n1, e1 := optCur.Feed(nil, false)
+								n2, e2 := refCur.Feed(nil, false)
+								if n1 != n2 || e1 != e2 {
+									t.Fatalf("empty non-final feed mismatch")
+								}
+								n1, e1 = optCur.Feed(nil, true)
+								n2, e2 = refCur.Feed(nil, true)
+								if n1 != n2 || e1 != e2 {
+									t.Fatalf("empty final feed mismatch")
+								}
+							} else {
+								for pos := 0; pos < len(data) && !optCur.Done(); {
+									end := len(data)
+									switch mode {
+									case 1:
+										end = pos + 1
+									case 2:
+										if rng.Intn(5) == 0 {
+											// Inject zero-length non-final chunk
+											if _, err := optCur.Feed(data[pos:pos], false); err != nil {
+												t.Fatal(err)
+											}
+											if _, err := refCur.Feed(data[pos:pos], false); err != nil {
+												t.Fatal(err)
+											}
 										}
-										if _, err := refCur.Feed(data[pos:pos], false); err != nil {
-											t.Fatal(err)
-										}
+										end = min(len(data), pos+1+rng.Intn(17))
 									}
-									end = min(len(data), pos+1+rng.Intn(17))
+									final := end == len(data)
+									n1, e1 := optCur.Feed(data[pos:end], final)
+									n2, e2 := refCur.Feed(data[pos:end], final)
+									if n1 != n2 || e1 != e2 || optCur.Done() != refCur.Done() || optCur.Status() != refCur.Status() {
+										t.Fatalf("step mismatch limit=%d budget=%d maxF=%d case=%d mode=%d pos=%d..%d: n=(%d,%d) status=(%v,%v)",
+											rollupLimit, derivedBudget, maxFields, ci, mode, pos, end, n1, n2, optCur.Status(), refCur.Status())
+									}
+									pos += n1
 								}
-								final := end == len(data)
-								n1, e1 := optCur.Feed(data[pos:end], final)
-								n2, e2 := refCur.Feed(data[pos:end], final)
-								if n1 != n2 || e1 != e2 || optCur.Done() != refCur.Done() || optCur.Status() != refCur.Status() {
-									t.Fatalf("step mismatch limit=%d budget=%d maxF=%d case=%d mode=%d pos=%d..%d: n=(%d,%d) status=(%v,%v)",
-										rollupLimit, derivedBudget, maxFields, ci, mode, pos, end, n1, n2, optCur.Status(), refCur.Status())
-								}
-								pos += n1
 							}
-						}
 
-						if optCur.Stats() != refCur.Stats() {
-							t.Fatalf("FlowStats mismatch limit=%d budget=%d maxF=%d case=%d mode=%d:\ngot:  %+v\nwant: %+v",
-								rollupLimit, derivedBudget, maxFields, ci, mode, optCur.Stats(), refCur.Stats())
-						}
-						if optCur.Work() != refCur.Work() {
-							t.Fatalf("MachineStats mismatch limit=%d budget=%d maxF=%d case=%d mode=%d:\ngot:  %+v\nwant: %+v",
-								rollupLimit, derivedBudget, maxFields, ci, mode, optCur.Work(), refCur.Work())
-						}
-						if !reflect.DeepEqual(got, want) {
-							for fi := 0; fi < min(len(got.fields), len(want.fields)); fi++ {
-								if !reflect.DeepEqual(got.fields[fi], want.fields[fi]) {
-									t.Fatalf("Output mismatch emit=%v limit=%d budget=%d maxF=%d case=%d mode=%d field[%d]:\ngot:  %+v\nwant: %+v",
-										emitEvents, rollupLimit, derivedBudget, maxFields, ci, mode, fi, got.fields[fi], want.fields[fi])
-								}
+							if optCur.Stats() != refCur.Stats() {
+								t.Fatalf("FlowStats mismatch limit=%d budget=%d maxF=%d case=%d mode=%d:\ngot:  %+v\nwant: %+v",
+									rollupLimit, derivedBudget, maxFields, ci, mode, optCur.Stats(), refCur.Stats())
 							}
-							t.Fatalf("Output mismatch emit=%v limit=%d budget=%d maxF=%d case=%d mode=%d (fields %d vs %d, events %d vs %d)",
-								emitEvents, rollupLimit, derivedBudget, maxFields, ci, mode, len(got.fields), len(want.fields), len(got.events), len(want.events))
-						}
-						if mode == 0 {
-							baselineSnap = got
-							baselineStats = optCur.Stats()
-							baselineWork = optCur.Work()
-							baselineStatus = optCur.Status()
-						} else {
-							// Cross-chunk invariance check: 1-byte and random chunks must equal whole-buffer!
-							if !reflect.DeepEqual(got, baselineSnap) || optCur.Stats() != baselineStats || optCur.Work() != baselineWork || optCur.Status() != baselineStatus {
-								t.Fatalf("Chunk invariance failed limit=%d budget=%d maxF=%d case=%d mode=%d",
-									rollupLimit, derivedBudget, maxFields, ci, mode)
+							if optCur.Work() != refCur.Work() {
+								t.Fatalf("MachineStats mismatch limit=%d budget=%d maxF=%d case=%d mode=%d:\ngot:  %+v\nwant: %+v",
+									rollupLimit, derivedBudget, maxFields, ci, mode, optCur.Work(), refCur.Work())
+							}
+							if !reflect.DeepEqual(got, want) {
+								for fi := 0; fi < min(len(got.fields), len(want.fields)); fi++ {
+									if !reflect.DeepEqual(got.fields[fi], want.fields[fi]) {
+										t.Fatalf("Output mismatch emit=%v limit=%d budget=%d maxF=%d case=%d mode=%d field[%d]:\ngot:  %+v\nwant: %+v",
+											emitEvents, rollupLimit, derivedBudget, maxFields, ci, mode, fi, got.fields[fi], want.fields[fi])
+									}
+								}
+								t.Fatalf("Output mismatch emit=%v limit=%d budget=%d maxF=%d case=%d mode=%d (fields %d vs %d, events %d vs %d)",
+									emitEvents, rollupLimit, derivedBudget, maxFields, ci, mode, len(got.fields), len(want.fields), len(got.events), len(want.events))
+							}
+							if mode == 0 {
+								baselineSnap = got
+								baselineStats = optCur.Stats()
+								baselineWork = optCur.Work()
+								baselineStatus = optCur.Status()
+							} else {
+								// Cross-chunk invariance check: 1-byte and random chunks must equal whole-buffer!
+								if !reflect.DeepEqual(got, baselineSnap) || optCur.Stats() != baselineStats || optCur.Work() != baselineWork || optCur.Status() != baselineStatus {
+									t.Fatalf("Chunk invariance failed limit=%d budget=%d maxF=%d case=%d mode=%d",
+										rollupLimit, derivedBudget, maxFields, ci, mode)
+								}
 							}
 						}
 					}
-				}
 				}
 
 				// Zero-allocation check on reused workspace
@@ -751,7 +751,7 @@ func TestCompiledDelimitedDualBackendTDD(t *testing.T) {
 	childProg := basePlan.sources[1].plan.program(12) // roleBody's GrammarPlan
 
 	const (
-		rolePartHdr Role = 1
+		rolePartHdr  Role = 1
 		rolePartBody Role = 2
 	)
 	mp, err := CompileMachine(MachineSpec{

@@ -6,28 +6,6 @@ package ragel
 #cgo CFLAGS: -O3 -std=c99 -Wall
 #cgo minirehs_scalar_stats CFLAGS: -DRAGEL_SCALAR_STATS
 #cgo amd64,!minirehs_no_avx2 CFLAGS: -DRAGEL_ENABLE_AVX2_RAW
-#cgo noescape ragel_scan_raw_fast
-#cgo nocallback ragel_scan_raw_fast
-#cgo noescape ragel_scan_arena4_cgo
-#cgo nocallback ragel_scan_arena4_cgo
-#cgo noescape ragel_scan_arena8_cgo
-#cgo nocallback ragel_scan_arena8_cgo
-#cgo noescape ragel_finish_one_arena_job_cgo
-#cgo nocallback ragel_finish_one_arena_job_cgo
-#cgo noescape ragel_scan_arena16_cgo
-#cgo nocallback ragel_scan_arena16_cgo
-#cgo noescape ragel_scan_arena64_cgo
-#cgo nocallback ragel_scan_arena64_cgo
-#cgo noescape ragel_sd_step_one_and_sketch
-#cgo nocallback ragel_sd_step_one_and_sketch
-#cgo noescape ragel_sd_finish
-#cgo nocallback ragel_sd_finish
-#cgo noescape ragel_raw_prefix
-#cgo nocallback ragel_raw_prefix
-#cgo noescape ragel_ensure_morpheme_fast
-#cgo nocallback ragel_ensure_morpheme_fast
-#cgo noescape ragel_ensure_spectrum_fast
-#cgo nocallback ragel_ensure_spectrum_fast
 #include "stream_fast.h"
 */
 import "C"

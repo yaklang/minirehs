@@ -43,18 +43,18 @@ const (
 
 // Exported OperatorCode ordinals for MorphemeStep.ReqOp.
 const (
-	MorphOpNone      uint8 = morphOpNone
-	MorphOpAdd       uint8 = morphOpAdd
-	MorphOpSub       uint8 = morphOpSub
-	MorphOpMul       uint8 = morphOpMul
-	MorphOpDiv       uint8 = morphOpDiv
-	MorphOpMod       uint8 = morphOpMod
-	MorphOpEq        uint8 = morphOpEq
-	MorphOpNeq       uint8 = morphOpNeq
-	MorphOpLt        uint8 = morphOpLt
-	MorphOpLte       uint8 = morphOpLte
-	MorphOpGt        uint8 = morphOpGt
-	MorphOpGte       uint8 = morphOpGte
+	MorphOpNone        uint8 = morphOpNone
+	MorphOpAdd         uint8 = morphOpAdd
+	MorphOpSub         uint8 = morphOpSub
+	MorphOpMul         uint8 = morphOpMul
+	MorphOpDiv         uint8 = morphOpDiv
+	MorphOpMod         uint8 = morphOpMod
+	MorphOpEq          uint8 = morphOpEq
+	MorphOpNeq         uint8 = morphOpNeq
+	MorphOpLt          uint8 = morphOpLt
+	MorphOpLte         uint8 = morphOpLte
+	MorphOpGt          uint8 = morphOpGt
+	MorphOpGte         uint8 = morphOpGte
 	MorphOpCmpIdentity uint8 = morphOpCmpIdentity
 	MorphOpCmpPattern  uint8 = morphOpCmpPattern
 	MorphOpCmpSet      uint8 = morphOpCmpSet
@@ -63,16 +63,16 @@ const (
 	MorphOpLogicOr     uint8 = morphOpLogicOr
 	MorphOpLogicXor    uint8 = morphOpLogicXor
 	MorphOpLogicNot    uint8 = morphOpLogicNot
-	MorphOpAssign    uint8 = morphOpAssign
-	MorphOpColonKV   uint8 = morphOpColonKV
-	MorphOpDot       uint8 = morphOpDot
-	MorphOpNamespace uint8 = morphOpNamespace
-	MorphOpArrow     uint8 = morphOpArrow
-	MorphOpPipe      uint8 = morphOpPipe
-	MorphOpSemi      uint8 = morphOpSemi
-	MorphOpComma     uint8 = morphOpComma
-	MorphOpBitAnd    uint8 = morphOpBitAnd
-	MorphOpBitShift  uint8 = morphOpBitShift
+	MorphOpAssign      uint8 = morphOpAssign
+	MorphOpColonKV     uint8 = morphOpColonKV
+	MorphOpDot         uint8 = morphOpDot
+	MorphOpNamespace   uint8 = morphOpNamespace
+	MorphOpArrow       uint8 = morphOpArrow
+	MorphOpPipe        uint8 = morphOpPipe
+	MorphOpSemi        uint8 = morphOpSemi
+	MorphOpComma       uint8 = morphOpComma
+	MorphOpBitAnd      uint8 = morphOpBitAnd
+	MorphOpBitShift    uint8 = morphOpBitShift
 )
 
 // Per-atom structural flags exposed to reactive MorphemeStep predicates.

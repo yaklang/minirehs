@@ -3,8 +3,6 @@
 package ragel
 
 /*
-#cgo noescape ragel_sketch_block
-#cgo nocallback ragel_sketch_block
 #include "stream_fast.h"
 */
 import "C"

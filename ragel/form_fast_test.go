@@ -121,18 +121,18 @@ func buildTestFormPlans(t testing.TB) []*FormPlan {
 }
 
 type capturedFormPair struct {
-	pair       FormPair
-	details    FormDetails
-	assign     Assignment
-	edges      AssignmentEdges
-	hasIdx     bool
-	idxBytes   uint16
-	idxDepth   uint8
-	idxJoins   uint8
-	idxInvalid bool
-	idxParts   []FormPart
+	pair        FormPair
+	details     FormDetails
+	assign      Assignment
+	edges       AssignmentEdges
+	hasIdx      bool
+	idxBytes    uint16
+	idxDepth    uint8
+	idxJoins    uint8
+	idxInvalid  bool
+	idxParts    []FormPart
 	copyChanged bool
-	copyOut    []byte
+	copyOut     []byte
 }
 
 func runFormGoRef(p *FormPlan, raw []byte, track bool) []capturedFormPair {

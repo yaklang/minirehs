@@ -33,8 +33,8 @@ func (s MorphemeStatus) HasOverflow() bool {
 // MorphemePairFlags records single-pass structural 2-gram and 3-gram cues observed
 // across raw and decoded tracks without requiring secondary string/byte rescans.
 const (
-	MorphPairDoubleDotSlash   uint32 = 1 << 0  // "../" or "..\"
-	MorphPairSemiDashComment  uint32 = 1 << 1  // ";--" or "; --"
+	MorphPairDoubleDotSlash  uint32 = 1 << 0 // "../" or "..\"
+	MorphPairSemiDashComment uint32 = 1 << 1 // ";--" or "; --"
 	// bit 2 reserved
 	MorphPairPercent25        uint32 = 1 << 3  // "%25"
 	MorphPairPercent00        uint32 = 1 << 4  // "%00"
@@ -43,12 +43,12 @@ const (
 	MorphPairTagOpen          uint32 = 1 << 7  // "<a".."<z", "</", "<!", "<?"
 	MorphPairProtoSlash       uint32 = 1 << 8  // "//" or "\\"
 	MorphPairDoubleUnderscore uint32 = 1 << 9  // "__"
-	MorphPairCommentOpen     uint32 = 1 << 10 // "/*" or "<!--"
-	MorphPairArrowOrAssign   uint32 = 1 << 11 // "=>", "->", or ":="
-	MorphPairQuoteAdjOp      uint32 = 1 << 12 // quote adjacent to operator/delimiter
-	MorphPairBracketPair     uint32 = 1 << 13 // '[' followed by ']'
-	MorphPairBracePair       uint32 = 1 << 14 // '{' followed by '}'
-	MorphPairParenPair       uint32 = 1 << 15 // '(' followed by ')'
+	MorphPairCommentOpen      uint32 = 1 << 10 // "/*" or "<!--"
+	MorphPairArrowOrAssign    uint32 = 1 << 11 // "=>", "->", or ":="
+	MorphPairQuoteAdjOp       uint32 = 1 << 12 // quote adjacent to operator/delimiter
+	MorphPairBracketPair      uint32 = 1 << 13 // '[' followed by ']'
+	MorphPairBracePair        uint32 = 1 << 14 // '{' followed by '}'
+	MorphPairParenPair        uint32 = 1 << 15 // '(' followed by ')'
 )
 
 // Layer-2 first-class BoundaryMask bits in MorphemeSummary.BoundMask.

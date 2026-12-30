@@ -353,16 +353,16 @@ type PhraseFacts struct {
 // A machine can be checkpointed by value at a grammar-owned endpoint.
 // It holds no chunks, token list, execution callbacks or string keys.
 type phraseCursor struct {
-	register                   phraseRegister
-	marks                      [phraseWindows]windowMark
-	word                       phraseWord
-	entered                    uint64
-	row, q, n, width           uint16
-	qHi                        [maxPhraseBanks - 1]uint16
-	tail, over                 bool
-	usedMarks, usedCall        bool
-	lastSep                    byte
-	call                       callCursor
+	register            phraseRegister
+	marks               [phraseWindows]windowMark
+	word                phraseWord
+	entered             uint64
+	row, q, n, width    uint16
+	qHi                 [maxPhraseBanks - 1]uint16
+	tail, over          bool
+	usedMarks, usedCall bool
+	lastSep             byte
+	call                callCursor
 }
 
 func (s *phraseCursor) reset(entry uint16) {

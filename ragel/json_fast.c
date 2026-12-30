@@ -1,3 +1,5 @@
+//go:build cgo && go1.24
+
 #include "json_fast.h"
 #include <stdlib.h>
 #include <string.h>

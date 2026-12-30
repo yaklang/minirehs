@@ -3,8 +3,6 @@
 package ragel
 
 /*
-#cgo noescape response_advance
-#cgo nocallback response_advance
 #include "stream_fast.h"
 
 // A raw AC run contains no extension, live runner or callback before

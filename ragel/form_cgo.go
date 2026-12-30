@@ -4,37 +4,17 @@ package ragel
 
 /*
 #cgo CFLAGS: -O3 -std=c99
-#cgo noescape ragel_form_drain
-#cgo nocallback ragel_form_drain
 #include "form_fast.h"
 */
 import "C"
 import (
 	"runtime"
-	"sync"
-	"sync/atomic"
 	"unsafe"
-	"weak"
 )
 
 type formPlanNative struct {
-	owner *FormPlan
-	cp    *C.ragel_c_form_plan
+	cp *C.ragel_c_form_plan
 }
-
-type formPlanCacheEntry struct {
-	owner weak.Pointer[FormPlan]
-	nat   *formPlanNative
-}
-
-type formPlanCache struct {
-	entries []formPlanCacheEntry
-}
-
-var (
-	formPlanCachePtr atomic.Pointer[formPlanCache]
-	formPlanCacheMu  sync.Mutex
-)
 
 // FormBatchBuf owns a reusable, pointer-free (noscan) exchange buffer
 // for FormCursor native batching, avoiding stack zeroing on FormCursor
@@ -62,7 +42,7 @@ func (c *FormCursor) UseBatchBuf(b *FormBatchBuf) {
 			b.buf = new(C.ragel_c_form_batch_buf)
 		}
 		if c.p != nil {
-			c.native.plan = c.p.getNative()
+			c.native.plan = c.p.native
 		} else {
 			c.native.plan = nil
 		}
@@ -76,45 +56,6 @@ func (p *FormPlan) rebuildNative() {
 		return
 	}
 	p.native = buildFormPlanNative(p)
-}
-
-func (p *FormPlan) getNative() *formPlanNative {
-	if p == nil {
-		return nil
-	}
-	if n := p.native; n != nil && n.owner == p {
-		return n
-	}
-	if cache := formPlanCachePtr.Load(); cache != nil {
-		for i := range cache.entries {
-			if cache.entries[i].owner.Value() == p {
-				return cache.entries[i].nat
-			}
-		}
-	}
-	return p.ensureClonedNative()
-}
-
-func (p *FormPlan) ensureClonedNative() *formPlanNative {
-	formPlanCacheMu.Lock()
-	defer formPlanCacheMu.Unlock()
-
-	var live []formPlanCacheEntry
-	if cache := formPlanCachePtr.Load(); cache != nil {
-		for _, e := range cache.entries {
-			v := e.owner.Value()
-			if v == p {
-				return e.nat
-			}
-			if v != nil {
-				live = append(live, e)
-			}
-		}
-	}
-	nat := buildFormPlanNative(p)
-	live = append(live, formPlanCacheEntry{owner: weak.Make(p), nat: nat})
-	formPlanCachePtr.Store(&formPlanCache{entries: live})
-	return nat
 }
 
 func buildFormPlanNative(p *FormPlan) *formPlanNative {
@@ -244,7 +185,7 @@ func buildFormPlanNative(p *FormPlan) *formPlanNative {
 		return nil
 	}
 
-	nat := &formPlanNative{owner: p, cp: cp}
+	nat := &formPlanNative{cp: cp}
 	runtime.SetFinalizer(nat, func(x *formPlanNative) {
 		if x.cp != nil {
 			C.ragel_form_plan_free(x.cp)
@@ -282,6 +223,7 @@ func (c *FormCursor) nextNative(out *FormPair, index *FormIndex) (ok, handled bo
 			&b.idxs[0],
 			C.RAGEL_FORM_BATCH_IDXS,
 		))
+		runtime.KeepAlive(nat)
 		if n <= 0 {
 			return false, false
 		}
