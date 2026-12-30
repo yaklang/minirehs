@@ -106,12 +106,14 @@ func checkListSpan(t *testing.T, member, subscribed bool) {
 				} else if it%3 == 2 {
 					hi = i + 1
 				}
+				// Compare every member on every cut. These facts are value types.
+				// Keep deep comparison for the ledger's nested byte slices below.
 				var e, h ListEvent
 				k, ok := a.Next(in[i:hi], hi == len(in), false, &e)
 				m, have := b.Next(in[i:hi], hi == len(in), false, &h)
 				ak, av := a.MemberForms()
 				bk, bv := b.MemberForms()
-				if ak != bk || av != bv || k < 1 || k != m || ok != have || a.Status() != b.Status() || left.Stats() != right.Stats() || left.stream.Status() != right.stream.Status() || !reflect.DeepEqual(e, h) || ok && (!reflect.DeepEqual(left.key, right.key) || !reflect.DeepEqual(left.value, right.value)) {
+				if ak != bk || av != bv || k < 1 || k != m || ok != have || a.Status() != b.Status() || left.Stats() != right.Stats() || left.stream.Status() != right.stream.Status() || e != h || ok && (left.key != right.key || left.value != right.value) {
 					t.Fatalf("chunk view %d case %d offset %d", view, it, i)
 				}
 				if subscribed {
@@ -150,7 +152,7 @@ func checkListSpan(t *testing.T, member, subscribed bool) {
 				}
 				ak, av := a1.MemberForms()
 				bk, bv := b1.MemberForms()
-				if ak != bk || av != bv || ok != have || a1.frame != b1.frame || left.Stats() != right.Stats() || !reflect.DeepEqual(e, h) || !reflect.DeepEqual(left.key, right.key) || !reflect.DeepEqual(left.value, right.value) {
+				if ak != bk || av != bv || ok != have || a1.frame != b1.frame || left.Stats() != right.Stats() || e != h || left.key != right.key || left.value != right.value {
 					t.Fatalf("attached view %d case %d", view, it)
 				}
 				if !ok {
