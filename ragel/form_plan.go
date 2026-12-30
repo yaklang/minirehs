@@ -37,6 +37,7 @@ const (
 // FormPlan is immutable. Only the optional index projection needs state
 // beyond a single pair. A nil FormIndex disables subscript projection.
 type FormPlan struct {
+	spelling            *SpellingPlan
 	assignment          *AssignmentPlan
 	names               *NamePlan
 	objects             *EncodedObjectPlan
@@ -89,6 +90,7 @@ func CompileQueryPlan(spec FormSpec) (*FormPlan, error) {
 // Name uses form '+' semantics. RawBase64Alphabet describes only the
 // alphabet (both letter cases and a digit must occur), not validity.
 type FormPair struct {
+	Spelling                                  SpellingFacts
 	Start, Equal, End                         int
 	Name                                      NameFacts
 	ValueFlags                                uint16
@@ -186,7 +188,7 @@ func (c *FormCursor) Next(out *FormPair, index *FormIndex) bool {
 		x.stream.stats.RawBytes += n
 		return ok
 	}
-	if c.native.extBuf != nil {
+	if c.native.extBuf != nil && c.p.spelling == nil {
 		if ok, handled := c.nextNative(out, index); handled {
 			return ok
 		}

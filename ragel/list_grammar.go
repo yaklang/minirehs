@@ -23,6 +23,7 @@ const (
 )
 
 type ListProgram struct {
+	sketch            *uint64
 	members           *memberProjection
 	values            *ExactWords
 	fields            *listActions
@@ -73,6 +74,8 @@ func compileListSchema(spec ListSchema, names *TextPlan, projection listFragment
 // offsets are relative to the field, irrespective of chunk boundaries.
 // ExtraKnown distinguishes a zero classification from an inactive path.
 type ListEvent struct {
+	NameSketch  uint64
+	SketchKnown bool
 	// FragmentPhrase and SpanPhrase are scoped separately. Only an
 	// opted-in, later, unassigned fragment may publish these outputs.
 	FragmentPhrase, SpanPhrase PhraseFacts
@@ -133,6 +136,7 @@ type ListReader struct {
 }
 
 type listScan struct {
+	sketch                        uint64
 	keySpelling, selectedSpelling ListFormEvidence
 	ledger                        *ListValues
 	slot                          uint8
@@ -276,6 +280,9 @@ func (r *ListReader) beginPair(at int, extra bool) {
 	r.pair = listScan{event: ListEvent{ListPair: ListPair{Start: at, Equal: -1, First: !r.afterSeparator}},
 		starts: m.starts | m.anchored, hash: 2166136261, prefixAt: -1, head: r.headStart, nameSideState: 1, listSpelling: listSpelling{formState: 1},
 		extra: extra && g.extra != nil}
+	if g.sketch != nil {
+		r.pair.sketch = *g.sketch
+	}
 	if m := g.members; m != nil {
 		r.pair.memberStart = at
 		r.pair.marks = m.terms.windows.start()
@@ -332,6 +339,9 @@ func (s *listScan) name(g *ListProgram, b byte, at int, space bool, proof *listC
 	sym := &m.key[b]
 	s.shape += sym.shape
 	s.hash = (s.hash ^ uint32(b)) * 16777619
+	if g.sketch != nil {
+		s.sketch = spellingNext(s.sketch, b)
+	}
 	if d := g.compact; d != nil {
 		s.head = d.step(s.head, d.symbol[b])
 		if d.phrase != nil && !s.event.First {
@@ -401,6 +411,10 @@ func (s *listScan) equal(g *ListProgram, at int, raw []byte, names *ListNames, s
 	m := g.fields.names
 	e := &s.event
 	e.Equal = at
+	if g.sketch != nil {
+		e.NameSketch = s.sketch
+		e.SketchKnown = true
+	}
 	e.NameShape = s.shape
 	if d := g.compact; d != nil {
 		last := &d.out[s.head&listHeadRow]

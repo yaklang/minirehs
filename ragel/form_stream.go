@@ -142,6 +142,7 @@ func (r *FormReader) Next(chunk []byte, final bool, out *FormEvent) (used int, o
 }
 
 type formScan struct {
+	spelling        spellingState
 	edge            assignmentEdgeState
 	origin          int
 	assignment      assignmentState
@@ -175,6 +176,9 @@ func (c *formScan) begin(p *FormPlan, out *FormPair, index *FormIndex) {
 	}
 	c.start = c.pos
 	*out = FormPair{Start: c.start, Equal: -1}
+	if p.spelling != nil {
+		c.spelling = p.spelling.start()
+	}
 	if index != nil {
 		index.reset(p.maxDepth == 0)
 	}
@@ -217,7 +221,7 @@ func (c *formScan) read(p *FormPlan, raw []byte, final bool, out *FormPair, inde
 		if track && resume {
 			indexed = index.open || index.afterJoin
 		}
-		if lex == nil && a != nil && !track {
+		if lex == nil && a != nil && !track && p.spelling == nil {
 			x := &c.assignment
 			keyHash, mappedHash := x.facts.KeyHash, x.facts.MappedHash
 			keyTags, keyCandidates := x.facts.KeyTags, x.keyCandidates
@@ -288,6 +292,9 @@ func (c *formScan) read(p *FormPlan, raw []byte, final bool, out *FormPair, inde
 			if op&formKeyBoundary != 0 {
 				break
 			}
+			if p.spelling != nil {
+				c.spelling.push(p.spelling, ch)
+			}
 			if lex != nil {
 				lex.stream.acceptByte(ch)
 				if j := lex.joined; j != nil {
@@ -354,6 +361,9 @@ func (c *formScan) read(p *FormPlan, raw []byte, final bool, out *FormPair, inde
 			c.starts, c.state, c.classes = starts, state, classes
 			c.pos = base + i
 			return false
+		}
+		if p.spelling != nil {
+			out.Spelling = c.spelling.finish(p.spelling)
 		}
 		if a != nil {
 			c.assignment.finishKey(a, base+i-c.start-c.edge.Leading, i < len(raw))
