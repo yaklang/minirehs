@@ -161,7 +161,7 @@ func (l *surfaceCursor) surface(t *surfaceTable, v *ViewFacts, b byte) bool {
 	} else {
 		v.Surface.Trimmed = v.Bytes + 1 - st.leading
 	}
-	if t.CheckUTF8 && (b >= 128 || st.utf8 != 0) {
+	if t.CheckUTF8 && st.utf8 != 12 && (b >= 128 || st.utf8 != 0) {
 		st.utf8 = stepUTF8State(st.utf8, b)
 	}
 	if t.Counted[b] {

@@ -491,12 +491,12 @@ func (c *MachineCursor) tryOneShotPlainIdent(edge, exitEdge *machineEdge, pr *ed
 	priorMarker := false
 	atoms := 1
 	var bd uint32
-	trimmedFinal := k
 	var count, distinct int
 	var totals [8]uint32
 	var win SyntaxWindow
 	var wBase, wPrev int
 	var wTags, wHits, wInitial, wAt byte
+	trimmedFinal := k
 
 	if summary&probeNotFastIdent == 0 {
 		prevHi := uint64(b0 >> 6)
@@ -632,6 +632,11 @@ func (c *MachineCursor) tryOneShotPlainIdent(edge, exitEdge *machineEdge, pr *ed
 		if lastOutput == k-1 {
 			words |= right | suffix
 		}
+		if term != nil && wFast != nil {
+			term.run.base, term.run.prev = wBase, wPrev
+			term.run.span.Tags, term.run.span.Hits = wTags, wHits
+			term.at, term.initial = wAt, wInitial
+		}
 	} else {
 		mask0, mask1 = 0, 0
 		var winAccum syntaxWindowAccum
@@ -739,6 +744,11 @@ func (c *MachineCursor) tryOneShotPlainIdent(edge, exitEdge *machineEdge, pr *ed
 		}
 		words |= right | suffix
 		trimmedFinal = trimmed
+		if term != nil && wFast != nil {
+			term.run.base, term.run.prev = wBase, wPrev
+			term.run.span.Tags, term.run.span.Hits = wTags, wHits
+			term.at, term.initial = wAt, wInitial
+		}
 	}
 
 	// Complete Flow / Terminal projections.
@@ -770,19 +780,13 @@ func (c *MachineCursor) tryOneShotPlainIdent(edge, exitEdge *machineEdge, pr *ed
 		if fm := term.forms; fm != nil && term.state != 0 {
 			term.state = fm.advanceSpanOff(term.state, chunk, mask0, mask1)
 		}
-		if term.word != nil {
-			if wFast != nil {
-				term.run.base, term.run.prev = wBase, wPrev
-				term.run.span.Tags, term.run.span.Hits = wTags, wHits
-				term.at, term.initial = wAt, wInitial
-			} else {
-				savedForms := term.forms
-				term.forms = nil
-				for i := 0; i < k; i++ {
-					term.projectWord(chunk[i])
-				}
-				term.forms = savedForms
+		if term.word != nil && wFast == nil {
+			savedForms := term.forms
+			term.forms = nil
+			for i := 0; i < k; i++ {
+				term.projectWord(chunk[i])
 			}
+			term.forms = savedForms
 		}
 	}
 

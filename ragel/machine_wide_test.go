@@ -9,6 +9,11 @@ import (
 
 func makeFusedColumn(t *testing.T, view Projection, budget, limit int) *MachinePlan {
 	t.Helper()
+	return makeFusedColumnSurface(t, view, budget, limit, nil)
+}
+
+func makeFusedColumnSurface(t *testing.T, view Projection, budget, limit int, configure func(*SurfaceSpec)) *MachinePlan {
+	t.Helper()
 	word := WordSpec{Stride: 4, Trigrams: [][]uint64{make([]uint64, 16), make([]uint64, 16)}}
 	word.Trigrams[0][5] = 14
 	word.Trigrams[1][9] = 2
@@ -46,6 +51,9 @@ func makeFusedColumn(t *testing.T, view Projection, budget, limit int) *MachineP
 		}
 		a.Surface.Trim[b] = b == 32 || b == 9
 		a.Surface.Flags[b] = uint16(i) * 137
+	}
+	if configure != nil {
+		configure(a.Surface)
 	}
 	a.Islands = &IslandSpec{Sequences: []GroupSequence{{ID: 1, Open: '(', Gap: " \t", MaxGap: 18}}}
 	a.Expression = &ExpressionSpec{Group: "()", Argument: ',', Decimal: '.', Exponent: "Ee", HexPrefix: "Xx", Gaps: GapSpace | GapLine | GapComment, Infix: []Operator{{Text: "%", Operation: Remainder, Precedence: 80}, {Text: "==", Operation: Equal, Precedence: 30}}}
