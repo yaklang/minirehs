@@ -171,15 +171,6 @@ type flowActionReader struct {
 	langDecState      uint8 // 0=full/eager, 1=deferred, 2=rootOnly
 }
 
-// ActionBuffer returns the currently buffered effective bytes for the active
-// field. The slice is borrowed until the next field or Reset.
-func (o FlowOutput) ActionBuffer() []byte {
-	if o.field == nil || o.field.actions.status != 0 || o.field.actions.dropped != 0 {
-		return nil
-	}
-	return o.field.actions.raw
-}
-
 func (a *flowActionReader) reset(plan *FlowActionPlan) {
 	a.resetContext(plan, 0)
 }
