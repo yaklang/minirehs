@@ -35,6 +35,8 @@ func scopeTerm(a []acItem, k int, text string) []acItem {
 // A fork inherits only bounded reducer state and already committed
 // symbols. No prefix of the source or derived spelling is fed twice.
 type scopeProgram struct {
+	keys         *JSONKeyPlan
+	keyRoles     uint64
 	fold         *SymbolFold
 	text         scopedTextPlan
 	declarations declarationProgram
@@ -45,6 +47,7 @@ type scopeViews struct {
 	raw, norm, escaped, percent scopeLane
 }
 type scopeLane struct {
+	keys     *keyProjection
 	fold     symbolLane
 	text     *scopedTextStream
 	decls    *declarationStream
@@ -68,6 +71,9 @@ func newScopeViews(p *scopeProgram, ac *acDFA) *scopeViews {
 	set := new(scopeViews)
 	for _, x := range []*scopeLane{&set.raw, &set.norm, &set.escaped, &set.percent} {
 		x.scopes = ac.scopes
+		if p.keys != nil && (x == &set.raw || x == &set.norm) {
+			x.keys = new(keyProjection)
+		}
 		if f := p.fold; f != nil && (x == &set.raw || x == &set.escaped && f.spec.EscapedRoles != 0 || x == &set.percent && f.spec.PercentRoles != 0) {
 			x.fold.reducer = f.spec.New()
 		}
@@ -87,6 +93,11 @@ func newScopeViews(p *scopeProgram, ac *acDFA) *scopeViews {
 }
 func (v *scopeViews) reset(role FieldRole, n int) {
 	v.raw.fold.start(v.raw.plan.fold, role, n)
+	if v.raw.keys != nil {
+		on := v.raw.plan.keyRoles&(uint64(1)<<role) != 0
+		v.raw.keys.reset(on)
+		v.norm.keys.reset(on)
+	}
 	v.raw.start()
 	v.norm.start()
 }
@@ -140,6 +151,10 @@ func (x *scopeLane) push(b byte, state, i int) {
 		s.accept(&x.plan.declarations, b, m, i)
 		x.idle = x.idle && s.active == 0 && s.pending == 0
 	}
+	if k := x.keys; k != nil && !k.done {
+		k.accept(x.plan.keys, b, i)
+		x.idle = x.idle && k.done
+	}
 	if x.text != nil {
 		x.text.accept(&x.plan.text, b, i+1, m)
 		x.idle = false
@@ -147,6 +162,9 @@ func (x *scopeLane) push(b byte, state, i int) {
 }
 func (x *scopeLane) finish(n int) {
 	x.width = n
+	if x.keys != nil {
+		x.keys.finish(x.plan.keys, n)
+	}
 	if x.fold.views != 0 {
 		x.fold.value = x.fold.reducer.Seal()
 		x.fold.live = false

@@ -341,30 +341,19 @@ func (f *LexemeField) JSONKeys(plan *JSONKeyPlan, view []byte, layout bool) (JSO
 	return f.keys.facts, true
 }
 
-// OutputJSONKeys returns committed JSON key facts from f when aligned with o's
-// active view, otherwise projects directly on o without exposing bytes.
+// OutputJSONKeys is the compatibility spelling for a committed projection.
+// It cannot start a reader on a field which has already been delivered.
 func (f *LexemeField) OutputJSONKeys(plan *JSONKeyPlan, o RegionOutput, useNormalized, layout bool) (JSONKeyFacts, bool) {
-	if plan == nil {
-		return JSONKeyFacts{}, false
-	}
-	view := o.activeRaw()
-	if useNormalized {
-		view = o.activeNorm()
-	}
-	if view == nil {
-		return JSONKeyFacts{}, false
-	}
-	if f != nil {
-		if facts, ok := f.JSONKeys(plan, view, layout); ok {
-			return facts, true
-		}
-	}
-	return plan.Project(view, layout), true
+	return plan.EvalOn(o, useNormalized, layout)
 }
 
-// EvalOn projects JSON key facts from an active RegionOutput without exposing bytes (cold <1% gated evaluator).
+// EvalOn reads a declared track without acquiring its bytes.
 func (p *JSONKeyPlan) EvalOn(o RegionOutput, useNormalized, layout bool) (JSONKeyFacts, bool) {
-	return (*LexemeField)(nil).OutputJSONKeys(p, o, useNormalized, layout)
+	tr := TrackRaw
+	if useNormalized {
+		tr = TrackDecoded
+	}
+	return p.ReadKeys(o.Facts(), tr, layout)
 }
 
 func (f *LexemeField) activateKeys(p *ActivationPlan, decoder *SymbolPlan, hits *[]ActivationHit) (uint32, bool) {
