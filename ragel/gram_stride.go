@@ -317,8 +317,18 @@ func (p *GramStridePlan) finishShort(data []byte, dst []uint16, n int, w uint64)
 // prefix is exposed on failure. A missing subscription is distinguishable
 // from a valid empty sequence or a destination that is too small.
 func (o FlowOutput) OrderedKeys(dst []uint16) (int, GrammarStatus, bool) {
-	if o.field == nil || o.field.stride.p == nil {
+	if o.field == nil {
 		return 0, 0, false
+	}
+	// A framed column may learn its width only at commit. A matching
+	// ordered sequence has already seen the same physical symbols.
+	if o.field.stride.p == nil {
+		s := o.field.stream
+		if s == nil || s.sequence == nil {
+			return 0, 0, false
+		}
+		f := &s.field.FieldFacts
+		return s.sequence.Read(f.Role, f.RawStart, f.RawEnd, dst)
 	}
 	q := &o.field.stride
 	if q.status != 0 {

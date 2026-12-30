@@ -262,8 +262,17 @@ func (r *PropertyReader) read(chunk []byte, final bool, cap *propertyCapture, sc
 		}
 		e.ValueTags |= p.value[b] & e.ValueMask
 		r.value.put(&r.facts, b, pos, trim, tail)
-		if r.columns != nil && r.columns.action != nil {
-			r.columns.step(b)
+		if c := r.columns; c != nil {
+			if c.action != nil {
+				c.step(b)
+			}
+			if t := c.tokens; t != nil && t.mode != OmitToken {
+				at := pos
+				if cap != nil {
+					at += cap.origin
+				}
+				t.advance(b, trim, at)
+			}
 		}
 	}
 	if !e.Terminated {
@@ -291,12 +300,17 @@ func (r *PropertyReader) read(chunk []byte, final bool, cap *propertyCapture, sc
 	} else if !e.Valid || e.HasNUL {
 		e.Status |= Invalid | Recovered
 	}
-	if r.columns != nil && r.columns.action != nil {
+	if r.columns != nil {
 		base := 0
 		if cap != nil {
 			base = cap.origin
 		}
-		r.columns.finish(base+e.ValueStart, base+e.ValueEnd, e.Status)
+		if r.columns.action != nil {
+			r.columns.finish(base+e.ValueStart, base+e.ValueEnd, e.Status)
+		}
+		if t := r.columns.tokens; t != nil && t.mode != OmitToken {
+			t.finishMember(base + e.ValueEnd)
+		}
 	}
 	r.active = false
 	r.status |= e.Status | r.facts.Status

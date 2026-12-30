@@ -74,6 +74,7 @@ type propertyColumnState struct {
 // extends the same parsers. At the terminator only the last committed
 // non-padding boundary is retained, even across arbitrary chunk splits.
 type PropertyColumns struct {
+	tokens           *PropertyTokens
 	plan             *PropertyColumnPlan
 	action           *PropertySelection
 	live, checkpoint propertyColumnState
@@ -83,10 +84,14 @@ type PropertyColumns struct {
 
 func (c *PropertyColumns) Reset(plan *PropertyColumnPlan) {
 	c.plan = plan
+	c.tokens = nil
 	c.clear()
 }
 
 func (c *PropertyColumns) clear() {
+	if t := c.tokens; t != nil {
+		t.clearMember()
+	}
 	c.action = nil
 	c.ready = false
 	c.gap = false
@@ -95,6 +100,9 @@ func (c *PropertyColumns) clear() {
 func (c *PropertyColumns) begin(p *PropertyProgram, id uint16) bool {
 	if c.plan == nil || c.plan.owner != p || int(id) >= len(c.plan.actions) {
 		return false
+	}
+	if t := c.tokens; t != nil {
+		t.startMember(id)
 	}
 	a := &c.plan.actions[id]
 	if a.Role == 0 {
