@@ -65,6 +65,9 @@ const (
 	opEnvelope
 	opOpenExtent
 	opRecover
+	opWithhold
+	opPublish
+	opDropHeld
 )
 
 // Op is a closed action. Conditions inspect registers or the last emitted
@@ -404,7 +407,13 @@ func compileEdge(e Edge, ids map[string]uint16, from string) (machineEdge, error
 			return t, fmt.Errorf("conflicting guards")
 		}
 		switch o.kind {
-		case opTake, opEmit, opLink, opPad, opDelimited:
+		case opWithhold:
+			if e.kind == '$' || took {
+				return t, fmt.Errorf("provisional byte requires a unique input edge")
+			}
+			took = true
+		case opDropHeld:
+		case opTake, opEmit, opLink, opPad, opDelimited, opPublish:
 			if o.arg == 0 {
 				return t, fmt.Errorf("empty field role")
 			}
@@ -436,7 +445,7 @@ func compileEdge(e Edge, ids map[string]uint16, from string) (machineEdge, error
 		default:
 			return t, fmt.Errorf("unknown operation")
 		}
-		if e.kind == '$' && o.kind != opRecover && o.kind != opEmit && o.kind != opFlush && o.kind != opReport && o.kind != opReportField && o.kind != opMark && o.kind != opForget {
+		if e.kind == '$' && o.kind != opPublish && o.kind != opDropHeld && o.kind != opRecover && o.kind != opEmit && o.kind != opFlush && o.kind != opReport && o.kind != opReportField && o.kind != opMark && o.kind != opForget {
 			return t, fmt.Errorf("terminal action cannot consume or transition")
 		}
 		if len(e.ops) == 1 && o.kind == opTake && o.require == 0 && o.exclude == 0 && o.class == 0 {

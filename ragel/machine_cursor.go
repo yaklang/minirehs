@@ -19,6 +19,7 @@ type MachineStats struct {
 // after Feed returns. A consumer may keep fields but cannot restart this
 // cursor from inside the notification.
 type MachineCursor struct {
+	held                                               provisionalPrefix
 	extent                                             extentCursor
 	envelope                                           envelopeCursor
 	delim                                              delimiterCursor
@@ -50,6 +51,7 @@ func (c *MachineCursor) Reset(p *MachinePlan, base int, sink func(MachineField))
 	c.delim.reset()
 	c.envelope.reset()
 	c.extent.reset()
+	c.held.reset()
 	c.padding.n = 0
 	c.base, c.pos, c.remaining, c.number = base, base, 0, 0
 	c.flags, c.last, c.status, c.dropped = 0, 0, 0, 0
@@ -535,7 +537,7 @@ func (c *MachineCursor) end() {
 		return
 	}
 	c.run(c.plan.edges[id].ops, 0)
-	if c.nesting.depth != 0 {
+	if c.nesting.depth != 0 || c.held.n != 0 {
 		c.status |= Partial | c.plan.short
 	}
 	if c.stream.active {
@@ -728,6 +730,12 @@ func (c *MachineCursor) run(ops []instruction, b byte) {
 			c.sealToken()
 		case opDelimited:
 			c.delimited(Role(o.arg), b)
+		case opWithhold:
+			c.withhold(b)
+		case opPublish:
+			c.publishPrefix(Role(o.arg))
+		case opDropHeld:
+			c.held.reset()
 		case opPad:
 			c.pad(Role(o.arg), b)
 		case opTake:
