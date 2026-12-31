@@ -701,6 +701,9 @@ func (c *MachineCursor) run(ops []instruction, b byte) {
 				c.emit(0)
 			}
 			c.nesting.depth = 0
+			if c.delim.local {
+				c.nesting.depth = c.delim.floor
+			}
 			c.status |= Invalid | Recovered
 		case opSaveToken:
 			c.saveToken(b)

@@ -1132,7 +1132,7 @@ func (c *MachineCursor) consumeProbedNewField(pr *edgeProbe, chunk []byte, summa
 
 func (c *MachineCursor) consumeDelimitedMiss(edge *machineEdge, row *machineRow, id uint16, rem []byte, first byte, bounded bool) int {
 	d, p := &c.delim, c.plan.delim
-	if p == nil || d.bad || !d.sealed || !d.miss || d.leading || d.held != 0 || d.role != edge.delim {
+	if p == nil || d.inner != 0 || d.bad || !d.sealed || !d.miss || d.leading || d.held != 0 || d.role != edge.delim {
 		return 0
 	}
 	s := &c.stream

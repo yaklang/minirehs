@@ -382,6 +382,9 @@ func CompileMachine(spec MachineSpec) (*MachinePlan, error) {
 		}
 		row.universal = univ
 	}
+	if err := p.validateChild(); err != nil {
+		return nil, err
+	}
 	p.compileSpans()
 	return p, nil
 }

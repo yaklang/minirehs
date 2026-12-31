@@ -52,7 +52,7 @@ func (c *MachineCursor) enter(o *instruction) {
 }
 func (c *MachineCursor) leave(o *instruction) {
 	s := &c.nesting
-	if s.depth == 0 {
+	if s.depth == 0 || c.delim.local && s.depth <= c.delim.floor {
 		c.status |= Invalid | Recovered
 		c.state = o.to
 		return
