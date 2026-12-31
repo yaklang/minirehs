@@ -199,6 +199,9 @@ type SplitTailFacts struct {
 
 // EvalOn inspects control-delimited tokens and identifier-padded tails (cold <1% gated evaluator).
 func (spec *SplitTailSpec) EvalOn(o RegionOutput, v ViewSpec) (SplitTailFacts, bool) {
+	if WorkEnabled {
+		countRegionEval()
+	}
 	if spec == nil {
 		return SplitTailFacts{}, false
 	}

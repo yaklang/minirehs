@@ -867,6 +867,9 @@ func CompileKVSchemaPlan(spec KVSchemaSpec) *KVSchemaPlan {
 // EvalOn validates the active raw/decoded pair against p without exposing
 // raw or decoded slices outside package ragel (cold <1% gated evaluator).
 func (p *KVSchemaPlan) EvalOn(o RegionOutput, expectedHash uint64) bool {
+	if WorkEnabled {
+		countRegionEval()
+	}
 	if p == nil || expectedHash == 0 {
 		return false
 	}
@@ -1057,6 +1060,9 @@ func CompileQueryURLSchemaPlan(spec QueryURLSchemaSpec) *QueryURLSchemaPlan {
 // EvalOn checks whether TrackRaw or TrackDecoded matches the caller-declared
 // URL query schema or plain prose sentence shape (cold <1% gated evaluator).
 func (p *QueryURLSchemaPlan) EvalOn(o RegionOutput, t TrackKind) bool {
+	if WorkEnabled {
+		countRegionEval()
+	}
 	if p == nil {
 		return false
 	}
@@ -1231,6 +1237,9 @@ func CompileLineEnclosurePlan(spec LineEnclosureSpec) *LineEnclosurePlan {
 // appears enclosed within inline delimiters, table rows, comments, or quotes
 // (cold <1% gated evaluator).
 func (p *LineEnclosurePlan) EvalOn(o RegionOutput, t TrackKind, allowDoc, allowCode bool) bool {
+	if WorkEnabled {
+		countRegionEval()
+	}
 	if p == nil || (!allowDoc && !allowCode) || len(p.spec.Tokens) == 0 {
 		return false
 	}

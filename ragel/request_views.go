@@ -87,6 +87,9 @@ func parseStrictNonNegInt(b []byte) (val int64, neg bool, ok bool) {
 
 // EvalOn runs RequestRecordPlan.ReadCapture over the selected view (cold <1% gated evaluator).
 func (spec RequestRecordEvalSpec) EvalOn(o RegionOutput, v ViewSpec, mode RequestRecordMode) (RequestRecordViewFacts, bool) {
+	if WorkEnabled {
+		countRegionEval()
+	}
 	if spec.Plan == nil {
 		return RequestRecordViewFacts{}, false
 	}

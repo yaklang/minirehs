@@ -349,6 +349,9 @@ func (f *LexemeField) OutputJSONKeys(plan *JSONKeyPlan, o RegionOutput, useNorma
 
 // EvalOn reads a declared track without acquiring its bytes.
 func (p *JSONKeyPlan) EvalOn(o RegionOutput, useNormalized, layout bool) (JSONKeyFacts, bool) {
+	if WorkEnabled {
+		countRegionEval()
+	}
 	tr := TrackRaw
 	if useNormalized {
 		tr = TrackDecoded

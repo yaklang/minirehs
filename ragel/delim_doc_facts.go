@@ -29,6 +29,9 @@ type FilterExprFacts struct {
 
 // EvalOn evaluates RFC 4515 filter balance & JSON `$op` structure in a single pass (cold <1% gated evaluator).
 func (spec *FilterExprSpec) EvalOn(o RegionOutput, v ViewSpec, fold *FoldPlan, checkFolded bool) (FilterExprFacts, bool) {
+	if WorkEnabled {
+		countRegionEval()
+	}
 	data, mask, _, _, ok := o.resolveView(v)
 	if !ok || len(data) < 4 {
 		return FilterExprFacts{}, false
@@ -276,6 +279,9 @@ type SQLStmtFacts struct {
 
 // EvalOn validates single-statement SQL token structure in one pass (cold <1% gated evaluator).
 func (p *SQLStmtPlan) EvalOn(o RegionOutput, v ViewSpec) (SQLStmtFacts, bool) {
+	if WorkEnabled {
+		countRegionEval()
+	}
 	if p == nil {
 		return SQLStmtFacts{}, false
 	}
@@ -815,6 +821,9 @@ type DelimTemplateFacts struct {
 // EvalOn checks balanced delimiter syntax in a single pass with zero
 // hardcoded domain or security literals (cold <1% gated evaluator).
 func (p *DelimTemplatePlan) EvalOn(o RegionOutput, v ViewSpec) (DelimTemplateFacts, bool) {
+	if WorkEnabled {
+		countRegionEval()
+	}
 	if p == nil {
 		return DelimTemplateFacts{}, false
 	}

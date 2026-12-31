@@ -105,6 +105,9 @@ type PathNameFacts struct {
 // EvalOn inspects filename/path structural invariants over the requested view
 // using O(1) CharMask checks and one single-pass AC syntax mask (cold <1% gated evaluator).
 func (spec *PathNameSpec) EvalOn(o RegionOutput, v ViewSpec) (PathNameFacts, bool) {
+	if WorkEnabled {
+		countRegionEval()
+	}
 	if spec == nil {
 		return PathNameFacts{}, false
 	}
