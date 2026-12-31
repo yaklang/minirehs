@@ -15,12 +15,14 @@ const (
 	SeriesReference
 	SeriesLocator
 	SeriesTerms
+	SeriesLeading
 )
 
 // SeriesRule is selected by a committed property, or unconditionally
 // when Property is zero. A zero separator denotes a single atom. Key
 // restricts output to named members in a delimited assignment list.
 type SeriesRule struct {
+	Leading                          *LeadingPlan
 	Property                         Role
 	Mask, Value                      Class
 	ID                               uint16
@@ -55,7 +57,7 @@ func CompileSeries(rules ...SeriesRule) (*SeriesPlan, error) {
 	}
 	p := &SeriesPlan{rules: make([]seriesRule, len(rules))}
 	for i, r := range rules {
-		if r.ID == 0 || r.Kind < SeriesSpelling || r.Kind > SeriesTerms || (r.Kind == SeriesTerms) != (r.Terms != nil) || r.Terms != nil && len(r.Terms.trans) == 0 || r.Value&^r.Mask != 0 ||
+		if r.ID == 0 || r.Kind < SeriesSpelling || r.Kind > SeriesLeading || (r.Kind == SeriesLeading) != (r.Leading != nil) || r.Leading != nil && (r.Leading.token == nil || r.Label != nil || r.Spelling != nil || r.Separators != "" || r.Trim != "" || r.Assign != 0 || r.Words != nil) || (r.Kind == SeriesTerms) != (r.Terms != nil) || r.Terms != nil && len(r.Terms.trans) == 0 || r.Value&^r.Mask != 0 ||
 			(r.Assign == 0) != (r.Key == "") || r.Kind == SeriesWords && r.Words == nil ||
 			r.Kind == SeriesSpelling && r.Spelling == nil && r.Label == nil ||
 			(r.Kind == SeriesLocator) != (r.Locator != nil) || r.Path != nil && r.Kind != SeriesReference ||
@@ -155,6 +157,7 @@ func (o FlowOutput) SeriesSpelling() SpellingFacts {
 }
 
 type seriesReader struct {
+	lead                                    leadingState
 	label                                   labelState
 	layout                                  *seriesLayout
 	rule                                    *seriesRule
@@ -169,6 +172,9 @@ type seriesReader struct {
 func (s *seriesReader) open(p *seriesRule) {
 	*s = seriesReader{rule: p}
 	s.out.ID = p.ID
+	if p.Leading != nil {
+		s.lead.reset(p.Leading)
+	}
 	if p.Label != nil {
 		s.label.open(p.Label)
 	}
@@ -198,6 +204,10 @@ func (s *seriesReader) next(b byte) {
 	p := s.rule
 	at := s.out.Width
 	s.out.Width++
+	if p.Leading != nil {
+		s.lead.put(p.Leading, b)
+		return
+	}
 	if p.Label != nil {
 		s.label.advance(p.Label, b)
 	}
@@ -303,7 +313,7 @@ func (s *seriesReader) accept() {
 func (s *seriesReader) finish(expected int) {
 	if s.rule.Locator != nil {
 		s.out.Status |= s.layout.reference.Feed(nil, true)
-	} else if s.rule.Kind != SeriesSpelling && s.rule.Kind != SeriesTerms {
+	} else if s.rule.Kind != SeriesSpelling && s.rule.Kind != SeriesTerms && s.rule.Kind != SeriesLeading {
 		s.accept()
 		if s.rule.Path != nil && !s.layout.finish() {
 			s.out.Status |= Overflow

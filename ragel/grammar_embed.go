@@ -90,7 +90,7 @@ func (c *MachineCursor) beginAt(role Role, start int) {
 		c.stream.guard = c.plan.guards[role]
 	}
 	if c.flow != nil {
-		c.flow.open(&c.stream, role, start, &c.nesting)
+		c.flow.open(&c.stream, role, start, &c.nesting, c.flags)
 	}
 }
 
@@ -99,7 +99,7 @@ func (c *MachineCursor) beginFraming(role Role) {
 	s.plan = c.plan.fields
 	s.beginFraming(role, c.pos)
 	if c.flow != nil {
-		c.flow.open(s, role, c.pos, &c.nesting)
+		c.flow.open(s, role, c.pos, &c.nesting, c.flags)
 	}
 }
 

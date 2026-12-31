@@ -59,7 +59,7 @@ func (c *MachineCursor) openSurfaceEntry(edge *machineEdge, pr *edgeProbe, src [
 	s.plan = pr.prog
 	s.beginProbed(edge.take, c.pos, pr)
 	if f := c.flow; f != nil {
-		f.open(s, edge.take, c.pos, &c.nesting)
+		f.open(s, edge.take, c.pos, &c.nesting, c.flags)
 	}
 	n := min(len(src), 255)
 	x := s.listeners

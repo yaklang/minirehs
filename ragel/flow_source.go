@@ -6,6 +6,8 @@ import "errors"
 // compiled framer to consumers. Only the framer ever advances the cursor.
 type FlowKind uint8
 type FlowSource struct {
+	// Trailing is used only for explicitly isolated messages.
+	Trailing     *LeadingPlan
 	Extent       *ExtentPlan
 	Envelope     EnvelopeBinding
 	Kind         FlowKind
@@ -56,9 +58,12 @@ type FlowPort struct {
 	// SelectSeries restricts the subscription to committed keys with at
 	// least one of the given spelling forms. Zero leaves it unconditional.
 	SelectSeries uint64
+	// SeriesIf requires all the indicated flags at the field opening.
+	SeriesIf uint64
 }
 
 type flowSource struct {
+	trailing    *LeadingPlan
 	hasSegments bool
 	extent      *ExtentPlan
 	envelope    EnvelopeBinding
@@ -74,7 +79,7 @@ type flowSource struct {
 // complete machine at compile time, including its recovery transitions.
 func (p *FlowPlan) bindSources(inputs []FlowSource, seen [flowParts]bool) error {
 	for _, src := range inputs {
-		if src.Plan == nil || src.Plan.start == 0 || !src.Envelope.valid(src.Plan) || src.MaxNameBytes < 0 || src.MaxNameBytes > maxFlowNames {
+		if src.Plan == nil || src.Plan.start == 0 || src.Trailing != nil && src.Trailing.token == nil || !src.Envelope.valid(src.Plan) || src.MaxNameBytes < 0 || src.MaxNameBytes > maxFlowNames {
 			return errors.New("ragel: invalid projection source")
 		}
 		for len(p.sources) <= int(src.Kind) {
@@ -87,7 +92,7 @@ func (p *FlowPlan) bindSources(inputs []FlowSource, seen [flowParts]bool) error 
 		if err != nil {
 			return err
 		}
-		s := &flowSource{plan: plan, extent: src.Extent, envelope: src.Envelope, maxNames: src.MaxNameBytes}
+		s := &flowSource{plan: plan, trailing: src.Trailing, extent: src.Extent, envelope: src.Envelope, maxNames: src.MaxNameBytes}
 		if s.maxNames == 0 {
 			s.maxNames = maxFlowNames
 		}
@@ -185,6 +190,9 @@ func (p *FlowPlan) bindSources(inputs []FlowSource, seen [flowParts]bool) error 
 		for _, port := range src.Bindings {
 			if key := port.ScopedBy; key != 0 && (!valid(key) || s.ports[key].ScopedBy != key || port.Next != 0 || port.Inherit != 0) {
 				return errors.New("ragel: invalid scope key reference")
+			}
+			if port.SeriesIf != 0 && port.Series == nil {
+				return errors.New("ragel: missing conditional series")
 			}
 			if port.SelectSeries != 0 && (port.Series == nil || port.ScopedBy == 0 || port.Role == port.ScopedBy || port.KeyAlias || s.ports[port.ScopedBy].Series == nil) {
 				return errors.New("ragel: missing selected series or scope key")

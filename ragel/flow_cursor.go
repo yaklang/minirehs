@@ -5,6 +5,7 @@ import "math/bits"
 // FlowCursor is the product of one compiled machine and a set of field
 // projections. It has no independent framing loop or second lexical cursor.
 type FlowCursor struct {
+	remainder     remainderState
 	machine       MachineCursor
 	projection    flowRuntime
 	awaitingFinal bool
@@ -60,6 +61,7 @@ func (r *FlowCursor) Reset(p *FlowPlan, kind FlowKind, base int, sink FlowSink) 
 	r.machine.envelope.binding = source.envelope
 	r.machine.extent.plan = source.extent
 	r.projection.origin = PhysicalOrigin
+	r.remainder = remainderState{}
 	r.awaitingFinal = false
 	f := &r.projection
 	f.release()
@@ -166,7 +168,7 @@ func (f *flowRuntime) release() {
 	f.pair.names = nil
 }
 
-func (f *flowRuntime) open(s *GrammarStream, role Role, pos int, nesting *machineStack) {
+func (f *flowRuntime) open(s *GrammarStream, role Role, pos int, nesting *machineStack, controls uint64) {
 	f.port = f.source.ports[role]
 	linked := f.expect == role
 	if !linked {
@@ -205,7 +207,7 @@ func (f *flowRuntime) open(s *GrammarStream, role Role, pos int, nesting *machin
 		f.symbols.begin(p, id)
 		x.symbols = &f.symbols
 	}
-	if p := f.port.Series.selectRule(id.Property); p != nil && nesting.accepts(f.port.ScopedBy, f.port.SelectSeries) {
+	if p := f.port.Series.selectRule(id.Property); p != nil && controls&f.port.SeriesIf == f.port.SeriesIf && nesting.accepts(f.port.ScopedBy, f.port.SelectSeries) {
 		f.typed.open(p)
 		if p.Path != nil || p.Locator != nil {
 			if f.layout == nil {
