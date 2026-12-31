@@ -381,6 +381,11 @@ func (c *MachineCursor) tryOneShotPlainIdent(edge, exitEdge *machineEdge, pr *ed
 	var actPlan *FlowActionPlan
 	if f != nil {
 		port = f.source.ports[role]
+		// An anchored name match may keep the production open. The
+		// committed-key shortcut has no state for the linked suffix.
+		if link && port.JoinMatched {
+			return 0
+		}
 		route = &f.plan.fields[port.Part]
 		if route.grams != nil || route.stride != nil ||
 			f.expectedWidth != 0 ||

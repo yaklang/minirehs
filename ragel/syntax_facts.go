@@ -160,3 +160,17 @@ func (sc *Scratch) ReadSyntax(dst *SyntaxFacts) bool {
 
 // ReadSyntax observes only already committed grammar tracks.
 func (f RegionFacts) ReadSyntax(dst *SyntaxFacts) bool { return f.current().ReadSyntax(dst) }
+
+// SelectOriginal drops a supplemental interpretation. The raw profile
+// must be from this same delivery. No decoder or grammar can be started
+// from this handle. A foreign observation fails without changing f.
+func (f *SyntaxFacts) SelectOriginal(r *Interpretations) bool {
+	if f == nil || r == nil || !r.Present(FieldIdentity) || r.columns[FieldIdentity].Summary != f.Raw.Summary.item {
+		return false
+	}
+	f.field = nil
+	f.Shared = false
+	f.Field = SyntaxColumn{}
+	f.Profile.item = r.columns[FieldIdentity].Profile
+	return true
+}

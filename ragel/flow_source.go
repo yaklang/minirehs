@@ -24,13 +24,17 @@ type FlowPort struct {
 	// ScopedBy links a field to the latest key in the enclosing scope.
 	// A key names its own role. Children inherit that binding and can
 	// shadow it locally. Leaving a scope restores the enclosing identity.
-	ScopedBy   Role
-	Inherit    Role
-	Role       Role
-	Part       FlowPart
-	Next       Role
-	List       *ListProgram
-	Properties *PropertyProgram
+	ScopedBy Role
+	Inherit  Role
+	Role     Role
+	Part     FlowPart
+	Next     Role
+	List     *ListProgram
+	// JoinMatched retains the key production across its delimiter and
+	// the linked value when the key dictionary selects a whole member.
+	// The production retains its key plan, identity and source start.
+	JoinMatched bool
+	Properties  *PropertyProgram
 	// Series attaches a compiled value projection to this physical role.
 	// Its rules can depend on the preceding property identity.
 	Series *SeriesPlan
@@ -71,6 +75,7 @@ func (p *FlowPlan) bindSources(inputs []FlowSource, seen [flowParts]bool) error 
 		lists := 0
 		for _, port := range src.Bindings {
 			if port.Role == 0 || port.Part >= flowParts || !seen[port.Part] ||
+				port.JoinMatched && (port.List == nil || port.Series != nil || port.ScopedBy != 0) ||
 				port.List != nil && (port.Next == 0 || port.List.fields == nil || port.Properties != nil) ||
 				port.Properties != nil && (port.Next == 0 || port.Properties.plan == nil) {
 				return errors.New("ragel: invalid flow port")

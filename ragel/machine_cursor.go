@@ -650,6 +650,23 @@ func (c *MachineCursor) commit(role Role, link bool, b byte) {
 	} else if role != 0 && role != s.field.Role {
 		c.status |= Invalid | Recovered
 	}
+	// The selector has already reduced the name. Submit the separator
+	// to the list once. A selected key keeps its live stream and consumes
+	// the separator as data as well. No key bytes are replayed.
+	if flow := c.flow; link && flow != nil && flow.port.JoinMatched && !c.gap {
+		flow.accept(b, c.pos)
+		e := &flow.pair.pair.event
+		if e.NameMatch && e.Equal > e.Start && e.Equal == c.pos-flow.start {
+			flow.field.id.Joined = true
+			s.field.Role = flow.port.Next
+			if c.padding.n != 0 {
+				c.padding.drain(s, nil, false)
+			}
+			s.acceptByte(b)
+			s.stats.RawBytes++
+			return
+		}
+	}
 	c.padding.n = 0
 	base := s.field.Status
 	s.commitView()

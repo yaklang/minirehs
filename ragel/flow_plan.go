@@ -149,6 +149,9 @@ type FlowIdentity struct {
 	Part            FlowPart
 	Ordinal, Parent int
 	Bare            bool
+	// Joined identifies a selected key + delimiter + value. Its ListEvent
+	// still reports the exact key/value split.
+	Joined bool
 }
 
 // FlowOutput is borrowed until the next field or Reset. All values obtained

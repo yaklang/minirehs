@@ -614,7 +614,7 @@ func (f *flowRuntime) acceptPlainKeySliceAssign(chunk []byte, pos int, knownAssi
 func (f *flowRuntime) commit(link bool, b byte, pos int, gap bool) GrammarStatus {
 	x := &f.field
 	x.id.Discontinuous = gap
-	x.id.Bare = f.port.Next != 0 && !link
+	x.id.Bare = f.port.Next != 0 && !link && !x.id.Joined
 	if link {
 		f.expect = f.port.Next
 		if p := f.port.Properties; p != nil {
@@ -625,7 +625,9 @@ func (f *flowRuntime) commit(link bool, b byte, pos int, gap bool) GrammarStatus
 	}
 	if f.group.List != nil && !gap {
 		if link {
-			f.accept(b, pos)
+			if !f.port.JoinMatched {
+				f.accept(b, pos)
+			}
 		} else {
 			f.endItem(pos)
 		}
@@ -727,7 +729,7 @@ func (f *flowRuntime) endItem(pos int) {
 	}
 	f.field.item = e
 	f.field.formKey, f.field.formSelected = r.MemberForms()
-	if r.grammar.values != nil && e.Equal > e.Start {
+	if !f.field.id.Joined && r.grammar.values != nil && e.Equal > e.Start {
 		f.field.raw.committed, f.field.raw.hasCommitted = e.ValueID, true
 		f.field.rawDirty = true
 	}
