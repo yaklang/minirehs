@@ -71,6 +71,8 @@ const (
 	opDelay
 	opResume
 	opSeparate
+	opLinkHeld
+	opEndHeld
 )
 
 // Op is a closed action. Conditions inspect registers or the last emitted
@@ -416,6 +418,10 @@ func compileEdge(e Edge, ids map[string]uint16, from string) (machineEdge, error
 			}
 			took = true
 		case opDropHeld:
+		case opLinkHeld, opEndHeld:
+			if Role(o.arg) == 0 || Role(o.arg>>16) == 0 || Role(o.arg) == Role(o.arg>>16) {
+				return t, fmt.Errorf("invalid deferred link roles")
+			}
 		case opSeparate:
 			if Role(o.arg>>16) == 0 || o.arg>>32 > 32 {
 				return t, fmt.Errorf("invalid boundary destination or width")
@@ -452,7 +458,7 @@ func compileEdge(e Edge, ids map[string]uint16, from string) (machineEdge, error
 		default:
 			return t, fmt.Errorf("unknown operation")
 		}
-		if e.kind == '$' && o.kind != opResume && o.kind != opSeparate && o.kind != opPublish && o.kind != opDropHeld && o.kind != opRecover && o.kind != opEmit && o.kind != opFlush && o.kind != opReport && o.kind != opReportField && o.kind != opMark && o.kind != opForget {
+		if e.kind == '$' && o.kind != opEndHeld && o.kind != opResume && o.kind != opSeparate && o.kind != opPublish && o.kind != opDropHeld && o.kind != opRecover && o.kind != opEmit && o.kind != opFlush && o.kind != opReport && o.kind != opReportField && o.kind != opMark && o.kind != opForget {
 			return t, fmt.Errorf("terminal action cannot consume or transition")
 		}
 		if len(e.ops) == 1 && o.kind == opTake && o.require == 0 && o.exclude == 0 && o.class == 0 {

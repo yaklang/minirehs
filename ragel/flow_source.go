@@ -37,6 +37,9 @@ type FlowPort struct {
 	// the linked value when the key dictionary selects a whole member.
 	// The production retains its key plan, identity and source start.
 	JoinMatched bool
+	// Suffix is an optional physical-key acceptance grammar. It applies
+	// only on a closed link explicitly deferred by the machine.
+	Suffix *ColumnSuffix
 	// ReferenceNames exposes a stable one-based identity for each exact
 	// nonempty name committed by this list, for the lifetime of the message.
 	ReferenceNames bool
@@ -91,6 +94,14 @@ func (p *FlowPlan) bindSources(inputs []FlowSource, seen [flowParts]bool) error 
 				port.List != nil && (port.Next == 0 || port.List.fields == nil || port.Properties != nil) ||
 				port.Properties != nil && (port.Next == 0 || port.Properties.plan == nil) {
 				return errors.New("ragel: invalid flow port")
+			}
+			if a := port.Suffix; a != nil {
+				if port.Next == 0 || port.List != nil || port.Properties != nil || port.ScopedBy != 0 || !a.valid() {
+					return errors.New("ragel: invalid column suffix")
+				}
+				spec := *a
+				spec.Require = append([][4]uint64(nil), a.Require...)
+				port.Suffix = &spec
 			}
 			if d := port.Segments; d != nil {
 				if d.Grammar == nil || d.Role == 0 || d.Part >= flowParts || !seen[d.Part] || d.Part == port.Part || port.Series == nil || d.Join && (d.Tail == 0 || d.Tail > 64) {

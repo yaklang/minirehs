@@ -739,6 +739,8 @@ func (c *MachineCursor) run(ops []instruction, b byte) {
 			c.withhold(b, true)
 		case opResume:
 			c.resolveTail(Role(o.arg), 0, 0)
+		case opLinkHeld, opEndHeld:
+			c.resolveLink(Role(o.arg), Role(o.arg>>16), o.kind == opEndHeld)
 		case opSeparate:
 			c.resolveTail(Role(o.arg), Role(o.arg>>16), int(o.arg>>32))
 		case opPublish:

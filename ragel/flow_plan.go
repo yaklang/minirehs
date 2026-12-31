@@ -152,6 +152,9 @@ type FlowIdentity struct {
 	// Joined identifies a selected key + delimiter + value. Its ListEvent
 	// still reports the exact key/value split.
 	Joined bool
+	// Extended means the deferred delimiter was retained as a suffix
+	// under the declared membership and length conditions.
+	Extended bool
 	// ListKey is the committed list name slot plus one. Zero means absent,
 	// not subscribed or not resolved within the name budget.
 	ListKey uint8
