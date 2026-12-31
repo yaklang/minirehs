@@ -56,6 +56,7 @@ type FlowSchema struct {
 }
 
 type flowRoute struct {
+	symbols                           *columnReductionSpec
 	syntax                            *SyntaxOptions
 	effective, retainSource, original bool
 	actions                           *FlowActionPlan

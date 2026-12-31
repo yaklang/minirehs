@@ -33,19 +33,25 @@ type SeriesLabel struct {
 	Display        [64]byte
 	Size           uint8
 	Present, Shown bool
-	extended       string
 }
 
-// ExtendedDisplay is nonempty only for complete out-of-line labels.
-// It owns its bytes and survives reuse of the field and input buffer.
-func (l *SeriesLabel) ExtendedDisplay() string { return l.extended }
+// ExtendedDisplay is a separate, opt-in presentation result. It is
+// available during this field's commit and never part of its sketch.
+// Returned strings own their storage across cursor reuse.
+func (o FlowOutput) ExtendedDisplay() string {
+	if o.field != nil && o.field.series != nil && !o.field.id.Discontinuous {
+		return o.field.series.label.extended
+	}
+	return ""
+}
 
 type labelState struct {
-	limit int
-	spill []byte
-	value SeriesLabel
-	buf   [utf8.UTFMax]byte
-	n     uint8
+	extended string
+	limit    int
+	spill    []byte
+	value    SeriesLabel
+	buf      [utf8.UTFMax]byte
+	n        uint8
 }
 
 func (u *labelState) open(p *SeriesLabelPlan) {
@@ -112,7 +118,7 @@ func (u *labelState) close() {
 	u.drain(true)
 	u.value.Present = true
 	if len(u.spill) > 0 {
-		u.value.extended = string(u.spill)
+		u.extended = string(u.spill)
 		u.spill = nil
 	}
 }

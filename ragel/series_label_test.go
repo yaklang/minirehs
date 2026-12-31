@@ -73,7 +73,7 @@ func TestSeriesLabelDisplayBound(t *testing.T) {
 	p := CompileSeriesLabel("label:", true, true)
 	q := p.WithDisplayLimit(100)
 	var st labelState
-	var saved SeriesLabel
+	var saved string
 	for _, c := range []struct {
 		p    *SeriesLabelPlan
 		n    int
@@ -91,14 +91,14 @@ func TestSeriesLabelDisplayBound(t *testing.T) {
 		if c.show {
 			want = strings.Repeat("a", c.n)
 		}
-		if st.value.ExtendedDisplay() != want || st.value.Shown != (c.n <= 64) {
+		if st.extended != want || st.value.Shown != (c.n <= 64) {
 			t.Errorf("width %d invalid committed label", c.n)
 		}
 		if c.n == 100 {
-			saved = st.value
+			saved = st.extended
 		}
 	}
-	if saved.ExtendedDisplay() != strings.Repeat("a", 100) {
+	if saved != strings.Repeat("a", 100) {
 		t.Fatal("display was borrowed")
 	}
 }

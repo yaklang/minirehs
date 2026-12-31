@@ -13,6 +13,7 @@ type FlowCursor struct {
 const maxFlowNames = 4096
 
 type flowRuntime struct {
+	symbols                 columnReductionSlot
 	pieces                  *pathColumnsRuntime
 	location                *resolvedReference
 	origin                  ExtentOrigin
@@ -144,6 +145,8 @@ func (f *flowRuntime) release() {
 		f.layout.pieces = nil
 	}
 	f.field.series = nil
+	f.field.symbols = nil
+	f.symbols.out = SymbolDelivery{}
 	f.typed = seriesReader{}
 	f.column.source.reset()
 	f.field.actions.reset(nil)
@@ -189,6 +192,10 @@ func (f *flowRuntime) open(s *GrammarStream, role Role, pos int) {
 	x := &f.field
 	route := &f.plan.fields[f.port.Part]
 	x.open(s, route, id)
+	if p := route.symbols; p != nil {
+		f.symbols.begin(p, id)
+		x.symbols = &f.symbols
+	}
 	if p := f.port.Series.selectRule(id.Property); p != nil {
 		f.typed.open(p)
 		if p.Path != nil || p.Locator != nil {
