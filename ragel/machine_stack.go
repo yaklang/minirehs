@@ -8,6 +8,7 @@ type Scope struct {
 }
 
 type scopeKey struct {
+	spelling            SpellingFacts
 	role                Role
 	ordinal, start, end int
 }
@@ -69,6 +70,7 @@ func (c *MachineCursor) leave(o *instruction) {
 func (c *MachineCursor) bindScopeKey(f *flowRuntime, gap bool) {
 	s := &c.nesting
 	x := &f.field
+	x.scopedSpelling = SpellingFacts{}
 	if s.depth == 0 {
 		return
 	}
@@ -77,10 +79,17 @@ func (c *MachineCursor) bindScopeKey(f *flowRuntime, gap bool) {
 		*k = scopeKey{}
 		if !gap {
 			*k = scopeKey{role: f.port.Role, ordinal: x.id.Ordinal, start: x.stream.field.RawStart, end: x.stream.field.RawEnd}
+			// Freeze this occurrence, not the key most recently read in a
+			// child production. The parent remains live across nested siblings.
+			if a := x.series; a != nil && a.rule.Spelling != nil && a.out.Width == x.stream.field.Raw.Bytes {
+				a.out.Key = a.spell.finish(a.rule.Spelling)
+				k.spelling = a.out.Key
+			}
 		}
 	} else if k.role == f.port.ScopedBy {
 		x.id.Parent = k.ordinal
 		x.keyStart, x.keyEnd = k.start, k.end
+		x.scopedSpelling = k.spelling
 	}
 }
 
@@ -92,4 +101,13 @@ func (o FlowOutput) ScopedKey() (start, end int, ok bool) {
 		return 0, 0, false
 	}
 	return x.keyStart, x.keyEnd, true
+}
+
+// ScopedSpelling returns the spelling reduction owned by the enclosing
+// scope. A scope without an installed key subscription has no spelling.
+func (o FlowOutput) ScopedSpelling() SpellingFacts {
+	if _, _, ok := o.ScopedKey(); ok {
+		return o.field.scopedSpelling
+	}
+	return SpellingFacts{}
 }

@@ -13,6 +13,8 @@ type FlowCursor struct {
 const maxFlowNames = 4096
 
 type flowRuntime struct {
+	typed                   seriesReader
+	layout                  *seriesLayout
 	column                  effectiveColumn
 	linkedTail              *ListProgram
 	expectedWidth, keyWidth int
@@ -129,6 +131,8 @@ func (r *FlowCursor) Feed(src []byte, final bool) (int, error) {
 }
 
 func (f *flowRuntime) release() {
+	f.field.series = nil
+	f.typed = seriesReader{}
 	f.column.source.reset()
 	f.field.actions.reset(nil)
 	if f.field.selection != nil {
@@ -173,6 +177,17 @@ func (f *flowRuntime) open(s *GrammarStream, role Role, pos int) {
 	x := &f.field
 	route := &f.plan.fields[f.port.Part]
 	x.open(s, route, id)
+	if p := f.port.Series.selectRule(id.Property); p != nil {
+		f.typed.open(p)
+		if p.Path != nil || p.Locator != nil {
+			if f.layout == nil {
+				f.layout = new(seriesLayout)
+			}
+			f.layout.reset(p)
+			f.typed.layout = f.layout
+		}
+		x.series = &f.typed
+	}
 	if !route.plain {
 		if route.effective {
 			f.column.open(x, s.field.RawStart)
@@ -209,6 +224,9 @@ func (f *flowRuntime) open(s *GrammarStream, role Role, pos int) {
 }
 
 func (f *flowRuntime) put(b byte, pos int, gap bool) {
+	if r := f.field.series; r != nil {
+		r.next(b)
+	}
 	if f.group.List != nil {
 		if !gap {
 			if g := f.linkedTail; g != nil {
@@ -664,6 +682,18 @@ func (f *flowRuntime) commit(link bool, b byte, pos int, gap bool) GrammarStatus
 	}
 	if pg := f.group.Properties; pg != nil && f.port.Role == f.group.Next && x.id.Property.ValueMask != 0 {
 		x.valueTags = pg.plan.matchMarks(x.id.Property, x.stream.field.Raw.Mask)
+	}
+	if t := x.series; t != nil {
+		t.finish(x.stream.field.Raw.Bytes)
+		if gap || x.id.Discontinuous {
+			t.out.Status |= Partial
+		}
+		t.out.Status |= x.stream.field.Raw.Status
+		f.stats.SeriesFields++
+		f.stats.SeriesBytes += t.out.Width
+		if t.out.Status&(Overflow|Truncated|Pending|Partial) != 0 {
+			f.stats.SeriesIncomplete++
+		}
 	}
 	x.close(dst, &f.stats)
 	status |= x.actions.status

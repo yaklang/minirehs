@@ -98,6 +98,9 @@ func (c *MachineCursor) feed(src []byte, final bool) (int, error) {
 		bounded := c.counted
 		if c.envelope.open && c.resume == 0 {
 			c.envelope.put(b, c.pos)
+		} else if edge.take != 0 && c.flow != nil && c.flow.seriesBound(edge.take, c.stream.active) {
+			// This symbol has an additional dependent reduction. Use the
+			// ordinary fused take, never a span omitting the new consumer.
 		} else if !c.stream.active && edge.take != 0 && edge.probe != nil && c.padding.n == 0 {
 			if k := c.tryProbeEntry(edge, src[used:], b, bounded); k > 0 {
 				used += k
@@ -338,7 +341,7 @@ func (c *MachineCursor) feed(src []byte, final bool) (int, error) {
 		if edge.take != 0 {
 			s := &c.stream
 			if s.active && s.field.Role == edge.take && s.field.RawEnd == c.pos && c.padding.n == 0 {
-				if f := c.flow; f != nil && (f.group.List != nil || f.port.Properties != nil) {
+				if f := c.flow; f != nil && (f.group.List != nil || f.port.Properties != nil || f.field.series != nil) {
 					f.put(b, c.pos, c.gap)
 				}
 				s.acceptByte(b)

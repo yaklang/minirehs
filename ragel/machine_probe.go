@@ -452,6 +452,7 @@ func (c *MachineCursor) tryOneShotPlainIdent(edge, exitEdge *machineEdge, pr *ed
 		}
 		x := &f.field
 		x.stream = s
+		x.series = nil
 		x.workStart = fieldWorkAt(&s.stats)
 		x.role = route.role
 		x.item = nil

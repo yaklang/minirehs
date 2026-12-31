@@ -1,12 +1,14 @@
 package ragel
 
 type flowField struct {
+	series    *seriesReader
 	valueTags uint16
 	syntax    *SyntaxOptions
 	physical  *flowField
 	original  bool
 	workStart fieldWork
 
+	scopedSpelling        SpellingFacts
 	keyStart, keyEnd      int
 	effective             *effectiveColumn
 	stride                GramStrideReader
@@ -272,6 +274,7 @@ func (f *flowField) commitFastActionByte(b byte, pos int, rawAllowed bool) {
 }
 
 func (f *flowField) open(s *GrammarStream, rec *flowRoute, id FlowIdentity) {
+	f.series = nil
 	f.stream, f.id, f.role, f.item = s, id, rec.role, nil
 	f.workStart = fieldWorkAt(&s.stats)
 	f.valueTags = 0

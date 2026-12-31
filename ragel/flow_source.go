@@ -29,6 +29,9 @@ type FlowPort struct {
 	Next       Role
 	List       *ListProgram
 	Properties *PropertyProgram
+	// Series attaches a compiled value projection to this physical role.
+	// Its rules can depend on the preceding property identity.
+	Series *SeriesPlan
 }
 
 type flowSource struct {
