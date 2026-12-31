@@ -328,8 +328,7 @@ func (c *MachineCursor) tryProbeEntry(edge *machineEdge, rem []byte, first byte,
 		k <= pr.prog.limits.DerivedBytes-s.stats.DerivedBytes
 	s.beginProbedHint(edge.take, c.pos, pr, skipDerClear)
 	if c.flow != nil {
-		c.flow.open(s, edge.take, c.pos)
-		c.flow.field.id.Scope = c.nesting.scope()
+		c.flow.open(s, edge.take, c.pos, &c.nesting)
 	}
 	c.consumeProbedNewField(pr, rem[:k:k], summary, knownFinal, forceWide, valueDone)
 	c.pos += k

@@ -4,6 +4,9 @@ package ragel
 // containers can have equal depths without sharing any local state.
 type Scope struct {
 	ID, Parent int
+	// Owner is the nearest enclosing frame with this same tag. Frames
+	// of a different tag can separate a declaration from its context.
+	Owner      int
 	Depth, Tag uint8
 }
 
@@ -15,6 +18,7 @@ type scopeKey struct {
 type machineFrame struct {
 	key   scopeKey
 	id    int
+	owner uint8
 	after uint16
 	tag   uint8
 }
@@ -36,12 +40,25 @@ func (s *machineStack) entry(at uint8) *machineFrame {
 	}
 	return &s.spill[at-inlineScopes]
 }
+func (s *machineStack) accepts(role Role, mask uint64) bool {
+	if mask == 0 {
+		return true
+	}
+	if s.depth == 0 || s.skipped != 0 {
+		return false
+	}
+	k := &s.entry(s.depth - 1).key
+	return k.role == role && k.spelling.Present && k.spelling.Forms&mask != 0
+}
 func (s *machineStack) scope() Scope {
 	if s.depth == 0 {
 		return Scope{}
 	}
 	a := s.entry(s.depth - 1)
 	r := Scope{ID: a.id, Tag: a.tag, Depth: s.depth}
+	if a.owner != 0 {
+		r.Owner = s.entry(a.owner - 1).id
+	}
 	if s.depth > 1 {
 		r.Parent = s.entry(s.depth - 2).id
 	}
@@ -65,6 +82,14 @@ func (c *MachineCursor) enter(o *instruction) {
 	next := machineFrame{id: s.serial, after: o.to, tag: uint8(o.arg)}
 	if s.depth > 0 {
 		next.key = s.entry(s.depth - 1).key
+		// Resolve ancestry at entry, never by storing or replaying input.
+		// Bound the search by the compiled maximum stack depth.
+		for n := s.depth; n != 0; n-- {
+			if s.entry(n-1).tag == next.tag {
+				next.owner = n
+				break
+			}
+		}
 	}
 	if s.depth == inlineScopes && s.spill == nil {
 		s.spill = new([inlineScopes]machineFrame)

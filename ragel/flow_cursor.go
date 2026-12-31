@@ -166,7 +166,7 @@ func (f *flowRuntime) release() {
 	f.pair.names = nil
 }
 
-func (f *flowRuntime) open(s *GrammarStream, role Role, pos int) {
+func (f *flowRuntime) open(s *GrammarStream, role Role, pos int, nesting *machineStack) {
 	f.port = f.source.ports[role]
 	linked := f.expect == role
 	if !linked {
@@ -187,7 +187,7 @@ func (f *flowRuntime) open(s *GrammarStream, role Role, pos int) {
 		f.linkedTail = f.group.List
 	}
 	f.expect = 0
-	id := FlowIdentity{Input: f.kind, Origin: f.origin, Part: f.port.Part, Ordinal: f.stats.Fields, Parent: f.parent, Property: f.property.PropertyIdentity}
+	id := FlowIdentity{Scope: nesting.scope(), Input: f.kind, Origin: f.origin, Part: f.port.Part, Ordinal: f.stats.Fields, Parent: f.parent, Property: f.property.PropertyIdentity}
 	if f.owner != 0 && f.port.Inherit == f.owner {
 		id.Property = f.outer
 	}
@@ -205,7 +205,7 @@ func (f *flowRuntime) open(s *GrammarStream, role Role, pos int) {
 		f.symbols.begin(p, id)
 		x.symbols = &f.symbols
 	}
-	if p := f.port.Series.selectRule(id.Property); p != nil {
+	if p := f.port.Series.selectRule(id.Property); p != nil && nesting.accepts(f.port.ScopedBy, f.port.SelectSeries) {
 		f.typed.open(p)
 		if p.Path != nil || p.Locator != nil {
 			if f.layout == nil {

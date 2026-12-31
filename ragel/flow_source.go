@@ -53,6 +53,9 @@ type FlowPort struct {
 	// Series attaches a compiled value projection to this physical role.
 	// Its rules can depend on the preceding property identity.
 	Series *SeriesPlan
+	// SelectSeries restricts the subscription to committed keys with at
+	// least one of the given spelling forms. Zero leaves it unconditional.
+	SelectSeries uint64
 }
 
 type flowSource struct {
@@ -182,6 +185,9 @@ func (p *FlowPlan) bindSources(inputs []FlowSource, seen [flowParts]bool) error 
 		for _, port := range src.Bindings {
 			if key := port.ScopedBy; key != 0 && (!valid(key) || s.ports[key].ScopedBy != key || port.Next != 0 || port.Inherit != 0) {
 				return errors.New("ragel: invalid scope key reference")
+			}
+			if port.SelectSeries != 0 && (port.Series == nil || port.ScopedBy == 0 || port.Role == port.ScopedBy || port.KeyAlias || s.ports[port.ScopedBy].Series == nil) {
+				return errors.New("ragel: missing selected series or scope key")
 			}
 			if port.KeyAlias && (port.ScopedBy == 0 || port.Role == port.ScopedBy || s.ports[port.ScopedBy].Part != port.Part) {
 				return errors.New("ragel: invalid alternate scope key")
