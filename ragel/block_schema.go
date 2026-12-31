@@ -789,7 +789,8 @@ type MultiFormDocFacts struct {
 }
 
 type MultiFormDocSchema struct {
-	spec MultiFormDocSpec
+	trackTrim bool
+	spec      MultiFormDocSpec
 }
 
 func CompileMultiFormDocSchema(spec MultiFormDocSpec) *MultiFormDocSchema {
@@ -799,7 +800,7 @@ func CompileMultiFormDocSchema(spec MultiFormDocSpec) *MultiFormDocSchema {
 	if spec.MaxBytes <= 0 {
 		spec.MaxBytes = 4096
 	}
-	return &MultiFormDocSchema{spec: spec}
+	return &MultiFormDocSchema{spec: spec, trackTrim: spec.TrimWS == trackWhitespace}
 }
 
 // EvalTrack classifies ctx's active track buffer without exposing raw bytes,
@@ -830,6 +831,17 @@ func (m *MultiFormDocSchema) EvalTrack(ctx *ActionCtx) MultiFormDocFacts {
 				}
 			}
 			noTrigger := m.spec.Shadow.Enabled && m.spec.Shadow.TriggerByte == '\\' && !dec && st.Backslashes == 0
+			if m.trackTrim {
+				if trim, mask, run := ctx.documentExtent(); trim != nil {
+					b := buf[trim.LeadWS : trim.LeadWS+trim.TrimLen]
+					noTrigger = noTrigger || !lineMaskHas(mask, m.spec.Shadow.TriggerByte)
+					if m.spec.MaxInternalWSRun > 0 && run > m.spec.MaxInternalWSRun &&
+						(run > trim.LeadWS && run > trim.TrailWS || hasWSRunExceeding(b, &m.spec.TrimWS, m.spec.MaxInternalWSRun)) {
+						return m.evalCollapsedWS(b, len(buf), noTrigger)
+					}
+					return m.evalPrepared(b, len(buf), noTrigger)
+				}
+			}
 			return m.evalValidated(buf, noTrigger)
 		}
 	}

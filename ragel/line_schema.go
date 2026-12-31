@@ -209,6 +209,7 @@ type LineStats struct {
 
 // LineSchema is an immutable compiled multi-line document classifier.
 type LineSchema struct {
+	trackTrim          bool
 	minBytes           int
 	maxBytes           int
 	pendingSpaceCap    int
@@ -324,6 +325,7 @@ func CompileLineSchema(spec LineSchemaSpec) *LineSchema {
 		}
 	}
 	s := &LineSchema{
+		trackTrim:          spec.TrimWS == trackWhitespace,
 		minBytes:           spec.MinBytes,
 		maxBytes:           spec.MaxBytes,
 		pendingSpaceCap:    spec.PendingSpaceCap,
@@ -423,12 +425,82 @@ func (s *LineSchema) globalMaskDead(mask uint64) bool {
 	return false
 }
 
+// Compile the same alphabet as the cursor, not a second definition of
+// whitespace owned by a schema. Only equivalent subscriptions can share
+// its committed extent and longest run.
+var trackWhitespace = func() (m [4]uint64) {
+	for b, ws := range trimWSLUT {
+		if ws {
+			m[b>>6] |= 1 << (b & 63)
+		}
+	}
+	return
+}()
+
+// documentExtent lends this spelling's committed summary to EOF actions.
+// An ordinary match (including one ending at EOF), a base64 view, and a
+// track without an alphabet cannot supply the proof.
+func (ctx *ActionCtx) documentExtent() (*TrackTrimStats, *[4]uint64, int) {
+	n := len(ctx.trackBuf)
+	if n == 0 || ctx.sc == nil || ctx.mFrom != n || ctx.mTo != n {
+		return nil, nil, 0
+	}
+	st := &ctx.sc.Stats
+	trim, mask, run := &st.RawTrim, &st.RawByteMask, st.RawMaxWSRun
+	switch ctx.trackKind {
+	case TrackRaw:
+		if st.BytesTotal != n {
+			return nil, nil, 0
+		}
+	case TrackDecoded:
+		if !st.HasDecoded || st.NormLen != n {
+			return nil, nil, 0
+		}
+		trim, mask, run = &st.NormTrim, &st.NormByteMask, st.NormMaxWSRun
+	default:
+		return nil, nil, 0
+	}
+	if mask[0]|mask[1]|mask[2]|mask[3] == 0 || trim.LeadWS+trim.TrimLen+trim.TrailWS != n ||
+		uint(trim.LeadWS) > uint(n) || uint(trim.TrimLen) > uint(n-trim.LeadWS) {
+		return nil, nil, 0
+	}
+	return trim, mask, run
+}
+
 // EvalTrack classifies ctx's active track buffer without exposing raw bytes.
 func (s *LineSchema) EvalTrack(ctx *ActionCtx) LineStats {
 	if s == nil || ctx == nil {
 		return LineStats{Rejected: 1}
 	}
-	return s.EvalBytes(ctx.trackBuf)
+	buf := ctx.trackBuf
+	if s.trackTrim && len(buf) >= s.minBytes {
+		if trim, mask, run := ctx.documentExtent(); trim != nil {
+			// Shadow decoding precedes the ordinary rejection rules. Its
+			// trigger is defined on the bounded prefix, not the full input.
+			if s.enableShadow && lineMaskHas(mask, s.shadowEscChar) &&
+				(len(buf) <= s.shadowLimit || bytes.IndexByte(buf[:s.shadowLimit], s.shadowEscChar) >= 0) {
+				return s.evalStream(buf)
+			}
+			for i, bits := range mask {
+				if bits&(s.hardReject[i]|s.rejectBytes[i]) != 0 {
+					return LineStats{Rejected: 1}
+				}
+			}
+			if trim.TrimLen == 0 || trim.TrimLen < s.minBytes || lineMaskHas(&s.rejectLead, trim.FirstByte) {
+				return LineStats{Rejected: 1}
+			}
+			if s.pendingSpaceCap > 0 && run > s.pendingSpaceCap {
+				// The longest run may consist entirely of outer whitespace.
+				if run > trim.LeadWS && run > trim.TrailWS {
+					return s.evalStream(buf)
+				}
+				return s.evalFast(buf)
+			}
+			b := buf[trim.LeadWS : trim.LeadWS+trim.TrimLen]
+			return s.evalLines(b, mask[2]|mask[3] != 0)
+		}
+	}
+	return s.EvalBytes(buf)
 }
 
 // MatchPosAt verifies a bounded list of positional byte checks relative to start
@@ -519,10 +591,14 @@ func (s *LineSchema) evalFast(buf []byte) LineStats {
 	if s.pendingSpaceCap > 0 && maxWSRun > s.pendingSpaceCap {
 		return s.evalStream(buf)
 	}
+	return s.evalLines(b, orHigh&0x80 != 0)
+}
+
+func (s *LineSchema) evalLines(b []byte, high bool) LineStats {
 	if len(b) > s.maxBytes {
 		return LineStats{Rejected: 1}
 	}
-	badUTF8 := orHigh&0x80 != 0 && !utf8.Valid(b)
+	badUTF8 := high && !utf8.Valid(b)
 
 	if s.outer.Enabled && len(b) >= s.outer.MinLen {
 		first := b[0]

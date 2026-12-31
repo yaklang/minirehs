@@ -2954,6 +2954,7 @@ type scanLoopVars struct {
 	needQB         bool
 	useC99         bool
 	initialColumn  bool
+	closedNative   bool
 	enableMorpheme bool
 	batchStarted   bool
 	syntaxYield    bool
@@ -3156,6 +3157,7 @@ func (sc *Scratch) needsStreamCursor() bool {
 
 func (p *Program) prepareLane(data []byte, initCtx ContextFlag, opts *StreamOptions, sc *Scratch, lv *scanLoopVars, forceC99 bool, mode regionMode, k *regionKernel) {
 	n := len(data)
+	lv.closedNative = false
 	sc.resetStats(n, opts)
 	if sc.printableStore != nil {
 		sc.beginPrintable(p.viewTerms.printable, n)
@@ -3440,14 +3442,15 @@ func (p *Program) finishRawAndDecodeStage(data []byte, startI int, initCtx Conte
 		}
 	}
 
-	p.advanceRaw(data, startI, n, initCtx, opts, sc, lv, resumeBatch)
+	p.advanceRaw(data, startI, n, initCtx, opts, sc, lv, resumeBatch, -1)
 	p.sealRaw(data, initCtx, opts, sc, lv)
 }
 
 // advanceRaw consumes exactly [startI, n). A suspended transition may
 // see bounded lookahead beyond n. Neither EOF nor a second matcher is
-// started by a continuation.
-func (p *Program) advanceRaw(data []byte, startI, n int, initCtx ContextFlag, opts *StreamOptions, sc *Scratch, lv *scanLoopVars, resumeBatch bool) {
+// started by a continuation. firstStop >= 0 is a just-dispatched native
+// span whose handoff has yet to run. Zero denotes a preflight yield.
+func (p *Program) advanceRaw(data []byte, startI, n int, initCtx ContextFlag, opts *StreamOptions, sc *Scratch, lv *scanLoopVars, resumeBatch bool, firstStop int) {
 	freq := &sc.rawFreq
 	roleLUT := opts.RoleLUT
 	collectSketch := opts.EnableSketch12
@@ -3493,10 +3496,15 @@ func (p *Program) advanceRaw(data []byte, startI, n int, initCtx ContextFlag, op
 			collectMorph && sc.rawTrack.lexer.limit == 0 &&
 			sc.rawTrack.layout.limit == 0 && sc.content.enabled == 0
 		for i := startI; i < n; i++ {
-			if useC99 && sc.printable == nil && sc.mapped == nil && sc.scopes == nil && sc.envelopes == nil && sc.variants == nil && ref == nil && i >= c99SkipUntil && (n-i >= c99MinChunk || (i == 0 && lv.initialColumn)) &&
+			if firstStop >= 0 || useC99 && sc.printable == nil && sc.mapped == nil && sc.scopes == nil && sc.envelopes == nil && sc.variants == nil && ref == nil && i >= c99SkipUntil && (n-i >= c99MinChunk || (i == 0 && lv.initialColumn)) &&
 				sc.rawTrack.curMachine == MachineMain && len(sc.rawTrack.runners) <= c99RunnerCapacity &&
 				(sc.rawTrack.activeDFAMask&^p.cPureDFAMask) == 0 && sc.rawTrack.activeSubMask == 0 {
-				newI := p.runC99RawFast(data, i, opts, sc, lv)
+				newI := firstStop
+				if newI < 0 {
+					newI = p.runC99RawFast(data, i, opts, sc, lv)
+				} else {
+					firstStop = -1
+				}
 				if WorkEnabled {
 					if newI > i {
 						sc.work.record(WorkNativeResume, ViewRaw, i, newI, n)
@@ -3975,10 +3983,7 @@ func (p *Program) advanceRaw(data []byte, startI, n int, initCtx ContextFlag, op
 
 }
 
-// sealRaw is called once per committed lane, after its last transition.
-func (p *Program) sealRaw(data []byte, initCtx ContextFlag, opts *StreamOptions, sc *Scratch, lv *scanLoopVars) {
-	n := lv.n
-	collectSketch := opts.EnableSketch12
+func (p *Program) sealRawViews(sc *Scratch, n int) {
 	if sc.references != nil {
 		sc.references.raw.finish()
 	}
@@ -4012,6 +4017,15 @@ func (p *Program) sealRaw(data []byte, initCtx ContextFlag, opts *StreamOptions,
 	}
 	if sc.references != nil && sc.references.raw.fixed == nil {
 		sc.percentTerms.joinPercent(sc.references.raw.detail)
+	}
+}
+
+// sealRaw is called once per committed lane, after its last transition.
+func (p *Program) sealRaw(data []byte, initCtx ContextFlag, opts *StreamOptions, sc *Scratch, lv *scanLoopVars) {
+	n := lv.n
+	collectSketch := opts.EnableSketch12
+	if !lv.closedNative {
+		p.sealRawViews(sc, n)
 	}
 	sc.Stats.RawTrim = lv.rawTrimAcc.finish(n)
 	if n >= 256 {

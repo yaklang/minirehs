@@ -55,6 +55,7 @@ type FlowActionPlan struct {
 	max, lag         int
 	windows          []bool
 	histogramEntropy bool
+	closedNative     bool
 }
 
 func CompileFlowActions(p *Program, s FlowActionSpec) (*FlowActionPlan, error) {
@@ -110,6 +111,15 @@ func CompileFlowActions(p *Program, s FlowActionSpec) (*FlowActionPlan, error) {
 		a.lag = max(a.lag, min(inlineBlockCommentBytes, s.MaxBytes)-1)
 	}
 	a.loop = p.laneKernel(&o)
+	// A root whose extent is fixed before dispatch can start at the
+	// native frontier. End-only subscribers still receive all tracks.
+	// The long variant only removes observers, so this proof is valid
+	// on both sides of Through. WithContent has an extra observer and
+	// uses the general lane even when it inherits this declaration.
+	a.closedNative = a.loop.native && a.loop.liveSubs == 0 &&
+		(p.standaloneAutoMask|p.trackStarts[TrackRaw])&^p.cPureDFAMask == 0 &&
+		o.EnableInlineDecode && o.CollectMorphology && o.Trailing == nil &&
+		a.loop.decodeCap <= DefaultMaxDecodeBytes
 	// Only the portable lane accepts an open, growing input. Closed native
 	// batches retain their own start/continuation protocol.
 	a.loop.native = false
@@ -300,19 +310,24 @@ func (a *flowActionReader) initEager(plan *FlowActionPlan, parent *flowActionRea
 		if closedLen == 0 && plan.windows != nil && len(a.windows) < plan.max {
 			a.windows = make([]float64, plan.max)
 		}
+		// Native import on 32-bit targets also reads the initial aggregates.
 		a.state = scanLoopVars{}
 		if closedLen > 0 {
 			// The final spelling length is known. Use the same transition to
 			// collect role halves and the selected entropy windows, including
 			// when a native span yields midway through the field.
 			a.sized = true
-			closedLoop := plan.loop
-			closedLoop.native = plan.prog.hasC99Fast()
 			// The column owns a fresh lane and may submit the entire
 			// spelling in one dispatch. Suspended states pay the ordinary
 			// import cost and retain the larger minimum chunk.
 			fresh := closedLen >= 5 && closedLen >= plan.options.MinC99Bytes
-			plan.prog.prepareLane(a.raw[:closedLen], a.init, &plan.options, a.lane, &a.state, fresh, regionAuto, &closedLoop)
+			if fresh && plan.closedNative && plan.options.ContentMinBytes == 0 && plan.prog.hasC99Fast() {
+				a.beginClosedNative(closedLen)
+			} else {
+				closedLoop := plan.loop
+				closedLoop.native = plan.prog.hasC99Fast()
+				plan.prog.prepareLane(a.raw[:closedLen], a.init, &plan.options, a.lane, &a.state, fresh, regionAuto, &closedLoop)
+			}
 			// The closed root owns a newly prepared lane. Intervals and
 			// resumed columns may carry live automata even at offset zero.
 			a.state.initialColumn = true
@@ -328,6 +343,46 @@ func (a *flowActionReader) initEager(plan *FlowActionPlan, parent *flowActionRea
 		}
 	}
 	a.openLanguagesDeferred()
+}
+
+// beginClosedNative initializes only the frontier read by the first
+// raw dispatch. A flow lane is private (newScratch(false)): it has no
+// region views, lexer, layout, external positions or lazy subscriptions.
+// The native call writes the complete raw accumulators on progress.
+// On zero progress advance initializes the empty portable accumulators.
+func (a *flowActionReader) beginClosedNative(n int) {
+	plan, sc, lv := a.plan, a.lane, &a.state
+	p, o, k := plan.prog, &plan.options, &plan.loop
+	sc.resetStats(n, o)
+	sc.content.enabled = 0
+	sc.curQuoteByte, sc.curBracketDepth = 0, 0
+	tr := &sc.rawTrack
+	tr.trackKind, tr.skipSubMask = TrackRaw, o.SkipSubMachines
+	tr.resetCore(p.numChains, p.totalStepSlots, a.init, p)
+	tr.activateSubs(k.autoSubs, k.liveSubs)
+	tr.positions.reset(o.CollectChainPositions)
+	lv.bound, lv.n, lv.half = nil, n, n/2
+	lv.decLimit = min(n, k.decodeCap)
+	lv.winStep, lv.nextWinEnd = 12, -1
+	if n > 512 {
+		lv.winStep = n / 32
+	}
+	lv.collectMorph, lv.needQB, lv.useC99, lv.closedNative = true, true, true, true
+	lv.enableMorpheme, lv.batchStarted, lv.syntaxYield = false, false, false
+	lv.initCtx = a.init
+	lv.decSketchCur, lv.decTrackCur, lv.b64TrackCur = 0, 0, 0
+	lv.decSketchReady, lv.decTrackReady = false, false
+	lv.prevRole, lv.rawTrimAcc.firstNonWS, lv.rawTrimAcc.lastNonWS = -1, -1, -1
+	ensureStreamDecodeBufs(sc, k.decodeCap, o.CompactLargeOffsets)
+	p.initC99Decoder(sc, n, lv.decLimit, k.decodeCap, regionAuto)
+	if o.EnableBase64Peek {
+		sc.b64State.resetWithPrefix(p.b64PriorityPrefix())
+	}
+	if o.EnableSketch12 {
+		sc.rawSketch.reset()
+		sc.statsDirtySketch = true
+	}
+	sc.statsDirtyMorph, sc.statsDirtyRoles = true, o.RoleLUT != nil
 }
 
 const (
@@ -469,7 +524,10 @@ func (a *flowActionReader) materializeMode(full bool, source *ViewFacts) {
 		a.indexDeferred = p.window != nil
 		a.dirDeferred = p.window != nil || p.intervals != nil
 		a.intervalsDeferred = p.intervals != nil && !a.boundEnvelope()
-		if p.options.EnableInlineDecode {
+		// The native decoder owns its context and derives these decisions
+		// on its first trigger, including while a Go action has the cursor.
+		// Only a portable root consumes the independent Go policy summary.
+		if p.options.EnableInlineDecode && !a.state.useC99 {
 			a.closedDecisions(source, min(n, p.loop.decodeCap))
 		}
 		return
@@ -686,6 +744,22 @@ func (a *flowActionReader) advance(end int) {
 		tr.skipSubMask = p.options.SkipSubMachines
 		tr.activateSubs(p.loop.autoSubs, p.loop.liveSubs)
 	}
+	if lv.closedNative && lv.initialColumn && a.cursor == 0 && end == lv.n {
+		// Native input and decoder share their frontier for this field.
+		// A yield, including one at offset zero, continues at the ordinary
+		// handoff below, without resubmitting any committed transition.
+		newI := p.prog.runC99RawFast(a.raw, 0, &p.options, sc, lv)
+		if newI < end {
+			if newI == 0 {
+				lv.resetRaw()
+			}
+			p.prog.advanceRaw(a.raw, 0, end, a.init, &p.options, sc, lv, false, newI)
+		} else if WorkEnabled {
+			sc.work.record(WorkNativeResume, ViewRaw, 0, newI, end)
+		}
+		a.cursor = end
+		return
+	}
 	lv.n = len(a.raw)
 	lv.decLimit = min(a.decode.limit(p.loop.decodeCap), lv.n)
 	sc.Stats.BytesTotal = lv.n
@@ -698,7 +772,7 @@ func (a *flowActionReader) advance(end int) {
 			sc.sd.s0.stripDelimSplit, sc.sd.s0.stripDoubledBS, sc.sd.s0.stripEmptyQuotes, sc.sd.s0.stripEscBraces = a.short.flags(lv.decLimit)
 		}
 	}
-	p.prog.advanceRaw(a.raw, a.cursor, end, a.init, &p.options, sc, lv, false)
+	p.prog.advanceRaw(a.raw, a.cursor, end, a.init, &p.options, sc, lv, false, -1)
 	a.cursor = end
 }
 
