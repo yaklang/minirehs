@@ -419,7 +419,8 @@ func (f *flowField) deliverWithSel(sink FlowSink, a *FlowStats, fold ActionFold,
 		// A column with multiple committed intervals has no implicit
 		// whole-field action consumer. Diagnostic subscriptions are explicit.
 		wantWhole := f.actions.plan.options.ContentMinBytes != 0 && (!f.selActive || f.selection == nil || !f.selection.sourceActive && !f.selection.minimumSource)
-		if f.actions.plan.intervals != nil && f.actions.parts.facts.Count() > 1 && f.actions.status == 0 && !gap && width == len(f.actions.raw) {
+		// A failed first transform can close before finishParts creates its cursor.
+		if f.actions.status == 0 && f.actions.plan.intervals != nil && f.actions.parts.facts.Count() > 1 && !gap && width == len(f.actions.raw) {
 			if s, ok := sink.(interface{ ObserveWholeActions() bool }); ok {
 				wantWhole = wantWhole || s.ObserveWholeActions()
 			}
