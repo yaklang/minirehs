@@ -6,6 +6,7 @@ import "math/bits"
 // every active lexer effect. The table is empty for delimiters, counted
 // punctuation, decoder introducers, and every syntax-changing symbol.
 type spanProgram struct {
+	product            *spanProduct
 	universal          bool
 	wide               *wideProgram
 	joinedWide         *wideProgram
@@ -19,6 +20,11 @@ type spanProgram struct {
 func (p *MachinePlan) compileSpans() {
 	var tables int
 	var programs [128]*spanProgram
+	type symbolPair struct {
+		j *jointLex
+		w *WordPlan
+	}
+	products := make(map[symbolPair]*spanProduct)
 	visited := make([]bool, len(p.edges))
 	for i := 1; i < len(p.rows); i++ {
 		row := &p.rows[i]
@@ -76,6 +82,15 @@ func (p *MachinePlan) compileSpans() {
 			}
 			if compiled := compileSymbolRun(k, row, id, true, delim); compiled != nil {
 				a := *compiled
+				if a.word != nil && k.terminal != nil {
+					key := symbolPair{k.lex.combined, a.word}
+					prod, ok := products[key]
+					if !ok {
+						prod = compileSpanProduct(key.j, key.w)
+						products[key] = prod
+					}
+					a.product = prod
+				}
 				// A decoder subscription is fixed before the first symbol.
 				// It cannot transition back to an untransformed role.
 				dec := k.start.forRole(role) & grammarDecoders
@@ -765,18 +780,22 @@ func (s *GrammarStream) surfaceOnlySpan(row *machineRow, id uint16, src []byte, 
 				} else if a.deferred && a.plan.selection == nil {
 					budget = min(a.plan.max-len(a.raw), len(src))
 				}
+				var n int
 				if budget >= 24 {
-					if n := s.runSurfaceOnlyNativeActions(row, id, universal, src[:budget], x); n > 0 {
-						if n < len(src) {
-							b = src[n]
-						}
-						if hasEff {
-							x.effective.nextPhysical = pos + n
-						}
-						s.field.RawEnd = pos + n
-						s.stats.RawBytes += n
-						return n, b
+					n = s.runSurfaceOnlyNativeActions(row, id, universal, src[:budget], x)
+				} else if x.selActive && x.selection != nil && x.selection.holding {
+					n = s.pendingSurface(row, id, universal, src, x.selection)
+				}
+				if n > 0 {
+					if n < len(src) {
+						b = src[n]
 					}
+					if hasEff {
+						x.effective.nextPhysical = pos + n
+					}
+					s.field.RawEnd = pos + n
+					s.stats.RawBytes += n
+					return n, b
 				}
 			}
 			if actMode == actPerByte && native && a.plan.selection != nil {

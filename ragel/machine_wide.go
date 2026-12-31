@@ -16,6 +16,7 @@ type wideOpcode struct {
 }
 
 type wideProgram struct {
+	dense                [256]uint64
 	ops                  [256]wideOpcode
 	fastMask0, fastMask1 uint64
 	nonASCIIFlags        uint16
@@ -26,6 +27,7 @@ type wideProgram struct {
 }
 
 func (w *wideProgram) disable(b byte) {
+	w.dense[b] = 0
 	w.ops[b].in = false
 	w.ops[b].fastIdent = false
 	if b < 64 {
@@ -104,6 +106,9 @@ func compileWide(a *spanProgram, k *GrammarPlan, row *machineRow, id uint16, dec
 		}
 		fi := inNoFork && i < 128 && a.sym[i] != 0 && (b >= '0' && b <= '9' || isAlphaASCII(b))
 		if fi {
+			if p := a.product; p != nil {
+				work.dense[i] = uint64(1)<<63 | uint64(p.alphabet[b]) | uint64(code)<<8 | uint64(t.Flags[b])<<16 | uint64(tags)<<32 | uint64(fAlpha)<<40
+			}
 			if i < 64 {
 				work.fastMask0 |= uint64(1) << (uint(i) & 63)
 			} else {
@@ -309,6 +314,21 @@ func (s *GrammarStream) longRaw(a *spanProgram, row *wideProgram, src []byte, b 
 			rawActAllowed = x.effective == nil || s.field.Derived.View == RawView || s.joined
 			if rawActAllowed {
 				selected = x.liveSelector(pos)
+			}
+			if rawActAllowed {
+				if f == nil && a.product != nil && (s.joined || s.field.Derived.View == RawView) && x.raw.roll != nil && x.raw.roll.histogram && x.raw.word == a.word && a.forms != nil && x.raw.forms == a.forms && a.forms.flat != nil && x.raw.dist == nil && (x.raw.phrase == nil || x.raw.phrase.stopped) && (x.raw.exact == nil || x.raw.node == 0) {
+					if off := a.product.start(l.ac[0], x.raw.run.base, a.word.stride); off != 0 {
+						var d wideActionWindow
+						if selected == nil {
+							d = bindWideActions(x, row, pos, capBytes)
+						} else {
+							d = bindLiveActions(x, row, capBytes)
+						}
+						if d.dst != nil {
+							return s.foldWideActions(a, row, d, off, src, b, pos)
+						}
+					}
+				}
 			}
 			if rawActAllowed && selected == nil {
 				probeCap := capBytes

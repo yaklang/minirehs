@@ -1040,6 +1040,13 @@ func (c *MachineCursor) consumeProbedNewField(pr *edgeProbe, chunk []byte, summa
 		return
 	}
 
+	// The probe has already proved the whole action interval. Keep the
+	// same cursors live across interior punctuation and short identifiers.
+	if a := pr.span; a != nil && a.product != nil && k >= 4 && fActive == nil && (s.joined || s.field.Derived.View == RawView) && term != nil && term.word == a.word && term.dist == nil && roll != nil && roll.plan != nil && !roll.histogram {
+		s.foldOpenPrefix(a, chunk, pos, term, roll)
+		return
+	}
+
 	// Path P2: Mixed non-forking in-edge slice (no row.table re-checks, no fork checks).
 	wideReady := roll != nil && roll.histogram && pr.span != nil && (fActive == nil || fActive.linkedTail != nil && fActive.source.plainTail && !c.gap)
 	var wp *wideProgram
