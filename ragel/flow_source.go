@@ -6,6 +6,7 @@ import "errors"
 // compiled framer to consumers. Only the framer ever advances the cursor.
 type FlowKind uint8
 type FlowSource struct {
+	Extent       *ExtentPlan
 	Envelope     EnvelopeBinding
 	Kind         FlowKind
 	Plan         *MachinePlan
@@ -36,6 +37,7 @@ type FlowPort struct {
 }
 
 type flowSource struct {
+	extent     *ExtentPlan
 	envelope   EnvelopeBinding
 	plainTail  bool
 	plainKey   bool
@@ -62,7 +64,7 @@ func (p *FlowPlan) bindSources(inputs []FlowSource, seen [flowParts]bool) error 
 		if err != nil {
 			return err
 		}
-		s := &flowSource{plan: plan, envelope: src.Envelope, maxNames: src.MaxNameBytes}
+		s := &flowSource{plan: plan, extent: src.Extent, envelope: src.Envelope, maxNames: src.MaxNameBytes}
 		if s.maxNames == 0 {
 			s.maxNames = maxFlowNames
 		}

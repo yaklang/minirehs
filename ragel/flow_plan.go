@@ -138,6 +138,7 @@ func CompileFlow(spec FlowSchema) (*FlowPlan, error) {
 // FlowIdentity belongs to a single physical field. Parent distinguishes
 // adjacent pairs even if a name or value is empty. Ordinals are zero based.
 type FlowIdentity struct {
+	Origin ExtentOrigin
 	// Boundary is the framing status of just this occurrence. In
 	// particular, a recovered delimiter error is not a transform error.
 	Boundary        GrammarStatus

@@ -19,6 +19,7 @@ type MachineStats struct {
 // after Feed returns. A consumer may keep fields but cannot restart this
 // cursor from inside the notification.
 type MachineCursor struct {
+	extent                                             extentCursor
 	envelope                                           envelopeCursor
 	delim                                              delimiterCursor
 	nesting                                            machineStack
@@ -48,6 +49,7 @@ func (c *MachineCursor) Reset(p *MachinePlan, base int, sink func(MachineField))
 	c.nesting.depth, c.nesting.serial = 0, 0
 	c.delim.reset()
 	c.envelope.reset()
+	c.extent.reset()
 	c.padding.n = 0
 	c.base, c.pos, c.remaining, c.number = base, base, 0, 0
 	c.flags, c.last, c.status, c.dropped = 0, 0, 0, 0
@@ -91,6 +93,28 @@ func (c *MachineCursor) Feed(src []byte, final bool) (int, error) {
 func (c *MachineCursor) feed(src []byte, final bool) (int, error) {
 	used := 0
 	for used < len(src) && !c.done {
+		if c.extent.accepts(c) {
+			n := len(src) - used
+			if c.counted {
+				n = min(n, c.remaining)
+			}
+			c.extent.capture(c, src[used:used+n])
+			c.pos += n
+			used += n
+			if c.counted {
+				c.remaining -= n
+				if c.remaining == 0 {
+					c.counted = false
+					if c.after == 0 {
+						c.end()
+						c.done = true
+					} else {
+						c.resume, c.state = c.state, c.after
+					}
+				}
+			}
+			continue
+		}
 		b := src[used]
 		row := &c.plan.rows[c.state]
 		id := row.table[b]
@@ -498,6 +522,9 @@ func (c *MachineCursor) tryLexicalEntry(edge *machineEdge, rem []byte, bounded b
 }
 
 func (c *MachineCursor) end() {
+	if c.extent.finish(c, false) {
+		return
+	}
 	c.envelope.finish(c.plan.envelope.Role, 0)
 	if c.delim.role != 0 {
 		c.endDelimiter()
@@ -517,6 +544,9 @@ func (c *MachineCursor) end() {
 }
 
 func (c *MachineCursor) interrupted() {
+	if c.extent.finish(c, true) {
+		return
+	}
 	c.envelope.finish(c.plan.envelope.Role, Partial|c.plan.short)
 	if c.delim.role != 0 {
 		c.flushDelimiter()
@@ -659,6 +689,8 @@ func (c *MachineCursor) run(ops []instruction, b byte) {
 			continue
 		}
 		switch o.kind {
+		case opOpenExtent:
+			c.extent.begin(c.pos+1, c.flags)
 		case opEnvelope:
 			c.envelope.begin(c.pos+1, &c.plan.envelope)
 		case opRecover:

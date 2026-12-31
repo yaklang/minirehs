@@ -485,6 +485,7 @@ func (c *MachineCursor) tryOneShotPlainIdent(edge, exitEdge *machineEdge, pr *ed
 		x.forkAt = -1
 		x.alias = pr.derivedView
 		x.id = FlowIdentity{
+			Origin:   f.origin,
 			Input:    f.kind,
 			Part:     port.Part,
 			Scope:    c.nesting.scope(),

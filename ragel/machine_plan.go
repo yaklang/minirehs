@@ -63,6 +63,7 @@ const (
 	opSealToken
 	opDelimited
 	opEnvelope
+	opOpenExtent
 	opRecover
 )
 
@@ -428,7 +429,7 @@ func compileEdge(e Edge, ids map[string]uint16, from string) (machineEdge, error
 					return t, fmt.Errorf("unknown target %q", op.zero)
 				}
 			}
-		case opEnvelope, opRecover, opSaveToken, opSealToken, opProbe, opReport, opReportField, opBound, opFlush, opMark, opForget, opStop:
+		case opEnvelope, opOpenExtent, opRecover, opSaveToken, opSealToken, opProbe, opReport, opReportField, opBound, opFlush, opMark, opForget, opStop:
 		default:
 			return t, fmt.Errorf("unknown operation")
 		}
