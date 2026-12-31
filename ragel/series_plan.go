@@ -14,6 +14,7 @@ const (
 	SeriesAuthority
 	SeriesReference
 	SeriesLocator
+	SeriesTerms
 )
 
 // SeriesRule is selected by a committed property, or unconditionally
@@ -29,6 +30,8 @@ type SeriesRule struct {
 	Key                              string
 	Words                            *ExactWords
 	Spelling                         *SpellingPlan
+	Terms                            *LiteralMask
+	Label                            *SeriesLabelPlan
 	Path                             *PathPlan
 	Locator                          *ReferencePlan
 	Percent, WideDigits, Placeholder bool
@@ -52,9 +55,9 @@ func CompileSeries(rules ...SeriesRule) (*SeriesPlan, error) {
 	}
 	p := &SeriesPlan{rules: make([]seriesRule, len(rules))}
 	for i, r := range rules {
-		if r.ID == 0 || r.Kind < SeriesSpelling || r.Kind > SeriesLocator || r.Value&^r.Mask != 0 ||
+		if r.ID == 0 || r.Kind < SeriesSpelling || r.Kind > SeriesTerms || (r.Kind == SeriesTerms) != (r.Terms != nil) || r.Terms != nil && len(r.Terms.trans) == 0 || r.Value&^r.Mask != 0 ||
 			(r.Assign == 0) != (r.Key == "") || r.Kind == SeriesWords && r.Words == nil ||
-			r.Kind == SeriesSpelling && r.Spelling == nil ||
+			r.Kind == SeriesSpelling && r.Spelling == nil && r.Label == nil ||
 			(r.Kind == SeriesLocator) != (r.Locator != nil) || r.Path != nil && r.Kind != SeriesReference ||
 			(r.Path != nil || r.Locator != nil) && (r.Separators != "" || r.Key != "") {
 			return nil, errors.New("ragel: invalid column production")
@@ -124,6 +127,7 @@ type SeriesFacts struct {
 	Status             GrammarStatus
 	Width, Count       int
 	Key                SpellingFacts
+	Terms              [2]uint64
 	Name, Resource     AtomKey
 	Service            uint16
 	Absolute, Conflict bool
@@ -151,10 +155,12 @@ func (o FlowOutput) SeriesSpelling() SpellingFacts {
 }
 
 type seriesReader struct {
+	label                                   labelState
 	layout                                  *seriesLayout
 	rule                                    *seriesRule
 	out                                     SeriesFacts
 	spell                                   spellingState
+	node                                    uint16
 	member                                  endpointMember
 	key                                     uint16
 	inValue, selected, quote, escaped, tail bool
@@ -163,6 +169,9 @@ type seriesReader struct {
 func (s *seriesReader) open(p *seriesRule) {
 	*s = seriesReader{rule: p}
 	s.out.ID = p.ID
+	if p.Label != nil {
+		s.label.open(p.Label)
+	}
 	if p.Spelling != nil {
 		s.spell = p.Spelling.start()
 	}
@@ -189,6 +198,9 @@ func (s *seriesReader) next(b byte) {
 	p := s.rule
 	at := s.out.Width
 	s.out.Width++
+	if p.Label != nil {
+		s.label.advance(p.Label, b)
+	}
 	if p.Locator != nil {
 		s.layout.reference.advance(b)
 		s.layout.prev, s.layout.last = s.layout.last, b
@@ -196,6 +208,15 @@ func (s *seriesReader) next(b byte) {
 	}
 	if p.Spelling != nil {
 		s.spell.push(p.Spelling, b)
+	}
+	if m := p.Terms; m != nil {
+		// Each property activates just its own finite vocabulary. Commit
+		// overlapping outputs together, in the same physical byte transition.
+		s.node = m.trans[int(s.node)<<(m.rowShift&literalShiftMask)|int(m.alpha[b])]
+		v := m.output[s.node>>(m.outputShift&literalShiftMask)]
+		s.out.Terms[0] |= v[0]
+		s.out.Terms[1] |= v[1]
+		return
 	}
 	if p.Kind == SeriesSpelling {
 		return
@@ -282,7 +303,7 @@ func (s *seriesReader) accept() {
 func (s *seriesReader) finish(expected int) {
 	if s.rule.Locator != nil {
 		s.out.Status |= s.layout.reference.Feed(nil, true)
-	} else if s.rule.Kind != SeriesSpelling {
+	} else if s.rule.Kind != SeriesSpelling && s.rule.Kind != SeriesTerms {
 		s.accept()
 		if s.rule.Path != nil && !s.layout.finish() {
 			s.out.Status |= Overflow
@@ -291,6 +312,10 @@ func (s *seriesReader) finish(expected int) {
 	if s.out.Width != expected {
 		s.out.Status |= Partial
 		return
+	}
+	if s.rule.Label != nil {
+		s.label.drain(true)
+		s.label.value.Present = true
 	}
 	if p := s.rule.Spelling; p != nil && !s.out.Key.Present {
 		s.out.Key = s.spell.finish(p)
