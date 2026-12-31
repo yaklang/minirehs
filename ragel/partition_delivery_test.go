@@ -107,6 +107,22 @@ func TestPartitionDeliveryPhysicalIntervals(t *testing.T) {
 		} else if w.Status != 0 || w.Boundaries != len(raw) || w.Bytes != len(raw) || w.Intervals != len(dst.want) || dst.calls != len(dst.want) || w.Windows != 0 {
 			t.Fatal("uncommitted or excessive work", i, w, len(dst.want))
 		}
+		again := dst
+		again.calls = 0
+		calls := 0
+		same, err := r.DeliverWithSubscriber(plan, raw, config, &again, func(chunk []byte) {
+			if calls != again.calls || calls >= len(dst.want) {
+				t.Fatal("early or excess subscriber")
+			}
+			span := dst.want[calls]
+			if cap(chunk) != len(chunk) || !bytes.Equal(raw[span.Start:span.End], chunk) {
+				t.Fatal("subscriber crossed boundary")
+			}
+			calls++
+		})
+		if err != nil || same != w || calls != dst.calls || again.calls != dst.calls {
+			t.Fatal("subscription changed delivery", i, err, calls, again.calls, dst.calls)
+		}
 		if r.busy || r.parent.raw != nil || r.lane.raw != nil {
 			t.Fatal("borrow survived delivery")
 		}

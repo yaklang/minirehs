@@ -84,7 +84,15 @@ type PartitionDelivery struct {
 	stride       GramStrideReader
 }
 
-func (r *PartitionDelivery) Deliver(p *PartitionDeliveryPlan, src []byte, options SyntaxOptions, dst PartitionReceiver) (work DeliveryStatus, err error) {
+func (r *PartitionDelivery) Deliver(p *PartitionDeliveryPlan, src []byte, options SyntaxOptions, dst PartitionReceiver) (DeliveryStatus, error) {
+	return r.DeliverWithSubscriber(p, src, options, dst, nil)
+}
+
+// DeliverWithSubscriber lets an external input subscriber acquire one validated
+// interval before the fact receiver runs. The input is read-only, has no spare
+// capacity, and is borrowed for this call only. No subscriber is retained.
+// A nil subscriber is equivalent to Deliver.
+func (r *PartitionDelivery) DeliverWithSubscriber(p *PartitionDeliveryPlan, src []byte, options SyntaxOptions, dst PartitionReceiver, acquire func([]byte)) (work DeliveryStatus, err error) {
 	if r == nil || p == nil || dst == nil || r.busy {
 		return DeliveryStatus{Status: Invalid}, errGrammarLifecycle
 	}
@@ -130,6 +138,9 @@ func (r *PartitionDelivery) Deliver(p *PartitionDeliveryPlan, src []byte, option
 		if n > p.action.max {
 			work.Status = Overflow
 			return work, nil
+		}
+		if acquire != nil {
+			acquire(src[part.Start:part.End:part.End])
 		}
 		ctx := dst.BeginInterval(i, part)
 		r.stride = p.keys.Start(n, r.samples)
