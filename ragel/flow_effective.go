@@ -58,12 +58,17 @@ func (c *effectiveColumn) submit(b byte, start, end int) {
 		c.mapping = append(c.mapping, actionOrigin{f.actionSource().Bytes, start, end})
 	}
 	c.nextPhysical = end
-	if f.symbols != nil {
+	if f.symbols != nil || f.language != nil {
 		unit := UnitLiteral
 		if end-start != 1 {
 			unit = UnitMapped
 		}
-		f.symbols.put(b, unit)
+		if f.symbols != nil {
+			f.symbols.put(b, unit)
+		}
+		if f.language != nil {
+			f.language.put(b, unit)
+		}
 	}
 	if t := c.locator; t != nil {
 		t.reader.advance(b)

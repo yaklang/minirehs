@@ -7,6 +7,7 @@ import "errors"
 // spelling do not select or discard intervals. The marker and anchor
 // directory are produced by the same cursor that commits boundaries.
 type PartitionDeliveryPlan struct {
+	forms   *ColumnForms
 	layout  *PartitionLayout
 	action  *FlowActionPlan
 	anchors *partitionActionsPlan
@@ -61,6 +62,8 @@ type PartitionReceiver interface {
 // PartitionOverview owns its values. No slice of pending intervals is
 // visible through this API, so a callback cannot rewrite a future cut.
 type PartitionOverview struct {
+	Forms     ColumnFormsResult
+	HasForms  bool
 	Count     int
 	Unclosed  bool
 	Imbalance int
@@ -76,6 +79,7 @@ type DeliveryStatus struct {
 // PartitionDelivery is a single-owner workspace. The zero value is ready
 // for reuse. No caller storage remains borrowed on return, including error.
 type PartitionDelivery struct {
+	forms        *ColumnFormReader
 	busy         bool
 	parts        []Partition
 	parent, lane flowActionReader
@@ -115,7 +119,14 @@ func (r *PartitionDelivery) DeliverWithSubscriber(p *PartitionDeliveryPlan, src 
 	r.busy = true
 	defer r.release()
 	r.directory.reset()
-	facts := p.layout.collect(src, 0, r.parts, nil, 0, &r.directory, p.anchors)
+	var observer RegionReducer
+	if p.forms != nil {
+		if r.forms == nil || r.forms.p != p.forms {
+			r.forms = p.forms.Reader()
+		}
+		observer = r.forms
+	}
+	facts := p.layout.collect(src, 0, r.parts, observer, 0, &r.directory, p.anchors)
 	r.parts = facts.Intervals()
 	work.Status = facts.Parts.Status
 	if work.Status != 0 {
@@ -128,7 +139,12 @@ func (r *PartitionDelivery) DeliverWithSubscriber(p *PartitionDeliveryPlan, src 
 	} else {
 		r.samples = r.samples[:n]
 	}
-	dst.OpenPartitions(PartitionOverview{Count: facts.Parts.Count(), Unclosed: facts.Parts.Unclosed, Imbalance: facts.Parts.Imbalance, Envelope: facts.Envelope, Mask: facts.Mask})
+	intro := PartitionOverview{Count: facts.Parts.Count(), Unclosed: facts.Parts.Unclosed, Imbalance: facts.Parts.Imbalance, Envelope: facts.Envelope, Mask: facts.Mask}
+	if p.forms != nil {
+		intro.Forms = r.forms.Result()
+		intro.HasForms = true
+	}
+	dst.OpenPartitions(intro)
 	for i, part := range r.parts {
 		n := part.End - part.Start
 		if part.Start != work.Bytes || n <= 0 || part.End > len(src) {

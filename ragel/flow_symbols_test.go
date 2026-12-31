@@ -37,7 +37,8 @@ func (a *symbolProbe) CommitField(o FlowOutput) {
 	a.wrong = a.wrong || r.starts != r.ends
 	a.left, a.right, a.ok = o.SymbolSpan(1, 2)
 }
-func TestCommittedColumnSymbols(t *testing.T) {
+func columnProbePlan(t *testing.T) *FlowPlan {
+	t.Helper()
 	base, _, _, _ := newActionProbe(t, 2048)
 	plain, err := CompileFlow(FlowSchema{Grammar: Schema{Grammar: Grammar{Triggers: []Trigger{{InRole(1), ProjectPercent}}}},
 		Bindings: []FlowBinding{{Part: FlowContent, Role: 1, Effective: true, RetainSource: true, Actions: base.fields[FlowContent].actions}},
@@ -45,6 +46,10 @@ func TestCommittedColumnSymbols(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	return plain
+}
+func TestCommittedColumnSymbols(t *testing.T) {
+	plain := columnProbePlan(t)
 	create := func() *reductionProbe { return new(reductionProbe) }
 	p, _ := CompileColumnReduction(256, create)
 	other, _ := CompileColumnReduction(256, create)

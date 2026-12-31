@@ -1,6 +1,7 @@
 package ragel
 
 type flowField struct {
+	language  *languageRuntime
 	symbols   *columnReductionSlot
 	piece     *PathSegment
 	series    *seriesReader
@@ -98,7 +99,7 @@ func (f *flowField) putActionByte(b byte) {
 // physical offsets are discontinuous, or the first byte would trigger selection.
 func (f *flowField) fastActionPrefix(chunk []byte, pos int, rawAllowed bool) int {
 	// A bulk copy cannot replace an activated per-symbol transition.
-	if f.symbols != nil {
+	if f.symbols != nil || f.language != nil {
 		return 0
 	}
 	if f.actions.plan == nil {
@@ -282,6 +283,7 @@ func (f *flowField) commitFastActionByte(b byte, pos int, rawAllowed bool) {
 func (f *flowField) open(s *GrammarStream, rec *flowRoute, id FlowIdentity) {
 	f.series = nil
 	f.symbols = nil
+	f.language = nil
 	f.stream, f.id, f.role, f.item = s, id, rec.role, nil
 	f.workStart = fieldWorkAt(&s.stats)
 	f.valueTags = 0
@@ -436,6 +438,9 @@ func (f *flowField) deliverWithSel(sink FlowSink, a *FlowStats, fold ActionFold,
 	}
 	if f.symbols != nil {
 		f.symbols.end(f)
+	}
+	if f.language != nil {
+		f.language.finish(f)
 	}
 	f.sealActions(sink, a, selDone, selWidth, selSurface)
 	a.Fields++

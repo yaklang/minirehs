@@ -59,7 +59,8 @@ func (s *partitionCheck) CommitPartition(e IntervalDelivery, w LocalWindow) {
 	s.calls++
 }
 
-func TestPartitionDeliveryPhysicalIntervals(t *testing.T) {
+func partitionProbePlan(t *testing.T) *PartitionDeliveryPlan {
+	t.Helper()
 	_, prog, opts, _ := newActionProbe(t, 256)
 	parts, err := CompilePartitions(PartitionSpec{Short: 12, Target: 32, WideTarget: 48, WideAfter: 64, MaxParts: 12, MinRun: 3, ParagraphMin: 16, Surface: SurfaceSpec{Syntax: true}})
 	if err != nil {
@@ -85,6 +86,11 @@ func TestPartitionDeliveryPhysicalIntervals(t *testing.T) {
 	if _, err = CompilePartitionDelivery(layout, base, nil, 1); err == nil {
 		t.Fatal("missing key contract")
 	}
+	return plan
+}
+func TestPartitionDeliveryPhysicalIntervals(t *testing.T) {
+	plan := partitionProbePlan(t)
+	layout, keys := plan.layout, plan.keys
 	var r PartitionDelivery
 	for i, raw := range [][]byte{
 		bytes.Repeat([]byte("text\t%20*\x80\n\n"), 30), bytes.Repeat([]byte("ab "), 1800), []byte("plain"),

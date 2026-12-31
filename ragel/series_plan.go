@@ -321,9 +321,16 @@ func (s *seriesReader) finish(expected int) {
 	}
 }
 
-func (f *flowRuntime) seriesBound(r Role, active bool) bool {
+// requiresSymbols guards both the unopened field probe and a subsequent
+// self-loop. A byte-copy span cannot advance consumers with side effects.
+func (f *flowRuntime) requiresSymbols(r Role, active bool) bool {
 	if active && f.port.Role == r {
-		return f.field.series != nil || f.port.Resolved != nil
+		return f.field.series != nil || f.port.Resolved != nil || f.field.symbols != nil || f.field.language != nil
 	}
-	return int(r) < len(f.source.ports) && (f.source.ports[r].Series != nil || f.source.ports[r].Resolved != nil)
+	if int(r) >= len(f.source.ports) {
+		return false
+	}
+	port := &f.source.ports[r]
+	route := &f.plan.fields[port.Part]
+	return port.Series != nil || port.Resolved != nil || route.symbols != nil || route.language != nil
 }

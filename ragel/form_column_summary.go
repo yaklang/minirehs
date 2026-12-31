@@ -95,23 +95,30 @@ type columnBoundPair struct {
 	left, right int
 	different   bool
 }
-type ColumnFormReader struct {
-	table    tableState
-	hosts    *[2]hostKeyReader
-	p        *ColumnForms
-	out      ColumnFormsResult
+
+// columnAlphabet contains only the finite-language state. It can be
+// forked at a declared symbol boundary without replaying any prefix.
+type columnAlphabet struct {
 	states   [64]uint16
-	pending  [16]columnSpanProgress
-	equal    [4]columnBoundPair
-	nested   [4]nestedColumnReader
-	seen     int
-	started  bool
 	state    uint8
 	scalar   rune
 	unmapped bool
-	record   *recordColumn
-	prefix   uint16
-	extent   int
+}
+
+type ColumnFormReader struct {
+	table tableState
+	hosts *[2]hostKeyReader
+	p     *ColumnForms
+	out   ColumnFormsResult
+	columnAlphabet
+	pending [16]columnSpanProgress
+	equal   [4]columnBoundPair
+	nested  [4]nestedColumnReader
+	seen    int
+	started bool
+	record  *recordColumn
+	prefix  uint16
+	extent  int
 }
 
 func CompileColumnForms(s ColumnFormsSpec) (*ColumnForms, error) {
@@ -286,12 +293,12 @@ func (r *ColumnFormReader) ConsumeSymbol(v RegionSymbol) bool {
 	}
 	return true
 }
-func (r *ColumnFormReader) mapped(b byte) {
-	if m := r.p.symbols; m != nil {
+func (r *columnAlphabet) decode(p *ColumnForms, b byte) (byte, bool) {
+	if m := p.symbols; m != nil {
 		r.state = stepUTF8State(r.state, b)
 		if r.state == 12 {
 			r.unmapped = true
-			return
+			return 0, false
 		}
 		if b >= 128 {
 			switch {
@@ -305,30 +312,51 @@ func (r *ColumnFormReader) mapped(b byte) {
 				r.scalar = rune(b & 7)
 			}
 			if r.state != 0 {
-				return
+				return 0, false
 			}
 			value := m.other
 			if page := m.pages[r.scalar>>8]; page != nil {
 				value = page[byte(r.scalar)]
 			}
-			if value.Class != 0 && r.p.letters != 0 && unicode.IsLetter(r.scalar) {
-				value = SymbolValue{Byte: r.p.letters}
+			if value.Class != 0 && p.letters != 0 && unicode.IsLetter(r.scalar) {
+				value = SymbolValue{Byte: p.letters}
 			}
 			if value.Class != 0 {
 				r.unmapped = true
-				return
+				return 0, false
 			}
 			b = value.Byte
 		}
 	}
-	if r.p.table != nil {
-		r.table.put(r.p.table, b)
-	}
-	for i, k := range r.p.groups {
+	return b, true
+}
+
+func (r *columnAlphabet) transfer(p *ColumnForms, b byte) {
+	for i, k := range p.groups {
 		if q := r.states[i]; q != 0 {
 			r.states[i] = k.machine.next[q][b]
 		}
 	}
+}
+func (r *columnAlphabet) accepted(p *ColumnForms) (forms uint64) {
+	if r.state != 0 || r.unmapped {
+		return 0
+	}
+	for i, k := range p.groups {
+		forms |= k.machine.output[r.states[i]] << k.shift
+	}
+	return
+}
+
+func (r *ColumnFormReader) mapped(b byte) {
+	b, ok := r.decode(r.p, b)
+	if !ok {
+		return
+	}
+	if r.p.table != nil {
+		r.table.put(r.p.table, b)
+	}
+	r.transfer(r.p, b)
 	if spec := r.p.record; spec != nil {
 		if r.prefix != 0 {
 			r.prefix = spec.Head.next[r.prefix][b]
@@ -426,9 +454,7 @@ func (r *ColumnFormReader) EndRegion() {
 		}
 	}
 	if r.state == 0 && !r.unmapped {
-		for i, k := range r.p.groups {
-			r.out.Forms |= k.machine.output[r.states[i]] << k.shift
-		}
+		r.out.Forms = r.accepted(r.p)
 		if c := r.record; c != nil && r.out.RecordStart > 0 && c.checked {
 			v := &r.out.Record
 			v.Checked = true
