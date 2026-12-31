@@ -23,6 +23,10 @@ type FlowBinding struct {
 	// for recoverable transform failures. The winning track is selected at
 	// commit. It never recovers a budget failure or an incomplete source.
 	RetainSource bool
+	// OriginalActions requests the physical spelling on an effective
+	// column in addition to normal recovery. If untouched both observations
+	// borrow the same action result. They are never reconstructed at readout.
+	OriginalActions bool
 	// Actions is an optional compiled event consumer for this part.
 	Actions *FlowActionPlan
 	// GramSample uses source symbols plus shared decoder events.
@@ -52,19 +56,20 @@ type FlowSchema struct {
 }
 
 type flowRoute struct {
-	effective, retainSource bool
-	actions                 *FlowActionPlan
-	grams                   *GramSamplePlan
-	stride                  *GramStridePlan
-	phrase                  *PhrasePlan
-	rollup                  *RollupPlan
-	distribution            *DistributionPlan
-	role                    Role
-	forms                   *ASCIIClassifier
-	word                    *WordPlan
-	exact                   *ExactWords
-	emptyFold               bool
-	plain                   bool
+	syntax                            *SyntaxOptions
+	effective, retainSource, original bool
+	actions                           *FlowActionPlan
+	grams                             *GramSamplePlan
+	stride                            *GramStridePlan
+	phrase                            *PhrasePlan
+	rollup                            *RollupPlan
+	distribution                      *DistributionPlan
+	role                              Role
+	forms                             *ASCIIClassifier
+	word                              *WordPlan
+	exact                             *ExactWords
+	emptyFold                         bool
+	plain                             bool
 }
 
 // FlowPlan is immutable. Dispatch does not search for a registration at
@@ -97,7 +102,7 @@ func CompileFlow(spec FlowSchema) (*FlowPlan, error) {
 		if b.Phrase != nil && len(b.Phrase.rows) == 0 || b.Distribution != nil && (b.Rollup != nil || b.Distribution.limit == 0) || b.Rollup != nil && b.Rollup.limit == 0 || b.Part >= flowParts || seen[b.Part] || b.Forms != nil && len(b.Forms.next) < 2 || b.WholeWord != nil && len(b.WholeWord.out) == 0 {
 			return nil, errors.New("ragel: invalid flow binding")
 		}
-		if b.RetainSource && (!b.Effective || b.GramSample != nil) {
+		if (b.RetainSource || b.OriginalActions) && (!b.Effective || b.GramSample != nil) {
 			return nil, errors.New("ragel: source recovery requires effective actions without a sample subscriber")
 		}
 		if b.Effective && (b.Actions == nil || b.GramStride != nil) {
@@ -112,7 +117,7 @@ func CompileFlow(spec FlowSchema) (*FlowPlan, error) {
 		seen[b.Part] = true
 		emptyFold := b.Phrase == nil && b.Forms == nil && b.WholeWord == nil && b.Exact == nil && b.Rollup == nil && b.Distribution == nil
 		p.fields[b.Part] = flowRoute{
-			effective: b.Effective, retainSource: b.RetainSource, actions: b.Actions, grams: b.GramSample, stride: b.GramStride, phrase: b.Phrase,
+			effective: b.Effective, retainSource: b.RetainSource, original: b.OriginalActions, actions: b.Actions, grams: b.GramSample, stride: b.GramStride, phrase: b.Phrase,
 			role: b.Role, forms: b.Forms, word: b.WholeWord, exact: b.Exact, rollup: b.Rollup, distribution: b.Distribution,
 			emptyFold: emptyFold,
 			plain:     emptyFold && !b.Effective && b.Actions == nil && b.GramSample == nil && b.GramStride == nil,
@@ -400,4 +405,12 @@ func (o FlowOutput) Exact(view GrammarView) (uint16, bool) {
 		return 0, false
 	}
 	return v.exact.out[v.node], true
+}
+
+// PropertyTags reports the observed marks on the current value only.
+func (o FlowOutput) PropertyTags() uint16 {
+	if o.field == nil {
+		return 0
+	}
+	return o.field.valueTags
 }

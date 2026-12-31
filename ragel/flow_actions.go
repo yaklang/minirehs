@@ -153,6 +153,7 @@ func CompileFlowActions(p *Program, s FlowActionSpec) (*FlowActionPlan, error) {
 }
 
 type flowActionReader struct {
+	syntax, applied   *SyntaxOptions
 	stride            *GramStrideReader
 	directory         *rangeDirectory
 	borrowed          bool
@@ -269,10 +270,19 @@ func (a *flowActionReader) initEager(plan *FlowActionPlan, parent *flowActionRea
 		a.owner = plan.prog
 		// A flow program never owns a fallback database.
 		a.lane, _ = plan.prog.newScratch(false)
+		a.applied = nil
 	}
 	if a.lane == nil {
 		a.status = Invalid
 		return
+	}
+	if a.syntax != a.applied {
+		var opts SyntaxOptions
+		if a.syntax != nil {
+			opts = *a.syntax
+		}
+		a.lane.configureSyntax(opts, nil)
+		a.applied = a.syntax
 	}
 	a.lane.actionEntropy = plan.histogramEntropy
 	if parent != nil {

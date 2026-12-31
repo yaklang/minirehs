@@ -43,7 +43,13 @@ const (
 	propKeyTrim  uint16 = 1 << 10
 )
 
+type propertyMarkSet struct {
+	observed [4]uint64
+	mask     uint16
+}
+
 type PropertyPlan struct {
+	marks     []propertyMarkSet
 	basic     *PropertyProgram
 	fields    []propertyEntry
 	keys      *ExactWords
@@ -117,13 +123,16 @@ func CompilePropertyPlan(s PropertySpec) (*PropertyPlan, error) {
 			return nil, errors.New("ragel: invalid property marks")
 		}
 		occupied |= m.Mask
+		observed := propertyMarkSet{mask: m.Mask}
 		for i := range len(m.Bytes) {
 			b := m.Bytes[i]
 			if b == s.End || p.trim[b] {
 				return nil, errors.New("ragel: marker overlaps framing")
 			}
 			p.value[b] |= m.Mask
+			observed.observed[b>>6] |= 1 << (b & 63)
 		}
+		p.marks = append(p.marks, observed)
 		for _, r := range m.Roles {
 			found := false
 			for j := 1; j < len(p.fields); j++ {
@@ -283,4 +292,15 @@ func (p *PropertyPlan) BareTerminator(rest []byte) bool {
 		}
 	}
 	return false
+}
+
+// matchMarks reduces the already measured byte set of this occurrence.
+// ValueMask selects applicable tests. It is not a match result.
+func (p *PropertyPlan) matchMarks(id PropertyIdentity, mask [4]uint64) (hits uint16) {
+	for _, m := range p.marks {
+		if id.ValueMask&m.mask != 0 && (mask[0]&m.observed[0]|mask[1]&m.observed[1]|mask[2]&m.observed[2]|mask[3]&m.observed[3]) != 0 {
+			hits |= id.ValueMask & m.mask
+		}
+	}
+	return
 }

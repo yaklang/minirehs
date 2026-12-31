@@ -177,7 +177,7 @@ func (f *flowRuntime) open(s *GrammarStream, role Role, pos int) {
 		if route.effective {
 			f.column.open(x, s.field.RawStart)
 			x.effective = &f.column
-			if route.retainSource && (s.field.Derived.View == PercentView || s.field.Derived.View == FormView) {
+			if route.retainSource && (s.field.Derived.View == PercentView || s.field.Derived.View == FormView) || (route.original || route.syntax != nil) && s.field.Derived.View != RawView {
 				f.column.source.arm(x, route)
 			}
 		}
@@ -661,6 +661,9 @@ func (f *flowRuntime) commit(link bool, b byte, pos int, gap bool) GrammarStatus
 			x.grams.status |= Overflow
 		}
 		status |= x.grams.status
+	}
+	if pg := f.group.Properties; pg != nil && f.port.Role == f.group.Next && x.id.Property.ValueMask != 0 {
+		x.valueTags = pg.plan.matchMarks(x.id.Property, x.stream.field.Raw.Mask)
 	}
 	x.close(dst, &f.stats)
 	status |= x.actions.status
