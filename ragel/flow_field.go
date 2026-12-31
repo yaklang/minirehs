@@ -1,6 +1,8 @@
 package ragel
 
 type flowField struct {
+	workStart fieldWork
+
 	keyStart, keyEnd int
 	effective        *effectiveColumn
 	stride           GramStrideReader
@@ -266,6 +268,7 @@ func (f *flowField) commitFastActionByte(b byte, pos int, rawAllowed bool) {
 
 func (f *flowField) open(s *GrammarStream, rec *flowRoute, id FlowIdentity) {
 	f.stream, f.id, f.role, f.item = s, id, rec.role, nil
+	f.workStart = fieldWorkAt(&s.stats)
 	if rec.plain && !f.rawDirty && !f.subDirty {
 		f.effective = nil
 		f.forkAt = -1
