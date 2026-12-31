@@ -19,6 +19,10 @@ type FlowBinding struct {
 	// declared by the field, or its raw spelling when no decoder applies.
 	// The physical grammar, phrase and name observers retain both views.
 	Effective bool
+	// RetainSource declares an independent original-spelling action result
+	// for recoverable transform failures. The winning track is selected at
+	// commit. It never recovers a budget failure or an incomplete source.
+	RetainSource bool
 	// Actions is an optional compiled event consumer for this part.
 	Actions *FlowActionPlan
 	// GramSample uses source symbols plus shared decoder events.
@@ -48,19 +52,19 @@ type FlowSchema struct {
 }
 
 type flowRoute struct {
-	effective    bool
-	actions      *FlowActionPlan
-	grams        *GramSamplePlan
-	stride       *GramStridePlan
-	phrase       *PhrasePlan
-	rollup       *RollupPlan
-	distribution *DistributionPlan
-	role         Role
-	forms        *ASCIIClassifier
-	word         *WordPlan
-	exact        *ExactWords
-	emptyFold    bool
-	plain        bool
+	effective, retainSource bool
+	actions                 *FlowActionPlan
+	grams                   *GramSamplePlan
+	stride                  *GramStridePlan
+	phrase                  *PhrasePlan
+	rollup                  *RollupPlan
+	distribution            *DistributionPlan
+	role                    Role
+	forms                   *ASCIIClassifier
+	word                    *WordPlan
+	exact                   *ExactWords
+	emptyFold               bool
+	plain                   bool
 }
 
 // FlowPlan is immutable. Dispatch does not search for a registration at
@@ -93,6 +97,9 @@ func CompileFlow(spec FlowSchema) (*FlowPlan, error) {
 		if b.Phrase != nil && len(b.Phrase.rows) == 0 || b.Distribution != nil && (b.Rollup != nil || b.Distribution.limit == 0) || b.Rollup != nil && b.Rollup.limit == 0 || b.Part >= flowParts || seen[b.Part] || b.Forms != nil && len(b.Forms.next) < 2 || b.WholeWord != nil && len(b.WholeWord.out) == 0 {
 			return nil, errors.New("ragel: invalid flow binding")
 		}
+		if b.RetainSource && (!b.Effective || b.GramSample != nil) {
+			return nil, errors.New("ragel: source recovery requires effective actions without a sample subscriber")
+		}
 		if b.Effective && (b.Actions == nil || b.GramStride != nil) {
 			return nil, errors.New("ragel: effective columns need actions without a physical stride")
 		}
@@ -105,7 +112,7 @@ func CompileFlow(spec FlowSchema) (*FlowPlan, error) {
 		seen[b.Part] = true
 		emptyFold := b.Phrase == nil && b.Forms == nil && b.WholeWord == nil && b.Exact == nil && b.Rollup == nil && b.Distribution == nil
 		p.fields[b.Part] = flowRoute{
-			effective: b.Effective, actions: b.Actions, grams: b.GramSample, stride: b.GramStride, phrase: b.Phrase,
+			effective: b.Effective, retainSource: b.RetainSource, actions: b.Actions, grams: b.GramSample, stride: b.GramStride, phrase: b.Phrase,
 			role: b.Role, forms: b.Forms, word: b.WholeWord, exact: b.Exact, rollup: b.Rollup, distribution: b.Distribution,
 			emptyFold: emptyFold,
 			plain:     emptyFold && !b.Effective && b.Actions == nil && b.GramSample == nil && b.GramStride == nil,
@@ -229,6 +236,8 @@ type FlowStats struct {
 	// ActionBytes counts consumed transitions. Pending lookahead is
 	// included only once it becomes visible to the action program.
 	ActionStarts, ActionBytes, ActionDropped int
+	// Recovery records physical forks separately from action executions.
+	RecoveryForks, RecoverySymbols, RecoveredFields int
 	// PhraseBytes is the number of consumed bytes for active phrase
 	// productions. Forks copy state and are not cursor restarts.
 	PhraseStarts, PhraseForks, PhraseBytes, PhraseShared int

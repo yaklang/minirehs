@@ -365,7 +365,7 @@ func (c *MachineCursor) tryProbeEntry(edge *machineEdge, rem []byte, first byte,
 func (c *MachineCursor) tryOneShotPlainIdent(edge, exitEdge *machineEdge, pr *edgeProbe, rem []byte, maxScan, k int, summary uint8, exitByte byte, valueDone bool) int {
 	s := &c.stream
 	prog := pr.prog
-	if s.emitting() || s.sequence != nil {
+	if s.emitting() || s.hasSourceLane() || s.sequence != nil {
 		return 0
 	}
 	if pr.derivedView != RawView && ((pr.active&ProjectIslands == 0 && s.listeners == nil) || k > prog.limits.DerivedBytes-s.stats.DerivedBytes) {

@@ -129,6 +129,7 @@ func (r *FlowCursor) Feed(src []byte, final bool) (int, error) {
 }
 
 func (f *flowRuntime) release() {
+	f.column.source.reset()
 	f.field.actions.reset(nil)
 	if f.field.selection != nil {
 		f.field.selection.reset(nil)
@@ -176,6 +177,9 @@ func (f *flowRuntime) open(s *GrammarStream, role Role, pos int) {
 		if route.effective {
 			f.column.open(x, s.field.RawStart)
 			x.effective = &f.column
+			if route.retainSource && (s.field.Derived.View == PercentView || s.field.Derived.View == FormView) {
+				f.column.source.arm(x, route)
+			}
 		}
 		if stride := route.stride; stride != nil {
 			n := stride.Capacity()
@@ -641,6 +645,7 @@ func (f *flowRuntime) commit(link bool, b byte, pos int, gap bool) GrammarStatus
 		x.grams.reset(nil)
 	}
 	if x.effective != nil {
+		x.effective.selectSource(&f.stats)
 		if failure := x.actionSource().Transform; failure != 0 {
 			x.actions.status |= failure
 			x.grams.indexStatus |= failure
@@ -684,6 +689,7 @@ func (f *flowRuntime) endItem(pos int) {
 		e.Equal += f.start
 	}
 	f.field.item = e
+	f.field.formKey, f.field.formSelected = r.MemberForms()
 	if r.grammar.values != nil && e.Equal > e.Start {
 		f.field.raw.committed, f.field.raw.hasCommitted = e.ValueID, true
 		f.field.rawDirty = true

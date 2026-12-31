@@ -61,3 +61,12 @@ func (s *Scratch) RegionActivity() (a RegionActivity) {
 	}
 	return
 }
+
+// Activity returns counters for an already committed column. It never
+// initializes a morpheme subscriber on demand.
+func (a FlowActions) Activity() RegionActivity {
+	if a.Status() != 0 || a.state.partitioned || a.state.lane == nil {
+		return RegionActivity{}
+	}
+	return a.state.lane.RegionActivity()
+}

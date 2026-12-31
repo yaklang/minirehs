@@ -12,17 +12,19 @@ type actionOrigin struct{ index, start, end int }
 // The lexer never borrows a listener for standalone syntax or strings.
 type effectiveColumn struct {
 	owner        *flowField
+	source       sourceCandidate
 	mapping      []actionOrigin
 	nextPhysical int
 }
 
 func (c *effectiveColumn) open(f *flowField, start int) {
 	c.owner = f
+	c.source.reset()
 	c.mapping = c.mapping[:0]
 	c.nextPhysical = start
 }
 func (f *flowField) actionSource() *ViewFacts {
-	if f.effective != nil && f.alias == RawView && f.stream.field.Derived.View != RawView {
+	if f.effective != nil && !f.effective.source.selected && f.alias == RawView && f.stream.field.Derived.View != RawView {
 		return &f.stream.field.Derived
 	}
 	return &f.stream.field.Raw

@@ -86,3 +86,12 @@ func (c *ListCursor) MemberForms() (key, selected ListFormEvidence) {
 	}
 	return c.r.MemberForms()
 }
+
+// MemberForms is a detached receipt from the enclosing list. An
+// unsubscribed role never inherits the preceding member's forms.
+func (o FlowOutput) MemberForms() (key, selected ListFormEvidence) {
+	if o.field == nil || o.field.item == nil {
+		return
+	}
+	return o.field.formKey, o.field.formSelected
+}

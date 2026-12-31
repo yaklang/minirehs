@@ -285,7 +285,7 @@ func (s *GrammarStream) longRawNonASCII(row *wideProgram, src []byte, b byte, po
 }
 
 func (s *GrammarStream) longRaw(a *spanProgram, row *wideProgram, src []byte, b byte, pos int, f *flowRuntime, gap bool) (int, byte) {
-	if s.guard != nil || s.sequence != nil || s.emitting() || s.escape.n != 0 || s.json.pending() {
+	if s.guard != nil || s.sequence != nil || s.hasSourceLane() || s.emitting() || s.escape.n != 0 || s.json.pending() {
 		return 0, b
 	}
 	if !s.joined && s.field.Derived.View != RawView && (!s.derived.stopped || s.gramDecoderActive()) {

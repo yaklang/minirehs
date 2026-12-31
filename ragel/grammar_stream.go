@@ -632,6 +632,9 @@ func (s *GrammarStream) acceptSymbol(b byte, transported bool) {
 		s.check = s.guard.next[s.check][b]
 	}
 	pos := s.field.RawEnd
+	if x := s.listeners; x != nil && x.effective != nil && x.effective.source.route != nil {
+		x.effective.source.accept(x, b, pos)
+	}
 	if v := s.listeners; v != nil {
 		if v.effective == nil {
 			if v.actions.plan != nil {

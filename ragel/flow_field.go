@@ -3,31 +3,32 @@ package ragel
 type flowField struct {
 	workStart fieldWork
 
-	keyStart, keyEnd int
-	effective        *effectiveColumn
-	stride           GramStrideReader
-	selection        *actionSelection
-	actions          flowActionReader
-	grams            gramReader
-	phrases          [2]flowPhrase
-	item             *ListEvent
-	role             Role
-	rolls            [2]rollupState
-	distributions    [2]DistributionReader
-	id               FlowIdentity
-	raw, decoded     flowFold
-	stream           *GrammarStream
-	alias            GrammarView
-	forkAt           int
-	rawDirty         bool
-	subDirty         bool
-	selActive        bool
-	selLast          byte
-	selRun           int
-	selCount         bool
-	selToggle        byte
-	selThreshold     int
-	selMarks         []int
+	keyStart, keyEnd      int
+	effective             *effectiveColumn
+	stride                GramStrideReader
+	selection             *actionSelection
+	actions               flowActionReader
+	grams                 gramReader
+	phrases               [2]flowPhrase
+	item                  *ListEvent
+	formKey, formSelected ListFormEvidence
+	role                  Role
+	rolls                 [2]rollupState
+	distributions         [2]DistributionReader
+	id                    FlowIdentity
+	raw, decoded          flowFold
+	stream                *GrammarStream
+	alias                 GrammarView
+	forkAt                int
+	rawDirty              bool
+	subDirty              bool
+	selActive             bool
+	selLast               byte
+	selRun                int
+	selCount              bool
+	selToggle             byte
+	selThreshold          int
+	selMarks              []int
 }
 
 func (f *flowField) activateSelection() {

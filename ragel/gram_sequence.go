@@ -17,7 +17,7 @@ type GramSequence struct {
 	start, n                  int
 	window                    uint64
 	status                    GrammarStatus
-	active, ready             bool
+	active, ready, all        bool
 }
 
 func (s *GrammarStream) SubscribeOrdered(role Role, p *GramStridePlan, limit int, dst *GramSequence) error {
@@ -61,7 +61,7 @@ func (p *ListProjection) SubscribeValueKeys(plan *GramStridePlan, limit int, dst
 
 func (s *GramSequence) begin(role Role, start int) {
 	s.selected = role
-	s.active, s.ready = role == s.role || role != 0 && role == s.secondary, false
+	s.active, s.ready = role != 0 && (s.all || role == s.role || role == s.secondary), false
 	s.keys = s.keys[:0]
 	s.status, s.window, s.start, s.n = 0, 0, start, 0
 }
@@ -136,4 +136,19 @@ func (s *GramSequence) Read(role Role, start, end int, dst []uint16) (int, Gramm
 		return 0, Overflow, true
 	}
 	return copy(dst, s.keys), 0, true
+}
+
+// SubscribeOrdered attaches an existing stride declaration to each text
+// field of a framed source before any bytes arrive. The reader retains
+// only bounded keys, never the source, and reuses the storage at Open.
+// The sink must copy the committed keys before returning from CommitField.
+func (r *FlowCursor) SubscribeOrdered(p *GramStridePlan, limit int, dst *GramSequence) error {
+	if r == nil || r.projection.plan == nil || r.Done() || r.Work().Consumed != 0 || r.projection.stats.Fields != 0 || r.projection.plan.maxFields == 1 {
+		return errGrammarLifecycle
+	}
+	if err := r.machine.stream.SubscribeOrdered(1, p, limit, dst); err != nil {
+		return err
+	}
+	dst.all = true
+	return nil
 }

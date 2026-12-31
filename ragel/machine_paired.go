@@ -883,7 +883,7 @@ func (s *GrammarStream) postForkJSONEsc(view GrammarView, row *machineRow, id ui
 // and 1:1 ASCII punctuation without bouncing back to MachineCursor.Feed.
 func (s *GrammarStream) postForkSpan(a *spanProgram, row *machineRow, id uint16, src []byte, b byte, pos int, f *flowRuntime, gap bool) (int, byte) {
 	view := s.field.Derived.View
-	if s.guard != nil || s.sequence != nil || s.emitting() || s.plan.surface == nil || s.plan.lex.combined == nil || s.plan.selection != nil || view == RawView || s.derived.stopped || s.gramDecoderActive() {
+	if s.guard != nil || s.sequence != nil || s.emitting() || s.requiresSourceEdges() || s.plan.surface == nil || s.plan.lex.combined == nil || s.plan.selection != nil || view == RawView || s.derived.stopped || s.gramDecoderActive() {
 		return 0, b
 	}
 	if s.joined && !isPostForkTrigger(view, b) {

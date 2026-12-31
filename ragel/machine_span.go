@@ -183,7 +183,7 @@ func (s *GrammarStream) runSymbols(a *spanProgram, src []byte, b byte, pos int, 
 	if decimal && (l.haveIdent || l.quote != 0 || b-'0' > 9 || number.hex || number.exp || !s.joined && s.field.Derived.View != RawView) {
 		return 0, b
 	}
-	if s.guard != nil || s.sequence != nil || s.emitting() || st.pending || st.line || st.block || st.infix || (st.utf8 != 0 && st.utf8 != 12) || l.escape || l.expr.pending || s.escape.n != 0 || s.json.remaining != 0 {
+	if s.guard != nil || s.sequence != nil || s.hasSourceLane() || s.emitting() || st.pending || st.line || st.block || st.infix || (st.utf8 != 0 && st.utf8 != 12) || l.escape || l.expr.pending || s.escape.n != 0 || s.json.remaining != 0 {
 		return 0, b
 	}
 	if !s.joined && s.field.Derived.View != RawView {
@@ -477,7 +477,7 @@ func (s *GrammarStream) runSymbols(a *spanProgram, src []byte, b byte, pos int, 
 // A dispatch lexicon with no boundary queries needs no history of the
 // identifier alphabet. The caller has already committed the field begin.
 func (s *GrammarStream) lexicalSpan(src []byte, row *machineRow, id, padID uint16, b byte, pos int, f *flowRuntime, gap bool) (int, byte) {
-	if s.guard != nil || s.sequence != nil || s.emitting() {
+	if s.guard != nil || s.sequence != nil || s.hasSourceLane() || s.emitting() {
 		return 0, b
 	}
 	var listener *flowFold
@@ -1200,7 +1200,7 @@ func (c *MachineCursor) proveWidth(e *machineEdge, row *machineRow, id uint16, s
 	if !s.joined && s.field.Derived.View != RawView && !s.derived.stopped && e.span != nil {
 		return 0, b
 	}
-	if s.sequence != nil || s.emitting() || s.joined && int(e.width) > s.plan.limits.DerivedBytes-s.stats.DerivedBytes {
+	if s.sequence != nil || s.hasSourceLane() || s.emitting() || s.joined && int(e.width) > s.plan.limits.DerivedBytes-s.stats.DerivedBytes {
 		return 0, b
 	}
 	var roll *rollupState
