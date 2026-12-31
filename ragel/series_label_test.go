@@ -68,3 +68,37 @@ func TestSeriesLabelAndTermDelivery(t *testing.T) {
 		}
 	}
 }
+
+func TestSeriesLabelDisplayBound(t *testing.T) {
+	p := CompileSeriesLabel("label:", true, true)
+	q := p.WithDisplayLimit(100)
+	var st labelState
+	var saved SeriesLabel
+	for _, c := range []struct {
+		p    *SeriesLabelPlan
+		n    int
+		show bool
+	}{
+		{q, 64, false}, {q, 65, true}, {q, 100, true}, {q, 101, false}, {q, 140, false}, {p, 65, false},
+	} {
+		st = labelState{}
+		st.open(c.p)
+		for i := 0; i < c.n; i++ {
+			st.advance(c.p, 'A')
+		}
+		st.close()
+		var want string
+		if c.show {
+			want = strings.Repeat("a", c.n)
+		}
+		if st.value.ExtendedDisplay() != want || st.value.Shown != (c.n <= 64) {
+			t.Errorf("width %d invalid committed label", c.n)
+		}
+		if c.n == 100 {
+			saved = st.value
+		}
+	}
+	if saved.ExtendedDisplay() != strings.Repeat("a", 100) {
+		t.Fatal("display was borrowed")
+	}
+}

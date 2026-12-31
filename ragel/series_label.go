@@ -11,10 +11,19 @@ import (
 type SeriesLabelPlan struct {
 	seed           uint64
 	lower, display bool
+	displayLimit   int
 }
 
 func CompileSeriesLabel(prefix string, lower, display bool) *SeriesLabelPlan {
 	return &SeriesLabelPlan{seed: spellingSeed(prefix), lower: lower, display: display}
+}
+
+// WithDisplayLimit returns a separate immutable plan. The first 64
+// bytes of display are inline. Longer displays materialize only on demand,
+// up to the declared byte limit. This does not affect the sketch.
+func (p SeriesLabelPlan) WithDisplayLimit(n int) *SeriesLabelPlan {
+	p.displayLimit = n
+	return &p
 }
 
 // SeriesLabel is detached. The sketch is a feature, not an identity
@@ -24,19 +33,46 @@ type SeriesLabel struct {
 	Display        [64]byte
 	Size           uint8
 	Present, Shown bool
+	extended       string
 }
+
+// ExtendedDisplay is nonempty only for complete out-of-line labels.
+// It owns its bytes and survives reuse of the field and input buffer.
+func (l *SeriesLabel) ExtendedDisplay() string { return l.extended }
+
 type labelState struct {
+	limit int
+	spill []byte
 	value SeriesLabel
 	buf   [utf8.UTFMax]byte
 	n     uint8
 }
 
-func (u *labelState) open(p *SeriesLabelPlan) { u.value.Hash = p.seed; u.value.Shown = p.display }
+func (u *labelState) open(p *SeriesLabelPlan) {
+	u.value.Hash = p.seed
+	u.value.Shown = p.display
+	if p.display {
+		u.limit = p.displayLimit
+	}
+}
 func (u *labelState) put(b byte) {
 	v := &u.value
 	v.Hash = spellingNext(v.Hash, b)
+	if u.spill != nil {
+		if len(u.spill) == u.limit {
+			u.spill = nil
+			return
+		}
+		u.spill = append(u.spill, b)
+		return
+	}
 	if v.Shown {
 		if int(v.Size) == len(v.Display) {
+			if u.limit > len(v.Display) {
+				u.spill = make([]byte, len(v.Display), min(2*len(v.Display), u.limit))
+				copy(u.spill, v.Display[:])
+				u.spill = append(u.spill, b)
+			}
 			v.Size = 0
 			v.Shown = false
 			v.Display = [64]byte{}
@@ -69,6 +105,15 @@ func (u *labelState) drain(eof bool) {
 		}
 		copy(u.buf[:], u.buf[width:u.n])
 		u.n -= uint8(width)
+	}
+}
+
+func (u *labelState) close() {
+	u.drain(true)
+	u.value.Present = true
+	if len(u.spill) > 0 {
+		u.value.extended = string(u.spill)
+		u.spill = nil
 	}
 }
 

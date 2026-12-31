@@ -314,8 +314,7 @@ func (s *seriesReader) finish(expected int) {
 		return
 	}
 	if s.rule.Label != nil {
-		s.label.drain(true)
-		s.label.value.Present = true
+		s.label.close()
 	}
 	if p := s.rule.Spelling; p != nil && !s.out.Key.Present {
 		s.out.Key = s.spell.finish(p)
