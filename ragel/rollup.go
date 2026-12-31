@@ -221,6 +221,7 @@ func (r *rollupState) reset(p *RollupPlan) {
 	r.compactInit = false
 	r.plan = p
 	r.out.Width = 0
+	r.out.Complete = false
 }
 
 func (r *rollupState) initCompact(p *RollupPlan) {
@@ -419,6 +420,11 @@ func endShortGram(dst *[12]int16, n int, gram uint32) {
 
 func (r *rollupState) finish() Rollup {
 	n, p := r.out.Width, r.plan
+	// A terminal column may have reduced its final split and histogram
+	// while consuming the symbols. Open accumulators never set Complete.
+	if r.out.Complete {
+		return r.out
+	}
 	if p == nil || n == 0 {
 		return Rollup{Width: n}
 	}

@@ -148,6 +148,14 @@ func (p *FlowPlan) bindSources(inputs []FlowSource, seen [flowParts]bool) error 
 				}
 			}
 		}
+		p.sources[src.Kind] = s
+	}
+	// A terminal bound by one source is shared by all ports on that part.
+	// Specialize exactly once, after every source has declared its needs.
+	for _, s := range p.sources {
+		if s == nil {
+			continue
+		}
 		specialized := *s.plan
 		specialized.edges = append([]machineEdge(nil), s.plan.edges...)
 		specialized.compileProbes(s.ports, &p.fields)
@@ -159,7 +167,6 @@ func (p *FlowPlan) bindSources(inputs []FlowSource, seen [flowParts]bool) error 
 			}
 		}
 		s.plan = &specialized
-		p.sources[src.Kind] = s
 	}
 	return nil
 }

@@ -15,6 +15,9 @@ const (
 )
 
 type edgeProbe struct {
+	value       *probeValueColumn
+	surface     *probeSurface
+	identifier  *identifierColumn
 	attr        [256]uint8
 	span        *spanProgram
 	prog        *GrammarPlan
@@ -51,6 +54,8 @@ func isFinalExitEdge(exit *machineEdge, role Role) bool {
 }
 
 func (p *MachinePlan) compileProbes(ports []FlowPort, routes *[flowParts]flowRoute) {
+	surfaces := make(map[*GrammarPlan]*probeSurface)
+	columns := make(map[*GrammarPlan]*identifierColumn)
 	visited := make([]bool, len(p.edges))
 	for i := range p.edges {
 		p.edges[i].probe = nil
@@ -105,7 +110,13 @@ func (p *MachinePlan) compileProbes(ports []FlowPort, routes *[flowParts]flowRou
 			if e.span != nil {
 				identTotals = e.span.totals
 			}
+			col, found := columns[k]
+			if !found {
+				col = compileIdentifierColumn(k)
+				columns[k] = col
+			}
 			pr := &edgeProbe{
+				identifier:  col,
 				span:        e.span,
 				prog:        k,
 				guard:       gd,
@@ -115,6 +126,12 @@ func (p *MachinePlan) compileProbes(ports []FlowPort, routes *[flowParts]flowRou
 				lookahead:   entryWindow,
 				hasRules:    len(k.rules) != 0,
 				loopID:      id,
+			}
+			if derivedView == RawView && active&(ProjectGroups|ProjectIslands) == 0 && k.terminal == nil && gd == nil && k.lex.ids != 0 && canBindProbeSurface(role, ports, routes) {
+				if surfaces[k] == nil {
+					surfaces[k] = compileProbeSurface(k)
+				}
+				pr.surface = surfaces[k]
 			}
 			for c := 0; c < 256; c++ {
 				b := byte(c)
@@ -163,6 +180,7 @@ func (p *MachinePlan) compileProbes(ports []FlowPort, routes *[flowParts]flowRou
 				}
 				pr.attr[c] = a
 			}
+			pr.bindValue(ports, role)
 			e.probe = pr
 		}
 	}
@@ -216,6 +234,10 @@ func (c *MachineCursor) tryProbeEntry(edge *machineEdge, rem []byte, first byte,
 	if a0&probeInNoFork == 0 {
 		return 0
 	}
+	if pr.surface != nil && !c.gap && c.stream.sequence == nil && !c.stream.emitting() &&
+		(c.flow == nil && c.stream.listeners == nil || c.flow != nil && c.flow.expectedWidth == 0 && (c.flow.expect != edge.take || c.flow.group.List == nil)) {
+		return c.openSurfaceEntry(edge, pr, rem[:maxScan])
+	}
 	probeCap := min(maxScan, entryWindow)
 	if int(pr.lookahead) < probeCap {
 		probeCap = int(pr.lookahead)
@@ -225,16 +247,21 @@ func (c *MachineCursor) tryProbeEntry(edge *machineEdge, rem []byte, first byte,
 	var exitAttr uint8
 	var exitByte byte
 	k := 1
-	for k < len(remSub) {
-		ch := remSub[k]
-		a := pr.attr[ch]
-		if a&probeInNoFork == 0 {
-			exitByte = ch
-			exitAttr = a
-			break
+	valueDone := pr.value != nil && pr.value.available(c, edge.take, first)
+	if valueDone {
+		k, summary, exitByte, exitAttr = pr.value.prefix(&c.flow.pair.pair, remSub)
+	} else {
+		for k < len(remSub) {
+			ch := remSub[k]
+			a := pr.attr[ch]
+			if a&probeInNoFork == 0 {
+				exitByte = ch
+				exitAttr = a
+				break
+			}
+			summary |= a
+			k++
 		}
-		summary |= a
-		k++
 	}
 	if k == probeCap && k < maxScan {
 		exitByte = rem[k]
@@ -248,7 +275,7 @@ func (c *MachineCursor) tryProbeEntry(edge *machineEdge, rem []byte, first byte,
 			summary&probeCannotOneShotMixed == 0) {
 		exitEdge := &c.plan.edges[c.plan.rows[edge.next].table[exitByte]]
 		if exitEdge.fastKind == edgeFastCommit && (exitEdge.fastRole == 0 || exitEdge.fastRole == edge.take) {
-			if n := c.tryOneShotPlainIdent(edge, exitEdge, pr, rem, maxScan, k, summary, exitByte); n > 0 {
+			if n := c.tryOneShotPlainIdent(edge, exitEdge, pr, rem, maxScan, k, summary, exitByte, valueDone); n > 0 {
 				return n
 			}
 		}
@@ -304,7 +331,7 @@ func (c *MachineCursor) tryProbeEntry(edge *machineEdge, rem []byte, first byte,
 		c.flow.open(s, edge.take, c.pos)
 		c.flow.field.id.Scope = c.nesting.scope()
 	}
-	c.consumeProbedNewField(pr, rem[:k:k], summary, knownFinal, forceWide, exitByte)
+	c.consumeProbedNewField(pr, rem[:k:k], summary, knownFinal, forceWide, valueDone)
 	c.pos += k
 	if knownFinal && (!bounded || k+1 < c.remaining) {
 		exitEdge := &c.plan.edges[c.plan.rows[c.state].table[exitByte]]
@@ -335,7 +362,7 @@ func (c *MachineCursor) tryProbeEntry(edge *machineEdge, rem []byte, first byte,
 	return k
 }
 
-func (c *MachineCursor) tryOneShotPlainIdent(edge, exitEdge *machineEdge, pr *edgeProbe, rem []byte, maxScan, k int, summary uint8, exitByte byte) int {
+func (c *MachineCursor) tryOneShotPlainIdent(edge, exitEdge *machineEdge, pr *edgeProbe, rem []byte, maxScan, k int, summary uint8, exitByte byte, valueDone bool) int {
 	s := &c.stream
 	prog := pr.prog
 	if s.emitting() || s.sequence != nil {
@@ -442,7 +469,7 @@ func (c *MachineCursor) tryOneShotPlainIdent(edge, exitEdge *machineEdge, pr *ed
 				x.grams.reset(nil)
 			}
 			if actPlan != nil {
-				x.actions.raw = append(x.actions.raw[:0], chunk...)
+				x.actions.raw = x.actions.raw[:k]
 			}
 			x.subDirty = actPlan != nil || route.effective
 		}
@@ -511,7 +538,7 @@ func (c *MachineCursor) tryOneShotPlainIdent(edge, exitEdge *machineEdge, pr *ed
 			wFast = term.word
 		}
 	}
-	trackPair := f != nil && key.program == nil && (f.group.List != nil || port.Properties != nil)
+	trackPair := !valueDone && f != nil && key.program == nil && (f.group.List != nil || port.Properties != nil)
 	var mask0, mask1 uint64
 	// Single-pass tight [0-9A-Za-z_]+ loop (zero s.raw state mutations, split wFast & fastIdent).
 	t := prog.surface
@@ -538,10 +565,33 @@ func (c *MachineCursor) tryOneShotPlainIdent(edge, exitEdge *machineEdge, pr *ed
 		roll.bindWidth(k)
 	}
 
-	if summary&probeNotFastIdent == 0 {
+	var actionBytes []byte
+	if actPlan != nil {
+		actionBytes = f.field.actions.raw
+	}
+	col := pr.identifier
+	fused := col != nil && isPlainIdent && !trackPair && wFast != nil && roll != nil && roll.frequencyOnly &&
+		term.dist == nil && (term.exact == nil || term.node == 0)
+	if fused {
+		var name *probeKey
+		if key.program != nil {
+			name = &key
+		}
+		v := col.reduce(prog, term, roll, name, chunk, actionBytes, islands)
+		mask0, mask1 = v.mask[0], v.mask[1]
+		count, distinct = v.count, v.distinct
+		words, priorMarker = v.words, v.prior
+		bd, atoms, surfFlags, win = v.bound, v.atoms, v.flags, v.window
+		for u := col.totals; u != 0; u &= u - 1 {
+			totals[bits.TrailingZeros8(u)] = uint32(k)
+		}
+	} else if summary&probeNotFastIdent == 0 {
 		prevHi := uint64(b0 >> 6)
 		var numIdent uint64
 		for i, b := range chunk {
+			if actionBytes != nil {
+				actionBytes[i] = b
+			}
 			if key.program != nil {
 				key.step(i, b)
 			} else if trackPair {
@@ -626,6 +676,9 @@ func (c *MachineCursor) tryOneShotPlainIdent(edge, exitEdge *machineEdge, pr *ed
 		atoms = 0
 		needShape := summary&probeNotAlpha != 0 && summary&probeNotDigit != 0
 		for i, b := range chunk {
+			if actionBytes != nil {
+				actionBytes[i] = b
+			}
 			if key.program != nil {
 				key.step(i, b)
 			} else if trackPair {
@@ -914,20 +967,20 @@ func (c *MachineCursor) tryOneShotPlainIdent(edge, exitEdge *machineEdge, pr *ed
 	return n
 }
 
-func (c *MachineCursor) consumeProbedNewField(pr *edgeProbe, chunk []byte, summary uint8, knownFinal, forceWide bool, exitByte byte) {
+func (c *MachineCursor) consumeProbedNewField(pr *edgeProbe, chunk []byte, summary uint8, knownFinal, forceWide, valueDone bool) {
 	k := len(chunk)
 	pos := c.pos
 	s := &c.stream
 	x := s.listeners
 	f := c.flow
 	fActive := f
-	if fActive != nil && fActive.group.List == nil && fActive.port.Properties == nil {
+	if valueDone || fActive != nil && fActive.group.List == nil && fActive.port.Properties == nil {
 		fActive = nil
 	}
 	rawActAllowed := x != nil && x.actions.plan != nil && (x.effective == nil || s.field.Derived.View == RawView || s.joined)
 	if s.emitting() || s.guard != nil || s.sequence != nil ||
 		(s.joined && k > s.plan.limits.DerivedBytes-s.stats.DerivedBytes) ||
-		(x != nil && (x.grams.plan != nil || x.stride.p != nil || (x.actions.plan != nil && x.fastActionPrefix(chunk, pos, rawActAllowed) < k))) {
+		(x != nil && (x.grams.plan != nil || x.stride.p != nil || (x.actions.plan != nil && (len(x.actions.raw) != 0 || x.fastActionPrefix(chunk, pos, rawActAllowed) < k)))) {
 		for i, b := range chunk {
 			if fActive != nil {
 				fActive.put(b, pos+i, c.gap)
@@ -982,8 +1035,8 @@ func (c *MachineCursor) consumeProbedNewField(pr *edgeProbe, chunk []byte, summa
 	}
 
 	// Path P1: Entire prefix/field is plain ASCII identifier ([A-Za-z0-9_]) or pure digits ([0-9]+).
-	if summary&probeNotPlainIdent == 0 && (b0 < '0' || b0 > '9' || summary&probeNotDigit == 0 || s.plan.expr == nil) {
-		c.consumePlainIdentPrefix(pr, chunk, pos, summary, knownFinal, exitByte, fActive, term, roll)
+	if (s.joined || s.field.Derived.View == RawView) && summary&probeNotPlainIdent == 0 && (b0 < '0' || b0 > '9' || summary&probeNotDigit == 0 || s.plan.expr == nil) {
+		c.consumePlainIdentPrefix(pr, chunk, pos, summary, knownFinal, fActive, term, roll)
 		return
 	}
 
@@ -1064,427 +1117,6 @@ func (c *MachineCursor) consumeProbedNewField(pr *edgeProbe, chunk []byte, summa
 		}
 		s.stats.RawBytes++
 		i++
-	}
-}
-
-func (c *MachineCursor) consumePlainIdentPrefix(pr *edgeProbe, chunk []byte, pos int, summary uint8, knownFinal bool, exitByte byte, fActive *flowRuntime, term *flowFold, roll *rollupState) {
-	k := len(chunk)
-	s := &c.stream
-	l := &s.raw
-	v := &s.field.Raw
-	st := &l.surfaceState
-	t := s.plan.surface
-
-	// 1. Single-pass fused loop: 128-bit ASCII mask + Surface + Rollup + Morphology + WordPlan + jointLex.
-	var mask0, mask1 uint64
-	var surfFlags uint16
-	j := s.plan.lex.combined
-	var acState uint16
-	lastOutput := -1
-	wideRoll := roll != nil && roll.histogram
-	stepRoll := roll != nil && roll.plan != nil && !roll.histogram
-	needShapeLoop := summary&probeNotAlpha != 0 && summary&probeNotDigit != 0
-	var kind byte
-	var atoms int
-	var bd uint32
-
-	var wFast *WordPlan
-	var wBase, wPrev int
-	var wTags, wHits, wInitial, wAt byte
-	if term != nil && term.word != nil && summary&probeHasWordDelim == 0 {
-		wFast = term.word
-	}
-
-	if summary&probeNotFastIdent == 0 {
-		prevHi := uint64(chunk[0] >> 6)
-		atoms = 1
-		var numIdent uint64
-		jNext := j.next
-		jAlpha := &j.alpha
-		tFlags := &t.Flags
-		if !wideRoll && !stepRoll {
-			for i, b := range chunk {
-				bit := uint64(1) << (b & 63)
-				hi := uint64(b >> 6)
-				mask0 |= bit & (hi - 1)
-				mask1 |= bit & -hi
-				surfFlags |= tFlags[b]
-				atoms += int(hi ^ prevHi)
-				numIdent |= (^prevHi) & hi
-				prevHi = hi
-				if wFast != nil {
-					fw := wFast.fast[b]
-					wTags |= fw.tags
-					h := wFast.out[wBase+int(fw.code)]
-					wHits |= h
-					if wAt < 3 {
-						wAt++
-						if wAt == 3 {
-							wInitial = h
-						}
-					}
-					wBase = wPrev + int(fw.s1)
-					wPrev = int(fw.s2)
-				}
-				q := jNext[int(acState)+int(jAlpha[b])]
-				acState = q & 32767
-				if q >= 32768 {
-					lastOutput = i
-					l.prevIdent = ^(^uint64(0) << uint(i))
-					l.right = 0
-					seen := v.Words
-					if s.field.Active&ProjectIslands != 0 {
-						seen = 0
-					}
-					direct := l.wordState.matchOutputs(&s.plan.lex, i, true, seen, j.hits[acState>>(j.shift&15)])
-					if direct != 0 {
-						v.Bytes = i + 1
-						l.accept(s, v, direct, pos+i+1)
-						if i < k-1 && v.Words&t.Interior != 0 {
-							st.priorMarker = true
-						}
-					}
-				}
-			}
-		} else {
-			for i, b := range chunk {
-				bit := uint64(1) << (b & 63)
-				hi := uint64(b >> 6)
-				mask0 |= bit & (hi - 1)
-				mask1 |= bit & -hi
-				surfFlags |= tFlags[b]
-				atoms += int(hi ^ prevHi)
-				numIdent |= (^prevHi) & hi
-				prevHi = hi
-				if wFast != nil {
-					fw := wFast.fast[b]
-					wTags |= fw.tags
-					h := wFast.out[wBase+int(fw.code)]
-					wHits |= h
-					if wAt < 3 {
-						wAt++
-						if wAt == 3 {
-							wInitial = h
-						}
-					}
-					wBase = wPrev + int(fw.s1)
-					wPrev = int(fw.s2)
-				}
-				if wideRoll {
-					roll.wide[b]++
-				} else {
-					roll.put(b)
-				}
-				q := jNext[int(acState)+int(jAlpha[b])]
-				acState = q & 32767
-				if q >= 32768 {
-					lastOutput = i
-					l.prevIdent = ^(^uint64(0) << uint(i))
-					l.right = 0
-					seen := v.Words
-					if s.field.Active&ProjectIslands != 0 {
-						seen = 0
-					}
-					direct := l.wordState.matchOutputs(&s.plan.lex, i, true, seen, j.hits[acState>>(j.shift&15)])
-					if direct != 0 {
-						v.Bytes = i + 1
-						l.accept(s, v, direct, pos+i+1)
-						if i < k-1 && v.Words&t.Interior != 0 {
-							st.priorMarker = true
-						}
-					}
-				}
-			}
-		}
-		kind = byte(1 + prevHi)
-		if atoms > 1 {
-			bd |= MorphBoundTypeChange
-		}
-		if numIdent != 0 {
-			bd |= MorphBoundNumIdent
-		}
-		v.Mask[0], v.Mask[1] = mask0, mask1
-		v.Surface.Flags |= surfFlags
-		for u := pr.identTotals; u != 0; u &= u - 1 {
-			v.Surface.Totals[bits.TrailingZeros8(u)] += uint32(k)
-		}
-		if t.Syntax && k >= 32 {
-			for blk := 31; blk < k; blk += 32 {
-				if blk >= 63 {
-					st.window.consider(blk + 1)
-				}
-				st.window.prev, st.window.cur = st.window.cur, 0
-			}
-		}
-	} else {
-		var count, distinct int
-		for i, b := range chunk {
-			bit := uint64(1) << (b & 63)
-			hi := uint64(b >> 6)
-			m0 := bit & (hi - 1)
-			m1 := bit & -hi
-			seen := (mask0&m0)|(mask1&m1) != 0
-			mask0 |= m0
-			mask1 |= m1
-			op := &s.plan.laneOps[b]
-			surfFlags |= op.surfFlags
-			if op.counted {
-				count++
-				if !seen {
-					distinct++
-				}
-			}
-			if t.Syntax {
-				st.window.cur += op.win
-				if i&31 == 31 {
-					if i >= 63 {
-						st.window.consider(i + 1)
-					}
-					st.window.prev, st.window.cur = st.window.cur, 0
-				}
-			}
-			if op.total0 >= 0 {
-				v.Surface.Totals[op.total0]++
-				if op.total1 >= 0 {
-					v.Surface.Totals[op.total1]++
-					for tm := op.totalsMore; tm != 0; tm &= tm - 1 {
-						v.Surface.Totals[bits.TrailingZeros8(tm)]++
-					}
-				}
-			}
-			if needShapeLoop {
-				step := shapeStep[kind&31][b]
-				kind = step.kind
-				bd |= step.bound
-				atoms += int(step.add)
-			}
-			if wFast != nil {
-				fw := wFast.fast[b]
-				wTags |= fw.tags
-				h := wFast.out[wBase+int(fw.code)]
-				wHits |= h
-				if wAt < 3 {
-					wAt++
-					if wAt == 3 {
-						wInitial = h
-					}
-				}
-				wBase = wPrev + int(fw.s1)
-				wPrev = int(fw.s2)
-			}
-			if wideRoll {
-				roll.wide[b]++
-			} else if stepRoll {
-				roll.put(b)
-			}
-			q := j.next[int(acState)+int(op.lexAlpha)]
-			acState = q & 32767
-			if q >= 32768 {
-				lastOutput = i
-				l.prevIdent = ^(^uint64(0) << uint(i))
-				l.right = 0
-				seenWords := v.Words
-				if s.field.Active&ProjectIslands != 0 {
-					seenWords = 0
-				}
-				direct := l.wordState.matchOutputs(&s.plan.lex, i, true, seenWords, j.hits[acState>>(j.shift&15)])
-				if direct != 0 {
-					v.Bytes = i + 1
-					l.accept(s, v, direct, pos+i+1)
-					if i < k-1 && v.Words&t.Interior != 0 {
-						st.priorMarker = true
-					}
-				}
-			}
-		}
-		v.Mask[0], v.Mask[1] = mask0, mask1
-		v.Surface.Flags |= surfFlags
-		v.Surface.Count += count
-		v.Surface.Distinct += distinct
-	}
-	if wideRoll {
-		roll.out.Width += k
-	}
-
-	// 2. Closed-form Morphology (Atoms / Boundaries / lastKind).
-	switch {
-	case summary&probeNotAlpha == 0:
-		v.Atoms = 1
-		l.lastKind = 2
-	case summary&probeNotDigit == 0:
-		v.Atoms = 1
-		l.lastKind = 1
-	default:
-		v.Atoms = atoms
-		v.Boundaries |= bd
-		l.lastKind = kind
-	}
-
-	// 3. Closed-form Islands & Expression state.
-	b0 := chunk[0]
-	if b0 < '0' || b0 > '9' {
-		if s.field.Active&(ProjectGroups|ProjectIslands) != 0 {
-			l.haveIdent = true
-			l.identStart, l.identRaw = 0, pos
-			if s.field.Active&ProjectIslands != 0 {
-				l.candidate = grammarHead{valid: true}
-				// If a whole-prefix WordBoundary already matched at index k-1 or earlier:
-				// Note: WordBoundary matches stay in l.right until a non-ident or finish() calls l.accept!
-			}
-		}
-	} else if summary&probeNotDigit == 0 {
-		if v.Expr.State != Unsubscribed {
-			if knownFinal {
-				v.Expr.Numbers = 1
-				v.Expr.MaxWidth = k
-			} else {
-				l.expr.number.start(GrammarSpan{pos, pos + k, 0, k}, b0, false)
-				for i := 1; i < k; i++ {
-					l.expr.number.append(10, int64(chunk[i]-'0'))
-				}
-			}
-		} else if s.field.Active&(ProjectGroups|ProjectIslands) != 0 {
-			l.haveIdent = true
-			l.identStart, l.identRaw = 0, pos
-			if s.field.Active&ProjectIslands != 0 {
-				l.candidate = grammarHead{valid: false}
-			}
-		}
-	} else if s.field.Active&(ProjectGroups|ProjectIslands) != 0 {
-		// s.plan.expr == nil and starts with digit
-		l.haveIdent = true
-		l.identStart, l.identRaw = 0, pos
-		if s.field.Active&ProjectIslands != 0 {
-			l.candidate = grammarHead{valid: false}
-		}
-	}
-
-	// 4. Flow / Terminal projections (Phrase, ExactWords, Distribution, Forms with selfMask O(1) pruning, WordPlan).
-	if term != nil {
-		if fp := term.phrase; fp != nil && !fp.stopped {
-			for i := 0; i < k; i++ {
-				if !fp.Put(chunk[i]) {
-					fp.stopped = true
-					break
-				}
-			}
-		}
-		if ex := term.exact; ex != nil && term.node != 0 {
-			node := term.node
-			ew := ex.width
-			for i := 0; i < k; i++ {
-				node = ex.next[int(node)*ew+int(ex.class[chunk[i]])]
-				if node == 0 {
-					break
-				}
-			}
-			term.node = node
-		}
-		if d := term.dist; d != nil {
-			for i := 0; i < k; i++ {
-				d.Put(chunk[i])
-			}
-		}
-		if fm := term.forms; fm != nil && term.state != 0 {
-			term.state = fm.advanceSpanOff(term.state, chunk, mask0, mask1)
-		}
-		if w := term.word; w != nil {
-			if wFast != nil {
-				term.run.base, term.run.prev = wBase, wPrev
-				term.run.span.Tags, term.run.span.Hits = wTags, wHits
-				term.at, term.initial = wAt, wInitial
-			} else {
-				savedForms := term.forms
-				term.forms = nil
-				for i := 0; i < k; i++ {
-					term.projectWord(chunk[i])
-				}
-				term.forms = savedForms
-			}
-		}
-	}
-
-	// 5. List / Properties listener (with linked value selfMask & limit pruning).
-	if fActive != nil {
-		if fActive.linkedTail != nil && fActive.source.plainTail && !c.gap {
-			scan := &fActive.pair.pair
-			baseAt := pos - fActive.start
-			scan.linkedValue(fActive.linkedTail, b0, baseAt)
-			if k > 1 {
-				if !scan.object && scan.literal == 0 && scan.event.ValueID == 0 {
-					scan.event.End = baseAt + k
-					scan.right = false
-					if scan.forms {
-						spec := fActive.linkedTail.fields
-						if spec.limit != 0 && k > spec.limit {
-							scan.forms = false
-							scan.event.Value = ListValue{}
-						} else {
-							tail := chunk[1:]
-							if scan.formState != 0 {
-								scan.formState = spec.forms.advanceSpanOff(scan.formState, tail, mask0, mask1)
-							}
-							if h := spec.contains; h != nil && scan.words.seen&h.last == 0 {
-								wAct, wSeen := scan.words.active, scan.words.seen
-								for _, b := range tail {
-									wAct = (wAct<<1 | h.begin) & h.byteStep[b]
-									wSeen |= wAct
-								}
-								scan.words.active, scan.words.seen = wAct, wSeen
-							}
-							if scan.marks.next < k {
-								for i := 1; i < k; i++ {
-									if i == scan.marks.next {
-										scan.marks.consume(spec.windows, chunk[i])
-										if scan.marks.next >= k {
-											break
-										}
-									}
-								}
-							}
-						}
-					}
-				} else {
-					for i := 1; i < k; i++ {
-						scan.linkedValue(fActive.linkedTail, chunk[i], baseAt+i)
-					}
-				}
-			}
-		} else if fActive.group.List != nil && fActive.linkedTail == nil && fActive.source.plainKey && !c.gap {
-			knownAssign := knownFinal && fActive.pair.grammar.members == nil && fActive.pair.grammar.fields.table[exitByte]&listAssign != 0
-			fActive.acceptPlainKeySliceAssign(chunk, pos, knownAssign)
-		} else if fActive.group.List == nil && fActive.port.Properties != nil {
-			fActive.acceptPlainPropKeySlice(chunk, pos)
-		} else {
-			for i := 0; i < k; i++ {
-				fActive.put(chunk[i], pos+i, c.gap)
-			}
-		}
-	}
-
-	// 6. Commit lane & stream counters.
-	l.ac[0] = acState
-	l.prevIdent = ^(^uint64(0) << uint(k))
-	if lastOutput != k-1 {
-		l.right, l.suffix = 0, 0
-	}
-	if k >= 2 {
-		st.previous = chunk[k-2]
-	} else {
-		st.previous = 0
-	}
-	l.last = chunk[k-1]
-	v.Bytes = k
-	v.Surface.Trimmed = k
-	if x := s.listeners; x != nil && x.actions.plan != nil {
-		x.commitFastActionSlice(chunk, pos, x.effective == nil || s.field.Derived.View == RawView || s.joined)
-	}
-	s.field.RawEnd = pos + k
-	s.stats.RawBytes += k
-	s.stats.MatcherSteps += k
-	if s.joined {
-		s.stats.JoinedBytes += k
-		s.stats.DerivedBytes += k
 	}
 }
 
