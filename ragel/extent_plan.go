@@ -23,6 +23,7 @@ type ExtentRule struct {
 // Segmented mask denotes plain framing. The first satisfied rule wins;
 // no match means identity. Semantic roles remain in the enclosing machine.
 type ExtentSpec struct {
+	Plain                            []PlainExtent
 	Segmented                        uint64
 	Rules                            []ExtentRule
 	MaxInput, MaxOutput, MaxSegments int
@@ -32,6 +33,15 @@ type ExtentPlan struct{ spec ExtentSpec }
 func CompileExtent(s ExtentSpec) (*ExtentPlan, error) {
 	if s.MaxInput <= 0 || s.MaxInput > 1<<28 || s.MaxOutput <= 0 || s.MaxOutput > 1<<28 || s.MaxSegments < 0 || s.MaxSegments > 65536 {
 		return nil, errors.New("ragel: invalid extent budget")
+	}
+	s.Plain = append([]PlainExtent(nil), s.Plain...)
+	if len(s.Plain) > 32 {
+		return nil, errors.New("ragel: too many identity selectors")
+	}
+	for _, a := range s.Plain {
+		if a.Required == 0 || len(a.Start) == 0 || len(a.Start) > 16 {
+			return nil, errors.New("ragel: invalid identity selector")
+		}
 	}
 	s.Rules = append([]ExtentRule(nil), s.Rules...)
 	for i, q := range s.Rules {
@@ -55,8 +65,9 @@ func OpenExtent() Op { return action(opOpenExtent, 0) }
 // Decoded is an explicit assertion about the supplied data. Disabling
 // content transforms does not disable transfer framing.
 type ExtentOptions struct {
-	Decoded   bool
-	MaxOutput int
+	Decoded      bool
+	RestorePlain bool
+	MaxOutput    int
 }
 
 type ExtentSpan struct{ Start, Offset, Bytes int }
@@ -65,6 +76,9 @@ type ExtentSpan struct{ Start, Offset, Bytes int }
 // fields. Start and End are physical. Segment offsets refer to the joined
 // transfer, while field offsets after a transform refer to the entity.
 type ExtentFacts struct {
+	Declared                                            ExtentCodec
+	PlainMismatch, RestoredPlain                        bool
+	TinySegments                                        int
 	Codec                                               ExtentCodec
 	Open, Closed, Segmented, MapLimited, Short, Trusted bool
 	Start, End, Input, Output, Segments                 int
