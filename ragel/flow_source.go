@@ -37,7 +37,10 @@ type FlowPort struct {
 	// ReferenceNames exposes a stable one-based identity for each exact
 	// nonempty name committed by this list, for the lifetime of the message.
 	ReferenceNames bool
-	Properties     *PropertyProgram
+	// Resolved subscribes the existing selected spelling to a locator grammar.
+	// The subscription does not introduce a new view or resolve names remotely.
+	Resolved   *ReferencePlan
+	Properties *PropertyProgram
 	// Series attaches a compiled value projection to this physical role.
 	// Its rules can depend on the preceding property identity.
 	Series *SeriesPlan
@@ -79,6 +82,7 @@ func (p *FlowPlan) bindSources(inputs []FlowSource, seen [flowParts]bool) error 
 		for _, port := range src.Bindings {
 			if port.Role == 0 || port.Part >= flowParts || !seen[port.Part] ||
 				port.ReferenceNames && (port.List == nil || port.JoinMatched) ||
+				port.Resolved != nil && (!p.fields[port.Part].effective || p.fields[port.Part].actions == nil || port.Resolved.host == nil) ||
 				port.JoinMatched && (port.List == nil || port.Series != nil || port.ScopedBy != 0) ||
 				port.List != nil && (port.Next == 0 || port.List.fields == nil || port.Properties != nil) ||
 				port.Properties != nil && (port.Next == 0 || port.Properties.plan == nil) {

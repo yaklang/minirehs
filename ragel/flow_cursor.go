@@ -13,6 +13,7 @@ type FlowCursor struct {
 const maxFlowNames = 4096
 
 type flowRuntime struct {
+	location                *resolvedReference
 	origin                  ExtentOrigin
 	typed                   seriesReader
 	layout                  *seriesLayout
@@ -196,6 +197,14 @@ func (f *flowRuntime) open(s *GrammarStream, role Role, pos int) {
 		if route.effective {
 			f.column.open(x, s.field.RawStart)
 			x.effective = &f.column
+			if p := f.port.Resolved; p != nil {
+				if f.location == nil {
+					f.location = new(resolvedReference)
+				}
+				*f.location = resolvedReference{reader: p.Start()}
+				f.location.reader.endpoint = &f.location.address
+				f.column.locator = f.location
+			}
 			if (route.retainSource || route.original || route.syntax != nil) && s.field.Derived.View != RawView {
 				f.column.source.arm(x, route)
 			}
@@ -671,6 +680,14 @@ func (f *flowRuntime) commit(link bool, b byte, pos int, gap bool) GrammarStatus
 	}
 	if x.effective != nil {
 		x.effective.selectSource(&f.stats)
+		if q := x.effective.locator; q != nil {
+			q.finish(x)
+			f.stats.ResolvedFields++
+			f.stats.ResolvedBytes += q.width
+			if !q.ready {
+				f.stats.ResolvedWithheld++
+			}
+		}
 		if failure := x.actionSource().Transform; failure != 0 {
 			x.actions.status |= failure
 			x.grams.indexStatus |= failure

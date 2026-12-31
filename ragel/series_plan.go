@@ -299,7 +299,7 @@ func (s *seriesReader) finish(expected int) {
 
 func (f *flowRuntime) seriesBound(r Role, active bool) bool {
 	if active && f.port.Role == r {
-		return f.field.series != nil
+		return f.field.series != nil || f.port.Resolved != nil
 	}
-	return int(r) < len(f.source.ports) && f.source.ports[r].Series != nil
+	return int(r) < len(f.source.ports) && (f.source.ports[r].Series != nil || f.source.ports[r].Resolved != nil)
 }

@@ -11,6 +11,7 @@ type actionOrigin struct{ index, start, end int }
 // boundaries. Only compiled routes with an action subscriber bind it.
 // The lexer never borrows a listener for standalone syntax or strings.
 type effectiveColumn struct {
+	locator      *resolvedReference
 	owner        *flowField
 	source       sourceCandidate
 	mapping      []actionOrigin
@@ -20,6 +21,7 @@ type effectiveColumn struct {
 func (c *effectiveColumn) open(f *flowField, start int) {
 	c.owner = f
 	c.source.reset()
+	c.locator = nil
 	c.mapping = c.mapping[:0]
 	c.nextPhysical = start
 }
@@ -56,6 +58,10 @@ func (c *effectiveColumn) submit(b byte, start, end int) {
 		c.mapping = append(c.mapping, actionOrigin{f.actionSource().Bytes, start, end})
 	}
 	c.nextPhysical = end
+	if t := c.locator; t != nil {
+		t.reader.advance(b)
+		t.width++
+	}
 	f.putActionByte(b)
 	if g := &f.grams; g.plan != nil {
 		g.push(b)
