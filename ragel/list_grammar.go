@@ -545,7 +545,7 @@ func (s *listScan) equal(g *ListProgram, at int, raw []byte, names *ListNames, s
 				e.DuplicateUnknown = true
 			} else {
 				v := store.space[store.used : store.used+n]
-				e.Duplicate, e.DuplicateUnknown = store.names.observe(v, s.hash)
+				e.Duplicate, e.DuplicateUnknown, s.slot = store.names.insert(v, s.hash)
 				if !e.Duplicate && !e.DuplicateUnknown {
 					store.used += n
 				}

@@ -34,7 +34,10 @@ type FlowPort struct {
 	// the linked value when the key dictionary selects a whole member.
 	// The production retains its key plan, identity and source start.
 	JoinMatched bool
-	Properties  *PropertyProgram
+	// ReferenceNames exposes a stable one-based identity for each exact
+	// nonempty name committed by this list, for the lifetime of the message.
+	ReferenceNames bool
+	Properties     *PropertyProgram
 	// Series attaches a compiled value projection to this physical role.
 	// Its rules can depend on the preceding property identity.
 	Series *SeriesPlan
@@ -75,6 +78,7 @@ func (p *FlowPlan) bindSources(inputs []FlowSource, seen [flowParts]bool) error 
 		lists := 0
 		for _, port := range src.Bindings {
 			if port.Role == 0 || port.Part >= flowParts || !seen[port.Part] ||
+				port.ReferenceNames && (port.List == nil || port.JoinMatched) ||
 				port.JoinMatched && (port.List == nil || port.Series != nil || port.ScopedBy != 0) ||
 				port.List != nil && (port.Next == 0 || port.List.fields == nil || port.Properties != nil) ||
 				port.Properties != nil && (port.Next == 0 || port.Properties.plan == nil) {

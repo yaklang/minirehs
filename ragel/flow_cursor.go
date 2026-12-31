@@ -277,6 +277,7 @@ func (f *flowRuntime) accept(b byte, pos int) {
 		e := &r.pair.event
 		if e.DuplicateUnknown && f.candidates != 0 {
 			e.Duplicate, e.DuplicateUnknown = true, false
+			r.pair.slot = uint8(bits.TrailingZeros64(f.candidates))
 		}
 		if !e.DuplicateUnknown {
 			f.maxName = max(f.maxName, i)
@@ -406,7 +407,7 @@ func (f *flowRuntime) finishProbeKey(z *probeKey) {
 	nameMatch := z.actions&listHeadContains != 0 || last.exact
 	badName := z.actions&listHeadInvalid != 0
 	f.high = max(f.high, f.names.used+k)
-	dup, dupUnk := f.names.names.observe(z.store, z.hash)
+	dup, dupUnk, slot := f.names.names.insert(z.store, z.hash)
 	if !dup && !dupUnk {
 		f.names.used += k
 	}
@@ -415,7 +416,7 @@ func (f *flowRuntime) finishProbeKey(z *probeKey) {
 	}
 	f.candidates = 0
 	s := &r.pair
-	s.ledger, s.slot, s.mismatch, s.literal = nil, 0, false, 0
+	s.ledger, s.slot, s.mismatch, s.literal = nil, slot, false, 0
 	initForm := uint16(1)
 	if g.fields.forms != nil {
 		initForm = g.fields.forms.initOff()
@@ -728,6 +729,9 @@ func (f *flowRuntime) endItem(pos int) {
 		e.Equal += f.start
 	}
 	f.field.item = e
+	if f.group.ReferenceNames && !e.DuplicateUnknown && e.Equal > e.Start {
+		f.field.id.ListKey = r.pair.slot + 1
+	}
 	f.field.formKey, f.field.formSelected = r.MemberForms()
 	if !f.field.id.Joined && r.grammar.values != nil && e.Equal > e.Start {
 		f.field.raw.committed, f.field.raw.hasCommitted = e.ValueID, true
