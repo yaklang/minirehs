@@ -4,6 +4,7 @@ package ragel
 // directory element can be committed one symbol after its last delimiter.
 // Offsets count the path component, not the scheme or authority.
 type seriesLayout struct {
+	pieces     *pathColumnsRuntime
 	path       PathReader
 	reference  ReferenceReader
 	parts      []PathSegment
@@ -18,6 +19,7 @@ const maxSeriesRendered = 65536
 
 func (s *seriesLayout) reset(p *seriesRule) {
 	s.prev, s.last, s.offset, s.limited = 0, 0, -1, false
+	s.pieces = nil
 	s.parts = s.parts[:0]
 	s.folded = s.folded[:0]
 	if p.Locator != nil {
@@ -38,8 +40,12 @@ func (s *seriesLayout) component(b byte, at int) {
 		s.offset = at
 	}
 	var part PathSegment
-	if s.path.put(b, &part) {
+	ready := s.path.put(b, &part)
+	if ready {
 		s.retain(part)
+	}
+	if a := s.pieces; a != nil {
+		a.step(&s.path, b, at, part, ready)
 	}
 	if len(s.folded) == maxSeriesRendered {
 		s.limited = true
@@ -56,6 +62,9 @@ func (s *seriesLayout) finish() bool {
 		s.limited = true
 	} else if ok {
 		s.retain(tail)
+		if a := s.pieces; a != nil {
+			a.close(tail)
+		}
 	}
 	return !s.limited
 }

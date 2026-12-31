@@ -19,6 +19,9 @@ type FlowSource struct {
 // and assignment as the framer, without looking for another delimiter.
 // Properties selects an exact value dictionary from a committed key.
 type FlowPort struct {
+	// Segments selects a separate grammar scope for path elements. The
+	// compiler binds its text role from an existing non-recursive route.
+	Segments *PathColumns
 	// Inherit assigns a child the most recently committed property identity
 	// of this source role. It never changes the physical field identity.
 	// ScopedBy links a field to the latest key in the enclosing scope.
@@ -47,14 +50,15 @@ type FlowPort struct {
 }
 
 type flowSource struct {
-	extent     *ExtentPlan
-	envelope   EnvelopeBinding
-	plainTail  bool
-	plainKey   bool
-	linkedTail *ListProgram
-	plan       *MachinePlan
-	ports      []FlowPort
-	maxNames   int
+	hasSegments bool
+	extent      *ExtentPlan
+	envelope    EnvelopeBinding
+	plainTail   bool
+	plainKey    bool
+	linkedTail  *ListProgram
+	plan        *MachinePlan
+	ports       []FlowPort
+	maxNames    int
 }
 
 // A role without a binding would silently discard facts. Reject the
@@ -87,6 +91,27 @@ func (p *FlowPlan) bindSources(inputs []FlowSource, seen [flowParts]bool) error 
 				port.List != nil && (port.Next == 0 || port.List.fields == nil || port.Properties != nil) ||
 				port.Properties != nil && (port.Next == 0 || port.Properties.plan == nil) {
 				return errors.New("ragel: invalid flow port")
+			}
+			if d := port.Segments; d != nil {
+				if d.Grammar == nil || d.Role == 0 || d.Part >= flowParts || !seen[d.Part] || d.Part == port.Part || port.Series == nil || d.Join && (d.Tail == 0 || d.Tail > 64) {
+					return errors.New("ragel: invalid path subscriber")
+				}
+				sub := &p.fields[d.Part]
+				if sub.effective || sub.stride != nil {
+					return errors.New("ragel: component needs a physical route of unknown length")
+				}
+				enabled := false
+				for _, rule := range port.Series.rules {
+					if rule.Path != nil {
+						enabled = true
+					}
+				}
+				if !enabled {
+					return errors.New("ragel: missing path production")
+				}
+				spec := *d
+				port.Segments = &spec
+				s.hasSegments = true
 			}
 			if port.List != nil {
 				g := port.List

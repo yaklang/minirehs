@@ -13,6 +13,7 @@ type FlowCursor struct {
 const maxFlowNames = 4096
 
 type flowRuntime struct {
+	pieces                  *pathColumnsRuntime
 	location                *resolvedReference
 	origin                  ExtentOrigin
 	typed                   seriesReader
@@ -136,6 +137,12 @@ func (r *FlowCursor) Feed(src []byte, final bool) (int, error) {
 }
 
 func (f *flowRuntime) release() {
+	if a := f.pieces; a != nil {
+		a.release()
+	}
+	if f.layout != nil {
+		f.layout.pieces = nil
+	}
 	f.field.series = nil
 	f.typed = seriesReader{}
 	f.column.source.reset()
@@ -189,6 +196,10 @@ func (f *flowRuntime) open(s *GrammarStream, role Role, pos int) {
 				f.layout = new(seriesLayout)
 			}
 			f.layout.reset(p)
+			if f.port.Segments != nil && p.Path != nil && f.pieces != nil && f.pieces.sink != nil {
+				f.pieces.open(f, s, id)
+				f.layout.pieces = f.pieces
+			}
 			f.typed.layout = f.layout
 		}
 		x.series = &f.typed

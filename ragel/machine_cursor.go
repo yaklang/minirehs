@@ -643,12 +643,15 @@ func (c *MachineCursor) take(role Role, b byte) {
 
 func (c *MachineCursor) emit(role Role) { c.commit(role, false, 0) }
 func (c *MachineCursor) commit(role Role, link bool, b byte) {
+	c.commitAt(role, link, b, c.pos)
+}
+func (c *MachineCursor) commitAt(role Role, link bool, b byte, at int) {
 	s := &c.stream
 	if !s.active {
 		if role == 0 {
 			return
 		}
-		c.begin(role)
+		c.beginAt(role, at)
 	} else if role != 0 && role != s.field.Role {
 		c.status |= Invalid | Recovered
 	}
@@ -656,9 +659,9 @@ func (c *MachineCursor) commit(role Role, link bool, b byte) {
 	// to the list once. A selected key keeps its live stream and consumes
 	// the separator as data as well. No key bytes are replayed.
 	if flow := c.flow; link && flow != nil && flow.port.JoinMatched && !c.gap {
-		flow.accept(b, c.pos)
+		flow.accept(b, at)
 		e := &flow.pair.pair.event
-		if e.NameMatch && e.Equal > e.Start && e.Equal == c.pos-flow.start {
+		if e.NameMatch && e.Equal > e.Start && e.Equal == at-flow.start {
 			flow.field.id.Joined = true
 			s.field.Role = flow.port.Next
 			if c.padding.n != 0 {
@@ -687,7 +690,7 @@ func (c *MachineCursor) commit(role Role, link bool, b byte) {
 		if c.flow.port.ScopedBy != 0 {
 			c.bindScopeKey(c.flow, c.gap)
 		}
-		c.status |= c.flow.commit(link, b, c.pos, c.gap)
+		c.status |= c.flow.commit(link, b, at, c.gap)
 	}
 	if s.stats.Fields > c.plan.limit {
 		c.status |= Overflow
@@ -731,7 +734,13 @@ func (c *MachineCursor) run(ops []instruction, b byte) {
 		case opDelimited:
 			c.delimited(Role(o.arg), b)
 		case opWithhold:
-			c.withhold(b)
+			c.withhold(b, false)
+		case opDelay:
+			c.withhold(b, true)
+		case opResume:
+			c.resolveTail(Role(o.arg), 0, 0)
+		case opSeparate:
+			c.resolveTail(Role(o.arg), Role(o.arg>>16), int(o.arg>>32))
 		case opPublish:
 			c.publishPrefix(Role(o.arg))
 		case opDropHeld:

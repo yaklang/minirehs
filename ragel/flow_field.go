@@ -1,6 +1,7 @@
 package ragel
 
 type flowField struct {
+	piece     *PathSegment
 	series    *seriesReader
 	valueTags uint16
 	syntax    *SyntaxOptions
