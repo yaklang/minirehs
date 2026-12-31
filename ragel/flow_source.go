@@ -6,6 +6,7 @@ import "errors"
 // compiled framer to consumers. Only the framer ever advances the cursor.
 type FlowKind uint8
 type FlowSource struct {
+	Envelope     EnvelopeBinding
 	Kind         FlowKind
 	Plan         *MachinePlan
 	Bindings     []FlowPort
@@ -35,6 +36,7 @@ type FlowPort struct {
 }
 
 type flowSource struct {
+	envelope   EnvelopeBinding
 	plainTail  bool
 	plainKey   bool
 	linkedTail *ListProgram
@@ -47,7 +49,7 @@ type flowSource struct {
 // complete machine at compile time, including its recovery transitions.
 func (p *FlowPlan) bindSources(inputs []FlowSource, seen [flowParts]bool) error {
 	for _, src := range inputs {
-		if src.Plan == nil || src.Plan.start == 0 || src.MaxNameBytes < 0 || src.MaxNameBytes > maxFlowNames {
+		if src.Plan == nil || src.Plan.start == 0 || !src.Envelope.valid(src.Plan) || src.MaxNameBytes < 0 || src.MaxNameBytes > maxFlowNames {
 			return errors.New("ragel: invalid projection source")
 		}
 		for len(p.sources) <= int(src.Kind) {
@@ -60,7 +62,7 @@ func (p *FlowPlan) bindSources(inputs []FlowSource, seen [flowParts]bool) error 
 		if err != nil {
 			return err
 		}
-		s := &flowSource{plan: plan, maxNames: src.MaxNameBytes}
+		s := &flowSource{plan: plan, envelope: src.Envelope, maxNames: src.MaxNameBytes}
 		if s.maxNames == 0 {
 			s.maxNames = maxFlowNames
 		}

@@ -52,6 +52,7 @@ const (
 	opForget
 	opJump
 	opReport
+	opReportField
 	opDigit
 	opBound
 	opSegment
@@ -96,12 +97,17 @@ func Link(role Role) Op { return action(opLink, uint64(role)) }
 
 // Probe classifies the current prefix as if it ended at this boundary.
 // It neither commits the field nor resets the live matcher.
-func Probe() Op                      { return action(opProbe, 0) }
-func Flush() Op                      { return action(opFlush, 0) }
-func Mark(bits uint64) Op            { return action(opMark, bits) }
-func Forget(bits uint64) Op          { return action(opForget, bits) }
-func Report(status GrammarStatus) Op { return action(opReport, uint64(status)) }
-func Jump(to string) Op              { o := action(opJump, 0); o.to = to; return o }
+func Probe() Op             { return action(opProbe, 0) }
+func Flush() Op             { return action(opFlush, 0) }
+func Mark(bits uint64) Op   { return action(opMark, bits) }
+func Forget(bits uint64) Op { return action(opForget, bits) }
+
+// ReportField attributes a framing error to the currently open column
+// and the message. It does not invalidate bytes already accepted by the
+// lexical or action readers. Emit must follow to close the column.
+func ReportField(status GrammarStatus) Op { return action(opReportField, uint64(status)) }
+func Report(status GrammarStatus) Op      { return action(opReport, uint64(status)) }
+func Jump(to string) Op                   { o := action(opJump, 0); o.to = to; return o }
 
 // Enter saves the continuation for one nested production. The edge
 // selects its first state. Exhaustion goes forward to the declared state.
@@ -422,11 +428,11 @@ func compileEdge(e Edge, ids map[string]uint16, from string) (machineEdge, error
 					return t, fmt.Errorf("unknown target %q", op.zero)
 				}
 			}
-		case opEnvelope, opRecover, opSaveToken, opSealToken, opProbe, opReport, opBound, opFlush, opMark, opForget, opStop:
+		case opEnvelope, opRecover, opSaveToken, opSealToken, opProbe, opReport, opReportField, opBound, opFlush, opMark, opForget, opStop:
 		default:
 			return t, fmt.Errorf("unknown operation")
 		}
-		if e.kind == '$' && o.kind != opRecover && o.kind != opEmit && o.kind != opFlush && o.kind != opReport && o.kind != opMark && o.kind != opForget {
+		if e.kind == '$' && o.kind != opRecover && o.kind != opEmit && o.kind != opFlush && o.kind != opReport && o.kind != opReportField && o.kind != opMark && o.kind != opForget {
 			return t, fmt.Errorf("terminal action cannot consume or transition")
 		}
 		if len(e.ops) == 1 && o.kind == opTake && o.require == 0 && o.exclude == 0 && o.class == 0 {

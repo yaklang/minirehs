@@ -52,6 +52,7 @@ func (r *FlowCursor) Reset(p *FlowPlan, kind FlowKind, base int, sink FlowSink) 
 	if err := r.machine.Reset(source.plan, base, nil); err != nil {
 		return err
 	}
+	r.machine.envelope.binding = source.envelope
 	r.awaitingFinal = false
 	f := &r.projection
 	f.release()

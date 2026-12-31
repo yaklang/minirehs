@@ -697,6 +697,11 @@ func (c *MachineCursor) run(ops []instruction, b byte) {
 			c.flags &^= o.arg
 		case opJump:
 			c.state = o.to
+		case opReportField:
+			if c.flow != nil && c.stream.active {
+				c.flow.field.id.Boundary |= GrammarStatus(o.arg)
+			}
+			c.status |= GrammarStatus(o.arg)
 		case opReport:
 			c.status |= GrammarStatus(o.arg)
 		case opDigit:

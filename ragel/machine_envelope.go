@@ -20,9 +20,11 @@ func BeginEnvelope() Op { return action(opEnvelope, 0) }
 func RecoverScope() Op { return action(opRecover, 0) }
 
 type envelopeCursor struct {
-	sink func(MachineField)
-	fold rollupState
-	view ViewFacts
+	binding EnvelopeBinding
+	column  *aggregateLane
+	sink    func(MachineField)
+	fold    rollupState
+	view    ViewFacts
 	surfaceCursor
 	forms                  *ASCIIClassifier
 	surfacePlan            *surfaceTable
@@ -33,15 +35,27 @@ type envelopeCursor struct {
 
 func (e *envelopeCursor) reset() {
 	e.sink = nil
+	e.binding = EnvelopeBinding{}
 	e.open = false
 	e.commits, e.n = 0, 0
 }
 
 func (e *envelopeCursor) begin(pos int, p *EnvelopeSpec) {
-	if e.sink == nil || e.open || e.commits != 0 {
+	if e.sink == nil && e.binding.Actions == nil || e.open || e.commits != 0 {
 		return
 	}
 	e.start, e.end = pos, pos
+	e.open = true
+	e.n = 0
+	if e.binding.Actions != nil {
+		if e.column == nil {
+			e.column = new(aggregateLane)
+		}
+		e.column.begin(e.binding)
+	}
+	if e.sink == nil {
+		return
+	}
 	e.view = ViewFacts{}
 	e.surfacePlan, e.forms = nil, nil
 	if cfg := p.Statistics; cfg != nil {
@@ -50,11 +64,17 @@ func (e *envelopeCursor) begin(pos int, p *EnvelopeSpec) {
 		e.state = 1
 	}
 	e.fold.reset(p.Rollup)
-	e.open = true
 }
 
 func (e *envelopeCursor) put(b byte, pos int) {
 	e.end = pos + 1
+	if e.binding.Actions != nil {
+		e.column.put(e.binding, b, e.n)
+	}
+	e.n++
+	if e.sink == nil {
+		return
+	}
 	e.fold.put(b)
 	if e.surfacePlan != nil {
 		e.surfaceState.seen = e.view.containsByte(b)
@@ -66,7 +86,6 @@ func (e *envelopeCursor) put(b byte, pos int) {
 	}
 	e.view.Mask[b>>6] |= uint64(1) << (b & 63)
 	e.view.Bytes++
-	e.n++
 }
 
 func (e *envelopeCursor) finish(role Role, st GrammarStatus) {
@@ -75,6 +94,12 @@ func (e *envelopeCursor) finish(role Role, st GrammarStatus) {
 	}
 	e.open = false
 	e.commits++
+	if e.binding.Actions != nil {
+		e.column.finish(e.binding, e.n, st)
+	}
+	if e.sink == nil {
+		return
+	}
 	f := MachineField{Discontinuous: e.n != e.end-e.start, Ordinal: e.commits - 1}
 	f.Status = st
 	f.Role, f.RawStart, f.RawEnd = role, e.start, e.end
