@@ -31,7 +31,7 @@ func (c *sourceCandidate) arm(f *flowField, r *flowRoute) {
 	c.next = f.stream.field.RawStart
 	c.delivered = 0
 	// Live action machines cannot be cloned. They subscribe from byte zero.
-	if f.selActive || !f.actions.deferred || !f.stream.joined || f.stream.field.Derived.View == JSONView {
+	if f.selActive || !f.actions.deferred || !f.stream.joined {
 		c.start(f)
 	}
 }
@@ -76,7 +76,8 @@ func (s *GrammarStream) hasSourceLane() bool {
 func (c *sourceCandidate) accept(f *flowField, b byte, pos int) {
 	src := &f.stream.field
 	if !c.active {
-		split := b == '%' || b == '+' && src.Derived.View == FormView
+		v := src.Derived.View
+		split := b == '%' && v != JSONView || b == '+' && v == FormView || v == JSONView && (b == '\\' || b == '"' || b < 32 || b >= 128)
 		// The selector owns mutable pending reductions. Separate the subscribers
 		// before activation, even when a trigger is late in the message.
 		if p := f.actions.plan.selection; p != nil {
@@ -110,7 +111,15 @@ func (c *effectiveColumn) selectSource(stats *FlowStats) {
 	stats.RecoveryForks++
 	stats.RecoverySymbols += a.delivered
 	const hard = Overflow | Truncated | Partial | Pending
-	if !a.route.retainSource || src.Derived.Transform&(Invalid|Recovered) != (Invalid|Recovered) || src.Derived.Transform&hard != 0 || src.Raw.Status != 0 || src.Status&hard != 0 || f.actions.status&hard != 0 {
+	if !a.route.retainSource || src.Derived.Transform&(Invalid|Recovered) != (Invalid|Recovered) || src.Derived.Transform&hard != 0 || src.Status&hard != 0 || f.actions.status&hard != 0 {
+		return
+	}
+	// Recovery of a local group is not a hole in the raw spelling.
+	// Retain its status on Raw. The independent action column must have
+	// consumed the complete source and must itself be valid.
+	if src.Raw.Status != 0 && (src.Raw.Status != Invalid|Recovered ||
+		f.id.Discontinuous || src.Raw.Bytes != src.RawEnd-src.RawStart ||
+		a.next != src.RawEnd || len(a.edges) != 0 || u.actions.status != 0) {
 		return
 	}
 	f.actions, u.actions = u.actions, f.actions

@@ -196,7 +196,7 @@ func (f *flowRuntime) open(s *GrammarStream, role Role, pos int) {
 		if route.effective {
 			f.column.open(x, s.field.RawStart)
 			x.effective = &f.column
-			if route.retainSource && (s.field.Derived.View == PercentView || s.field.Derived.View == FormView) || (route.original || route.syntax != nil) && s.field.Derived.View != RawView {
+			if (route.retainSource || route.original || route.syntax != nil) && s.field.Derived.View != RawView {
 				f.column.source.arm(x, route)
 			}
 		}
