@@ -22,17 +22,20 @@ type FlowPort struct {
 	// Segments selects a separate grammar scope for path elements. The
 	// compiler binds its text role from an existing non-recursive route.
 	Segments *PathColumns
-	// Inherit assigns a child the most recently committed property identity
-	// of this source role. It never changes the physical field identity.
+	// KeyAlias allows an alternate spelling to define the same key role only
+	// when both productions map to the same field part.
+	KeyAlias bool
 	// ScopedBy links a field to the latest key in the enclosing scope.
 	// A key names its own role. Children inherit that binding and can
 	// shadow it locally. Leaving a scope restores the enclosing identity.
 	ScopedBy Role
-	Inherit  Role
-	Role     Role
-	Part     FlowPart
-	Next     Role
-	List     *ListProgram
+	// Inherit assigns a child the most recently committed property identity
+	// of this source role. It never changes the physical field identity.
+	Inherit Role
+	Role    Role
+	Part    FlowPart
+	Next    Role
+	List    *ListProgram
 	// JoinMatched retains the key production across its delimiter and
 	// the linked value when the key dictionary selects a whole member.
 	// The production retains its key plan, identity and source start.
@@ -179,6 +182,9 @@ func (p *FlowPlan) bindSources(inputs []FlowSource, seen [flowParts]bool) error 
 		for _, port := range src.Bindings {
 			if key := port.ScopedBy; key != 0 && (!valid(key) || s.ports[key].ScopedBy != key || port.Next != 0 || port.Inherit != 0) {
 				return errors.New("ragel: invalid scope key reference")
+			}
+			if port.KeyAlias && (port.ScopedBy == 0 || port.Role == port.ScopedBy || s.ports[port.ScopedBy].Part != port.Part) {
+				return errors.New("ragel: invalid alternate scope key")
 			}
 			if port.Inherit != 0 && (!valid(port.Inherit) || s.ports[port.Inherit].Properties == nil || port.Inherit == port.Role) {
 				return errors.New("ragel: invalid property reference")

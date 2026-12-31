@@ -93,5 +93,6 @@ func (c *MachineCursor) finishChild(short bool) {
 	}
 	c.pos = pos
 	c.nesting.depth = d.floor
+	c.nesting.skipped = 0
 	d.inner, d.local, d.floor = 0, false, 0
 }

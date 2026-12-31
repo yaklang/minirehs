@@ -16,8 +16,13 @@ type MachineSpec struct {
 	Schema    Schema
 	Programs  []FieldProgram
 	MaxFields int
-	// MaxDepth bounds nested continuations (default 32, maximum 64).
+	// MaxDepth bounds inline nested continuations (default 32, maximum 64).
 	MaxDepth int
+	// SpillDepth explicitly reserves up to 64 more continuations after
+	// all 64 inline entries. Only deeply nested inputs allocate the slab.
+	SpillDepth int
+	// OptionMask limits the cursor flags a caller can supply before the first byte.
+	OptionMask uint64
 	// OnShort applies when EOF interrupts a counted run or a state
 	// without a terminal edge. Retain the observed prefix as incomplete.
 	OnShort GrammarStatus
@@ -73,6 +78,7 @@ const (
 	opSeparate
 	opLinkHeld
 	opEndHeld
+	opCountEvent
 )
 
 // Op is a closed action. Conditions inspect registers or the last emitted
@@ -123,6 +129,18 @@ func Jump(to string) Op                   { o := action(opJump, 0); o.to = to; r
 func Enter(tag uint8, after, exhausted string) Op {
 	o := action(opEnter, uint64(tag))
 	o.to, o.zero = after, exhausted
+	return o
+}
+
+// EnterCounting retains just one return point at exhaustion. The
+// overflow state must count structural EnterCounting and Leave edges
+// and separate quoted material. No field in that state owns the last
+// retained parent key. Overflow remains visible after local recovery.
+func EnterCounting(tag uint8, after, exhausted string) Op {
+	o := Enter(tag, after, exhausted)
+	if tag != 0 {
+		o.arg |= 1 << 8
+	}
 	return o
 }
 
@@ -248,6 +266,7 @@ type machineRow struct {
 
 // MachinePlan contains no input, user callbacks or mutable cursor state.
 type MachinePlan struct {
+	options  uint64
 	envelope EnvelopeSpec
 	isolated []bool
 	delim    *compiledDelimiter
@@ -273,7 +292,7 @@ func MustCompileMachine(spec MachineSpec) *MachinePlan {
 // CompileMachine resolves all targets and expands disjoint byte classes.
 // One table lookup selects the transition. Take-only loops have no op list.
 func CompileMachine(spec MachineSpec) (*MachinePlan, error) {
-	if len(spec.States) == 0 || len(spec.States) > 65535 || spec.MaxFields < 0 || spec.MaxDepth < 0 || spec.MaxDepth > 64 {
+	if len(spec.States) == 0 || len(spec.States) > 65535 || spec.MaxFields < 0 || spec.MaxDepth < 0 || spec.MaxDepth > inlineScopes || spec.SpillDepth < 0 || spec.SpillDepth > inlineScopes || spec.SpillDepth > 0 && spec.MaxDepth != inlineScopes {
 		return nil, fmt.Errorf("ragel: invalid machine size or budget")
 	}
 	keys := make([]string, 0, len(spec.States))
@@ -299,7 +318,8 @@ func CompileMachine(spec MachineSpec) (*MachinePlan, error) {
 	// child text dictionaries. The parent owns this freshly compiled plan.
 	fields.framing = true
 	p := &MachinePlan{short: spec.OnShort, rows: make([]machineRow, len(keys)+1), edges: []machineEdge{{}}, start: ids[spec.Start], fields: fields, limit: spec.MaxFields}
-	p.depth = uint8(spec.MaxDepth)
+	p.options = spec.OptionMask
+	p.depth = uint8(spec.MaxDepth + spec.SpillDepth)
 	if p.depth == 0 {
 		p.depth = 32
 	}
@@ -436,6 +456,10 @@ func compileEdge(e Edge, ids map[string]uint16, from string) (machineEdge, error
 				}
 				took = true
 			}
+		case opCountEvent:
+			if o.arg >= eventSlots {
+				return t, fmt.Errorf("event slot outside fixed range")
+			}
 		case opDigit:
 			if o.arg < 2 || o.arg > 16 {
 				return t, fmt.Errorf("digit base outside 2..16")
@@ -458,7 +482,7 @@ func compileEdge(e Edge, ids map[string]uint16, from string) (machineEdge, error
 		default:
 			return t, fmt.Errorf("unknown operation")
 		}
-		if e.kind == '$' && o.kind != opEndHeld && o.kind != opResume && o.kind != opSeparate && o.kind != opPublish && o.kind != opDropHeld && o.kind != opRecover && o.kind != opEmit && o.kind != opFlush && o.kind != opReport && o.kind != opReportField && o.kind != opMark && o.kind != opForget {
+		if e.kind == '$' && o.kind != opCountEvent && o.kind != opEndHeld && o.kind != opResume && o.kind != opSeparate && o.kind != opPublish && o.kind != opDropHeld && o.kind != opRecover && o.kind != opEmit && o.kind != opFlush && o.kind != opReport && o.kind != opReportField && o.kind != opMark && o.kind != opForget {
 			return t, fmt.Errorf("terminal action cannot consume or transition")
 		}
 		if len(e.ops) == 1 && o.kind == opTake && o.require == 0 && o.exclude == 0 && o.class == 0 {

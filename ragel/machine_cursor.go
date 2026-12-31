@@ -19,6 +19,7 @@ type MachineStats struct {
 // after Feed returns. A consumer may keep fields but cannot restart this
 // cursor from inside the notification.
 type MachineCursor struct {
+	progress                                           MachineProgress
 	held                                               provisionalPrefix
 	extent                                             extentCursor
 	envelope                                           envelopeCursor
@@ -48,6 +49,8 @@ func (c *MachineCursor) Reset(p *MachinePlan, base int, sink func(MachineField))
 	c.plan, c.sink, c.state = p, sink, p.start
 	c.after, c.resume = 0, 0
 	c.nesting.depth, c.nesting.serial = 0, 0
+	c.nesting.skipped, c.nesting.restore = 0, 0
+	c.progress = MachineProgress{}
 	c.delim.reset()
 	c.envelope.reset()
 	c.extent.reset()
@@ -711,6 +714,13 @@ func (c *MachineCursor) run(ops []instruction, b byte) {
 			continue
 		}
 		switch o.kind {
+		case opCountEvent:
+			n := &c.progress.events[o.arg]
+			if *n < int(^uint(0)>>1) {
+				*n++
+			} else {
+				c.status |= Overflow
+			}
 		case opOpenExtent:
 			c.extent.begin(c.pos+1, c.flags)
 		case opEnvelope:
@@ -723,6 +733,7 @@ func (c *MachineCursor) run(ops []instruction, b byte) {
 				c.emit(0)
 			}
 			c.nesting.depth = 0
+			c.nesting.skipped = 0
 			if c.delim.local {
 				c.nesting.depth = c.delim.floor
 			}
