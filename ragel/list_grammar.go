@@ -319,7 +319,7 @@ func (r *ListReader) resetFlowPair(g *ListProgram, names *ListNameStore, separat
 	if g != nil && g.compact == nil {
 		r.headStart = 1
 	}
-	r.beginPair(0, false)
+	r.beginPair(0, g != nil && g.extra != nil)
 }
 
 func (r *ListReader) beginPair(at int, extra bool) {

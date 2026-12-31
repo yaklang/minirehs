@@ -57,3 +57,45 @@ func TestJoinedMemberProduction(t *testing.T) {
 		t.Fatal("unbound selector")
 	}
 }
+
+func TestFlowListAuxiliaryViews(t *testing.T) {
+	spec := contractListSchema()
+	var err error
+	spec.ExtraForms, err = CompileASCIIClassifier([]string{"[a-z]+", "z+"}, 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec.MaxExtraBytes = 4
+	list := contractList(t, spec)
+	machine := MustCompileMachine(MachineSpec{Start: "k", States: States{
+		"k": {On("@", "v", Link(1)), On("|", "k", Flush()), Otherwise("", Take(1)), AtEnd(Flush())},
+		"v": {On("|", "k", Emit(2)), Otherwise("", Take(2)), AtEnd(Emit(2))},
+	}})
+	plan, err := CompileFlow(FlowSchema{Sources: []FlowSource{{Kind: 1, Plan: machine, Bindings: []FlowPort{{Role: 1, Part: 1, Next: 2, List: list}, {Role: 2, Part: 2}}}}, Bindings: []FlowBinding{{Part: 1, Role: 1}, {Part: 2, Role: 2}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := []byte("a@zzzz|a@zzzzz|m@4|a@y|b@zz")
+	var c FlowCursor
+	for step := 1; step <= len(in); step++ {
+		var d tailProofTrace
+		if err := c.Reset(plan, 1, 10, &d); err != nil {
+			t.Fatal(err)
+		}
+		for i := 0; i < len(in); i += step {
+			end := min(i+step, len(in))
+			if n, e := c.Feed(in[i:end], end == len(in)); n != end-i || e != nil {
+				t.Fatal(n, e)
+			}
+		}
+		if len(d.items) != 5 {
+			t.Fatalf("%d items", len(d.items))
+		}
+		for i, want := range []uint64{3, 0, 0, 1, 3} {
+			e := d.items[i]
+			if e.ExtraKnown != (i != 1) || e.ExtraForms != want {
+				t.Fatalf("stride %d member %d known=%v forms=%d", step, i, e.ExtraKnown, e.ExtraForms)
+			}
+		}
+	}
+}

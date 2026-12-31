@@ -432,7 +432,7 @@ func (f *flowRuntime) finishProbeKey(z *probeKey) {
 	}
 	s.listSpelling = listSpelling{formState: initForm, marks: g.fields.windows.start()}
 	s.memberStart = 0
-	s.left, s.right, s.extra = false, false, false
+	s.left, s.right, s.extra = false, false, g.extra != nil && !nameMatch
 	if s.object {
 		s.obj = objectStream{}
 		s.object = false
