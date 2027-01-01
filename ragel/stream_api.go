@@ -838,11 +838,44 @@ type SubEOFGuard struct {
 	SkipTracks           uint8 // bitmask of 1<<TrackKind
 	OrAccessed           bool
 	OrActiveChain        bool
+	OrMinNest            uint16 // when non-zero, wakes on TrackRaw if RawMaxBracketNest >= OrMinNest
 	NeverEOF             bool
+	// OrSubsets, when any slot has Enabled == true, wakes the sub-machine on any
+	// track matching slot.Tracks whose length is within [slot.MinLen, slot.MaxLen],
+	// satisfies (trackLen & int(slot.LenModMask)) == 0 when slot.LenModMask != 0,
+	// whose byte-presence mask is a subset of slot.ByteMask, and which intersects
+	// every non-zero mask in slot.ReqMasks.
+	OrSubsets [2]SubEOFSubsetGuard
 	// PostDecodeEOF schedules an EOFOnly TrackRaw sub-machine to execute after
 	// inline decoding and TrackDecoded finalization complete, still observing
 	// TrackRaw bytes/registers while seeing finalized decoded stats & tracks.
 	PostDecodeEOF bool
+}
+
+// SubEOFSubsetGuard describes a domain-neutral byte-alphabet and length
+// precondition for waking an EOF-only TrackState.
+type SubEOFSubsetGuard struct {
+	Enabled    bool
+	ByteMask   [4]uint64
+	ReqMasks   [3][4]uint64
+	StepMask   [4]uint64 // when StepStride > 0, every byte at offset 0, StepStride, 2*StepStride, ... must be in StepMask
+	MinLen     int
+	MaxLen     int
+	Tracks     uint8
+	LenModMask uint8
+	StepStride uint8
+}
+
+type compiledSubEOFSubset struct {
+	enabled    bool
+	tracks     uint8
+	lenModMask uint8
+	stepStride uint8
+	minLen     int
+	maxLen     int
+	byteMask   [4]uint64
+	reqMasks   [3][4]uint64
+	stepMask   [4]uint64
 }
 
 type compiledSubEOFGuard struct {
@@ -861,6 +894,9 @@ type compiledSubEOFGuard struct {
 	skipTracks           uint8
 	orAccessed           bool
 	orActiveChain        bool
+	orMinNest            uint16
+	hasOrSubset          bool
+	orSubsets            [2]compiledSubEOFSubset
 }
 
 // SetSubMachineEOFGuard attaches a static O(1) EOF precondition to an

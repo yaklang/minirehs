@@ -548,21 +548,37 @@ typedef struct {
 } pk_kill_prod;
 
 typedef struct {
-    uint64_t flag_mask[RAGEL_FLAG_WORDS];
-    uint64_t byte_mask[4];
-    uint32_t flag_words_mask;
+    uint64_t mask[4];
+    uint64_t req[3][4];
+    uint64_t step_mask[4];
     int32_t  min_len;
-    int32_t  allow_wrap_min_len;
-    uint16_t reg_id;
-    uint8_t  skip_tracks;
-    uint8_t  or_accessed;
-    uint8_t  or_active_chain;
-    uint8_t  has_flags;
-    uint8_t  has_reg;
-    uint8_t  has_byte_mask;
-    uint8_t  allow_on_dec_esc;
-    uint8_t  allow_wrap_byte;
-    uint8_t  pad[2];
+    int32_t  max_len;
+    uint8_t  enabled;
+    uint8_t  tracks;
+    uint8_t  len_mod_mask;
+    uint8_t  step_stride;
+    uint8_t  pad[4];
+} pk_sub_eof_subset;
+
+typedef struct {
+    uint64_t          flag_mask[RAGEL_FLAG_WORDS];
+    uint64_t          byte_mask[4];
+    pk_sub_eof_subset subsets[2];
+    uint32_t          flag_words_mask;
+    int32_t           min_len;
+    int32_t           allow_wrap_min_len;
+    uint16_t          reg_id;
+    uint16_t          or_min_nest;
+    uint8_t           skip_tracks;
+    uint8_t           or_accessed;
+    uint8_t           or_active_chain;
+    uint8_t           has_flags;
+    uint8_t           has_reg;
+    uint8_t           has_byte_mask;
+    uint8_t           allow_on_dec_esc;
+    uint8_t           allow_wrap_byte;
+    uint8_t           has_or_subset;
+    uint8_t           pad[3];
 } pk_sub_eof_guard;
 
 #define PK_HIST_LOG_LIMIT 2048u
@@ -776,6 +792,7 @@ typedef struct {
     int32_t  fallback_reason;
     int32_t  wire_bytes;
     uint64_t raw_bytes;
+    uint64_t flags;
     uint8_t  status;
     uint8_t  done;
     uint8_t  fallback;
@@ -787,7 +804,7 @@ PK_STATIC_ASSERT(sizeof(pk_instr) == 40, pk_instr_size_check);
 PK_STATIC_ASSERT(sizeof(pk_edge) == 48, pk_edge_size_check);
 PK_STATIC_ASSERT(sizeof(pk_role_spec) == 64, pk_role_spec_size_check);
 PK_STATIC_ASSERT(sizeof(pk_field_rec) == 128, pk_field_rec_size_check);
-PK_STATIC_ASSERT(sizeof(pk_run_result) == 48, pk_run_result_size_check);
+PK_STATIC_ASSERT(sizeof(pk_run_result) == 56, pk_run_result_size_check);
 
 typedef struct {
     uint64_t integer_mask;

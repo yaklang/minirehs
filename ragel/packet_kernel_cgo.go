@@ -2511,10 +2511,30 @@ func buildPKPlanNative(k *PacketKernel, fp *FlowPlan, src *flowSource, mp *Machi
 			for w := 0; w < 4; w++ {
 				cg.byte_mask[w] = C.uint64_t(sg.byteMask[w])
 			}
+			for si := 0; si < 2; si++ {
+				ss := &sg.orSubsets[si]
+				cs := &cg.subsets[si]
+				for w := 0; w < 4; w++ {
+					cs.mask[w] = C.uint64_t(ss.byteMask[w])
+					cs.step_mask[w] = C.uint64_t(ss.stepMask[w])
+				}
+				for k := 0; k < 3; k++ {
+					for w := 0; w < 4; w++ {
+						cs.req[k][w] = C.uint64_t(ss.reqMasks[k][w])
+					}
+				}
+				cs.min_len = C.int32_t(ss.minLen)
+				cs.max_len = C.int32_t(ss.maxLen)
+				cs.enabled = boolToU8(ss.enabled)
+				cs.tracks = C.uint8_t(ss.tracks)
+				cs.len_mod_mask = C.uint8_t(ss.lenModMask)
+				cs.step_stride = C.uint8_t(ss.stepStride)
+			}
 			cg.flag_words_mask = C.uint32_t(sg.flagWordsMask)
 			cg.min_len = C.int32_t(sg.minLen)
 			cg.allow_wrap_min_len = C.int32_t(sg.allowWrapMinLen)
 			cg.reg_id = C.uint16_t(sg.regID)
+			cg.or_min_nest = C.uint16_t(sg.orMinNest)
 			cg.skip_tracks = C.uint8_t(sg.skipTracks)
 			cg.or_accessed = boolToU8(sg.orAccessed)
 			cg.or_active_chain = boolToU8(sg.orActiveChain)
@@ -2523,6 +2543,7 @@ func buildPKPlanNative(k *PacketKernel, fp *FlowPlan, src *flowSource, mp *Machi
 			cg.has_byte_mask = boolToU8(sg.hasByteMask)
 			cg.allow_on_dec_esc = boolToU8(sg.allowOnDecodedEscape)
 			cg.allow_wrap_byte = C.uint8_t(sg.allowWrapByte)
+			cg.has_or_subset = boolToU8(sg.hasOrSubset)
 		}
 		if opts.ZeroAllowFlags != nil {
 			capPlan.has_zero_allow = 1
@@ -3191,6 +3212,7 @@ func (r *FlowCursor) feedPacketKernel(k *PacketKernel, src []byte) (int, bool) {
 
 	r.machine.pos = int(res.consumed)
 	r.machine.done = res.done != 0
+	r.machine.flags = uint64(res.flags)
 	r.machine.status = GrammarStatus(res.status) | curStatus
 	r.machine.ledgerOverflow = res.ledger_overflow != 0 || curLedgerOverflow || f.ledgerOverflow
 	r.machine.dropped = int(res.dropped)

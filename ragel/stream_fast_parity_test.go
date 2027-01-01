@@ -1609,3 +1609,58 @@ func TestTrimPrefixCommitOrder(t *testing.T) {
 		}
 	}
 }
+
+type rawEOFDecodeCounterSub struct {
+	reg RegID
+}
+
+func (s *rawEOFDecodeCounterSub) Reset()                           {}
+func (s *rawEOFDecodeCounterSub) EOFOnly() bool                    { return true }
+func (s *rawEOFDecodeCounterSub) ReuseUnchangedRegionReset() bool  { return true }
+func (s *rawEOFDecodeCounterSub) Step(*ActionCtx, byte) bool       { return false }
+func (s *rawEOFDecodeCounterSub) OnEOF(c *ActionCtx) {
+	if c.Track() == TrackRaw {
+		st := c.Stats()
+		v := int32(st.HexUniEsc<<16) | int32(st.URLEncBytes<<8) | int32(st.HTMLEntCount)
+		c.SetReg(s.reg, v)
+	}
+}
+
+// TestRawEOFDecodeCountersParity ensures TrackRaw EOF sub-machines observe the
+// same decode counters (HexUniEsc, URLEncBytes, HTMLEntCount, etc.) on CGO=1
+// and PureGoView (CGO=0) before TrackDecoded finishes.
+func TestRawEOFDecodeCountersParity(t *testing.T) {
+	b := NewBuilder()
+	reg := b.Reg("raw_eof_dec_counters")
+	b.RegisterTrackState("raw_eof_dec_sub", true, func() TrackState {
+		return &rawEOFDecodeCounterSub{reg: reg}
+	})
+	p, err := b.Compile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	ref := p.PureGoView()
+	fast, slow := newContentScratch(t, p), newContentScratch(t, ref)
+	var roles [256]uint8
+	opt := StreamOptions{CollectMorphology: true, RoleLUT: &roles, EnableInlineDecode: true, EnableBase64Peek: true, EnableSyntaxWindow: true}
+	for _, raw := range []string{
+		"${${lower:j}ndi:ldap://example.test/a}",
+		"alpha\\u003cscript\\u003ebeta",
+		"hello%20world%2fetc%2fpasswd",
+		"&#x3c;script&#x3e;alert(1)",
+		"plain_ascii_token_1234567890",
+	} {
+		if _, err := ref.ScanStream([]byte(raw), 0, opt, slow); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := p.ScanStream([]byte(raw), 0, opt, fast); err != nil {
+			t.Fatal(err)
+		}
+		got := fast.TrackReg(TrackRaw, reg)
+		want := slow.TrackReg(TrackRaw, reg)
+		if got != want {
+			t.Fatalf("raw EOF decode counters mismatch for %q: fast=0x%x slow=0x%x", raw, got, want)
+		}
+	}
+}

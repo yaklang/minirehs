@@ -1224,6 +1224,25 @@ func (p *Program) stepC99DecoderByte(sc *Scratch, data []byte, i int, enableSk b
 	return int(sd.norm_out)
 }
 
+func (p *Program) syncC99DecodeCounters(sc *Scratch) {
+	sd := &sc.cgo.raw.sd
+	if sd.forked == 0 && sd.used_query_plus == 0 {
+		return
+	}
+	sc.Stats.URLEncBytes = int(sd.url_enc_bytes)
+	sc.Stats.QueryPlusDecoded = sd.used_query_plus != 0
+	sc.Stats.HTMLEntCount = int(sd.html_ent_count)
+	sc.Stats.HexUniEsc = int(sd.hex_uni_esc)
+	sc.Stats.JSONASCIIEscapes = int(sd.json_ascii_escapes)
+	sc.Stats.HTMLNumericASCII = int(sd.html_numeric_ascii)
+	sc.Stats.EvasionUnicodeHits = int(sd.confusable_seq_hits)
+	sc.Stats.BidiMarkHits = int(sd.bidi_mark_hits)
+	sc.Stats.LatinFoldHits = int(sd.latin_fold_hits)
+	sc.Stats.LatinInfixHits = int(sd.latin_infix_hits)
+	sc.Stats.CommentHits = int(sd.comment_hits)
+	sc.Stats.NullBytes = int(sd.null_bytes)
+}
+
 func (p *Program) finishC99Decoder(sc *Scratch, enableSk bool, decSketchCur *int, decSketchReady *bool) {
 	sd := &sc.cgo.raw.sd
 	sc.Stats.RawDecodeFlags = DecodeFlags(sd.raw_decode_flags & C.RAGEL_DEC_FLAG_PUBLIC_MASK)
@@ -2080,6 +2099,7 @@ func (p *Program) finishArenaCleanC99(data []byte, opts *StreamOptions, sc *Scra
 			sc.Stats.Trans[k] = int(cgo.roles48[12+k])
 		}
 	}
+	p.syncC99DecodeCounters(sc)
 	sc.rawTrackClean = p.finishArenaTrackC99(sc, &sc.rawTrack, st, data, data)
 	if !sc.rawTrackClean && (sc.rawTrack.ctx&CtxCodeFenceMask) != 0 {
 		sc.Stats.HasFences = true
@@ -2150,7 +2170,7 @@ func (p *Program) finishArenaTrackC99(sc *Scratch, tr *trackRuntime, st *C.ragel
 		sm &^= tr.lazyEOFPending
 	}
 	if sm&p.subEOFGuardMask != 0 {
-		sm = p.filterGuardedSubs(sc, tr, tr.trackKind, n, sm)
+		sm = p.filterGuardedSubs(sc, tr, tr.trackKind, trackBuf, n, sm)
 	}
 	if sm == 0 {
 		return true

@@ -4280,6 +4280,22 @@ func (b *Builder) compileStreaming(opts ...minirehs.Option) (*Program, error) {
 				skipTracks:           g.SkipTracks,
 				orAccessed:           g.OrAccessed,
 				orActiveChain:        g.OrActiveChain,
+				orMinNest:            g.OrMinNest,
+				hasOrSubset:          g.OrSubsets[0].Enabled || g.OrSubsets[1].Enabled,
+			}
+			for si := 0; si < 2; si++ {
+				ss := &g.OrSubsets[si]
+				cg.orSubsets[si] = compiledSubEOFSubset{
+					enabled:    ss.Enabled,
+					tracks:     ss.Tracks,
+					lenModMask: ss.LenModMask,
+					stepStride: ss.StepStride,
+					minLen:     ss.MinLen,
+					maxLen:     ss.MaxLen,
+					byteMask:   ss.ByteMask,
+					reqMasks:   ss.ReqMasks,
+					stepMask:   ss.StepMask,
+				}
 			}
 			for _, fid := range g.RequireAnyFlags {
 				if fw := fid >> 6; int(fw) < FlagWords {
@@ -4293,7 +4309,7 @@ func (b *Builder) compileStreaming(opts ...minirehs.Option) (*Program, error) {
 				subPostDecodeEOFMask |= uint64(1) << i
 			}
 			subEOFGuardIdx[i] = int8(len(subEOFGuards))
-			if cg.hasFlags && !cg.orAccessed {
+			if cg.hasFlags && !cg.orAccessed && !cg.hasOrSubset && cg.orMinNest == 0 {
 				subEOFFlagOnlyMask |= uint64(1) << i
 				subEOFFlagWordsUnion |= cg.flagWordsMask
 			}

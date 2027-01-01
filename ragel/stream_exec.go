@@ -2158,7 +2158,7 @@ func (p *Program) stepTrackByteSlow(
 	return
 }
 
-func (p *Program) filterGuardedSubs(sc *Scratch, tr *trackRuntime, trackKind TrackKind, trackLen int, liveSubs uint64) uint64 {
+func (p *Program) filterGuardedSubs(sc *Scratch, tr *trackRuntime, trackKind TrackKind, buf []byte, trackLen int, liveSubs uint64) uint64 {
 	hasChain := tr.dirtyChainMask != [DirtyChainWords]uint64{}
 	if !hasChain && tr.dirtyFlagWords&p.subEOFFlagWordsUnion == 0 {
 		liveSubs &^= p.subEOFFlagOnlyMask
@@ -2196,6 +2196,48 @@ func (p *Program) filterGuardedSubs(sc *Scratch, tr *trackRuntime, trackKind Tra
 		}
 		if g.orActiveChain && hasChain {
 			continue
+		}
+		if g.orMinNest != 0 && trackKind == TrackRaw && sc.Stats.RawMaxBracketNest >= int(g.orMinNest) {
+			continue
+		}
+		if g.hasOrSubset && haveBM {
+			subHit := false
+			for si := 0; si < 2; si++ {
+				ss := &g.orSubsets[si]
+				if !ss.enabled || ss.tracks&trackBit == 0 ||
+					trackLen < ss.minLen || trackLen > ss.maxLen ||
+					(ss.lenModMask != 0 && trackLen&int(ss.lenModMask) != 0) ||
+					((bm[0]&^ss.byteMask[0])|(bm[1]&^ss.byteMask[1])|
+						(bm[2]&^ss.byteMask[2])|(bm[3]&^ss.byteMask[3])) != 0 {
+					continue
+				}
+				reqOK := true
+				for k := 0; k < 3; k++ {
+					rm := &ss.reqMasks[k]
+					if (rm[0]|rm[1]|rm[2]|rm[3]) != 0 &&
+						((bm[0]&rm[0])|(bm[1]&rm[1])|(bm[2]&rm[2])|(bm[3]&rm[3])) == 0 {
+						reqOK = false
+						break
+					}
+				}
+				if reqOK && ss.stepStride != 0 && len(buf) == trackLen {
+					stride := int(ss.stepStride)
+					for idx := 0; idx < trackLen; idx += stride {
+						ch := buf[idx]
+						if ss.stepMask[ch>>6]&(uint64(1)<<(ch&63)) == 0 {
+							reqOK = false
+							break
+						}
+					}
+				}
+				if reqOK {
+					subHit = true
+					break
+				}
+			}
+			if subHit {
+				continue
+			}
 		}
 		if g.hasFlags {
 			hit := false
@@ -2283,7 +2325,7 @@ func (p *Program) finalizeTrackEOF(sc *Scratch, tr *trackRuntime, trackKind Trac
 	}
 	liveSubs := allSubs &^ deferredSubs
 	if tr.c99EOFDone && liveSubs&p.subEOFGuardMask != 0 {
-		liveSubs = p.filterGuardedSubs(sc, tr, trackKind, len(trackBuf), liveSubs)
+		liveSubs = p.filterGuardedSubs(sc, tr, trackKind, trackBuf, len(trackBuf), liveSubs)
 	}
 	if (tr.c99EOFDone || (!tr.hasPendingTrim && len(p.eofProds) == 0 && (tr.dfaEnteredMask&p.standaloneEOFMask) == 0)) &&
 		liveSubs == 0 && cm.onEOF == nil &&
@@ -2393,7 +2435,7 @@ func (p *Program) finalizeTrackEOF(sc *Scratch, tr *trackRuntime, trackKind Trac
 
 	// 4. Invoke OnEOF on all TrackState sub-machines entered during this track.
 	if !tr.c99EOFDone && liveSubs&p.subEOFGuardMask != 0 {
-		liveSubs = p.filterGuardedSubs(sc, tr, trackKind, n, liveSubs)
+		liveSubs = p.filterGuardedSubs(sc, tr, trackKind, trackBuf, n, liveSubs)
 	}
 	if liveSubs != 0 {
 		sc.actx = ActionCtx{
@@ -4102,6 +4144,9 @@ func (p *Program) sealRaw(data []byte, initCtx ContextFlag, opts *StreamOptions,
 			sc.rawSketch.finish(&sc.Stats.RawSketch12)
 		}
 	}
+	if opts.EnableInlineDecode && !lv.noDecode && lv.useC99 {
+		p.syncC99DecodeCounters(sc)
+	}
 	p.finalizeTrackEOF(sc, &sc.rawTrack, TrackRaw, data, data)
 	if p.numChains > DirtyChainWords*64 || sc.rawTrack.dirtyChainMask != [DirtyChainWords]uint64{} {
 		var rawMaskPtr *[4]uint64
@@ -4316,7 +4361,7 @@ func (p *Program) finalizePostDecodeEOF(sc *Scratch, raw []byte) bool {
 	}
 	n := len(raw)
 	if sm&p.subEOFGuardMask != 0 {
-		sm = p.filterGuardedSubs(sc, tr, TrackRaw, n, sm)
+		sm = p.filterGuardedSubs(sc, tr, TrackRaw, raw, n, sm)
 	}
 	if sm == 0 {
 		return true

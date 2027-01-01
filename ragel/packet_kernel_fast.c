@@ -6244,6 +6244,7 @@ finish_eof:
     res->recoveries = c.recoveries;
     res->wire_bytes = c.pos;
     res->raw_bytes = c.raw_bytes;
+    res->flags = c.flags;
     res->status = c.status;
     res->done = c.done;
     res->fallback = 0u;
@@ -6480,6 +6481,7 @@ static inline uint64_t pk_filter_guarded_subs(
     const ragel_c_scan_state * restrict st,
     const ragel_c_track_fixed * restrict tf,
     const uint64_t * restrict bm,
+    const uint8_t * restrict buf,
     int32_t track_len,
     uint8_t first_byte,
     uint8_t last_byte,
@@ -6511,6 +6513,48 @@ static inline uint64_t pk_filter_guarded_subs(
         }
         if (g->or_active_chain && has_chain) {
             continue;
+        }
+        if (g->or_min_nest != 0u && track_kind == 0u && st->raw_max_nest >= (int32_t)g->or_min_nest) {
+            continue;
+        }
+        if (g->has_or_subset && have_bm) {
+            int sub_hit = 0;
+            for (int si = 0; si < 2; si++) {
+                const pk_sub_eof_subset *ss = &g->subsets[si];
+                if (!ss->enabled || (ss->tracks & track_bit) == 0u ||
+                    track_len < ss->min_len || track_len > ss->max_len ||
+                    (ss->len_mod_mask != 0u && ((uint32_t)track_len & (uint32_t)ss->len_mod_mask) != 0u) ||
+                    ((bm[0] & ~ss->mask[0]) | (bm[1] & ~ss->mask[1]) |
+                     (bm[2] & ~ss->mask[2]) | (bm[3] & ~ss->mask[3])) != 0u) {
+                    continue;
+                }
+                int req_ok = 1;
+                for (int k = 0; k < 3; k++) {
+                    const uint64_t *rm = ss->req[k];
+                    if (((rm[0] | rm[1] | rm[2] | rm[3]) != 0u) &&
+                        (((bm[0] & rm[0]) | (bm[1] & rm[1]) | (bm[2] & rm[2]) | (bm[3] & rm[3])) == 0u)) {
+                        req_ok = 0;
+                        break;
+                    }
+                }
+                if (req_ok && ss->step_stride != 0u && buf != NULL) {
+                    int32_t stride = (int32_t)ss->step_stride;
+                    for (int32_t idx = 0; idx < track_len; idx += stride) {
+                        uint8_t ch = buf[idx];
+                        if ((ss->step_mask[ch >> 6] & (UINT64_C(1) << (ch & 63u))) == 0u) {
+                            req_ok = 0;
+                            break;
+                        }
+                    }
+                }
+                if (req_ok) {
+                    sub_hit = 1;
+                    break;
+                }
+            }
+            if (sub_hit) {
+                continue;
+            }
         }
         if (g->has_flags) {
             int hit = 0;
@@ -7254,7 +7298,7 @@ void ragel_pk_exec_actions(
                     }
                     uint64_t drop_rem_subs = 0u;
                     if (drop_ok) {
-                        drop_rem_subs = pk_filter_guarded_subs(ap, st, tf, m, eval_len, fb, lb, all_subs, 0u, 0);
+                        drop_rem_subs = pk_filter_guarded_subs(ap, st, tf, m, eval_buf, eval_len, fb, lb, all_subs, 0u, 0);
                         if (drop_rem_subs != 0u && (!ap->has_region_eof || (drop_rem_subs & ~ap->sub_eof_only_mask) != 0u)) {
                             drop_ok = 0;
                         }
@@ -7531,7 +7575,7 @@ void ragel_pk_exec_actions(
         if (zero_ok) {
             uint8_t fb = (st->first_non_ws >= 0) ? st->first_byte : 0u;
             uint8_t lb = (st->last_non_ws >= 0) ? st->last_byte : 0u;
-            zero_rem_subs = pk_filter_guarded_subs(ap, st, tf, st->raw_byte_mask, eval_len, fb, lb, all_subs, 0u, 0);
+            zero_rem_subs = pk_filter_guarded_subs(ap, st, tf, st->raw_byte_mask, eval_buf, eval_len, fb, lb, all_subs, 0u, 0);
             if (zero_rem_subs != 0u && (!ap->has_region_eof || (zero_rem_subs & ~ap->sub_eof_only_mask) != 0u)) {
                 zero_ok = 0;
             }
@@ -7654,14 +7698,14 @@ void ragel_pk_exec_actions(
             }
             uint64_t raw_rem_subs = 0u, dec_rem_subs = 0u;
             if (dec_zero_ok) {
-                raw_rem_subs = pk_filter_guarded_subs(ap, st, tf, st->raw_byte_mask, eval_len, raw_fb, raw_lb, all_subs, 0u, 0);
+                raw_rem_subs = pk_filter_guarded_subs(ap, st, tf, st->raw_byte_mask, eval_buf, eval_len, raw_fb, raw_lb, all_subs, 0u, 0);
                 if (raw_rem_subs != 0u && (!ap->has_region_eof || (raw_rem_subs & ~ap->sub_eof_only_mask) != 0u)) {
                     dec_zero_ok = 0;
                 }
             }
             if (dec_zero_ok) {
                 int has_dec_esc = (cgo->sd.hex_uni_esc != 0 || cgo->sd.confusable_seq_hits != 0);
-                dec_rem_subs = pk_filter_guarded_subs(ap, dst, dec_tf, cgo->sd.norm_byte_mask, norm_out, dec_fb, dec_lb, all_subs, 1u, has_dec_esc);
+                dec_rem_subs = pk_filter_guarded_subs(ap, dst, dec_tf, cgo->sd.norm_byte_mask, norm_buf, norm_out, dec_fb, dec_lb, all_subs, 1u, has_dec_esc);
                 if (dec_rem_subs != 0u && (!ap->has_region_eof || (dec_rem_subs & ~ap->sub_eof_only_mask) != 0u)) {
                     dec_zero_ok = 0;
                 }

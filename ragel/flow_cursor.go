@@ -116,6 +116,7 @@ func (r *FlowCursor) Stats() FlowStats {
 }
 func (r *FlowCursor) Status() GrammarStatus     { return r.machine.Status() }
 func (r *FlowCursor) CoreStatus() GrammarStatus { return r.machine.CoreStatus() }
+func (r *FlowCursor) Flags() uint64             { return r.machine.Flags() }
 func (r *FlowCursor) Done() bool                { return r.machine.Done() }
 func (r *FlowCursor) Feed(src []byte, final bool) (int, error) {
 	// A self-delimiting record may have ended at the previous chunk.
