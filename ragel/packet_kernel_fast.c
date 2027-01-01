@@ -6703,7 +6703,9 @@ static inline uint8_t pk_has_lead_ident64(const uint8_t * restrict b, int32_t n)
     return 1u;
 }
 
+#if defined(__clang__)
 #pragma STDC FP_CONTRACT OFF
+#endif
 /* Exact sketchAccum.finish matching Go stream_decode.go normalizeSketch. */
 static void pk_finish_sketch_eager(const ragel_c_sketch * restrict sk, float * restrict out12) {
     float acc[12];
@@ -6891,7 +6893,12 @@ static void pk_finish_zero_out(
                 freq[c] = 0u;
                 if (wi >= 2) high_bytes += cnt;
                 if (want_ent && cnt > 1u) {
-                    sum += (cnt < PK_HIST_LOG_LIMIT) ? lpt[cnt] : ((double)cnt * log2((double)cnt));
+                    if (cnt < PK_HIST_LOG_LIMIT) {
+                        sum += lpt[cnt];
+                    } else {
+                        volatile double term = (double)cnt * log2((double)cnt);
+                        sum += term;
+                    }
                 }
                 m &= m - 1u;
             }
@@ -7007,7 +7014,9 @@ static void pk_finish_zero_out(
         z->run_hit = 0u;
     }
 }
+#if defined(__clang__)
 #pragma STDC FP_CONTRACT DEFAULT
+#endif
 
 static inline int pk_trim_ws(uint8_t b) {
     return b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\v' || b == '\f';

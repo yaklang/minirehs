@@ -4,6 +4,7 @@ package ragel
 
 /*
 #cgo CFLAGS: -O3 -std=c99
+#cgo !windows LDFLAGS: -lm
 #include "packet_kernel.h"
 */
 import "C"
