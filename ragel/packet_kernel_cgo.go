@@ -20,12 +20,12 @@ type pkPlanNative struct {
 }
 
 type pkWorkerNative struct {
-	cw            *C.pk_worker
-	res           C.pk_run_result
-	eres          C.pk_exec_result
-	execLane      *Scratch
-	zeroLane      *Scratch
-	execOwner     *Program
+	cw               *C.pk_worker
+	res              C.pk_run_result
+	eres             C.pk_exec_result
+	execLane         *Scratch
+	zeroLane         *Scratch
+	execOwner        *Program
 	execClean        bool
 	zeroPrevDirty    uint32
 	zeroDecPrevDirty uint32
@@ -33,9 +33,9 @@ type pkWorkerNative struct {
 	zeroFreqFull     bool
 	compactZero      CompactZeroStats
 	compactDecZero   CompactDecZeroStats
-	sampleBands   [16]C.pk_sample_band
-	sampleBandCnt C.int32_t
-	sketchTmp     [12]float32
+	sampleBands      [16]C.pk_sample_band
+	sampleBandCnt    C.int32_t
+	sketchTmp        [12]float32
 }
 
 func (w *pkWorkerNative) ensureLanes(ap *FlowActionPlan) bool {
@@ -509,12 +509,14 @@ func (w *pkWorkerNative) populateZeroLaneBody(ap *FlowActionPlan, z *C.pk_action
 		zl.actionSketchKeyOff = off
 		zl.actionSketchPacked = uint16(z.bytes_total)
 		zl.actionSketchArena = true
+		zl.rawSketch.cnt = int(z.bytes_total)
 	} else {
 		zl.rawSketchKeys = nil
 		zl.packedRawKeys = false
 		zl.actionSketchKeyOff = 0
 		zl.actionSketchPacked = 0
 		zl.actionSketchArena = false
+		zl.rawSketch.cnt = 0
 		for j := 0; j < 12; j++ {
 			st.RawSketch12[j] = float32(z.raw_sketch12[j])
 		}
@@ -577,6 +579,7 @@ func (w *pkWorkerNative) cleanupZeroEOFReady(cp *C.pk_plan, z *C.pk_action_zero_
 	zl.actionSketchKeyOff = 0
 	zl.actionSketchPacked = 0
 	zl.actionSketchArena = false
+	zl.rawSketch.cnt = 0
 }
 
 func (w *pkWorkerNative) fillCompactZero(prog *Program, z *C.pk_action_zero_out, zeroIdx int32) *CompactZeroStats {
