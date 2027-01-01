@@ -146,7 +146,8 @@ enum {
     PK_RF_HAS_ISLANDS        = 1u << 20,
     PK_RF_NEED_LEX_ALWAYS    = 1u << 21,
     PK_RF_SCALAR_FIRST       = 1u << 22,
-    PK_RF_PROP_LEX_FUSED     = 1u << 23
+    PK_RF_PROP_LEX_FUSED     = 1u << 23,
+    PK_RF_NEED_LEX_CLASS     = 1u << 24
 };
 
 /* List table bits matching Go listTrim..listQuote. */
@@ -630,7 +631,7 @@ typedef struct {
     uint32_t             fact_word;
 
     uint16_t             prod_dead_state[RAGEL_MAX_PRODS];
-    uint16_t             zero_check_regs[8];
+    uint16_t             zero_check_regs[16];
     uint16_t             region_eof_regs[4];
 
     pk_kill_prod         kill_prods[RAGEL_MAX_PRODS];

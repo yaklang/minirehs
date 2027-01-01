@@ -317,6 +317,7 @@ int ragel_pk_plan_init(
                 }
             }
         }
+        if (rs->flags & PK_RF_NEED_LEX_CLASS) continue;
         if (rs->rollup_idx < 0 || rs->forms_idx < 0 || rs->word_idx < 0 || rs->surf_idx < 0) continue;
         if (rs->rollup_limit == 0u || rs->rollup_limit > 64u) continue;
         const pk_rollup_plan *rp = &p->rollups[rs->rollup_idx];
@@ -5146,7 +5147,7 @@ scalar_first_abort:
                 }
             }
             if (rs->lex_idx >= 0) {
-                int need_lex_now = (need_last != 0) || ((rs->flags & PK_RF_EFFECTIVE_ONLY) == 0u);
+                int need_lex_now = (need_last != 0) || ((rs->flags & PK_RF_EFFECTIVE_ONLY) == 0u) || ((rs->flags & PK_RF_NEED_LEX_CLASS) != 0u);
                 if (!need_lex_now && rs->has_surf_mark) {
                     const pk_role_cold *rc_lex = &p->role_cold[frole];
                     need_lex_now = (((rec->mask[0] & rc_lex->surf_mark_trigger[0]) |

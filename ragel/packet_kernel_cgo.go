@@ -80,6 +80,12 @@ func (w *pkWorkerNative) resetExecLane(ap *FlowActionPlan) {
 	p := ap.prog
 	el.actionEntropy = ap.histogramEntropy
 	el.resetStats(0, &ap.options)
+	el.rawSketch.reset()
+	el.curQuoteByte = 0
+	el.curBracketDepth = 0
+	if ap.options.EnableBase64Peek {
+		el.b64State.resetWithPrefix(ap.b64Pfx, ap.b64PfxLen)
+	}
 	el.rawTrack.trackKind = TrackRaw
 	el.rawTrack.resetCore(p.numChains, p.totalStepSlots, 0, p)
 	el.rawTrack.positions.reset(ap.options.CollectChainPositions)
@@ -1163,6 +1169,9 @@ func buildPKPlanNative(k *PacketKernel, fp *FlowPlan, src *flowSource, mp *Machi
 			if gp.lex.classSet&usedForClass != 0 || (gp.surface != nil && (gp.surface.Markers != 0 || gp.surface.Interior != 0)) {
 				fl |= C.PK_RF_NEED_LEX_ALWAYS
 			}
+			if gp.lex.classSet&^usedForClass != 0 {
+				fl |= C.PK_RF_NEED_LEX_ALWAYS | C.PK_RF_NEED_LEX_CLASS
+			}
 			lxIdx, ok := addLex(&gp.lex)
 			if !ok {
 				return fail()
@@ -1691,7 +1700,7 @@ func buildPKPlanNative(k *PacketKernel, fp *FlowPlan, src *flowSource, mp *Machi
 		}
 		capPlan.zero_ignore_cats = boolToU8(opts.ZeroIgnoreCategories)
 		for ri, reg := range opts.ZeroCheckRegs {
-			if ri >= 8 {
+			if ri >= 16 {
 				break
 			}
 			capPlan.zero_check_regs[ri] = C.uint16_t(reg)
@@ -2954,6 +2963,12 @@ func (r *FlowCursor) feedPacketKernelSlowField(
 		if newI < evalLen {
 			if newI == 0 {
 				lv.resetRaw()
+				el.rawSketch.reset()
+				el.curQuoteByte = 0
+				el.curBracketDepth = 0
+				if effPlan.options.EnableBase64Peek {
+					el.b64State.resetWithPrefix(effPlan.b64Pfx, effPlan.b64PfxLen)
+				}
 			}
 			effPlan.prog.advanceRaw(evalSlice, 0, evalLen, 0, &effPlan.options, el, lv, false, newI)
 		}
