@@ -106,6 +106,7 @@ type Program struct {
 	subEOFOnlyMask       uint64
 	subNoEOFMask         uint64
 	subEOFGuardMask      uint64
+	subPostDecodeEOFMask uint64
 	subEOFFlagOnlyMask   uint64
 	subEOFFlagWordsUnion uint32
 	subEOFGuardIdx       [64]int8

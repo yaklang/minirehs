@@ -2124,6 +2124,9 @@ func (p *Program) finishArenaCleanC99(data []byte, opts *StreamOptions, sc *Scra
 			sc.rawTrackClean = false
 		}
 	}
+	if p.subPostDecodeEOFMask != 0 && !p.finalizePostDecodeEOF(sc, data) {
+		sc.rawTrackClean = false
+	}
 	return true
 }
 
@@ -2139,6 +2142,9 @@ func (p *Program) finishArenaTrackC99(sc *Scratch, tr *trackRuntime, st *C.ragel
 	}
 	n := len(trackBuf)
 	sm := (tr.subEnteredMask &^ p.subNoEOFMask) &^ (sc.roleSkipSubs & p.subEOFOnlyMask)
+	if tr.trackKind == TrackRaw {
+		sm &^= p.subPostDecodeEOFMask
+	}
 	if sc.regionLane && sc.lazyEOFSubs != 0 {
 		tr.lazyEOFPending = sm & sc.lazyEOFSubs
 		sm &^= tr.lazyEOFPending

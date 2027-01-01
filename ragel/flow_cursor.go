@@ -143,6 +143,7 @@ func (r *FlowCursor) Feed(src []byte, final bool) (int, error) {
 }
 
 func (f *flowRuntime) release() {
+	f.field.actions.skipSubs = 0
 	f.field.actions.reset(nil)
 	if f.field.selection != nil {
 		f.field.selection.reset(nil)
@@ -676,6 +677,7 @@ func (f *flowRuntime) commit(link bool, b byte, pos int, gap bool) GrammarStatus
 	// A zero-width production is a committed empty field. It needs
 	// neither an action interval nor a sample.
 	if x.effective != nil && x.stream.field.Raw.Bytes == 0 && !gap && x.actions.status == 0 {
+		x.actions.skipSubs = 0
 		x.actions.reset(nil)
 		x.grams.reset(nil)
 	}

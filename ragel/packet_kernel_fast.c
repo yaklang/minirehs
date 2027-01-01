@@ -7150,8 +7150,8 @@ void ragel_pk_exec_actions(
         }
 
         const int is_long = (ap->through_limit > 0 && eval_len > ap->through_limit);
-        const uint64_t skip_subs = is_long ? ap->long_skip_subs : ap->short_skip_subs;
-        const uint64_t all_subs = (is_long ? ap->long_auto_subs : ap->short_auto_subs) & ~ap->sub_no_eof_mask;
+        const uint64_t skip_subs = (is_long ? ap->long_skip_subs : ap->short_skip_subs) | ap->part_skip_subs[rec->part];
+        const uint64_t all_subs = ((is_long ? ap->long_auto_subs : ap->short_auto_subs) & ~ap->sub_no_eof_mask) & ~skip_subs;
 
         /* Fast-path A: DropPropertyRoles track-only screening (no morph/sketch/win24/histogram!). */
         int is_drop = (rec->prop_role < 256u) &&

@@ -189,6 +189,7 @@ type flowActionReader struct {
 	run               int
 	runHit            bool
 	plan              *FlowActionPlan
+	skipSubs          uint64
 	owner             *Program
 	lane              *Scratch
 	state             scanLoopVars
@@ -356,6 +357,7 @@ func (a *flowActionReader) initEager(plan *FlowActionPlan, parent *flowActionRea
 		return
 	}
 	a.lane.actionEntropy = plan.histogramEntropy
+	a.lane.roleSkipSubs = a.skipSubs
 	if parent != nil {
 		a.directory, a.origin = parent.directory, parent.origin+lo
 		if a.directory == nil || lo < 0 || hi <= lo || hi > len(parent.raw) || hi-lo > plan.max {
@@ -562,12 +564,14 @@ func (a *flowActionReader) beginClosedNativeMask(n int, mask [4]uint64, maskVali
 		decCap = k.decodeCap
 	}
 	sc.resetStats(n, o)
+	sc.roleSkipSubs = a.skipSubs
 	sc.content.enabled = 0
 	sc.curQuoteByte, sc.curBracketDepth = 0, 0
 	tr := &sc.rawTrack
-	tr.trackKind, tr.skipSubMask = TrackRaw, o.SkipSubMachines
+	skip := o.SkipSubMachines | a.skipSubs
+	tr.trackKind, tr.skipSubMask = TrackRaw, skip
 	tr.resetCore(p.numChains, p.totalStepSlots, a.init, p)
-	tr.activateSubs(k.autoSubs, k.liveSubs)
+	tr.activateSubs(k.autoSubs&^a.skipSubs, k.liveSubs&^a.skipSubs)
 	tr.positions.reset(o.CollectChainPositions)
 	lv.bound, lv.n, lv.half = nil, n, n/2
 	lv.decLimit = min(n, decCap)
@@ -1105,8 +1109,9 @@ func (a *flowActionReader) advance(end int) {
 		p = p.long
 		a.plan = p
 		tr := &sc.rawTrack
-		tr.skipSubMask = p.options.SkipSubMachines
-		tr.activateSubs(p.loop.autoSubs, p.loop.liveSubs)
+		tr.skipSubMask = p.options.SkipSubMachines | a.skipSubs
+		sc.roleSkipSubs = a.skipSubs
+		tr.activateSubs(p.loop.autoSubs&^a.skipSubs, p.loop.liveSubs&^a.skipSubs)
 	}
 	if lv.closedNative && lv.initialColumn && a.cursor == 0 && end == lv.n {
 		// Native input and decoder share their frontier for this field.

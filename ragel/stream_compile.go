@@ -4238,7 +4238,7 @@ func (b *Builder) compileStreaming(opts ...minirehs.Option) (*Program, error) {
 	}
 
 	subFactories := make([]func() TrackState, len(b.trackStateSpecs))
-	var subAutoStartMask, subEOFOnlyMask, subNoEOFMask, subEOFGuardMask, subEOFFlagOnlyMask, deferredSketchMask uint64
+	var subAutoStartMask, subEOFOnlyMask, subNoEOFMask, subEOFGuardMask, subPostDecodeEOFMask, subEOFFlagOnlyMask, deferredSketchMask uint64
 	var subEOFFlagWordsUnion uint32
 	var subEOFGuardIdx [64]int8
 	for i := range subEOFGuardIdx {
@@ -4289,6 +4289,9 @@ func (b *Builder) compileStreaming(opts ...minirehs.Option) (*Program, error) {
 				}
 			}
 			subEOFGuardMask |= uint64(1) << i
+			if g.PostDecodeEOF {
+				subPostDecodeEOFMask |= uint64(1) << i
+			}
 			subEOFGuardIdx[i] = int8(len(subEOFGuards))
 			if cg.hasFlags && !cg.orAccessed {
 				subEOFFlagOnlyMask |= uint64(1) << i
@@ -4385,6 +4388,7 @@ func (b *Builder) compileStreaming(opts ...minirehs.Option) (*Program, error) {
 		subEOFOnlyMask:       subEOFOnlyMask,
 		subNoEOFMask:         subNoEOFMask,
 		subEOFGuardMask:      subEOFGuardMask,
+		subPostDecodeEOFMask: subPostDecodeEOFMask,
 		subEOFFlagOnlyMask:   subEOFFlagOnlyMask,
 		subEOFFlagWordsUnion: subEOFFlagWordsUnion,
 		subEOFGuardIdx:       subEOFGuardIdx,

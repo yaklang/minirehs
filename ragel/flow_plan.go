@@ -25,6 +25,8 @@ type FlowBinding struct {
 	EffectiveOnly bool
 	// Actions is an optional compiled event consumer for this part.
 	Actions *FlowActionPlan
+	// SkipSubMachines masks off specific SubMachineIDs of Actions for this part.
+	SkipSubMachines uint64
 	// GramSample uses source symbols plus shared decoder events.
 	GramSample *GramSamplePlan
 	// GramStride is a signed sequence over the submitted source. It
@@ -56,6 +58,7 @@ type flowRoute struct {
 	effective     bool
 	effectiveOnly bool
 	actions       *FlowActionPlan
+	skipSubs      uint64
 	grams         *GramSamplePlan
 	stride        *GramStridePlan
 	phrase        *PhrasePlan
@@ -143,7 +146,7 @@ func CompileFlow(spec FlowSchema) (*FlowPlan, error) {
 		seen[b.Part] = true
 		emptyFold := b.Phrase == nil && b.Forms == nil && b.WholeWord == nil && b.Exact == nil && b.Rollup == nil && b.Distribution == nil
 		p.fields[b.Part] = flowRoute{
-			effective: b.Effective, effectiveOnly: b.EffectiveOnly, actions: b.Actions, grams: b.GramSample, stride: b.GramStride, phrase: b.Phrase,
+			effective: b.Effective, effectiveOnly: b.EffectiveOnly, actions: b.Actions, skipSubs: b.SkipSubMachines, grams: b.GramSample, stride: b.GramStride, phrase: b.Phrase,
 			role: b.Role, forms: b.Forms, word: b.WholeWord, exact: b.Exact, rollup: b.Rollup, distribution: b.Distribution,
 			emptyFold: emptyFold,
 			plain:     emptyFold && !b.Effective && b.Actions == nil && b.GramSample == nil && b.GramStride == nil,

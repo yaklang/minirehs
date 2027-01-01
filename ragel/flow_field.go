@@ -275,6 +275,7 @@ func (f *flowField) open(s *GrammarStream, rec *flowRoute, id FlowIdentity) {
 		return
 	}
 	if rec.actions != nil || f.actions.plan != nil || f.actions.borrowed || f.actions.status != 0 {
+		f.actions.skipSubs = rec.skipSubs
 		f.actions.reset(rec.actions)
 	}
 	f.effective = nil

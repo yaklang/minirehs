@@ -839,6 +839,10 @@ type SubEOFGuard struct {
 	OrAccessed           bool
 	OrActiveChain        bool
 	NeverEOF             bool
+	// PostDecodeEOF schedules an EOFOnly TrackRaw sub-machine to execute after
+	// inline decoding and TrackDecoded finalization complete, still observing
+	// TrackRaw bytes/registers while seeing finalized decoded stats & tracks.
+	PostDecodeEOF bool
 }
 
 type compiledSubEOFGuard struct {

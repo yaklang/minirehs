@@ -622,6 +622,7 @@ typedef struct {
 
     uint64_t             short_skip_subs;
     uint64_t             long_skip_subs;
+    uint64_t             part_skip_subs[64];
     uint64_t             short_auto_subs;
     uint64_t             long_auto_subs;
     uint64_t             sub_no_eof_mask;

@@ -469,6 +469,7 @@ func (c *MachineCursor) tryOneShotPlainIdent(edge, exitEdge *machineEdge, pr *ed
 		x.item = nil
 		if actPlan != nil || x.subDirty {
 			if actPlan != nil || x.actions.plan != nil || x.actions.borrowed || x.actions.status != 0 {
+				x.actions.skipSubs = route.skipSubs
 				x.actions.reset(actPlan)
 			} else if len(x.actions.raw) != 0 {
 				x.actions.raw = x.actions.raw[:0]

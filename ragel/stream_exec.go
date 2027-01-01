@@ -2273,6 +2273,9 @@ func (p *Program) finalizeTrackEOF(sc *Scratch, tr *trackRuntime, trackKind Trac
 	}
 	cm := &p.machines[tr.curMachine]
 	allSubs := (tr.subEnteredMask &^ p.subNoEOFMask) &^ (sc.roleSkipSubs & p.subEOFOnlyMask)
+	if trackKind == TrackRaw {
+		allSubs &^= p.subPostDecodeEOFMask
+	}
 	var deferredSubs uint64
 	if sc.regionLane && sc.lazyEOFSubs != 0 {
 		deferredSubs = allSubs & sc.lazyEOFSubs
@@ -4256,6 +4259,9 @@ func (p *Program) finishDecodedAndB64Stage(data []byte, initCtx ContextFlag, opt
 			sc.Stats.HasFences = true
 		}
 	}
+	if p.subPostDecodeEOFMask != 0 {
+		p.finalizePostDecodeEOF(sc, data)
+	}
 
 	// Finalize Base64/priority-prefix extraction & execute TrackBase64 + B64Sketch12
 	if opts.EnableBase64Peek && !lv.noB64 {
@@ -4289,6 +4295,59 @@ func (p *Program) finishDecodedAndB64Stage(data []byte, initCtx ContextFlag, opt
 func (p *Program) finishAndTailScanStream(data []byte, startI int, initCtx ContextFlag, opts *StreamOptions, sc *Scratch, lv *scanLoopVars) {
 	p.finishRawAndDecodeStage(data, startI, initCtx, opts, sc, lv)
 	p.finishDecodedAndB64Stage(data, initCtx, opts, sc, lv)
+}
+
+// finalizePostDecodeEOF runs EOFOnly TrackRaw sub-machines marked PostDecodeEOF
+// after inline decoding and TrackDecoded finalization have completed.
+// Returns true when no sub-machine OnEOF executed (track remains clean).
+func (p *Program) finalizePostDecodeEOF(sc *Scratch, raw []byte) bool {
+	if p.subPostDecodeEOFMask == 0 {
+		return true
+	}
+	tr := &sc.rawTrack
+	sm := (tr.subEnteredMask & p.subPostDecodeEOFMask) &^ p.subNoEOFMask &^ (sc.roleSkipSubs & p.subEOFOnlyMask)
+	if sc.regionLane && sc.lazyEOFSubs != 0 {
+		lazy := sm & sc.lazyEOFSubs
+		tr.lazyEOFPending |= lazy
+		sm &^= lazy
+	}
+	if sm == 0 {
+		return true
+	}
+	n := len(raw)
+	if sm&p.subEOFGuardMask != 0 {
+		sm = p.filterGuardedSubs(sc, tr, TrackRaw, n, sm)
+	}
+	if sm == 0 {
+		return true
+	}
+	sc.actx = ActionCtx{
+		sc:        sc,
+		tr:        tr,
+		trackKind: TrackRaw,
+		raw:       raw,
+		trackBuf:  raw,
+		curByte:   0,
+		mFrom:     n,
+		mTo:       n,
+		rawFrom:   n,
+		rawTo:     n,
+	}
+	if (sc.regionLane || sc.filterEOF) && p.regionEOF != nil {
+		sm &= p.regionEOF(&sc.actx, sm, tr.subAccessMask) | ^p.subEOFOnlyMask
+		tr.freshSubs &^= sm
+		if sm == 0 {
+			return true
+		}
+	}
+	for sm != 0 {
+		id := bits.TrailingZeros64(sm)
+		sm &= sm - 1
+		if id < len(tr.subs) && tr.subs[id] != nil {
+			tr.subs[id].OnEOF(&sc.actx)
+		}
+	}
+	return false
 }
 
 func (sc *Scratch) updateQuoteBracket(b byte) {
@@ -4882,6 +4941,9 @@ func (p *Program) scanColumn(data []byte, initCtx ContextFlag, opts StreamOption
 			sc.morphemeDirty = true
 		}
 		p.finalizeTrackEOF(sc, &sc.rawTrack, TrackRaw, data, data)
+		if p.subPostDecodeEOFMask != 0 {
+			p.finalizePostDecodeEOF(sc, data)
+		}
 		if !opts.SkipLegacyMaterialize {
 			p.materializeLegacyOutputs(sc)
 		}
@@ -5190,6 +5252,8 @@ func (p *Program) scanStreamArenaWS(inputs [][]byte, initCtx ContextFlag, opts S
 			}
 			if (opts.EnableInlineDecode && sc.Stats.HasDecoded) || (opts.EnableBase64Peek && sc.Stats.B64Len > 0) || !opts.SkipLegacyMaterialize {
 				p.finishDecodedAndB64Stage(ws.bData[k], initCtx, &opts, sc, &ws.bLV[k])
+			} else if p.subPostDecodeEOFMask != 0 {
+				p.finalizePostDecodeEOF(sc, ws.bData[k])
 			}
 		}
 		clear(ws.bData[:bCount])

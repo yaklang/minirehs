@@ -280,6 +280,35 @@ func (w *pkWorkerNative) populateRegionEOFLane(cp *C.pk_plan, z *C.pk_action_zer
 	st.Spaces = int(z.spaces)
 	st.RawMaxWSRun = int(z.max_ws_run)
 	st.Freq['>'] = uint16(z.freq_gt)
+	if z.track_only == 0 {
+		st.ValidUTF8 = z.valid_utf8 != 0
+		st.Ctrls = int(z.ctrls)
+		st.RawMaxBracketNest = int(z.raw_max_nest)
+		st.HighBytes = int(z.high_bytes)
+		st.Backslashes = int(z.backslashes)
+		st.QuotesSingle = int(z.q_single)
+		st.QuotesDouble = int(z.q_double)
+		st.QuotesTick = int(z.q_tick)
+		st.RepeatAdj = int(z.repeat_adj)
+		st.Freq['-'] = uint16(z.freq_dash)
+	} else {
+		st.ValidUTF8 = true
+		st.Ctrls = 0
+		st.RawMaxBracketNest = 0
+		st.HighBytes = 0
+		st.Backslashes = 0
+		st.QuotesSingle = 0
+		st.QuotesDouble = 0
+		st.QuotesTick = 0
+		st.RepeatAdj = 0
+		st.Freq['-'] = 0
+	}
+	st.CommentHits = 0
+	st.HexUniEsc = 0
+	st.URLEncBytes = 0
+	st.HTMLEntCount = 0
+	st.EvasionUnicodeHits = 0
+	st.LatinFoldHits = 0
 	st.NullBytes = 0
 	st.HasDecoded = false
 	st.HasFences = false
@@ -827,8 +856,10 @@ func (w *pkWorkerNative) runDecZeroPendingEOF(
 	normSlice []byte,
 ) int {
 	zl := w.zeroLane
-	// 1. Evaluate raw pending EOF subs (with decoded stats visible in zl.Stats).
-	if z.pending_eof_subs != 0 {
+	rawPre := uint64(z.pending_eof_subs) &^ ap.prog.subPostDecodeEOFMask
+	rawPost := uint64(z.pending_eof_subs) & ap.prog.subPostDecodeEOFMask
+
+	evalRawSubs := func(rawMask uint64) int {
 		w.populateRegionEOFLane(cp, z)
 		w.populateDecZeroStats(dz)
 		tr := &zl.rawTrack
@@ -838,111 +869,117 @@ func (w *pkWorkerNative) runDecZeroPendingEOF(
 			raw: evalSlice, trackBuf: evalSlice,
 			mFrom: evalLen, mTo: evalLen, rawFrom: evalLen, rawTo: evalLen,
 		}
-		rem := uint64(z.pending_eof_subs)
+		rem := rawMask
 		if ap.prog.regionEOF != nil {
 			rem = ap.prog.regionEOF(&zl.actx, rem, 0)
 		}
-		if rem != 0 {
-			if z.dirty_regs_overflow != 0 {
-				w.clearLoadedZeroRegs(cp, z)
-				zl.Stats.Freq['>'] = 0
-				w.clearDecZeroStats()
-				return 2
+		if rem == 0 {
+			w.clearLoadedZeroRegs(cp, z)
+			zl.Stats.Freq['>'] = 0
+			w.clearDecZeroStats()
+			return 0
+		}
+		if z.dirty_regs_overflow != 0 {
+			w.clearLoadedZeroRegs(cp, z)
+			zl.Stats.Freq['>'] = 0
+			w.clearDecZeroStats()
+			return 2
+		}
+		st := &zl.Stats
+		st.ValidUTF8 = z.valid_utf8 != 0
+		st.HighBytes = int(z.high_bytes)
+		st.Ctrls = int(z.ctrls)
+		st.RawDecodeFlags = DecodeFlags(z.raw_decode_flags)
+		st.Alphas = int(z.alphas)
+		st.Digits = int(z.digits)
+		st.Slashes = int(z.slashes)
+		st.Backslashes = int(z.backslashes)
+		st.QuotesSingle = int(z.q_single)
+		st.QuotesDouble = int(z.q_double)
+		st.QuotesTick = int(z.q_tick)
+		st.RawIndentedLines = int(z.indented_lines)
+		st.Freq['.'] = uint16(z.freq_dot)
+		st.Freq['-'] = uint16(z.freq_dash)
+		st.Freq['_'] = uint16(z.freq_under)
+		st.Freq['"'] = uint16(z.q_double)
+		st.Freq['/'] = uint16(z.slashes)
+		tr.dirtySlotMask = [2]uint64{}
+		tr.dirtyChainMask = [DirtyChainWords]uint64{}
+		tr.dirtyRegMask = [2]uint64{}
+		tr.subAccessMask = 0
+		for sm := rem; sm != 0; {
+			id := bits.TrailingZeros64(sm)
+			sm &= sm - 1
+			if id < len(tr.subs) && tr.subs[id] != nil {
+				tr.subs[id].OnEOF(&zl.actx)
 			}
-			st := &zl.Stats
-			st.ValidUTF8 = z.valid_utf8 != 0
-			st.HighBytes = int(z.high_bytes)
-			st.Ctrls = int(z.ctrls)
-			st.RawDecodeFlags = DecodeFlags(z.raw_decode_flags)
-			st.Alphas = int(z.alphas)
-			st.Digits = int(z.digits)
-			st.Slashes = int(z.slashes)
-			st.Backslashes = int(z.backslashes)
-			st.QuotesSingle = int(z.q_single)
-			st.QuotesDouble = int(z.q_double)
-			st.QuotesTick = int(z.q_tick)
-			st.RawIndentedLines = int(z.indented_lines)
-			st.Freq['.'] = uint16(z.freq_dot)
-			st.Freq['-'] = uint16(z.freq_dash)
-			st.Freq['_'] = uint16(z.freq_under)
-			st.Freq['"'] = uint16(z.q_double)
-			st.Freq['/'] = uint16(z.slashes)
-			tr.dirtySlotMask = [2]uint64{}
-			tr.dirtyChainMask = [DirtyChainWords]uint64{}
-			tr.dirtyRegMask = [2]uint64{}
-			tr.subAccessMask = 0
-			for sm := rem; sm != 0; {
-				id := bits.TrailingZeros64(sm)
-				sm &= sm - 1
-				if id < len(tr.subs) && tr.subs[id] != nil {
-					tr.subs[id].OnEOF(&zl.actx)
-				}
-			}
-			touchedSubs := rem | tr.subAccessMask
-			w.zeroPrevDirty |= tr.dirtyFlagWords
-			hasCapture := cp.act.has_zero_capture_reg != 0
-			captureRID := int(cp.act.zero_capture_reg)
-			var rawCaptureVal int32
-			rawActive := (tr.dirtySlotMask[0]|tr.dirtySlotMask[1]) != 0 || tr.dirtyChainMask != [DirtyChainWords]uint64{}
-			if !rawActive {
-				for rw := 0; rw < len(tr.dirtyRegMask) && !rawActive; rw++ {
-					for rm := tr.dirtyRegMask[rw]; rm != 0; rm &= rm - 1 {
-						rid := rw*64 + bits.TrailingZeros64(rm)
-						if v := tr.regs[rid]; v != 0 {
-							if hasCapture && rid == captureRID {
-								rawCaptureVal = v
-								continue
-							}
-							rawActive = true
-							break
+		}
+		touchedSubs := rem | tr.subAccessMask
+		w.zeroPrevDirty |= tr.dirtyFlagWords
+		hasCapture := cp.act.has_zero_capture_reg != 0
+		captureRID := int(cp.act.zero_capture_reg)
+		var rawCaptureVal int32
+		rawActive := (tr.dirtySlotMask[0]|tr.dirtySlotMask[1]) != 0 || tr.dirtyChainMask != [DirtyChainWords]uint64{}
+		if !rawActive {
+			for rw := 0; rw < len(tr.dirtyRegMask) && !rawActive; rw++ {
+				for rm := tr.dirtyRegMask[rw]; rm != 0; rm &= rm - 1 {
+					rid := rw*64 + bits.TrailingZeros64(rm)
+					if v := tr.regs[rid]; v != 0 {
+						if hasCapture && rid == captureRID {
+							rawCaptureVal = v
+							continue
 						}
-					}
-				}
-			}
-			if !rawActive {
-				for fw := tr.dirtyFlagWords & ^uint32(cp.act.fact_word); fw != 0; {
-					wi := bits.TrailingZeros32(fw)
-					fw &= fw - 1
-					if (tr.flags[wi] & ^uint64(cp.act.zero_allow_flags[wi])) != 0 {
 						rawActive = true
 						break
 					}
 				}
 			}
-			if rawActive {
-				for sw := 0; sw < 2; sw++ {
-					for sm := tr.dirtySlotMask[sw]; sm != 0; sm &= sm - 1 {
-						tr.slots[sw*64+bits.TrailingZeros64(sm)] = 0
-					}
-					tr.dirtySlotMask[sw] = 0
-				}
-				if tr.dirtyChainMask != [DirtyChainWords]uint64{} {
-					tr.resetCore(ap.prog.numChains, ap.prog.totalStepSlots, 0, ap.prog)
-					w.zeroPrevDirty = 0
-				}
-				w.zeroEOFSubs = touchedSubs
-				w.zeroFreqFull = false
-				w.cleanupZeroEOFReady(cp, z)
-				w.clearDecZeroStats()
-				return 2
-			}
-			for fw := tr.dirtyFlagWords; fw != 0; {
+		}
+		if !rawActive {
+			for fw := tr.dirtyFlagWords & ^uint32(cp.act.fact_word); fw != 0; {
 				wi := bits.TrailingZeros32(fw)
 				fw &= fw - 1
-				z.flags[wi] = C.uint64_t(tr.flags[wi])
+				if (tr.flags[wi] & ^uint64(cp.act.zero_allow_flags[wi])) != 0 {
+					rawActive = true
+					break
+				}
 			}
-			z.dirty_flag_words = C.uint32_t(tr.dirtyFlagWords)
-			z.capture_reg_val = C.int32_t(rawCaptureVal)
+		}
+		if rawActive {
+			for sw := 0; sw < 2; sw++ {
+				for sm := tr.dirtySlotMask[sw]; sm != 0; sm &= sm - 1 {
+					tr.slots[sw*64+bits.TrailingZeros64(sm)] = 0
+				}
+				tr.dirtySlotMask[sw] = 0
+			}
+			if tr.dirtyChainMask != [DirtyChainWords]uint64{} {
+				tr.resetCore(ap.prog.numChains, ap.prog.totalStepSlots, 0, ap.prog)
+				w.zeroPrevDirty = 0
+			}
 			w.zeroEOFSubs = touchedSubs
 			w.zeroFreqFull = false
 			w.cleanupZeroEOFReady(cp, z)
-		} else {
-			w.clearLoadedZeroRegs(cp, z)
-			zl.Stats.Freq['>'] = 0
-		}
-		if dz.dec_pending_eof_subs == 0 {
 			w.clearDecZeroStats()
-			return 0
+			return 2
+		}
+		for fw := tr.dirtyFlagWords; fw != 0; {
+			wi := bits.TrailingZeros32(fw)
+			fw &= fw - 1
+			z.flags[wi] = C.uint64_t(tr.flags[wi])
+		}
+		z.dirty_flag_words = C.uint32_t(tr.dirtyFlagWords)
+		z.capture_reg_val = C.int32_t(rawCaptureVal)
+		w.zeroEOFSubs = touchedSubs
+		w.zeroFreqFull = false
+		w.cleanupZeroEOFReady(cp, z)
+		w.clearDecZeroStats()
+		return 0
+	}
+
+	// 1. Evaluate pre-decode raw pending EOF subs.
+	if rawPre != 0 {
+		if rc := evalRawSubs(rawPre); rc != 0 {
+			return rc
 		}
 	}
 
@@ -1025,90 +1062,107 @@ func (w *pkWorkerNative) runDecZeroPendingEOF(
 		}
 		if rem == 0 {
 			clearDecRegs()
-			return 0
-		}
-		if dz.dec_dirty_regs_overflow != 0 {
-			clearDecRegs()
-			return 2
-		}
-		dtr.dirtySlotMask = [2]uint64{}
-		dtr.dirtyChainMask = [DirtyChainWords]uint64{}
-		dtr.dirtyRegMask = [2]uint64{}
-		dtr.subAccessMask = 0
-		for sm := rem; sm != 0; {
-			id := bits.TrailingZeros64(sm)
-			sm &= sm - 1
-			if id < len(dtr.subs) && dtr.subs[id] != nil {
-				dtr.subs[id].OnEOF(&zl.actx)
+		} else {
+			if dz.dec_dirty_regs_overflow != 0 {
+				clearDecRegs()
+				return 2
 			}
-		}
-		touchedSubs := rem | dtr.subAccessMask
-		w.zeroDecPrevDirty |= dtr.dirtyFlagWords
-		hasCapture := cp.act.has_zero_capture_reg != 0
-		captureRID := int(cp.act.zero_capture_reg)
-		var decCaptureVal int32
-		decActive := (dtr.dirtySlotMask[0]|dtr.dirtySlotMask[1]) != 0 || dtr.dirtyChainMask != [DirtyChainWords]uint64{}
-		if !decActive {
-			for rw := 0; rw < len(dtr.dirtyRegMask) && !decActive; rw++ {
-				for rm := dtr.dirtyRegMask[rw]; rm != 0; rm &= rm - 1 {
-					rid := rw*64 + bits.TrailingZeros64(rm)
-					if v := dtr.regs[rid]; v != 0 {
-						if hasCapture && rid == captureRID {
-							decCaptureVal = v
-							continue
+			dtr.dirtySlotMask = [2]uint64{}
+			dtr.dirtyChainMask = [DirtyChainWords]uint64{}
+			dtr.dirtyRegMask = [2]uint64{}
+			dtr.subAccessMask = 0
+			for sm := rem; sm != 0; {
+				id := bits.TrailingZeros64(sm)
+				sm &= sm - 1
+				if id < len(dtr.subs) && dtr.subs[id] != nil {
+					dtr.subs[id].OnEOF(&zl.actx)
+				}
+			}
+			touchedSubs := rem | dtr.subAccessMask
+			w.zeroDecPrevDirty |= dtr.dirtyFlagWords
+			hasCapture := cp.act.has_zero_capture_reg != 0
+			captureRID := int(cp.act.zero_capture_reg)
+			var decCaptureVal int32
+			decActive := (dtr.dirtySlotMask[0]|dtr.dirtySlotMask[1]) != 0 || dtr.dirtyChainMask != [DirtyChainWords]uint64{}
+			if !decActive {
+				for rw := 0; rw < len(dtr.dirtyRegMask) && !decActive; rw++ {
+					for rm := dtr.dirtyRegMask[rw]; rm != 0; rm &= rm - 1 {
+						rid := rw*64 + bits.TrailingZeros64(rm)
+						if v := dtr.regs[rid]; v != 0 {
+							if hasCapture && rid == captureRID {
+								decCaptureVal = v
+								continue
+							}
+							decActive = true
+							break
 						}
+					}
+				}
+			}
+			if !decActive {
+				for fw := dtr.dirtyFlagWords & ^uint32(cp.act.fact_word); fw != 0; {
+					wi := bits.TrailingZeros32(fw)
+					fw &= fw - 1
+					if (dtr.flags[wi] & ^uint64(cp.act.zero_allow_flags[wi])) != 0 {
 						decActive = true
 						break
 					}
 				}
 			}
-		}
-		if !decActive {
-			for fw := dtr.dirtyFlagWords & ^uint32(cp.act.fact_word); fw != 0; {
-				wi := bits.TrailingZeros32(fw)
-				fw &= fw - 1
-				if (dtr.flags[wi] & ^uint64(cp.act.zero_allow_flags[wi])) != 0 {
-					decActive = true
-					break
+			if !decActive {
+				for fw := dtr.dirtyFlagWords; fw != 0; {
+					wi := bits.TrailingZeros32(fw)
+					fw &= fw - 1
+					dz.dec_flags[wi] = C.uint64_t(dtr.flags[wi])
+				}
+				dz.dec_dirty_flag_words = C.uint32_t(dtr.dirtyFlagWords)
+				dz.dec_capture_reg_val = C.int32_t(decCaptureVal)
+			}
+			for sw := 0; sw < 2; sw++ {
+				for sm := dtr.dirtySlotMask[sw]; sm != 0; sm &= sm - 1 {
+					dtr.slots[sw*64+bits.TrailingZeros64(sm)] = 0
+				}
+				dtr.dirtySlotMask[sw] = 0
+			}
+			if dtr.dirtyChainMask != [DirtyChainWords]uint64{} {
+				dtr.resetCore(ap.prog.numChains, ap.prog.totalStepSlots, 0, ap.prog)
+				w.zeroDecPrevDirty = 0
+			}
+			for rw := 0; rw < len(dtr.dirtyRegMask); rw++ {
+				for rm := dtr.dirtyRegMask[rw]; rm != 0; rm &= rm - 1 {
+					dtr.regs[rw*64+bits.TrailingZeros64(rm)] = 0
+				}
+				dtr.dirtyRegMask[rw] = 0
+			}
+			for sm := touchedSubs; sm != 0; {
+				id := bits.TrailingZeros64(sm)
+				sm &= sm - 1
+				if id < len(dtr.subs) && dtr.subs[id] != nil {
+					dtr.subs[id].Reset()
 				}
 			}
-		}
-		if !decActive {
-			for fw := dtr.dirtyFlagWords; fw != 0; {
-				wi := bits.TrailingZeros32(fw)
-				fw &= fw - 1
-				dz.dec_flags[wi] = C.uint64_t(dtr.flags[wi])
+			dtr.subAccessMask = 0
+			clearDecRegs()
+			if decActive {
+				return 2
 			}
-			dz.dec_dirty_flag_words = C.uint32_t(dtr.dirtyFlagWords)
-			dz.dec_capture_reg_val = C.int32_t(decCaptureVal)
 		}
-		for sw := 0; sw < 2; sw++ {
-			for sm := dtr.dirtySlotMask[sw]; sm != 0; sm &= sm - 1 {
-				dtr.slots[sw*64+bits.TrailingZeros64(sm)] = 0
+	}
+
+	// 3. Evaluate post-decode raw pending EOF subs (decTrack is guaranteed zero-active).
+	if rawPost != 0 {
+		if dtr := zl.decTrack.trackRuntime; dtr != nil && w.zeroDecPrevDirty != 0 {
+			for pf := w.zeroDecPrevDirty; pf != 0; {
+				wi := bits.TrailingZeros32(pf)
+				pf &= pf - 1
+				dtr.flags[wi] = 0
+				dtr.unfFlags[wi] = 0
 			}
-			dtr.dirtySlotMask[sw] = 0
-		}
-		if dtr.dirtyChainMask != [DirtyChainWords]uint64{} {
-			dtr.resetCore(ap.prog.numChains, ap.prog.totalStepSlots, 0, ap.prog)
+			dtr.dirtyFlagWords = 0
 			w.zeroDecPrevDirty = 0
 		}
-		for rw := 0; rw < len(dtr.dirtyRegMask); rw++ {
-			for rm := dtr.dirtyRegMask[rw]; rm != 0; rm &= rm - 1 {
-				dtr.regs[rw*64+bits.TrailingZeros64(rm)] = 0
-			}
-			dtr.dirtyRegMask[rw] = 0
-		}
-		for sm := touchedSubs; sm != 0; {
-			id := bits.TrailingZeros64(sm)
-			sm &= sm - 1
-			if id < len(dtr.subs) && dtr.subs[id] != nil {
-				dtr.subs[id].Reset()
-			}
-		}
-		dtr.subAccessMask = 0
-		clearDecRegs()
-		if decActive {
-			return 2
+		if rc := evalRawSubs(rawPost); rc != 0 {
+			return rc
 		}
 	}
 	return 0
@@ -2337,6 +2391,9 @@ func buildPKPlanNative(k *PacketKernel, fp *FlowPlan, src *flowSource, mp *Machi
 			capPlan.long_skip_subs = capPlan.short_skip_subs
 			capPlan.long_auto_subs = capPlan.short_auto_subs
 		}
+		for pi := 0; pi < flowParts; pi++ {
+			capPlan.part_skip_subs[pi] = C.uint64_t(fp.fields[pi].skipSubs)
+		}
 		capPlan.sub_no_eof_mask = C.uint64_t(pr.subNoEOFMask)
 		capPlan.sub_eof_only_mask = C.uint64_t(pr.subEOFOnlyMask)
 		capPlan.sub_eof_guard_mask = C.uint64_t(pr.subEOFGuardMask)
@@ -3532,6 +3589,7 @@ func (r *FlowCursor) feedPacketKernelSlowField(
 		))
 		if sampledLen >= 0 {
 			x.actions.bindOwnedRaw(route.actions, dstBuf[:sampledLen])
+			x.actions.skipSubs = route.skipSubs
 			x.actions.trackOnly = false
 			x.actions.compactStats = false
 			x.actions.trackRejected = false
@@ -3579,6 +3637,7 @@ func (r *FlowCursor) feedPacketKernelSlowField(
 		}
 	}
 	x.actions.bindBorrowedRaw(route.actions, evalSlice)
+	x.actions.skipSubs = route.skipSubs
 	x.actions.trackOnly = false
 	x.actions.compactStats = false
 	x.actions.trackRejected = false
@@ -3763,6 +3822,7 @@ func (r *FlowCursor) feedPacketKernelSlowField(
 			tv.Surface.WindowKnown = true
 		}
 		x.actions.bindBorrowedRaw(route.actions, evalSlice)
+		x.actions.skipSubs = route.skipSubs
 		x.deliverWithSel(dst, &f.stats, fold, false, 0, SurfaceFacts{})
 		curStatus |= x.actions.status
 		return curStatus, derivedUsed
@@ -3832,8 +3892,9 @@ func (r *FlowCursor) feedPacketKernelSlowField(
 		}
 		tr := &el.rawTrack
 		tr.trackKind = TrackRaw
-		tr.skipSubMask = effPlan.options.SkipSubMachines
-		tr.activateSubs(effPlan.loop.autoSubs, effPlan.loop.liveSubs)
+		el.roleSkipSubs = route.skipSubs
+		tr.skipSubMask = effPlan.options.SkipSubMachines | route.skipSubs
+		tr.activateSubs(effPlan.loop.autoSubs&^route.skipSubs, effPlan.loop.liveSubs&^route.skipSubs)
 		tr.activeProdMask = uint64(eres.live_pre_prod)
 		tr.activeDFAMask = uint64(eres.live_pre_dfa)
 		tr.dfaEnteredMask = uint64(eres.live_pre_dfa)
@@ -3913,6 +3974,7 @@ func (r *FlowCursor) feedPacketKernelSlowField(
 		el.actionSketchKeyOff = 0
 		el.actionSketchPacked = 0
 		el.actionSketchArena = false
+		el.roleSkipSubs = 0
 		a.lane, a.owner = savedLane, savedOwner
 		w.execClean = false
 		return curStatus, derivedUsed
