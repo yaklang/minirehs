@@ -132,7 +132,7 @@ func TestColdEvalElementParityAndZeroAlloc(t *testing.T) {
 	}
 	plan, err := CompileElements(ElementSpec{
 		Limit: 512, MaxDepth: 4, Instruction: "dialect",
-		Attributes: attrs,
+		Attributes:   attrs,
 		InAttributes: mask, Markers: []string{"<Box", "</Box>", "<node"},
 		AttributePairs: &DeclBlockSpec{
 			KeyClassifier: keys, ValClassifier: vals, Delim: ':', SplitSemicolon: true, MaxBytes: 256,
