@@ -1020,7 +1020,7 @@ void ragel_pk_worker_free(pk_worker *w) {
 static int pk_ensure_action_cap(pk_worker *w) {
     if (w->action_len < w->action_cap) return 1;
     uint32_t ncap = w->action_cap * 2u;
-    if (ncap > 2048u) ncap = 2048u;
+    if (ncap > 16384u) ncap = 16384u;
     if (ncap <= w->action_cap) return 0;
     int32_t *na = (int32_t *)realloc(w->action_idxs, (size_t)ncap * sizeof(int32_t));
     if (!na) return 0;
@@ -1032,7 +1032,7 @@ static int pk_ensure_action_cap(pk_worker *w) {
 static int pk_ensure_zero_cap(pk_worker *w) {
     if (w->zero_len < w->zero_cap) return 1;
     uint32_t ncap = w->zero_cap * 2u;
-    if (ncap > 2048u) ncap = 2048u;
+    if (ncap > 16384u) ncap = 16384u;
     if (ncap <= w->zero_cap) return 0;
     pk_action_zero_out *nz = (pk_action_zero_out *)realloc(w->out_zero_acts, (size_t)ncap * sizeof(pk_action_zero_out));
     if (!nz) return 0;
@@ -1072,7 +1072,7 @@ static int pk_ensure_sketch_keys_cap(pk_worker *w, uint32_t need) {
 static int pk_ensure_field_cap(pk_worker *w) {
     if (w->out_len < w->out_cap) return 1;
     uint32_t ncap = w->out_cap * 2u;
-    if (ncap > 2048u) ncap = 2048u;
+    if (ncap > 16384u) ncap = 16384u;
     if (ncap <= w->out_cap) return 0;
     pk_field_rec *nf = (pk_field_rec *)realloc(w->out_fields, (size_t)ncap * sizeof(pk_field_rec));
     if (!nf) return 0;
@@ -1084,7 +1084,7 @@ static int pk_ensure_field_cap(pk_worker *w) {
 static int pk_ensure_surf_cap(pk_worker *w) {
     if (w->surf_len < w->surf_cap) return 1;
     uint32_t ncap = w->surf_cap * 2u;
-    if (ncap > 2048u) ncap = 2048u;
+    if (ncap > 16384u) ncap = 16384u;
     if (ncap <= w->surf_cap) return 0;
     pk_surface_out *ns = (pk_surface_out *)realloc(w->out_surfs, (size_t)ncap * sizeof(pk_surface_out));
     if (!ns) return 0;
@@ -1096,7 +1096,7 @@ static int pk_ensure_surf_cap(pk_worker *w) {
 static int pk_ensure_scalar_cap(pk_worker *w) {
     if (w->scalar_len < w->scalar_cap) return 1;
     uint32_t ncap = w->scalar_cap * 2u;
-    if (ncap > 2048u) ncap = 2048u;
+    if (ncap > 16384u) ncap = 16384u;
     if (ncap <= w->scalar_cap) return 0;
     pk_scalar_out *ns = (pk_scalar_out *)realloc(w->out_scalars, (size_t)ncap * sizeof(pk_scalar_out));
     if (!ns) return 0;
