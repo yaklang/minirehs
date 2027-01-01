@@ -1169,7 +1169,14 @@ func buildPKPlanNative(k *PacketKernel, fp *FlowPlan, src *flowSource, mp *Machi
 			if gp.lex.classSet&usedForClass != 0 || (gp.surface != nil && (gp.surface.Markers != 0 || gp.surface.Interior != 0)) {
 				fl |= C.PK_RF_NEED_LEX_ALWAYS
 			}
-			if gp.lex.classSet&^usedForClass != 0 {
+			var surfClasses Class
+			if gp.surface != nil {
+				mwords := (gp.surface.Markers | gp.surface.Interior) & gp.lex.ids
+				for mw := mwords; mw != 0; mw &= mw - 1 {
+					surfClasses |= gp.lex.classes[bits.TrailingZeros64(mw)]
+				}
+			}
+			if gp.lex.classSet&^(usedForClass|surfClasses) != 0 {
 				fl |= C.PK_RF_NEED_LEX_ALWAYS | C.PK_RF_NEED_LEX_CLASS
 			}
 			lxIdx, ok := addLex(&gp.lex)
