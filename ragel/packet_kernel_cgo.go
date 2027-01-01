@@ -26,9 +26,13 @@ type pkWorkerNative struct {
 	execLane      *Scratch
 	zeroLane      *Scratch
 	execOwner     *Program
-	execClean     bool
-	zeroPrevDirty uint32
-	compactZero   CompactZeroStats
+	execClean        bool
+	zeroPrevDirty    uint32
+	zeroDecPrevDirty uint32
+	zeroEOFSubs      uint64
+	zeroFreqFull     bool
+	compactZero      CompactZeroStats
+	compactDecZero   CompactDecZeroStats
 	sampleBands   [16]C.pk_sample_band
 	sampleBandCnt C.int32_t
 	sketchTmp     [12]float32
@@ -53,10 +57,14 @@ func (w *pkWorkerNative) ensureLanes(ap *FlowActionPlan) bool {
 		w.execOwner = p
 		w.execClean = false
 		w.zeroPrevDirty = 0
+		w.zeroDecPrevDirty = 0
 		el.actionEntropy = ap.histogramEntropy
 		zl.actionEntropy = ap.histogramEntropy
 		zl.rawTrack.trackKind = TrackRaw
 		zl.rawTrack.resetCore(p.numChains, p.totalStepSlots, 0, p)
+		zl.decTrack.ensure(p)
+		zl.decTrack.trackKind = TrackDecoded
+		zl.decTrack.resetCore(p.numChains, p.totalStepSlots, 0, p)
 		zl.Stats.HasDecoded = false
 		zl.Stats.B64Len = 0
 		zl.Stats.HasFences = false
@@ -111,6 +119,7 @@ func (w *pkWorkerNative) populateZeroLane(cp *C.pk_plan, ap *FlowActionPlan, z *
 			wi := bits.TrailingZeros32(pf)
 			pf &= pf - 1
 			tr.flags[wi] = 0
+			tr.unfFlags[wi] = 0
 		}
 	}
 	dfw := uint32(z.dirty_flag_words)
@@ -118,7 +127,9 @@ func (w *pkWorkerNative) populateZeroLane(cp *C.pk_plan, ap *FlowActionPlan, z *
 	for fw := dfw; fw != 0; {
 		wi := bits.TrailingZeros32(fw)
 		fw &= fw - 1
-		tr.flags[wi] = uint64(z.flags[wi])
+		v := uint64(z.flags[wi])
+		tr.flags[wi] = v
+		tr.unfFlags[wi] = v
 	}
 	w.zeroPrevDirty = dfw
 
@@ -221,8 +232,14 @@ func (w *pkWorkerNative) populateRegionEOFLane(cp *C.pk_plan, z *C.pk_action_zer
 	zl := w.zeroLane
 	tr := &zl.rawTrack
 	st := &zl.Stats
-	for ri := 0; ri < int(cp.act.num_region_eof_regs); ri++ {
-		tr.regs[cp.act.region_eof_regs[ri]] = int32(z.region_eof_reg_vals[ri])
+	if z.track_only != 0 || z.dirty_regs_overflow != 0 {
+		for ri := 0; ri < int(cp.act.num_region_eof_regs); ri++ {
+			tr.regs[cp.act.region_eof_regs[ri]] = int32(z.region_eof_reg_vals[ri])
+		}
+	} else {
+		for ri := 0; ri < int(z.num_dirty_regs); ri++ {
+			tr.regs[z.dirty_reg_ids[ri]] = int32(z.dirty_reg_vals[ri])
+		}
 	}
 	zl.statsDirtyMorph = true
 	if pf := w.zeroPrevDirty; pf != 0 {
@@ -230,6 +247,7 @@ func (w *pkWorkerNative) populateRegionEOFLane(cp *C.pk_plan, z *C.pk_action_zer
 			wi := bits.TrailingZeros32(pf)
 			pf &= pf - 1
 			tr.flags[wi] = 0
+			tr.unfFlags[wi] = 0
 		}
 	}
 	dfw := uint32(z.dirty_flag_words)
@@ -237,7 +255,9 @@ func (w *pkWorkerNative) populateRegionEOFLane(cp *C.pk_plan, z *C.pk_action_zer
 	for fw := dfw; fw != 0; {
 		wi := bits.TrailingZeros32(fw)
 		fw &= fw - 1
-		tr.flags[wi] = uint64(z.flags[wi])
+		v := uint64(z.flags[wi])
+		tr.flags[wi] = v
+		tr.unfFlags[wi] = v
 	}
 	w.zeroPrevDirty = dfw
 	st.BytesTotal = int(z.bytes_total)
@@ -262,6 +282,301 @@ func (w *pkWorkerNative) populateRegionEOFLane(cp *C.pk_plan, z *C.pk_action_zer
 	st.Freq['>'] = uint16(z.freq_gt)
 	st.NullBytes = 0
 	st.HasDecoded = false
+	st.HasFences = false
+	st.B64Len = 0
+}
+
+func (w *pkWorkerNative) clearLoadedZeroRegs(cp *C.pk_plan, z *C.pk_action_zero_out) {
+	tr := &w.zeroLane.rawTrack
+	if z.track_only != 0 || z.dirty_regs_overflow != 0 {
+		for ri := 0; ri < int(cp.act.num_region_eof_regs); ri++ {
+			tr.regs[cp.act.region_eof_regs[ri]] = 0
+		}
+	} else {
+		for ri := 0; ri < int(z.num_dirty_regs); ri++ {
+			tr.regs[z.dirty_reg_ids[ri]] = 0
+		}
+	}
+}
+
+// runZeroPendingEOF evaluates regionEOF and, when non-empty on a full
+// PK_OUT_ACTION_ZERO record, executes the remaining EOFOnly() submachines
+// directly on w.zeroLane without re-scanning evalSlice in C99.
+// Returns:
+//
+//	0: zero-action clean (CommitZeroAction can proceed; w.zeroLane is clean)
+//	1: EOFOnly submachine emitted active flag/reg on w.zeroLane (ready for direct dispatch)
+//	2: fallback to full deliverWithSel required (w.zeroLane is clean)
+func (w *pkWorkerNative) runZeroPendingEOF(cp *C.pk_plan, ap *FlowActionPlan, z *C.pk_action_zero_out, evalSlice []byte) int {
+	w.populateRegionEOFLane(cp, z)
+	zl := w.zeroLane
+	tr := &zl.rawTrack
+	evalLen := len(evalSlice)
+	zl.actx = ActionCtx{
+		sc: zl, tr: tr, trackKind: TrackRaw,
+		raw: evalSlice, trackBuf: evalSlice,
+		mFrom: evalLen, mTo: evalLen, rawFrom: evalLen, rawTo: evalLen,
+	}
+	rem := uint64(z.pending_eof_subs)
+	if ap.prog.regionEOF != nil {
+		rem = ap.prog.regionEOF(&zl.actx, rem, 0)
+	}
+	if rem == 0 {
+		w.clearLoadedZeroRegs(cp, z)
+		zl.Stats.Freq['>'] = 0
+		return 0
+	}
+	if z.dirty_regs_overflow != 0 {
+		w.clearLoadedZeroRegs(cp, z)
+		zl.Stats.Freq['>'] = 0
+		return 2
+	}
+	st := &zl.Stats
+	if z.track_only != 0 {
+		st.ValidUTF8 = true
+		st.HighBytes = 0
+		st.Ctrls = 0
+		st.RawDecodeFlags = 0
+		st.Alphas = 0
+		st.Digits = 0
+		st.Slashes = 0
+		st.Backslashes = 0
+		st.QuotesSingle = 0
+		st.QuotesDouble = 0
+		st.QuotesTick = 0
+		st.RawIndentedLines = 0
+	} else {
+		st.ValidUTF8 = z.valid_utf8 != 0
+		st.HighBytes = int(z.high_bytes)
+		st.Ctrls = int(z.ctrls)
+		st.RawDecodeFlags = DecodeFlags(z.raw_decode_flags)
+		st.Alphas = int(z.alphas)
+		st.Digits = int(z.digits)
+		st.Slashes = int(z.slashes)
+		st.Backslashes = int(z.backslashes)
+		st.QuotesSingle = int(z.q_single)
+		st.QuotesDouble = int(z.q_double)
+		st.QuotesTick = int(z.q_tick)
+		st.RawIndentedLines = int(z.indented_lines)
+	}
+	st.CommentHits = 0
+	st.HexUniEsc = 0
+	st.URLEncBytes = 0
+	st.HTMLEntCount = 0
+	st.EvasionUnicodeHits = 0
+	st.BidiMarkHits = 0
+	st.NestedLayers = 0
+	if z.track_only == 0 {
+		st.Freq['.'] = uint16(z.freq_dot)
+		st.Freq['-'] = uint16(z.freq_dash)
+		st.Freq['_'] = uint16(z.freq_under)
+		st.Freq['"'] = uint16(z.q_double)
+		st.Freq['/'] = uint16(z.slashes)
+	}
+
+	tr.dirtySlotMask = [2]uint64{}
+	tr.dirtyChainMask = [DirtyChainWords]uint64{}
+	tr.dirtyRegMask = [2]uint64{}
+	tr.subAccessMask = 0
+
+	for sm := rem; sm != 0; {
+		id := bits.TrailingZeros64(sm)
+		sm &= sm - 1
+		if id < len(tr.subs) && tr.subs[id] != nil {
+			tr.subs[id].OnEOF(&zl.actx)
+		}
+	}
+
+	touchedSubs := rem | tr.subAccessMask
+	w.zeroPrevDirty |= tr.dirtyFlagWords
+
+	if (tr.dirtySlotMask[0]|tr.dirtySlotMask[1]) != 0 || tr.dirtyChainMask != [DirtyChainWords]uint64{} {
+		for sw := 0; sw < 2; sw++ {
+			for sm := tr.dirtySlotMask[sw]; sm != 0; sm &= sm - 1 {
+				tr.slots[sw*64+bits.TrailingZeros64(sm)] = 0
+			}
+			tr.dirtySlotMask[sw] = 0
+		}
+		if tr.dirtyChainMask != [DirtyChainWords]uint64{} {
+			tr.resetCore(ap.prog.numChains, ap.prog.totalStepSlots, 0, ap.prog)
+			w.zeroPrevDirty = 0
+		}
+		w.zeroEOFSubs = touchedSubs
+		w.zeroFreqFull = false
+		w.cleanupZeroEOFReady(cp, z)
+		return 2
+	}
+
+	hasCapture := cp.act.has_zero_capture_reg != 0
+	captureRID := int(cp.act.zero_capture_reg)
+	var captureVal int32
+	activeHit := false
+	for rw := 0; rw < len(tr.dirtyRegMask); rw++ {
+		for rm := tr.dirtyRegMask[rw]; rm != 0; rm &= rm - 1 {
+			rid := rw*64 + bits.TrailingZeros64(rm)
+			if v := tr.regs[rid]; v != 0 {
+				if hasCapture && rid == captureRID {
+					captureVal = v
+					continue
+				}
+				activeHit = true
+				break
+			}
+		}
+		if activeHit {
+			break
+		}
+	}
+	if !activeHit {
+		checkDropReject := z.track_only != 0 && cp.act.has_drop_reject != 0
+		for fw := tr.dirtyFlagWords & ^uint32(cp.act.fact_word); fw != 0; {
+			wi := bits.TrailingZeros32(fw)
+			fw &= fw - 1
+			fv := tr.flags[wi]
+			if (fv & ^uint64(cp.act.zero_allow_flags[wi])) != 0 ||
+				(checkDropReject && (fv&uint64(cp.act.drop_reject_flags[wi])) != 0) {
+				activeHit = true
+				break
+			}
+		}
+	}
+	if z.track_only != 0 && captureVal != 0 {
+		activeHit = true
+	}
+
+	if !activeHit {
+		for fw := tr.dirtyFlagWords; fw != 0; {
+			wi := bits.TrailingZeros32(fw)
+			fw &= fw - 1
+			z.flags[wi] = C.uint64_t(tr.flags[wi])
+		}
+		z.dirty_flag_words = C.uint32_t(tr.dirtyFlagWords)
+		z.capture_reg_val = C.int32_t(captureVal)
+		w.zeroEOFSubs = touchedSubs
+		w.zeroFreqFull = false
+		w.cleanupZeroEOFReady(cp, z)
+		return 0
+	}
+
+	w.zeroEOFSubs = touchedSubs
+	w.zeroFreqFull = false
+	if z.track_only != 0 {
+		w.cleanupZeroEOFReady(cp, z)
+		return 2
+	}
+	return 1
+}
+
+// populateZeroLaneBody completes w.zeroLane morphology/roles/trans/sketch/Freq
+// for an active EOFOnly hit without overwriting tr.flags, tr.unfFlags, or tr.regs.
+func (w *pkWorkerNative) populateZeroLaneBody(ap *FlowActionPlan, z *C.pk_action_zero_out, evalSlice []byte) {
+	zl := w.zeroLane
+	st := &zl.Stats
+	st.Uppers = int(z.uppers)
+	st.Lowers = int(z.lowers)
+	st.HexChars = int(z.hex_chars)
+	st.Vowels = int(z.vowels)
+	st.WeirdSpaces = int(z.weird_spaces)
+	st.B64Chars = int(z.b64_chars)
+	st.Symbols = int(z.symbols)
+	st.DistinctSyms = int(z.distinct_syms)
+	st.RepeatAdj = int(z.repeat_adj)
+	st.PeriodicAdj = int(z.periodic_adj)
+	st.TokenSwitches = int(z.token_switches)
+	st.CaseFlips = int(z.case_flips)
+	st.AlphaAdj = int(z.alpha_adj)
+	st.RawMaxBracketNest = int(z.raw_max_nest)
+	st.RawBracketImb = int(z.raw_bracket_imb)
+	st.LexBracketImb = int(z.raw_bracket_imb)
+	st.LexUnclosedQuote = (st.QuotesSingle&1) == 1 || (st.QuotesDouble&1) == 1 || (st.QuotesTick&1) == 1
+	zl.longestASCII = int(z.longest_ascii)
+	st.HasWinEntropy = z.has_win_entropy != 0
+	st.MinWinEntropy = float64(z.min_win_entropy)
+	st.MaxWinEntropy = float64(z.max_win_entropy)
+	for j := 0; j < 6; j++ {
+		st.HeadRoles[j] = int(z.head_roles[j])
+		st.TailRoles[j] = int(z.tail_roles[j])
+	}
+	for j := 0; j < 36; j++ {
+		st.Trans[j] = int(z.trans[j])
+	}
+	if z.sketch_deferred != 0 && z.sketch_key_len != 0 && w.cw.sketch_keys != nil {
+		off := uint32(z.sketch_key_off)
+		nw := uint32(z.sketch_key_len)
+		allKeys := unsafe.Slice((*uint32)(unsafe.Pointer(w.cw.sketch_keys)), off+nw)
+		zl.rawSketchKeys = allKeys[off : off+nw]
+		zl.packedRawKeys = true
+		zl.actionSketchKeyOff = off
+		zl.actionSketchPacked = uint16(z.bytes_total)
+		zl.actionSketchArena = true
+	} else {
+		zl.rawSketchKeys = nil
+		zl.packedRawKeys = false
+		zl.actionSketchKeyOff = 0
+		zl.actionSketchPacked = 0
+		zl.actionSketchArena = false
+		for j := 0; j < 12; j++ {
+			st.RawSketch12[j] = float32(z.raw_sketch12[j])
+		}
+	}
+	zl.cachedRawEntropy = float64(z.entropy)
+	zl.hasRawEntropy = z.has_entropy != 0
+	zl.actionEntropy = ap.histogramEntropy
+
+	st.Freq['>'] = 0
+	st.Freq['.'] = 0
+	st.Freq['-'] = 0
+	st.Freq['_'] = 0
+	st.Freq['"'] = 0
+	st.Freq['/'] = 0
+	for _, b := range evalSlice {
+		st.Freq[b]++
+	}
+	w.zeroFreqFull = true
+}
+
+func (w *pkWorkerNative) cleanupZeroEOFReady(cp *C.pk_plan, z *C.pk_action_zero_out) {
+	zl := w.zeroLane
+	tr := &zl.rawTrack
+	st := &zl.Stats
+	if w.zeroFreqFull {
+		for wi := 0; wi < 4; wi++ {
+			base := wi << 6
+			for m := uint64(z.raw_byte_mask[wi]); m != 0; m &= m - 1 {
+				st.Freq[base|bits.TrailingZeros64(m)] = 0
+			}
+		}
+		w.zeroFreqFull = false
+	} else {
+		st.Freq['>'] = 0
+		st.Freq['.'] = 0
+		st.Freq['-'] = 0
+		st.Freq['_'] = 0
+		st.Freq['"'] = 0
+		st.Freq['/'] = 0
+	}
+	w.clearLoadedZeroRegs(cp, z)
+	for rw := 0; rw < len(tr.dirtyRegMask); rw++ {
+		for rm := tr.dirtyRegMask[rw]; rm != 0; rm &= rm - 1 {
+			tr.regs[rw*64+bits.TrailingZeros64(rm)] = 0
+		}
+		tr.dirtyRegMask[rw] = 0
+	}
+	for sm := w.zeroEOFSubs; sm != 0; {
+		id := bits.TrailingZeros64(sm)
+		sm &= sm - 1
+		if id < len(tr.subs) && tr.subs[id] != nil {
+			tr.subs[id].Reset()
+		}
+	}
+	w.zeroEOFSubs = 0
+	tr.subAccessMask = 0
+	w.zeroPrevDirty |= tr.dirtyFlagWords
+	zl.rawSketchKeys = nil
+	zl.packedRawKeys = false
+	zl.actionSketchKeyOff = 0
+	zl.actionSketchPacked = 0
+	zl.actionSketchArena = false
 }
 
 func (w *pkWorkerNative) fillCompactZero(prog *Program, z *C.pk_action_zero_out, zeroIdx int32) *CompactZeroStats {
@@ -351,8 +666,449 @@ func (w *pkWorkerNative) fillCompactZero(prog *Program, z *C.pk_action_zero_out,
 	c.LongestASCII = int(z.longest_ascii)
 	c.FreqDot = uint16(z.freq_dot)
 	c.FreqDash = uint16(z.freq_dash)
+	c.FreqPct = uint16(z.freq_pct)
+	c.CaptureReg = int32(z.capture_reg_val)
 	c.RunHit = z.run_hit != 0
+	c.Dec = nil
 	return c
+}
+
+func (w *pkWorkerNative) fillCompactDecZero(prog *Program, z *C.pk_action_zero_out, dz *C.pk_action_dec_zero_out, zeroIdx int32) *CompactZeroStats {
+	c := w.fillCompactZero(prog, z, zeroIdx)
+	c.RawSketch12 = nil
+	c.Sketch = DeferredSketch12{}
+	d := &w.compactDecZero
+	d.prog = prog
+	d.NormByteMask[0] = uint64(dz.norm_byte_mask[0])
+	d.NormByteMask[1] = uint64(dz.norm_byte_mask[1])
+	d.NormByteMask[2] = uint64(dz.norm_byte_mask[2])
+	d.NormByteMask[3] = uint64(dz.norm_byte_mask[3])
+	d.Flags = (*[FlagWords]uint64)(unsafe.Pointer(&dz.dec_flags[0]))
+	d.NormSketch12 = (*[12]float32)(unsafe.Pointer(&dz.norm_sketch12[0]))
+	d.DirtyFlagWords = uint32(dz.dec_dirty_flag_words)
+	d.NormDecodeFlags = DecodeFlags(dz.norm_decode_flags)
+	d.NormTrim = TrackTrimStats{
+		FirstNonWS:   int(dz.nt_first_non_ws),
+		LastNonWS:    int(dz.nt_last_non_ws),
+		TrimLen:      int(dz.nt_trim_len),
+		LeadWS:       int(dz.nt_lead_ws),
+		TrailWS:      int(dz.nt_trail_ws),
+		FirstByte:    byte(dz.nt_first_byte),
+		LastByte:     byte(dz.nt_last_byte),
+		TrimSpaces:   int(dz.nt_trim_spaces),
+		TrimNewlines: int(dz.nt_trim_newlines),
+		LeadIdent64:  dz.nt_lead_ident64 != 0,
+	}
+	d.NormLen = int(dz.norm_len)
+	d.URLEncBytes = int(dz.url_enc_bytes)
+	d.HTMLEntCount = int(dz.html_ent_count)
+	d.HexUniEsc = int(dz.hex_uni_esc)
+	d.JSONASCIIEscapes = int(dz.json_ascii_escapes)
+	d.HTMLNumericASCII = int(dz.html_numeric_ascii)
+	d.EvasionUnicodeHits = int(dz.confusable_seq_hits)
+	d.BidiMarkHits = int(dz.bidi_mark_hits)
+	d.LatinFoldHits = int(dz.latin_fold_hits)
+	d.LatinInfixHits = int(dz.latin_infix_hits)
+	d.CommentHits = int(dz.comment_hits)
+	d.NullBytes = int(dz.null_bytes)
+	d.NestedLayers = int(dz.nested_layers)
+	d.NormDigits = int(dz.norm_digits)
+	d.NormAlphas = int(dz.norm_alphas)
+	d.NormVowels = int(dz.norm_vowels)
+	d.NormBlanks = int(dz.norm_blanks)
+	d.NormSpaces = int(dz.norm_spaces)
+	d.NormNewlines = int(dz.norm_newlines)
+	d.NormSlashes = int(dz.norm_slashes)
+	d.NormHighBytes = int(dz.norm_high_bytes)
+	d.NormLetterBytes = int(dz.norm_letter_bytes)
+	d.NormOverlongLeads = int(dz.norm_overlong_leads)
+	d.NormSymbols = int(dz.norm_symbols)
+	d.NormMaxWSRun = int(dz.nt_max_ws_run)
+	d.NormIndentedLines = int(dz.nt_indented_lines)
+	d.RawCatMask = uint16(dz.raw_cat_mask)
+	d.DecCatMask = uint16(dz.dec_cat_mask)
+	d.CaptureReg = int32(dz.dec_capture_reg_val)
+	d.NormValidUTF8 = dz.norm_valid_utf8 != 0
+	d.QueryPlusDecoded = dz.query_plus_decoded != 0
+	d.SingleLayerURL = dz.single_layer_url != 0
+	d.URLDecodedUpper = dz.url_decoded_upper != 0
+	c.Dec = d
+	return c
+}
+
+func (w *pkWorkerNative) populateDecZeroStats(dz *C.pk_action_dec_zero_out) {
+	w.zeroLane.statsDirtyNorm = true
+	st := &w.zeroLane.Stats
+	st.HasDecoded = true
+	st.NormLen = int(dz.norm_len)
+	st.NormByteMask[0] = uint64(dz.norm_byte_mask[0])
+	st.NormByteMask[1] = uint64(dz.norm_byte_mask[1])
+	st.NormByteMask[2] = uint64(dz.norm_byte_mask[2])
+	st.NormByteMask[3] = uint64(dz.norm_byte_mask[3])
+	st.NormTrim = TrackTrimStats{
+		FirstNonWS:   int(dz.nt_first_non_ws),
+		LastNonWS:    int(dz.nt_last_non_ws),
+		TrimLen:      int(dz.nt_trim_len),
+		LeadWS:       int(dz.nt_lead_ws),
+		TrailWS:      int(dz.nt_trail_ws),
+		FirstByte:    byte(dz.nt_first_byte),
+		LastByte:     byte(dz.nt_last_byte),
+		TrimSpaces:   int(dz.nt_trim_spaces),
+		TrimNewlines: int(dz.nt_trim_newlines),
+		LeadIdent64:  dz.nt_lead_ident64 != 0,
+	}
+	st.NormDecodeFlags = DecodeFlags(dz.norm_decode_flags)
+	st.NormPrefix = unpackPrefix(uint64(dz.norm_prefix_sum))
+	st.URLEncBytes = int(dz.url_enc_bytes)
+	st.HTMLEntCount = int(dz.html_ent_count)
+	st.HexUniEsc = int(dz.hex_uni_esc)
+	st.JSONASCIIEscapes = int(dz.json_ascii_escapes)
+	st.HTMLNumericASCII = int(dz.html_numeric_ascii)
+	st.EvasionUnicodeHits = int(dz.confusable_seq_hits)
+	st.BidiMarkHits = int(dz.bidi_mark_hits)
+	st.LatinFoldHits = int(dz.latin_fold_hits)
+	st.LatinInfixHits = int(dz.latin_infix_hits)
+	st.CommentHits = int(dz.comment_hits)
+	st.NullBytes = int(dz.null_bytes)
+	st.NestedLayers = int(dz.nested_layers)
+	st.NormDigits = int(dz.norm_digits)
+	st.NormAlphas = int(dz.norm_alphas)
+	st.NormVowels = int(dz.norm_vowels)
+	st.NormBlanks = int(dz.norm_blanks)
+	st.NormSpaces = int(dz.norm_spaces)
+	st.NormNewlines = int(dz.norm_newlines)
+	st.NormSlashes = int(dz.norm_slashes)
+	st.NormHighBytes = int(dz.norm_high_bytes)
+	st.NormLetterBytes = int(dz.norm_letter_bytes)
+	st.NormOverlongLeads = int(dz.norm_overlong_leads)
+	st.NormSymbols = int(dz.norm_symbols)
+	st.NormMaxWSRun = int(dz.nt_max_ws_run)
+	st.NormIndentedLines = int(dz.nt_indented_lines)
+	st.NormValidUTF8 = dz.norm_valid_utf8 != 0
+	st.QueryPlusDecoded = dz.query_plus_decoded != 0
+	st.SingleLayerURL = dz.single_layer_url != 0
+	st.URLDecodedUpper = dz.url_decoded_upper != 0
+}
+
+func (w *pkWorkerNative) clearDecZeroStats() {
+	w.zeroLane.statsDirtyNorm = false
+	st := &w.zeroLane.Stats
+	st.HasDecoded = false
+	st.NormLen = 0
+	st.NormByteMask = [4]uint64{}
+	st.NormTrim = TrackTrimStats{FirstNonWS: -1, LastNonWS: -1}
+	st.URLEncBytes = 0
+	st.HTMLEntCount = 0
+	st.HexUniEsc = 0
+	st.EvasionUnicodeHits = 0
+	st.BidiMarkHits = 0
+	st.CommentHits = 0
+	st.NullBytes = 0
+	st.NestedLayers = 0
+	st.QueryPlusDecoded = false
+	st.SingleLayerURL = false
+	st.URLDecodedUpper = false
+}
+
+// runDecZeroPendingEOF evaluates regionEOF and EOFOnly submachines on BOTH
+// TrackRaw (if z.pending_eof_subs != 0) and TrackDecoded (if dz.dec_pending_eof_subs != 0)
+// for a PK_OUT_ACTION_DEC_ZERO record.
+// Returns 0 if both tracks remain zero-effects (CommitZeroAction can proceed, w.zeroLane is clean),
+// or 2 if full deliverWithSel fallback is required (w.zeroLane is clean).
+func (w *pkWorkerNative) runDecZeroPendingEOF(
+	cp *C.pk_plan,
+	ap *FlowActionPlan,
+	z *C.pk_action_zero_out,
+	dz *C.pk_action_dec_zero_out,
+	evalSlice []byte,
+	normSlice []byte,
+) int {
+	zl := w.zeroLane
+	// 1. Evaluate raw pending EOF subs (with decoded stats visible in zl.Stats).
+	if z.pending_eof_subs != 0 {
+		w.populateRegionEOFLane(cp, z)
+		w.populateDecZeroStats(dz)
+		tr := &zl.rawTrack
+		evalLen := len(evalSlice)
+		zl.actx = ActionCtx{
+			sc: zl, tr: tr, trackKind: TrackRaw,
+			raw: evalSlice, trackBuf: evalSlice,
+			mFrom: evalLen, mTo: evalLen, rawFrom: evalLen, rawTo: evalLen,
+		}
+		rem := uint64(z.pending_eof_subs)
+		if ap.prog.regionEOF != nil {
+			rem = ap.prog.regionEOF(&zl.actx, rem, 0)
+		}
+		if rem != 0 {
+			if z.dirty_regs_overflow != 0 {
+				w.clearLoadedZeroRegs(cp, z)
+				zl.Stats.Freq['>'] = 0
+				w.clearDecZeroStats()
+				return 2
+			}
+			st := &zl.Stats
+			st.ValidUTF8 = z.valid_utf8 != 0
+			st.HighBytes = int(z.high_bytes)
+			st.Ctrls = int(z.ctrls)
+			st.RawDecodeFlags = DecodeFlags(z.raw_decode_flags)
+			st.Alphas = int(z.alphas)
+			st.Digits = int(z.digits)
+			st.Slashes = int(z.slashes)
+			st.Backslashes = int(z.backslashes)
+			st.QuotesSingle = int(z.q_single)
+			st.QuotesDouble = int(z.q_double)
+			st.QuotesTick = int(z.q_tick)
+			st.RawIndentedLines = int(z.indented_lines)
+			st.Freq['.'] = uint16(z.freq_dot)
+			st.Freq['-'] = uint16(z.freq_dash)
+			st.Freq['_'] = uint16(z.freq_under)
+			st.Freq['"'] = uint16(z.q_double)
+			st.Freq['/'] = uint16(z.slashes)
+			tr.dirtySlotMask = [2]uint64{}
+			tr.dirtyChainMask = [DirtyChainWords]uint64{}
+			tr.dirtyRegMask = [2]uint64{}
+			tr.subAccessMask = 0
+			for sm := rem; sm != 0; {
+				id := bits.TrailingZeros64(sm)
+				sm &= sm - 1
+				if id < len(tr.subs) && tr.subs[id] != nil {
+					tr.subs[id].OnEOF(&zl.actx)
+				}
+			}
+			touchedSubs := rem | tr.subAccessMask
+			w.zeroPrevDirty |= tr.dirtyFlagWords
+			hasCapture := cp.act.has_zero_capture_reg != 0
+			captureRID := int(cp.act.zero_capture_reg)
+			var rawCaptureVal int32
+			rawActive := (tr.dirtySlotMask[0]|tr.dirtySlotMask[1]) != 0 || tr.dirtyChainMask != [DirtyChainWords]uint64{}
+			if !rawActive {
+				for rw := 0; rw < len(tr.dirtyRegMask) && !rawActive; rw++ {
+					for rm := tr.dirtyRegMask[rw]; rm != 0; rm &= rm - 1 {
+						rid := rw*64 + bits.TrailingZeros64(rm)
+						if v := tr.regs[rid]; v != 0 {
+							if hasCapture && rid == captureRID {
+								rawCaptureVal = v
+								continue
+							}
+							rawActive = true
+							break
+						}
+					}
+				}
+			}
+			if !rawActive {
+				for fw := tr.dirtyFlagWords & ^uint32(cp.act.fact_word); fw != 0; {
+					wi := bits.TrailingZeros32(fw)
+					fw &= fw - 1
+					if (tr.flags[wi] & ^uint64(cp.act.zero_allow_flags[wi])) != 0 {
+						rawActive = true
+						break
+					}
+				}
+			}
+			if rawActive {
+				for sw := 0; sw < 2; sw++ {
+					for sm := tr.dirtySlotMask[sw]; sm != 0; sm &= sm - 1 {
+						tr.slots[sw*64+bits.TrailingZeros64(sm)] = 0
+					}
+					tr.dirtySlotMask[sw] = 0
+				}
+				if tr.dirtyChainMask != [DirtyChainWords]uint64{} {
+					tr.resetCore(ap.prog.numChains, ap.prog.totalStepSlots, 0, ap.prog)
+					w.zeroPrevDirty = 0
+				}
+				w.zeroEOFSubs = touchedSubs
+				w.zeroFreqFull = false
+				w.cleanupZeroEOFReady(cp, z)
+				w.clearDecZeroStats()
+				return 2
+			}
+			for fw := tr.dirtyFlagWords; fw != 0; {
+				wi := bits.TrailingZeros32(fw)
+				fw &= fw - 1
+				z.flags[wi] = C.uint64_t(tr.flags[wi])
+			}
+			z.dirty_flag_words = C.uint32_t(tr.dirtyFlagWords)
+			z.capture_reg_val = C.int32_t(rawCaptureVal)
+			w.zeroEOFSubs = touchedSubs
+			w.zeroFreqFull = false
+			w.cleanupZeroEOFReady(cp, z)
+		} else {
+			w.clearLoadedZeroRegs(cp, z)
+			zl.Stats.Freq['>'] = 0
+		}
+		if dz.dec_pending_eof_subs == 0 {
+			w.clearDecZeroStats()
+			return 0
+		}
+	}
+
+	// 2. Evaluate decoded pending EOF subs on zl.decTrack.
+	if dz.dec_pending_eof_subs != 0 {
+		if dz.has_norm_buf == 0 || zl.decTrack.trackRuntime == nil {
+			w.clearDecZeroStats()
+			return 2
+		}
+		dtr := zl.decTrack.trackRuntime
+		if dz.dec_dirty_regs_overflow != 0 {
+			for ri := 0; ri < int(cp.act.num_region_eof_regs); ri++ {
+				dtr.regs[cp.act.region_eof_regs[ri]] = int32(dz.dec_region_eof_reg_vals[ri])
+			}
+		} else {
+			for ri := 0; ri < int(dz.dec_num_dirty_regs); ri++ {
+				dtr.regs[dz.dec_dirty_reg_ids[ri]] = int32(dz.dec_dirty_reg_vals[ri])
+			}
+		}
+		if pf := w.zeroDecPrevDirty; pf != 0 {
+			for pf != 0 {
+				wi := bits.TrailingZeros32(pf)
+				pf &= pf - 1
+				dtr.flags[wi] = 0
+				dtr.unfFlags[wi] = 0
+			}
+		}
+		dfw := uint32(dz.dec_dirty_flag_words)
+		dtr.dirtyFlagWords = dfw
+		for fw := dfw; fw != 0; {
+			wi := bits.TrailingZeros32(fw)
+			fw &= fw - 1
+			v := uint64(dz.dec_flags[wi])
+			dtr.flags[wi] = v
+			dtr.unfFlags[wi] = v
+		}
+		w.zeroDecPrevDirty = dfw
+
+		// Also keep rawTrack flags & basic raw stats populated in case a decoded OnEOF inspects them.
+		w.populateRegionEOFLane(cp, z)
+		w.populateDecZeroStats(dz)
+		st := &zl.Stats
+		st.ValidUTF8 = z.valid_utf8 != 0
+		st.HighBytes = int(z.high_bytes)
+		st.Ctrls = int(z.ctrls)
+		st.RawDecodeFlags = DecodeFlags(z.raw_decode_flags)
+		st.Alphas = int(z.alphas)
+		st.Digits = int(z.digits)
+		st.Slashes = int(z.slashes)
+		st.Backslashes = int(z.backslashes)
+		st.QuotesSingle = int(z.q_single)
+		st.QuotesDouble = int(z.q_double)
+		st.QuotesTick = int(z.q_tick)
+		st.RawIndentedLines = int(z.indented_lines)
+
+		normLen := len(normSlice)
+		evalLen := len(evalSlice)
+		zl.actx = ActionCtx{
+			sc: zl, tr: dtr, trackKind: TrackDecoded,
+			raw: evalSlice, trackBuf: normSlice,
+			mFrom: normLen, mTo: normLen, rawFrom: evalLen, rawTo: evalLen,
+		}
+		rem := uint64(dz.dec_pending_eof_subs)
+		if ap.prog.regionEOF != nil {
+			rem = ap.prog.regionEOF(&zl.actx, rem, 0)
+		}
+		clearDecRegs := func() {
+			if dz.dec_dirty_regs_overflow != 0 {
+				for ri := 0; ri < int(cp.act.num_region_eof_regs); ri++ {
+					dtr.regs[cp.act.region_eof_regs[ri]] = 0
+				}
+			} else {
+				for ri := 0; ri < int(dz.dec_num_dirty_regs); ri++ {
+					dtr.regs[dz.dec_dirty_reg_ids[ri]] = 0
+				}
+			}
+			w.clearLoadedZeroRegs(cp, z)
+			zl.Stats.Freq['>'] = 0
+			w.clearDecZeroStats()
+		}
+		if rem == 0 {
+			clearDecRegs()
+			return 0
+		}
+		if dz.dec_dirty_regs_overflow != 0 {
+			clearDecRegs()
+			return 2
+		}
+		dtr.dirtySlotMask = [2]uint64{}
+		dtr.dirtyChainMask = [DirtyChainWords]uint64{}
+		dtr.dirtyRegMask = [2]uint64{}
+		dtr.subAccessMask = 0
+		for sm := rem; sm != 0; {
+			id := bits.TrailingZeros64(sm)
+			sm &= sm - 1
+			if id < len(dtr.subs) && dtr.subs[id] != nil {
+				dtr.subs[id].OnEOF(&zl.actx)
+			}
+		}
+		touchedSubs := rem | dtr.subAccessMask
+		w.zeroDecPrevDirty |= dtr.dirtyFlagWords
+		hasCapture := cp.act.has_zero_capture_reg != 0
+		captureRID := int(cp.act.zero_capture_reg)
+		var decCaptureVal int32
+		decActive := (dtr.dirtySlotMask[0]|dtr.dirtySlotMask[1]) != 0 || dtr.dirtyChainMask != [DirtyChainWords]uint64{}
+		if !decActive {
+			for rw := 0; rw < len(dtr.dirtyRegMask) && !decActive; rw++ {
+				for rm := dtr.dirtyRegMask[rw]; rm != 0; rm &= rm - 1 {
+					rid := rw*64 + bits.TrailingZeros64(rm)
+					if v := dtr.regs[rid]; v != 0 {
+						if hasCapture && rid == captureRID {
+							decCaptureVal = v
+							continue
+						}
+						decActive = true
+						break
+					}
+				}
+			}
+		}
+		if !decActive {
+			for fw := dtr.dirtyFlagWords & ^uint32(cp.act.fact_word); fw != 0; {
+				wi := bits.TrailingZeros32(fw)
+				fw &= fw - 1
+				if (dtr.flags[wi] & ^uint64(cp.act.zero_allow_flags[wi])) != 0 {
+					decActive = true
+					break
+				}
+			}
+		}
+		if !decActive {
+			for fw := dtr.dirtyFlagWords; fw != 0; {
+				wi := bits.TrailingZeros32(fw)
+				fw &= fw - 1
+				dz.dec_flags[wi] = C.uint64_t(dtr.flags[wi])
+			}
+			dz.dec_dirty_flag_words = C.uint32_t(dtr.dirtyFlagWords)
+			dz.dec_capture_reg_val = C.int32_t(decCaptureVal)
+		}
+		for sw := 0; sw < 2; sw++ {
+			for sm := dtr.dirtySlotMask[sw]; sm != 0; sm &= sm - 1 {
+				dtr.slots[sw*64+bits.TrailingZeros64(sm)] = 0
+			}
+			dtr.dirtySlotMask[sw] = 0
+		}
+		if dtr.dirtyChainMask != [DirtyChainWords]uint64{} {
+			dtr.resetCore(ap.prog.numChains, ap.prog.totalStepSlots, 0, ap.prog)
+			w.zeroDecPrevDirty = 0
+		}
+		for rw := 0; rw < len(dtr.dirtyRegMask); rw++ {
+			for rm := dtr.dirtyRegMask[rw]; rm != 0; rm &= rm - 1 {
+				dtr.regs[rw*64+bits.TrailingZeros64(rm)] = 0
+			}
+			dtr.dirtyRegMask[rw] = 0
+		}
+		for sm := touchedSubs; sm != 0; {
+			id := bits.TrailingZeros64(sm)
+			sm &= sm - 1
+			if id < len(dtr.subs) && dtr.subs[id] != nil {
+				dtr.subs[id].Reset()
+			}
+		}
+		dtr.subAccessMask = 0
+		clearDecRegs()
+		if decActive {
+			return 2
+		}
+	}
+	return 0
 }
 
 func newPKWorkerNative(initialFields uint32) *pkWorkerNative {
@@ -1710,6 +2466,10 @@ func buildPKPlanNative(k *PacketKernel, fp *FlowPlan, src *flowSource, mp *Machi
 			}
 		}
 		capPlan.zero_ignore_cats = boolToU8(opts.ZeroIgnoreCategories)
+		if opts.HasZeroCaptureReg {
+			capPlan.has_zero_capture_reg = 1
+			capPlan.zero_capture_reg = C.uint16_t(opts.ZeroCaptureReg)
+		}
 		for ri, reg := range opts.ZeroCheckRegs {
 			if ri >= 16 {
 				break
@@ -1922,6 +2682,7 @@ func (r *FlowCursor) feedPacketKernel(k *PacketKernel, src []byte) (int, bool) {
 	for batchStart < nf {
 		batchEnd := int(eres.next_idx)
 		hasLive := eres.has_live != 0
+		hasMoreActions := eres.has_more_actions != 0
 		needChainReset := !hasLive && batchEnd < nf
 		if needChainReset {
 			// Rare chain hit on a dropped role during track-only screening:
@@ -1932,6 +2693,14 @@ func (r *FlowCursor) feedPacketKernel(k *PacketKernel, src []byte) (int, bool) {
 		var zeroActs []C.pk_action_zero_out
 		if eres.num_zero_acts > 0 {
 			zeroActs = unsafe.Slice(cw.out_zero_acts, int(eres.num_zero_acts))
+		}
+		var decZeroActs []C.pk_action_dec_zero_out
+		if eres.num_dec_zero_acts > 0 {
+			decZeroActs = unsafe.Slice(cw.out_dec_zero, int(eres.num_dec_zero_acts))
+		}
+		var decZeroBuf []byte
+		if cw.dec_zero_buf_len > 0 {
+			decZeroBuf = unsafe.Slice((*byte)(unsafe.Pointer(cw.dec_zero_buf)), int(cw.dec_zero_buf_len))
 		}
 
 		for i := batchStart; i < batchEnd; i++ {
@@ -1947,6 +2716,7 @@ func (r *FlowCursor) feedPacketKernel(k *PacketKernel, src []byte) (int, bool) {
 			// Fast-sink zero-copy path for read-only committed records (~96% of fields).
 			// Defers full FlowIdentity (Scope/Ordinal/Input), ListEvent & route lookup until fallback/live paths.
 			skipZeroFast := false
+			zeroEOFReady := false
 			if useFast && !needGoField {
 				recFlags := rec.rec_flags
 				hasItem := recFlags&C.PK_F_HAS_ITEM != 0
@@ -1984,15 +2754,16 @@ func (r *FlowCursor) feedPacketKernel(k *PacketKernel, src []byte) (int, bool) {
 					scopeTag = uint8(rec.scope_tag)
 				}
 				fid := FastFieldID{
-					Part:      part,
-					PropRole:  Role(rec.prop_role),
-					ValMask:   uint16(rec.prop_val_mask),
-					Bare:      recFlags&C.PK_F_BARE != 0,
-					ItemFlags: itemFlags,
-					ScopeTag:  scopeTag,
-					Parent:    int32(rec.parent_ord),
-					ScopeID:   scopeID,
-					PropClass: Class(rec.prop_class),
+					Part:       part,
+					PropRole:   Role(rec.prop_role),
+					ValMask:    uint16(rec.prop_val_mask),
+					Bare:       recFlags&C.PK_F_BARE != 0,
+					ItemFlags:  itemFlags,
+					ScopeTag:   scopeTag,
+					ScopeDepth: uint8(rec.scope_depth),
+					Parent:     int32(rec.parent_ord),
+					ScopeID:    scopeID,
+					PropClass:  Class(rec.prop_class),
 				}
 				switch rec.outcome {
 				case C.PK_OUT_WIRE:
@@ -2163,7 +2934,7 @@ func (r *FlowCursor) feedPacketKernel(k *PacketKernel, src []byte) (int, bool) {
 					if ap != nil && fSt == 0 {
 						z := &zeroActs[rec.scalar_idx]
 						eofNeedFull := false
-						if z.pending_eof_subs != 0 && ap.prog.regionEOF != nil {
+						if z.pending_eof_subs != 0 {
 							var evalSlice []byte
 							if inlineDec {
 								doff := int(rec.dec_off)
@@ -2171,14 +2942,7 @@ func (r *FlowCursor) feedPacketKernel(k *PacketKernel, src []byte) (int, bool) {
 							} else {
 								evalSlice = src[rawStart:rawEnd:rawEnd]
 							}
-							w.populateRegionEOFLane(k.native.cp, z)
-							zl := w.zeroLane
-							zl.actx = ActionCtx{
-								sc: zl, tr: &zl.rawTrack, trackKind: TrackRaw,
-								raw: evalSlice, trackBuf: evalSlice,
-								mFrom: evalLen, mTo: evalLen, rawFrom: evalLen, rawTo: evalLen,
-							}
-							if ap.prog.regionEOF(&zl.actx, uint64(z.pending_eof_subs), 0) != 0 {
+							if w.runZeroPendingEOF(k.native.cp, ap, z, evalSlice) != 0 {
 								eofNeedFull = true
 							}
 						}
@@ -2205,8 +2969,8 @@ func (r *FlowCursor) feedPacketKernel(k *PacketKernel, src []byte) (int, bool) {
 				case C.PK_OUT_ACTION_ZERO:
 					if ap != nil && fSt == 0 && recFlags&C.PK_F_HAS_SURFACE != 0 {
 						z := &zeroActs[rec.scalar_idx]
-						eofNeedFull := false
-						if z.pending_eof_subs != 0 && ap.prog.regionEOF != nil {
+						zeroOutcome := 0
+						if z.pending_eof_subs != 0 {
 							var evalSlice []byte
 							if inlineDec {
 								doff := int(rec.dec_off)
@@ -2214,18 +2978,9 @@ func (r *FlowCursor) feedPacketKernel(k *PacketKernel, src []byte) (int, bool) {
 							} else {
 								evalSlice = src[rawStart:rawEnd:rawEnd]
 							}
-							w.populateRegionEOFLane(k.native.cp, z)
-							zl := w.zeroLane
-							zl.actx = ActionCtx{
-								sc: zl, tr: &zl.rawTrack, trackKind: TrackRaw,
-								raw: evalSlice, trackBuf: evalSlice,
-								mFrom: evalLen, mTo: evalLen, rawFrom: evalLen, rawTo: evalLen,
-							}
-							if ap.prog.regionEOF(&zl.actx, uint64(z.pending_eof_subs), 0) != 0 {
-								eofNeedFull = true
-							}
+							zeroOutcome = w.runZeroPendingEOF(k.native.cp, ap, z, evalSlice)
 						}
-						if !eofNeedFull {
+						if zeroOutcome == 0 {
 							so := &surfs[rec.surf_idx]
 							var win SyntaxWindow
 							if so.win_known != 0 {
@@ -2263,6 +3018,72 @@ func (r *FlowCursor) feedPacketKernel(k *PacketKernel, src []byte) (int, bool) {
 								f.stats.FieldBytes += flen
 								continue
 							}
+							skipZeroFast = true
+						} else if zeroOutcome == 1 {
+							zeroEOFReady = true
+						} else {
+							skipZeroFast = true
+						}
+					}
+				case C.PK_OUT_ACTION_DEC_ZERO:
+					if ap != nil && fSt == 0 && recFlags&C.PK_F_HAS_SURFACE != 0 {
+						z := &zeroActs[rec.scalar_idx]
+						dz := &decZeroActs[z.dec_zero_idx]
+						decOutcome := 0
+						if z.pending_eof_subs != 0 || dz.dec_pending_eof_subs != 0 {
+							var evalSlice []byte
+							if inlineDec {
+								doff := int(rec.dec_off)
+								evalSlice = decArena[doff : doff+evalLen : doff+evalLen]
+							} else {
+								evalSlice = src[rawStart:rawEnd:rawEnd]
+							}
+							var normSlice []byte
+							if dz.has_norm_buf != 0 {
+								noff := int(dz.norm_arena_off)
+								nlen := int(dz.norm_len)
+								normSlice = decZeroBuf[noff : noff+nlen : noff+nlen]
+							}
+							decOutcome = w.runDecZeroPendingEOF(k.native.cp, ap, z, dz, evalSlice, normSlice)
+						}
+						if decOutcome == 0 {
+							so := &surfs[rec.surf_idx]
+							var win SyntaxWindow
+							if so.win_known != 0 {
+								we := int(so.win_end)
+								wb := uint64(so.win_best)
+								ws := ((we-1)/32 - 1) * 32
+								if ws < 0 {
+									ws = 0
+								}
+								win = SyntaxWindow{
+									Start: ws, End: we,
+									Quotes: uint8(wb), Brackets: uint8(wb >> 8), Escapes: uint8(wb >> 16), Operators: uint8(wb >> 24),
+									Separators: uint8(wb >> 32), Spaces: uint8(wb >> 40), Controls: uint8(wb >> 48), Punctuation: uint8(wb >> 56),
+								}
+							}
+							keyStart, keyEnd := 0, 0
+							if recFlags&C.PK_F_HAS_SCOPED != 0 {
+								keyStart, keyEnd = int(rec.key_start), int(rec.key_end)
+							}
+							if fastSink.CommitZeroAction(fid, Role(rec.bound_role), rawStart, rawEnd, view, isAlias, hasItem, keyStart, keyEnd, so.unclosed != 0, int(so.imbalance), win, w.fillCompactDecZero(ap.prog, z, dz, int32(rec.scalar_idx))) {
+								if hasItem {
+									if recFlags&(C.PK_F_ITEM_BAD_NAME|C.PK_F_ITEM_UNBAL) != 0 {
+										curStatus |= Invalid | Recovered
+									}
+								}
+								if inlineDec {
+									derivedUsed += evalLen
+								} else if isAlias {
+									derivedUsed += flen
+									f.stats.SharedBytes += flen
+								}
+								f.stats.ActionStarts++
+								f.stats.ActionBytes += evalLen
+								f.stats.Fields++
+								f.stats.FieldBytes += flen
+								continue
+							}
 						}
 						skipZeroFast = true
 					}
@@ -2271,7 +3092,7 @@ func (r *FlowCursor) feedPacketKernel(k *PacketKernel, src []byte) (int, bool) {
 
 			st, dUsed := r.feedPacketKernelSlowField(
 				k, w, src, srcPtr, rec, i, surfs, scalars, decArena, zeroActs,
-				ap, dst, useFast, needGoField, skipZeroFast, derivedUsed,
+				ap, dst, useFast, needGoField, skipZeroFast, zeroEOFReady, derivedUsed,
 			)
 			curStatus |= st
 			derivedUsed = dUsed
@@ -2279,16 +3100,21 @@ func (r *FlowCursor) feedPacketKernel(k *PacketKernel, src []byte) (int, bool) {
 
 		batchStart = batchEnd
 		if batchStart < nf && useInplace {
-			if !w.execClean {
-				w.resetExecLane(ap)
+			if !hasMoreActions {
+				eres.next_idx = C.int32_t(nf)
+				eres.has_live = 0
+			} else {
+				if !w.execClean {
+					w.resetExecLane(ap)
+				}
+				C.ragel_pk_exec_actions(
+					k.native.cp, w.cw, srcPtr, C.int32_t(len(src)),
+					C.int32_t(batchStart), C.int32_t(nf),
+					cgoP, tfP, sfP, rolesP, caP,
+					nbP, nsP, normStride, stageCap, stageBytes, stageWords,
+					dtfP, dcaP, eres,
+				)
 			}
-			C.ragel_pk_exec_actions(
-				k.native.cp, w.cw, srcPtr, C.int32_t(len(src)),
-				C.int32_t(batchStart), C.int32_t(nf),
-				cgoP, tfP, sfP, rolesP, caP,
-				nbP, nsP, normStride, stageCap, stageBytes, stageWords,
-				dtfP, dcaP, eres,
-			)
 		}
 	}
 
@@ -2322,6 +3148,7 @@ func (r *FlowCursor) feedPacketKernelSlowField(
 	useFast bool,
 	needGoField bool,
 	skipZeroFast bool,
+	zeroEOFReady bool,
 	derivedUsed int,
 ) (GrammarStatus, int) {
 	f := &r.projection
@@ -2760,6 +3587,9 @@ func (r *FlowCursor) feedPacketKernelSlowField(
 	}
 
 	if hasGate && gate.SkipFieldActions(FlowOutput{field: x}) {
+		if zeroEOFReady {
+			w.cleanupZeroEOFReady(k.native.cp, &zeroActs[rec.scalar_idx])
+		}
 		if rec.outcome == C.PK_OUT_ACTION_LIVE {
 			w.execClean = false
 		}
@@ -2781,6 +3611,68 @@ func (r *FlowCursor) feedPacketKernelSlowField(
 		fold = sub.ColumnFold()
 	}
 
+	// Fast-path 1a: PK_OUT_ACTION_ZERO whose EOFOnly submachine(s) ran in-place on w.zeroLane
+	// and produced active flag/reg mutations (no raw C99 re-scan required!).
+	if zeroEOFReady && ap != nil {
+		z := &zeroActs[rec.scalar_idx]
+		if rec.aux_flags&(C.PK_AF_SKIP_SURF|C.PK_AF_DEFER_WIN) != 0 && s.plan != nil && s.plan.surface != nil {
+			var sw syntaxWindowAccum
+			for bi := 0; bi < evalLen; bi++ {
+				sw.push(bi, evalSlice[bi])
+			}
+			tv.Surface.Window = sw.finish(evalLen)
+			tv.Surface.WindowKnown = true
+		}
+		w.populateZeroLaneBody(ap, z, evalSlice)
+		a := &x.actions
+		savedLane, savedOwner := a.lane, a.owner
+		effPlan := ap
+		if ap.long != nil && evalLen > ap.limit {
+			effPlan = ap.long
+		}
+		a.plan = effPlan
+		a.owner = ap.prog
+		a.lane = w.zeroLane
+		a.deferred = false
+		a.sized = true
+		a.status = 0
+		a.dropped = 0
+		a.partitioned = false
+		a.cursor = evalLen
+		a.runHit = z.run_hit != 0
+		a.trackOnly = false
+		a.compactStats = false
+		a.trackRejected = false
+		a.plainPart[0] = Partition{Start: 0, End: evalLen, Kind: PartPlain}
+		a.plainFacts = PartitionFacts{parts: a.plainPart[:], Unclosed: tv.Surface.Unclosed, Imbalance: tv.Surface.Imbalance}
+		a.plainPartReady = true
+		a.indexDeferred = effPlan.window != nil
+		a.dirDeferred = effPlan.window != nil || effPlan.intervals != nil
+		a.intervalsDeferred = effPlan.intervals != nil
+		a.openLanguagesDeferred()
+
+		f.stats.ActionStarts++
+		f.stats.ActionBytes += evalLen
+		f.stats.Fields++
+		f.stats.FieldBytes += flen
+		if x.alias != RawView {
+			f.stats.SharedBytes += flen
+		}
+		if fold != nil {
+			x.dispatch(fold, &f.stats)
+		}
+		if dst != nil {
+			dst.CommitField(FlowOutput{field: x})
+		}
+		curStatus |= a.status
+		a.lane, a.owner = savedLane, savedOwner
+		a.plan = nil
+		a.cursor = 0
+		a.sized = false
+		w.cleanupZeroEOFReady(k.native.cp, z)
+		return curStatus, derivedUsed
+	}
+
 	// Fast-path 1: In-place C99 ZeroEff or Track-Only Dropped field!
 	if !skipZeroFast && (rec.outcome == C.PK_OUT_ACTION_ZERO || rec.outcome == C.PK_OUT_DROPPED) && ap != nil {
 		z := &zeroActs[rec.scalar_idx]
@@ -2795,6 +3687,11 @@ func (r *FlowCursor) feedPacketKernelSlowField(
 			}
 			if ap.prog.regionEOF(&zl.actx, uint64(z.pending_eof_subs), 0) != 0 {
 				eofNeedFull = true
+			}
+		}
+		if z.pending_eof_subs != 0 {
+			for ri := 0; ri < int(k.native.cp.act.num_region_eof_regs); ri++ {
+				w.zeroLane.rawTrack.regs[k.native.cp.act.region_eof_regs[ri]] = 0
 			}
 		}
 		if !eofNeedFull {

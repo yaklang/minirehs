@@ -53,11 +53,125 @@ type CompactZeroStats struct {
 	FreqDot        uint16
 	FreqDash       uint16
 	FreqGt         uint16
+	FreqPct        uint16
+	CaptureReg     int32
 	ValidUTF8      bool
 	HasEntropy     bool
 	HasWinEntropy  bool
 	RunHit         bool
 	TrackOnly      bool
+	Dec            *CompactDecZeroStats
+}
+
+// CompactDecZeroStats holds a strictly read-only summary of a fused
+// TrackDecoded zero-effects column attached to CompactZeroStats.Dec.
+type CompactDecZeroStats struct {
+	prog               *Program
+	NormByteMask       [4]uint64
+	Flags              *[FlagWords]uint64
+	NormSketch12       *[12]float32
+	DirtyFlagWords     uint32
+	NormDecodeFlags    DecodeFlags
+	NormTrim           TrackTrimStats
+	NormLen            int
+	URLEncBytes        int
+	HTMLEntCount       int
+	HexUniEsc          int
+	JSONASCIIEscapes   int
+	HTMLNumericASCII   int
+	EvasionUnicodeHits int
+	BidiMarkHits       int
+	LatinFoldHits      int
+	LatinInfixHits     int
+	CommentHits        int
+	NullBytes          int
+	NestedLayers       int
+	NormDigits         int
+	NormAlphas         int
+	NormVowels         int
+	NormBlanks         int
+	NormSpaces         int
+	NormNewlines       int
+	NormSlashes        int
+	NormHighBytes      int
+	NormLetterBytes    int
+	NormOverlongLeads  int
+	NormSymbols        int
+	NormMaxWSRun       int
+	NormIndentedLines  int
+	RawCatMask         uint16
+	DecCatMask         uint16
+	CaptureReg         int32
+	NormValidUTF8      bool
+	QueryPlusDecoded   bool
+	SingleLayerURL     bool
+	URLDecodedUpper    bool
+}
+
+// Flag reports whether the specified FlagID bit was set on the decoded track.
+func (d *CompactDecZeroStats) Flag(id FlagID) bool {
+	if d == nil || d.Flags == nil {
+		return false
+	}
+	w := uint(id >> 6)
+	if w >= FlagWords || d.DirtyFlagWords&(uint32(1)<<w) == 0 {
+		return false
+	}
+	return d.Flags[w]&(uint64(1)<<(id&63)) != 0
+}
+
+// Intersects reports whether any active decoded-track flag overlaps mask.
+func (d *CompactDecZeroStats) Intersects(mask *[FlagWords]uint64) bool {
+	if d == nil || d.Flags == nil || mask == nil {
+		return false
+	}
+	for dw := d.DirtyFlagWords; dw != 0; {
+		wi := bits.TrailingZeros32(dw)
+		dw &= dw - 1
+		if d.Flags[wi]&mask[wi] != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// LiteralMask reads a compiled ObserveLiterals mask directly from decoded-track
+// flags without rescanning. Matches LiteralProjection.Mask bit-for-bit.
+func (d *CompactDecZeroStats) LiteralMask(mask *LiteralMask) (result [2]uint64, ok bool) {
+	if d == nil || d.prog == nil || d.Flags == nil || mask == nil {
+		return
+	}
+	for _, bound := range d.prog.observedMasks {
+		if bound.mask != mask {
+			continue
+		}
+		i := bound.base
+		dirty := d.DirtyFlagWords >> i
+		if dirty&1 != 0 {
+			result[0] = d.Flags[i]
+			if bound.width != 0 {
+				result[0] = (result[0] >> bound.shift) & (uint64(1)<<bound.width - 1)
+			}
+		}
+		if bound.words == 2 && dirty&2 != 0 {
+			result[1] = d.Flags[i+1]
+		}
+		return result, true
+	}
+	return
+}
+
+// LiteralBits reads the primary ObserveLiterals bank directly from decoded-track
+// flags. Matches LiteralProjection.Bits bit-for-bit.
+func (d *CompactDecZeroStats) LiteralBits() (uint64, bool) {
+	if d == nil || d.prog == nil || d.Flags == nil || d.prog.factIndex == 0 {
+		return 0, false
+	}
+	idx := d.prog.factIndex - 1
+	if d.DirtyFlagWords&(uint32(1)<<idx) == 0 {
+		return 0, true
+	}
+	return d.Flags[idx], true
 }
 
 // Flag reports whether the specified FlagID bit was set on the raw track.
@@ -136,15 +250,16 @@ const (
 )
 
 type FastFieldID struct {
-	Part      FlowPart
-	PropRole  Role
-	ValMask   uint16
-	Bare      bool
-	ItemFlags uint8
-	ScopeTag  uint8
-	Parent    int32
-	ScopeID   int32
-	PropClass Class
+	Part       FlowPart
+	PropRole   Role
+	ValMask    uint16
+	Bare       bool
+	ItemFlags  uint8
+	ScopeTag   uint8
+	ScopeDepth uint8
+	Parent     int32
+	ScopeID    int32
+	PropClass  Class
 }
 
 // FlowFastSink is an optional fast-path interface on FlowSink for consumers

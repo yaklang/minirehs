@@ -769,14 +769,18 @@ pk_worker *ragel_pk_worker_new(uint32_t initial_fields) {
     w->out_surfs = (pk_surface_out *)malloc((size_t)initial_fields * sizeof(pk_surface_out));
     w->out_scalars = (pk_scalar_out *)malloc((size_t)initial_fields * sizeof(pk_scalar_out));
     w->out_zero_acts = (pk_action_zero_out *)malloc((size_t)initial_fields * sizeof(pk_action_zero_out));
+    w->out_dec_zero = (pk_action_dec_zero_out *)malloc(64u * sizeof(pk_action_dec_zero_out));
+    w->dec_zero_buf = (uint8_t *)malloc(16384u);
     w->action_idxs = (int32_t *)malloc((size_t)initial_fields * sizeof(int32_t));
     w->dec_arena = (uint8_t *)malloc(65536u);
     w->sketch_keys = (uint32_t *)malloc(4096u * sizeof(uint32_t));
-    if (!w->out_fields || !w->out_surfs || !w->out_scalars || !w->out_zero_acts || !w->action_idxs || !w->dec_arena || !w->sketch_keys) {
+    if (!w->out_fields || !w->out_surfs || !w->out_scalars || !w->out_zero_acts || !w->out_dec_zero || !w->dec_zero_buf || !w->action_idxs || !w->dec_arena || !w->sketch_keys) {
         free(w->out_fields);
         free(w->out_surfs);
         free(w->out_scalars);
         free(w->out_zero_acts);
+        free(w->out_dec_zero);
+        free(w->dec_zero_buf);
         free(w->action_idxs);
         free(w->dec_arena);
         free(w->sketch_keys);
@@ -787,6 +791,8 @@ pk_worker *ragel_pk_worker_new(uint32_t initial_fields) {
     w->surf_cap = initial_fields;
     w->scalar_cap = initial_fields;
     w->zero_cap = initial_fields;
+    w->dec_zero_cap = 64u;
+    w->dec_zero_buf_cap = 16384u;
     w->action_cap = initial_fields;
     w->dec_cap = 65536u;
     w->sketch_keys_cap = 4096u;
@@ -1011,6 +1017,8 @@ void ragel_pk_worker_free(pk_worker *w) {
     free(w->out_surfs);
     free(w->out_scalars);
     free(w->out_zero_acts);
+    free(w->out_dec_zero);
+    free(w->dec_zero_buf);
     free(w->action_idxs);
     free(w->dec_arena);
     free(w->sketch_keys);
@@ -1038,6 +1046,32 @@ static int pk_ensure_zero_cap(pk_worker *w) {
     if (!nz) return 0;
     w->out_zero_acts = nz;
     w->zero_cap = ncap;
+    return 1;
+}
+
+static int pk_ensure_dec_zero_cap(pk_worker *w) {
+    if (w->dec_zero_len < w->dec_zero_cap) return 1;
+    uint32_t ncap = w->dec_zero_cap * 2u;
+    if (ncap > 16384u) ncap = 16384u;
+    if (ncap <= w->dec_zero_cap) return 0;
+    pk_action_dec_zero_out *nd = (pk_action_dec_zero_out *)realloc(w->out_dec_zero, (size_t)ncap * sizeof(pk_action_dec_zero_out));
+    if (!nd) return 0;
+    w->out_dec_zero = nd;
+    w->dec_zero_cap = ncap;
+    return 1;
+}
+
+static int pk_ensure_dec_zero_buf_cap(pk_worker *w, uint32_t need) {
+    if (w->dec_zero_buf_len + need <= w->dec_zero_buf_cap) return 1;
+    uint32_t ncap = w->dec_zero_buf_cap;
+    while (ncap < w->dec_zero_buf_len + need) {
+        if (ncap >= (1u << 21)) return 0;
+        ncap *= 2u;
+    }
+    uint8_t *nb = (uint8_t *)realloc(w->dec_zero_buf, (size_t)ncap);
+    if (!nb) return 0;
+    w->dec_zero_buf = nb;
+    w->dec_zero_buf_cap = ncap;
     return 1;
 }
 
@@ -5925,6 +5959,8 @@ void ragel_pk_run_packet(
     w->surf_len = 0u;
     w->scalar_len = 0u;
     w->zero_len = 0u;
+    w->dec_zero_len = 0u;
+    w->dec_zero_buf_len = 0u;
     w->action_len = 0u;
     w->action_pos = 0u;
     w->dec_len = 0u;
@@ -6361,48 +6397,9 @@ static inline void pk_apply_source_mask_prune(
     *no_b64 = (uint8_t)(ap->enable_b64 && pk_source_mask_no_b64(m, n, ap->b64_pfx, ap->b64_pfx_len));
 }
 
-static inline void pk_init_c99_decoder(
-    const pk_action_plan * restrict ap,
-    ragel_c_sd_state * restrict sd,
-    int32_t raw_total,
-    int32_t dec_limit,
-    int32_t norm_stride,
-    int32_t stage_cap,
-    int32_t stage_bytes,
-    int32_t stage_words
-) {
-    int was_forked = (sd->forked != 0 || sd->has_decoded != 0 || sd->used_query_plus != 0 ||
-                      sd->url_has_upper != 0 || sd->s0_non_url != 0 || sd->single_layer_url != 0 ||
-                      sd->q1_len != 0);
-    sd->prefix_program = ap->has_prefix_prog ? (uintptr_t)ap->cprog : 0u;
-    sd->split_program = ap->has_split_prog ? (uintptr_t)ap->cprog : 0u;
-    sd->prefix_sum = 0u;
-    sd->prefix_stop = 0;
-    sd->content_enabled = 0u;
-    sd->seen_space = 0u;
-    sd->seen_plus = 0u;
-    sd->finished = 0u;
-    sd->raw_total = raw_total;
-    sd->dec_limit = dec_limit;
-    sd->norm_cap = ap->decode_cap;
-    sd->norm_stride = norm_stride;
-    sd->stage_cap = stage_cap;
-    sd->stage_bytes = stage_bytes;
-    sd->stage_words = stage_words;
-    sd->s0_query_plus_checked = 0u;
-    sd->json_string = 0u;
-    sd->s0_convert_query_plus = 0u;
-    sd->s0_short_flags_checked = 0u;
-    sd->s0_strip_delim_split = 0u;
-    sd->s0_strip_doubled_bs = 0u;
-    sd->s0_strip_empty_quotes = 0u;
-    sd->s0_strip_esc_braces = 0u;
-    sd->raw_decode_flags = 0u;
-    sd->norm_decode_flags = 0u;
-    if (!was_forked && sd->norm_valid_utf8 == 1u) {
-        return;
-    }
+static inline void pk_reset_c99_decoder_dirty(ragel_c_sd_state * restrict sd) {
     sd->forked = 0u;
+    sd->finished = 0u;
     sd->q1_len = 0;
     sd->q1_nul_count = 0;
     sd->q1_byte_mask[0] = sd->q1_byte_mask[1] = sd->q1_byte_mask[2] = sd->q1_byte_mask[3] = 0u;
@@ -6434,6 +6431,50 @@ static inline void pk_init_c99_decoder(
     memset(sd->sketch.acc, 0, sizeof(sd->sketch.acc));
 }
 
+static inline void pk_init_c99_decoder(
+    const pk_action_plan * restrict ap,
+    ragel_c_sd_state * restrict sd,
+    int32_t raw_total,
+    int32_t dec_limit,
+    int32_t norm_stride,
+    int32_t stage_cap,
+    int32_t stage_bytes,
+    int32_t stage_words
+) {
+    int was_forked = (sd->forked != 0 || sd->has_decoded != 0 || sd->used_query_plus != 0 ||
+                      sd->url_has_upper != 0 || sd->s0_non_url != 0 || sd->single_layer_url != 0 ||
+                      sd->q1_len != 0 || sd->norm_out != 0 || sd->nested_layers != 0);
+    sd->prefix_program = ap->has_prefix_prog ? (uintptr_t)ap->cprog : 0u;
+    sd->split_program = ap->has_split_prog ? (uintptr_t)ap->cprog : 0u;
+    sd->prefix_sum = 0u;
+    sd->prefix_stop = 0;
+    sd->content_enabled = 0u;
+    sd->seen_space = 0u;
+    sd->seen_plus = 0u;
+    sd->finished = 0u;
+    sd->raw_total = raw_total;
+    sd->dec_limit = dec_limit;
+    sd->norm_cap = ap->decode_cap;
+    sd->norm_stride = norm_stride;
+    sd->stage_cap = stage_cap;
+    sd->stage_bytes = stage_bytes;
+    sd->stage_words = stage_words;
+    sd->s0_query_plus_checked = 0u;
+    sd->json_string = 0u;
+    sd->s0_convert_query_plus = 0u;
+    sd->s0_short_flags_checked = 0u;
+    sd->s0_strip_delim_split = 0u;
+    sd->s0_strip_doubled_bs = 0u;
+    sd->s0_strip_empty_quotes = 0u;
+    sd->s0_strip_esc_braces = 0u;
+    sd->raw_decode_flags = 0u;
+    sd->norm_decode_flags = 0u;
+    if (!was_forked && sd->norm_valid_utf8 == 1u) {
+        return;
+    }
+    pk_reset_c99_decoder_dirty(sd);
+}
+
 static inline uint64_t pk_filter_guarded_subs(
     const pk_action_plan * restrict ap,
     const ragel_c_scan_state * restrict st,
@@ -6442,7 +6483,9 @@ static inline uint64_t pk_filter_guarded_subs(
     int32_t track_len,
     uint8_t first_byte,
     uint8_t last_byte,
-    uint64_t live_subs
+    uint64_t live_subs,
+    uint8_t track_kind,
+    int has_dec_esc
 ) {
     int has_chain = ((st->dirty_chain_mask[0] | st->dirty_chain_mask[1] |
                       st->dirty_chain_mask[2] | st->dirty_chain_mask[3]) != 0u);
@@ -6454,6 +6497,7 @@ static inline uint64_t pk_filter_guarded_subs(
         return live_subs;
     }
     int have_bm = ((bm[0] | bm[1] | bm[2] | bm[3]) != 0u);
+    const uint8_t track_bit = (uint8_t)(1u << track_kind);
     while (rem != 0u) {
         int id = __builtin_ctzll(rem);
         uint64_t bit = UINT64_C(1) << id;
@@ -6461,7 +6505,7 @@ static inline uint64_t pk_filter_guarded_subs(
         int8_t gi = ap->sub_guard_idx[id];
         if (gi < 0) continue;
         const pk_sub_eof_guard *g = &ap->sub_guards[gi];
-        if ((g->skip_tracks & 1u) != 0u || track_len < g->min_len) {
+        if ((g->skip_tracks & track_bit) != 0u || track_len < g->min_len) {
             live_subs &= ~bit;
             continue;
         }
@@ -6489,6 +6533,9 @@ static inline uint64_t pk_filter_guarded_subs(
             continue;
         }
         if (g->has_byte_mask && have_bm) {
+            if (g->allow_on_dec_esc && track_kind == 1u && has_dec_esc) {
+                continue;
+            }
             if (((bm[0] & g->byte_mask[0]) | (bm[1] & g->byte_mask[1]) |
                  (bm[2] & g->byte_mask[2]) | (bm[3] & g->byte_mask[3])) == 0u) {
                 if (g->allow_wrap_byte != 0u && track_len >= g->allow_wrap_min_len &&
@@ -6767,9 +6814,12 @@ static void pk_finish_zero_out(
     uint32_t raw_decode_flags,
     const uint8_t * restrict buf,
     int32_t n,
+    int skip_sketch,
     pk_action_zero_out * restrict z
 ) {
     z->track_only = 0u;
+    z->dec_zero_idx = -1;
+    z->capture_reg_val = 0;
     z->bytes_total = n;
     z->raw_decode_flags = raw_decode_flags & RAGEL_DEC_FLAG_PUBLIC_MASK;
     z->dirty_flag_words = st->dirty_flag_words;
@@ -6801,6 +6851,8 @@ static void pk_finish_zero_out(
     z->freq_dot = (uint16_t)freq['.'];
     z->freq_dash = (uint16_t)f_dash;
     z->freq_gt = (uint16_t)freq['>'];
+    z->freq_under = (uint16_t)f_under;
+    z->freq_pct = (uint16_t)freq['%'];
 
     uint32_t digits = 0u, uppers = 0u, lowers = 0u, hex_chars = 0u;
     uint32_t vowels = 0u, weird_spaces = 0u, ctrls = freq[127], high_bytes = 0u;
@@ -7014,7 +7066,7 @@ static void pk_finish_zero_out(
     z->sketch_deferred = 0u;
     z->sketch_key_off = 0u;
     z->sketch_key_len = 0u;
-    if (ap->enable_sketch12) {
+    if (ap->enable_sketch12 && !skip_sketch) {
         if (st->defer_raw_sketch == 2u && st->sketch.cnt == n && n >= 5 && n <= 65535 && st->ext_raw_keys != 0u) {
             uint32_t nwords = (uint32_t)((n + 3) >> 2);
             z->sketch_deferred = 1u;
@@ -7066,6 +7118,7 @@ void ragel_pk_exec_actions(
     eres->next_idx = end_idx;
     if (!p || !w || !p->act.enabled || !cgo || !tf || !sf || start_idx >= end_idx) {
         eres->num_zero_acts = (int32_t)w->zero_len;
+        eres->num_dec_zero_acts = (int32_t)w->dec_zero_len;
         return;
     }
     const pk_action_plan *ap = &p->act;
@@ -7201,7 +7254,7 @@ void ragel_pk_exec_actions(
                     }
                     uint64_t drop_rem_subs = 0u;
                     if (drop_ok) {
-                        drop_rem_subs = pk_filter_guarded_subs(ap, st, tf, m, eval_len, fb, lb, all_subs);
+                        drop_rem_subs = pk_filter_guarded_subs(ap, st, tf, m, eval_len, fb, lb, all_subs, 0u, 0);
                         if (drop_rem_subs != 0u && (!ap->has_region_eof || (drop_rem_subs & ~ap->sub_eof_only_mask) != 0u)) {
                             drop_ok = 0;
                         }
@@ -7210,10 +7263,15 @@ void ragel_pk_exec_actions(
                         int32_t zidx = (int32_t)w->zero_len++;
                         pk_action_zero_out *z = &w->out_zero_acts[zidx];
                         z->track_only = 1u;
+                        z->dec_zero_idx = -1;
+                        z->capture_reg_val = 0;
+                        z->freq_pct = 0u;
                         z->sketch_deferred = 0u;
                         z->sketch_key_off = 0u;
                         z->sketch_key_len = 0u;
                         z->pending_eof_subs = drop_rem_subs;
+                        z->num_dirty_regs = 0u;
+                        z->dirty_regs_overflow = 0u;
                         if (drop_rem_subs != 0u) {
                             for (uint8_t ri = 0; ri < ap->num_region_eof_regs; ri++) {
                                 z->region_eof_reg_vals[ri] = tf->regs[ap->region_eof_regs[ri]];
@@ -7244,6 +7302,7 @@ void ragel_pk_exec_actions(
                         z->freq_dot = 0u;
                         z->freq_dash = 0u;
                         z->freq_gt = (uint16_t)((m[0] & (UINT64_C(1) << '>')) != 0u);
+                        z->freq_under = 0u;
                         rec->scalar_idx = zidx;
                         rec->outcome = PK_OUT_DROPPED;
                         pk_dirty_reset_lane(st, tf, NULL, 0);
@@ -7283,7 +7342,9 @@ void ragel_pk_exec_actions(
                         w->action_pos = ap_pos + 1u;
                         eres->next_idx = idx;
                         eres->has_live = 0u;
+                        eres->has_more_actions = (uint8_t)(w->action_pos < action_len);
                         eres->num_zero_acts = (int32_t)w->zero_len;
+                        eres->num_dec_zero_acts = (int32_t)w->dec_zero_len;
                         return;
                     }
                 } /* end if (lb != '#') */
@@ -7470,7 +7531,7 @@ void ragel_pk_exec_actions(
         if (zero_ok) {
             uint8_t fb = (st->first_non_ws >= 0) ? st->first_byte : 0u;
             uint8_t lb = (st->last_non_ws >= 0) ? st->last_byte : 0u;
-            zero_rem_subs = pk_filter_guarded_subs(ap, st, tf, st->raw_byte_mask, eval_len, fb, lb, all_subs);
+            zero_rem_subs = pk_filter_guarded_subs(ap, st, tf, st->raw_byte_mask, eval_len, fb, lb, all_subs, 0u, 0);
             if (zero_rem_subs != 0u && (!ap->has_region_eof || (zero_rem_subs & ~ap->sub_eof_only_mask) != 0u)) {
                 zero_ok = 0;
             }
@@ -7480,11 +7541,32 @@ void ragel_pk_exec_actions(
             int32_t zidx = (int32_t)w->zero_len++;
             pk_action_zero_out *z = &w->out_zero_acts[zidx];
             uint32_t rdf = st->enable_inline_decode ? (uint32_t)cgo->sd.raw_decode_flags : 0u;
-            pk_finish_zero_out(ap, w, st, tf, sf, roles48, rdf, eval_buf, eval_len, z);
+            pk_finish_zero_out(ap, w, st, tf, sf, roles48, rdf, eval_buf, eval_len, 0, z);
             z->pending_eof_subs = zero_rem_subs;
+            z->num_dirty_regs = 0u;
+            z->dirty_regs_overflow = 0u;
             if (zero_rem_subs != 0u) {
                 for (uint8_t ri = 0; ri < ap->num_region_eof_regs; ri++) {
                     z->region_eof_reg_vals[ri] = tf->regs[ap->region_eof_regs[ri]];
+                }
+                for (int rw = 0; rw < 2; rw++) {
+                    uint64_t rm = st->dirty_reg_mask[rw];
+                    int base = rw * 64;
+                    while (rm != 0u) {
+                        int bit = __builtin_ctzll(rm);
+                        rm &= rm - 1u;
+                        int rid = base + bit;
+                        int32_t val = tf->regs[rid];
+                        if (val != 0) {
+                            if (z->num_dirty_regs < 8u) {
+                                z->dirty_reg_ids[z->num_dirty_regs] = (uint8_t)rid;
+                                z->dirty_reg_vals[z->num_dirty_regs] = val;
+                                z->num_dirty_regs++;
+                            } else {
+                                z->dirty_regs_overflow = 1u;
+                            }
+                        }
+                    }
                 }
             }
             rec->scalar_idx = zidx;
@@ -7492,6 +7574,247 @@ void ragel_pk_exec_actions(
             /* roles48 was already cleared inside pk_finish_zero_out. */
             pk_dirty_reset_lane(st, tf, NULL, 0);
             continue;
+        }
+
+        /* Fast-path B2: Fused decoded-track ZeroEff (TrackRaw + TrackDecoded both zero-effects). */
+        if (w->last_fast_sink != 0u && cgo->dec_fused != 0u && end_i == eval_len && eval_len <= 65535 &&
+            st->eof_done != 0u && st->utf8_state == 0u && dec_tf != NULL && norm_buf != NULL &&
+            cgo->sd.finished != 0u && cgo->sd.has_decoded != 0u &&
+            cgo->sd.norm_out > 0 && cgo->sd.norm_out <= 65535 &&
+            cgo->sd.norm_valid_utf8 != 0u && (cgo->sd.norm_byte_mask[0] & 1u) == 0u &&
+            cgo->sd.null_bytes == 0 && cgo->sd.confusable_seq_hits == 0 &&
+            cgo->sd.hex_uni_esc < 5 && cgo->sd.html_ent_count < 6 && cgo->sd.norm_high_bytes < 12 &&
+            cgo->narrow.done != 0u && cgo->narrow.count == 0) {
+            ragel_c_scan_state *dst = &cgo->dec_st;
+            const int32_t norm_out = cgo->sd.norm_out;
+            uint8_t raw_fb = (st->first_non_ws >= 0) ? st->first_byte : 0u;
+            uint8_t raw_lb = (st->last_non_ws >= 0) ? st->last_byte : 0u;
+            uint8_t dec_fb = (cgo->sd.nt_first_non_ws >= 0) ? cgo->sd.nt_first_byte : 0u;
+            uint8_t dec_lb = (cgo->sd.nt_last_non_ws >= 0) ? cgo->sd.nt_last_byte : 0u;
+            int dec_zero_ok = (dst->pos == norm_out) && (dst->eof_done != 0u) &&
+                              (raw_lb != '#') && (dec_lb != '#') &&
+                              (st->ctx == 0u) && (st->total_fence_toggles == 0u) &&
+                              (dst->ctx == 0u) && (dst->total_fence_toggles == 0u) &&
+                              (ap->zero_ignore_cats != 0u ||
+                               ((st->dirty_cat_mask == 0u) && (st->dirty_bigram_row == 0u) &&
+                                (dst->dirty_cat_mask == 0u) && (dst->dirty_bigram_row == 0u))) &&
+                              ((st->dirty_slot_mask[0] | st->dirty_slot_mask[1]) == 0u) &&
+                              ((dst->dirty_slot_mask[0] | dst->dirty_slot_mask[1]) == 0u) &&
+                              ((st->dirty_chain_mask[0] | st->dirty_chain_mask[1] |
+                                st->dirty_chain_mask[2] | st->dirty_chain_mask[3]) == 0u) &&
+                              ((dst->dirty_chain_mask[0] | dst->dirty_chain_mask[1] |
+                                dst->dirty_chain_mask[2] | dst->dirty_chain_mask[3]) == 0u);
+            if (dec_zero_ok && (st->raw_byte_mask[2] | st->raw_byte_mask[3]) != 0u) {
+                uint32_t rh = 0u;
+                for (int wi = 2; wi < 4; wi++) {
+                    uint64_t mh = st->raw_byte_mask[wi];
+                    int base = wi << 6;
+                    while (mh != 0u) {
+                        rh += sf->freq256[base | __builtin_ctzll(mh)];
+                        mh &= mh - 1u;
+                    }
+                }
+                if (rh >= 12u) dec_zero_ok = 0;
+            }
+            if (dec_zero_ok && st->enable_b64) {
+                if (pk_b64_may_emit(eval_buf, dec_lim, st)) {
+                    dec_zero_ok = 0;
+                }
+            }
+            if (dec_zero_ok) {
+                uint32_t fw = st->dirty_flag_words & ~ap->fact_word;
+                while (fw != 0u) {
+                    int wi = __builtin_ctz(fw);
+                    fw &= fw - 1u;
+                    if ((tf->flags[wi] & ~ap->zero_allow_flags[wi]) != 0u) {
+                        dec_zero_ok = 0;
+                        break;
+                    }
+                }
+            }
+            if (dec_zero_ok) {
+                uint32_t fw = dst->dirty_flag_words & ~ap->fact_word;
+                while (fw != 0u) {
+                    int wi = __builtin_ctz(fw);
+                    fw &= fw - 1u;
+                    if ((dec_tf->flags[wi] & ~ap->zero_allow_flags[wi]) != 0u) {
+                        dec_zero_ok = 0;
+                        break;
+                    }
+                }
+            }
+            if (dec_zero_ok) {
+                for (uint8_t ri = 0; ri < ap->num_zero_regs; ri++) {
+                    uint16_t rid = ap->zero_check_regs[ri];
+                    if (tf->regs[rid] != 0 || dec_tf->regs[rid] != 0) {
+                        dec_zero_ok = 0;
+                        break;
+                    }
+                }
+            }
+            uint64_t raw_rem_subs = 0u, dec_rem_subs = 0u;
+            if (dec_zero_ok) {
+                raw_rem_subs = pk_filter_guarded_subs(ap, st, tf, st->raw_byte_mask, eval_len, raw_fb, raw_lb, all_subs, 0u, 0);
+                if (raw_rem_subs != 0u && (!ap->has_region_eof || (raw_rem_subs & ~ap->sub_eof_only_mask) != 0u)) {
+                    dec_zero_ok = 0;
+                }
+            }
+            if (dec_zero_ok) {
+                int has_dec_esc = (cgo->sd.hex_uni_esc != 0 || cgo->sd.confusable_seq_hits != 0);
+                dec_rem_subs = pk_filter_guarded_subs(ap, dst, dec_tf, cgo->sd.norm_byte_mask, norm_out, dec_fb, dec_lb, all_subs, 1u, has_dec_esc);
+                if (dec_rem_subs != 0u && (!ap->has_region_eof || (dec_rem_subs & ~ap->sub_eof_only_mask) != 0u)) {
+                    dec_zero_ok = 0;
+                }
+            }
+            if (dec_zero_ok && (dec_rem_subs == 0u || pk_ensure_dec_zero_buf_cap(w, (uint32_t)norm_out)) &&
+                pk_ensure_zero_cap(w) && pk_ensure_dec_zero_cap(w)) {
+                int32_t zidx = (int32_t)w->zero_len++;
+                int32_t dzidx = (int32_t)w->dec_zero_len++;
+                pk_action_zero_out *z = &w->out_zero_acts[zidx];
+                pk_action_dec_zero_out *dz = &w->out_dec_zero[dzidx];
+                uint32_t rdf = (uint32_t)cgo->sd.raw_decode_flags;
+                pk_finish_zero_out(ap, w, st, tf, sf, roles48, rdf, eval_buf, eval_len, 1, z);
+                z->dec_zero_idx = dzidx;
+                z->pending_eof_subs = raw_rem_subs;
+                z->num_dirty_regs = 0u;
+                z->dirty_regs_overflow = 0u;
+                if (raw_rem_subs != 0u) {
+                    for (uint8_t ri = 0; ri < ap->num_region_eof_regs; ri++) {
+                        z->region_eof_reg_vals[ri] = tf->regs[ap->region_eof_regs[ri]];
+                    }
+                    for (int rw = 0; rw < 2; rw++) {
+                        uint64_t rm = st->dirty_reg_mask[rw];
+                        int base = rw * 64;
+                        while (rm != 0u) {
+                            int bit = __builtin_ctzll(rm);
+                            rm &= rm - 1u;
+                            int rid = base + bit;
+                            int32_t val = tf->regs[rid];
+                            if (val != 0) {
+                                if (z->num_dirty_regs < 8u) {
+                                    z->dirty_reg_ids[z->num_dirty_regs] = (uint8_t)rid;
+                                    z->dirty_reg_vals[z->num_dirty_regs] = val;
+                                    z->num_dirty_regs++;
+                                } else {
+                                    z->dirty_regs_overflow = 1u;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                ragel_c_sd_state *sd = &cgo->sd;
+                dz->norm_byte_mask[0] = sd->norm_byte_mask[0];
+                dz->norm_byte_mask[1] = sd->norm_byte_mask[1];
+                dz->norm_byte_mask[2] = sd->norm_byte_mask[2];
+                dz->norm_byte_mask[3] = sd->norm_byte_mask[3];
+                dz->dec_dirty_flag_words = dst->dirty_flag_words;
+                for (uint32_t fw = dst->dirty_flag_words; fw != 0u; fw &= fw - 1u) {
+                    int wi = __builtin_ctz(fw);
+                    dz->dec_flags[wi] = dec_tf->flags[wi];
+                }
+                dz->dec_pending_eof_subs = dec_rem_subs;
+                dz->norm_prefix_sum = sd->prefix_sum;
+                dz->norm_decode_flags = (uint32_t)(sd->norm_decode_flags & RAGEL_DEC_FLAG_PUBLIC_MASK);
+                dz->norm_len = norm_out;
+                dz->url_enc_bytes = sd->url_enc_bytes;
+                dz->html_ent_count = sd->html_ent_count;
+                dz->hex_uni_esc = sd->hex_uni_esc;
+                dz->json_ascii_escapes = sd->json_ascii_escapes;
+                dz->html_numeric_ascii = sd->html_numeric_ascii;
+                dz->confusable_seq_hits = sd->confusable_seq_hits;
+                dz->bidi_mark_hits = sd->bidi_mark_hits;
+                dz->latin_fold_hits = sd->latin_fold_hits;
+                dz->latin_infix_hits = sd->latin_infix_hits;
+                dz->comment_hits = sd->comment_hits;
+                dz->null_bytes = sd->null_bytes;
+                dz->nested_layers = sd->nested_layers;
+                dz->norm_digits = sd->norm_digits;
+                dz->norm_alphas = sd->norm_alphas;
+                dz->norm_vowels = sd->norm_vowels;
+                dz->norm_blanks = sd->norm_blanks;
+                dz->norm_spaces = sd->norm_spaces;
+                dz->norm_newlines = sd->norm_newlines;
+                dz->norm_slashes = sd->norm_slashes;
+                dz->norm_high_bytes = sd->norm_high_bytes;
+                dz->norm_letter_bytes = sd->norm_letter_bytes;
+                dz->norm_overlong_leads = sd->norm_overlong_leads;
+                dz->norm_symbols = sd->norm_symbols;
+                if (sd->nt_first_non_ws < 0) {
+                    dz->nt_first_non_ws = -1;
+                    dz->nt_last_non_ws = -1;
+                    dz->nt_trim_len = 0;
+                    dz->nt_lead_ws = norm_out;
+                    dz->nt_trail_ws = 0;
+                    dz->nt_first_byte = 0u;
+                    dz->nt_last_byte = 0u;
+                    dz->nt_trim_spaces = 0;
+                    dz->nt_trim_newlines = 0;
+                } else {
+                    dz->nt_first_non_ws = sd->nt_first_non_ws;
+                    dz->nt_last_non_ws = sd->nt_last_non_ws;
+                    dz->nt_trim_len = sd->nt_last_non_ws - sd->nt_first_non_ws + 1;
+                    dz->nt_lead_ws = sd->nt_first_non_ws;
+                    dz->nt_trail_ws = norm_out - 1 - sd->nt_last_non_ws;
+                    dz->nt_first_byte = sd->nt_first_byte;
+                    dz->nt_last_byte = sd->nt_last_byte;
+                    dz->nt_trim_spaces = sd->nt_blanks_committed;
+                    dz->nt_trim_newlines = sd->nt_nl_committed;
+                }
+                dz->nt_lead_ident64 = pk_has_lead_ident64(norm_buf, norm_out);
+                dz->nt_max_ws_run = sd->nt_max_ws_run;
+                dz->nt_indented_lines = sd->nt_indented_lines;
+                dz->norm_valid_utf8 = sd->norm_valid_utf8;
+                dz->query_plus_decoded = sd->used_query_plus;
+                dz->single_layer_url = sd->single_layer_url;
+                dz->url_decoded_upper = sd->url_has_upper;
+                dz->raw_cat_mask = st->dirty_cat_mask;
+                dz->dec_cat_mask = dst->dirty_cat_mask;
+                if (ap->enable_sketch12) {
+                    pk_finish_sketch_eager(&sd->sketch, dz->norm_sketch12);
+                }
+                dz->dec_num_dirty_regs = 0u;
+                dz->dec_dirty_regs_overflow = 0u;
+                dz->dec_capture_reg_val = 0;
+                dz->has_norm_buf = 0u;
+                dz->norm_arena_off = 0u;
+                if (dec_rem_subs != 0u) {
+                    uint32_t doff = w->dec_zero_buf_len;
+                    memcpy(w->dec_zero_buf + doff, norm_buf, (size_t)norm_out);
+                    w->dec_zero_buf_len = doff + (uint32_t)norm_out;
+                    dz->has_norm_buf = 1u;
+                    dz->norm_arena_off = doff;
+                    for (uint8_t ri = 0; ri < ap->num_region_eof_regs; ri++) {
+                        dz->dec_region_eof_reg_vals[ri] = dec_tf->regs[ap->region_eof_regs[ri]];
+                    }
+                    for (int rw = 0; rw < 2; rw++) {
+                        uint64_t rm = dst->dirty_reg_mask[rw];
+                        int base = rw * 64;
+                        while (rm != 0u) {
+                            int bit = __builtin_ctzll(rm);
+                            rm &= rm - 1u;
+                            int rid = base + bit;
+                            int32_t val = dec_tf->regs[rid];
+                            if (val != 0) {
+                                if (dz->dec_num_dirty_regs < 8u) {
+                                    dz->dec_dirty_reg_ids[dz->dec_num_dirty_regs] = (uint8_t)rid;
+                                    dz->dec_dirty_reg_vals[dz->dec_num_dirty_regs] = val;
+                                    dz->dec_num_dirty_regs++;
+                                } else {
+                                    dz->dec_dirty_regs_overflow = 1u;
+                                }
+                            }
+                        }
+                    }
+                }
+                rec->scalar_idx = zidx;
+                rec->outcome = PK_OUT_ACTION_DEC_ZERO;
+                pk_dirty_reset_lane(st, tf, NULL, 0);
+                pk_dirty_reset_lane(dst, dec_tf, NULL, 0);
+                pk_reset_c99_decoder_dirty(sd);
+                cgo->dec_fused = 0u;
+                continue;
+            }
         }
 
         /* Non-zero / decoded / b64 / sub-EOF field: keep packed keys when plan defers raw sketch, else materialize via NEON. */
@@ -7530,16 +7853,20 @@ void ragel_pk_exec_actions(
         eres->live_no_b64 = no_b64;
         eres->live_is_long = (uint8_t)is_long;
         eres->live_sketch_deferred = live_sk_def;
+        eres->has_more_actions = (uint8_t)(w->action_pos < action_len);
         eres->live_sketch_off = live_sk_off;
         eres->live_sketch_len = live_sk_len;
         eres->num_zero_acts = (int32_t)w->zero_len;
+        eres->num_dec_zero_acts = (int32_t)w->dec_zero_len;
         return;
     }
 
     w->action_pos = ap_pos;
     eres->next_idx = end_idx;
     eres->has_live = 0u;
+    eres->has_more_actions = 0u;
     eres->num_zero_acts = (int32_t)w->zero_len;
+    eres->num_dec_zero_acts = (int32_t)w->dec_zero_len;
 }
 
 void ragel_pk_run_packet_ex(

@@ -41,6 +41,12 @@ type PacketKernelOptions struct {
 	// RegionEOFRegs lists up to 4 opaque RegID registers copied into compact
 	// zero-effects output records for caller regionEOF filter inspection.
 	RegionEOFRegs []RegID
+	// HasZeroCaptureReg and ZeroCaptureReg identify one optional opaque RegID
+	// whose nonzero value produced during EOF-only submachine execution is
+	// forwarded on CompactZeroStats / CompactDecZeroStats instead of forcing
+	// full-lane delivery.
+	HasZeroCaptureReg bool
+	ZeroCaptureReg    RegID
 	// ZeroIgnoreCategories indicates that the caller ignores category hit counts
 	// and operator bigram transitions whenever all chains are inactive on a
 	// zero-effects column.

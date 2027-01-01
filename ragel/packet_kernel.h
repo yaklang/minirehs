@@ -92,7 +92,8 @@ enum {
     PK_OUT_GO_FIELD     = 6u, /* single-field fallback to stream (derived/sel/expr) */
     PK_OUT_ACTION_ZERO  = 7u, /* in-place native scan proved zero-effects in out_zero_acts */
     PK_OUT_ACTION_LIVE  = 8u, /* in-place native scan completed in live lane (yielded) */
-    PK_OUT_ACTION_SAMPLED = 9u /* >sample_limit plain/effective action field ready for native window sampling */
+    PK_OUT_ACTION_SAMPLED = 9u, /* >sample_limit plain/effective action field ready for native window sampling */
+    PK_OUT_ACTION_DEC_ZERO = 10u /* in-place native scan proved zero-effects on raw + fused decoded tracks */
 };
 
 /* Auxiliary field flags in pk_field_rec.aux_flags. */
@@ -530,10 +531,10 @@ typedef struct {
     uint8_t  live_no_b64;
     uint8_t  live_is_long;
     uint8_t  live_sketch_deferred;
-    uint8_t  pad[1];
+    uint8_t  has_more_actions;
     uint16_t live_sketch_len;
     uint32_t live_sketch_off;
-    uint32_t pad2;
+    int32_t  num_dec_zero_acts;
 } pk_exec_result;
 
 typedef struct {
@@ -591,6 +592,8 @@ typedef struct {
     uint8_t              in_lead_trim_init;
     uint8_t              in_line_indent_init;
     uint8_t              zero_ignore_cats;
+    uint8_t              has_zero_capture_reg;
+    uint16_t             zero_capture_reg;
 
     uint16_t             raw_soi_init;
     uint16_t             trim_soi_init;
@@ -664,7 +667,10 @@ typedef struct {
     uint16_t freq_dot;
     uint16_t freq_dash;
     uint16_t freq_gt;
-    uint16_t pad_freq;
+    uint16_t freq_under;
+    uint16_t freq_pct;
+    uint16_t pad_fp;
+    int32_t  dec_zero_idx;
     uint32_t dirty_flag_words;
     uint32_t raw_decode_flags;
     int32_t  bytes_total;
@@ -684,6 +690,12 @@ typedef struct {
     int32_t  repeat_adj, periodic_adj, token_switches, case_flips, alpha_adj;
     int32_t  raw_max_nest, raw_bracket_imb, longest_ascii;
     int32_t  region_eof_reg_vals[4];
+    int32_t  capture_reg_val;
+    int32_t  dirty_reg_vals[8];
+    uint8_t  dirty_reg_ids[8];
+    uint8_t  num_dirty_regs;
+    uint8_t  dirty_regs_overflow;
+    uint8_t  pad_dr[2];
     uint32_t sketch_key_off;
     uint16_t sketch_key_len;
     uint8_t  sketch_deferred;
@@ -691,6 +703,67 @@ typedef struct {
     uint8_t  first_byte, last_byte, lead_ident64, valid_utf8;
     uint8_t  has_entropy, has_win_entropy, run_hit, track_only;
 } pk_action_zero_out;
+
+typedef struct {
+    uint64_t norm_byte_mask[4];
+    uint64_t dec_flags[RAGEL_FLAG_WORDS];
+    uint64_t dec_pending_eof_subs;
+    uint64_t norm_prefix_sum;
+    float    norm_sketch12[12];
+    uint32_t dec_dirty_flag_words;
+    uint32_t norm_decode_flags;
+    int32_t  norm_len;
+    int32_t  url_enc_bytes;
+    int32_t  html_ent_count;
+    int32_t  hex_uni_esc;
+    int32_t  json_ascii_escapes;
+    int32_t  html_numeric_ascii;
+    int32_t  confusable_seq_hits;
+    int32_t  bidi_mark_hits;
+    int32_t  latin_fold_hits;
+    int32_t  latin_infix_hits;
+    int32_t  comment_hits;
+    int32_t  null_bytes;
+    int32_t  nested_layers;
+    int32_t  norm_digits;
+    int32_t  norm_alphas;
+    int32_t  norm_vowels;
+    int32_t  norm_blanks;
+    int32_t  norm_spaces;
+    int32_t  norm_newlines;
+    int32_t  norm_slashes;
+    int32_t  norm_high_bytes;
+    int32_t  norm_letter_bytes;
+    int32_t  norm_overlong_leads;
+    int32_t  norm_symbols;
+    int32_t  nt_first_non_ws;
+    int32_t  nt_last_non_ws;
+    int32_t  nt_trim_len;
+    int32_t  nt_lead_ws;
+    int32_t  nt_trail_ws;
+    int32_t  nt_trim_spaces;
+    int32_t  nt_trim_newlines;
+    int32_t  nt_max_ws_run;
+    int32_t  nt_indented_lines;
+    int32_t  dec_region_eof_reg_vals[4];
+    int32_t  dec_capture_reg_val;
+    int32_t  dec_dirty_reg_vals[8];
+    uint8_t  dec_dirty_reg_ids[8];
+    uint16_t raw_cat_mask;
+    uint16_t dec_cat_mask;
+    uint8_t  dec_num_dirty_regs;
+    uint8_t  dec_dirty_regs_overflow;
+    uint8_t  nt_first_byte;
+    uint8_t  nt_last_byte;
+    uint8_t  nt_lead_ident64;
+    uint8_t  norm_valid_utf8;
+    uint8_t  query_plus_decoded;
+    uint8_t  single_layer_url;
+    uint8_t  url_decoded_upper;
+    uint8_t  has_norm_buf;
+    uint8_t  pad_dz[2];
+    uint32_t norm_arena_off;
+} pk_action_dec_zero_out;
 
 typedef struct {
     int32_t  consumed;
@@ -854,6 +927,14 @@ typedef struct {
     pk_action_zero_out *out_zero_acts;
     uint32_t        zero_cap;
     uint32_t        zero_len;
+
+    pk_action_dec_zero_out *out_dec_zero;
+    uint32_t        dec_zero_cap;
+    uint32_t        dec_zero_len;
+
+    uint8_t        *dec_zero_buf;
+    uint32_t        dec_zero_buf_cap;
+    uint32_t        dec_zero_buf_len;
 
     int32_t        *action_idxs;
     uint32_t        action_cap;
