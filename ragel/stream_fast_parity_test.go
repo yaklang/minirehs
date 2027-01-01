@@ -1614,10 +1614,10 @@ type rawEOFDecodeCounterSub struct {
 	reg RegID
 }
 
-func (s *rawEOFDecodeCounterSub) Reset()                           {}
-func (s *rawEOFDecodeCounterSub) EOFOnly() bool                    { return true }
-func (s *rawEOFDecodeCounterSub) ReuseUnchangedRegionReset() bool  { return true }
-func (s *rawEOFDecodeCounterSub) Step(*ActionCtx, byte) bool       { return false }
+func (s *rawEOFDecodeCounterSub) Reset()                          {}
+func (s *rawEOFDecodeCounterSub) EOFOnly() bool                   { return true }
+func (s *rawEOFDecodeCounterSub) ReuseUnchangedRegionReset() bool { return true }
+func (s *rawEOFDecodeCounterSub) Step(*ActionCtx, byte) bool      { return false }
 func (s *rawEOFDecodeCounterSub) OnEOF(c *ActionCtx) {
 	if c.Track() == TrackRaw {
 		st := c.Stats()

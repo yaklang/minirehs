@@ -16,7 +16,7 @@ func (p *Program) c99NormOut(_ *Scratch) int                            { return
 func (p *Program) stepC99DecoderByte(_ *Scratch, _ []byte, _ int, _ bool, _ *int) int {
 	return 0
 }
-func (p *Program) syncC99DecodeCounters(_ *Scratch)                   {}
+func (p *Program) syncC99DecodeCounters(_ *Scratch)                     {}
 func (p *Program) finishC99Decoder(_ *Scratch, _ bool, _ *int, _ *bool) {}
 
 func (p *Program) marshalC99RawIn(_ *Scratch, _ int, _ *StreamOptions, _ *scanLoopVars, _ bool) c99AutoMasks {
