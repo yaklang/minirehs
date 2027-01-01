@@ -34,7 +34,7 @@ type gramTap struct {
 	count, width uint8
 	salt         uint64
 	weight       float32
-	weightBits   uint32
+	signedWeight [2]float32
 }
 
 type GramSamplePlan struct {
@@ -62,7 +62,7 @@ func CompileGramSample(s GramSampleSpec) (*GramSamplePlan, error) {
 		if tap.Positions == 0 || math.IsNaN(float64(tap.Weight)) || math.IsInf(float64(tap.Weight), 0) || math.Abs(float64(tap.Weight)) > math.MaxFloat32/(4096*64) {
 			return nil, errors.New("ragel: invalid gram projection")
 		}
-		op := gramTap{salt: tap.Salt, weight: tap.Weight, weightBits: math.Float32bits(tap.Weight), width: uint8(bits.Len8(tap.Positions))}
+		op := gramTap{salt: tap.Salt, weight: tap.Weight, signedWeight: [2]float32{tap.Weight, -tap.Weight}, width: uint8(bits.Len8(tap.Positions))}
 		for b := tap.Positions; b != 0; b &= b - 1 {
 			op.at[op.count] = uint8(bits.TrailingZeros8(b))
 			op.count++
@@ -313,7 +313,7 @@ func (r *gramReader) sample(status GrammarStatus) GramSample {
 			h ^= h >> 27
 			h *= 0x94d049bb133111eb
 			h ^= h >> 31
-			out.Bins[h&63] += math.Float32frombits(op.weightBits ^ ((uint32(h>>9) & 1) << 31))
+			out.Bins[h&63] += op.signedWeight[(h>>9)&1]
 		}
 		win >>= 8
 		used--
