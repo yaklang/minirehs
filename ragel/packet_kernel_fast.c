@@ -3427,6 +3427,7 @@ typedef struct {
     uint8_t  list_bad_name;
     uint8_t  list_dup;
     uint8_t  list_dup_unk;
+    uint8_t  ledger_overflow;
     uint8_t  list_val_indexed;
     int32_t  list_equal;
     int32_t  list_end;
@@ -4629,7 +4630,7 @@ static void pk_commit_field(pk_ctx *c, uint16_t role, int link, uint8_t link_byt
             if (c->list_val_indexed) rec->rec_flags |= PK_F_ITEM_VAL_IDX;
             if (left_q && right_q && item_end - (c->list_equal + 1) >= 2) rec->rec_flags |= PK_F_ITEM_QUOTED;
             else if (left_q || right_q) rec->rec_flags |= PK_F_ITEM_UNBAL;
-            if (c->list_dup_unk) c->status |= PK_ST_OVERFLOW;
+            if (c->list_dup_unk) c->ledger_overflow = 1u;
             if (c->list_bad_name || (rec->rec_flags & PK_F_ITEM_UNBAL)) c->status |= (PK_ST_INVALID | PK_ST_RECOVERED);
             rec->item_start = c->group_start;
             rec->item_equal = (c->list_equal >= 0) ? (c->group_start + c->list_equal) : -1;
@@ -6199,6 +6200,7 @@ finish_eof:
     res->status = c.status;
     res->done = c.done;
     res->fallback = 0u;
+    res->ledger_overflow = c.ledger_overflow;
     return;
 
 do_fallback:

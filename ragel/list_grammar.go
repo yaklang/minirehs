@@ -722,6 +722,18 @@ func (e *ListEvent) setStatus() {
 	}
 }
 
+// coreStatus returns the non-ledger status contribution of a list item.
+// Saturating the duplicate-name table records DuplicateUnknown and sets
+// Overflow on the item and FlowCursor.Status(), without setting Overflow
+// on CoreStatus() because no field was dropped or truncated.
+func (e *ListEvent) coreStatus() GrammarStatus {
+	st := e.Status
+	if e.DuplicateUnknown {
+		st &^= Overflow
+	}
+	return st
+}
+
 // listWords lowers a raw fragment lexicon into the same small Shift-And
 // representation used by LiteralMask. Exact and prefix starts are seeded
 // only once. A separate start mask prevents a match from crossing patterns.

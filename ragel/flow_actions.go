@@ -371,7 +371,7 @@ func (a *flowActionReader) initEager(plan *FlowActionPlan, parent *flowActionRea
 				width >= 5 && width >= plan.options.MinC99Bytes && plan.prog.hasC99Fast()
 			if useClosed {
 				a.sized = true
-				a.beginClosedNativeMask(width, parent.parentMask, parent.parentMaskValid, decCap)
+				a.beginClosedNativeMask(width, parent.parentMask, parent.parentMaskValid, false, decCap)
 				a.state.initialColumn = true
 				if (plan.windows != nil || plan.options.EnableWindowEntropy) && width >= 48 {
 					a.state.nextWinEnd = 23
@@ -434,7 +434,7 @@ func (a *flowActionReader) initEager(plan *FlowActionPlan, parent *flowActionRea
 				closedLoop.native = plan.prog.hasC99Fast()
 				plan.prog.prepareLane(a.raw[:closedLen], a.init, &plan.options, a.lane, &a.state, fresh, regionAuto, &closedLoop)
 				if source != nil && source.Surface.Committed && source.Bytes == closedLen {
-					a.applySourceMaskPrune(source.Mask, closedLen)
+					a.applySourceMaskPrune(source.Mask, closedLen, true)
 				}
 			}
 			a.setupDeferredSketch(closedLen)
@@ -514,13 +514,13 @@ func sourceMaskNoB64(m [4]uint64, n int, pfx [3]byte, pfxLen int) bool {
 	return n < 24 && m[0]&b64Punct0 == 0 && m[1]&(uint64(1)<<('_'-64)) == 0
 }
 
-func (a *flowActionReader) applySourceMaskPrune(m [4]uint64, n int) {
+func (a *flowActionReader) applySourceMaskPrune(m [4]uint64, n int, exactMask bool) {
 	plan := a.plan
 	p := plan.prog
 	tr := &a.lane.rawTrack
 	for _, pi := range p.killableProds {
 		pr := &p.prodDFAs[pi]
-		if pr.killable && (m[0]&pr.killAllMask[0])|(m[1]&pr.killAllMask[1])|(m[2]&pr.killAllMask[2])|(m[3]&pr.killAllMask[3]) != 0 {
+		if exactMask && pr.killable && (m[0]&pr.killAllMask[0])|(m[1]&pr.killAllMask[1])|(m[2]&pr.killAllMask[2])|(m[3]&pr.killAllMask[3]) != 0 {
 			tr.activeProdMask &^= uint64(1) << pi
 			tr.prodStates[pi] = pr.deadState
 			continue
@@ -552,10 +552,10 @@ func (a *flowActionReader) beginClosedNative(n int, source *ViewFacts) {
 	if valid {
 		m = source.Mask
 	}
-	a.beginClosedNativeMask(n, m, valid, 0)
+	a.beginClosedNativeMask(n, m, valid, valid, 0)
 }
 
-func (a *flowActionReader) beginClosedNativeMask(n int, mask [4]uint64, maskValid bool, decCap int) {
+func (a *flowActionReader) beginClosedNativeMask(n int, mask [4]uint64, maskValid, exactMask bool, decCap int) {
 	plan, sc, lv := a.plan, a.lane, &a.state
 	p, o, k := plan.prog, &plan.options, &plan.loop
 	if decCap <= 0 || decCap > k.decodeCap {
@@ -582,7 +582,7 @@ func (a *flowActionReader) beginClosedNativeMask(n int, mask [4]uint64, maskVali
 	lv.decSketchReady, lv.decTrackReady = false, false
 	lv.prevRole, lv.rawTrimAcc.firstNonWS, lv.rawTrimAcc.lastNonWS = -1, -1, -1
 	if maskValid {
-		a.applySourceMaskPrune(mask, n)
+		a.applySourceMaskPrune(mask, n, exactMask)
 	}
 	if !lv.noDecode {
 		ensureStreamDecodeBufs(sc, k.decodeCap, o.CompactLargeOffsets)

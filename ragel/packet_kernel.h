@@ -702,7 +702,8 @@ typedef struct {
     uint8_t  status;
     uint8_t  done;
     uint8_t  fallback;
-    uint8_t  pad[5];
+    uint8_t  ledger_overflow;
+    uint8_t  pad[4];
 } pk_run_result;
 
 PK_STATIC_ASSERT(sizeof(pk_instr) == 40, pk_instr_size_check);

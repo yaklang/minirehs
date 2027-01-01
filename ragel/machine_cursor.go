@@ -19,21 +19,21 @@ type MachineStats struct {
 // after Feed returns. A consumer may keep fields but cannot restart this
 // cursor from inside the notification.
 type MachineCursor struct {
-	envelope                                           envelopeCursor
-	delim                                              delimiterCursor
-	nesting                                            machineStack
-	padding                                            pendingPadding
-	flow                                               *flowRuntime
-	plan                                               *MachinePlan
-	sink                                               func(MachineField)
-	stream                                             GrammarStream
-	state, after, resume                               uint16
-	base, pos, remaining, number                       int
-	flags                                              uint64
-	last                                               Class
-	status                                             GrammarStatus
-	dropped                                            int
-	counted, haveNumber, badNumber, gap, done, running bool
+	envelope                                                           envelopeCursor
+	delim                                                              delimiterCursor
+	nesting                                                            machineStack
+	padding                                                            pendingPadding
+	flow                                                               *flowRuntime
+	plan                                                               *MachinePlan
+	sink                                                               func(MachineField)
+	stream                                                             GrammarStream
+	state, after, resume                                               uint16
+	base, pos, remaining, number                                       int
+	flags                                                              uint64
+	last                                                               Class
+	status                                                             GrammarStatus
+	dropped                                                            int
+	counted, haveNumber, badNumber, gap, done, running, ledgerOverflow bool
 }
 
 func (c *MachineCursor) Reset(p *MachinePlan, base int, sink func(MachineField)) error {
@@ -51,7 +51,7 @@ func (c *MachineCursor) Reset(p *MachinePlan, base int, sink func(MachineField))
 	c.padding.n = 0
 	c.base, c.pos, c.remaining, c.number = base, base, 0, 0
 	c.flags, c.last, c.status, c.dropped = 0, 0, 0, 0
-	c.counted, c.haveNumber, c.badNumber, c.gap, c.done = false, false, false, false, false
+	c.counted, c.haveNumber, c.badNumber, c.gap, c.done, c.ledgerOverflow = false, false, false, false, false, false
 	c.flow = nil
 	c.stream.Reset(p.fields, nil)
 	return nil
@@ -63,13 +63,24 @@ func (c *MachineCursor) Flags() uint64 { return c.flags }
 func (c *MachineCursor) Stats() MachineStats {
 	return MachineStats{EnvelopeBytes: c.envelope.n, EnvelopeFields: c.envelope.commits, GrammarStats: c.stream.Stats(), Consumed: c.pos - c.base, Dropped: c.dropped}
 }
-func (c *MachineCursor) Status() GrammarStatus {
+
+// CoreStatus reports cursor status excluding duplicate-name ledger saturation
+// (ListEvent.DuplicateUnknown), which is included in Status() and on the
+// saturating ListEvent itself.
+func (c *MachineCursor) CoreStatus() GrammarStatus {
 	s := c.status
 	if !c.done {
 		s |= Partial
 		if c.stream.active {
 			s |= c.stream.Status()
 		}
+	}
+	return s
+}
+func (c *MachineCursor) Status() GrammarStatus {
+	s := c.CoreStatus()
+	if c.ledgerOverflow {
+		s |= Overflow
 	}
 	return s
 }
@@ -636,6 +647,9 @@ func (c *MachineCursor) commit(role Role, link bool, b byte) {
 			c.bindScopeKey(c.flow, c.gap)
 		}
 		c.status |= c.flow.commit(link, b, c.pos, c.gap)
+		if c.flow.ledgerOverflow {
+			c.ledgerOverflow = true
+		}
 	}
 	if s.stats.Fields > c.plan.limit {
 		c.status |= Overflow

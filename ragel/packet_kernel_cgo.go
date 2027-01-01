@@ -1894,6 +1894,7 @@ func (r *FlowCursor) feedPacketKernel(k *PacketKernel, src []byte) (int, bool) {
 	s := &r.machine.stream
 
 	var curStatus GrammarStatus
+	var curLedgerOverflow bool
 	var derivedUsed int
 	derivedBudget := int(k.native.cp.derived_budget)
 
@@ -1940,11 +1941,28 @@ func (r *FlowCursor) feedPacketKernel(k *PacketKernel, src []byte) (int, bool) {
 				} else if isAlias {
 					view = GrammarView(rec.view)
 				}
+				var itemFlags uint8
+				if hasItem {
+					if recFlags&C.PK_F_ITEM_DUP != 0 {
+						itemFlags |= FastItemDup
+					}
+					if recFlags&C.PK_F_ITEM_DUP_UNK != 0 {
+						itemFlags |= FastItemDupUnk
+						curLedgerOverflow = true
+					}
+					if recFlags&C.PK_F_ITEM_BAD_NAME != 0 {
+						itemFlags |= FastItemBadName
+					}
+					if recFlags&C.PK_F_ITEM_UNBAL != 0 {
+						itemFlags |= FastItemUnbal
+					}
+				}
 				fid := FastFieldID{
 					Part:      part,
 					PropRole:  Role(rec.prop_role),
 					ValMask:   uint16(rec.prop_val_mask),
 					Bare:      recFlags&C.PK_F_BARE != 0,
+					ItemFlags: itemFlags,
 					Parent:    int32(rec.parent_ord),
 					PropClass: Class(rec.prop_class),
 				}
@@ -1952,9 +1970,6 @@ func (r *FlowCursor) feedPacketKernel(k *PacketKernel, src []byte) (int, bool) {
 				case C.PK_OUT_WIRE:
 					curStatus |= fSt
 					if hasItem {
-						if recFlags&C.PK_F_ITEM_DUP_UNK != 0 {
-							curStatus |= Overflow
-						}
 						if recFlags&(C.PK_F_ITEM_BAD_NAME|C.PK_F_ITEM_UNBAL) != 0 {
 							curStatus |= Invalid | Recovered
 						}
@@ -1974,9 +1989,6 @@ func (r *FlowCursor) feedPacketKernel(k *PacketKernel, src []byte) (int, bool) {
 				case C.PK_OUT_EMPTY:
 					curStatus |= fSt
 					if hasItem {
-						if recFlags&C.PK_F_ITEM_DUP_UNK != 0 {
-							curStatus |= Overflow
-						}
 						if recFlags&(C.PK_F_ITEM_BAD_NAME|C.PK_F_ITEM_UNBAL) != 0 {
 							curStatus |= Invalid | Recovered
 						}
@@ -1996,9 +2008,6 @@ func (r *FlowCursor) feedPacketKernel(k *PacketKernel, src []byte) (int, bool) {
 				case C.PK_OUT_CONSTANT:
 					if fSt == 0 && fastSink.CommitConstant(fid, role, rawStart, rawEnd, view, isAlias, uint16(rec.exact_tok), 0, hasItem) {
 						if hasItem {
-							if recFlags&C.PK_F_ITEM_DUP_UNK != 0 {
-								curStatus |= Overflow
-							}
 							if recFlags&(C.PK_F_ITEM_BAD_NAME|C.PK_F_ITEM_UNBAL) != 0 {
 								curStatus |= Invalid | Recovered
 							}
@@ -2095,9 +2104,6 @@ func (r *FlowCursor) feedPacketKernel(k *PacketKernel, src []byte) (int, bool) {
 						}
 						if fastSink.CommitScalar(fid, Role(rec.bound_role), rawStart, rawEnd, view, isAlias, hasItem, keyStart, keyEnd, tv, scalarDsk) {
 							if hasItem {
-								if recFlags&C.PK_F_ITEM_DUP_UNK != 0 {
-									curStatus |= Overflow
-								}
 								if recFlags&(C.PK_F_ITEM_BAD_NAME|C.PK_F_ITEM_UNBAL) != 0 {
 									curStatus |= Invalid | Recovered
 								}
@@ -2150,9 +2156,6 @@ func (r *FlowCursor) feedPacketKernel(k *PacketKernel, src []byte) (int, bool) {
 						}
 						if !eofNeedFull && fastSink.CommitDropped(fid, rawStart, rawEnd, w.fillCompactZero(ap.prog, z, int32(rec.scalar_idx))) {
 							if hasItem {
-								if recFlags&C.PK_F_ITEM_DUP_UNK != 0 {
-									curStatus |= Overflow
-								}
 								if recFlags&(C.PK_F_ITEM_BAD_NAME|C.PK_F_ITEM_UNBAL) != 0 {
 									curStatus |= Invalid | Recovered
 								}
@@ -2216,9 +2219,6 @@ func (r *FlowCursor) feedPacketKernel(k *PacketKernel, src []byte) (int, bool) {
 							}
 							if fastSink.CommitZeroAction(fid, Role(rec.bound_role), rawStart, rawEnd, view, isAlias, hasItem, keyStart, keyEnd, so.unclosed != 0, int(so.imbalance), win, w.fillCompactZero(ap.prog, z, int32(rec.scalar_idx))) {
 								if hasItem {
-									if recFlags&C.PK_F_ITEM_DUP_UNK != 0 {
-										curStatus |= Overflow
-									}
 									if recFlags&(C.PK_F_ITEM_BAD_NAME|C.PK_F_ITEM_UNBAL) != 0 {
 										curStatus |= Invalid | Recovered
 									}
@@ -2267,6 +2267,7 @@ func (r *FlowCursor) feedPacketKernel(k *PacketKernel, src []byte) (int, bool) {
 	r.machine.pos = int(res.consumed)
 	r.machine.done = res.done != 0
 	r.machine.status = GrammarStatus(res.status) | curStatus
+	r.machine.ledgerOverflow = res.ledger_overflow != 0 || curLedgerOverflow || f.ledgerOverflow
 	r.machine.dropped = int(res.dropped)
 	r.machine.stream.stats.RawBytes += int(res.raw_bytes)
 	r.machine.stream.stats.Fields = nf + int(res.dropped)
@@ -2366,7 +2367,11 @@ func (r *FlowCursor) feedPacketKernelSlowField(
 			},
 		}
 		f.item.setStatus()
-		curStatus |= f.item.Status
+		if f.item.DuplicateUnknown {
+			f.ledgerOverflow = true
+			r.machine.ledgerOverflow = true
+		}
+		curStatus |= f.item.coreStatus()
 		itemPtr = &f.item
 	}
 
@@ -2374,6 +2379,11 @@ func (r *FlowCursor) feedPacketKernelSlowField(
 		// Single-field fallback to Go GrammarStream (derived fork, >=selMin, or expr>=limit).
 		gp := mp.program(role)
 		s.plan = gp
+		s.active = false
+		if s.derivedDirty || s.field.Derived.View != RawView {
+			clearDirtyView(&s.field.Derived)
+			s.derivedDirty = false
+		}
 		s.stats.DerivedBytes = derivedUsed
 		_ = s.Begin(role, rawStart)
 		if int(role) < len(mp.guards) {
@@ -2420,6 +2430,7 @@ func (r *FlowCursor) feedPacketKernelSlowField(
 		baseSt := GrammarStatus(rec.field_status)
 		s.field.Status |= baseSt
 		s.commitView()
+		s.active = false
 		ff := &s.field.FieldFacts
 		if int(role) < len(mp.isolated) && mp.isolated[role] && ff.Derived.View != RawView {
 			ff.Status = baseSt | ff.Derived.Transform | (ff.Status &^ (Invalid | Recovered))
@@ -2453,11 +2464,13 @@ func (r *FlowCursor) feedPacketKernelSlowField(
 	if inlineDec {
 		ff.Raw.View = RawView
 		ff.Raw.Bytes = flen
+		ff.Raw.Mask = [4]uint64{}
 		ff.Raw.Status = 0
 		ff.Raw.Transform = 0
 		ff.Raw.HasTerminal = false
 		tv = &ff.Derived
 		tv.View = GrammarView(rec.view)
+		s.derivedDirty = true
 		evalLen = int(rec.dec_len)
 		x.alias = RawView
 		derivedUsed += evalLen
@@ -2471,10 +2484,14 @@ func (r *FlowCursor) feedPacketKernelSlowField(
 			ff.Derived.Transform = 0
 			ff.Derived.Status = GrammarStatus(rec.raw_status)
 			ff.Derived.Bytes = flen
+			s.derivedDirty = true
 			x.alias = dv
 			derivedUsed += flen
 		} else {
-			ff.Derived.View = RawView
+			if s.derivedDirty || ff.Derived.View != RawView {
+				clearDirtyView(&ff.Derived)
+				s.derivedDirty = false
+			}
 			x.alias = RawView
 		}
 	}

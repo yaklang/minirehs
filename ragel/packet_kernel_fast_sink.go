@@ -128,11 +128,19 @@ func (s *CompactZeroStats) LiteralBits() (uint64, bool) {
 
 // FastFieldID carries the compact, strictly read-only field identity fields
 // consumed by FlowFastSink callbacks without copying the full FlowIdentity struct.
+const (
+	FastItemDup uint8 = 1 << iota
+	FastItemDupUnk
+	FastItemBadName
+	FastItemUnbal
+)
+
 type FastFieldID struct {
 	Part      FlowPart
 	PropRole  Role
 	ValMask   uint16
 	Bare      bool
+	ItemFlags uint8
 	Parent    int32
 	PropClass Class
 }

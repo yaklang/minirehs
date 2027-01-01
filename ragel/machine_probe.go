@@ -944,7 +944,10 @@ func (c *MachineCursor) tryOneShotPlainIdent(edge, exitEdge *machineEdge, pr *ed
 			}
 		}
 		if x.item != nil {
-			c.status |= x.item.Status
+			if x.item.DuplicateUnknown {
+				c.ledgerOverflow = true
+			}
+			c.status |= x.item.coreStatus()
 		}
 		if actPlan != nil {
 			x.close(f.sink, &f.stats)

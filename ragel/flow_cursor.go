@@ -37,6 +37,7 @@ type flowRuntime struct {
 	start, high             int
 	expect                  Role
 	separated               bool
+	ledgerOverflow          bool
 	// A compiled source can verify a duplicate in place, even if no room
 	// remains to store a second copy. These are live candidates, not hashes.
 	candidates uint64
@@ -58,7 +59,7 @@ func (r *FlowCursor) Reset(p *FlowPlan, kind FlowKind, base int, sink FlowSink) 
 	f.stats = FlowStats{}
 	f.expectedWidth, f.keyWidth = 0, 0
 	f.owner, f.outer = 0, PropertyIdentity{}
-	f.expect, f.separated = 0, false
+	f.expect, f.separated, f.ledgerOverflow = 0, false, false
 	f.names.Reset(f.storage[:source.maxNames])
 	r.machine.flow = f
 	r.machine.stream.listeners = &f.field
@@ -113,8 +114,9 @@ func (r *FlowCursor) Stats() FlowStats {
 	a.WireBytes, a.Events, a.Recoveries = s.Consumed, s.Events, s.Recoveries
 	return a
 }
-func (r *FlowCursor) Status() GrammarStatus { return r.machine.Status() }
-func (r *FlowCursor) Done() bool            { return r.machine.Done() }
+func (r *FlowCursor) Status() GrammarStatus     { return r.machine.Status() }
+func (r *FlowCursor) CoreStatus() GrammarStatus { return r.machine.CoreStatus() }
+func (r *FlowCursor) Done() bool                { return r.machine.Done() }
 func (r *FlowCursor) Feed(src []byte, final bool) (int, error) {
 	// A self-delimiting record may have ended at the previous chunk.
 	if r.awaitingFinal && final && len(src) == 0 {
@@ -640,7 +642,10 @@ func (f *flowRuntime) commit(link bool, b byte, pos int, gap bool) GrammarStatus
 		x.grams.status |= Invalid
 	}
 	if x.item != nil {
-		status |= x.item.Status
+		if x.item.DuplicateUnknown {
+			f.ledgerOverflow = true
+		}
+		status |= x.item.coreStatus()
 	}
 	if f.stats.Fields >= min(f.plan.maxFields, f.source.plan.limit) {
 		f.stats.Dropped++
