@@ -186,7 +186,7 @@ type partitionCursor struct {
 }
 
 func (c *partitionCursor) reset(p *PartitionPlan) {
-	x, y, np := c.primary.cuts.parts[:0], c.wide.cuts.parts[:0], c.nativeParts[:0]
+	x, y, np := c.primary.cuts.parts[:0], c.wide.cuts.parts[:0], c.nativeParts.reset()
 	*c = partitionCursor{plan: p, nativeParts: np}
 	c.primary = boundaryState{plan: p, lineStart: true, cuts: partitionCuts{parts: x, target: p.Target}}
 	c.wide.cuts.parts = y

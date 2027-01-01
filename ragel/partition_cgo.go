@@ -16,7 +16,14 @@ type partitionPlanNative struct {
 	cp *C.ragel_c_part_plan
 }
 
-type partitionPartsBuf []C.ragel_c_part
+type partitionPartsBuf struct {
+	parts []C.ragel_c_part
+	st    *C.ragel_c_part_state
+}
+
+func (b partitionPartsBuf) reset() partitionPartsBuf {
+	return partitionPartsBuf{parts: b.parts[:0], st: b.st}
+}
 
 func buildPartitionPlanNative(p *PartitionPlan) *partitionPlanNative {
 	if p == nil || p.table == nil || len(p.Open) > 32 || len(p.Close) > 32 {
@@ -104,7 +111,11 @@ func (c *boundaryState) advanceClosedNative(src []byte, i int, buf *partitionPar
 	if c.plan == nil || c.plan.native == nil || len(src)-i < 64 {
 		return false
 	}
-	var st C.ragel_c_part_state
+	if buf.st == nil {
+		buf.st = new(C.ragel_c_part_state)
+	}
+	st := buf.st
+	*st = C.ragel_c_part_state{}
 	st.escape_cut = C.int32_t(c.escapeCut)
 	st.safe = C.int32_t(c.safe)
 	st.size = C.int32_t(c.size)
@@ -150,7 +161,7 @@ func (c *boundaryState) advanceClosedNative(src []byte, i int, buf *partitionPar
 	if needCap < len(c.cuts.parts)+16 {
 		needCap = len(c.cuts.parts) + 16
 	}
-	parts := *buf
+	parts := buf.parts
 	if cap(parts) < needCap {
 		parts = make([]C.ragel_c_part, needCap)
 	} else {
@@ -168,7 +179,7 @@ func (c *boundaryState) advanceClosedNative(src []byte, i int, buf *partitionPar
 	srcPtr := (*C.uint8_t)(unsafe.Pointer(&src[0]))
 	for i < len(src) {
 		nextI := int(C.ragel_part_advance_closed(
-			c.plan.native.cp, &st, srcPtr, C.int32_t(i), C.int32_t(len(src)),
+			c.plan.native.cp, st, srcPtr, C.int32_t(i), C.int32_t(len(src)),
 			&parts[0], C.int32_t(len(parts)),
 		))
 		i = nextI
@@ -178,7 +189,7 @@ func (c *boundaryState) advanceClosedNative(src []byte, i int, buf *partitionPar
 			parts = grown
 		}
 	}
-	*buf = parts
+	buf.parts = parts
 
 	c.escapeCut = int(st.escape_cut)
 	c.safe = int(st.safe)

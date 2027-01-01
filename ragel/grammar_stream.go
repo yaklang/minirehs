@@ -214,6 +214,7 @@ type GrammarStream struct {
 	derivedDirty   bool
 	leanSurface    bool
 	wideNative     *wideNativeState
+	surfNative     *surfaceNativeState
 }
 
 type grammarEval struct {

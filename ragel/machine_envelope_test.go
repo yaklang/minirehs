@@ -24,6 +24,7 @@ func TestEnvelopeSubscription(t *testing.T) {
 	var parent MachineField
 	count := 0
 	sink := func(x MachineField) { parent = x; count++ }
+	msg := []byte("5:ab;cd")
 	check := func(subscribed bool) {
 		count = 0
 		if err := c.Reset(p, 11, nil); err != nil {
@@ -32,8 +33,8 @@ func TestEnvelopeSubscription(t *testing.T) {
 		if subscribed && c.ObserveEnvelope(sink) != nil {
 			t.Fatal("declared subscription refused")
 		}
-		for _, b := range []byte("5:ab;cd") {
-			if n, err := c.Feed([]byte{b}, false); n != 1 || err != nil {
+		for i := range msg {
+			if n, err := c.Feed(msg[i:i+1], false); n != 1 || err != nil {
 				t.Fatal(n, err)
 			}
 		}

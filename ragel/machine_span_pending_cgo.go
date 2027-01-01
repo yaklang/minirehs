@@ -29,13 +29,16 @@ func (s *GrammarStream) pendingSurface(row *machineRow, id uint16, universal boo
 	if budget < 24 || p.Runs.keep > 1<<31-1 || c.at > 1<<31-1-budget {
 		return 0
 	}
-	var rc C.ragel_c_surface_run
-	rc.keep = C.uint32_t(p.Runs.keep)
-	rc.cur_run = C.uint32_t(c.at - c.start)
-	rc.cur_last = C.uint8_t(c.last)
+	sn := s.getSurfaceNativeState()
+	rc := &sn.rc
+	*rc = C.ragel_c_surface_run{
+		keep:     C.uint32_t(p.Runs.keep),
+		cur_run:  C.uint32_t(c.at - c.start),
+		cur_last: C.uint8_t(c.last),
+	}
 	v.pending = slices.Grow(v.pending, budget)
 	dst := v.pending[at : at+budget]
-	n := s.runSurfaceOnlyNativeCore(row, id, universal, src[:budget], &rc, &dst[0], &p.Runs.skip[0], &c.counts[0], nil, nil)
+	n := s.runSurfaceOnlyNativeCore(row, id, universal, src[:budget], rc, &dst[0], &p.Runs.skip[0], &c.counts[0], nil, nil)
 	if n != 0 {
 		v.pending = v.pending[:at+n]
 		// The native histogram includes this interval. RunCursor counts

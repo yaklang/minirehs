@@ -17,6 +17,18 @@ type surfacePlanNative struct {
 	cp *C.ragel_c_surface_plan
 }
 
+type surfaceNativeState struct {
+	cst C.ragel_c_surface_state
+	rc  C.ragel_c_surface_run
+}
+
+func (s *GrammarStream) getSurfaceNativeState() *surfaceNativeState {
+	if s.surfNative == nil {
+		s.surfNative = new(surfaceNativeState)
+	}
+	return s.surfNative
+}
+
 func buildSurfacePlanNative(t *surfaceTable, laneOps *[256]laneByteOp) *surfacePlanNative {
 	if t == nil || laneOps == nil {
 		return nil
@@ -172,7 +184,9 @@ func (s *GrammarStream) runSurfaceOnlyNativeActions(row *machineRow, id uint16, 
 	sel := x.selection
 	r, c := &sel.sampler, &sel.runs
 	p := r.plan
-	var rc C.ragel_c_surface_run
+	sn := s.getSurfaceNativeState()
+	rc := &sn.rc
+	*rc = C.ragel_c_surface_run{}
 	rc.keep = C.uint32_t(min(c.plan.keep, p.MaxSource))
 	rc.cur_run = C.uint32_t(c.at - c.start)
 	rc.cur_last = C.uint8_t(c.last)
@@ -205,7 +219,7 @@ func (s *GrammarStream) runSurfaceOnlyNativeActions(row *machineRow, id uint16, 
 		edges = &e[off>>6][0]
 		classes = &p.classes[0]
 	}
-	n := s.runSurfaceOnlyNativeCore(row, id, universal, src, &rc, &dst[0], &c.plan.skip[0], &c.counts[0], classes, edges)
+	n := s.runSurfaceOnlyNativeCore(row, id, universal, src, rc, &dst[0], &c.plan.skip[0], &c.counts[0], classes, edges)
 	if n == 0 {
 		return 0
 	}
@@ -243,7 +257,9 @@ func (s *GrammarStream) runSurfaceOnlyNativeCore(row *machineRow, id uint16, uni
 	l := &s.raw
 	v := &s.field.Raw
 	st := &l.surfaceState
-	var cst C.ragel_c_surface_state
+	sn := s.getSurfaceNativeState()
+	cst := &sn.cst
+	*cst = C.ragel_c_surface_state{}
 	cst.m0 = C.uint64_t(v.Mask[0])
 	cst.m1 = C.uint64_t(v.Mask[1])
 	cst.m2 = C.uint64_t(v.Mask[2])
@@ -319,7 +335,7 @@ func (s *GrammarStream) runSurfaceOnlyNativeCore(row *machineRow, id uint16, uni
 		C.int(len(src)),
 		rowPtr,
 		C.uint16_t(id),
-		&cst,
+		cst,
 		rc,
 		(*C.uint8_t)(unsafe.Pointer(dst)),
 		(*C.uint8_t)(unsafe.Pointer(skip)),

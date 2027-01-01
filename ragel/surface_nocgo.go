@@ -3,6 +3,7 @@
 package ragel
 
 type surfacePlanNative struct{}
+type surfaceNativeState struct{}
 
 func buildSurfacePlanNative(t *surfaceTable, laneOps *[256]laneByteOp) *surfacePlanNative {
 	return nil

@@ -4,7 +4,7 @@ package ragel
 
 /*
 #cgo CFLAGS: -O3 -std=c99
-#cgo !windows LDFLAGS: -lm
+#cgo !windows,!darwin LDFLAGS: -lm
 #include "packet_kernel.h"
 */
 import "C"
@@ -29,6 +29,9 @@ type pkWorkerNative struct {
 	execClean     bool
 	zeroPrevDirty uint32
 	compactZero   CompactZeroStats
+	sampleBands   [16]C.pk_sample_band
+	sampleBandCnt C.int32_t
+	sketchTmp     [12]float32
 }
 
 func (w *pkWorkerNative) ensureLanes(ap *FlowActionPlan) bool {
@@ -1730,8 +1733,8 @@ func (k *PacketKernel) lookupEdgeNative(state uint16, b byte) (uint16, bool) {
 }
 
 func (k *PacketKernel) runPacketNative(w *pkWorkerNative, src []byte) (C.pk_run_result, bool) {
-	var res C.pk_run_result
 	if k == nil || k.native == nil || k.native.cp == nil || w == nil || w.cw == nil {
+		var res C.pk_run_result
 		res.fallback = 1
 		return res, false
 	}
@@ -1739,8 +1742,9 @@ func (k *PacketKernel) runPacketNative(w *pkWorkerNative, src []byte) (C.pk_run_
 	if len(src) > 0 {
 		ptr = (*C.uint8_t)(unsafe.Pointer(&src[0]))
 	}
-	C.ragel_pk_run_packet(k.native.cp, w.cw, ptr, C.int32_t(len(src)), 0, &res)
-	return res, res.fallback == 0
+	w.res = C.pk_run_result{}
+	C.ragel_pk_run_packet(k.native.cp, w.cw, ptr, C.int32_t(len(src)), 0, &w.res)
+	return w.res, w.res.fallback == 0
 }
 
 // ResolveDeferredSketch resolves an arena-backed deferred sketch reference from
@@ -2111,9 +2115,9 @@ func (r *FlowCursor) feedPacketKernel(k *PacketKernel, src []byte) (int, bool) {
 							continue
 						}
 						if sc.sketch_deferred != 0 && scalarDsk.Matches(false) {
-							bins := sketchKeyBins(scalarDsk.keys, scalarDsk.packed)
+							sketchKeyBinsInto(scalarDsk.keys, scalarDsk.packed, &w.sketchTmp)
 							for j := 0; j < 12; j++ {
-								sc.sketch[j] = C.int16_t(bins[j] * 4)
+								sc.sketch[j] = C.int16_t(w.sketchTmp[j] * 4)
 							}
 							sc.sketch_deferred = 0
 						}
@@ -2640,8 +2644,7 @@ func (r *FlowCursor) feedPacketKernelSlowField(
 			x.actions.ownedRaw = make([]byte, 0, route.actions.max)
 		}
 		dstBuf := x.actions.ownedRaw[:cap(x.actions.ownedRaw)]
-		var cbands [16]C.pk_sample_band
-		var cbandCnt C.int32_t
+		w.sampleBandCnt = 0
 		sampledLen := int(C.ragel_pk_sample_windows(
 			k.native.cp,
 			(*C.uint8_t)(unsafe.Pointer(&evalSlice[0])),
@@ -2649,8 +2652,8 @@ func (r *FlowCursor) feedPacketKernelSlowField(
 			&rec.mask[0],
 			(*C.uint8_t)(unsafe.Pointer(&dstBuf[0])),
 			C.int32_t(len(dstBuf)),
-			&cbands[0],
-			&cbandCnt,
+			&w.sampleBands[0],
+			&w.sampleBandCnt,
 		))
 		if sampledLen >= 0 {
 			x.actions.bindOwnedRaw(route.actions, dstBuf[:sampledLen])
@@ -2670,12 +2673,12 @@ func (r *FlowCursor) feedPacketKernelSlowField(
 			x.selection.reset(route.actions.selection)
 			x.selection.report = ActionSpelling{Width: sampledLen, SourceWidth: evalLen, Sampled: true}
 			x.selection.sampler.n = evalLen
-			x.selection.sampler.count = int(cbandCnt)
-			for bi := 0; bi < int(cbandCnt) && bi < 16; bi++ {
+			x.selection.sampler.count = int(w.sampleBandCnt)
+			for bi := 0; bi < int(w.sampleBandCnt) && bi < 16; bi++ {
 				x.selection.sampler.bands[bi] = sampleBand{
-					from:   int(cbands[bi].from),
-					to:     int(cbands[bi].to),
-					source: int(cbands[bi].source),
+					from:   int(w.sampleBands[bi].from),
+					to:     int(w.sampleBands[bi].to),
+					source: int(w.sampleBands[bi].source),
 				}
 			}
 			if hasGate && gate.SkipFieldActions(FlowOutput{field: x}) {

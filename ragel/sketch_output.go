@@ -183,7 +183,7 @@ func (d DeferredSketch12) Keep(dst *KeptSketch12) bool {
 	if dst == nil || d.rawCounts != nil || len(d.keys) == 0 || len(d.keys) > maxKeptSketchKeys || !d.valid() {
 		return false
 	}
-	dst.bins = sketchKeyBins(d.keys, d.packed)
+	sketchKeyBinsInto(d.keys, d.packed, &dst.bins)
 	dst.ready = true
 	return true
 }
@@ -231,18 +231,18 @@ func (d DeferredSketch12) Write(dst *[12]float32, decoded bool) bool {
 		a.finish(dst)
 		return true
 	}
-	normalizeSketch(dst, sketchKeyBins(d.keys, d.packed))
+	sketchKeyBinsInto(d.keys, d.packed, dst)
+	normalizeSketch(dst, *dst)
 	return true
 }
 
 // The native window commits folded trigrams and four-grams. Derive
 // intermediate gram IDs by joining adjacent packed keys. No input is
 // needed, even when a decoded key stream replaced the raw one.
-func sketchKeyBins(keys []uint32, packed uint16) [12]float32 {
+func sketchKeyBinsInto(keys []uint32, packed uint16, dst *[12]float32) {
 	if packed >= 32 {
-		var out [12]float32
-		if sketchPackedBinsNative(keys, packed, &out) {
-			return out
+		if sketchPackedBinsNative(keys, packed, dst) {
+			return
 		}
 	}
 	var a sketchAccum
@@ -267,7 +267,7 @@ func sketchKeyBins(keys []uint32, packed uint16) [12]float32 {
 			left -= cnt
 		}
 	}
-	return a.bins()
+	*dst = a.bins()
 }
 func (a *sketchAccum) reduceGram(next uint32) {
 	h, h4 := sketchHash3(a.g3), sketchHash4(uint64(next))

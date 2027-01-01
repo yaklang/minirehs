@@ -4142,9 +4142,8 @@ func (p *Program) sealRaw(data []byte, initCtx ContextFlag, opts *StreamOptions,
 			sc.statsDirtyNorm = true
 			if collectSketch && (lv.decSketchCur != 0 || !sc.saveNormalizedKeys(sc.Stats.NormLen)) {
 				if lv.decSketchCur == 0 && !lv.decSketchReady && sc.spectrumPending&specWantSketch == 0 && sc.activeZero() == nil && sc.Stats.NormLen >= 32 {
-					var bins [12]float32
-					if sketchBytesBinsNative(sc.normBuf[:sc.Stats.NormLen], &bins) {
-						normalizeSketch(&sc.Stats.NormSketch12, bins)
+					if sketchBytesBinsNative(sc.normBuf[:sc.Stats.NormLen], &sc.Stats.NormSketch12) {
+						normalizeSketch(&sc.Stats.NormSketch12, sc.Stats.NormSketch12)
 						sc.statsDirtyNormSketch = true
 						goto decSketchDone
 					}
@@ -4198,9 +4197,8 @@ func (p *Program) prepareB64Stage(data []byte, opts *StreamOptions, sc *Scratch,
 			b64Slice := sc.b64Buf[:sc.Stats.B64Len]
 			if opts.EnableSketch12 {
 				if sc.spectrumPending&specWantB64Sketch == 0 && len(b64Slice) >= 32 {
-					var bins [12]float32
-					if sketchBytesBinsNative(b64Slice, &bins) {
-						normalizeSketch(&sc.Stats.B64Sketch12, bins)
+					if sketchBytesBinsNative(b64Slice, &sc.Stats.B64Sketch12) {
+						normalizeSketch(&sc.Stats.B64Sketch12, sc.Stats.B64Sketch12)
 						sc.statsDirtyB64Sketch = true
 						return
 					}

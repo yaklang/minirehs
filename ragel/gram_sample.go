@@ -232,89 +232,100 @@ func (r *gramReader) encoded(b byte) {
 func (r *gramReader) result() GramSample {
 	return r.sample(r.status)
 }
+
+type gramSampleState struct {
+	out    GramSample
+	win    uint64
+	used   int
+	offset int
+}
+
+func (st *gramSampleState) next(taps []gramTap) {
+	used := st.used
+	win := st.win
+	for ti := range taps {
+		op := &taps[ti]
+		if used < int(op.width) {
+			continue
+		}
+		var h uint64
+		switch op.count {
+		case 2:
+			h = ((win>>(op.at[0]*8))&0xff)<<8 | ((win >> (op.at[1] * 8)) & 0xff)
+		case 3:
+			h = ((win>>(op.at[0]*8))&0xff)<<16 | ((win>>(op.at[1]*8))&0xff)<<8 | ((win >> (op.at[2] * 8)) & 0xff)
+		case 5:
+			h = ((win>>(op.at[0]*8))&0xff)<<32 | ((win>>(op.at[1]*8))&0xff)<<24 | ((win>>(op.at[2]*8))&0xff)<<16 | ((win>>(op.at[3]*8))&0xff)<<8 | ((win >> (op.at[4] * 8)) & 0xff)
+		default:
+			for j := uint8(0); j < op.count; j++ {
+				h = h<<8 | ((win >> (op.at[j] * 8)) & 0xff)
+			}
+		}
+		h ^= op.salt
+		h ^= h >> 30
+		h *= 0xbf58476d1ce4e5b9
+		h ^= h >> 27
+		h *= 0x94d049bb133111eb
+		h ^= h >> 31
+		st.out.Bins[h&63] += math.Float32frombits(op.weightBits ^ ((uint32(h>>9) & 1) << 31))
+	}
+	st.win = win >> 8
+}
+
+func (st *gramSampleState) take(r *gramReader, taps []gramTap, i, n int) {
+	units := r.units
+	if r.extent == 0 {
+		for i = max(i, st.offset); i < r.n && n > 0; n-- {
+			u := units[i]
+			i += int(u>>8) + 1
+			st.win |= uint64(byte(u)) << (uint(st.used) * 8)
+			st.used++
+			st.out.Symbols++
+			if st.used == 8 {
+				st.next(taps)
+				st.used = 7
+			}
+		}
+	} else {
+		for i = max(i, st.offset); i < r.n && n > 0; n-- {
+			u := units[r.slot(i)]
+			i += int(u>>8) + 1
+			st.win |= uint64(byte(u)) << (uint(st.used) * 8)
+			st.used++
+			st.out.Symbols++
+			if st.used == 8 {
+				st.next(taps)
+				st.used = 7
+			}
+		}
+	}
+	st.offset = i
+}
+
 func (r *gramReader) sample(status GrammarStatus) GramSample {
 	p := r.plan
 	if r.extent != 0 && r.n != r.extent {
 		status |= Invalid
 	}
-	out := GramSample{Source: r.n, Status: status}
 	if status != 0 || p == nil {
-		return out
+		return GramSample{Source: r.n, Status: status}
 	}
-	var win uint64
-	used := 0
+	st := gramSampleState{
+		out: GramSample{Source: r.n, Status: status},
+	}
 	taps := p.taps
-	next := func() {
-		for ti := range taps {
-			op := &taps[ti]
-			if used < int(op.width) {
-				continue
-			}
-			var h uint64
-			switch op.count {
-			case 2:
-				h = ((win>>(op.at[0]*8))&0xff)<<8 | ((win >> (op.at[1] * 8)) & 0xff)
-			case 3:
-				h = ((win>>(op.at[0]*8))&0xff)<<16 | ((win>>(op.at[1]*8))&0xff)<<8 | ((win >> (op.at[2] * 8)) & 0xff)
-			case 5:
-				h = ((win>>(op.at[0]*8))&0xff)<<32 | ((win>>(op.at[1]*8))&0xff)<<24 | ((win>>(op.at[2]*8))&0xff)<<16 | ((win>>(op.at[3]*8))&0xff)<<8 | ((win >> (op.at[4] * 8)) & 0xff)
-			default:
-				for j := uint8(0); j < op.count; j++ {
-					h = h<<8 | ((win >> (op.at[j] * 8)) & 0xff)
-				}
-			}
-			h ^= op.salt
-			h ^= h >> 30
-			h *= 0xbf58476d1ce4e5b9
-			h ^= h >> 27
-			h *= 0x94d049bb133111eb
-			h ^= h >> 31
-			out.Bins[h&63] += math.Float32frombits(op.weightBits ^ ((uint32(h>>9) & 1) << 31))
-		}
-		win >>= 8
-	}
-	offset := 0
-	take := func(i, n int) {
-		units := r.units
-		if r.extent == 0 {
-			for i = max(i, offset); i < r.n && n > 0; n-- {
-				u := units[i]
-				i += int(u>>8) + 1
-				win |= uint64(byte(u)) << (uint(used) * 8)
-				used++
-				out.Symbols++
-				if used == 8 {
-					next()
-					used = 7
-				}
-			}
-		} else {
-			for i = max(i, offset); i < r.n && n > 0; n-- {
-				u := units[r.slot(i)]
-				i += int(u>>8) + 1
-				win |= uint64(byte(u)) << (uint(used) * 8)
-				used++
-				out.Symbols++
-				if used == 8 {
-					next()
-					used = 7
-				}
-			}
-		}
-		offset = i
-	}
 	if r.n <= p.head+p.center+p.tail {
-		take(0, r.n)
+		st.take(r, taps, 0, r.n)
 	} else {
-		take(0, p.head)
-		take((r.n-p.center)/2, p.center)
-		take(r.n-p.tail, p.tail)
+		st.take(r, taps, 0, p.head)
+		st.take(r, taps, (r.n-p.center)/2, p.center)
+		st.take(r, taps, r.n-p.tail, p.tail)
 	}
-	for used > 0 {
-		next()
-		used--
+	for st.used > 0 {
+		st.next(taps)
+		st.used--
 	}
-	return out
+	return st.out
 }
 
 func (o FlowOutput) GramSample() (GramSample, bool) {
