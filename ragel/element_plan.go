@@ -3,6 +3,7 @@ package ragel
 import (
 	"errors"
 	"slices"
+	"sync"
 )
 
 // ElementSpec describes a bounded, quote-aware tagged language. All names,
@@ -30,7 +31,11 @@ const (
 	AttributePairs
 )
 
-type ElementPlan struct{ spec ElementSpec }
+type ElementPlan struct {
+	spec     ElementSpec
+	soloOnce sync.Once
+	soloAC   acDFA
+}
 
 // ElementFacts is a detached summary. Marker bits refer to the caller's
 // dictionary in declaration order. Positions are half-open on this view.

@@ -5,7 +5,6 @@ import (
 	"encoding/binary"
 	"net/netip"
 	"unicode/utf8"
-	"unsafe"
 )
 
 // ViewKind selects a committed or derived byte view inside an active delivery
@@ -710,7 +709,7 @@ func classifyIPAuthorityBytes(auth []byte) IPAuthorityFacts {
 		if len(host) == 0 {
 			return out
 		}
-		addr, err := netip.ParseAddr(unsafe.String(&host[0], len(host)))
+		addr, err := netip.ParseAddr(string(host))
 		if err != nil {
 			return out
 		}

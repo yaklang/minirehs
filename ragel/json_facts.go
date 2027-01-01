@@ -66,22 +66,46 @@ func (o RegionOutput) EvalJSONStructure(v ViewSpec, spec *JSONStructureSpec) (JS
 	if !ok || len(raw) < 2 || len(raw) > maxB {
 		return JSONStructureFacts{}, false
 	}
-	return evalJSONStructureBytes(raw, spec, o.delivery)
+	return evalJSONStructureBytes(raw, spec, o.delivery, nil, nil)
 }
 
-func evalJSONStructureBytes(raw []byte, spec *JSONStructureSpec, d *regionDelivery) (JSONStructureFacts, bool) {
+// EvalJSONStructureBytes walks a JSON object/array byte slice in one zero-alloc
+// pass and emits generic structural facts plus caller-declared JSONPairRule bitmasks.
+func EvalJSONStructureBytes(raw []byte, spec *JSONStructureSpec) (JSONStructureFacts, bool) {
+	if spec == nil {
+		return JSONStructureFacts{}, false
+	}
+	maxB := spec.MaxBytes
+	if maxB <= 0 {
+		maxB = 8192
+	}
+	if len(raw) < 2 || len(raw) > maxB {
+		return JSONStructureFacts{}, false
+	}
+	var foldBuf [2048]byte
+	var valBuf [8192]byte
+	return evalJSONStructureBytes(raw, spec, nil, &foldBuf, &valBuf)
+}
+
+func evalJSONStructureBytes(raw []byte, spec *JSONStructureSpec, d *regionDelivery, foldBuf *[2048]byte, valBuf *[8192]byte) (JSONStructureFacts, bool) {
 	b := trimASCIISpace(raw)
 	if len(b) < 2 {
 		return JSONStructureFacts{}, false
 	}
 	if b[0] == 0xef && len(b) >= 6 && b[1] == 0xbd && b[2] == 0x9b && spec.Fold != nil && len(b) <= 2048 {
+		var foldDst []byte
 		if d != nil {
 			if d.views == nil {
 				d.views = new(regionViewCache)
 			}
-			fr := spec.Fold.Apply(d.views.foldBuf[:], b, nil)
+			foldDst = d.views.foldBuf[:]
+		} else if foldBuf != nil {
+			foldDst = foldBuf[:]
+		}
+		if foldDst != nil {
+			fr := spec.Fold.Apply(foldDst, b, nil)
 			if fr.Status == 0 && fr.Bytes >= 2 {
-				b = trimASCIISpace(d.views.foldBuf[:fr.Bytes])
+				b = trimASCIISpace(foldDst[:fr.Bytes])
 			}
 		}
 	}
@@ -328,11 +352,17 @@ func evalJSONStructureBytes(raw []byte, spec *JSONStructureSpec, d *regionDelive
 		}
 		valView := valInner
 		if isStr && tokEsc && len(valInner) <= 8192 {
+			var dst []byte
 			if d != nil {
 				if d.views == nil {
 					d.views = new(regionViewCache)
 				}
-				if dec, _, okD := decodeJSONStringBody(valInner, d.views.scalarBuf1[:0], false); okD {
+				dst = d.views.scalarBuf1[:0]
+			} else if valBuf != nil {
+				dst = valBuf[:0]
+			}
+			if dst != nil {
+				if dec, _, okD := decodeJSONStringBody(valInner, dst, false); okD {
 					valView = dec
 				}
 			}

@@ -160,9 +160,18 @@ func (w *pkWorkerNative) populateZeroLane(cp *C.pk_plan, ap *FlowActionPlan, z *
 	st.URLEncBytes = 0
 	st.HTMLEntCount = 0
 	st.EvasionUnicodeHits = 0
+	st.BidiMarkHits = 0
+	st.LatinFoldHits = 0
+	st.NestedLayers = 0
 	st.HasDecoded = false
 	st.B64Len = 0
 	st.HasFences = false
+	zl.rawSketchKeys = nil
+	zl.packedRawKeys = false
+	zl.actionSketchKeyOff = 0
+	zl.actionSketchPacked = 0
+	zl.actionSketchArena = false
+	zl.rawSketch.cnt = 0
 
 	st.Freq['>'] = uint16(z.freq_gt)
 	if z.track_only != 0 {
@@ -308,7 +317,9 @@ func (w *pkWorkerNative) populateRegionEOFLane(cp *C.pk_plan, z *C.pk_action_zer
 	st.URLEncBytes = 0
 	st.HTMLEntCount = 0
 	st.EvasionUnicodeHits = 0
+	st.BidiMarkHits = 0
 	st.LatinFoldHits = 0
+	st.NestedLayers = 0
 	st.NullBytes = 0
 	st.HasDecoded = false
 	st.HasFences = false
@@ -3291,6 +3302,9 @@ func (r *FlowCursor) feedPacketKernelSlowField(
 	}
 
 	if needGoField {
+		if rec.outcome == C.PK_OUT_ACTION_LIVE {
+			w.execClean = false
+		}
 		// Single-field fallback to Go GrammarStream (derived fork, >=selMin, or expr>=limit).
 		gp := mp.program(role)
 		s.plan = gp
@@ -3740,15 +3754,19 @@ func (r *FlowCursor) feedPacketKernelSlowField(
 		z := &zeroActs[rec.scalar_idx]
 		w.populateZeroLane(k.native.cp, ap, z)
 		eofNeedFull := false
-		if z.pending_eof_subs != 0 && ap.prog.regionEOF != nil {
-			zl := w.zeroLane
-			zl.actx = ActionCtx{
-				sc: zl, tr: &zl.rawTrack, trackKind: TrackRaw,
-				raw: evalSlice, trackBuf: evalSlice,
-				mFrom: evalLen, mTo: evalLen, rawFrom: evalLen, rawTo: evalLen,
-			}
-			if ap.prog.regionEOF(&zl.actx, uint64(z.pending_eof_subs), 0) != 0 {
+		if z.pending_eof_subs != 0 {
+			if ap.prog.regionEOF == nil {
 				eofNeedFull = true
+			} else {
+				zl := w.zeroLane
+				zl.actx = ActionCtx{
+					sc: zl, tr: &zl.rawTrack, trackKind: TrackRaw,
+					raw: evalSlice, trackBuf: evalSlice,
+					mFrom: evalLen, mTo: evalLen, rawFrom: evalLen, rawTo: evalLen,
+				}
+				if ap.prog.regionEOF(&zl.actx, uint64(z.pending_eof_subs), 0) != 0 {
+					eofNeedFull = true
+				}
 			}
 		}
 		if z.pending_eof_subs != 0 {

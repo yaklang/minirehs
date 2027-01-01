@@ -108,12 +108,24 @@ func (spec *PathNameSpec) EvalOn(o RegionOutput, v ViewSpec) (PathNameFacts, boo
 	if spec == nil {
 		return PathNameFacts{}, false
 	}
+	raw, mask, _, _, ok := o.resolveView(v)
+	if !ok {
+		return PathNameFacts{}, false
+	}
+	return spec.EvalBytes(raw, mask)
+}
+
+// EvalBytes inspects filename/path structural invariants over raw bytes using a
+// precomputed character presence mask.
+func (spec *PathNameSpec) EvalBytes(raw []byte, mask [4]uint64) (PathNameFacts, bool) {
+	if spec == nil {
+		return PathNameFacts{}, false
+	}
 	maxB := spec.MaxBytes
 	if maxB <= 0 {
 		maxB = 512
 	}
-	raw, mask, _, _, ok := o.resolveView(v)
-	if !ok || len(raw) < 3 || len(raw) > maxB {
+	if len(raw) < 3 || len(raw) > maxB {
 		return PathNameFacts{}, false
 	}
 	if mask[0]&(1<<'\n'|1<<'\r') != 0 {

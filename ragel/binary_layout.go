@@ -3,6 +3,7 @@ package ragel
 import (
 	"errors"
 	"math/bits"
+	"sync"
 )
 
 // BinaryRecord locates a fixed header and optional little-endian columns.
@@ -33,11 +34,13 @@ type BinaryLayoutSpec struct {
 	Labels         [3]*LiteralMask
 }
 type BinaryLayout struct {
-	spec    BinaryLayoutSpec
-	prefix  byte
-	ids     [3]uint32
-	delay   int
-	classes [2][256]bool
+	spec     BinaryLayoutSpec
+	prefix   byte
+	ids      [3]uint32
+	delay    int
+	classes  [2][256]bool
+	soloOnce sync.Once
+	soloAC   acDFA
 }
 type BinaryRecordFacts struct {
 	Count, LastCount  uint16

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"io"
+	"sync"
 
 	"github.com/klauspost/compress/flate"
 	"github.com/klauspost/compress/gzip"
@@ -208,6 +209,9 @@ type WireFormatPlan struct {
 	b64Prefixes     []wireB64Prefix
 	skipPureB64Mask WireFormatBits
 	jwsEnabled      bool
+	soloOnce        sync.Once
+	soloEnv         *envelopeProgram
+	soloAC          acDFA
 }
 
 // RFC 7515 §3.1 / RFC 8259: 3-byte Base64URL opening of a JSON object whose

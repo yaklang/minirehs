@@ -94,6 +94,19 @@ func (spec RequestRecordEvalSpec) EvalOn(o RegionOutput, v ViewSpec, mode Reques
 	if !ok || len(data) < 14 {
 		return RequestRecordViewFacts{}, false
 	}
+	return spec.evalBytes(data, mask, tags&ViewJSONTagEscapedLF != 0, mode, o.delivery)
+}
+
+// EvalBytes runs RequestRecordPlan.ReadCapture over raw bytes using stack-allocated
+// scratch with zero heap allocations.
+func (spec RequestRecordEvalSpec) EvalBytes(data []byte, mask [4]uint64, escapedLF bool, mode RequestRecordMode) (RequestRecordViewFacts, bool) {
+	if spec.Plan == nil || len(data) < 14 {
+		return RequestRecordViewFacts{}, false
+	}
+	return spec.evalBytes(data, mask, escapedLF, mode, nil)
+}
+
+func (spec RequestRecordEvalSpec) evalBytes(data []byte, mask [4]uint64, escapedLF bool, mode RequestRecordMode, delivery *regionDelivery) (RequestRecordViewFacts, bool) {
 	var fields [40]RecordHTTPLine
 	var members [12]RecordHTTPMember
 	facts, capFacts := spec.Plan.ReadCapture(data, mode, fields[:], members[:])
@@ -102,7 +115,7 @@ func (spec RequestRecordEvalSpec) EvalOn(o RegionOutput, v ViewSpec, mode Reques
 		Capture:      capFacts,
 		ViewLen:      len(data),
 		HasLF:        mask[0]&(1<<'\n') != 0,
-		HasEscapedLF: tags&ViewJSONTagEscapedLF != 0,
+		HasEscapedLF: escapedLF,
 	}
 	if mode == RequestLine {
 		if facts.TargetStart >= 0 && facts.TargetStart < len(data) && data[facts.TargetStart] == '/' {
@@ -215,7 +228,7 @@ func (spec RequestRecordEvalSpec) EvalOn(o RegionOutput, v ViewSpec, mode Reques
 	if spec.QueryKVSpec != nil && facts.Query >= 0 && facts.TargetStart >= 0 && facts.TargetEnd > facts.TargetStart && facts.TargetEnd <= len(data) {
 		qStart := facts.TargetStart + facts.Query + 1
 		if qStart > facts.TargetStart && qStart < facts.TargetEnd {
-			kv := evalKVListBytes(data[qStart:facts.TargetEnd], spec.QueryKVSpec, o.delivery)
+			kv := evalKVListBytes(data[qStart:facts.TargetEnd], spec.QueryKVSpec, delivery)
 			out.QueryKVRuleHits = kv.RuleHits
 			out.QueryKVAnomaly = kv.HasMixedSubscript || kv.HasNormalizedKeyCollision || kv.HasNestedSepInValue
 		}
@@ -225,14 +238,21 @@ func (spec RequestRecordEvalSpec) EvalOn(o RegionOutput, v ViewSpec, mode Reques
 		if spec.BodyJSONSpec != nil {
 			bt := trimASCIISpace(body)
 			if len(bt) >= 4 && (bt[0] == '{' || bt[0] == '[') {
-				if jf, okJ := evalJSONStructureBytes(bt, spec.BodyJSONSpec, o.delivery); okJ {
+				var jf JSONStructureFacts
+				var okJ bool
+				if delivery != nil {
+					jf, okJ = evalJSONStructureBytes(bt, spec.BodyJSONSpec, delivery, nil, nil)
+				} else {
+					jf, okJ = EvalJSONStructureBytes(bt, spec.BodyJSONSpec)
+				}
+				if okJ {
 					out.BodyJSONRuleHits = jf.RuleHits
 					out.BodyJSONDupDiff = jf.DupValClassDiffRoleMask
 				}
 			}
 		}
 		if spec.QueryKVSpec != nil && out.QueryKVRuleHits == 0 && !out.QueryKVAnomaly && bytes.IndexByte(body, '=') > 0 && bytes.IndexByte(body, '\n') < 0 {
-			kv := evalKVListBytes(trimASCIISpace(body), spec.QueryKVSpec, o.delivery)
+			kv := evalKVListBytes(trimASCIISpace(body), spec.QueryKVSpec, delivery)
 			out.QueryKVRuleHits = kv.RuleHits
 			out.QueryKVAnomaly = kv.HasMixedSubscript || kv.HasNormalizedKeyCollision || kv.HasNestedSepInValue
 		}

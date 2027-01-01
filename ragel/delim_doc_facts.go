@@ -30,7 +30,20 @@ type FilterExprFacts struct {
 // EvalOn evaluates RFC 4515 filter balance & JSON `$op` structure in a single pass (cold <1% gated evaluator).
 func (spec *FilterExprSpec) EvalOn(o RegionOutput, v ViewSpec, fold *FoldPlan, checkFolded bool) (FilterExprFacts, bool) {
 	data, mask, _, _, ok := o.resolveView(v)
-	if !ok || len(data) < 4 {
+	if !ok {
+		return FilterExprFacts{}, false
+	}
+	return spec.evalBytes(data, mask, fold, checkFolded, o.delivery)
+}
+
+// EvalBytes evaluates RFC 4515 filter balance & JSON `$op` structure over raw bytes
+// using stack-allocated folding scratch with zero heap allocations.
+func (spec *FilterExprSpec) EvalBytes(data []byte, mask [4]uint64, fold *FoldPlan, checkFolded bool) (FilterExprFacts, bool) {
+	return spec.evalBytes(data, mask, fold, checkFolded, nil)
+}
+
+func (spec *FilterExprSpec) evalBytes(data []byte, mask [4]uint64, fold *FoldPlan, checkFolded bool, delivery *regionDelivery) (FilterExprFacts, bool) {
+	if len(data) < 4 {
 		return FilterExprFacts{}, false
 	}
 	tb := trimASCIISpace(data)
@@ -51,14 +64,19 @@ func (spec *FilterExprSpec) EvalOn(o RegionOutput, v ViewSpec, fold *FoldPlan, c
 	if mask[0]&(1<<'('|1<<')'|1<<'=') == (1<<'(' | 1<<')' | 1<<'=') {
 		out.HasUnbalancedParen, out.ClosedRFC4515 = scanRFC4515Parens(tb)
 	}
-	if !out.HasUnbalancedParen && checkFolded && fold != nil && len(tb) <= 2048 && o.delivery != nil &&
+	var stackFold [2048]byte
+	if !out.HasUnbalancedParen && checkFolded && fold != nil && len(tb) <= 2048 &&
 		(mask[2]|mask[3] != 0 || mask[0]&(1<<'('|1<<')') == (1<<'('|1<<')')) {
-		if o.delivery.views == nil {
-			o.delivery.views = new(regionViewCache)
+		foldDst := stackFold[:]
+		if delivery != nil {
+			if delivery.views == nil {
+				delivery.views = new(regionViewCache)
+			}
+			foldDst = delivery.views.foldBuf[:]
 		}
-		fr := fold.Apply(o.delivery.views.foldBuf[:], tb, nil)
+		fr := fold.Apply(foldDst, tb, nil)
 		if fr.Status == 0 && fr.Bytes > 0 {
-			fb := trimASCIISpace(o.delivery.views.foldBuf[:fr.Bytes])
+			fb := trimASCIISpace(foldDst[:fr.Bytes])
 			unbal, _ := scanRFC4515Parens(fb)
 			out.HasFoldedParen = unbal || hasAdjacentCloseOpenParen(fb)
 		}

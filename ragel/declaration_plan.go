@@ -4,6 +4,7 @@ import (
 	"errors"
 	"math/bits"
 	"slices"
+	"sync"
 )
 
 // DeclarationSpec subscribes to only the outputs used by a consumer.
@@ -17,6 +18,9 @@ type DeclarationSpec struct {
 type DeclarationPlan struct {
 	spec            DeclarationSpec
 	probe, anyValue bool
+	soloOnce        sync.Once
+	soloProg        declarationProgram
+	soloAC          acDFA
 }
 type DeclarationFacts struct {
 	FirstColon, FirstEqual, FirstDoubleDash   bool

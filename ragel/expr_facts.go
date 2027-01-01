@@ -18,7 +18,16 @@ type BracketExprFacts struct {
 // and classifies the folded identifier against words with zero heap allocations (cold <1% gated evaluator).
 func EvalBracketExprOn(o RegionOutput, v ViewSpec, words *ASCIIClassifier) (BracketExprFacts, bool) {
 	raw, _, _, _, ok := o.resolveView(v)
-	if !ok || len(raw) < 4 || len(raw) > 4096 {
+	if !ok {
+		return BracketExprFacts{}, false
+	}
+	return EvalBracketExprBytes(raw, words)
+}
+
+// EvalBracketExprBytes inspects `[...]` subscript expressions over raw bytes
+// and classifies the folded identifier against words with zero heap allocations.
+func EvalBracketExprBytes(raw []byte, words *ASCIIClassifier) (BracketExprFacts, bool) {
+	if len(raw) < 4 || len(raw) > 4096 {
 		return BracketExprFacts{}, false
 	}
 	var out BracketExprFacts
@@ -202,12 +211,23 @@ func (spec *SplitTailSpec) EvalOn(o RegionOutput, v ViewSpec) (SplitTailFacts, b
 	if spec == nil {
 		return SplitTailFacts{}, false
 	}
+	raw, _, _, _, ok := o.resolveView(v)
+	if !ok {
+		return SplitTailFacts{}, false
+	}
+	return spec.EvalBytes(raw)
+}
+
+// EvalBytes inspects control-delimited tokens and identifier-padded tails over raw bytes.
+func (spec *SplitTailSpec) EvalBytes(raw []byte) (SplitTailFacts, bool) {
+	if spec == nil {
+		return SplitTailFacts{}, false
+	}
 	maxB := spec.MaxBytes
 	if maxB <= 0 {
 		maxB = 24576
 	}
-	raw, _, _, _, ok := o.resolveView(v)
-	if !ok || len(raw) < 4 || len(raw) > maxB {
+	if len(raw) < 4 || len(raw) > maxB {
 		return SplitTailFacts{}, false
 	}
 	var out SplitTailFacts
@@ -343,7 +363,20 @@ func EvalNumericRelationOn(o RegionOutput, v ViewSpec, boolWords *ASCIIClassifie
 		return NumericRelationFacts{}, false
 	}
 	raw, _, _, _, ok := o.resolveView(v)
-	if !ok || len(raw) < 7 || len(raw) > 2048 {
+	if !ok {
+		return NumericRelationFacts{}, false
+	}
+	return evalNumericRelation(raw, boolWords, fold, o.delivery)
+}
+
+// EvalNumericRelationBytes scans raw bytes for `<predecessor> <boolWord> <num> <op> <num>`
+// with stack-allocated folding scratch and zero heap allocations.
+func EvalNumericRelationBytes(raw []byte, boolWords *ASCIIClassifier, fold *FoldPlan) (NumericRelationFacts, bool) {
+	return evalNumericRelation(raw, boolWords, fold, nil)
+}
+
+func evalNumericRelation(raw []byte, boolWords *ASCIIClassifier, fold *FoldPlan, delivery *regionDelivery) (NumericRelationFacts, bool) {
+	if boolWords == nil || len(raw) < 7 || len(raw) > 2048 {
 		return NumericRelationFacts{}, false
 	}
 	var out NumericRelationFacts
@@ -355,11 +388,16 @@ func EvalNumericRelationOn(o RegionOutput, v ViewSpec, boolWords *ASCIIClassifie
 			break
 		}
 	}
-	if hasUniEsc && len(b) <= 2048 && o.delivery != nil {
-		if o.delivery.views == nil {
-			o.delivery.views = new(regionViewCache)
+	var stackUnesc [2048]byte
+	if hasUniEsc && len(b) <= 2048 {
+		dst := stackUnesc[:0]
+		if delivery != nil {
+			if delivery.views == nil {
+				delivery.views = new(regionViewCache)
+			}
+			dst = delivery.views.scalarBuf1[:0]
 		}
-		if dec, _, okJ := decodeJSONStringBody(b, o.delivery.views.scalarBuf1[:0], false); okJ && len(dec) < len(b) {
+		if dec, _, okJ := decodeJSONStringBody(b, dst, false); okJ && len(dec) < len(b) {
 			b = dec
 			out.WasFolded = true
 		}
@@ -371,22 +409,27 @@ func EvalNumericRelationOn(o RegionOutput, v ViewSpec, boolWords *ASCIIClassifie
 			break
 		}
 	}
-	if hasHigh && o.delivery != nil {
-		if o.delivery.views == nil {
-			o.delivery.views = new(regionViewCache)
+	var stackFold [2048]byte
+	if hasHigh {
+		foldDst := stackFold[:]
+		if delivery != nil {
+			if delivery.views == nil {
+				delivery.views = new(regionViewCache)
+			}
+			foldDst = delivery.views.foldBuf[:]
 		}
 		folded := false
 		if fold != nil {
-			fr := fold.Apply(o.delivery.views.foldBuf[:], b, nil)
+			fr := fold.Apply(foldDst, b, nil)
 			if fr.Status == 0 && fr.Bytes >= 7 && fr.Changed {
-				b = o.delivery.views.foldBuf[:fr.Bytes]
+				b = foldDst[:fr.Bytes]
 				out.WasFolded = true
 				folded = true
 			}
 		}
-		if !folded && len(b) <= len(o.delivery.views.foldBuf) {
-			if nF, changed := foldFullwidthASCIIBytes(b, o.delivery.views.foldBuf[:]); changed && nF >= 7 {
-				b = o.delivery.views.foldBuf[:nF]
+		if !folded && len(b) <= len(foldDst) {
+			if nF, changed := foldFullwidthASCIIBytes(b, foldDst); changed && nF >= 7 {
+				b = foldDst[:nF]
 				out.WasFolded = true
 			}
 		}
@@ -554,7 +597,15 @@ type ArrowBindingFacts struct {
 // sink call (`sink(`) inside a view containing caller-specified outer calls (cold <1% gated evaluator).
 func EvalArrowBindingOn(o RegionOutput, v ViewSpec, outerMask, sinkMask *LiteralMask, sinkCallPrefix []byte) (ArrowBindingFacts, bool) {
 	raw, _, _, _, ok := o.resolveView(v)
-	if !ok || len(raw) < 12 || len(raw) > 2048 {
+	if !ok {
+		return ArrowBindingFacts{}, false
+	}
+	return EvalArrowBindingBytes(raw, outerMask, sinkMask, sinkCallPrefix)
+}
+
+// EvalArrowBindingBytes checks exact-case arrow parameter binding over raw bytes.
+func EvalArrowBindingBytes(raw []byte, outerMask, sinkMask *LiteralMask, sinkCallPrefix []byte) (ArrowBindingFacts, bool) {
+	if len(raw) < 12 || len(raw) > 2048 {
 		return ArrowBindingFacts{}, false
 	}
 	var out ArrowBindingFacts

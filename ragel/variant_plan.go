@@ -3,6 +3,7 @@ package ragel
 import (
 	"errors"
 	"math/bits"
+	"sync"
 )
 
 // VariantSpec describes readers of a single source stream. Base and Extra
@@ -32,7 +33,11 @@ type VariantSpec struct {
 	Radix, InnerRadix, MinQuoted, MaxQuoted, MinPrintable int
 }
 
-type VariantPlan struct{ spec VariantSpec }
+type VariantPlan struct {
+	spec     VariantSpec
+	soloOnce sync.Once
+	soloAC   acDFA
+}
 
 func CompileVariantPlan(s VariantSpec) (*VariantPlan, error) {
 	for _, limit := range s.SourceLimit {
