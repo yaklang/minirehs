@@ -141,7 +141,9 @@ type FastFieldID struct {
 	ValMask   uint16
 	Bare      bool
 	ItemFlags uint8
+	ScopeTag  uint8
 	Parent    int32
+	ScopeID   int32
 	PropClass Class
 }
 

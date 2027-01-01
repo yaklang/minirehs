@@ -5810,6 +5810,16 @@ static void pk_run_ops(pk_ctx *c, uint32_t op_start, uint16_t op_len, uint8_t b,
             c->nest_depth = 0u;
             c->status |= (PK_ST_INVALID | PK_ST_RECOVERED);
             break;
+        case PK_OP_DISCARD_PAD:
+            if (c->active && c->cur_end == c->cur_start && c->pad_runs != 0u) {
+                c->pad_runs = 0u;
+                c->pad_last = 0u;
+                c->active = 0u;
+                c->cur_role = 0u;
+                c->cur_status = 0u;
+                c->expect_role = 0u;
+            }
+            break;
         default:
             /* PK_OP_SEGMENT */
             pk_fallback(c, (int32_t)(100 + o->kind));
@@ -6434,7 +6444,9 @@ static inline uint64_t pk_filter_guarded_subs(
     uint8_t last_byte,
     uint64_t live_subs
 ) {
-    if ((st->dirty_flag_words & ap->sub_eof_flag_words_union) == 0u) {
+    int has_chain = ((st->dirty_chain_mask[0] | st->dirty_chain_mask[1] |
+                      st->dirty_chain_mask[2] | st->dirty_chain_mask[3]) != 0u);
+    if (!has_chain && (st->dirty_flag_words & ap->sub_eof_flag_words_union) == 0u) {
         live_subs &= ~ap->sub_eof_flag_only_mask;
     }
     uint64_t rem = live_subs & ap->sub_eof_guard_mask;
@@ -6451,6 +6463,9 @@ static inline uint64_t pk_filter_guarded_subs(
         const pk_sub_eof_guard *g = &ap->sub_guards[gi];
         if ((g->skip_tracks & 1u) != 0u || track_len < g->min_len) {
             live_subs &= ~bit;
+            continue;
+        }
+        if (g->or_active_chain && has_chain) {
             continue;
         }
         if (g->has_flags) {

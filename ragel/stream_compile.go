@@ -4279,6 +4279,7 @@ func (b *Builder) compileStreaming(opts ...minirehs.Option) (*Program, error) {
 				minLen:               g.RequireMinLen,
 				skipTracks:           g.SkipTracks,
 				orAccessed:           g.OrAccessed,
+				orActiveChain:        g.OrActiveChain,
 			}
 			for _, fid := range g.RequireAnyFlags {
 				if fw := fid >> 6; int(fw) < FlagWords {

@@ -1021,10 +1021,14 @@ func (a *flowActionReader) ensureIndex() {
 }
 
 func (a *flowActionReader) ensureDir() {
-	if !a.dirDeferred || a.plan == nil || a.directory == nil {
+	if !a.dirDeferred || a.plan == nil || (a.plan.window == nil && a.plan.intervals == nil) {
 		return
 	}
 	a.dirDeferred = false
+	if a.directory == nil {
+		a.directory = new(rangeDirectory)
+	}
+	a.directory.reset()
 	for i, b := range a.raw {
 		a.directory.put(a.plan.intervals, b, i)
 	}

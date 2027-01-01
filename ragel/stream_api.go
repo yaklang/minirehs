@@ -837,6 +837,7 @@ type SubEOFGuard struct {
 	RequireMinLen        int
 	SkipTracks           uint8 // bitmask of 1<<TrackKind
 	OrAccessed           bool
+	OrActiveChain        bool
 	NeverEOF             bool
 }
 
@@ -855,6 +856,7 @@ type compiledSubEOFGuard struct {
 	minLen               int
 	skipTracks           uint8
 	orAccessed           bool
+	orActiveChain        bool
 }
 
 // SetSubMachineEOFGuard attaches a static O(1) EOF precondition to an
@@ -2079,6 +2081,54 @@ func (c *ActionCtx) UnfencedSpan(id ChainID) (int32, int32, bool) {
 	return c.tr.unfencedSpanFrom[id], c.tr.unfencedSpanTo[id], true
 }
 
+// UnfencedHits returns the number of unfenced completions for chain id on this track.
+func (c *ActionCtx) UnfencedHits(id ChainID) uint16 {
+	if c == nil || c.tr == nil || int(id) >= len(c.tr.unfencedHits) {
+		return 0
+	}
+	return c.tr.unfencedHits[id]
+}
+
+// IntersectsChains reports whether any chain in mask has advanced on this track.
+func (c *ActionCtx) IntersectsChains(mask *[DirtyChainWords]uint64) bool {
+	if c == nil || c.tr == nil || mask == nil {
+		return false
+	}
+	for i := 0; i < DirtyChainWords; i++ {
+		if c.tr.dirtyChainMask[i]&mask[i] != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// OnlyUnfencedHits reports whether every chain with an unfenced completion on this
+// track is included in the 64-bit allowed mask.
+func (c *ActionCtx) OnlyUnfencedHits(allowed uint64) bool {
+	if c == nil || c.tr == nil {
+		return true
+	}
+	v := c.tr.dirtyChainMask[0] &^ allowed
+	for v != 0 {
+		cid := bits.TrailingZeros64(v)
+		v &= v - 1
+		if cid < len(c.tr.unfencedHits) && c.tr.unfencedHits[cid] > 0 {
+			return false
+		}
+	}
+	for w := 1; w < DirtyChainWords; w++ {
+		m := c.tr.dirtyChainMask[w]
+		for m != 0 {
+			cid := w*64 + bits.TrailingZeros64(m)
+			m &= m - 1
+			if cid < len(c.tr.unfencedHits) && c.tr.unfencedHits[cid] > 0 {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // HasAnyChain reports whether any multi-step chain has advanced on this track.
 func (c *ActionCtx) HasAnyChain() bool {
 	if c == nil || c.tr == nil {
@@ -2113,6 +2163,11 @@ func (c *ActionCtx) HasFlag(f FlagID) bool {
 	return (c.tr.flags[f>>6] & (uint64(1) << (f & 63))) != 0
 }
 func (c *ActionCtx) Flag(f FlagID) bool { return c.HasFlag(f) }
+
+// HasActiveChain reports whether any chain on the active track has been touched.
+func (c *ActionCtx) HasActiveChain() bool {
+	return c.tr != nil && c.tr.dirtyChainMask != [DirtyChainWords]uint64{}
+}
 
 func (c *ActionCtx) AddSlot(s SlotID, delta int32) {
 	if int(s) < MaxSlots {

@@ -57,8 +57,9 @@ enum {
     PK_OP_SAVE_TOKEN = 17u,
     PK_OP_SEAL_TOKEN = 18u,
     PK_OP_DELIMITED  = 19u,
-    PK_OP_ENVELOPE   = 20u,
-    PK_OP_RECOVER    = 21u
+    PK_OP_ENVELOPE    = 20u,
+    PK_OP_RECOVER     = 21u,
+    PK_OP_DISCARD_PAD = 22u
 };
 
 /* Grammar status bits matching Go GrammarStatus. */
@@ -554,12 +555,13 @@ typedef struct {
     uint16_t reg_id;
     uint8_t  skip_tracks;
     uint8_t  or_accessed;
+    uint8_t  or_active_chain;
     uint8_t  has_flags;
     uint8_t  has_reg;
     uint8_t  has_byte_mask;
     uint8_t  allow_on_dec_esc;
     uint8_t  allow_wrap_byte;
-    uint8_t  pad[3];
+    uint8_t  pad[2];
 } pk_sub_eof_guard;
 
 #define PK_HIST_LOG_LIMIT 2048u

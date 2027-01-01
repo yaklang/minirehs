@@ -218,6 +218,16 @@ func (f *flowRuntime) open(s *GrammarStream, role Role, pos int) {
 	}
 }
 
+func (f *flowRuntime) abortField() {
+	x := &f.field
+	x.actions.plan = nil
+	x.actions.deferred = false
+	x.effective = nil
+	x.selActive = false
+	x.stream = nil
+	f.expect = 0
+}
+
 func (f *flowRuntime) put(b byte, pos int, gap bool) {
 	if f.group.List != nil {
 		if !gap {

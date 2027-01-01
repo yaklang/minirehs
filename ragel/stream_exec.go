@@ -2159,7 +2159,8 @@ func (p *Program) stepTrackByteSlow(
 }
 
 func (p *Program) filterGuardedSubs(sc *Scratch, tr *trackRuntime, trackKind TrackKind, trackLen int, liveSubs uint64) uint64 {
-	if tr.dirtyFlagWords&p.subEOFFlagWordsUnion == 0 {
+	hasChain := tr.dirtyChainMask != [DirtyChainWords]uint64{}
+	if !hasChain && tr.dirtyFlagWords&p.subEOFFlagWordsUnion == 0 {
 		liveSubs &^= p.subEOFFlagOnlyMask
 	}
 	rem := liveSubs & p.subEOFGuardMask
@@ -2191,6 +2192,9 @@ func (p *Program) filterGuardedSubs(sc *Scratch, tr *trackRuntime, trackKind Tra
 		}
 		if g.skipTracks&trackBit != 0 || trackLen < g.minLen {
 			liveSubs &^= bit
+			continue
+		}
+		if g.orActiveChain && hasChain {
 			continue
 		}
 		if g.hasFlags {

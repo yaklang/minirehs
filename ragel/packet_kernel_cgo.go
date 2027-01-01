@@ -61,6 +61,9 @@ func (w *pkWorkerNative) ensureLanes(ap *FlowActionPlan) bool {
 		zl.Stats.B64Len = 0
 		zl.Stats.HasFences = false
 		ensureStreamDecodeBufs(el, ap.loop.decodeCap, ap.options.CompactLargeOffsets)
+		if ap.options.EnableBase64Peek {
+			el.b64State.resetWithPrefix(ap.b64Pfx, ap.b64PfxLen)
+		}
 		el.rawTrack.trackKind = TrackRaw
 		el.resetStats(0, &ap.options)
 		el.rawTrack.resetCore(p.numChains, p.totalStepSlots, 0, p)
@@ -1687,6 +1690,7 @@ func buildPKPlanNative(k *PacketKernel, fp *FlowPlan, src *flowSource, mp *Machi
 			cg.reg_id = C.uint16_t(sg.regID)
 			cg.skip_tracks = C.uint8_t(sg.skipTracks)
 			cg.or_accessed = boolToU8(sg.orAccessed)
+			cg.or_active_chain = boolToU8(sg.orActiveChain)
 			cg.has_flags = boolToU8(sg.hasFlags)
 			cg.has_reg = boolToU8(sg.hasReg)
 			cg.has_byte_mask = boolToU8(sg.hasByteMask)
@@ -1973,13 +1977,21 @@ func (r *FlowCursor) feedPacketKernel(k *PacketKernel, src []byte) (int, bool) {
 						itemFlags |= FastItemUnbal
 					}
 				}
+				var scopeID int32
+				var scopeTag uint8
+				if rec.scope_depth != 0 {
+					scopeID = int32(rec.scope_id)
+					scopeTag = uint8(rec.scope_tag)
+				}
 				fid := FastFieldID{
 					Part:      part,
 					PropRole:  Role(rec.prop_role),
 					ValMask:   uint16(rec.prop_val_mask),
 					Bare:      recFlags&C.PK_F_BARE != 0,
 					ItemFlags: itemFlags,
+					ScopeTag:  scopeTag,
 					Parent:    int32(rec.parent_ord),
+					ScopeID:   scopeID,
 					PropClass: Class(rec.prop_class),
 				}
 				switch rec.outcome {

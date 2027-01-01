@@ -63,6 +63,7 @@ const (
 	opDelimited
 	opEnvelope
 	opRecover
+	opDiscardPad
 )
 
 // Op is a closed action. Conditions inspect registers or the last emitted
@@ -88,7 +89,11 @@ func Take(role Role) Op { return action(opTake, uint64(role)) }
 
 // Pad delays an interior byte until a subsequent Take confirms that
 // it is not right padding. It never changes the input cursor.
-func Pad(role Role) Op  { return action(opPad, uint64(role)) }
+func Pad(role Role) Op { return action(opPad, uint64(role)) }
+
+// DiscardPad cancels an uncommitted field that has only buffered Pad bytes,
+// releasing it without emitting any field event.
+func DiscardPad() Op    { return action(opDiscardPad, 0) }
 func Emit(role Role) Op { return action(opEmit, uint64(role)) }
 
 // Link ends the first member and binds the separator to its group.
@@ -422,7 +427,7 @@ func compileEdge(e Edge, ids map[string]uint16, from string) (machineEdge, error
 					return t, fmt.Errorf("unknown target %q", op.zero)
 				}
 			}
-		case opEnvelope, opRecover, opSaveToken, opSealToken, opProbe, opReport, opBound, opFlush, opMark, opForget, opStop:
+		case opEnvelope, opRecover, opDiscardPad, opSaveToken, opSealToken, opProbe, opReport, opBound, opFlush, opMark, opForget, opStop:
 		default:
 			return t, fmt.Errorf("unknown operation")
 		}

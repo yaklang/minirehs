@@ -557,6 +557,22 @@ func (c *MachineCursor) pad(role Role, b byte) {
 	}
 	c.padding.push(b, &c.stream, c.flow, c.gap)
 }
+func (c *MachineCursor) discardPad() {
+	s := &c.stream
+	if !s.active || s.field.Raw.Bytes != 0 || c.padding.n == 0 {
+		return
+	}
+	c.padding.n = 0
+	s.active = false
+	s.field.Role = 0
+	s.field.Status = 0
+	s.guard = nil
+	s.sequence = nil
+	c.gap = false
+	if c.flow != nil {
+		c.flow.abortField()
+	}
+}
 func (a *pendingPadding) push(b byte, s *GrammarStream, f *flowRuntime, gap bool) {
 	a.pushTo(b, s, f, gap, nil, nil)
 }
@@ -689,6 +705,8 @@ func (c *MachineCursor) run(ops []instruction, b byte) {
 			c.delimited(Role(o.arg), b)
 		case opPad:
 			c.pad(Role(o.arg), b)
+		case opDiscardPad:
+			c.discardPad()
 		case opTake:
 			c.take(Role(o.arg), b)
 		case opEmit:
