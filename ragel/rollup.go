@@ -43,6 +43,11 @@ type RollupSpec struct {
 	// WideEntropy continues the histogram after the compact counter lanes
 	// reach MaxWidth. Requires a total alphabet. Compact counts never wrap.
 	WideEntropy bool
+	// RetireToHistogram promotes directly to the wide histogram (marking
+	// the compact scalar summary incomplete) upon encountering any byte
+	// outside the compact symbol alphabet, preserving online histogram
+	// handoffs without paying compact/sketch costs on non-scalar fields.
+	RetireToHistogram bool
 }
 
 // RollupSplit counts one declared group before the midpoint and overall.
@@ -82,17 +87,18 @@ type rollupEdge struct {
 // Each window is a mask over at most 64 committed positions.
 // No window work is needed if the final width cannot expose Spread.
 type RollupPlan struct {
-	population  *Population
-	symbols     [256]rollupOp
-	edges       [16][16]rollupEdge
-	windows     [64]uint64
-	counts      [65]uint8
-	limit       int
-	invWindow   float64
-	window      uint8
-	sketch      bool
-	partitioned bool
-	wideEntropy bool
+	population   *Population
+	symbols      [256]rollupOp
+	edges        [16][16]rollupEdge
+	windows      [64]uint64
+	counts       [65]uint8
+	limit        int
+	invWindow    float64
+	window       uint8
+	sketch       bool
+	partitioned  bool
+	wideEntropy  bool
+	retireToHist bool
 }
 
 // CompileRollup snapshots the declaration. At width 64 even a lane
@@ -110,12 +116,15 @@ func CompileRollup(spec RollupSpec) (*RollupPlan, error) {
 	}
 	p := &RollupPlan{limit: spec.MaxWidth, window: uint8(spec.Window), sketch: spec.FoldedSketch}
 	if spec.WideEntropy {
-		for _, symbol := range spec.Symbols {
-			if symbol.Class == 0 {
-				return nil, errors.New("ragel: incomplete wide histogram alphabet")
+		if !spec.RetireToHistogram {
+			for _, symbol := range spec.Symbols {
+				if symbol.Class == 0 {
+					return nil, errors.New("ragel: incomplete wide histogram alphabet")
+				}
 			}
 		}
 		p.wideEntropy = true
+		p.retireToHist = spec.RetireToHistogram
 	}
 	if spec.Partition != nil {
 		for b, g := range spec.Partition {
@@ -202,6 +211,7 @@ type rollupState struct {
 }
 type compactRollup struct {
 	histogram     bool
+	compactDead   bool
 	frequencyOnly bool
 	compactInit   bool
 	plan          *RollupPlan
@@ -217,6 +227,7 @@ type compactRollup struct {
 func (r *rollupState) reset(p *RollupPlan) {
 	// Never carry the width specialization across field boundaries.
 	r.histogram = false
+	r.compactDead = false
 	r.frequencyOnly = false
 	r.compactInit = false
 	r.plan = p
@@ -296,9 +307,6 @@ func (r *rollupState) put(b byte) {
 }
 
 func (r *rollupState) compactByte(p *RollupPlan, i int, b byte) {
-	if !r.compactInit {
-		r.initCompact(p)
-	}
 	if i == p.limit {
 		if !p.wideEntropy {
 			r.plan = nil
@@ -311,8 +319,18 @@ func (r *rollupState) compactByte(p *RollupPlan, i int, b byte) {
 	}
 	op := p.symbols[b]
 	if op.class == 0 {
+		if p.retireToHist {
+			r.promote()
+			r.histogram = true
+			r.compactDead = true
+			r.wide[b]++
+			return
+		}
 		r.plan = nil
 		return
+	}
+	if !r.compactInit {
+		r.initCompact(p)
 	}
 	edge := p.edges[r.previous&15][op.class&15]
 	r.previous = op.class
@@ -425,7 +443,7 @@ func (r *rollupState) finish() Rollup {
 	if r.out.Complete {
 		return r.out
 	}
-	if p == nil || n == 0 {
+	if p == nil || n == 0 || r.compactDead {
 		return Rollup{Width: n}
 	}
 	if n > p.limit {

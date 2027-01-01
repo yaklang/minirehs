@@ -2592,24 +2592,28 @@ static inline void narrow_cur_push(narrow_win_cur *c, uint8_t b, uint8_t hi, int
     c->n++;
 }
 
-static inline void narrow_ensure_win(narrow_win_cur *c, const uint8_t *raw, int32_t *pend_s, int32_t *pend_e) {
-    if (*pend_s >= 0) {
-        if (c->raw_start < 0) c->raw_start = *pend_s;
-        int32_t sl = *pend_e - *pend_s;
-        int32_t avail = RAGEL_NARROW_WIN_CAP - c->n;
-        if (avail > 0) {
-            int32_t k = sl < avail ? sl : avail;
-            memcpy(c->w + c->n, raw + *pend_s, (size_t)k);
-            memset(c->hi + c->n, 0, (size_t)k);
-            for (int32_t j = 0; j < k; j++) {
-                uint8_t b = raw[*pend_s + j];
-                c->cast_mask[(b & 0x7f) >> 6] |= UINT64_C(1) << (b & 63);
-            }
-            c->n += k;
-            c->raw_end = *pend_s + k;
+static RAGEL_SD_NOINLINE void narrow_ensure_win_slow(narrow_win_cur *c, const uint8_t *raw, int32_t *pend_s, int32_t *pend_e) {
+    if (c->raw_start < 0) c->raw_start = *pend_s;
+    int32_t sl = *pend_e - *pend_s;
+    int32_t avail = RAGEL_NARROW_WIN_CAP - c->n;
+    if (avail > 0) {
+        int32_t k = sl < avail ? sl : avail;
+        memcpy(c->w + c->n, raw + *pend_s, (size_t)k);
+        memset(c->hi + c->n, 0, (size_t)k);
+        for (int32_t j = 0; j < k; j++) {
+            uint8_t b = raw[*pend_s + j];
+            c->cast_mask[(b & 0x7f) >> 6] |= UINT64_C(1) << (b & 63);
         }
-        *pend_s = -1;
-        *pend_e = -1;
+        c->n += k;
+        c->raw_end = *pend_s + k;
+    }
+    *pend_s = -1;
+    *pend_e = -1;
+}
+
+static inline void narrow_ensure_win(narrow_win_cur *c, const uint8_t *raw, int32_t *pend_s, int32_t *pend_e) {
+    if (RAGEL_SD_UNLIKELY(*pend_s >= 0)) {
+        narrow_ensure_win_slow(c, raw, pend_s, pend_e);
     }
 }
 
@@ -2666,7 +2670,7 @@ static inline void narrow_push_rune(narrow_win_cur *c, uint32_t r, int32_t start
     narrow_cur_push(c, low2, (uint8_t)(lo >> 8), 1, start_off, end_off);
 }
 
-static inline void narrow_flush_cur(narrow_win_cur *c, ragel_c_narrow_state *nw, int32_t *pend_s, int32_t *pend_e) {
+static RAGEL_SD_NOINLINE void narrow_flush_cur_commit(narrow_win_cur *c, ragel_c_narrow_state *nw) {
     static const uint64_t SYN_M0 =
         (UINT64_C(1) << '\t') | (UINT64_C(1) << '\n') | (UINT64_C(1) << '\r') | (UINT64_C(1) << ' ') |
         (UINT64_C(1) << '!') | (UINT64_C(1) << '"') | (UINT64_C(1) << '#') | (UINT64_C(1) << '$') |
@@ -2680,8 +2684,6 @@ static inline void narrow_flush_cur(narrow_win_cur *c, ragel_c_narrow_state *nw,
         (UINT64_C(1) << (']' - 64)) | (UINT64_C(1) << ('_' - 64)) | (UINT64_C(1) << ('`' - 64)) |
         (UINT64_C(1) << ('{' - 64)) | (UINT64_C(1) << ('|' - 64)) | (UINT64_C(1) << ('}' - 64)) |
         (UINT64_C(1) << ('~' - 64));
-    *pend_s = -1;
-    *pend_e = -1;
     if (c->ghost_count > 0 && c->n >= 4 &&
         (c->op_ghost > 0 || c->nul_ghost > 0 ||
          (c->cast_mask[0] & SYN_M0) != 0 || (c->cast_mask[1] & SYN_M1) != 0)) {
@@ -2710,6 +2712,14 @@ static inline void narrow_flush_cur(narrow_win_cur *c, ragel_c_narrow_state *nw,
     narrow_cur_reset(c);
 }
 
+static inline void narrow_flush_cur(narrow_win_cur *c, ragel_c_narrow_state *nw, int32_t *pend_s, int32_t *pend_e) {
+    *pend_s = -1;
+    *pend_e = -1;
+    if (RAGEL_SD_UNLIKELY(c->n != 0)) {
+        narrow_flush_cur_commit(c, nw);
+    }
+}
+
 static inline int narrow_push_utf16(narrow_win_cur *c, const uint8_t *raw, uint16_t u, int32_t start_off, int32_t end_off, int32_t *pend_s, int32_t *pend_e) {
     uint8_t low = (uint8_t)(u & 0xffU);
     uint8_t hi = (uint8_t)(u >> 8);
@@ -2729,6 +2739,25 @@ static inline int narrow_push_utf16(narrow_win_cur *c, const uint8_t *raw, uint1
     }
     return 0;
 }
+
+static const uint8_t narrow_dead_lut[256] = {
+    [0x00]=1,[0x01]=1,[0x02]=1,[0x03]=1,[0x04]=1,[0x05]=1,[0x06]=1,[0x07]=1,[0x08]=1,
+    [0x0b]=1,[0x0c]=1,[0x0e]=1,[0x0f]=1,
+    [0x10]=1,[0x11]=1,[0x12]=1,[0x13]=1,[0x14]=1,[0x15]=1,[0x16]=1,[0x17]=1,
+    [0x18]=1,[0x19]=1,[0x1a]=1,[0x1b]=1,[0x1c]=1,[0x1d]=1,[0x1e]=1,[0x1f]=1,
+    [0x7f]=1,
+    [0x80]=1,[0x81]=1,[0x82]=1,[0x83]=1,[0x84]=1,[0x85]=1,[0x86]=1,[0x87]=1,
+    [0x88]=1,[0x89]=1,[0x8a]=1,[0x8b]=1,[0x8c]=1,[0x8d]=1,[0x8e]=1,[0x8f]=1,
+    [0x90]=1,[0x91]=1,[0x92]=1,[0x93]=1,[0x94]=1,[0x95]=1,[0x96]=1,[0x97]=1,
+    [0x98]=1,[0x99]=1,[0x9a]=1,[0x9b]=1,[0x9c]=1,[0x9d]=1,[0x9e]=1,[0x9f]=1,
+    [0xa0]=1,[0xa1]=1,[0xa2]=1,[0xa3]=1,[0xa4]=1,[0xa5]=1,[0xa6]=1,[0xa7]=1,
+    [0xa8]=1,[0xa9]=1,[0xaa]=1,[0xab]=1,[0xac]=1,[0xad]=1,[0xae]=1,[0xaf]=1,
+    [0xb0]=1,[0xb1]=1,[0xb2]=1,[0xb3]=1,[0xb4]=1,[0xb5]=1,[0xb6]=1,[0xb7]=1,
+    [0xb8]=1,[0xb9]=1,[0xba]=1,[0xbb]=1,[0xbc]=1,[0xbd]=1,[0xbe]=1,[0xbf]=1,
+    [0xc0]=1,[0xc1]=1,[0xc2]=1,[0xc3]=1,
+    [0xf5]=1,[0xf6]=1,[0xf7]=1,[0xf8]=1,[0xf9]=1,[0xfa]=1,[0xfb]=1,[0xfc]=1,
+    [0xfd]=1,[0xfe]=1,[0xff]=1,
+};
 
 void ragel_c_collect_narrowing(const uint8_t *raw, int32_t n, ragel_c_narrow_state *nw) {
     nw->count = 0;
@@ -2750,17 +2779,90 @@ void ragel_c_collect_narrowing(const uint8_t *raw, int32_t n, ragel_c_narrow_sta
     int32_t pend_s = -1, pend_e = -1;
 
     int32_t i = 0;
+#if RAGEL_RAW_WIDTH == 16
+    // Nibble bitmask LUTs classify plain vs non-plain and dead vs live bytes in 5 NEON ops/16B.
+    static const uint8_t nv_lo_arr[16] = {
+        0x03, 0x03, 0x03, 0x03, 0x03, 0x07, 0x07, 0x03,
+        0x03, 0x02, 0x02, 0x03, 0x0b, 0x02, 0x03, 0x13
+    };
+    static const uint8_t nv_hi_arr[16] = {
+        0x01, 0x02, 0x04, 0x00, 0x00, 0x08, 0x00, 0x10,
+        0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02
+    };
+    static const uint8_t nd_lo_arr[16] = {
+        0x0b, 0x0b, 0x0b, 0x0b, 0x03, 0x13, 0x13, 0x13,
+        0x13, 0x12, 0x12, 0x13, 0x13, 0x12, 0x13, 0x17
+    };
+    static const uint8_t nd_hi_arr[16] = {
+        0x01, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04,
+        0x02, 0x02, 0x02, 0x02, 0x08, 0x00, 0x00, 0x10
+    };
+    const uint8x16_t nv_lo = vld1q_u8(nv_lo_arr);
+    const uint8x16_t nv_hi = vld1q_u8(nv_hi_arr);
+    const uint8x16_t nd_lo = vld1q_u8(nd_lo_arr);
+    const uint8x16_t nd_hi = vld1q_u8(nd_hi_arr);
+    const uint8x16_t nv_m15 = vdupq_n_u8(0x0fu);
+#endif
     while (i < n) {
         int32_t step_start = i;
         uint8_t c = raw[i];
         if (narrow_plain_lut[c]) {
             i++;
+#if RAGEL_RAW_WIDTH == 16
+            // Peel 3 scalar plain bytes so 1-3 byte printable islands inside
+            // binary payloads skip 32B NEON setup.
+            if (i < n && narrow_plain_lut[raw[i]]) {
+                i++;
+                if (i < n && narrow_plain_lut[raw[i]]) {
+                    i++;
+                    if (i < n && narrow_plain_lut[raw[i]]) {
+                        i++;
+                        while (i + 32 <= n) {
+                            uint8x16_t v0 = vld1q_u8(raw + i);
+                            uint8x16_t v1 = vld1q_u8(raw + i + 16);
+                            uint8x16_t b0 = vtstq_u8(vqtbl1q_u8(nv_lo, vandq_u8(v0, nv_m15)),
+                                                     vqtbl1q_u8(nv_hi, vshrq_n_u8(v0, 4)));
+                            uint8x16_t b1 = vtstq_u8(vqtbl1q_u8(nv_lo, vandq_u8(v1, nv_m15)),
+                                                     vqtbl1q_u8(nv_hi, vshrq_n_u8(v1, 4)));
+                            if (RAGEL_SD_UNLIKELY(vmaxvq_u8(vorrq_u8(b0, b1)) != 0u)) {
+                                uint64_t m0 = vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(b0), 4)), 0);
+                                if (m0 != 0u) {
+                                    i += (int32_t)(__builtin_ctzll(m0) >> 2);
+                                } else {
+                                    uint64_t m1 = vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(b1), 4)), 0);
+                                    i += 16 + (int32_t)(__builtin_ctzll(m1) >> 2);
+                                }
+                                goto narrow_plain_done;
+                            }
+                            i += 32;
+                        }
+                        if (i + 16 <= n) {
+                            uint8x16_t v0 = vld1q_u8(raw + i);
+                            uint8x16_t b0 = vtstq_u8(vqtbl1q_u8(nv_lo, vandq_u8(v0, nv_m15)),
+                                                     vqtbl1q_u8(nv_hi, vshrq_n_u8(v0, 4)));
+                            if (vmaxvq_u8(b0) != 0u) {
+                                uint64_t m0 = vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(b0), 4)), 0);
+                                i += (int32_t)(__builtin_ctzll(m0) >> 2);
+                                goto narrow_plain_done;
+                            }
+                            i += 16;
+                        }
+                        while (i < n && narrow_plain_lut[raw[i]]) i++;
+                    }
+                }
+            }
+            goto narrow_plain_done;
+#else
             while (i + 8 <= n &&
                    (narrow_plain_lut[raw[i]] & narrow_plain_lut[raw[i + 1]] & narrow_plain_lut[raw[i + 2]] & narrow_plain_lut[raw[i + 3]] &
                     narrow_plain_lut[raw[i + 4]] & narrow_plain_lut[raw[i + 5]] & narrow_plain_lut[raw[i + 6]] & narrow_plain_lut[raw[i + 7]]) != 0) {
                 i += 8;
             }
+#endif
             while (i < n && narrow_plain_lut[raw[i]]) i++;
+#if RAGEL_RAW_WIDTH == 16
+narrow_plain_done:
+#endif
             if (cur.ghost_count == 0 && cur.n == 0) {
                 if (pend_s < 0) pend_s = step_start;
                 pend_e = i;
@@ -2768,6 +2870,39 @@ void ragel_c_collect_narrowing(const uint8_t *raw, int32_t n, ragel_c_narrow_sta
                 pend_s = step_start;
                 pend_e = i;
                 narrow_ensure_win(&cur, raw, &pend_s, &pend_e);
+            }
+            continue;
+        }
+
+        if (narrow_dead_lut[c] || (c >= 0x80u && (i + 1 >= n || (raw[i + 1] & 0xc0u) != 0x80u))) {
+            narrow_flush_cur(&cur, nw, &pend_s, &pend_e);
+            i++;
+            // Peel short dead runs before invoking NEON 16B dead-byte skip.
+            if (i < n && narrow_dead_lut[raw[i]]) {
+                i++;
+                if (i < n && narrow_dead_lut[raw[i]]) {
+                    i++;
+                    if (i < n && narrow_dead_lut[raw[i]]) {
+                        i++;
+#if RAGEL_RAW_WIDTH == 16
+                        while (i + 16 <= n) {
+                            uint8x16_t v0 = vld1q_u8(raw + i);
+                            uint8x16_t live = vmvnq_u8(vtstq_u8(vqtbl1q_u8(nd_lo, vandq_u8(v0, nv_m15)),
+                                                                vqtbl1q_u8(nd_hi, vshrq_n_u8(v0, 4))));
+                            if (vmaxvq_u8(live) != 0u) {
+                                uint64_t m0 = vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(live), 4)), 0);
+                                i += (int32_t)(__builtin_ctzll(m0) >> 2);
+                                goto narrow_dead_done;
+                            }
+                            i += 16;
+                        }
+#endif
+                        while (i < n && narrow_dead_lut[raw[i]]) i++;
+#if RAGEL_RAW_WIDTH == 16
+narrow_dead_done: ;
+#endif
+                    }
+                }
             }
             continue;
         }

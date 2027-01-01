@@ -230,6 +230,7 @@ typedef struct {
 
 typedef struct {
     uint8_t  alpha_shift;
+    uint8_t  trans2_shift;
     uint16_t dead_state;
     uint8_t  alpha_map[256];
     uint32_t num_states;
@@ -384,7 +385,7 @@ typedef struct {
 
     // Byte-pair event masks, compressed alphabets and decoder observations.
     uint64_t plain_props[256];
-    uint64_t *plain_pairs;
+    uint16_t *plain_pred2;
     uint8_t  ac_num_classes;
     uint16_t ac_pair_cols;
     uint16_t *ac_class_pair_col;      // [ac_num_classes * ac_num_classes] (~16KB L1d) -> 2-step column ID
@@ -702,6 +703,9 @@ typedef struct {
     uint8_t  enable_sketch12;
     uint8_t  defer_raw_sketch; /* 0 eager, 1 rolling keys, 2 packed keys */
     uint8_t  defer_norm_sketch;
+    uint8_t  ext_raw_keys_used;
+    uintptr_t ext_raw_keys;
+    uint32_t ext_raw_keys_cap;
     uint8_t  enable_b64;
     uint8_t  enable_inline_decode;
     uint8_t  enable_morpheme;
@@ -756,6 +760,7 @@ typedef struct {
     int32_t syntax_end;
     uint8_t enable_syntax;
     uint8_t has_win_entropy;
+    uint8_t mask_known;
     double  min_win_entropy;
     double  max_win_entropy;
 
@@ -1121,7 +1126,9 @@ int32_t ragel_scan_raw_fast(
     uint8_t *norm_buf,
     int32_t *norm_span,
     ragel_c_track_fixed *dec_tf,
-    int32_t *dec_ca
+    int32_t *dec_ca,
+    uint32_t *ext_keys,
+    uint32_t ext_keys_cap
 );
 
 void ragel_scan_raw_arena24_fast(
@@ -1265,5 +1272,9 @@ void ragel_ensure_morpheme_fast(
     uint32_t html_ent_count,
     uint32_t hex_uni_esc
 );
+
+void ragel_sketch_block_c(ragel_c_sketch *s, const uint8_t *src, unsigned len);
+void ragel_sketch_bytes_bins(const uint8_t *src, uint32_t len, float *out12);
+void ragel_sketch_packed_bins(const uint32_t *keys, uint32_t packed, float *out12);
 
 #endif

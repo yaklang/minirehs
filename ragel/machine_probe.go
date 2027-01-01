@@ -127,7 +127,7 @@ func (p *MachinePlan) compileProbes(ports []FlowPort, routes *[flowParts]flowRou
 				hasRules:    len(k.rules) != 0,
 				loopID:      id,
 			}
-			if derivedView == RawView && active&(ProjectGroups|ProjectIslands) == 0 && k.terminal == nil && gd == nil && k.lex.ids != 0 && canBindProbeSurface(role, ports, routes) {
+			if derivedView == RawView && active&projectStruct == 0 && k.terminal == nil && gd == nil && k.lex.ids != 0 && canBindProbeSurface(role, ports, routes) {
 				if surfaces[k] == nil {
 					surfaces[k] = compileProbeSurface(k)
 				}
@@ -268,10 +268,23 @@ func (c *MachineCursor) tryProbeEntry(edge *machineEdge, rem []byte, first byte,
 		exitAttr = pr.attr[exitByte]
 	}
 	knownFinal := k < maxScan && exitAttr == probeFinalExit
-	if knownFinal && (!bounded || k+1 < c.remaining) &&
-		summary&probeHasRollupZero == 0 &&
+	oneShotExprOK := true
+	if knownFinal && pr.prog.expr != nil && pr.prog.expr.overflowOnly && pr.active&ProjectExpression != 0 &&
+		k >= pr.prog.expr.limit && summary&probeNotPlainIdent != 0 {
+		ops := 0
+		for j := 0; j < k; j++ {
+			if pr.prog.laneOps[rem[j]].hasExprOp {
+				ops++
+			}
+		}
+		if ops >= pr.prog.expr.limit {
+			oneShotExprOK = false
+		}
+	}
+	if knownFinal && oneShotExprOK && (!bounded || k+1 < c.remaining) &&
+		(summary&probeHasRollupZero == 0 || pr.prog.terminal == nil || pr.prog.terminal.rollup == nil || !pr.prog.terminal.rollup.wideEntropy || pr.prog.terminal.rollup.retireToHist) &&
 		pr.guard == nil && !c.gap &&
-		((summary&probeNotPlainIdent == 0 && (first < '0' || first > '9' || summary&probeNotDigit == 0 || pr.prog.expr == nil)) ||
+		((summary&probeNotPlainIdent == 0 && (first < '0' || first > '9' || summary&probeNotDigit == 0 || pr.prog.expr == nil || pr.prog.expr.overflowOnly)) ||
 			summary&probeCannotOneShotMixed == 0) {
 		exitEdge := &c.plan.edges[c.plan.rows[edge.next].table[exitByte]]
 		if exitEdge.fastKind == edgeFastCommit && (exitEdge.fastRole == 0 || exitEdge.fastRole == edge.take) {
@@ -324,11 +337,12 @@ func (c *MachineCursor) tryProbeEntry(edge *machineEdge, rem []byte, first byte,
 	s := &c.stream
 	s.plan = pr.prog
 	skipDerClear := knownFinal && pr.derivedView != RawView && !s.emitting() && pr.guard == nil &&
-		(pr.active&ProjectIslands != 0 || s.listeners != nil) &&
+		(pr.active&(ProjectIslands|ProjectExpression) != 0 || s.listeners != nil) &&
 		k <= pr.prog.limits.DerivedBytes-s.stats.DerivedBytes
 	s.beginProbedHint(edge.take, c.pos, pr, skipDerClear)
 	if c.flow != nil {
-		c.flow.open(s, edge.take, c.pos, &c.nesting, c.flags)
+		c.flow.open(s, edge.take, c.pos)
+		c.flow.field.id.Scope = c.nesting.scope()
 	}
 	c.consumeProbedNewField(pr, rem[:k:k], summary, knownFinal, forceWide, valueDone)
 	c.pos += k
@@ -364,10 +378,10 @@ func (c *MachineCursor) tryProbeEntry(edge *machineEdge, rem []byte, first byte,
 func (c *MachineCursor) tryOneShotPlainIdent(edge, exitEdge *machineEdge, pr *edgeProbe, rem []byte, maxScan, k int, summary uint8, exitByte byte, valueDone bool) int {
 	s := &c.stream
 	prog := pr.prog
-	if s.emitting() || s.hasSourceLane() || s.sequence != nil {
+	if s.emitting() || s.sequence != nil {
 		return 0
 	}
-	if pr.derivedView != RawView && ((pr.active&ProjectIslands == 0 && s.listeners == nil) || k > prog.limits.DerivedBytes-s.stats.DerivedBytes) {
+	if pr.derivedView != RawView && ((pr.active&(ProjectIslands|ProjectExpression) == 0 && s.listeners == nil) || k > prog.limits.DerivedBytes-s.stats.DerivedBytes) {
 		return 0
 	}
 	f := c.flow
@@ -380,11 +394,6 @@ func (c *MachineCursor) tryOneShotPlainIdent(edge, exitEdge *machineEdge, pr *ed
 	var actPlan *FlowActionPlan
 	if f != nil {
 		port = f.source.ports[role]
-		// An anchored name match may keep the production open. The
-		// committed-key shortcut has no state for the linked suffix.
-		if link && port.JoinMatched {
-			return 0
-		}
 		route = &f.plan.fields[port.Part]
 		if route.grams != nil || route.stride != nil ||
 			f.expectedWidth != 0 ||
@@ -431,7 +440,7 @@ func (c *MachineCursor) tryOneShotPlainIdent(edge, exitEdge *machineEdge, pr *ed
 			wasSep := f.separated
 			f.parent, f.group, f.start = f.stats.Fields, port, pos
 			if port.List != nil {
-				if isPlainIdent && link && f.source.plainKey && port.List.compact != nil && port.List.members == nil && k <= len(f.names.space)-f.names.used && port.List.fields.table[exitByte]&listAssign != 0 {
+				if isPlainIdent && link && f.source.plainKey && (port.List.compact != nil || port.List.fields.names.starts == 0 && port.List.fields.names.anchored == 0) && port.List.members == nil && k <= len(f.names.space)-f.names.used && port.List.fields.table[exitByte]&listAssign != 0 {
 					key = f.startProbeKey(port.List, k, wasSep)
 				} else {
 					f.pair.resetFlowPair(port.List, &f.names, wasSep)
@@ -456,8 +465,6 @@ func (c *MachineCursor) tryOneShotPlainIdent(edge, exitEdge *machineEdge, pr *ed
 		}
 		x := &f.field
 		x.stream = s
-		x.series = nil
-		x.workStart = fieldWorkAt(&s.stats)
 		x.role = route.role
 		x.item = nil
 		if actPlan != nil || x.subDirty {
@@ -486,10 +493,10 @@ func (c *MachineCursor) tryOneShotPlainIdent(edge, exitEdge *machineEdge, pr *ed
 		} else {
 			x.effective = nil
 		}
+		x.effectiveOnly = route.effectiveOnly
 		x.forkAt = -1
 		x.alias = pr.derivedView
 		x.id = FlowIdentity{
-			Origin:   f.origin,
 			Input:    f.kind,
 			Part:     port.Part,
 			Scope:    c.nesting.scope(),
@@ -531,6 +538,15 @@ func (c *MachineCursor) tryOneShotPlainIdent(edge, exitEdge *machineEdge, pr *ed
 	}
 
 	// Up-front ExactWords & Forms length pruning + one-shot ASCII Rollup.
+	retiredTerm := false
+	if roll != nil && roll.plan != nil && (!roll.plan.wideEntropy || roll.plan.retireToHist) && (summary&probeHasRollupZero != 0 || k > roll.plan.limit) {
+		roll.plan = nil
+		if term != nil && term.retireDead && term.exact == nil && term.phrase == nil && term.dist == nil {
+			retiredTerm = true
+			term = nil
+			roll = nil
+		}
+	}
 	var wFast *WordPlan
 	if term != nil {
 		if ex := term.exact; ex != nil && term.node != 0 {
@@ -803,7 +819,10 @@ func (c *MachineCursor) tryOneShotPlainIdent(edge, exitEdge *machineEdge, pr *ed
 	ff := &s.field.FieldFacts
 	r := &ff.Raw
 	if prog.terminal != nil {
-		if term != nil && term.forms != nil && term.word != nil && roll != nil {
+		if retiredTerm {
+			r.Terminal = TerminalFacts{Rollup: Rollup{Width: k}}
+			r.HasTerminal = true
+		} else if term != nil && term.forms != nil && term.word != nil && roll != nil {
 			r.Terminal, r.HasTerminal = term.endColumn(k, roll, nil)
 		} else if r.HasTerminal {
 			r.Terminal = TerminalFacts{}
@@ -839,8 +858,8 @@ func (c *MachineCursor) tryOneShotPlainIdent(edge, exitEdge *machineEdge, pr *ed
 		Flags:       surfFlags,
 		Marked:      words&t.Markers != 0 || (priorMarker && k >= t.Minimum),
 	}
-	if prog.expr != nil && islands {
-		if isPlainIdent && b0 >= '0' && b0 <= '9' && summary&probeNotDigit == 0 {
+	if prog.expr != nil && (islands || pr.active&ProjectExpression != 0) {
+		if islands && isPlainIdent && b0 >= '0' && b0 <= '9' && summary&probeNotDigit == 0 {
 			r.Expr = ExpressionFacts{State: Dormant, Numbers: 1, MaxWidth: k}
 		} else if r.Expr.Activations != 0 || r.Expr.Numbers != 0 || r.Expr.Status != 0 {
 			r.Expr = ExpressionFacts{State: Dormant}
@@ -1033,6 +1052,10 @@ func (c *MachineCursor) consumeProbedNewField(pr *edgeProbe, chunk []byte, summa
 				roll.histogram = true
 				clear(roll.wide[:])
 			}
+		} else if summary&probeHasRollupZero != 0 && roll.plan.retireToHist {
+			roll.histogram = true
+			roll.compactDead = true
+			clear(roll.wide[:])
 		} else if forceWide && roll.plan.wideEntropy && s.plan.limits.DerivedBytes-s.stats.DerivedBytes > roll.plan.limit {
 			roll.histogram = true
 			clear(roll.wide[:])
@@ -1055,7 +1078,7 @@ func (c *MachineCursor) consumeProbedNewField(pr *edgeProbe, chunk []byte, summa
 	}
 
 	// Path P2: Mixed non-forking in-edge slice (no row.table re-checks, no fork checks).
-	wideReady := roll != nil && roll.histogram && pr.span != nil && (fActive == nil || fActive.linkedTail != nil && fActive.source.plainTail && !c.gap)
+	wideReady := roll != nil && (roll.histogram || roll.plan == nil && term != nil && term.retireDead) && pr.span != nil && (fActive == nil || fActive.linkedTail != nil && fActive.source.plainTail && !c.gap)
 	var wp *wideProgram
 	if wideReady {
 		wp = pr.span.wide
@@ -1079,8 +1102,8 @@ func (c *MachineCursor) consumeProbedNewField(pr *edgeProbe, chunk []byte, summa
 			!(wideReady && i == 0 && k >= 5 && wp.ops[chunk[1]].in && (term == nil || ((term.phrase == nil || term.phrase.stopped) && (term.exact == nil || term.node == 0)))) {
 			if !s.raw.haveIdent && (s.joined || s.field.Derived.View == RawView) && s.raw.quote == 0 && !s.raw.expr.number.active && !s.raw.surfaceState.pending && !s.raw.surfaceState.line && !s.raw.surfaceState.block && !s.raw.surfaceState.infix && (s.raw.surfaceState.utf8 == 0 || s.raw.surfaceState.utf8 == 12) && !s.raw.escape && !s.raw.expr.pending && (b < '0' || b > '9' || s.field.Raw.Expr.State == Unsubscribed) {
 				s.raw.right = 0
-				if s.field.Active&(ProjectGroups|ProjectIslands) != 0 {
-					if s.field.Active&ProjectIslands != 0 {
+				if s.field.Active&projectStruct != 0 {
+					if s.field.Active&(ProjectIslands|ProjectExpression) != 0 {
 						s.raw.candidate = grammarHead{valid: b < '0' || b > '9'}
 					}
 					s.raw.identStart, s.raw.identRaw = s.field.Raw.Bytes, pos+i
@@ -1136,7 +1159,7 @@ func (c *MachineCursor) consumeProbedNewField(pr *edgeProbe, chunk []byte, summa
 
 func (c *MachineCursor) consumeDelimitedMiss(edge *machineEdge, row *machineRow, id uint16, rem []byte, first byte, bounded bool) int {
 	d, p := &c.delim, c.plan.delim
-	if p == nil || d.inner != 0 || d.bad || !d.sealed || !d.miss || d.leading || d.held != 0 || d.role != edge.delim {
+	if p == nil || d.bad || !d.sealed || !d.miss || d.leading || d.held != 0 || d.role != edge.delim {
 		return 0
 	}
 	s := &c.stream
@@ -1213,7 +1236,7 @@ func (c *MachineCursor) consumeDelimitedMiss(edge *machineEdge, row *machineRow,
 	}
 	for i := 0; i < limit; {
 		ch := sub[i]
-		if a != nil && s.field.Raw.Bytes > int(edge.delimWidth) && limit-i >= 8 && (f == nil || f.linkedTail != nil && f.source.plainTail && !c.gap) {
+		if a != nil && (s.field.Raw.Bytes > int(edge.delimWidth) || s.deadRetireRollup()) && limit-i >= 8 && (f == nil || f.linkedTail != nil && f.source.plainTail && !c.gap) {
 			wp := a.wide
 			if s.joined {
 				wp = a.joinedWide

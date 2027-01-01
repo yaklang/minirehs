@@ -77,6 +77,30 @@ func (x *exprCursor) reduce(s *GrammarStream, v *ViewFacts) {
 	f := &x.stack[x.top]
 	a, b := &f.left, &x.value
 	op := f.op.code
+	if s.plan.expr.overflowOnly {
+		kind := GrammarArithmetic
+		switch {
+		case op == Member:
+			if b.kind != GrammarIdentifier {
+				v.Expr.Status |= Invalid | Recovered
+				s.stats.Recoveries++
+				x.reset()
+				return
+			}
+			kind = GrammarMember
+		case op == AssignOrEqual && (a.kind == GrammarIdentifier || a.kind == GrammarMember):
+			kind = GrammarAssignment
+		default:
+			if op == AssignOrEqual {
+				op = Equal
+			}
+			if op >= Less && op <= NotEqual {
+				kind = GrammarComparison
+			}
+		}
+		x.value = exprOperand{kind: kind}
+		return
+	}
 	kind := GrammarArithmetic
 	span := a.span
 	if a.kind == 0 {
@@ -173,7 +197,7 @@ func (x *exprCursor) operand(s *GrammarStream, v *ViewFacts, a exprOperand) {
 	if x.value.kind != 0 {
 		x.boundary(s, v)
 	}
-	if x.top != 0 {
+	if !s.plan.expr.overflowOnly && x.top != 0 {
 		a.gaps = x.spacing()
 		if a.span.End-a.span.Start != a.span.RawEnd-a.span.RawStart {
 			a.gaps |= GapEncoded
@@ -190,6 +214,24 @@ func (x *exprCursor) spacing() GapFlags {
 }
 
 func (x *exprCursor) endNumber(s *GrammarStream, v *ViewFacts) {
+	if s.plan.expr.overflowOnly {
+		n := &x.number
+		n.active = false
+		if n.exp && !n.expDigits || n.digits == 0 {
+			v.Expr.Status |= Invalid | Recovered
+			s.stats.Recoveries++
+			x.top, x.groups = 0, 0
+			x.value = exprOperand{}
+			x.gap = 0
+			return
+		}
+		if x.value.kind != 0 {
+			x.boundary(s, v)
+		}
+		x.value = exprOperand{kind: GrammarNumber}
+		x.gap = 0
+		return
+	}
 	c, ok := x.number.finish()
 	span := x.number.span
 	if !ok {
@@ -231,6 +273,10 @@ func (x *exprCursor) operation(s *GrammarStream, v *ViewFacts, c opChoices, at G
 	}
 	if x.value.kind != 0 {
 		x.drain(s, v, op)
+	}
+	if s.plan.expr.overflowOnly {
+		x.push(s, v, expressionFrame{op: op, left: x.value})
+		return
 	}
 	x.activate(v)
 	gap := x.spacing()
@@ -364,7 +410,15 @@ func (x *exprCursor) symbolStep(s *GrammarStream, v *ViewFacts, l *grammarLane, 
 	case l.quote != 0:
 		x.quote = sp
 	case b == p.open:
-		x.open(s, v, sp, l.candidate.valid && v.Bytes-l.candidate.span.End <= s.plan.islands.groups[b].width)
+		call := false
+		if l.candidate.valid {
+			if s.plan.islands != nil {
+				call = v.Bytes-l.candidate.span.End <= s.plan.islands.groups[b].width
+			} else if p.callGapMax > 0 {
+				call = v.Bytes-l.candidate.span.End <= p.callGapMax
+			}
+		}
+		x.open(s, v, sp, call)
 	case b == p.close:
 		x.close(s, v, sp)
 	case b == p.argument && b != 0:

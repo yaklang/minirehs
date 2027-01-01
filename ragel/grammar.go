@@ -42,6 +42,9 @@ type TerminalSpec struct {
 	Forms  *ASCIIClassifier
 	Word   *WordPlan
 	Rollup *RollupPlan
+	// RetireOnDead allows the scanner to stop updating forms and whole-word
+	// projections once the bounded rollup has exited its alphabet or width.
+	RetireOnDead bool
 }
 
 type Schema struct {
@@ -69,14 +72,16 @@ type GrammarLimits struct{ Events, DerivedBytes, Depth int }
 type Projection uint8
 
 const (
-	ProjectPercent Projection = 1 << iota
-	ProjectForm               // percent escapes and raw '+' as a space
-	ProjectGroups             // bounded quote-aware group and call nodes
-	ProjectJSON               // JSON string content excluding its delimiters
-	ProjectIslands            // activate declared local structures
+	ProjectPercent    Projection = 1 << iota
+	ProjectForm                  // percent escapes and raw '+' as a space
+	ProjectGroups                // bounded quote-aware group and call nodes
+	ProjectJSON                  // JSON string content excluding its delimiters
+	ProjectIslands               // activate declared local structures
+	ProjectExpression            // activate declared expression without island groups
 )
 
 const grammarDecoders = ProjectPercent | ProjectForm | ProjectJSON
+const projectStruct = ProjectGroups | ProjectIslands | ProjectExpression
 
 // Trigger conditions may use the current role and previous message facts.
 // A trigger cannot depend on evidence which has yet to be observed.
@@ -213,13 +218,17 @@ type GrammarPlan struct {
 }
 
 type grammarLexicon struct {
-	combined *jointLex
-	ac       [2]*LiteralMask
-	size     [64]uint8
-	classes  [64]Class
-	modes    [5]uint64
-	ids      uint64
-	classSet Class
+	combined  *jointLex
+	ac        [2]*LiteralMask
+	size      [64]uint8
+	reqByte   [64]uint8
+	reqFold   [64]uint8
+	exactFold [64]bool
+	exactText [64]string
+	classes   [64]Class
+	modes     [5]uint64
+	ids       uint64
+	classSet  Class
 }
 
 func (l *grammarLexicon) declare(words []Word) error {
@@ -237,9 +246,25 @@ func (l *grammarLexicon) declare(words []Word) error {
 		}
 		l.ids |= bit
 		l.size[k] = uint8(len(w.Text))
+		rb := w.Text[0]
+		for j := 0; j < len(w.Text); j++ {
+			c := w.Text[j]
+			if !((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) {
+				rb = c
+				break
+			}
+		}
+		l.reqByte[k] = rb
+		if w.FoldASCII && ((rb >= 'A' && rb <= 'Z') || (rb >= 'a' && rb <= 'z')) {
+			l.reqFold[k] = 1
+		}
 		l.classes[k] = w.Class
 		l.classSet |= w.Class
 		l.modes[w.Match] |= bit
+		if w.Match == WordExact {
+			l.exactText[k] = w.Text
+			l.exactFold[k] = w.FoldASCII
+		}
 	}
 	return nil
 }
@@ -327,7 +352,7 @@ func compileSchemaGraph(s Schema) (*GrammarPlan, error) {
 		if t.Word == nil || len(t.Word.out) == 0 || t.Rollup == nil || t.Rollup.limit == 0 || t.Forms == nil || len(t.Forms.next) < 2 {
 			return nil, errors.New("ragel: incomplete terminal projection")
 		}
-		p.terminal = &flowRoute{forms: t.Forms, word: t.Word, rollup: t.Rollup}
+		p.terminal = &flowRoute{forms: t.Forms, word: t.Word, rollup: t.Rollup, retireDead: t.RetireOnDead}
 	}
 	if p.limits.Depth < 0 || p.limits.Depth > maxGrammarDepth || p.limits.DerivedBytes < 0 || p.limits.Events < 0 {
 		return nil, errors.New("ragel: invalid grammar limits")
@@ -363,7 +388,7 @@ func compileSchemaGraph(s Schema) (*GrammarPlan, error) {
 	if err != nil {
 		return nil, err
 	}
-	if p.expr != nil && (p.islands == nil || p.islands.groups[p.expr.open] == nil || p.surface == nil) {
+	if p.expr != nil && (p.surface == nil || (!p.expr.overflowOnly && (p.islands == nil || p.islands.groups[p.expr.open] == nil))) {
 		return nil, errors.New("ragel: expression requires a group and lexical surface")
 	}
 	if len(s.Grammar.Rules) > 64 || len(s.Grammar.Triggers) > 64 {
@@ -396,7 +421,7 @@ func compileSchemaGraph(s Schema) (*GrammarPlan, error) {
 		if e != nil {
 			return nil, e
 		}
-		if !c.early[root] || t.Enable == 0 || t.Enable&^(grammarDecoders|ProjectGroups|ProjectIslands) != 0 || t.Enable&ProjectIslands != 0 && p.islands == nil {
+		if !c.early[root] || t.Enable == 0 || t.Enable&^(grammarDecoders|projectStruct) != 0 || t.Enable&ProjectIslands != 0 && p.islands == nil || t.Enable&ProjectExpression != 0 && p.expr == nil {
 			return nil, fmt.Errorf("ragel: invalid or late activation %d", i)
 		}
 		enabled |= t.Enable

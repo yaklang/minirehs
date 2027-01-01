@@ -34,7 +34,27 @@ package ragel
 #cgo nocallback ragel_wide_delayed_run
 #cgo noescape ragel_lang_view_run
 #cgo nocallback ragel_lang_view_run
+#cgo noescape ragel_lang_passive_root
+#cgo nocallback ragel_lang_passive_root
 #cgo noescape ragel_surface_only_run
 #cgo nocallback ragel_surface_only_run
+#cgo noescape ragel_pk_lookup_edge
+#cgo nocallback ragel_pk_lookup_edge
+#cgo noescape ragel_pk_run_packet
+#cgo nocallback ragel_pk_run_packet
+#cgo noescape ragel_pk_run_packet_ex
+#cgo nocallback ragel_pk_run_packet_ex
+#cgo noescape ragel_pk_exec_actions
+#cgo nocallback ragel_pk_exec_actions
+#cgo noescape ragel_pk_fill_surface
+#cgo nocallback ragel_pk_fill_surface
+#cgo noescape ragel_pk_sample_windows
+#cgo nocallback ragel_pk_sample_windows
+#cgo noescape ragel_part_advance_closed
+#cgo nocallback ragel_part_advance_closed
+#cgo noescape ragel_sketch_packed_bins
+#cgo nocallback ragel_sketch_packed_bins
+#cgo noescape ragel_sketch_bytes_bins
+#cgo nocallback ragel_sketch_bytes_bins
 */
 import "C"

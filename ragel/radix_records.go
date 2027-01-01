@@ -387,14 +387,41 @@ type recordInflater struct {
 
 var inflaterPool = sync.Pool{New: func() any { return new(recordInflater) }}
 
+func validDeflateStart(b []byte) bool {
+	if len(b) == 0 {
+		return false
+	}
+	b0 := b[0]
+	switch (b0 >> 1) & 3 {
+	case 0:
+		return len(b) >= 5 && b[1]^b[3] == 0xff && b[2]^b[4] == 0xff
+	case 1:
+		return true
+	case 2:
+		return len(b) >= 2 && (b0>>3)&0x1f <= 29 && b[1]&0x1f <= 29
+	default:
+		return false
+	}
+}
+
 func expandRecord(p *radixRecordPlan, codec RecordCodec, src []byte, status *GrammarStatus) BinaryFacts {
+	if codec == RecordGzip {
+		if len(src) < 10 || src[3]&0xe0 != 0 || (src[3] == 0 && !validDeflateStart(src[10:])) {
+			*status |= Invalid
+			return BinaryFacts{}
+		}
+	} else if !validDeflateStart(src) {
+		*status |= Invalid
+		return BinaryFacts{}
+	}
 	z := inflaterPool.Get().(*recordInflater)
 	z.source.Reset(src)
-	defer func() { z.source.Reset(nil); clear(z.buf[:]); inflaterPool.Put(z) }()
 	var r io.Reader
 	if codec == RecordGzip {
 		if e := z.gz.Reset(&z.source); e != nil {
 			*status |= Invalid
+			z.source.Reset(nil)
+			inflaterPool.Put(z)
 			return BinaryFacts{}
 		}
 		z.gz.Multistream(false)
@@ -404,32 +431,55 @@ func expandRecord(p *radixRecordPlan, codec RecordCodec, src []byte, status *Gra
 			z.fl = flate.NewReader(&z.source)
 		} else if e := z.fl.(flate.Resetter).Reset(&z.source, nil); e != nil {
 			*status |= Invalid
+			z.source.Reset(nil)
+			inflaterPool.Put(z)
 			return BinaryFacts{}
 		}
 		r = z.fl
 	}
-	defer func() {
-		if codec == RecordGzip {
-			_ = z.gz.Close()
-		} else {
-			_ = z.fl.Close()
-		}
-	}()
 	var out binaryObserver
+	maxRead := 0
 	for out.facts.Bytes < p.MaxExpanded {
 		n, e := r.Read(z.buf[:min(len(z.buf), p.MaxExpanded-out.facts.Bytes)])
+		if n > maxRead {
+			maxRead = n
+		}
 		for _, b := range z.buf[:n] {
 			out.put(p.Decode, b)
 		}
 		if e == io.EOF {
+			if codec == RecordGzip {
+				_ = z.gz.Close()
+			} else {
+				_ = z.fl.Close()
+			}
+			z.source.Reset(nil)
+			clear(z.buf[:maxRead])
+			inflaterPool.Put(z)
 			return out.facts
 		}
 		if e != nil || n == 0 {
 			*status |= Invalid
+			if codec == RecordGzip {
+				_ = z.gz.Close()
+			} else {
+				_ = z.fl.Close()
+			}
+			z.source.Reset(nil)
+			clear(z.buf[:maxRead])
+			inflaterPool.Put(z)
 			return out.facts
 		}
 	}
 	*status |= Truncated
+	if codec == RecordGzip {
+		_ = z.gz.Close()
+	} else {
+		_ = z.fl.Close()
+	}
+	z.source.Reset(nil)
+	clear(z.buf[:maxRead])
+	inflaterPool.Put(z)
 	return out.facts
 }
 
@@ -570,7 +620,13 @@ func (a FlowActions) recordView(t TrackKind, view int) (*recordWindow, bool) {
 	if a.Status() != 0 || a.state.partitioned || t > TrackDecoded || view < 0 {
 		return nil, false
 	}
-	a.state.ensureLanguage(t, view)
+	st := a.state.langRawState
+	if t == TrackDecoded {
+		st = a.state.langDecState
+	}
+	if !(view == 0 && st == langStateRecordsOnly) {
+		a.state.ensureLanguage(t, view)
+	}
 	r := a.state.lang[t]
 	if r == nil || !r.closed || r.plan.records == nil || view >= len(r.cells) || r.plan.records.Views&(1<<view) == 0 {
 		return nil, false

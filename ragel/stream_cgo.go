@@ -1366,7 +1366,15 @@ func marshalInitialAutomaton(st *C.ragel_c_scan_state, tr *trackRuntime) c99Auto
 	st.in_line_indent = boolToU8(tr.inLineIndent)
 	st.active_prod_mask = C.uint64_t(tr.activeProdMask)
 	masks := c99AutoMasks{prod: tr.activeProdMask, dfa: tr.activeDFAMask}
-	resetInitialSets(st, len(tr.prodStates), masks.dfa, tr.dfaEnteredMask)
+	for pi, ps := range tr.prodStates {
+		st.prod_states[pi] = C.uint16_t(ps)
+	}
+	st.active_dfa_mask = C.uint64_t(masks.dfa)
+	st.dfa_entered_mask = C.uint64_t(tr.dfaEnteredMask)
+	st.new_dfa_mask = 0
+	if masks.dfa|tr.dfaEnteredMask != 0 {
+		clear(st.dfa_states[:])
+	}
 	return masks
 }
 
@@ -1613,6 +1621,7 @@ func (p *Program) runC99TrackFast(trackBuf []byte, cur, limit int, sc *Scratch, 
 		nil,
 		chainArena,
 		nil, nil, nil, nil,
+		nil, 0,
 	))
 	yield := tr.lexer.limit != 0 && tr.consumeSyntax(sc, trackBuf)
 	if newCur == cur {
@@ -1679,6 +1688,8 @@ func setRawSketchMode(st *C.ragel_c_scan_state, sc *Scratch) {
 		st.defer_raw_sketch = 2
 	}
 	st.defer_norm_sketch = boolToU8(sc.rawSketchKeys != nil && sc.normKeyOwner != nil)
+	st.ext_raw_keys = 0
+	st.ext_raw_keys_cap = 0
 }
 
 // launch is only for a fresh lane. A reducer can yield at offset
@@ -1724,8 +1735,8 @@ func (p *Program) marshalC99RawIn(sc *Scratch, startI int, opts *StreamOptions, 
 	st.has_role_lut = boolToU8(opts.RoleLUT != nil)
 	st.need_quote_bracket = boolToU8(lv.needQB)
 	st.enable_sketch12 = boolToU8(opts.EnableSketch12)
-	st.enable_b64 = boolToU8(opts.EnableBase64Peek)
-	st.enable_inline_decode = boolToU8(opts.EnableInlineDecode)
+	st.enable_b64 = boolToU8(opts.EnableBase64Peek && !lv.noB64)
+	st.enable_inline_decode = boolToU8(opts.EnableInlineDecode && !lv.noDecode)
 	st.enable_morpheme = boolToU8(lv.enableMorpheme)
 	st.morpheme_done = 0
 	st.eof_done = 0
@@ -1796,7 +1807,7 @@ func (p *Program) marshalC99RawIn(sc *Scratch, startI int, opts *StreamOptions, 
 		*cgoSketch(&st.sketch.acc) = sc.rawSketch.acc
 	}
 
-	if opts.EnableBase64Peek {
+	if opts.EnableBase64Peek && !lv.noB64 {
 		st.b64_pfx_pos = C.int32_t(sc.b64State.pfxPos)
 		st.b64_pfx_start = C.int32_t(sc.b64State.pfxStart)
 		st.b64_pfx_end = C.int32_t(sc.b64State.pfxEnd)
@@ -1882,7 +1893,7 @@ func (p *Program) unmarshalC99RawOut(data []byte, sc *Scratch, startI int, opts 
 	sc.Stats.RawByteMask = *cgoMask(&st.raw_byte_mask)
 
 	if opts.EnableSketch12 {
-		if sc.rawSketchKeys != nil && sc.rawSketch.cnt < int(st.sketch.cnt) {
+		if sc.rawSketchKeys != nil && st.ext_raw_keys_used == 0 && sc.rawSketch.cnt < int(st.sketch.cnt) {
 			// A callback may split a gram anywhere. Copy only newly
 			// committed keys. The prefix belongs to the same Go lane.
 			src := (*[C.RAGEL_RAW_SKETCH_KEYS]uint32)(unsafe.Pointer(&sc.cgo.raw.events[0]))
@@ -1902,8 +1913,16 @@ func (p *Program) unmarshalC99RawOut(data []byte, sc *Scratch, startI int, opts 
 		sc.rawSketch.acc = *cgoSketch(&st.sketch.acc)
 	}
 
-	if opts.EnableBase64Peek {
-		if st.b64_cur_start >= 0 || st.b64_best_to > st.b64_best_from || st.b64_pfx_end > st.b64_pfx_start || st.b64_pfx_matched != 0 || newI < lv.n {
+	if opts.EnableBase64Peek && !lv.noB64 {
+		if complete && lv.closedNative {
+			pfx := st.b64_pfx_matched != 0 || (st.b64_pfx_active != 0 && st.b64_pfx_end-st.b64_pfx_start >= 12)
+			lim := min(lv.n, lv.decLimit)
+			b64Run := st.b64_best_to-st.b64_best_from >= 16 || (st.b64_cur_start >= 0 && lim-int(st.b64_cur_start) >= 16)
+			if !pfx && !b64Run {
+				lv.noB64 = true
+			}
+		}
+		if !lv.noB64 && (st.b64_cur_start >= 0 || st.b64_best_to > st.b64_best_from || st.b64_pfx_end > st.b64_pfx_start || st.b64_pfx_matched != 0 || newI < lv.n) {
 			sc.b64State.pfxPos = int(st.b64_pfx_pos)
 			sc.b64State.pfxStart = int(st.b64_pfx_start)
 			sc.b64State.pfxEnd = int(st.b64_pfx_end)
@@ -2134,7 +2153,7 @@ func (p *Program) finishArenaTrackC99(sc *Scratch, tr *trackRuntime, st *C.ragel
 		sc: sc, tr: tr, trackKind: tr.trackKind, raw: raw, trackBuf: trackBuf,
 		mFrom: n, mTo: n, rawFrom: len(raw), rawTo: len(raw),
 	}
-	if sc.regionLane && p.regionEOF != nil {
+	if (sc.regionLane || sc.filterEOF) && p.regionEOF != nil {
 		sm &= p.regionEOF(&sc.actx, sm, tr.subAccessMask) | ^p.subEOFOnlyMask
 		tr.freshSubs &^= sm
 		if sm == 0 {
@@ -2273,6 +2292,8 @@ func callScanRawFastChunked(
 	nsP *C.int32_t,
 	dtfP *C.ragel_c_track_fixed,
 	dcaP *C.int32_t,
+	extKeys *C.uint32_t,
+	extKeysCap C.uint32_t,
 ) C.int32_t {
 	st := &cgoP.st
 	targetLimit := int(st.scan_limit)
@@ -2281,7 +2302,7 @@ func callScanRawFastChunked(
 		chunkCap = maxC99StructuralCallBytes
 	}
 	if targetLimit-int(st.pos) <= chunkCap {
-		return C.ragel_scan_raw_fast(cProg, rolePtr, dP, cgoP, tfP, sfP, rP, caP, nbP, nsP, dtfP, dcaP)
+		return C.ragel_scan_raw_fast(cProg, rolePtr, dP, cgoP, tfP, sfP, rP, caP, nbP, nsP, dtfP, dcaP, extKeys, extKeysCap)
 	}
 	var lastEnd C.int32_t
 	for int(st.pos) < targetLimit {
@@ -2292,7 +2313,7 @@ func callScanRawFastChunked(
 		}
 		step := min(targetLimit, int(prev)+curCap)
 		st.scan_limit = C.int32_t(step)
-		lastEnd = C.ragel_scan_raw_fast(cProg, rolePtr, dP, cgoP, tfP, sfP, rP, caP, nbP, nsP, dtfP, dcaP)
+		lastEnd = C.ragel_scan_raw_fast(cProg, rolePtr, dP, cgoP, tfP, sfP, rP, caP, nbP, nsP, dtfP, dcaP, extKeys, extKeysCap)
 		if st.pos < C.int32_t(step) || st.pos <= prev || cgoP.syntax_yield != 0 || cgoP.token_count != 0 || cgoP.field_count != 0 {
 			if st.pos < C.int32_t(targetLimit) && (cgoP.token_count != 0 || cgoP.field_count != 0) {
 				cgoP.syntax_yield = 1
@@ -2310,7 +2331,7 @@ func (p *Program) runC99RawFast(data []byte, i int, opts *StreamOptions, sc *Scr
 	fresh := lv.initialColumn && i == 0 && !lv.batchStarted
 	lv.initialColumn = false
 	preProdMask := p.marshalC99RawIn(sc, i, opts, lv, fresh)
-	if sc.scopes == nil && sc.envelopes == nil && sc.variants == nil && (sc.references == nil || sc.references.decoded.closed) && opts.EnableInlineDecode && !opts.CollectDecodedLayout && len(sc.normBuf) > 0 {
+	if sc.scopes == nil && sc.envelopes == nil && sc.variants == nil && (sc.references == nil || sc.references.decoded.closed) && opts.EnableInlineDecode && !lv.noDecode && !opts.CollectDecodedLayout && len(sc.normBuf) > 0 {
 		if !lv.decTrackReady {
 			p.prepareFusedDecC99(sc, lv.initCtx, opts, true)
 		} else if tr := sc.decTrack.trackRuntime; tr != nil &&
@@ -2332,12 +2353,19 @@ func (p *Program) runC99RawFast(data []byte, i int, opts *StreamOptions, sc *Scr
 		rolePtr = (*C.uint8_t)(unsafe.Pointer(&opts.RoleLUT[0]))
 	}
 	dP, cgoP, tfP, sfP, rP, caP, nbP, nsP, dtfP, dcaP := rawItemPtrs(
-		data, sc, lv.collectMorph, opts.RoleLUT != nil, opts.EnableInlineDecode,
+		data, sc, lv.collectMorph, opts.RoleLUT != nil, opts.EnableInlineDecode && !lv.noDecode,
 	)
+	var extKeys *C.uint32_t
+	var extKeysCap C.uint32_t
+	if opts.EnableSketch12 && sc.packedRawKeys && len(sc.rawSketchKeys) > 0 {
+		extKeys = (*C.uint32_t)(unsafe.Pointer(&sc.rawSketchKeys[0]))
+		extKeysCap = C.uint32_t(len(sc.rawSketchKeys))
+	}
 	callScanRawFastChunked(
 		(*C.ragel_c_prog)(p.cProg),
 		rolePtr,
 		dP, cgoP, tfP, sfP, rP, caP, nbP, nsP, dtfP, dcaP,
+		extKeys, extKeysCap,
 	)
 	return p.unmarshalC99RawOut(data, sc, i, opts, lv, preProdMask)
 }
@@ -2417,7 +2445,7 @@ func (p *Program) runC99ArenaFast(bData [][]byte, bSc []*Scratch, bLV []scanLoop
 			cgo0.fast_certified = 0
 			cgo0.arena_clean_eof = 0
 			cgo0.scalar_class = C.RAGEL_SCALAR_NONE
-			callScanRawFastChunked((*C.ragel_c_prog)(p.cProg), rolePtr, d0, cgo0, tf0, sf0, r0, ca0, nb0, ns0, dtf0, dca0)
+			callScanRawFastChunked((*C.ragel_c_prog)(p.cProg), rolePtr, d0, cgo0, tf0, sf0, r0, ca0, nb0, ns0, dtf0, dca0, nil, 0)
 			C.ragel_finish_one_arena_job_cgo((*C.ragel_c_prog)(p.cProg), d0, cgo0, tf0, sf0, nb0, dtf0)
 			continue
 		}
@@ -2731,7 +2759,7 @@ func (p *Program) runC99TracksBatchFast(bSc []*Scratch, bLV []scanLoopVars, jobs
 			ca[k] = trackArenaPtr(tr)
 		}
 		if cnt == 1 {
-			callScanRawFastChunked((*C.ragel_c_prog)(p.cProg), nil, d[0], cgo[0], tf[0], nil, nil, ca[0], nil, nil, nil, nil)
+			callScanRawFastChunked((*C.ragel_c_prog)(p.cProg), nil, d[0], cgo[0], tf[0], nil, nil, ca[0], nil, nil, nil, nil, nil, 0)
 		} else if cnt <= 4 {
 			C.ragel_scan_arena4_cgo(
 				(*C.ragel_c_prog)(p.cProg), nil, nil, nil, C.int32_t(cnt),

@@ -19,14 +19,10 @@ type FlowBinding struct {
 	// declared by the field, or its raw spelling when no decoder applies.
 	// The physical grammar, phrase and name observers retain both views.
 	Effective bool
-	// RetainSource declares an independent original-spelling action result
-	// for recoverable transform failures. The winning track is selected at
-	// commit. It never recovers a budget failure or an incomplete source.
-	RetainSource bool
-	// OriginalActions requests the physical spelling on an effective
-	// column in addition to normal recovery. If untouched both observations
-	// borrow the same action result. They are never reconstructed at readout.
-	OriginalActions bool
+	// EffectiveOnly declares that once a derived view forks from the wire
+	// spelling, the subscriber observes only the derived view's lexical,
+	// surface, and terminal facts (retaining only raw byte extent and offsets).
+	EffectiveOnly bool
 	// Actions is an optional compiled event consumer for this part.
 	Actions *FlowActionPlan
 	// GramSample uses source symbols plus shared decoder events.
@@ -53,34 +49,35 @@ type FlowSchema struct {
 	Grammar   Schema
 	Bindings  []FlowBinding
 	MaxFields int
+	Kernel    *PacketKernelOptions
 }
 
 type flowRoute struct {
-	language                          *valueLanguage
-	symbols                           *columnReductionSpec
-	syntax                            *SyntaxOptions
-	effective, retainSource, original bool
-	actions                           *FlowActionPlan
-	grams                             *GramSamplePlan
-	stride                            *GramStridePlan
-	phrase                            *PhrasePlan
-	rollup                            *RollupPlan
-	distribution                      *DistributionPlan
-	role                              Role
-	forms                             *ASCIIClassifier
-	word                              *WordPlan
-	exact                             *ExactWords
-	emptyFold                         bool
-	plain                             bool
+	effective     bool
+	effectiveOnly bool
+	actions       *FlowActionPlan
+	grams         *GramSamplePlan
+	stride        *GramStridePlan
+	phrase        *PhrasePlan
+	rollup        *RollupPlan
+	distribution  *DistributionPlan
+	role          Role
+	forms         *ASCIIClassifier
+	word          *WordPlan
+	exact         *ExactWords
+	retireDead    bool
+	emptyFold     bool
+	plain         bool
 }
 
 // FlowPlan is immutable. Dispatch does not search for a registration at
 // run time. Multiple physical parts can share a single role and its DFA.
 type FlowPlan struct {
-	sources   []*flowSource
-	fields    [flowParts]flowRoute
-	grammar   *GrammarPlan
-	maxFields int
+	sources    []*flowSource
+	fields     [flowParts]flowRoute
+	grammar    *GrammarPlan
+	maxFields  int
+	kernelOpts PacketKernelOptions
 }
 
 func CompileFlow(spec FlowSchema) (*FlowPlan, error) {
@@ -88,6 +85,33 @@ func CompileFlow(spec FlowSchema) (*FlowPlan, error) {
 		return nil, errors.New("ragel: negative field budget")
 	}
 	p := &FlowPlan{maxFields: spec.MaxFields}
+	if spec.Kernel != nil {
+		kopts := *spec.Kernel
+		if len(kopts.DropPropertyRoles) > 0 {
+			cp := make([]Role, len(kopts.DropPropertyRoles))
+			copy(cp, kopts.DropPropertyRoles)
+			kopts.DropPropertyRoles = cp
+		}
+		if kopts.ZeroAllowFlags != nil {
+			cp := *kopts.ZeroAllowFlags
+			kopts.ZeroAllowFlags = &cp
+		}
+		if kopts.DropRejectFlags != nil {
+			cp := *kopts.DropRejectFlags
+			kopts.DropRejectFlags = &cp
+		}
+		if len(kopts.ZeroCheckRegs) > 0 {
+			cp := make([]RegID, len(kopts.ZeroCheckRegs))
+			copy(cp, kopts.ZeroCheckRegs)
+			kopts.ZeroCheckRegs = cp
+		}
+		if len(kopts.RegionEOFRegs) > 0 {
+			cp := make([]RegID, len(kopts.RegionEOFRegs))
+			copy(cp, kopts.RegionEOFRegs)
+			kopts.RegionEOFRegs = cp
+		}
+		p.kernelOpts = kopts
+	}
 	if p.maxFields == 0 {
 		p.maxFields = 1024
 	}
@@ -104,11 +128,11 @@ func CompileFlow(spec FlowSchema) (*FlowPlan, error) {
 		if b.Phrase != nil && len(b.Phrase.rows) == 0 || b.Distribution != nil && (b.Rollup != nil || b.Distribution.limit == 0) || b.Rollup != nil && b.Rollup.limit == 0 || b.Part >= flowParts || seen[b.Part] || b.Forms != nil && len(b.Forms.next) < 2 || b.WholeWord != nil && len(b.WholeWord.out) == 0 {
 			return nil, errors.New("ragel: invalid flow binding")
 		}
-		if (b.RetainSource || b.OriginalActions) && (!b.Effective || b.GramSample != nil) {
-			return nil, errors.New("ragel: source recovery requires effective actions without a sample subscriber")
-		}
 		if b.Effective && (b.Actions == nil || b.GramStride != nil) {
 			return nil, errors.New("ragel: effective columns need actions without a physical stride")
+		}
+		if b.EffectiveOnly && !b.Effective {
+			return nil, errors.New("ragel: effective-only columns require Effective")
 		}
 		if b.Actions != nil && b.Actions.prog == nil {
 			return nil, errors.New("ragel: uncompiled field actions")
@@ -119,7 +143,7 @@ func CompileFlow(spec FlowSchema) (*FlowPlan, error) {
 		seen[b.Part] = true
 		emptyFold := b.Phrase == nil && b.Forms == nil && b.WholeWord == nil && b.Exact == nil && b.Rollup == nil && b.Distribution == nil
 		p.fields[b.Part] = flowRoute{
-			effective: b.Effective, retainSource: b.RetainSource, original: b.OriginalActions, actions: b.Actions, grams: b.GramSample, stride: b.GramStride, phrase: b.Phrase,
+			effective: b.Effective, effectiveOnly: b.EffectiveOnly, actions: b.Actions, grams: b.GramSample, stride: b.GramStride, phrase: b.Phrase,
 			role: b.Role, forms: b.Forms, word: b.WholeWord, exact: b.Exact, rollup: b.Rollup, distribution: b.Distribution,
 			emptyFold: emptyFold,
 			plain:     emptyFold && !b.Effective && b.Actions == nil && b.GramSample == nil && b.GramStride == nil,
@@ -140,10 +164,6 @@ func CompileFlow(spec FlowSchema) (*FlowPlan, error) {
 // FlowIdentity belongs to a single physical field. Parent distinguishes
 // adjacent pairs even if a name or value is empty. Ordinals are zero based.
 type FlowIdentity struct {
-	Origin ExtentOrigin
-	// Boundary is the framing status of just this occurrence. In
-	// particular, a recovered delimiter error is not a transform error.
-	Boundary        GrammarStatus
 	Scope           Scope
 	Input           FlowKind
 	Property        PropertyIdentity
@@ -151,15 +171,6 @@ type FlowIdentity struct {
 	Part            FlowPart
 	Ordinal, Parent int
 	Bare            bool
-	// Joined identifies a selected key + delimiter + value. Its ListEvent
-	// still reports the exact key/value split.
-	Joined bool
-	// Extended means the deferred delimiter was retained as a suffix
-	// under the declared membership and length conditions.
-	Extended bool
-	// ListKey is the committed list name slot plus one. Zero means absent,
-	// not subscribed or not resolved within the name budget.
-	ListKey uint8
 }
 
 // FlowOutput is borrowed until the next field or Reset. All values obtained
@@ -243,13 +254,6 @@ func (o FlowOutput) track(view GrammarView) *flowFold {
 // WireBytes includes framing. An identity or shared prefix is charged
 // once to the raw lane and never counted as a second lexical pass.
 type FlowStats struct {
-	// PathBytes are component submissions inside SeriesBytes, not new input.
-	PathFields, PathBytes, PathDropped, PathActions, PathActionBytes int
-	// ResolvedBytes counts symbols accepted by a dependent locator,
-	// including work for incomplete or superseded spellings. Only
-	// ResolvedFields - ResolvedWithheld have a committed interpretation.
-	ResolvedFields, ResolvedBytes, ResolvedWithheld int
-	SeriesFields, SeriesBytes, SeriesIncomplete     int
 	// Delivery counts include aliases. IntervalStarts and LocalStarts
 	// count only distinct action executions.
 	Columns, TailDeliveries, PrefixDeliveries, WindowDeliveries int
@@ -263,8 +267,6 @@ type FlowStats struct {
 	// ActionBytes counts consumed transitions. Pending lookahead is
 	// included only once it becomes visible to the action program.
 	ActionStarts, ActionBytes, ActionDropped int
-	// Recovery records physical forks separately from action executions.
-	RecoveryForks, RecoverySymbols, RecoveredFields int
 	// PhraseBytes is the number of consumed bytes for active phrase
 	// productions. Forks copy state and are not cursor restarts.
 	PhraseStarts, PhraseForks, PhraseBytes, PhraseShared int
@@ -325,6 +327,7 @@ type flowFold struct {
 	followed, initial, at uint8
 	forms                 *ASCIIClassifier
 	state                 uint16
+	retireDead            bool
 }
 
 func (r *flowFold) reset(p *flowRoute, roll *rollupState, dist *DistributionReader) {
@@ -350,6 +353,7 @@ func (r *flowFold) resetProjection(p *flowRoute) {
 	r.followed, r.initial, r.at = 0, 0, 0
 	r.forms = p.forms
 	r.state = p.forms.initOff()
+	r.retireDead = p.retireDead
 }
 func (r *flowFold) put(b byte) {
 	r.accumulate(b, r.roll, false)
@@ -369,11 +373,16 @@ func (r *flowFold) accumulate(b byte, roll *rollupState, wholeWord bool) {
 	if p := r.exact; p != nil && r.node != 0 {
 		r.node = p.next[int(r.node)*p.width+int(p.class[b])]
 	}
-	if roll != nil && roll.plan != nil {
-		roll.put(b)
-	}
 	if r.dist != nil {
 		r.dist.Put(b)
+	}
+	if roll != nil {
+		if roll.plan != nil {
+			roll.put(b)
+		}
+		if r.retireDead && (roll.plan == nil || roll.histogram) {
+			return
+		}
 	}
 	if !wholeWord {
 		r.projectWord(b)
@@ -427,12 +436,4 @@ func (o FlowOutput) Exact(view GrammarView) (uint16, bool) {
 		return 0, false
 	}
 	return v.exact.out[v.node], true
-}
-
-// PropertyTags reports the observed marks on the current value only.
-func (o FlowOutput) PropertyTags() uint16 {
-	if o.field == nil {
-		return 0
-	}
-	return o.field.valueTags
 }

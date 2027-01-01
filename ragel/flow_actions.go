@@ -1,6 +1,9 @@
 package ragel
 
-import "errors"
+import (
+	"errors"
+	"math/bits"
+)
 
 // FlowActionSpec subscribes a compiled action set to one column of a
 // FlowPlan. Lookahead bounds the future bytes visible at a transition.
@@ -25,7 +28,13 @@ type FlowActionSpec struct {
 	Runs   *RunPlan
 	// HistogramEntropy also commits Shannon entropy when the column's
 	// histogram fits the bounded log table. It does not request a scan.
-	HistogramEntropy    bool
+	HistogramEntropy bool
+	// FilterEOF enables the Program's registered EOF observer filter and
+	// idempotent observer reset reuse for this closed action column.
+	FilterEOF bool
+	// DeferRawSketch defers raw 12-dim gram sketch reduction into compact
+	// packed keys exposed via FlowActions.DeferredSketch().
+	DeferRawSketch      bool
 	Options             StreamOptions
 	MaxBytes, Lookahead int
 }
@@ -55,7 +64,11 @@ type FlowActionPlan struct {
 	max, lag         int
 	windows          []bool
 	histogramEntropy bool
+	filterEOF        bool
+	deferRawSketch   bool
 	closedNative     bool
+	b64Pfx           [3]byte
+	b64PfxLen        uint8
 }
 
 func CompileFlowActions(p *Program, s FlowActionSpec) (*FlowActionPlan, error) {
@@ -78,7 +91,8 @@ func CompileFlowActions(p *Program, s FlowActionSpec) (*FlowActionPlan, error) {
 		return nil, errors.New("ragel: missing action view dependency")
 	}
 	s.Views = 0
-	a := &FlowActionPlan{histogramEntropy: s.HistogramEntropy, views: views, languages: s.Languages, parts: s.Partitions, runs: s.Runs, prog: p, max: s.MaxBytes, lag: s.Lookahead}
+	a := &FlowActionPlan{histogramEntropy: s.HistogramEntropy, filterEOF: s.FilterEOF, deferRawSketch: s.DeferRawSketch, views: views, languages: s.Languages, parts: s.Partitions, runs: s.Runs, prog: p, max: s.MaxBytes, lag: s.Lookahead}
+	a.b64Pfx, a.b64PfxLen = p.b64PriorityPrefix()
 	if s.Selection != nil {
 		sel, err := compileActionSelection(s)
 		if err != nil {
@@ -153,7 +167,6 @@ func CompileFlowActions(p *Program, s FlowActionSpec) (*FlowActionPlan, error) {
 }
 
 type flowActionReader struct {
-	syntax, applied   *SyntaxOptions
 	stride            *GramStrideReader
 	directory         *rangeDirectory
 	borrowed          bool
@@ -165,6 +178,11 @@ type flowActionReader struct {
 	sized             bool // closed column with known length at the first transition
 	init              ContextFlag
 	parts             *partitionCursor
+	plainPart         [1]Partition
+	plainFacts        PartitionFacts
+	plainPartReady    bool
+	parentMask        [4]uint64
+	parentMaskValid   bool
 	index             *flowWindowIndex
 	short             shortDecisions
 	decode            flowDecodePolicy
@@ -175,16 +193,22 @@ type flowActionReader struct {
 	lane              *Scratch
 	state             scanLoopVars
 	raw, roles        []byte
+	ownedRaw          []byte
 	windows           []float64
 	cursor, dropped   int
 	status            GrammarStatus
 	deferred          bool
+	srcBorrowed       bool
+	trackOnly         bool
+	compactStats      bool
+	trackRejected     bool
 	partsReady        bool
 	indexDeferred     bool
 	dirDeferred       bool
 	intervalsDeferred bool
 	langRawState      uint8 // 0=full/eager, 1=deferred, 2=rootOnly
 	langDecState      uint8 // 0=full/eager, 1=deferred, 2=rootOnly
+	langAllow         [2]uint16
 }
 
 func (a *flowActionReader) reset(plan *FlowActionPlan) {
@@ -204,6 +228,10 @@ func (a *flowActionReader) start(plan *FlowActionPlan, ctx ContextFlag, parent *
 		z.closed = false
 	}
 	a.init, a.local, a.partitioned, a.sized = ctx, nil, false, false
+	if a.srcBorrowed {
+		a.raw = a.ownedRaw[:0]
+		a.srcBorrowed = false
+	}
 	if a.borrowed {
 		a.raw = nil
 		a.directory = nil
@@ -221,13 +249,16 @@ func (a *flowActionReader) start(plan *FlowActionPlan, ctx ContextFlag, parent *
 		a.raw = a.raw[:0]
 		a.roles = a.roles[:0]
 		a.cursor, a.dropped, a.status = 0, 0, 0
-	} else if len(a.raw) != 0 {
-		a.raw = a.raw[:0]
+	} else {
+		if len(a.raw) != 0 {
+			a.raw = a.raw[:0]
+		}
 		a.cursor, a.dropped, a.status = 0, 0, 0
 	}
-	a.indexDeferred, a.dirDeferred, a.intervalsDeferred, a.partsReady, a.langRawState, a.langDecState = false, false, false, false, 0, 0
+	a.indexDeferred, a.dirDeferred, a.intervalsDeferred, a.partsReady, a.plainPartReady, a.parentMaskValid, a.langRawState, a.langDecState = false, false, false, false, false, false, 0, 0
+	a.langAllow = [2]uint16{}
 	if parent == nil && plan != nil && plan.intervals != nil {
-		if cap(a.raw) < plan.max {
+		if !a.srcBorrowed && cap(a.raw) < plan.max {
 			a.raw = make([]byte, 0, plan.max)
 		}
 		a.plan = plan
@@ -236,25 +267,74 @@ func (a *flowActionReader) start(plan *FlowActionPlan, ctx ContextFlag, parent *
 		a.deferred = true
 		return
 	}
-	a.initEager(plan, parent, lo, hi, 0)
+	a.initEager(plan, parent, lo, hi, 0, nil, false, 0)
 }
 
-func (a *flowActionReader) initEager(plan *FlowActionPlan, parent *flowActionReader, lo, hi int, closedLen int) {
-	if plan != nil && plan.intervals != nil && !a.boundEnvelope() {
-		if a.intervals == nil {
-			a.intervals = new(intervalReader)
-		}
-		a.intervals.reset(plan.intervals)
+func (a *flowActionReader) bindOwnedRaw(plan *FlowActionPlan, buf []byte) {
+	if z := a.lang[TrackRaw]; z != nil {
+		z.closed = false
 	}
-	if plan != nil && plan.window != nil {
-		if a.index == nil {
-			a.index = new(flowWindowIndex)
-		}
-		a.index.reset(plan.window.windowEdges)
-	} else if a.index != nil {
-		a.index.reset(nil)
+	if z := a.lang[TrackDecoded]; z != nil {
+		z.closed = false
 	}
-	if plan != nil && plan.parts != nil && !a.partsReady {
+	a.init, a.local, a.partitioned, a.sized = 0, nil, false, false
+	a.borrowed = false
+	a.srcBorrowed = false
+	a.origin, a.previous = 0, 0
+	a.decode = flowDecodePolicy{}
+	a.cursor, a.dropped, a.status = 0, 0, 0
+	a.indexDeferred, a.dirDeferred, a.intervalsDeferred, a.partsReady, a.plainPartReady, a.parentMaskValid, a.langRawState, a.langDecState = false, false, false, false, false, false, 0, 0
+	a.langAllow = [2]uint16{}
+	a.plan = plan
+	a.short = shortDecisions{}
+	a.run, a.runHit = 0, false
+	a.raw = buf
+	a.deferred = true
+}
+
+func (a *flowActionReader) bindBorrowedRaw(plan *FlowActionPlan, src []byte) {
+	if !a.srcBorrowed && !a.borrowed && cap(a.raw) > cap(a.ownedRaw) {
+		a.ownedRaw = a.raw[:0]
+	}
+	if z := a.lang[TrackRaw]; z != nil {
+		z.closed = false
+	}
+	if z := a.lang[TrackDecoded]; z != nil {
+		z.closed = false
+	}
+	a.init, a.local, a.partitioned, a.sized = 0, nil, false, false
+	a.borrowed = false
+	a.srcBorrowed = true
+	a.origin, a.previous = 0, 0
+	a.decode = flowDecodePolicy{}
+	a.cursor, a.dropped, a.status = 0, 0, 0
+	a.indexDeferred, a.dirDeferred, a.intervalsDeferred, a.partsReady, a.plainPartReady, a.parentMaskValid, a.langRawState, a.langDecState = false, false, false, false, false, false, 0, 0
+	a.langAllow = [2]uint16{}
+	a.plan = plan
+	a.short = shortDecisions{}
+	a.run, a.runHit = 0, false
+	a.raw = src
+	a.deferred = true
+}
+
+func (a *flowActionReader) initEager(plan *FlowActionPlan, parent *flowActionReader, lo, hi int, closedLen int, source *ViewFacts, deferAux bool, decCap int) {
+	if !deferAux {
+		if plan != nil && plan.intervals != nil && !a.boundEnvelope() {
+			if a.intervals == nil {
+				a.intervals = new(intervalReader)
+			}
+			a.intervals.reset(plan.intervals)
+		}
+		if plan != nil && plan.window != nil {
+			if a.index == nil {
+				a.index = new(flowWindowIndex)
+			}
+			a.index.reset(plan.window.windowEdges)
+		} else if a.index != nil {
+			a.index.reset(nil)
+		}
+	}
+	if plan != nil && plan.parts != nil && !a.partsReady && !a.plainPartReady {
 		if a.parts == nil {
 			a.parts = new(partitionCursor)
 		}
@@ -266,23 +346,14 @@ func (a *flowActionReader) initEager(plan *FlowActionPlan, parent *flowActionRea
 	if plan == nil {
 		return
 	}
-	if a.owner != plan.prog {
+	if a.owner != plan.prog || (a.lane != nil && a.lane.filterEOF != plan.filterEOF) {
 		a.owner = plan.prog
 		// A flow program never owns a fallback database.
-		a.lane, _ = plan.prog.newScratch(false)
-		a.applied = nil
+		a.lane, _ = plan.prog.newScratchOpts(false, plan.filterEOF)
 	}
 	if a.lane == nil {
 		a.status = Invalid
 		return
-	}
-	if a.syntax != a.applied {
-		var opts SyntaxOptions
-		if a.syntax != nil {
-			opts = *a.syntax
-		}
-		a.lane.configureSyntax(opts, nil)
-		a.applied = a.syntax
 	}
 	a.lane.actionEntropy = plan.histogramEntropy
 	if parent != nil {
@@ -293,13 +364,38 @@ func (a *flowActionReader) initEager(plan *FlowActionPlan, parent *flowActionRea
 		}
 		a.raw = parent.raw[lo:hi:hi]
 		a.state = scanLoopVars{}
-		childLoop := plan.loop
+		width := hi - lo
 		if a.stride == nil {
-			childLoop.native = plan.prog.hasC99Fast()
-			plan.prog.prepareLane(a.raw, a.init, &plan.options, a.lane, &a.state, false, regionAuto, &childLoop)
+			parentNoDec := parent.parentMaskValid && sourceMaskNoDecode(parent.parentMask, width)
+			useClosed := closedLen > 0 && plan.closedNative && plan.options.ContentMinBytes == 0 &&
+				width >= 5 && width >= plan.options.MinC99Bytes && plan.prog.hasC99Fast()
+			if useClosed {
+				a.sized = true
+				a.beginClosedNativeMask(width, parent.parentMask, parent.parentMaskValid, decCap)
+				a.state.initialColumn = true
+				if (plan.windows != nil || plan.options.EnableWindowEntropy) && width >= 48 {
+					a.state.nextWinEnd = 23
+					a.lane.Stats.MinWinEntropy, a.lane.Stats.MaxWinEntropy = 8, 0
+				}
+			} else {
+				childLoop := plan.loop
+				childLoop.native = plan.prog.hasC99Fast()
+				plan.prog.prepareLane(a.raw, a.init, &plan.options, a.lane, &a.state, false, regionAuto, &childLoop)
+				if parent.parentMaskValid {
+					if parentNoDec && plan.options.EnableInlineDecode {
+						a.state.noDecode = true
+						a.lane.cgoNarrowDone = true
+					}
+					if plan.options.EnableBase64Peek && sourceMaskNoB64(parent.parentMask, width, plan.b64Pfx, int(plan.b64PfxLen)) {
+						a.state.noB64 = true
+					}
+				}
+				a.runHit = scanRunHit(a.raw, plan.runs)
+			}
+			a.setupDeferredSketch(width)
 			a.indexDeferred = plan.window != nil
-			a.runHit = scanRunHit(a.raw, plan.runs)
 		} else {
+			childLoop := plan.loop
 			childLoop.native = false
 			plan.prog.prepareLane(a.raw, a.init, &plan.options, a.lane, &a.state, false, regionAuto, &childLoop)
 			a.state.bound = a
@@ -311,7 +407,7 @@ func (a *flowActionReader) initEager(plan *FlowActionPlan, parent *flowActionRea
 			}
 			a.directory.reset()
 		}
-		if cap(a.raw) < plan.max {
+		if !a.srcBorrowed && cap(a.raw) < plan.max {
 			a.raw = make([]byte, 0, plan.max)
 		}
 		if closedLen == 0 && plan.options.RoleLUT != nil && cap(a.roles) < plan.max {
@@ -332,12 +428,16 @@ func (a *flowActionReader) initEager(plan *FlowActionPlan, parent *flowActionRea
 			// import cost and retain the larger minimum chunk.
 			fresh := closedLen >= 5 && closedLen >= plan.options.MinC99Bytes
 			if fresh && plan.closedNative && plan.options.ContentMinBytes == 0 && plan.prog.hasC99Fast() {
-				a.beginClosedNative(closedLen)
+				a.beginClosedNative(closedLen, source)
 			} else {
 				closedLoop := plan.loop
 				closedLoop.native = plan.prog.hasC99Fast()
 				plan.prog.prepareLane(a.raw[:closedLen], a.init, &plan.options, a.lane, &a.state, fresh, regionAuto, &closedLoop)
+				if source != nil && source.Surface.Committed && source.Bytes == closedLen {
+					a.applySourceMaskPrune(source.Mask, closedLen)
+				}
 			}
+			a.setupDeferredSketch(closedLen)
 			// The closed root owns a newly prepared lane. Intervals and
 			// resumed columns may carry live automata even at offset zero.
 			a.state.initialColumn = true
@@ -355,14 +455,112 @@ func (a *flowActionReader) initEager(plan *FlowActionPlan, parent *flowActionRea
 	a.openLanguagesDeferred()
 }
 
+// sourceMaskNoDecode proves from the committed source byte mask that the
+// inline multi-layer streaming decoder and narrowing scanner cannot trigger.
+func sourceMaskNoDecode(m [4]uint64, n int) bool {
+	if m[2]|m[3] != 0 {
+		return false
+	}
+	const core0 = (uint64(1) << 0) | (uint64(1) << '%')
+	const core1 = uint64(1) << ('\\' - 64)
+	if m[0]&core0 != 0 || m[1]&core1 != 0 {
+		return false
+	}
+	if m[0]&(uint64(1)<<'&') != 0 && m[0]&((uint64(1)<<';')|(uint64(1)<<'#')) != 0 {
+		return false
+	}
+	if n < 512 && m[0]&((uint64(1)<<'\'')|(uint64(1)<<'"')) != 0 {
+		return false
+	}
+	if m[0]&(uint64(1)<<'/') != 0 && m[0]&(uint64(1)<<'*') != 0 {
+		return false
+	}
+	if n >= 5 && m[0]&(uint64(1)<<'$') != 0 && m[1]&(uint64(1)<<('{'-64)) != 0 && m[1]&(uint64(1)<<('}'-64)) != 0 {
+		return false
+	}
+	if n >= 4 && m[0]&(uint64(1)<<'<') != 0 && m[0]&(uint64(1)<<'>') != 0 &&
+		m[1]&((uint64(1)<<('x'-64))|(uint64(1)<<('y'-64))|(uint64(1)<<('z'-64))|(uint64(1)<<('X'-64))) != 0 {
+		return false
+	}
+	if n >= 8 && m[0]&(uint64(1)<<'0') != 0 && m[0]&(uint64(1)<<'2') != 0 &&
+		m[1]&((uint64(1)<<('x'-64))|(uint64(1)<<('X'-64))) != 0 &&
+		m[1]&((uint64(1)<<('e'-64))|(uint64(1)<<('E'-64))) != 0 {
+		return false
+	}
+	return true
+}
+
+// sourceMaskNoB64 proves from the committed source byte mask and length that
+// Base64 peek extraction cannot emit a decoded span.
+func sourceMaskNoB64(m [4]uint64, n int, pfx [3]byte, pfxLen int) bool {
+	if n < 12 {
+		return true
+	}
+	if pfxLen == 3 &&
+		m[pfx[0]>>6]&(uint64(1)<<(pfx[0]&63)) != 0 &&
+		m[pfx[1]>>6]&(uint64(1)<<(pfx[1]&63)) != 0 &&
+		m[pfx[2]>>6]&(uint64(1)<<(pfx[2]&63)) != 0 {
+		return false
+	}
+	if n < 16 || m[1]&(uint64(0x3ffffff)<<('A'-64)) == 0 {
+		return true
+	}
+	const b64Punct0 = (uint64(1) << '+') | (uint64(1) << '/') | (uint64(1) << '-') | (uint64(1) << '=')
+	const b64Other0 = (uint64(0x3ff) << '0') | b64Punct0
+	const b64Other1 = (uint64(0x3ffffff) << ('a' - 64)) | (uint64(1) << ('_' - 64))
+	if m[0]&b64Other0 == 0 && m[1]&b64Other1 == 0 {
+		return true
+	}
+	return n < 24 && m[0]&b64Punct0 == 0 && m[1]&(uint64(1)<<('_'-64)) == 0
+}
+
+func (a *flowActionReader) applySourceMaskPrune(m [4]uint64, n int) {
+	plan := a.plan
+	p := plan.prog
+	tr := &a.lane.rawTrack
+	for _, pi := range p.killableProds {
+		pr := &p.prodDFAs[pi]
+		if pr.killable && (m[0]&pr.killAllMask[0])|(m[1]&pr.killAllMask[1])|(m[2]&pr.killAllMask[2])|(m[3]&pr.killAllMask[3]) != 0 {
+			tr.activeProdMask &^= uint64(1) << pi
+			tr.prodStates[pi] = pr.deadState
+			continue
+		}
+		if pr.noEffectPrunable &&
+			((m[0]&pr.entryMask[0])|(m[1]&pr.entryMask[1])|(m[2]&pr.entryMask[2])|(m[3]&pr.entryMask[3]) == 0 ||
+				(m[0]&pr.effectMask[0])|(m[1]&pr.effectMask[1])|(m[2]&pr.effectMask[2])|(m[3]&pr.effectMask[3]) == 0) {
+			tr.activeProdMask &^= uint64(1) << pi
+			tr.prodStates[pi] = pr.deadState
+		}
+	}
+	if plan.options.EnableInlineDecode && sourceMaskNoDecode(m, n) {
+		a.state.noDecode = true
+		a.lane.cgoNarrowDone = true
+	}
+	if plan.options.EnableBase64Peek && sourceMaskNoB64(m, n, plan.b64Pfx, int(plan.b64PfxLen)) {
+		a.state.noB64 = true
+	}
+}
+
 // beginClosedNative initializes only the frontier read by the first
 // raw dispatch. A flow lane is private (newScratch(false)): it has no
 // region views, lexer, layout, external positions or lazy subscriptions.
 // The native call writes the complete raw accumulators on progress.
 // On zero progress advance initializes the empty portable accumulators.
-func (a *flowActionReader) beginClosedNative(n int) {
+func (a *flowActionReader) beginClosedNative(n int, source *ViewFacts) {
+	var m [4]uint64
+	valid := source != nil && source.Surface.Committed && source.Bytes == n
+	if valid {
+		m = source.Mask
+	}
+	a.beginClosedNativeMask(n, m, valid, 0)
+}
+
+func (a *flowActionReader) beginClosedNativeMask(n int, mask [4]uint64, maskValid bool, decCap int) {
 	plan, sc, lv := a.plan, a.lane, &a.state
 	p, o, k := plan.prog, &plan.options, &plan.loop
+	if decCap <= 0 || decCap > k.decodeCap {
+		decCap = k.decodeCap
+	}
 	sc.resetStats(n, o)
 	sc.content.enabled = 0
 	sc.curQuoteByte, sc.curBracketDepth = 0, 0
@@ -372,7 +570,7 @@ func (a *flowActionReader) beginClosedNative(n int) {
 	tr.activateSubs(k.autoSubs, k.liveSubs)
 	tr.positions.reset(o.CollectChainPositions)
 	lv.bound, lv.n, lv.half = nil, n, n/2
-	lv.decLimit = min(n, k.decodeCap)
+	lv.decLimit = min(n, decCap)
 	lv.winStep, lv.nextWinEnd = 12, -1
 	if n > 512 {
 		lv.winStep = n / 32
@@ -383,9 +581,14 @@ func (a *flowActionReader) beginClosedNative(n int) {
 	lv.decSketchCur, lv.decTrackCur, lv.b64TrackCur = 0, 0, 0
 	lv.decSketchReady, lv.decTrackReady = false, false
 	lv.prevRole, lv.rawTrimAcc.firstNonWS, lv.rawTrimAcc.lastNonWS = -1, -1, -1
-	ensureStreamDecodeBufs(sc, k.decodeCap, o.CompactLargeOffsets)
-	p.initC99Decoder(sc, n, lv.decLimit, k.decodeCap, regionAuto)
-	if o.EnableBase64Peek {
+	if maskValid {
+		a.applySourceMaskPrune(mask, n)
+	}
+	if !lv.noDecode {
+		ensureStreamDecodeBufs(sc, k.decodeCap, o.CompactLargeOffsets)
+		p.initC99Decoder(sc, n, lv.decLimit, k.decodeCap, regionAuto)
+	}
+	if o.EnableBase64Peek && !lv.noB64 {
 		sc.b64State.resetWithPrefix(p.b64PriorityPrefix())
 	}
 	if o.EnableSketch12 {
@@ -396,10 +599,108 @@ func (a *flowActionReader) beginClosedNative(n int) {
 }
 
 const (
-	langStateFull     uint8 = 0
-	langStateDeferred uint8 = 1
-	langStateRootOnly uint8 = 2
+	langStateFull        uint8 = 0
+	langStateDeferred    uint8 = 1
+	langStateRootOnly    uint8 = 2
+	langStateRecordsOnly uint8 = 3
 )
+
+// SelectLanguages declares the closed subset of LanguagePlan views that this
+// consumer may query on track t before materialization. Unselected views are
+// not forked during the single language pass. Querying a view outside the
+// declared mask falls back safely to full view evaluation.
+func (a FlowActions) SelectLanguages(t TrackKind, views uint16) {
+	if a.Status() != 0 || a.state.partitioned || a.state.plan.languages == nil || t > TrackDecoded {
+		return
+	}
+	p := a.state.plan.languages
+	state := a.state.langRawState
+	if t == TrackDecoded {
+		state = a.state.langDecState
+	}
+	if state != langStateDeferred {
+		return
+	}
+	closed := uint16(1)
+	for m := views; m != 0; m &= m - 1 {
+		v := bits.TrailingZeros16(m)
+		if v < len(p.nodes) {
+			closed |= p.nodes[v].ancestors
+		}
+	}
+	a.state.langAllow[t] |= closed
+}
+
+// Radix evaluates only the compiled RadixSeries on track t without
+// materializing the full multi-view languageCursor when not already run.
+func (a FlowActions) Radix(t TrackKind) (RadixSeriesFacts, bool) {
+	if a.Status() != 0 || t > TrackDecoded || a.state.plan == nil || a.state.plan.languages == nil || a.state.plan.languages.radix == nil {
+		return RadixSeriesFacts{}, false
+	}
+	x := a.state
+	var data []byte
+	if t == TrackRaw {
+		if x.langRawState != langStateDeferred && x.lang[TrackRaw] != nil && x.lang[TrackRaw].closed {
+			return x.lang[TrackRaw].cells[0].facts.Radix, true
+		}
+		data = x.raw[:min(x.cursor, len(x.raw))]
+	} else {
+		if x.lane == nil || !x.lane.Stats.HasDecoded {
+			return RadixSeriesFacts{}, false
+		}
+		if x.langDecState != langStateDeferred && x.lang[TrackDecoded] != nil && x.lang[TrackDecoded].closed {
+			return x.lang[TrackDecoded].cells[0].facts.Radix, true
+		}
+		data = x.lane.normBuf[:min(x.lane.Stats.NormLen, len(x.lane.normBuf))]
+	}
+	return x.plan.languages.radix.eval(data), true
+}
+
+// PrefixRecords evaluates only Prefix + RadixRecords on view 0 of track t,
+// returning whether the track satisfied the encoded prefix span (Bytes>=12 && Prefix!=0).
+// Subsequent RecordEvidence/AlternateRecord calls on view 0 reuse this result
+// without running the full multi-view languageCursor.
+func (a FlowActions) PrefixRecords(t TrackKind) (bool, bool) {
+	if a.Status() != 0 || a.state.partitioned || t > TrackDecoded || a.state.plan == nil || a.state.plan.languages == nil {
+		return false, false
+	}
+	p := a.state.plan.languages
+	if p.prefix == nil || p.prefix.Capture != nil || p.records == nil || p.records.Views&1 == 0 {
+		return false, false
+	}
+	x := a.state
+	state := &x.langRawState
+	if t == TrackDecoded {
+		state = &x.langDecState
+	}
+	if *state == langStateDeferred {
+		var data []byte
+		if t == TrackRaw {
+			data = x.raw[:min(x.cursor, len(x.raw))]
+		} else {
+			if x.lane == nil || !x.lane.Stats.HasDecoded {
+				return false, false
+			}
+			data = x.lane.normBuf[:min(x.lane.Stats.NormLen, len(x.lane.normBuf))]
+		}
+		r := x.lang[t]
+		if r == nil {
+			r = new(languageCursor)
+			x.lang[t] = r
+		}
+		r.reset(p)
+		r.allowMask = 1
+		r.runRecordsOnly(data)
+		r.available, r.active = 1, 1
+		*state = langStateRecordsOnly
+	}
+	r := x.lang[t]
+	if r == nil || !r.closed {
+		return false, false
+	}
+	f := &r.cells[0].facts
+	return f.Bytes >= 12 && f.Prefix != 0, true
+}
 
 func (a *flowActionReader) ensureLanguage(t TrackKind, view int) {
 	if a.plan == nil || a.plan.languages == nil || t > TrackDecoded {
@@ -417,7 +718,8 @@ func (a *flowActionReader) ensureLanguage(t TrackKind, view int) {
 		return
 	}
 	r := a.lang[t]
-	if *state == langStateDeferred {
+	needWiden := *state == langStateRecordsOnly || (*state != langStateDeferred && r != nil && r.allowMask&(uint16(1)<<view) == 0)
+	if *state == langStateDeferred || needWiden {
 		var data []byte
 		if t == TrackRaw {
 			data = a.raw[:min(a.cursor, len(a.raw))]
@@ -438,9 +740,14 @@ func (a *flowActionReader) ensureLanguage(t TrackKind, view int) {
 			r = new(languageCursor)
 			a.lang[t] = r
 		}
+		allow := ^uint16(0)
+		if !needWiden && a.langAllow[t] != 0 {
+			allow = a.langAllow[t] | p.nodes[view].ancestors
+		}
 		// The first subscriber commits this track, including the paths
 		// that diverge. Later requests only select committed results.
 		r.reset(p)
+		r.allowMask = allow
 		r.pushSpan(data)
 		r.finish()
 		r.available, r.active = r.active, 1
@@ -449,7 +756,7 @@ func (a *flowActionReader) ensureLanguage(t TrackKind, view int) {
 	// RecordStats counts only requested lanes and their ancestors, even
 	// when other branches have already committed their private facts.
 	r.active |= r.available & p.nodes[view].ancestors
-	if r.active == r.available {
+	if r.active == r.available && r.allowMask == ^uint16(0) {
 		*state = langStateFull
 	}
 }
@@ -459,6 +766,37 @@ func (a *flowActionReader) boundEnvelope() bool {
 }
 
 func (a *flowActionReader) finishParts(surface SurfaceFacts) {
+	a.finishPartsWithMask(surface, nil)
+}
+
+func (a *flowActionReader) finishPartsWithMask(surface SurfaceFacts, mask *[4]uint64) {
+	if a.deferred && !a.partsReady && a.plan != nil && a.plan.parts != nil {
+		p := a.plan.parts
+		n := len(a.raw)
+		if n <= p.Short && surface.Committed && !surface.Marked {
+			a.plainPart[0] = Partition{Start: 0, End: n, Kind: PartPlain}
+			a.plainFacts = PartitionFacts{parts: a.plainPart[:], Unclosed: surface.Unclosed, Imbalance: surface.Imbalance}
+			a.plainPartReady = true
+			return
+		}
+		if mask != nil && n > 0 {
+			effTarget := p.Target
+			if n > p.WideAfter && p.Target != p.WideTarget {
+				effTarget = p.WideTarget
+			}
+			if n < effTarget &&
+				(mask[0]&^p.plainSafeMask[0])|(mask[1]&^p.plainSafeMask[1])|
+					(mask[2]&^p.plainSafeMask[2])|(mask[3]&^p.plainSafeMask[3]) == 0 ||
+				n < 2*effTarget &&
+					(mask[0]&^p.plainNoCutMask[0])|(mask[1]&^p.plainNoCutMask[1])|
+						(mask[2]&^p.plainNoCutMask[2])|(mask[3]&^p.plainNoCutMask[3]) == 0 {
+				a.plainPart[0] = Partition{Start: 0, End: n, Kind: PartPlain}
+				a.plainFacts = PartitionFacts{parts: a.plainPart[:]}
+				a.plainPartReady = true
+				return
+			}
+		}
+	}
 	a.ensureParts()
 	if a.deferred && a.plan.intervals != nil && a.parts.at == 0 && !a.parts.plain(len(a.raw), surface) {
 		if a.intervals == nil {
@@ -480,11 +818,15 @@ func (a *flowActionReader) ensureParts() {
 	a.partsReady = true
 }
 
-func (a *flowActionReader) materializePartitioned() {
+func (a *flowActionReader) materializePartitioned(source *ViewFacts) {
 	if !a.deferred || a.plan == nil {
 		return
 	}
 	a.deferred = false
+	if source != nil && source.Surface.Committed && source.Bytes == len(a.raw) {
+		a.parentMask = source.Mask
+		a.parentMaskValid = true
+	}
 	p := a.plan
 	if p.window != nil || p.intervals != nil {
 		if a.directory == nil {
@@ -523,7 +865,7 @@ func (a *flowActionReader) materializeMode(full bool, source *ViewFacts) {
 	if !full && n > 0 && status == 0 {
 		closedLen = n
 	}
-	a.initEager(p, nil, 0, 0, closedLen)
+	a.initEager(p, nil, 0, 0, closedLen, source, closedLen > 0, 0)
 	a.status |= status
 	a.dropped = dropped
 	if a.status != 0 || n == 0 {
@@ -537,7 +879,7 @@ func (a *flowActionReader) materializeMode(full bool, source *ViewFacts) {
 		// The native decoder owns its context and derives these decisions
 		// on its first trigger, including while a Go action has the cursor.
 		// Only a portable root consumes the independent Go policy summary.
-		if p.options.EnableInlineDecode && !a.state.useC99 {
+		if p.options.EnableInlineDecode && !a.state.useC99 && !a.state.noDecode {
 			a.closedDecisions(source, min(n, p.loop.decodeCap))
 		}
 		return
@@ -604,10 +946,14 @@ func (a *flowActionReader) materializeMode(full bool, source *ViewFacts) {
 }
 
 func (a *flowActionReader) ensureIntervals() {
-	if !a.intervalsDeferred || a.plan == nil || a.plan.intervals == nil || a.intervals == nil {
+	if !a.intervalsDeferred || a.plan == nil || a.plan.intervals == nil {
 		return
 	}
 	a.intervalsDeferred = false
+	if a.intervals == nil {
+		a.intervals = new(intervalReader)
+	}
+	a.intervals.reset(a.plan.intervals)
 	for i, b := range a.raw {
 		a.intervals.put(b, i+1)
 	}
@@ -651,10 +997,14 @@ func scanRunHit(raw []byte, runs *RunPlan) bool {
 }
 
 func (a *flowActionReader) ensureIndex() {
-	if !a.indexDeferred || a.plan == nil || a.plan.window == nil || a.index == nil {
+	if !a.indexDeferred || a.plan == nil || a.plan.window == nil {
 		return
 	}
 	a.indexDeferred = false
+	if a.index == nil {
+		a.index = new(flowWindowIndex)
+	}
+	a.index.reset(a.plan.window.windowEdges)
 	runs := a.plan.runs
 	run := 0
 	for i, b := range a.raw {
@@ -859,6 +1209,35 @@ func (a FlowActions) Results() ActionFacts {
 	return a.state.lane.Actions()
 }
 
+func (a *flowActionReader) setupDeferredSketch(n int) {
+	if a.plan == nil || !a.plan.deferRawSketch || !a.plan.options.EnableSketch12 || n < 5 || n > 65535 {
+		return
+	}
+	sc := a.lane
+	nwords := (n + 3) / 4
+	if cap(sc.actionSketchBuf) < nwords {
+		sc.actionSketchBuf = make([]uint32, nwords)
+	}
+	sc.rawSketchKeys = sc.actionSketchBuf[:nwords]
+	sc.packedRawKeys = true
+	sc.actionSketchKeyOff = 0
+	sc.actionSketchPacked = uint16(n)
+	sc.actionSketchArena = false
+}
+
+// DeferredSketch returns the compact deferred raw gram sketch handle when
+// DeferRawSketch is enabled on this action column.
+func (a FlowActions) DeferredSketch() DeferredSketch12 {
+	if a.Status() != 0 || a.state.partitioned || a.state.lane == nil {
+		return DeferredSketch12{}
+	}
+	sc := a.state.lane
+	if sc.actionSketchPacked != 0 && len(sc.rawSketchKeys) == (int(sc.actionSketchPacked)+3)/4 && sc.rawSketch.cnt == int(sc.actionSketchPacked) {
+		return DeferredSketch12{keys: sc.rawSketchKeys, keyOff: sc.actionSketchKeyOff, packed: sc.actionSketchPacked, arenaBacked: sc.actionSketchArena}
+	}
+	return DeferredSketch12{}
+}
+
 // CopyStatistics writes the committed column into caller-owned storage.
 // Reusing a destination never aliases the live lane. An unavailable or
 // partitioned column clears the previous value and returns false.
@@ -871,6 +1250,79 @@ func (a FlowActions) CopyStatistics(dst *StreamStats) bool {
 		return false
 	}
 	*dst = a.state.lane.Stats
+	if dsk := a.DeferredSketch(); dsk.Matches(false) {
+		dsk.Write(&dst.RawSketch12, false)
+	}
+	return true
+}
+
+// StatisticsPtr borrows the committed StreamStats until CommitField returns.
+// Callers must treat the returned pointer as read-only and never retain it.
+func (a FlowActions) StatisticsPtr() (*StreamStats, bool) {
+	if a.Status() != 0 || a.state.partitioned || a.state.lane == nil {
+		return nil, false
+	}
+	return &a.state.lane.Stats, true
+}
+
+// IsTrackOnly reports whether this action column executed in lightweight
+// track-only mode (without morphology/sketch/histogram accumulators).
+func (a FlowActions) IsTrackOnly() bool {
+	return a.state != nil && a.state.trackOnly
+}
+
+// IsCompactStats reports whether this action column populated only the compact
+// zero-effects statistics subset rather than the full 256-entry byte histogram.
+func (a FlowActions) IsCompactStats() bool {
+	return a.state != nil && a.state.compactStats
+}
+
+// RejectTrackOnly requests full morphology re-execution for a track-only
+// or compact-stats column whose downstream check requires full statistics.
+func (a FlowActions) RejectTrackOnly() {
+	if a.state != nil {
+		a.state.trackRejected = true
+	}
+}
+
+// IsZeroEffects reports in O(1) whether this single-track raw column produced
+// no chains, no slots, no categories, no fences, no decoded/base64 tracks, and
+// no flags outside passive (plus any ObserveLiterals/ObserveMasks fact words).
+func (a FlowActions) IsZeroEffects(passive *[FlagWords]uint64) bool {
+	if a.Status() != 0 || a.state.partitioned || a.state.lane == nil {
+		return false
+	}
+	sc := a.state.lane
+	st := &sc.Stats
+	if st.HasDecoded || st.B64Len != 0 || st.HasFences {
+		return false
+	}
+	tr := &sc.rawTrack
+	if tr.ctx != 0 || tr.dirtyCatMask != 0 || tr.dirtySlotMask[0]|tr.dirtySlotMask[1] != 0 {
+		return false
+	}
+	p := a.state.plan.prog
+	if p.numChains > DirtyChainWords*64 {
+		return false
+	}
+	for w := 0; w < DirtyChainWords; w++ {
+		if tr.dirtyChainMask[w] != 0 {
+			return false
+		}
+	}
+	if fw := tr.dirtyFlagWords &^ p.factWord; fw != 0 {
+		for fw != 0 {
+			w := bits.TrailingZeros32(fw)
+			fw &= fw - 1
+			var allow uint64
+			if passive != nil && w < FlagWords {
+				allow = passive[w]
+			}
+			if tr.flags[w]&^allow != 0 {
+				return false
+			}
+		}
+	}
 	return true
 }
 

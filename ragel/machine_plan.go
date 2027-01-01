@@ -16,13 +16,8 @@ type MachineSpec struct {
 	Schema    Schema
 	Programs  []FieldProgram
 	MaxFields int
-	// MaxDepth bounds inline nested continuations (default 32, maximum 64).
+	// MaxDepth bounds nested continuations (default 32, maximum 64).
 	MaxDepth int
-	// SpillDepth explicitly reserves up to 64 more continuations after
-	// all 64 inline entries. Only deeply nested inputs allocate the slab.
-	SpillDepth int
-	// OptionMask limits the cursor flags a caller can supply before the first byte.
-	OptionMask uint64
 	// OnShort applies when EOF interrupts a counted run or a state
 	// without a terminal edge. Retain the observed prefix as incomplete.
 	OnShort GrammarStatus
@@ -57,7 +52,6 @@ const (
 	opForget
 	opJump
 	opReport
-	opReportField
 	opDigit
 	opBound
 	opSegment
@@ -68,17 +62,7 @@ const (
 	opSealToken
 	opDelimited
 	opEnvelope
-	opOpenExtent
 	opRecover
-	opWithhold
-	opPublish
-	opDropHeld
-	opDelay
-	opResume
-	opSeparate
-	opLinkHeld
-	opEndHeld
-	opCountEvent
 )
 
 // Op is a closed action. Conditions inspect registers or the last emitted
@@ -112,35 +96,18 @@ func Link(role Role) Op { return action(opLink, uint64(role)) }
 
 // Probe classifies the current prefix as if it ended at this boundary.
 // It neither commits the field nor resets the live matcher.
-func Probe() Op             { return action(opProbe, 0) }
-func Flush() Op             { return action(opFlush, 0) }
-func Mark(bits uint64) Op   { return action(opMark, bits) }
-func Forget(bits uint64) Op { return action(opForget, bits) }
-
-// ReportField attributes a framing error to the currently open column
-// and the message. It does not invalidate bytes already accepted by the
-// lexical or action readers. Emit must follow to close the column.
-func ReportField(status GrammarStatus) Op { return action(opReportField, uint64(status)) }
-func Report(status GrammarStatus) Op      { return action(opReport, uint64(status)) }
-func Jump(to string) Op                   { o := action(opJump, 0); o.to = to; return o }
+func Probe() Op                      { return action(opProbe, 0) }
+func Flush() Op                      { return action(opFlush, 0) }
+func Mark(bits uint64) Op            { return action(opMark, bits) }
+func Forget(bits uint64) Op          { return action(opForget, bits) }
+func Report(status GrammarStatus) Op { return action(opReport, uint64(status)) }
+func Jump(to string) Op              { o := action(opJump, 0); o.to = to; return o }
 
 // Enter saves the continuation for one nested production. The edge
 // selects its first state. Exhaustion goes forward to the declared state.
 func Enter(tag uint8, after, exhausted string) Op {
 	o := action(opEnter, uint64(tag))
 	o.to, o.zero = after, exhausted
-	return o
-}
-
-// EnterCounting retains just one return point at exhaustion. The
-// overflow state must count structural EnterCounting and Leave edges
-// and separate quoted material. No field in that state owns the last
-// retained parent key. Overflow remains visible after local recovery.
-func EnterCounting(tag uint8, after, exhausted string) Op {
-	o := Enter(tag, after, exhausted)
-	if tag != 0 {
-		o.arg |= 1 << 8
-	}
 	return o
 }
 
@@ -266,7 +233,6 @@ type machineRow struct {
 
 // MachinePlan contains no input, user callbacks or mutable cursor state.
 type MachinePlan struct {
-	options  uint64
 	envelope EnvelopeSpec
 	isolated []bool
 	delim    *compiledDelimiter
@@ -292,7 +258,7 @@ func MustCompileMachine(spec MachineSpec) *MachinePlan {
 // CompileMachine resolves all targets and expands disjoint byte classes.
 // One table lookup selects the transition. Take-only loops have no op list.
 func CompileMachine(spec MachineSpec) (*MachinePlan, error) {
-	if len(spec.States) == 0 || len(spec.States) > 65535 || spec.MaxFields < 0 || spec.MaxDepth < 0 || spec.MaxDepth > inlineScopes || spec.SpillDepth < 0 || spec.SpillDepth > inlineScopes || spec.SpillDepth > 0 && spec.MaxDepth != inlineScopes {
+	if len(spec.States) == 0 || len(spec.States) > 65535 || spec.MaxFields < 0 || spec.MaxDepth < 0 || spec.MaxDepth > 64 {
 		return nil, fmt.Errorf("ragel: invalid machine size or budget")
 	}
 	keys := make([]string, 0, len(spec.States))
@@ -318,8 +284,7 @@ func CompileMachine(spec MachineSpec) (*MachinePlan, error) {
 	// child text dictionaries. The parent owns this freshly compiled plan.
 	fields.framing = true
 	p := &MachinePlan{short: spec.OnShort, rows: make([]machineRow, len(keys)+1), edges: []machineEdge{{}}, start: ids[spec.Start], fields: fields, limit: spec.MaxFields}
-	p.options = spec.OptionMask
-	p.depth = uint8(spec.MaxDepth + spec.SpillDepth)
+	p.depth = uint8(spec.MaxDepth)
 	if p.depth == 0 {
 		p.depth = 32
 	}
@@ -410,9 +375,6 @@ func CompileMachine(spec MachineSpec) (*MachinePlan, error) {
 		}
 		row.universal = univ
 	}
-	if err := p.validateChild(); err != nil {
-		return nil, err
-	}
 	p.compileSpans()
 	return p, nil
 }
@@ -432,21 +394,7 @@ func compileEdge(e Edge, ids map[string]uint16, from string) (machineEdge, error
 			return t, fmt.Errorf("conflicting guards")
 		}
 		switch o.kind {
-		case opWithhold, opDelay:
-			if e.kind == '$' || took {
-				return t, fmt.Errorf("provisional byte requires a unique input edge")
-			}
-			took = true
-		case opDropHeld:
-		case opLinkHeld, opEndHeld:
-			if Role(o.arg) == 0 || Role(o.arg>>16) == 0 || Role(o.arg) == Role(o.arg>>16) {
-				return t, fmt.Errorf("invalid deferred link roles")
-			}
-		case opSeparate:
-			if Role(o.arg>>16) == 0 || o.arg>>32 > 32 {
-				return t, fmt.Errorf("invalid boundary destination or width")
-			}
-		case opResume, opTake, opEmit, opLink, opPad, opDelimited, opPublish:
+		case opTake, opEmit, opLink, opPad, opDelimited:
 			if o.arg == 0 {
 				return t, fmt.Errorf("empty field role")
 			}
@@ -455,10 +403,6 @@ func compileEdge(e Edge, ids map[string]uint16, from string) (machineEdge, error
 					return t, fmt.Errorf("multiple consumers for one byte")
 				}
 				took = true
-			}
-		case opCountEvent:
-			if o.arg >= eventSlots {
-				return t, fmt.Errorf("event slot outside fixed range")
 			}
 		case opDigit:
 			if o.arg < 2 || o.arg > 16 {
@@ -478,11 +422,11 @@ func compileEdge(e Edge, ids map[string]uint16, from string) (machineEdge, error
 					return t, fmt.Errorf("unknown target %q", op.zero)
 				}
 			}
-		case opEnvelope, opOpenExtent, opRecover, opSaveToken, opSealToken, opProbe, opReport, opReportField, opBound, opFlush, opMark, opForget, opStop:
+		case opEnvelope, opRecover, opSaveToken, opSealToken, opProbe, opReport, opBound, opFlush, opMark, opForget, opStop:
 		default:
 			return t, fmt.Errorf("unknown operation")
 		}
-		if e.kind == '$' && o.kind != opCountEvent && o.kind != opEndHeld && o.kind != opResume && o.kind != opSeparate && o.kind != opPublish && o.kind != opDropHeld && o.kind != opRecover && o.kind != opEmit && o.kind != opFlush && o.kind != opReport && o.kind != opReportField && o.kind != opMark && o.kind != opForget {
+		if e.kind == '$' && o.kind != opRecover && o.kind != opEmit && o.kind != opFlush && o.kind != opReport && o.kind != opMark && o.kind != opForget {
 			return t, fmt.Errorf("terminal action cannot consume or transition")
 		}
 		if len(e.ops) == 1 && o.kind == opTake && o.require == 0 && o.exclude == 0 && o.class == 0 {

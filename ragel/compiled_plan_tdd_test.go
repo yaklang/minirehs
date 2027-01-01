@@ -94,6 +94,7 @@ func unspecializedFlowPlan(p *FlowPlan) *FlowPlan {
 			continue
 		}
 		cp := *src
+		cp.kernelCache = nil
 		cp.linkedTail = nil
 		cp.plainTail = false
 		cp.plainKey = false

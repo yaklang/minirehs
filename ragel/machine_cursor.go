@@ -19,9 +19,6 @@ type MachineStats struct {
 // after Feed returns. A consumer may keep fields but cannot restart this
 // cursor from inside the notification.
 type MachineCursor struct {
-	progress                                           MachineProgress
-	held                                               provisionalPrefix
-	extent                                             extentCursor
 	envelope                                           envelopeCursor
 	delim                                              delimiterCursor
 	nesting                                            machineStack
@@ -49,12 +46,8 @@ func (c *MachineCursor) Reset(p *MachinePlan, base int, sink func(MachineField))
 	c.plan, c.sink, c.state = p, sink, p.start
 	c.after, c.resume = 0, 0
 	c.nesting.depth, c.nesting.serial = 0, 0
-	c.nesting.skipped, c.nesting.restore = 0, 0
-	c.progress = MachineProgress{}
 	c.delim.reset()
 	c.envelope.reset()
-	c.extent.reset()
-	c.held.reset()
 	c.padding.n = 0
 	c.base, c.pos, c.remaining, c.number = base, base, 0, 0
 	c.flags, c.last, c.status, c.dropped = 0, 0, 0, 0
@@ -98,28 +91,6 @@ func (c *MachineCursor) Feed(src []byte, final bool) (int, error) {
 func (c *MachineCursor) feed(src []byte, final bool) (int, error) {
 	used := 0
 	for used < len(src) && !c.done {
-		if c.extent.accepts(c) {
-			n := len(src) - used
-			if c.counted {
-				n = min(n, c.remaining)
-			}
-			c.extent.capture(c, src[used:used+n])
-			c.pos += n
-			used += n
-			if c.counted {
-				c.remaining -= n
-				if c.remaining == 0 {
-					c.counted = false
-					if c.after == 0 {
-						c.end()
-						c.done = true
-					} else {
-						c.resume, c.state = c.state, c.after
-					}
-				}
-			}
-			continue
-		}
 		b := src[used]
 		row := &c.plan.rows[c.state]
 		id := row.table[b]
@@ -127,9 +98,6 @@ func (c *MachineCursor) feed(src []byte, final bool) (int, error) {
 		bounded := c.counted
 		if c.envelope.open && c.resume == 0 {
 			c.envelope.put(b, c.pos)
-		} else if edge.take != 0 && c.flow != nil && c.flow.requiresSymbols(edge.take, c.stream.active) {
-			// This symbol has an additional dependent reduction. Use the
-			// ordinary fused take, never a span omitting the new consumer.
 		} else if !c.stream.active && edge.take != 0 && edge.probe != nil && c.padding.n == 0 {
 			if k := c.tryProbeEntry(edge, src[used:], b, bounded); k > 0 {
 				used += k
@@ -213,7 +181,7 @@ func (c *MachineCursor) feed(src []byte, final bool) (int, error) {
 						}
 					}
 				}
-				if a := edge.span; a != nil && s.field.Raw.Bytes > int(edge.width) && stop-used >= 8 && (f == nil || f.linkedTail != nil && f.source.plainTail && !c.gap) {
+				if a := edge.span; a != nil && (s.field.Raw.Bytes > int(edge.width) || s.deadRetireRollup()) && stop-used >= 8 && (f == nil || f.linkedTail != nil && f.source.plainTail && !c.gap) {
 					wp := a.wide
 					if wp == nil {
 						wp = a.joinedWide
@@ -266,7 +234,7 @@ func (c *MachineCursor) feed(src []byte, final bool) (int, error) {
 							continue
 						}
 					}
-					if a := edge.span; a != nil && s.field.Raw.Bytes > int(edge.width) && stop-used >= 8 &&
+					if a := edge.span; a != nil && (s.field.Raw.Bytes > int(edge.width) || s.deadRetireRollup()) && stop-used >= 8 &&
 						(s.joined || s.field.Derived.View == RawView || s.derived.stopped) &&
 						(f == nil || f.linkedTail != nil && f.source.plainTail && !c.gap) {
 						wp := a.wide
@@ -312,7 +280,7 @@ func (c *MachineCursor) feed(src []byte, final bool) (int, error) {
 						}
 					}
 					if !s.terminalActive && s.plan.surface != nil &&
-						s.field.Active&(ProjectGroups|ProjectIslands) == 0 && s.field.Derived.View == RawView &&
+						s.field.Active&projectStruct == 0 && s.field.Derived.View == RawView &&
 						f == nil && !s.emitting() && s.guard == nil && s.sequence == nil && stop-used >= 8 {
 						var k int
 						var nextByte byte
@@ -370,7 +338,7 @@ func (c *MachineCursor) feed(src []byte, final bool) (int, error) {
 		if edge.take != 0 {
 			s := &c.stream
 			if s.active && s.field.Role == edge.take && s.field.RawEnd == c.pos && c.padding.n == 0 {
-				if f := c.flow; f != nil && (f.group.List != nil || f.port.Properties != nil || f.field.series != nil) {
+				if f := c.flow; f != nil && (f.group.List != nil || f.port.Properties != nil) {
 					f.put(b, c.pos, c.gap)
 				}
 				s.acceptByte(b)
@@ -527,9 +495,6 @@ func (c *MachineCursor) tryLexicalEntry(edge *machineEdge, rem []byte, bounded b
 }
 
 func (c *MachineCursor) end() {
-	if c.extent.finish(c, false) {
-		return
-	}
 	c.envelope.finish(c.plan.envelope.Role, 0)
 	if c.delim.role != 0 {
 		c.endDelimiter()
@@ -540,7 +505,7 @@ func (c *MachineCursor) end() {
 		return
 	}
 	c.run(c.plan.edges[id].ops, 0)
-	if c.nesting.depth != 0 || c.held.n != 0 {
+	if c.nesting.depth != 0 {
 		c.status |= Partial | c.plan.short
 	}
 	if c.stream.active {
@@ -549,9 +514,6 @@ func (c *MachineCursor) end() {
 }
 
 func (c *MachineCursor) interrupted() {
-	if c.extent.finish(c, true) {
-		return
-	}
 	c.envelope.finish(c.plan.envelope.Role, Partial|c.plan.short)
 	if c.delim.role != 0 {
 		c.flushDelimiter()
@@ -646,34 +608,14 @@ func (c *MachineCursor) take(role Role, b byte) {
 
 func (c *MachineCursor) emit(role Role) { c.commit(role, false, 0) }
 func (c *MachineCursor) commit(role Role, link bool, b byte) {
-	c.commitAt(role, link, b, c.pos)
-}
-func (c *MachineCursor) commitAt(role Role, link bool, b byte, at int) {
 	s := &c.stream
 	if !s.active {
 		if role == 0 {
 			return
 		}
-		c.beginAt(role, at)
+		c.begin(role)
 	} else if role != 0 && role != s.field.Role {
 		c.status |= Invalid | Recovered
-	}
-	// The selector has already reduced the name. Submit the separator
-	// to the list once. A selected key keeps its live stream and consumes
-	// the separator as data as well. No key bytes are replayed.
-	if flow := c.flow; link && flow != nil && flow.port.JoinMatched && !c.gap {
-		flow.accept(b, at)
-		e := &flow.pair.pair.event
-		if e.NameMatch && e.Equal > e.Start && e.Equal == at-flow.start {
-			flow.field.id.Joined = true
-			s.field.Role = flow.port.Next
-			if c.padding.n != 0 {
-				c.padding.drain(s, nil, false)
-			}
-			s.acceptByte(b)
-			s.stats.RawBytes++
-			return
-		}
 	}
 	c.padding.n = 0
 	base := s.field.Status
@@ -693,7 +635,7 @@ func (c *MachineCursor) commitAt(role Role, link bool, b byte, at int) {
 		if c.flow.port.ScopedBy != 0 {
 			c.bindScopeKey(c.flow, c.gap)
 		}
-		c.status |= c.flow.commit(link, b, at, c.gap)
+		c.status |= c.flow.commit(link, b, c.pos, c.gap)
 	}
 	if s.stats.Fields > c.plan.limit {
 		c.status |= Overflow
@@ -714,15 +656,6 @@ func (c *MachineCursor) run(ops []instruction, b byte) {
 			continue
 		}
 		switch o.kind {
-		case opCountEvent:
-			n := &c.progress.events[o.arg]
-			if *n < int(^uint(0)>>1) {
-				*n++
-			} else {
-				c.status |= Overflow
-			}
-		case opOpenExtent:
-			c.extent.begin(c.pos+1, c.flags)
 		case opEnvelope:
 			c.envelope.begin(c.pos+1, &c.plan.envelope)
 		case opRecover:
@@ -733,10 +666,6 @@ func (c *MachineCursor) run(ops []instruction, b byte) {
 				c.emit(0)
 			}
 			c.nesting.depth = 0
-			c.nesting.skipped = 0
-			if c.delim.local {
-				c.nesting.depth = c.delim.floor
-			}
 			c.status |= Invalid | Recovered
 		case opSaveToken:
 			c.saveToken(b)
@@ -744,20 +673,6 @@ func (c *MachineCursor) run(ops []instruction, b byte) {
 			c.sealToken()
 		case opDelimited:
 			c.delimited(Role(o.arg), b)
-		case opWithhold:
-			c.withhold(b, false)
-		case opDelay:
-			c.withhold(b, true)
-		case opResume:
-			c.resolveTail(Role(o.arg), 0, 0)
-		case opLinkHeld, opEndHeld:
-			c.resolveLink(Role(o.arg), Role(o.arg>>16), o.kind == opEndHeld)
-		case opSeparate:
-			c.resolveTail(Role(o.arg), Role(o.arg>>16), int(o.arg>>32))
-		case opPublish:
-			c.publishPrefix(Role(o.arg))
-		case opDropHeld:
-			c.held.reset()
 		case opPad:
 			c.pad(Role(o.arg), b)
 		case opTake:
@@ -779,11 +694,6 @@ func (c *MachineCursor) run(ops []instruction, b byte) {
 			c.flags &^= o.arg
 		case opJump:
 			c.state = o.to
-		case opReportField:
-			if c.flow != nil && c.stream.active {
-				c.flow.field.id.Boundary |= GrammarStatus(o.arg)
-			}
-			c.status |= GrammarStatus(o.arg)
 		case opReport:
 			c.status |= GrammarStatus(o.arg)
 		case opDigit:

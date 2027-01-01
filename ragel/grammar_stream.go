@@ -212,6 +212,7 @@ type GrammarStream struct {
 	joined         bool
 	terminalActive bool
 	derivedDirty   bool
+	leanSurface    bool
 	wideNative     *wideNativeState
 }
 
@@ -344,7 +345,7 @@ func (s *GrammarStream) Begin(role Role, rawStart int) error {
 		}
 	}
 	s.raw.begin(s)
-	if s.plan.expr != nil && f.Active&ProjectIslands != 0 {
+	if s.plan.expr != nil && f.Active&(ProjectIslands|ProjectExpression) != 0 {
 		r.Expr.State = Dormant
 	}
 	switch f.Active & grammarDecoders {
@@ -370,7 +371,7 @@ func (s *GrammarStream) Begin(role Role, rawStart int) error {
 	if f.Derived.View != RawView {
 		s.derivedDirty = true
 		f.Derived.Expr.State = r.Expr.State
-		s.joined = f.Active&ProjectIslands != 0 || s.listeners != nil
+		s.joined = f.Active&(ProjectIslands|ProjectExpression) != 0 || s.listeners != nil
 		// Fork overwrites the whole lane. Joined readers can only ask if
 		// a view is stopped. Pending syntax is shared with the raw lane.
 		if s.joined {
@@ -482,7 +483,7 @@ func (s *GrammarStream) beginProbedHint(role Role, rawStart int, pr *edgeProbe, 
 		clear(s.evaluated[:len(s.plan.nodes)])
 	}
 	s.raw.begin(s)
-	if s.plan.expr != nil && pr.active&ProjectIslands != 0 {
+	if s.plan.expr != nil && pr.active&(ProjectIslands|ProjectExpression) != 0 {
 		r.Expr.State = Dormant
 	}
 	switch pr.derivedView {
@@ -498,7 +499,7 @@ func (s *GrammarStream) beginProbedHint(role Role, rawStart int, pr *edgeProbe, 
 		}
 		s.derivedDirty = true
 		f.Derived.Expr.State = r.Expr.State
-		s.joined = pr.active&ProjectIslands != 0 || s.listeners != nil
+		s.joined = pr.active&(ProjectIslands|ProjectExpression) != 0 || s.listeners != nil
 		if s.joined {
 			s.derived.stopped = false
 		} else {
@@ -509,7 +510,7 @@ func (s *GrammarStream) beginProbedHint(role Role, rawStart int, pr *edgeProbe, 
 		s.escape = grammarEscape{}
 		s.derivedDirty = true
 		f.Derived.Expr.State = r.Expr.State
-		s.joined = pr.active&ProjectIslands != 0 || s.listeners != nil
+		s.joined = pr.active&(ProjectIslands|ProjectExpression) != 0 || s.listeners != nil
 		if s.joined {
 			s.derived.stopped = false
 		} else {
@@ -530,7 +531,7 @@ func (l *grammarLane) begin(s *GrammarStream) {
 	l.last, l.lastKind, l.quote = 0, 0, 0
 	l.haveIdent, l.escape, l.stopped = false, false, false
 	l.depth = 0
-	if s.plan.surface != nil || s.field.Active&(ProjectGroups|ProjectIslands) != 0 {
+	if s.plan.surface != nil || s.field.Active&projectStruct != 0 {
 		l.candidate = grammarHead{}
 		st := &l.surfaceState
 		st.window = syntaxWindowAccum{}
@@ -632,9 +633,6 @@ func (s *GrammarStream) acceptSymbol(b byte, transported bool) {
 		s.check = s.guard.next[s.check][b]
 	}
 	pos := s.field.RawEnd
-	if x := s.listeners; x != nil && x.effective != nil && x.effective.source.route != nil {
-		x.effective.source.accept(x, b, pos)
-	}
 	if v := s.listeners; v != nil {
 		if v.effective == nil {
 			if v.actions.plan != nil {
@@ -677,6 +675,25 @@ func (s *GrammarStream) acceptSymbol(b byte, transported bool) {
 		}
 		s.raw.forkTo(&s.derived, s)
 		s.aliasRaw(view)
+	}
+	if s.listeners != nil && s.listeners.effectiveOnly && s.field.Derived.View != RawView && !transported {
+		if s.escape.n != 0 {
+			s.escape.digit = int8(unhexByte(b))
+		}
+		s.field.Raw.Bytes++
+		if s.derived.stopped && !s.gramDecoderActive() {
+			return
+		}
+		if s.field.Derived.View == JSONView {
+			s.json.step(jsonSink{stream: s}, b, pos)
+			return
+		}
+		if s.escape.n == 0 && b != '%' && (b != '+' || s.field.Derived.View != FormView) {
+			s.derive(b, pos, pos+1)
+			return
+		}
+		s.decode(b, pos)
+		return
 	}
 	if s.listeners != nil {
 		s.listeners.raw.put(b)
@@ -856,7 +873,9 @@ func (s *GrammarStream) commitView() {
 		f.Raw.Status |= Invalid | Recovered
 		s.stats.Recoveries++
 	}
-	s.raw.finish(s, &f.Raw, f.RawEnd)
+	if !(s.listeners != nil && s.listeners.effectiveOnly && alias == RawView && f.Derived.View != RawView) {
+		s.raw.finish(s, &f.Raw, f.RawEnd)
+	}
 	if alias != RawView {
 		if alias == JSONView && s.json.pending() {
 			s.json.close(jsonSink{stream: s}, f.RawEnd)
@@ -1145,7 +1164,7 @@ func (l *grammarLane) consumeLookahead(s *GrammarStream, v *ViewFacts, b byte, s
 	v.Boundaries |= step.bound
 	l.lastKind = step.kind
 
-	if t := s.plan.surface; t != nil || s.field.Active&(ProjectGroups|ProjectIslands) != 0 {
+	if t := s.plan.surface; t != nil || s.field.Active&projectStruct != 0 {
 		st := &l.surfaceState
 		fastKind := op.kind
 		if fastKind == lanePlainArg {
@@ -1200,8 +1219,8 @@ func (l *grammarLane) consumeLookahead(s *GrammarStream, v *ViewFacts, b byte, s
 				active := s.field.Active
 				switch fastKind {
 				case lanePlainAlpha:
-					if !l.haveIdent && active&(ProjectGroups|ProjectIslands) != 0 {
-						if active&ProjectIslands != 0 {
+					if !l.haveIdent && active&projectStruct != 0 {
+						if active&(ProjectIslands|ProjectExpression) != 0 {
 							l.candidate = grammarHead{valid: true}
 						}
 						l.identStart, l.identRaw = i, start
@@ -1212,8 +1231,8 @@ func (l *grammarLane) consumeLookahead(s *GrammarStream, v *ViewFacts, b byte, s
 						if v.Expr.State != Unsubscribed {
 							l.expr.number.start(GrammarSpan{start, end, i, i + 1}, b, false)
 							l.candidate.valid = false
-						} else if active&(ProjectGroups|ProjectIslands) != 0 {
-							if active&ProjectIslands != 0 {
+						} else if active&projectStruct != 0 {
+							if active&(ProjectIslands|ProjectExpression) != 0 {
 								l.candidate = grammarHead{valid: false}
 							}
 							l.identStart, l.identRaw = i, start
@@ -1221,7 +1240,7 @@ func (l *grammarLane) consumeLookahead(s *GrammarStream, v *ViewFacts, b byte, s
 						}
 					}
 				case lanePlainSpace:
-					if active&(ProjectGroups|ProjectIslands) != 0 {
+					if active&projectStruct != 0 {
 						if l.haveIdent && (v.Expr.State != Unsubscribed || active&ProjectIslands != 0) {
 							l.endIdentifier(s, v, start)
 						}
@@ -1229,7 +1248,7 @@ func (l *grammarLane) consumeLookahead(s *GrammarStream, v *ViewFacts, b byte, s
 						if v.Expr.State != Unsubscribed {
 							l.expr.addGap(s, v, op.exprGap, end-start != 1)
 						}
-						if active&ProjectIslands != 0 && l.candidate.valid {
+						if active&(ProjectIslands|ProjectExpression) != 0 && l.candidate.valid {
 							if op.islandGap != 0 {
 								l.candidate.gaps |= op.islandGap
 							} else {
@@ -1238,7 +1257,7 @@ func (l *grammarLane) consumeLookahead(s *GrammarStream, v *ViewFacts, b byte, s
 						}
 					}
 				case lanePlainPunct:
-					if active&(ProjectGroups|ProjectIslands) != 0 {
+					if active&projectStruct != 0 {
 						if l.haveIdent && (v.Expr.State != Unsubscribed || active&ProjectIslands != 0) {
 							l.endIdentifier(s, v, start)
 						}
@@ -1469,7 +1488,7 @@ func (l *grammarLane) finish(s *GrammarStream, v *ViewFacts, end int) {
 	if pending := l.right | l.suffix; pending != 0 {
 		l.accept(s, v, pending, end)
 	}
-	if s.field.Active&ProjectIslands != 0 && l.haveIdent {
+	if s.field.Active&(ProjectIslands|ProjectExpression) != 0 && l.haveIdent {
 		l.endIdentifier(s, v, end)
 	}
 	if v.Expr.State != Unsubscribed {
@@ -1504,7 +1523,7 @@ func (l *grammarLane) structure(s *GrammarStream, v *ViewFacts, b byte, start, e
 			}
 			return
 		}
-		if s.field.Active&(ProjectGroups|ProjectIslands) == 0 {
+		if s.field.Active&projectStruct == 0 {
 			return
 		}
 	} else if l.quote != 0 {
@@ -1533,12 +1552,26 @@ func (l *grammarLane) structureSymbol(s *GrammarStream, v *ViewFacts, b byte, st
 	}
 	if grammarIdent(b) {
 		if !l.haveIdent {
-			if islands {
+			if islands || s.field.Active&ProjectExpression != 0 {
 				l.candidate = grammarHead{valid: b < '0' || b > '9'}
 			}
 			l.identStart, l.identRaw = i, start
 		}
 		l.haveIdent = true
+		return
+	}
+	if !islands && s.field.Active&ProjectGroups == 0 {
+		if l.haveIdent {
+			l.endIdentifier(s, v, start)
+		}
+		if l.candidate.valid {
+			if gap := gapBit(b); gap != 0 {
+				l.candidate.gaps |= gap
+			} else {
+				l.candidate.valid = false
+			}
+		}
+		l.haveIdent = false
 		return
 	}
 	head := l.haveIdent

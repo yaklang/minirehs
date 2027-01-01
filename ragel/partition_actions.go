@@ -113,6 +113,29 @@ func (v *intervalReader) capture(b byte, n int) {
 		v.envelope.Trimmed = n - v.lead + 1
 	}
 }
+
+// captureClosed advances the interval envelope across src[from:] in O(1)
+// trailing time once leading bytes and anchored prefix candidates settle.
+func (v *intervalReader) captureClosed(src []byte, from int) {
+	j := from
+	for j < len(src) && (v.significant < 2 || v.pending != 0) {
+		v.put(src[j], j+1)
+		j++
+	}
+	if j >= len(src) {
+		return
+	}
+	v.envelope.Width = len(src)
+	trim := &v.limits.trim
+	for k := len(src) - 1; k >= j; k-- {
+		b := src[k]
+		if !trim[b] {
+			v.envelope.Last = b
+			v.envelope.Trimmed = (k + 1) - v.lead + 1
+			return
+		}
+	}
+}
 func (v *intervalReader) put(b byte, n int) {
 	p, e := v.limits, &v.envelope
 	e.Width = n
@@ -160,7 +183,11 @@ func (a FlowActions) interval(i int, ctx ContextFlag, constrained bool) (FlowAct
 		return FlowActions{}, false
 	}
 	x := a.state
+	x.ensureIntervals()
 	r := x.intervals
+	if r == nil {
+		return FlowActions{}, false
+	}
 	f := x.parts.facts
 	if f.Status != 0 || i != r.index || len(f.parts) < 2 || i >= len(f.parts) {
 		return FlowActions{}, false

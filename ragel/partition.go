@@ -19,9 +19,12 @@ type PartitionSpec struct {
 type PartitionPlan struct {
 	retainPrimary bool
 	PartitionSpec
-	table *surfaceTable
-	flags [256]uint16
-	ahead int
+	table          *surfaceTable
+	native         *partitionPlanNative
+	flags          [256]uint16
+	plainSafeMask  [4]uint64
+	plainNoCutMask [4]uint64
+	ahead          int
 }
 
 const (
@@ -71,6 +74,35 @@ func CompilePartitions(s PartitionSpec) (*PartitionPlan, error) {
 			p.flags[b] |= partQuotedStep
 		}
 	}
+	var open0Lo byte
+	if len(p.Open) > 0 {
+		open0Lo = p.Open[0] | 32
+	}
+	hasLineOpen := len(table.LineOpen) == 2
+	hasBlockOpen := len(table.BlockOpen) == 2
+	for b := 0; b < 256; b++ {
+		fl := p.flags[b]
+		bb := byte(b)
+		plainSafe := p.PlainStop != 0 &&
+			fl&partPlainStep != 0 &&
+			table.Flags[b]&p.PlainStop == 0 &&
+			fl&partRun == 0 &&
+			(len(p.Open) == 0 || bb|32 != open0Lo) &&
+			bb != table.LineEnd &&
+			table.flags[b]&surfaceQuote == 0 &&
+			table.paren[b] == 0 &&
+			(!hasLineOpen || bb != table.LineOpen[0]) &&
+			(!hasBlockOpen || bb != table.BlockOpen[0])
+		if plainSafe {
+			bit := uint64(1) << (uint(b) & 63)
+			p.plainSafeMask[b>>6] |= bit
+			if bb != p.Statement && bb != p.Separator &&
+				bb != p.RelaxClose && bb != p.RelaxSpace {
+				p.plainNoCutMask[b>>6] |= bit
+			}
+		}
+	}
+	p.native = buildPartitionPlanNative(p)
 	return p, nil
 }
 
@@ -150,11 +182,12 @@ type partitionCursor struct {
 	primary, wide boundaryState
 	forked        bool
 	facts         PartitionFacts
+	nativeParts   partitionPartsBuf
 }
 
 func (c *partitionCursor) reset(p *PartitionPlan) {
-	x, y := c.primary.cuts.parts[:0], c.wide.cuts.parts[:0]
-	*c = partitionCursor{plan: p}
+	x, y, np := c.primary.cuts.parts[:0], c.wide.cuts.parts[:0], c.nativeParts[:0]
+	*c = partitionCursor{plan: p, nativeParts: np}
 	c.primary = boundaryState{plan: p, lineStart: true, cuts: partitionCuts{parts: x, target: p.Target}}
 	c.wide.cuts.parts = y
 }
@@ -165,7 +198,7 @@ func (c *partitionCursor) advance(src []byte, final bool) {
 	// Keep the common frontier through the exact width transition on
 	// wide inputs. A source subscriber may still need the primary lane.
 	if final && (end <= c.plan.WideAfter || c.plan.Target == c.plan.WideTarget) {
-		c.primary.advanceClosed(src, c.at, c.anchors)
+		c.primary.advanceClosedBuf(src, c.at, c.anchors, &c.nativeParts)
 		c.at = end
 		return
 	}
@@ -177,7 +210,7 @@ func (c *partitionCursor) advance(src []byte, final bool) {
 		// have the same state. After the fork a closed wide parent with
 		// no primary subscriber needs only the wide continuation.
 		if final && c.forked && !c.plan.retainPrimary {
-			c.wide.advanceClosed(src, c.at, c.anchors)
+			c.wide.advanceClosedBuf(src, c.at, c.anchors, &c.nativeParts)
 			c.at = end
 			return
 		}
@@ -222,6 +255,16 @@ func (c *partitionCursor) advance(src []byte, final bool) {
 // advanceClosed fuses the plain self-loop with the last eligible
 // split position. The width boundary is tested before each transition.
 func (c *boundaryState) advanceClosed(src []byte, i int, anchors *intervalReader) {
+	c.advanceClosedBuf(src, i, anchors, nil)
+}
+
+func (c *boundaryState) advanceClosedBuf(src []byte, i int, anchors *intervalReader, nativeBuf *partitionPartsBuf) {
+	if anchors != nil && i < len(src) {
+		anchors.captureClosed(src, i)
+	}
+	if nativeBuf != nil && c.advanceClosedNative(src, i, nativeBuf) {
+		return
+	}
 	p := c.plan
 	for i < len(src) {
 		if c.plain && !c.line && !c.block && !c.closing && !c.escaped && c.escapeCut == 0 && i >= c.skip && i >= c.cuts.start {
@@ -239,9 +282,6 @@ func (c *boundaryState) advanceClosed(src []byte, i int, anchors *intervalReader
 					break
 				}
 				i++
-				if anchors != nil {
-					anchors.capture(b, i)
-				}
 				if flags&partProtected == 0 {
 					c.safe = i
 				}
@@ -249,9 +289,6 @@ func (c *boundaryState) advanceClosed(src []byte, i int, anchors *intervalReader
 			if i == len(src) {
 				break
 			}
-		}
-		if anchors != nil {
-			anchors.capture(src[i], i+1)
 		}
 		if p.flags[src[i]]&partProtected == 0 {
 			c.safe = i + 1
@@ -578,11 +615,17 @@ func (c *boundaryState) step(i int, src []byte) {
 // Partitions borrows immutable, view-relative intervals until the next
 // field. It never exposes source text or the action workspace.
 func (a FlowActions) Partitions() PartitionFacts {
-	if a.state == nil || a.state.parts == nil || a.state.plan.parts == nil {
+	if a.state == nil || a.state.plan == nil || a.state.plan.parts == nil {
 		return PartitionFacts{Status: Invalid}
 	}
 	if a.state.status != 0 {
 		return PartitionFacts{Status: a.state.status}
+	}
+	if a.state.plainPartReady {
+		return a.state.plainFacts
+	}
+	if a.state.parts == nil {
+		return PartitionFacts{Status: Invalid}
 	}
 	return a.state.parts.facts
 }

@@ -145,20 +145,3 @@ func (r *flowActionReader) sealSource(gap bool, width int) {
 	r.advance(width)
 	r.seal()
 }
-
-// CopySourceViews detaches only already-materialized derived bytes of the
-// unreduced spelling during delivery. This is for explicit offline exports.
-// Neither an inactive subscription nor an expired delivery is evaluated.
-func (o FlowOutput) CopySourceViews(dst *DerivedViews) bool {
-	if dst == nil {
-		return false
-	}
-	*dst = DerivedViews{}
-	a, ok := o.SourceActions()
-	if !ok || a.state.lane == nil {
-		return false
-	}
-	dst.Normalized = append([]byte(nil), a.state.lane.NormBytes()...)
-	dst.Base64 = append([]byte(nil), a.state.lane.B64Bytes()...)
-	return true
-}

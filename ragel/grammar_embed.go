@@ -81,16 +81,16 @@ func (p *MachinePlan) program(role Role) *GrammarPlan {
 	}
 	return p.fields
 }
-func (c *MachineCursor) begin(role Role) { c.beginAt(role, c.pos) }
-func (c *MachineCursor) beginAt(role Role, start int) {
+func (c *MachineCursor) begin(role Role) {
 	p := c.plan.program(role)
 	c.stream.plan = p
-	_ = c.stream.Begin(role, start)
+	_ = c.stream.Begin(role, c.pos)
 	if int(role) < len(c.plan.guards) {
 		c.stream.guard = c.plan.guards[role]
 	}
 	if c.flow != nil {
-		c.flow.open(&c.stream, role, start, &c.nesting, c.flags)
+		c.flow.open(&c.stream, role, c.pos)
+		c.flow.field.id.Scope = c.nesting.scope()
 	}
 }
 
@@ -99,7 +99,8 @@ func (c *MachineCursor) beginFraming(role Role) {
 	s.plan = c.plan.fields
 	s.beginFraming(role, c.pos)
 	if c.flow != nil {
-		c.flow.open(s, role, c.pos, &c.nesting, c.flags)
+		c.flow.open(s, role, c.pos)
+		c.flow.field.id.Scope = c.nesting.scope()
 	}
 }
 

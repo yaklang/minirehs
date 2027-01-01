@@ -71,7 +71,7 @@ func (s *GrammarStream) longRawMatch(mc *wideMatchCtx, state uint16, n int) {
 }
 
 func compileWide(a *spanProgram, k *GrammarPlan, row *machineRow, id uint16, dec Projection) {
-	if a.word == nil || a.forms == nil || len(k.triggers) != 0 || k.terminal == nil || k.terminal.rollup == nil || !k.terminal.rollup.wideEntropy {
+	if a.word == nil || a.forms == nil || len(k.triggers) != 0 || k.terminal == nil || k.terminal.rollup == nil {
 		return
 	}
 	w := a.word
@@ -197,8 +197,8 @@ func (s *GrammarStream) longRawNonASCII(row *wideProgram, src []byte, b byte, po
 	activeProj := s.field.Active
 	if l.quote == 0 && !st.line && !st.block {
 		st.maybeLine = false
-		if !l.haveIdent && activeProj&(ProjectGroups|ProjectIslands) != 0 {
-			if activeProj&ProjectIslands != 0 {
+		if !l.haveIdent && activeProj&projectStruct != 0 {
+			if activeProj&(ProjectIslands|ProjectExpression) != 0 {
 				l.candidate = grammarHead{valid: true}
 			}
 			l.identStart, l.identRaw = v.Bytes, pos
@@ -285,7 +285,7 @@ func (s *GrammarStream) longRawNonASCII(row *wideProgram, src []byte, b byte, po
 }
 
 func (s *GrammarStream) longRaw(a *spanProgram, row *wideProgram, src []byte, b byte, pos int, f *flowRuntime, gap bool) (int, byte) {
-	if s.guard != nil || s.sequence != nil || s.hasSourceLane() || s.emitting() || s.escape.n != 0 || s.json.pending() {
+	if s.guard != nil || s.sequence != nil || s.emitting() || s.escape.n != 0 || s.json.pending() {
 		return 0, b
 	}
 	if !s.joined && s.field.Derived.View != RawView && (!s.derived.stopped || s.gramDecoderActive()) {
@@ -316,6 +316,17 @@ func (s *GrammarStream) longRaw(a *spanProgram, row *wideProgram, src []byte, b 
 				selected = x.liveSelector(pos)
 			}
 			if rawActAllowed {
+				if f == nil && (s.joined || s.field.Derived.View == RawView) && x.raw.roll != nil && x.raw.retireDead && (x.raw.roll.histogram || x.raw.roll.plan == nil) && x.raw.dist == nil && (x.raw.phrase == nil || x.raw.phrase.stopped) && (x.raw.exact == nil || x.raw.node == 0) {
+					var d wideActionWindow
+					if selected == nil {
+						d = bindWideActions(x, row, pos, capBytes)
+					} else {
+						d = bindLiveActions(x, row, capBytes)
+					}
+					if d.dst != nil {
+						return s.foldDeadActions(a, row, d, src, b, pos)
+					}
+				}
 				if f == nil && a.product != nil && (s.joined || s.field.Derived.View == RawView) && x.raw.roll != nil && x.raw.roll.histogram && x.raw.word == a.word && a.forms != nil && x.raw.forms == a.forms && a.forms.flat != nil && x.raw.dist == nil && (x.raw.phrase == nil || x.raw.phrase.stopped) && (x.raw.exact == nil || x.raw.node == 0) {
 					if off := a.product.start(l.ac[0], x.raw.run.base, a.word.stride); off != 0 {
 						var d wideActionWindow
@@ -358,7 +369,7 @@ func (s *GrammarStream) longRaw(a *spanProgram, row *wideProgram, src []byte, b 
 	} else if !s.terminalActive {
 		return 0, b
 	}
-	if r.word != a.word || r.forms == nil || r.forms != a.forms || r.dist != nil || r.exact != nil && r.node != 0 || r.phrase != nil && !r.phrase.stopped || hist == nil || !hist.histogram {
+	if r.word != a.word || r.forms == nil || r.forms != a.forms || r.dist != nil || r.exact != nil && r.node != 0 || r.phrase != nil && !r.phrase.stopped || hist == nil || (!hist.histogram && (hist.plan != nil || !r.retireDead)) {
 		return 0, b
 	}
 	var member *listScan
@@ -383,6 +394,9 @@ func (s *GrammarStream) longRaw(a *spanProgram, row *wideProgram, src []byte, b 
 		}
 	}
 
+	if r.retireDead && (hist.histogram || hist.plan == nil) {
+		return s.longRawDeadTerminal(a, row, src[:capBytes], b, pos, hist, f, member, spec, memberBaseOffset, rawAct, selected)
+	}
 	v := &s.field.Raw
 	j := s.plan.lex.combined
 	w := a.word
@@ -440,8 +454,8 @@ func (s *GrammarStream) longRaw(a *spanProgram, row *wideProgram, src []byte, b 
 				decimal && l.quote == 0 && !l.haveIdent && b-'0' <= 9 && !l.expr.number.hex && !l.expr.number.exp) {
 			l.right = 0
 			if !decimal && l.quote == 0 {
-				if !l.haveIdent && activeProj&(ProjectGroups|ProjectIslands) != 0 {
-					if islands {
+				if !l.haveIdent && activeProj&projectStruct != 0 {
+					if islands || activeProj&ProjectExpression != 0 {
 						l.candidate = grammarHead{valid: b < '0' || b > '9'}
 					}
 					l.identStart, l.identRaw = v.Bytes, pos+n
@@ -962,8 +976,8 @@ func (s *GrammarStream) longRaw(a *spanProgram, row *wideProgram, src []byte, b 
 			if !inCleanQuote {
 				switch fastKind {
 				case lanePlainAlpha:
-					if !l.haveIdent && activeProj&(ProjectGroups|ProjectIslands) != 0 {
-						if islands {
+					if !l.haveIdent && activeProj&projectStruct != 0 {
+						if islands || activeProj&ProjectExpression != 0 {
 							l.candidate = grammarHead{valid: true}
 						}
 						l.identStart, l.identRaw = i, pos+n
@@ -974,8 +988,8 @@ func (s *GrammarStream) longRaw(a *spanProgram, row *wideProgram, src []byte, b 
 						if v.Expr.State != Unsubscribed {
 							l.expr.number.start(GrammarSpan{pos + n, pos + n + 1, i, i + 1}, b, false)
 							l.candidate.valid = false
-						} else if activeProj&(ProjectGroups|ProjectIslands) != 0 {
-							if islands {
+						} else if activeProj&projectStruct != 0 {
+							if islands || activeProj&ProjectExpression != 0 {
 								l.candidate = grammarHead{valid: false}
 							}
 							l.identStart, l.identRaw = i, pos+n
@@ -983,7 +997,7 @@ func (s *GrammarStream) longRaw(a *spanProgram, row *wideProgram, src []byte, b 
 						}
 					}
 				case lanePlainSpace:
-					if activeProj&(ProjectGroups|ProjectIslands) != 0 {
+					if activeProj&projectStruct != 0 {
 						if l.haveIdent && (v.Expr.State != Unsubscribed || islands) {
 							l.endIdentifier(s, v, pos+n)
 						}
@@ -991,7 +1005,7 @@ func (s *GrammarStream) longRaw(a *spanProgram, row *wideProgram, src []byte, b 
 						if v.Expr.State != Unsubscribed {
 							l.expr.addGap(s, v, lop.exprGap, false)
 						}
-						if islands && l.candidate.valid {
+						if (islands || activeProj&ProjectExpression != 0) && l.candidate.valid {
 							if lop.islandGap != 0 {
 								l.candidate.gaps |= lop.islandGap
 							} else {
@@ -1000,7 +1014,7 @@ func (s *GrammarStream) longRaw(a *spanProgram, row *wideProgram, src []byte, b 
 						}
 					}
 				case lanePlainPunct:
-					if activeProj&(ProjectGroups|ProjectIslands) != 0 {
+					if activeProj&projectStruct != 0 {
 						if l.haveIdent && (v.Expr.State != Unsubscribed || islands) {
 							l.endIdentifier(s, v, pos+n)
 						}
@@ -1150,8 +1164,8 @@ func (s *GrammarStream) longRawDelayed(a *spanProgram, row *wideProgram, src []b
 				}
 				if l.quote == 0 && !st.line && !st.block {
 					st.maybeLine = false
-					if !l.haveIdent && activeProj&(ProjectGroups|ProjectIslands) != 0 {
-						if islands {
+					if !l.haveIdent && activeProj&projectStruct != 0 {
+						if islands || activeProj&ProjectExpression != 0 {
 							l.candidate = grammarHead{valid: true}
 						}
 						l.identStart, l.identRaw = v.Bytes, pos+n
@@ -1231,8 +1245,8 @@ func (s *GrammarStream) longRawDelayed(a *spanProgram, row *wideProgram, src []b
 			(l.quote != 0 || (!st.pending && !l.expr.pending && !l.expr.number.active && (l.haveIdent || b < '0' || b > '9' || v.Expr.State == Unsubscribed))) {
 			l.right = 0
 			if l.quote == 0 {
-				if !l.haveIdent && activeProj&(ProjectGroups|ProjectIslands) != 0 {
-					if islands {
+				if !l.haveIdent && activeProj&projectStruct != 0 {
+					if islands || activeProj&ProjectExpression != 0 {
 						l.candidate = grammarHead{valid: b < '0' || b > '9'}
 					}
 					l.identStart, l.identRaw = v.Bytes, pos+n
@@ -1618,8 +1632,8 @@ func (s *GrammarStream) longRawDelayed(a *spanProgram, row *wideProgram, src []b
 			i := v.Bytes
 			switch fastKind {
 			case lanePlainAlpha:
-				if !l.haveIdent && activeProj&(ProjectGroups|ProjectIslands) != 0 {
-					if islands {
+				if !l.haveIdent && activeProj&projectStruct != 0 {
+					if islands || activeProj&ProjectExpression != 0 {
 						l.candidate = grammarHead{valid: true}
 					}
 					l.identStart, l.identRaw = i, pos+n
@@ -1630,8 +1644,8 @@ func (s *GrammarStream) longRawDelayed(a *spanProgram, row *wideProgram, src []b
 					if v.Expr.State != Unsubscribed {
 						l.expr.number.start(GrammarSpan{pos + n, pos + n + 1, i, i + 1}, b, false)
 						l.candidate.valid = false
-					} else if activeProj&(ProjectGroups|ProjectIslands) != 0 {
-						if islands {
+					} else if activeProj&projectStruct != 0 {
+						if islands || activeProj&ProjectExpression != 0 {
 							l.candidate = grammarHead{valid: false}
 						}
 						l.identStart, l.identRaw = i, pos+n
@@ -1639,7 +1653,7 @@ func (s *GrammarStream) longRawDelayed(a *spanProgram, row *wideProgram, src []b
 					}
 				}
 			case lanePlainSpace:
-				if activeProj&(ProjectGroups|ProjectIslands) != 0 {
+				if activeProj&projectStruct != 0 {
 					if l.haveIdent && (v.Expr.State != Unsubscribed || islands) {
 						l.endIdentifier(s, v, pos+n)
 					}
@@ -1647,7 +1661,7 @@ func (s *GrammarStream) longRawDelayed(a *spanProgram, row *wideProgram, src []b
 					if v.Expr.State != Unsubscribed {
 						l.expr.addGap(s, v, lop.exprGap, false)
 					}
-					if islands && l.candidate.valid {
+					if (islands || activeProj&ProjectExpression != 0) && l.candidate.valid {
 						if lop.islandGap != 0 {
 							l.candidate.gaps |= lop.islandGap
 						} else {
@@ -1656,7 +1670,7 @@ func (s *GrammarStream) longRawDelayed(a *spanProgram, row *wideProgram, src []b
 					}
 				}
 			case lanePlainPunct:
-				if activeProj&(ProjectGroups|ProjectIslands) != 0 {
+				if activeProj&projectStruct != 0 {
 					if l.haveIdent && (v.Expr.State != Unsubscribed || islands) {
 						l.endIdentifier(s, v, pos+n)
 					}
@@ -1680,7 +1694,7 @@ func (s *GrammarStream) longRawDelayed(a *spanProgram, row *wideProgram, src []b
 				if v.Expr.State != Unsubscribed {
 					l.expr.masked(s, v, l, b, pos+n+1, was)
 				}
-			} else if activeProj&(ProjectGroups|ProjectIslands) != 0 {
+			} else if activeProj&projectStruct != 0 {
 				l.structureSymbol(s, v, b, pos+n, pos+n+1)
 			}
 		}

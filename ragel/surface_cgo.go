@@ -26,9 +26,27 @@ func buildSurfacePlanNative(t *surfaceTable, laneOps *[256]laneByteOp) *surfaceP
 		return nil
 	}
 	var kinds [32]bool
+	winByteOK := C.uint8_t(1)
 	for i := 0; i < 256; i++ {
 		b := byte(i)
-		cp.fops[i].win = C.uint64_t(syntaxWindowTable[i])
+		w := syntaxWindowTable[i]
+		cp.fops[i].win = C.uint64_t(w)
+		cp.win_lut[i] = C.uint64_t(w)
+		if i < 128 {
+			if (w &^ uint64(0x0101010101010101)) != 0 {
+				winByteOK = 0
+			} else {
+				var wb byte
+				for k := uint(0); k < 8; k++ {
+					if (w>>(8*k))&1 != 0 {
+						wb |= 1 << k
+					}
+				}
+				cp.win_byte[i] = C.uint8_t(wb)
+			}
+		} else if w != 0 {
+			winByteOK = 0
+		}
 		var mk byte = 255
 		if i < 128 {
 			cp.fops[i].bound = C.uint32_t(morphASCIIBound[i])
@@ -80,7 +98,21 @@ func buildSurfacePlanNative(t *surfaceTable, laneOps *[256]laneByteOp) *surfaceP
 		fop.morph_kind = C.uint8_t(mk)
 		fop.totals_mask = C.uint8_t(t.Totals[i])
 		cp.utf8_class[i] = C.uint8_t(utf8DFAClass[i])
+		if i < 128 {
+			if (fl & C.RAGEL_SOP_FAST_LANE) == 0 {
+				bit := C.uint8_t(1 << (uint(i) >> 4))
+				cp.lean_lo[i&0xf] |= bit
+				cp.lean_hi[i>>4] |= bit
+			}
+			if syntaxWindowTable[i] != 0 {
+				cp.win_mask[i>>6] |= C.uint64_t(uint64(1) << (uint(i) & 63))
+				bit := C.uint8_t(1 << (uint(i) >> 4))
+				cp.win_lo[i&0xf] |= bit
+				cp.win_hi[i>>4] = bit
+			}
+		}
 	}
+	cp.win_byte_ok = winByteOK
 	for i := 0; i < len(utf8DFATrans); i++ {
 		cp.utf8_trans[i] = C.uint8_t(utf8DFATrans[i])
 	}
@@ -277,6 +309,10 @@ func (s *GrammarStream) runSurfaceOnlyNativeCore(row *machineRow, id uint16, uni
 	if !universal {
 		rowPtr = (*C.uint16_t)(unsafe.Pointer(&row.table[0]))
 	}
+	var leanFlag C.int
+	if s.leanSurface {
+		leanFlag = 1
+	}
 	n := int(C.ragel_surface_only_run(
 		np.cp,
 		(*C.uint8_t)(unsafe.Pointer(&src[0])),
@@ -290,6 +326,7 @@ func (s *GrammarStream) runSurfaceOnlyNativeCore(row *machineRow, id uint16, uni
 		(*C.intptr_t)(unsafe.Pointer(counts)),
 		(*C.uint8_t)(unsafe.Pointer(classes)),
 		(*C.uint64_t)(unsafe.Pointer(edges)),
+		leanFlag,
 	))
 	runtime.KeepAlive(np)
 	if n == 0 {

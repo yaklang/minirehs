@@ -272,7 +272,7 @@ void ragel_c_prog_free(ragel_c_prog *p) {
         free(p->s_dfas[i].eof_end);
     }
     free(p->ac_class_pair_col);
-    free(p->plain_pairs);
+    free(p->plain_pred2);
     free(p->ac_hot2);
     free(p->morph_prog.vocab_tab);
     free(p->morph_prog.steps);
@@ -375,6 +375,10 @@ enum {
     AC_LOCAL_BIND = 1u << 14, AC_SLOT_BITS = 7, AC_SLOT_MASK = (1u << AC_SLOT_BITS) - 1u,
     AC_LOCAL_MASK = AC_DIRECT_FLAG | AC_LOCAL_BIND,
     AC_LOCAL_GROUP = AC_LOCAL_BIND | (1u << 13), AC_COUNT_UNGUARDED = 1u << 12,
+    AC_GROUP_KIND_MASK = AC_DIRECT_FLAG | AC_LOCAL_GROUP,
+    AC_GROUP_TRIM = 1u << 12,
+    AC_GROUP_RDFA = 1u << 11,
+    AC_GROUP_HAS_LEAF = 1u << 10,
     AC_LITERAL_LEN_MASK = (1u << 5) - 1u,
     AC_PREFIX_RANGE = 1u << 13, AC_RANGE_BITS = 6, AC_RANGE_MASK = (1u << AC_RANGE_BITS) - 1u
 };
@@ -398,9 +402,45 @@ static uint16_t ragel_first_range(const ragel_c_glushkov *g, uint64_t init) {
 // A suffix group is indivisible. Flags, counters and categories are
 // local to the track. Evaluate the ordered group before product effects.
 // Neither chain storage nor changes to scanner control are allowed.
+// Trim-suffix entries (no-ops when followed by non-trim bytes) and
+// restart-DFA entries (no-ops when guarded out or immediately dead on the
+// next byte) are classified into AC_GROUP_* sub-bits for ragel_prefix_effects.
 static int ragel_local_leaf(const ragel_c_ac_out *out,
                             const ragel_c_pure_bind *binds, uint32_t binds_len,
-                            const ragel_c_guard *guards, uint32_t guards_len) {
+                            const ragel_c_guard *guards, uint32_t guards_len,
+                            uint16_t *group_bits) {
+    if (out->kind == RAGEL_AC_TRIM_SUFFIX) {
+        *group_bits |= AC_GROUP_TRIM;
+        return 1;
+    }
+    if (out->kind == RAGEL_AC_YIELD) {
+        if (out->bind_start >= out->bind_end || out->bind_end > binds_len) return 0;
+        for (uint32_t j = out->bind_start; j < out->bind_end; ++j) {
+            const ragel_c_pure_bind *b = &binds[j];
+            if (b->adv_start != b->adv_end || b->ent_start != b->ent_end ||
+                b->g_op || b->capture_end || b->mutates_fence ||
+                b->can_complete_chain || b->guard_end > guards_len) return 0;
+            if (b->has_action) {
+                if (!b->restart_dfa || b->restart_dfa > RAGEL_MAX_PRODS) return 0;
+                for (uint32_t g = b->guard_start; g < b->guard_end; ++g) {
+                    unsigned kind = guards[g].kind;
+                    if (kind == RAGEL_GUARD_OFFSET_BELOW_REG ||
+                        kind == RAGEL_GUARD_FLAG_CLEAR ||
+                        kind == RAGEL_GUARD_CHAIN_UNFENCED_HIT ||
+                        kind > RAGEL_GUARD_TAG_ATTRIBUTE) return 0;
+                }
+                *group_bits |= AC_GROUP_RDFA;
+            } else {
+                if (b->restart_dfa) return 0;
+                for (uint32_t g = b->guard_start; g < b->guard_end; ++g) {
+                    unsigned kind = guards[g].kind;
+                    if (kind == RAGEL_GUARD_CHAIN_UNFENCED_HIT || kind > RAGEL_GUARD_TAG_ATTRIBUTE) return 0;
+                }
+                *group_bits |= AC_GROUP_HAS_LEAF;
+            }
+        }
+        return 1;
+    }
     if (out->kind != RAGEL_AC_PURE_LEAF || out->bind_end > binds_len) return 0;
     for (uint32_t j = out->bind_start; j < out->bind_end; ++j) {
         const ragel_c_pure_bind *b = &binds[j];
@@ -412,6 +452,7 @@ static int ragel_local_leaf(const ragel_c_ac_out *out,
             if (kind == RAGEL_GUARD_CHAIN_UNFENCED_HIT || kind > RAGEL_GUARD_TAG_ATTRIBUTE) return 0;
         }
     }
+    *group_bits |= AC_GROUP_HAS_LEAF;
     return 1;
 }
 
@@ -448,8 +489,9 @@ int ragel_c_prog_set_ac_outputs(
             // output. Saturate at capacity + 1 so overflow always yields.
             uint8_t pure = 1, spawns = 0;
             int local = 1;
+            uint16_t group_bits = 0;
             for (uint32_t oi = os; oi < oe; oi++) {
-                if (local) local = ragel_local_leaf(&out_flat[oi], binds, binds_len, guards, guards_len);
+                if (local) local = ragel_local_leaf(&out_flat[oi], binds, binds_len, guards, guards_len, &group_bits);
                 uint8_t k = out_flat[oi].kind;
                 if (k == RAGEL_AC_GLUSHKOV && out_flat[oi].can_continue && spawns <= RAGEL_INLINE_RUNNERS)
                     spawns++;
@@ -465,7 +507,7 @@ int ragel_c_prog_set_ac_outputs(
             }
             // Keep one compact instruction for single flags and counts.
             // Other local groups reuse the original, ordered binding ranges.
-            p->ac_plan[s] = local ? AC_LOCAL_GROUP : (pure | (spawns << 1));
+            p->ac_plan[s] = local ? (uint16_t)(AC_LOCAL_GROUP | group_bits) : (uint16_t)(pure | (spawns << 1));
             const ragel_c_ac_out *ent = &out_flat[os];
             if (oe == os + 1 && pure && spawns == 1 && ent->kind == RAGEL_AC_GLUSHKOV &&
                 !ent->has_pre_class && !ent->case_exact && !ent->lead_zw && !ent->has_cond_accept &&
@@ -474,7 +516,7 @@ int ragel_c_prog_set_ac_outputs(
                 if (range) p->ac_plan[s] = range;
                 continue;
             }
-            if (!local || oe != os + 1 || ent->case_exact ||
+            if (!local || group_bits != AC_GROUP_HAS_LEAF || oe != os + 1 || ent->case_exact ||
                 ent->lit_len > AC_LITERAL_LEN_MASK || ent->bind_end != ent->bind_start + 1 ||
                 ent->bind_start >= binds_len) continue;
             const ragel_c_pure_bind *pb = &binds[ent->bind_start];
@@ -719,20 +761,20 @@ int ragel_c_prog_set_trie(
 }
 
 // Five-bit alphabets have 1024 pair columns. Fold identical columns
-// into a byte index when that saves space. A pair that needs ordered
-// dispatch is a distinct transition, just like any destination state.
-static void ragel_pack_product(ragel_c_prod *pr) {
-    enum { WIDTH = 1024, MAX_COLUMNS = 256 };
-    if (pr->alpha_shift != 5 || pr->num_states < 2) return;
-    uint8_t index[WIDTH];
+// into a byte index when that saves space, then transpose into a
+// power-of-two state-major layout [state << trans2_shift | col] so
+// hot states stay L1D-resident without integer multiplies.
+static int ragel_pack_product(ragel_c_prod *pr) {
+    enum { MAX_WIDTH = 1024, MAX_COLUMNS = 256 };
+    if ((pr->alpha_shift != 5 && pr->alpha_shift != 4) || pr->num_states < 2) return 0;
+    const unsigned width = 1u << (2u * pr->alpha_shift);
+    const unsigned max_cols = (pr->alpha_shift == 5) ? 256u : 128u;
+    uint8_t index[MAX_WIDTH];
     unsigned representatives[MAX_COLUMNS], count = 0;
-    // Independent weighted terms let the compiler reduce a column in
-    // parallel. A checksum match only nominates a column for memcmp,
-    // including every ordered stop and every ordinary destination.
     const unsigned n = pr->num_states;
     const size_t bytes = n * sizeof(*pr->trans2);
     uint32_t hashes[MAX_COLUMNS];
-    for (unsigned c = 0; c < WIDTH; ++c) {
+    for (unsigned c = 0; c < width; ++c) {
         const uint16_t *column = pr->trans2 + c * n;
         uint32_t hash = 0;
         for (unsigned i = 0; i < n; ++i) hash += (i + 1u) * column[i];
@@ -742,20 +784,52 @@ static void ragel_pack_product(ragel_c_prod *pr) {
                 !memcmp(column, pr->trans2 + representatives[j] * n, bytes)) break;
         }
         if (j == count) {
-            if (count == MAX_COLUMNS) return;
+            if (count == max_cols) return 0;
             hashes[count] = hash;
             representatives[count++] = c;
         }
         index[c] = (uint8_t)j;
     }
-    uint16_t *packed = malloc(count * bytes + sizeof(index));
-    if (!packed) return;
-    pr->pair_index = (uint8_t *)(packed + count * n);
-    memcpy(pr->pair_index, index, sizeof(index));
-    for (unsigned c = 0; c < count; ++c)
-        memcpy(packed + c * n, pr->trans2 + representatives[c] * n, bytes);
+    uint8_t sh = 0u;
+    while ((1u << sh) < count) sh++;
+    const size_t stride2 = (size_t)1u << sh;
+    uint16_t *packed = (uint16_t *)malloc((size_t)n * stride2 * sizeof(uint16_t) + width);
+    if (!packed) return 0;
+    pr->pair_index = (uint8_t *)(packed + (size_t)n * stride2);
+    memcpy(pr->pair_index, index, width);
+    for (unsigned s = 0; s < n; ++s) {
+        uint16_t *dst = packed + (size_t)s * stride2;
+        for (unsigned c = 0; c < count; ++c) {
+            dst[c] = pr->trans2[(size_t)representatives[c] * n + s];
+        }
+        for (size_t c = count; c < stride2; ++c) {
+            dst[c] = 0xFFFFu;
+        }
+    }
     free(pr->trans2);
     pr->trans2 = packed;
+    pr->trans2_shift = sh;
+    return 1;
+}
+
+static void ragel_transpose_trans2_inplace(ragel_c_prod *pr, uint8_t sh) {
+    const size_t n = pr->num_states;
+    const size_t stride2 = (size_t)1u << sh;
+    uint16_t *sm = (uint16_t *)malloc(n * stride2 * sizeof(uint16_t));
+    if (!sm) {
+        free(pr->trans2);
+        pr->trans2 = NULL;
+        return;
+    }
+    for (size_t s = 0; s < n; ++s) {
+        uint16_t *dst = sm + s * stride2;
+        for (size_t col = 0; col < stride2; ++col) {
+            dst[col] = pr->trans2[col * n + s];
+        }
+    }
+    free(pr->trans2);
+    pr->trans2 = sm;
+    pr->trans2_shift = sh;
 }
 
 int ragel_c_prog_add_prod(
@@ -816,7 +890,9 @@ int ragel_c_prog_add_prod(
             }
         }
     }
-    if (p->num_prods <= 2 && pr->trans2) ragel_pack_product(pr);
+    int packed_sm = 0;
+    if (p->num_prods <= 2 && pr->trans2) packed_sm = ragel_pack_product(pr);
+    if (!packed_sm && pr->trans2) ragel_transpose_trans2_inplace(pr, (uint8_t)(2u * shift));
     if (p->num_prods == 2 && shift <= 7) {
         for (unsigned b = 0; b < 256; ++b)
             p->byte_props[b] |= ((uint32_t)(alpha_map[b] & 0x7fu)) << BYTE_PROD_SHIFT;
@@ -852,6 +928,34 @@ int ragel_c_prog_set_standalone_dfa(
     pr->dead_state = RAGEL_DEAD_DFA_STATE;
     memcpy(pr->alpha_map, alpha_map, 256);
     pr->num_states = trans_len >> shift;
+    if (pr->num_states > 0 && pr->num_states <= 1024 && shift <= 5) {
+        uint32_t stride = 1u << shift;
+        uint32_t stride2 = 1u << (2u * shift);
+        pr->trans2 = (uint16_t *)malloc((size_t)pr->num_states * (size_t)stride2 * sizeof(uint16_t));
+        if (pr->trans2) {
+            const uint32_t n = pr->num_states;
+            for (uint32_t c0 = 0; c0 < stride; ++c0) {
+                uint16_t *group = pr->trans2 + c0 * stride * n;
+                for (uint32_t s = 0; s < n; ++s) {
+                    uint32_t v0 = pr->trans[s * stride + c0];
+                    if (s == pr->dead_state || (v0 & 0x80000000u) || v0 == pr->dead_state) {
+                        for (uint32_t c1 = 0; c1 < stride; ++c1) {
+                            group[c1 * n + s] = 0xFFFFu;
+                        }
+                    } else {
+                        const uint32_t *next_row = pr->trans + (size_t)v0 * stride;
+                        for (uint32_t c1 = 0; c1 < stride; ++c1) {
+                            uint32_t v1 = next_row[c1];
+                            group[c1 * n + s] = ((v1 & 0x80000000u) || v1 == pr->dead_state)
+                                ? 0xFFFFu : (uint16_t)v1;
+                        }
+                    }
+                }
+            }
+            int packed_sm = ragel_pack_product(pr);
+            if (!packed_sm && pr->trans2) ragel_transpose_trans2_inplace(pr, (uint8_t)(2u * shift));
+        }
+    }
     p->pure_dfa_mask |= 1ULL << dfa_id;
     return 0;
 }
@@ -970,10 +1074,11 @@ enum {
     PAIR_DECODE = PAIR_HEX | PAIR_COMMENT | PAIR_DQUOTE | PAIR_SQUOTE | PAIR_BRACE | PAIR_OTHER,
     // Bit 15 in each half is outside the event mask.
     PAIR_SPACE = 15, PAIR_PLUS = 31,
-    PAIR_AC = 32, PAIR_P0 = 40, PAIR_P1 = 48, PAIR_ROOT = 56
+    PAIR_AC = 32, PAIR_P0 = 40, PAIR_P1 = 48, PAIR_ROOT = 56, PAIR_P2 = 56
 };
 
 static void ragel_compile_plain(ragel_c_prog *p) {
+    const int use_p2 = (p->plain_pred2 != NULL);
     for (unsigned b = 0; b < 256; b++) {
         unsigned prop = p->byte_props[b];
         unsigned head = prop & PAIR_START;
@@ -998,80 +1103,38 @@ static void ragel_compile_plain(ragel_c_prog *p) {
         if (b == 0x27) tail |= PAIR_SQUOTE;
         if (b == '{' || b == 0x8a || b == 0x8d || b == 0xbb || b == 0xbc || b == 0xbf)
             tail |= PAIR_BRACE;
-        // The low byte of the root transition always names a valid row:
-        // truncation removes the output bit and can only lower the index.
-        // It is used exclusively to predict an incoming state.
+        // When plain_pred2 is present, bits 56..63 carry prods[2].alpha_map[b]
+        // (PAIR_P2) so 2-byte product loops never reload data[i]/alpha_map.
+        // Without plain_pred2, bits 56..63 hold the root AC transition (PAIR_ROOT).
+        uint64_t hi8 = use_p2
+            ? (p->num_prods > 2 ? (uint64_t)p->prods[2].alpha_map[b] : UINT64_C(0))
+            : (uint64_t)(uint8_t)ragel_ac16_at(p, 0, p->ac_alpha_map[b]);
         p->plain_props[b] = head | (tail << 16) |
             ((uint64_t)p->ac_alpha_map[b] << PAIR_AC) |
             ((uint64_t)p->prods[0].alpha_map[b] << PAIR_P0) |
             ((uint64_t)p->prods[1].alpha_map[b] << PAIR_P1) |
             ((uint64_t)(b == ' ') << PAIR_SPACE) | ((uint64_t)(b == '+') << PAIR_PLUS) |
-            ((uint64_t)(uint8_t)ragel_ac16_at(p, 0, p->ac_alpha_map[b]) << PAIR_ROOT);
+            (hi8 << PAIR_ROOT);
     }
 }
 
 #ifdef RAGEL_BLOCK_STATS
-// Keep the two potential events separate. Line and decoder leads can
-// be disabled independently, and short quote handling has its own gate.
-enum {
-    ADJ_P0 = 16, ADJ_EVENT = 26, ADJ_X = 32, ADJ_Y = 40, ADJ_P1 = 48,
-    ADJ_COLUMN_MASK = 1023
-};
-static const uint32_t ragel_adj_seen = (1u << PAIR_SPACE) | (1u << PAIR_PLUS);
-static inline uint32_t ragel_adj_events(uint32_t flags) {
-    return ((!!(flags & PAIR_START)) |
-            ((!!(flags & PAIR_LINE)) << 1) |
-            ((!!(flags & (PAIR_HEX | PAIR_COMMENT | PAIR_BRACE | PAIR_OTHER))) << 2) |
-            ((!!(flags & (PAIR_DQUOTE | PAIR_SQUOTE))) << 3)) << ADJ_EVENT;
-}
-
-static unsigned ragel_adj_column(const ragel_c_prod *pr, uint8_t x, uint8_t y) {
-    if (!pr->trans2) return 0;
-    if (pr->alpha_shift > 5 || (pr->alpha_map[x] | pr->alpha_map[y]) >= (1u << pr->alpha_shift))
-        return ADJ_COLUMN_MASK + 1;
-    unsigned col = ((unsigned)pr->alpha_map[x] << pr->alpha_shift) | pr->alpha_map[y];
-    return pr->pair_index ? pr->pair_index[col] : col;
-}
-
-// A large 16-bit AC can share one read-only pair plan across all lanes.
-// Limit its 512 KiB cost to 1/8 of the transition matrix. Never store
-// dynamic state or rule outputs. The low 15 bits are a prediction only.
+// Compact 2-step AC root predictor [cx * ac_ascii_stride + cy] -> next_state.
+// Fits cleanly in L1D (~12 KiB for stride=78 vs 512 KiB for full 64K byte pairs)
+// while keeping exact 2-step AC speculation and eliminating the second pair load.
 static void ragel_compile_adjacent(ragel_c_prog *p) {
-    // The predictor uses only the low byte of a root state. At this
-    // size even the widest alphabet has more than 256 complete rows.
-    if (p->plain_pairs || p->ac16_cells < (1u << 21)) return;
-    uint64_t *table = malloc(65536 * sizeof(*table));
+    if (p->plain_pred2 || !p->ac_trans16 || p->ac_num_states == 0 ||
+        p->ac_ascii_stride == 0 || p->ac_ascii_stride > 256) return;
+    const uint32_t s = p->ac_ascii_stride;
+    uint16_t *table = malloc((size_t)s * s * sizeof(*table));
     if (!table) return;
-    for (uint32_t i = 0; i < 65536; i++) {
-        uint16_t word = (uint16_t)i;
-        const uint8_t *in = (const uint8_t *)&word;
-        uint64_t x = p->plain_props[in[0]], y = p->plain_props[in[1]];
-        unsigned a = (uint8_t)(x >> PAIR_AC), b = (uint8_t)(y >> PAIR_AC);
-        unsigned root = (uint8_t)(x >> PAIR_ROOT);
-        unsigned next = ragel_ac16_at(p, root, b) & 0x7fffu;
-        uint32_t ev = ragel_adj_events((uint32_t)(x & (y >> 16)));
-        if (a >= p->ac_ascii_stride || b >= p->ac_ascii_stride) {
-            a = 0;
-            b = 0;
-            ev |= 1u << ADJ_EVENT;
+    for (uint32_t cx = 0; cx < s; cx++) {
+        uint32_t root = ragel_ac16_at(p, 0, (uint8_t)cx) & 0x7fffu;
+        for (uint32_t cy = 0; cy < s; cy++) {
+            table[cx * s + cy] = (uint16_t)(ragel_ac16_at(p, root, (uint8_t)cy) & 0x7fffu);
         }
-        uint64_t u = ragel_adj_column(&p->prods[0], in[0], in[1]);
-        uint64_t v = ragel_adj_column(&p->prods[1], in[0], in[1]);
-        if ((u | v) > ADJ_COLUMN_MASK) {
-            free(table);
-            return;
-        }
-        table[i] = next | ((x | y) & ragel_adj_seen) |
-                   (u << ADJ_P0) | (v << ADJ_P1) | ((uint64_t)a << ADJ_X) | ((uint64_t)b << ADJ_Y) |
-                   ev;
     }
-    p->plain_pairs = table;
-}
-
-static inline uint16_t ragel_adj_key(const uint8_t *data) {
-    uint16_t word;
-    memcpy(&word, data, sizeof(word));
-    return word;
+    p->plain_pred2 = table;
 }
 #endif
 
@@ -1158,10 +1221,10 @@ void ragel_c_prog_finalize(ragel_c_prog *p) {
 
     if (p->ac_use32 || !p->ac_trans16) return;
 
-    ragel_compile_plain(p);
 #ifdef RAGEL_BLOCK_STATS
     ragel_compile_adjacent(p);
 #endif
+    ragel_compile_plain(p);
     // Product loops keep the intermediate state and need no compressed
     // pair matrix. Only build one when all AC-only transitions fit.
     if (p->ac_num_states == 0 || p->ac_num_states > 96u) return;
@@ -3005,6 +3068,16 @@ static inline RAGEL_FORCEINLINE uint64_t ragel_dfas_step(
                                  in_fence, flags16, unf_flags16, slots128, regs128);
 }
 
+#if defined(__clang__)
+#pragma STDC FP_CONTRACT OFF
+static inline double ragel_win24_finish(double sum) {
+    /* STDC FP_CONTRACT OFF forbids FMA contraction without a stack spill barrier. */
+    double scaled = sum * (1.0 / 24.0);
+    double h = ragel_win24_log2_24 - scaled;
+    return h < 0.0 ? 0.0 : h;
+}
+#pragma STDC FP_CONTRACT DEFAULT
+#else
 static inline double ragel_win24_finish(double sum) {
     /* volatile rounding barrier: forbid FMA contraction (GCC defaults to -ffp-contract=fast on
      * arm64), keeping C99 bit-exact with the Pure-Go float64() barrier on every GOARCH. */
@@ -3012,6 +3085,7 @@ static inline double ragel_win24_finish(double sum) {
     double h = ragel_win24_log2_24 - scaled;
     return h < 0.0 ? 0.0 : h;
 }
+#endif
 
 // All consumers see the windows in input order, including the first
 // and last quantized values when content statistics are requested.
@@ -3027,15 +3101,6 @@ static inline void ragel_win24_commit(ragel_c_scan_state *st, ragel_c_content *c
     if (h < st->min_win_entropy) st->min_win_entropy = h;
     if (h > st->max_win_entropy) st->max_win_entropy = h;
     st->has_win_entropy = 1;
-}
-
-static inline double ragel_win24_reduce(const uint8_t *counts, uint32_t repeated) {
-    double sum = 0.0;
-    for (repeated &= ~1u; repeated; repeated &= repeated - 1) {
-        unsigned slot = __builtin_ctz(repeated);
-        sum += ragel_win24_clog2c[counts[slot]];
-    }
-    return ragel_win24_finish(sum);
 }
 
 static RAGEL_NOINLINE double ragel_win24_entropy(const uint8_t *seg, uint8_t *f) {
@@ -3057,7 +3122,12 @@ static RAGEL_NOINLINE double ragel_win24_entropy(const uint8_t *seg, uint8_t *f)
         repeated |= 1u << first;
     }
     memset(f, 0, 256);
-    return ragel_win24_reduce(counts, repeated);
+    double sum = 0.0;
+    for (repeated &= ~1u; repeated; repeated &= repeated - 1) {
+        unsigned slot = __builtin_ctz(repeated);
+        sum += ragel_win24_clog2c[counts[slot]];
+    }
+    return ragel_win24_finish(sum);
 }
 
 
@@ -3166,7 +3236,7 @@ static inline RAGEL_FORCEINLINE void ragel_b64_step(const ragel_c_prog *p, ragel
     }
 }
 
-static RAGEL_NOINLINE void ragel_morph_bracket_quote(ragel_c_scan_state *st, uint8_t mb, uint8_t b) {
+static inline RAGEL_FORCEINLINE void ragel_morph_bracket_quote(ragel_c_scan_state *st, uint8_t mb, uint8_t b) {
     st->prev_case = 0;
     switch (mb) {
         case 3:
@@ -3213,37 +3283,52 @@ static RAGEL_NOINLINE void ragel_morph_bracket_quote(ragel_c_scan_state *st, uin
 // Consecutive 24-byte windows at stride 12 share one complete half.
 // Retain that half's bytes, frequencies and preceding occurrence tags
 // in registers. Each new half supplies just 12 bytes, including at EOF.
-static RAGEL_NOINLINE void ragel_win24_run(
-    const uint8_t *data, ragel_c_scan_state *st, unsigned windows, ragel_c_content *content
-) {
-    // Zero means unseen. A run in a field of at most 512 bytes has at
-    // most 42 halves, so one-based half numbers fit without wrapping.
-    uint8_t last[256] = {0};
-    uint8x16_t left = vdupq_n_u8(0), left_freq = left, left_prev = left;
-    for (unsigned j = 0; j <= windows; ++j) {
-        uint8x16_t right = vdupq_n_u8(0), right_freq = right, right_prev = right;
-        memcpy(&right, data + 12 * j, 12);
-        uint8x16_t total = left_freq;
 #if defined(__clang__)
-#pragma clang loop unroll(full)
-#elif defined(__GNUC__) && __GNUC__ >= 8
-#pragma GCC unroll 12
+#pragma STDC FP_CONTRACT OFF
 #endif
-        for (unsigned k = 0; k < 12; ++k) {
-            uint8_t b = right[k];
-            right_prev[k] = last[b];
-            last[b] = (uint8_t)(j + 1);
-            // Subtracting an equality mask increments matching lanes.
-            uint8x16_t key = vdupq_n_u8(b);
-            right_freq = vsubq_u8(right_freq, vceqq_u8(right, key));
-            total = vsubq_u8(total, vceqq_u8(left, key));
-        }
+static RAGEL_NOINLINE void ragel_win24_run(
+    const uint8_t *data, uint8_t *last, ragel_c_scan_state *st, unsigned windows, ragel_c_content *content
+) {
+    // Zero means unseen. Reuse caller's zeroed 256-byte histogram to avoid
+    // stack zeroing; defer log2 finish to two calls when content == NULL.
+    uint8x16_t left = vdupq_n_u8(0), left_freq = left, left_prev = left;
+    double min_sum = 1e30, max_sum = -1.0;
+    const uint8x16_t one = vdupq_n_u8(1);
+    for (unsigned j = 0; j <= windows; ++j) {
+        const uint8_t *rp = data + 12 * j;
+        uint8x16_t right = vdupq_n_u8(0);
+        memcpy(&right, rp, 12);
+        uint8_t tag = (uint8_t)(j + 1);
+        uint64_t p_lo = 0, p_hi = 0;
+#define WIN24_RP_LO(k) do { uint8_t _b = rp[k]; p_lo |= (uint64_t)last[_b] << ((k) * 8); last[_b] = tag; } while (0)
+#define WIN24_RP_HI(k) do { uint8_t _b = rp[8 + (k)]; p_hi |= (uint64_t)last[_b] << ((k) * 8); last[_b] = tag; } while (0)
+        WIN24_RP_LO(0); WIN24_RP_LO(1); WIN24_RP_LO(2); WIN24_RP_LO(3);
+        WIN24_RP_LO(4); WIN24_RP_LO(5); WIN24_RP_LO(6); WIN24_RP_LO(7);
+        WIN24_RP_HI(0); WIN24_RP_HI(1); WIN24_RP_HI(2); WIN24_RP_HI(3);
+#undef WIN24_RP_LO
+#undef WIN24_RP_HI
+        uint8x16_t right_prev = vreinterpretq_u8_u64(vcombine_u64(vcreate_u64(p_lo), vcreate_u64(p_hi)));
+        // Pure NEON lane broadcasts + balanced reduction tree (avoids GPR->NEON
+        // dup stalls and the 12-deep serial vsubq dependency chain).
+#define WIN24_ER(k) vceqq_u8(right, vdupq_laneq_u8(right, k))
+#define WIN24_EL(k) vceqq_u8(left,  vdupq_laneq_u8(right, k))
+        uint8x16_t r0 = vaddq_u8(vaddq_u8(WIN24_ER(0), WIN24_ER(1)), WIN24_ER(2));
+        uint8x16_t r1 = vaddq_u8(vaddq_u8(WIN24_ER(3), WIN24_ER(4)), WIN24_ER(5));
+        uint8x16_t r2 = vaddq_u8(vaddq_u8(WIN24_ER(6), WIN24_ER(7)), WIN24_ER(8));
+        uint8x16_t r3 = vaddq_u8(vaddq_u8(WIN24_ER(9), WIN24_ER(10)), WIN24_ER(11));
+        uint8x16_t right_freq = vreinterpretq_u8_s8(
+            vnegq_s8(vreinterpretq_s8_u8(vaddq_u8(vaddq_u8(r0, r1), vaddq_u8(r2, r3))))
+        );
         if (j) {
+            uint8x16_t l0 = vaddq_u8(vaddq_u8(WIN24_EL(0), WIN24_EL(1)), WIN24_EL(2));
+            uint8x16_t l1 = vaddq_u8(vaddq_u8(WIN24_EL(3), WIN24_EL(4)), WIN24_EL(5));
+            uint8x16_t l2 = vaddq_u8(vaddq_u8(WIN24_EL(6), WIN24_EL(7)), WIN24_EL(8));
+            uint8x16_t l3 = vaddq_u8(vaddq_u8(WIN24_EL(9), WIN24_EL(10)), WIN24_EL(11));
+            uint8x16_t total = vsubq_u8(left_freq, vaddq_u8(vaddq_u8(l0, l1), vaddq_u8(l2, l3)));
             // A previous tag below j means first occurrence in this
             // window. For a first occurrence on the right, its local
             // frequency already covers the whole window.
             uint8x16_t start = vdupq_n_u8((uint8_t)j);
-            uint8x16_t one = vdupq_n_u8(1);
             uint32_t mask = raw_bits_pair(
                 vandq_u8(vcltq_u8(left_prev, start), vcgtq_u8(total, one)),
                 vandq_u8(vcltq_u8(right_prev, start), vcgtq_u8(right_freq, one))
@@ -3251,17 +3336,45 @@ static RAGEL_NOINLINE void ragel_win24_run(
             uint8_t freq[32];
             vst1q_u8(freq, total);
             vst1q_u8(freq + 16, right_freq);
-            // Visit only repeated bytes, still in first-occurrence order.
-            double sum = 0;
-            for (; mask; mask &= mask - 1)
-                sum += ragel_win24_clog2c[freq[__builtin_ctz(mask)]];
-            ragel_win24_commit(st, content, ragel_win24_finish(sum));
+            freq[31] = 0;
+            // Visit only repeated bytes in exact first-occurrence order;
+            // 4-way sentinel unroll reduces unpredictable loop-exit branches.
+            double sum = 0.0;
+            if (mask) {
+                const uint32_t sent = 1u << 31;
+                do {
+                    uint32_t b0 = (uint32_t)__builtin_ctz(mask); mask &= mask - 1;
+                    uint32_t b1 = (uint32_t)__builtin_ctz(mask | sent); mask &= mask - 1;
+                    uint32_t b2 = (uint32_t)__builtin_ctz(mask | sent); mask &= mask - 1;
+                    uint32_t b3 = (uint32_t)__builtin_ctz(mask | sent); mask &= mask - 1;
+                    sum += ragel_win24_clog2c[freq[b0]];
+                    sum += ragel_win24_clog2c[freq[b1]];
+                    sum += ragel_win24_clog2c[freq[b2]];
+                    sum += ragel_win24_clog2c[freq[b3]];
+                } while (mask);
+            }
+            if (content != NULL) {
+                ragel_win24_commit(st, content, ragel_win24_finish(sum));
+            } else {
+                if (sum < min_sum) min_sum = sum;
+                if (sum > max_sum) max_sum = sum;
+            }
         }
+#undef WIN24_ER
+#undef WIN24_EL
         left = right;
         left_freq = right_freq;
         left_prev = right_prev;
     }
+    memset(last, 0, 256);
+    if (content == NULL) {
+        ragel_win24_commit(st, NULL, ragel_win24_finish(max_sum));
+        ragel_win24_commit(st, NULL, ragel_win24_finish(min_sum));
+    }
 }
+#if defined(__clang__)
+#pragma STDC FP_CONTRACT DEFAULT
+#endif
 #endif
 
 // In each band of twelve, a byte belongs to one or two adjacent windows.
@@ -3323,51 +3436,92 @@ static RAGEL_NOINLINE void ragel_win24_overlap(
         c &= c - 1;
         d &= d - 1;
     }
-    const double h[4] = {ragel_win24_finish(sa), ragel_win24_finish(sb),
-                         ragel_win24_finish(sc), ragel_win24_finish(sd)};
-    for (unsigned j = 0; j < 3u + four; ++j)
-        ragel_win24_commit(st, content, h[j]);
+    if (content != NULL) {
+        const double h[4] = {ragel_win24_finish(sa), ragel_win24_finish(sb),
+                             ragel_win24_finish(sc), ragel_win24_finish(sd)};
+        for (unsigned j = 0; j < 3u + four; ++j)
+            ragel_win24_commit(st, content, h[j]);
+    } else {
+        double lo = sa < sb ? sa : sb;
+        double hi = sa > sb ? sa : sb;
+        if (sc < lo) lo = sc;
+        if (sc > hi) hi = sc;
+        if (four) {
+            if (sd < lo) lo = sd;
+            if (sd > hi) hi = sd;
+        }
+        ragel_win24_commit(st, NULL, ragel_win24_finish(hi));
+        ragel_win24_commit(st, NULL, ragel_win24_finish(lo));
+    }
 }
 
 // Advance two independent histograms in the same loop. Both windows
 // must already be committed, even when they overlap. The slot numbers
 // and floating-point additions stay local to each window.
-static RAGEL_NOINLINE void ragel_win24_pair(const uint8_t *a, const uint8_t *b, uint8_t *f,
-                                           ragel_c_scan_state *st, ragel_c_content *content) {
-    uint8_t g[256] = {0}, left[32] = {0}, right[32] = {0};
-    uint32_t ma = 0, mb = 0;
+#if defined(__clang__)
+#pragma STDC FP_CONTRACT OFF
+#endif
+static RAGEL_NOINLINE int32_t ragel_win24_strided(
+    const uint8_t *data, int32_t wi, int32_t limit, int32_t step,
+    uint8_t *f, ragel_c_scan_state *st, ragel_c_content *content
+) {
+    uint8_t g[256] = {0};
+    double min_sum = 1e30, max_sum = -1.0;
+    int any = 0;
+    while (wi >= 23 && wi < limit && step < limit - wi) {
+        const uint8_t *a = data + (wi - 23);
+        const uint8_t *b = data + (wi + step - 23);
+        uint8_t left[32] = {0}, right[32] = {0};
+        uint32_t ma = 0, mb = 0;
 #if defined(__clang__)
 #pragma clang loop unroll_count(4)
 #elif defined(__GNUC__) && __GNUC__ >= 8
 #pragma GCC unroll 4
 #endif
-    for (unsigned i = 1; i <= 24; ++i) {
-        uint8_t x = a[i - 1], y = b[i - 1];
-        unsigned p = f[x], q = g[y];
-        unsigned l = p ? p : i, r = q ? q : i;
-        f[x] = (uint8_t)l;
-        g[y] = (uint8_t)r;
-        left[l]++;
-        right[r]++;
-        ma |= 1u << p;
-        mb |= 1u << q;
+        for (unsigned i = 1; i <= 24; ++i) {
+            uint8_t x = a[i - 1], y = b[i - 1];
+            unsigned p = f[x], q = g[y];
+            unsigned l = p ? p : i, r = q ? q : i;
+            f[x] = (uint8_t)l;
+            g[y] = (uint8_t)r;
+            left[l]++;
+            right[r]++;
+            ma |= 1u << p;
+            mb |= 1u << q;
+        }
+        memset(f, 0, 256);
+        memset(g, 0, 256);
+        double sa = 0.0, sb = 0.0;
+        ma &= ~1u;
+        mb &= ~1u;
+        while (ma | mb) {
+            sa += ragel_win24_clog2c[left[__builtin_ctz(ma | (1u << 31))]];
+            sb += ragel_win24_clog2c[right[__builtin_ctz(mb | (1u << 31))]];
+            ma &= ma - 1;
+            mb &= mb - 1;
+        }
+        if (content != NULL) {
+            ragel_win24_commit(st, content, ragel_win24_finish(sa));
+            ragel_win24_commit(st, content, ragel_win24_finish(sb));
+        } else {
+            double lo = sa < sb ? sa : sb;
+            double hi = sa > sb ? sa : sb;
+            if (lo < min_sum) min_sum = lo;
+            if (hi > max_sum) max_sum = hi;
+            any = 1;
+        }
+        int32_t next = wi + step;
+        wi = step <= INT32_MAX - next ? next + step : -1;
     }
-    memset(f, 0, 256);
-    // Retire one repeated byte per window in first-occurrence order.
-    // Slots 1..24 hold the counts. Slot 31 supplies a zero contribution
-    // once either mask is empty and keeps both trailing-zero tests defined.
-    double sa = 0.0, sb = 0.0;
-    ma &= ~1u;
-    mb &= ~1u;
-    while (ma | mb) {
-        sa += ragel_win24_clog2c[left[__builtin_ctz(ma | (1u << 31))]];
-        sb += ragel_win24_clog2c[right[__builtin_ctz(mb | (1u << 31))]];
-        ma &= ma - 1;
-        mb &= mb - 1;
+    if (any) {
+        ragel_win24_commit(st, NULL, ragel_win24_finish(max_sum));
+        ragel_win24_commit(st, NULL, ragel_win24_finish(min_sum));
     }
-    ragel_win24_commit(st, content, ragel_win24_finish(sa));
-    ragel_win24_commit(st, content, ragel_win24_finish(sb));
+    return wi;
 }
+#if defined(__clang__)
+#pragma STDC FP_CONTRACT DEFAULT
+#endif
 #endif
 
 
@@ -3383,7 +3537,7 @@ static inline uint64_t sketch_hash4(uint64_t g4) {
     return h ^ (h >> 29);
 }
 
-static inline void sketch_byte(ragel_c_sketch *s, uint8_t b) {
+static inline RAGEL_FORCEINLINE void sketch_byte(ragel_c_sketch *s, uint8_t b) {
     uint8_t lb = ragel_lower_lut[b];
     if (RAGEL_LIKELY(s->cnt >= 3)) {
         uint64_t h = sketch_hash3(s->g3);
@@ -3405,7 +3559,7 @@ static inline void sketch_byte(ragel_c_sketch *s, uint8_t b) {
 #if defined(RAGEL_RAW_NEON) && defined(__aarch64__) && defined(__AARCH64EL__)
 // Keep the 3-gram and 4-gram updates in independent accumulators.
 // Both lanes still contribute exact integer quarters to the same 12 bins.
-static inline void sketch_lane_pair(int32_t *q3, int32_t *q4, uint32_t g4) {
+static inline RAGEL_FORCEINLINE void sketch_lane_pair(int32_t *q3, int32_t *q4, uint32_t g4) {
     uint64_t h = sketch_hash3(g4 >> 8);
     q3[h % 12] += (h & 32) ? -4 : 4;
     uint64_t h4 = sketch_hash4(g4);
@@ -3823,6 +3977,67 @@ RAGEL_NOINLINE void ragel_sketch_block(ragel_c_sketch *s, const uint8_t *src, un
     for (unsigned i = 0; i < len; ++i) sketch_byte(s, src[i]);
 }
 
+void ragel_sketch_block_c(ragel_c_sketch *s, const uint8_t *src, unsigned len) {
+    ragel_sketch_block(s, src, len);
+}
+
+void ragel_sketch_bytes_bins(const uint8_t *src, uint32_t len, float *out12) {
+    if (!src || len < 3u || !out12) return;
+    ragel_c_sketch s;
+    memset(&s, 0, sizeof(s));
+    ragel_sketch_block(&s, src, len);
+    uint64_t h3 = sketch_hash3(s.g3);
+    s.acc[h3 % 12u] += (h3 & 32u) ? -1.0f : 1.0f;
+    memcpy(out12, s.acc, sizeof(s.acc));
+}
+
+void ragel_sketch_packed_bins(const uint32_t *keys, uint32_t packed, float *out12) {
+    if (!keys || packed < 5u || !out12) return;
+    int32_t q[4][12] = {{0}};
+    uint32_t prev = keys[0];
+    {
+        uint64_t h3 = sketch_hash3((uint64_t)(prev >> 8));
+        q[0][h3 % 12u] += (h3 & 32u) ? -4 : 4;
+        uint64_t h4 = sketch_hash4((uint64_t)prev);
+        q[1][h4 % 12u] += (h4 & 64u) ? -3 : 3;
+    }
+    uint64_t g = (uint64_t)(prev & 0xffffffu);
+    uint32_t left = packed - 4u;
+    uint32_t wi = 1u;
+    for (; left >= 4u; wi++, left -= 4u) {
+        uint32_t next = keys[wi];
+#if defined(RAGEL_RAW_NEON) && defined(__aarch64__) && defined(__AARCH64EL__)
+        g = sketch_group4(q, g, next);
+#else
+        g = (g << 32) | (uint64_t)next;
+        sketch_lane(q[0], (uint32_t)(g >> 24));
+        sketch_lane(q[1], (uint32_t)(g >> 16));
+        sketch_lane(q[2], (uint32_t)(g >> 8));
+        sketch_lane(q[3], (uint32_t)g);
+#endif
+    }
+    uint32_t g3 = (uint32_t)(g & 0xffffffu);
+    if (left > 0u) {
+        uint32_t k = keys[wi];
+        uint64_t word = ((uint64_t)g3 << 32) | ((uint64_t)k << ((4u - left) * 8u));
+        for (uint32_t j = 1u; j <= left; j++) {
+            uint32_t g4 = (uint32_t)(word >> ((4u - j) * 8u));
+            uint64_t h3 = sketch_hash3((uint64_t)(g4 >> 8));
+            q[0][h3 % 12u] += (h3 & 32u) ? -4 : 4;
+            uint64_t h4 = sketch_hash4((uint64_t)g4);
+            q[1][h4 % 12u] += (h4 & 64u) ? -3 : 3;
+            g3 = g4 & 0xffffffu;
+        }
+    }
+    {
+        uint64_t h3 = sketch_hash3((uint64_t)g3);
+        q[0][h3 % 12u] += (h3 & 32u) ? -4 : 4;
+    }
+    for (int j = 0; j < 12; j++) {
+        out12[j] = (float)(q[0][j] + q[1][j] + q[2][j] + q[3][j]) * 0.25f;
+    }
+}
+
 #include "morph_block.h"
 
 static inline void ragel_commit_raw(
@@ -3839,29 +4054,31 @@ static inline void ragel_commit_raw(
     uint32_t key = (uint32_t)st->sketch.g3;
     unsigned n = (unsigned)st->sketch.cnt;
     if (st->defer_raw_sketch == 2) {
+        uint32_t *dst_keys = st->ext_raw_keys ? (uint32_t *)st->ext_raw_keys : keys;
+        unsigned dst_cap = st->ext_raw_keys ? st->ext_raw_keys_cap : RAGEL_RAW_SKETCH_KEYS;
         unsigned k = 0;
 #ifdef RAGEL_RAW_NEON
         // Complete a partial word before emitting four independent keys.
         // Each word is the last rolling key of one four-byte group.
         unsigned lead = (0u - n) & 3u;
-        if (len >= 16 + lead && n + len <= 4 * RAGEL_RAW_SKETCH_KEYS) {
+        if (len >= 16 + lead && n + len <= 4u * dst_cap) {
             for (; k < lead; k++, n++) {
                 key = key << 8 | ragel_lower_lut[src[k]];
-                keys[n / 4] = key;
+                dst_keys[n / 4] = key;
             }
             for (; k + 16 <= len; k += 16, n += 16) {
                 uint8x16_t in = vld1q_u8(src + k);
                 uint8x16_t az = vcltq_u8(vsubq_u8(in, vdupq_n_u8('A')), vdupq_n_u8(26));
                 uint8x16_t out = vorrq_u8(in, vandq_u8(az, vdupq_n_u8(32)));
-                vst1q_u32(keys + n / 4, vreinterpretq_u32_u8(vrev32q_u8(out)));
+                vst1q_u32(dst_keys + n / 4, vreinterpretq_u32_u8(vrev32q_u8(out)));
             }
-            key = keys[n / 4 - 1];
+            key = dst_keys[n / 4 - 1];
         }
 #endif
         for (; k < len; k++, n++) {
             key = key << 8 | ragel_lower_lut[src[k]];
-            if (n / 4 < RAGEL_RAW_SKETCH_KEYS)
-                keys[n / 4] = key;
+            if (n / 4 < dst_cap)
+                dst_keys[n / 4] = key;
         }
         st->sketch.g3 = key;
         st->sketch.cnt = (int32_t)n;
@@ -4429,22 +4646,30 @@ static inline uint8_t ragel_b64_block(const ragel_c_prog *p, ragel_c_scan_state 
 RAW_AVX
 static void ragel_b64_avx2_range(
     const ragel_c_prog *p, ragel_c_scan_state *st, const uint8_t *data,
-    int32_t pos, int32_t end, int32_t dec_limit, int32_t n, uint8_t in_fence, uint8_t *b64_class
+    int32_t pos, int32_t end, int32_t dec_limit, int32_t n, uint8_t in_fence, uint8_t *b64_class,
+    int mask_valid
 ) {
     uint8_t body = *b64_class;
     int32_t i = pos;
+    const uint64_t *m = st->raw_byte_mask;
+    const int has_pfx = p->b64_pfx_len == 3 &&
+        (!mask_valid ||
+         ((m[0] & p->b64_pfx_mask[0]) == p->b64_pfx_mask[0] &&
+          (m[1] & p->b64_pfx_mask[1]) == p->b64_pfx_mask[1] &&
+          (m[2] & p->b64_pfx_mask[2]) == p->b64_pfx_mask[2] &&
+          (m[3] & p->b64_pfx_mask[3]) == p->b64_pfx_mask[3]));
+    const int has_eq = !mask_valid || ((m[0] & (UINT64_C(1) << '=')) != 0u);
 
-    if (end - i >= 32 && n - i > 32) {
+    if (end - i >= 32 && (!has_pfx || n - i > 32)) {
         const __m256i mask15 = _mm256_set1_epi8(15);
         const __m256i zero = _mm256_setzero_si256();
         const __m256i tbl_hi = raw_table(raw_high);
         const __m256i tbl_b64 = raw_table(p->raw_b64_nibble);
         const __m256i v_eq = _mm256_set1_epi8('=');
-        const int has_pfx = p->b64_pfx_len == 3;
         const __m256i v_p0 = _mm256_set1_epi8((char)p->b64_pfx[0]);
         const __m256i v_p1 = _mm256_set1_epi8((char)p->b64_pfx[1]);
 
-        while (end - i >= 32 && n - i > 32) {
+        while (end - i >= 32 && (!has_pfx || n - i > 32)) {
             __m256i v = _mm256_loadu_si256((const __m256i *)(data + i));
             uint32_t hi_m = (uint32_t)_mm256_movemask_epi8(v);
             __m256i lo = _mm256_and_si256(v, mask15);
@@ -4452,7 +4677,7 @@ static void ragel_b64_avx2_range(
             __m256i hi = _mm256_shuffle_epi8(tbl_hi, idx);
             __m256i bm = _mm256_and_si256(_mm256_shuffle_epi8(tbl_b64, lo), hi);
             uint32_t b64m = (~(uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(bm, zero))) & ~hi_m;
-            uint32_t eq_m = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, v_eq));
+            uint32_t eq_m = has_eq ? (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, v_eq)) : 0u;
             uint32_t pfx_m = 0;
             if (has_pfx) {
                 __m256i vn = _mm256_loadu_si256((const __m256i *)(data + i + 1));
@@ -4468,7 +4693,7 @@ static void ragel_b64_avx2_range(
         uint8_t b = data[i];
         uint32_t info = p->byte_props[b];
         if ((info & BYTE_B64) != (uint32_t)body * BYTE_B64 ||
-            ((info & BYTE_B64_LEAD0) && dec_limit - i > 2 && data[i + 1] == p->b64_pfx[1] && data[i + 2] == p->b64_pfx[2])) {
+            (has_pfx && (info & BYTE_B64_LEAD0) && dec_limit - i > 2 && data[i + 1] == p->b64_pfx[1] && data[i + 2] == p->b64_pfx[2])) {
             ragel_b64_step(p, st, b, i, in_fence);
             body = ragel_b64_skip_class(st);
         }
@@ -4476,36 +4701,212 @@ static void ragel_b64_avx2_range(
     *b64_class = body;
 }
 #elif defined(RAGEL_RAW_NEON)
+static inline RAGEL_FORCEINLINE uint8_t ragel_b64_fast32(
+    const ragel_c_prog *p, ragel_c_scan_state *st, const uint8_t *data,
+    int32_t i, int32_t dec_limit, uint8_t in_fence, uint8_t body, uint32_t bits
+) {
+    if (bits == UINT32_MAX) {
+        if (body == 0u) {
+            st->b64_cur_start = i;
+            st->b64_cur_in_fence = in_fence;
+            return 1u;
+        } else if (RAGEL_LIKELY(body == 1u)) {
+            return 1u;
+        }
+        body = ragel_b64_block(p, st, data, i, dec_limit, in_fence, body, UINT16_MAX, 0u, UINT16_MAX);
+        return ragel_b64_block(p, st, data, i + 16, dec_limit, in_fence, body, UINT16_MAX, 0u, UINT16_MAX);
+    } else if (bits == 0u) {
+        if (body == 1u) {
+            int32_t len = i - st->b64_cur_start;
+            if (len > st->b64_best_to - st->b64_best_from) {
+                st->b64_best_from = st->b64_cur_start;
+                st->b64_best_to = i;
+                st->b64_best_in_fence = st->b64_cur_in_fence;
+            }
+            st->b64_cur_start = -1;
+            return 0u;
+        } else if (RAGEL_LIKELY(body == 0u)) {
+            return 0u;
+        }
+        body = ragel_b64_block(p, st, data, i, dec_limit, in_fence, body, 0u, 0u, UINT16_MAX);
+        return ragel_b64_block(p, st, data, i + 16, dec_limit, in_fence, body, 0u, 0u, UINT16_MAX);
+    } else if (body <= 1u) {
+        if (body == 0u && (bits & 0x80000000u) == 0u &&
+            (int32_t)__builtin_popcount(bits) <= st->b64_best_to - st->b64_best_from) {
+            return 0u;
+        }
+        uint32_t gaps = ~bits;
+        int32_t lead = (int32_t)__builtin_ctz(gaps);
+        int32_t suffix = (int32_t)__builtin_clz(gaps);
+        int32_t end = i + lead;
+        int32_t start = body ? st->b64_cur_start : i;
+        uint8_t first_fence = body ? st->b64_cur_in_fence : in_fence;
+        int32_t best_len = st->b64_best_to - st->b64_best_from;
+        int32_t min_need = end - start;
+        if (best_len > min_need) min_need = best_len;
+        uint32_t middle = ((bits & (bits + 1u)) >> 1) & (0x3fffffffu >> suffix);
+        if (middle && min_need < 30) {
+            uint32_t probe = middle;
+            if (min_need >= 1) {
+                probe &= probe >> 1;
+                if (min_need >= 3 && probe) {
+                    probe &= probe >> 2;
+                    if (min_need >= 7 && probe) {
+                        probe &= probe >> 4;
+                        if (min_need >= 15 && probe) {
+                            probe &= probe >> 8;
+                        }
+                    }
+                }
+            }
+            if (probe) {
+                uint32_t m = middle;
+                do {
+                    uint32_t low = m & (0u - m);
+                    uint32_t nxt = m + low;
+                    int32_t first = (int32_t)__builtin_ctz(low);
+                    int32_t run_len = (int32_t)__builtin_ctz(nxt) - first;
+                    if (run_len > min_need) {
+                        start = i + first + 1;
+                        end = start + run_len;
+                        first_fence = in_fence;
+                        min_need = run_len;
+                    }
+                    m &= nxt;
+                } while (m);
+            }
+        }
+        if (end - start > best_len) {
+            st->b64_best_from = start;
+            st->b64_best_to = end;
+            st->b64_best_in_fence = first_fence;
+        }
+        if (suffix) {
+            st->b64_cur_start = i + (32 - suffix);
+            st->b64_cur_in_fence = in_fence;
+            return 1u;
+        }
+        st->b64_cur_start = -1;
+        return 0u;
+    }
+    body = ragel_b64_block(p, st, data, i, dec_limit, in_fence, body, bits & UINT16_MAX, 0u, UINT16_MAX);
+    return ragel_b64_block(p, st, data, i + 16, dec_limit, in_fence, body, bits >> 16, 0u, UINT16_MAX);
+}
+
 static void ragel_b64_neon_range(
     const ragel_c_prog *p, ragel_c_scan_state *st, const uint8_t *data,
-    int32_t pos, int32_t end, int32_t dec_limit, int32_t n, uint8_t in_fence, uint8_t *b64_class
+    int32_t pos, int32_t end, int32_t dec_limit, int32_t n, uint8_t in_fence, uint8_t *b64_class,
+    int mask_valid
 ) {
     uint8_t body = *b64_class;
     int32_t i = pos;
+    const uint64_t *m = st->raw_byte_mask;
+    const int has_pfx = p->b64_pfx_len == 3 &&
+        (!mask_valid ||
+         ((m[0] & p->b64_pfx_mask[0]) == p->b64_pfx_mask[0] &&
+          (m[1] & p->b64_pfx_mask[1]) == p->b64_pfx_mask[1] &&
+          (m[2] & p->b64_pfx_mask[2]) == p->b64_pfx_mask[2] &&
+          (m[3] & p->b64_pfx_mask[3]) == p->b64_pfx_mask[3]));
+    const int has_eq = !mask_valid || ((m[0] & (UINT64_C(1) << '=')) != 0u);
 
-    if (end - i >= 16 && n - i > 16) {
+    if (end - i >= 16) {
         const uint8x16_t mask15 = vdupq_n_u8(15);
         const uint8x16_t tbl_hi = vld1q_u8(raw_high);
         const uint8x16_t tbl_b64 = vld1q_u8(p->raw_b64_nibble);
-        const uint8x16_t v_eq = vdupq_n_u8('=');
-        const int has_pfx = p->b64_pfx_len == 3;
-        const uint8x16_t v_p0 = vdupq_n_u8(p->b64_pfx[0]);
-        const uint8x16_t v_p1 = vdupq_n_u8(p->b64_pfx[1]);
-
-        while (end - i >= 16 && n - i > 16) {
-            uint8x16_t v = vld1q_u8(data + i);
-            uint8x16_t lo = vandq_u8(v, mask15);
-            uint8x16_t hi = vqtbl1q_u8(tbl_hi, vshrq_n_u8(v, 4));
-            uint8x16_t b64m = vtstq_u8(vqtbl1q_u8(tbl_b64, lo), hi);
-            uint8x16_t special = vceqq_u8(v, v_eq);
-            if (has_pfx) {
-                uint8x16_t vn = vld1q_u8(data + i + 1);
-                special = vorrq_u8(special, vandq_u8(vceqq_u8(v, v_p0), vceqq_u8(vn, v_p1)));
+        if (!has_pfx && !has_eq) {
+            while (end - i >= 32) {
+                uint8x16_t v0 = vld1q_u8(data + i);
+                uint8x16_t v1 = vld1q_u8(data + i + 16);
+                uint8x16_t b64m0 = vtstq_u8(vqtbl1q_u8(tbl_b64, vandq_u8(v0, mask15)),
+                                            vqtbl1q_u8(tbl_hi, vshrq_n_u8(v0, 4)));
+                uint8x16_t b64m1 = vtstq_u8(vqtbl1q_u8(tbl_b64, vandq_u8(v1, mask15)),
+                                            vqtbl1q_u8(tbl_hi, vshrq_n_u8(v1, 4)));
+                body = ragel_b64_fast32(p, st, data, i, dec_limit, in_fence, body, raw_bits_pair(b64m0, b64m1));
+                i += 32;
             }
-            uint32_t both = raw_bits_pair(b64m, special);
-            body = ragel_b64_block(p, st, data, i, dec_limit, in_fence, body, both & UINT16_MAX,
-                                   both >> 16, UINT16_MAX);
-            i += 16;
+            while (end - i >= 16) {
+                uint8x16_t v = vld1q_u8(data + i);
+                uint8x16_t lo = vandq_u8(v, mask15);
+                uint8x16_t hi = vqtbl1q_u8(tbl_hi, vshrq_n_u8(v, 4));
+                uint8x16_t b64m = vtstq_u8(vqtbl1q_u8(tbl_b64, lo), hi);
+                uint32_t bits = raw_bits(b64m);
+                body = ragel_b64_block(p, st, data, i, dec_limit, in_fence, body, bits, 0u, UINT16_MAX);
+                i += 16;
+            }
+        } else if (!has_pfx) {
+            const uint8x16_t v_eq = vdupq_n_u8('=');
+            while (end - i >= 32) {
+                uint8x16_t v0 = vld1q_u8(data + i);
+                uint8x16_t v1 = vld1q_u8(data + i + 16);
+                uint8x16_t b64m0 = vtstq_u8(vqtbl1q_u8(tbl_b64, vandq_u8(v0, mask15)),
+                                            vqtbl1q_u8(tbl_hi, vshrq_n_u8(v0, 4)));
+                uint8x16_t b64m1 = vtstq_u8(vqtbl1q_u8(tbl_b64, vandq_u8(v1, mask15)),
+                                            vqtbl1q_u8(tbl_hi, vshrq_n_u8(v1, 4)));
+                uint8x16_t eq0 = vceqq_u8(v0, v_eq);
+                uint8x16_t eq1 = vceqq_u8(v1, v_eq);
+                if (RAGEL_LIKELY(vmaxvq_u8(vorrq_u8(eq0, eq1)) == 0u)) {
+                    body = ragel_b64_fast32(p, st, data, i, dec_limit, in_fence, body, raw_bits_pair(b64m0, b64m1));
+                } else {
+                    uint32_t both0 = raw_bits_pair(b64m0, eq0);
+                    uint32_t both1 = raw_bits_pair(b64m1, eq1);
+                    body = ragel_b64_block(p, st, data, i, dec_limit, in_fence, body, both0 & UINT16_MAX, both0 >> 16, UINT16_MAX);
+                    body = ragel_b64_block(p, st, data, i + 16, dec_limit, in_fence, body, both1 & UINT16_MAX, both1 >> 16, UINT16_MAX);
+                }
+                i += 32;
+            }
+            while (end - i >= 16) {
+                uint8x16_t v = vld1q_u8(data + i);
+                uint8x16_t lo = vandq_u8(v, mask15);
+                uint8x16_t hi = vqtbl1q_u8(tbl_hi, vshrq_n_u8(v, 4));
+                uint8x16_t b64m = vtstq_u8(vqtbl1q_u8(tbl_b64, lo), hi);
+                uint8x16_t special = vceqq_u8(v, v_eq);
+                uint32_t both = raw_bits_pair(b64m, special);
+                body = ragel_b64_block(p, st, data, i, dec_limit, in_fence, body, both & UINT16_MAX,
+                                       both >> 16, UINT16_MAX);
+                i += 16;
+            }
+        } else if (n - i > 16) {
+            const uint8x16_t v_eq = vdupq_n_u8('=');
+            const uint8x16_t v_p0 = vdupq_n_u8(p->b64_pfx[0]);
+            const uint8x16_t v_p1 = vdupq_n_u8(p->b64_pfx[1]);
+            while (end - i >= 32 && n - i > 32) {
+                uint8x16_t v0 = vld1q_u8(data + i);
+                uint8x16_t v1 = vld1q_u8(data + i + 16);
+                uint8x16_t v0n = vld1q_u8(data + i + 1);
+                uint8x16_t v1n = vld1q_u8(data + i + 17);
+                uint8x16_t b64m0 = vtstq_u8(vqtbl1q_u8(tbl_b64, vandq_u8(v0, mask15)),
+                                            vqtbl1q_u8(tbl_hi, vshrq_n_u8(v0, 4)));
+                uint8x16_t b64m1 = vtstq_u8(vqtbl1q_u8(tbl_b64, vandq_u8(v1, mask15)),
+                                            vqtbl1q_u8(tbl_hi, vshrq_n_u8(v1, 4)));
+                uint8x16_t sp0 = vandq_u8(vceqq_u8(v0, v_p0), vceqq_u8(v0n, v_p1));
+                uint8x16_t sp1 = vandq_u8(vceqq_u8(v1, v_p0), vceqq_u8(v1n, v_p1));
+                if (has_eq) {
+                    sp0 = vorrq_u8(sp0, vceqq_u8(v0, v_eq));
+                    sp1 = vorrq_u8(sp1, vceqq_u8(v1, v_eq));
+                }
+                if (RAGEL_LIKELY(vmaxvq_u8(vorrq_u8(sp0, sp1)) == 0u)) {
+                    body = ragel_b64_fast32(p, st, data, i, dec_limit, in_fence, body, raw_bits_pair(b64m0, b64m1));
+                } else {
+                    uint32_t both0 = raw_bits_pair(b64m0, sp0);
+                    uint32_t both1 = raw_bits_pair(b64m1, sp1);
+                    body = ragel_b64_block(p, st, data, i, dec_limit, in_fence, body, both0 & UINT16_MAX, both0 >> 16, UINT16_MAX);
+                    body = ragel_b64_block(p, st, data, i + 16, dec_limit, in_fence, body, both1 & UINT16_MAX, both1 >> 16, UINT16_MAX);
+                }
+                i += 32;
+            }
+            while (end - i >= 16 && n - i > 16) {
+                uint8x16_t v = vld1q_u8(data + i);
+                uint8x16_t lo = vandq_u8(v, mask15);
+                uint8x16_t hi = vqtbl1q_u8(tbl_hi, vshrq_n_u8(v, 4));
+                uint8x16_t b64m = vtstq_u8(vqtbl1q_u8(tbl_b64, lo), hi);
+                uint8x16_t vn = vld1q_u8(data + i + 1);
+                uint8x16_t special = vandq_u8(vceqq_u8(v, v_p0), vceqq_u8(vn, v_p1));
+                if (has_eq) special = vorrq_u8(special, vceqq_u8(v, v_eq));
+                uint32_t both = raw_bits_pair(b64m, special);
+                body = ragel_b64_block(p, st, data, i, dec_limit, in_fence, body, both & UINT16_MAX,
+                                       both >> 16, UINT16_MAX);
+                i += 16;
+            }
         }
     }
 
@@ -4513,7 +4914,7 @@ static void ragel_b64_neon_range(
         uint8_t b = data[i];
         uint32_t info = p->byte_props[b];
         if ((info & BYTE_B64) != (uint32_t)body * BYTE_B64 ||
-            ((info & BYTE_B64_LEAD0) && dec_limit - i > 2 && data[i + 1] == p->b64_pfx[1] && data[i + 2] == p->b64_pfx[2])) {
+            (has_pfx && (info & BYTE_B64_LEAD0) && dec_limit - i > 2 && data[i + 1] == p->b64_pfx[1] && data[i + 2] == p->b64_pfx[2])) {
             ragel_b64_step(p, st, b, i, in_fence);
             body = ragel_b64_skip_class(st);
         }
@@ -4524,14 +4925,16 @@ static void ragel_b64_neon_range(
 
 static RAGEL_NOINLINE void ragel_b64_range(
     const ragel_c_prog *p, ragel_c_scan_state *st, const uint8_t *data,
-    int32_t pos, int32_t end, int32_t dec_limit, int32_t n, uint8_t in_fence, uint8_t *b64_class
+    int32_t pos, int32_t end, int32_t dec_limit, int32_t n, uint8_t in_fence, uint8_t *b64_class,
+    int mask_valid
 ) {
 #ifdef RAGEL_RAW_AVX2
-    ragel_b64_avx2_range(p, st, data, pos, end, dec_limit, n, in_fence, b64_class);
+    ragel_b64_avx2_range(p, st, data, pos, end, dec_limit, n, in_fence, b64_class, mask_valid);
 #elif defined(RAGEL_RAW_NEON)
-    ragel_b64_neon_range(p, st, data, pos, end, dec_limit, n, in_fence, b64_class);
+    ragel_b64_neon_range(p, st, data, pos, end, dec_limit, n, in_fence, b64_class, mask_valid);
 #else
     (void)n;
+    (void)mask_valid;
     const uint32_t *restrict props = p->byte_props;
     uint8_t body = *b64_class;
     for (int32_t k = pos; k < end; ++k) {
@@ -4591,7 +4994,7 @@ static RAGEL_NOINLINE int32_t ragel_plain_runner_prefix(
     if (rp->g_idx >= p->glushkovs_len) return pos;
     const ragel_c_glushkov *restrict gp = &p->glushkovs[rp->g_idx];
     const int nw = (int)gp->nword;
-    if (nw < 1 || nw > 4 || gp->has_zw || !p->ac_trans16 || active_prod > 3) return pos;
+    if (nw < 1 || nw > 4 || gp->has_zw || !p->ac_trans16 || active_prod > 7) return pos;
     if (st->num_runners > 1 &&
         !ragel_runners_equal(rp + 1, st->num_runners - 1, rp->g_idx, nw, rp->state)) return pos;
 
@@ -4613,10 +5016,13 @@ static RAGEL_NOINLINE int32_t ragel_plain_runner_prefix(
 
     const ragel_c_prod *restrict pr0 = &p->prods[0];
     const ragel_c_prod *restrict pr1 = &p->prods[1];
+    const ragel_c_prod *restrict pr2 = &p->prods[2];
     uint16_t s0 = st->prod_states[0];
     uint16_t s1 = st->prod_states[1];
+    uint16_t s2 = (active_prod & 4u) ? st->prod_states[2] : 0;
     if ((active_prod & 1u) && s0 >= pr0->num_states) return pos;
     if ((active_prod & 2u) && s1 >= pr1->num_states) return pos;
+    if ((active_prod & 4u) && s2 >= pr2->num_states) return pos;
     const int pr1_in_props = p->num_prods >= 2 && pr1->alpha_shift <= 7;
 
     for (; i < end; ++i) {
@@ -4627,7 +5033,7 @@ static RAGEL_NOINLINE int32_t ragel_plain_runner_prefix(
         uint16_t a = ragel_ac16_at(p, ac_state, (uint8_t)(info >> BYTE_AC_SHIFT));
         if (a & 0x8000u) break;
 
-        uint16_t next_s0 = s0, next_s1 = s1;
+        uint16_t next_s0 = s0, next_s1 = s1, next_s2 = s2;
         if (active_prod & 1u) {
             uint32_t v0 = pr0->trans[((uint32_t)s0 << pr0->alpha_shift) | pr0->alpha_map[b]];
             if ((v0 & 0x80000000u) || v0 == pr0->dead_state) break;
@@ -4638,6 +5044,11 @@ static RAGEL_NOINLINE int32_t ragel_plain_runner_prefix(
             uint32_t v1 = pr1->trans[((uint32_t)s1 << pr1->alpha_shift) | pc1];
             if ((v1 & 0x80000000u) || v1 == pr1->dead_state) break;
             next_s1 = (uint16_t)v1;
+        }
+        if (active_prod & 4u) {
+            uint32_t v2 = pr2->trans[((uint32_t)s2 << pr2->alpha_shift) | pr2->alpha_map[b]];
+            if ((v2 & 0x80000000u) || v2 == pr2->dead_state) break;
+            next_s2 = (uint16_t)v2;
         }
 
         // A loop can stay at the same set of positions for many bytes.
@@ -4662,13 +5073,14 @@ static RAGEL_NOINLINE int32_t ragel_plain_runner_prefix(
         if (RAGEL_UNLIKELY(accept || (forked && !alive))) break;
         changed = (r0 ^ nr0) | (r1 ^ nr1) | (r2 ^ nr2) | (r3 ^ nr3);
         r0 = nr0; r1 = nr1; r2 = nr2; r3 = nr3;
-        s0 = next_s0; s1 = next_s1; ac_state = a; seen |= info;
+        s0 = next_s0; s1 = next_s1; s2 = next_s2; ac_state = a; seen |= info;
         if (!alive) { st->num_runners = 0; ++i; break; }
     }
 
     if (i > pos) {
         if (active_prod & 1u) st->prod_states[0] = s0;
         if (active_prod & 2u) st->prod_states[1] = s1;
+        if (active_prod & 4u) st->prod_states[2] = s2;
         if (st->num_runners != 0) {
             rp->state[0] = r0;
             if (nw > 1) rp->state[1] = r1;
@@ -4696,10 +5108,12 @@ static RAGEL_NOINLINE void ragel_commit_group(
     const uint32_t stop = p->ac_out_end[state];
     for (uint32_t i = p->ac_out_start[state]; i < stop; ++i) {
         const ragel_c_ac_out *out = &p->ac_out_flat[i];
+        if (out->kind == RAGEL_AC_TRIM_SUFFIX) continue;
         int32_t from = ragel_ac_start(p, out, data, end);
         if (from < 0) continue;
         for (uint32_t j = out->bind_start; j < out->bind_end; ++j) {
             const ragel_c_pure_bind *pb = &p->pure_binds[j];
+            if (pb->restart_dfa) continue;
             if (pb->guard_start < pb->guard_end &&
                 !ragel_eval_c_guards(p, st, pb->guard_start, pb->guard_end, data, st->n,
                                      tf->flags, tf->regs, NULL, 0, 0, 0, from, end)) continue;
@@ -4720,8 +5134,10 @@ static inline void ragel_commit_local(const ragel_c_prog *p, const uint8_t *data
         }
         return;
     }
-    if (plan == AC_LOCAL_GROUP) {
-        ragel_commit_group(p, data, state, st, tf, end);
+    if ((plan & AC_GROUP_KIND_MASK) == AC_LOCAL_GROUP) {
+        if (plan & AC_GROUP_HAS_LEAF) {
+            ragel_commit_group(p, data, state, st, tf, end);
+        }
         return;
     }
     // The guard reads the register at the start of this silent span.
@@ -4737,150 +5153,269 @@ static inline void ragel_commit_local(const ragel_c_prog *p, const uint8_t *data
     st->dirty_slot_mask[slot >> 6] |= UINT64_C(1) << (slot & 63u);
 }
 
-// The product and event checks have already succeeded. Validate the
-// last output before writing the first. A one-byte step passes mid=0
-// and cannot use lookahead or assume a runner dies on the next byte.
+static inline int ragel_check_group_extra(
+    const ragel_c_prog *p, const uint8_t *data, ragel_c_scan_state *st,
+    ragel_c_track_fixed *tf, unsigned state, unsigned plan, int32_t m_end,
+    int in_dfa1, uint64_t *dead_dfa
+) {
+    if (plan & AC_GROUP_TRIM) {
+        if (m_end >= st->scan_limit || ragel_trim_ws_lut[data[m_end]]) return 0;
+    }
+    if (plan & AC_GROUP_RDFA) {
+        const uint32_t stop = p->ac_out_end[state];
+        for (uint32_t oi = p->ac_out_start[state]; oi < stop; ++oi) {
+            const ragel_c_ac_out *out = &p->ac_out_flat[oi];
+            if (out->kind != RAGEL_AC_YIELD) continue;
+            int32_t m_from = ragel_ac_start(p, out, data, m_end);
+            if (m_from < 0) continue;
+            for (uint32_t bi = out->bind_start; bi < out->bind_end; ++bi) {
+                const ragel_c_pure_bind *pb = &p->pure_binds[bi];
+                if (!pb->restart_dfa) continue;
+                if (pb->guard_start < pb->guard_end &&
+                    !ragel_eval_c_guards(p, st, pb->guard_start, pb->guard_end, data, st->n,
+                                         tf->flags, tf->regs, NULL, 0, 0, 0, m_from, m_end)) {
+                    continue;
+                }
+                unsigned d = pb->restart_dfa - 1u;
+                if (in_dfa1 || m_end >= st->scan_limit || d >= RAGEL_MAX_PRODS) return 0;
+                const ragel_c_prod *dpr = &p->s_dfas[d];
+                if (!dpr->trans || ((p->eof_dfa_mask | p->impure_eof_dfa_mask) & (UINT64_C(1) << d)) != 0u) {
+                    return 0;
+                }
+                uint32_t dv = dpr->trans[dpr->alpha_map[data[m_end]]];
+                if ((dv >> 31) != 0u || dv != dpr->dead_state) return 0;
+                *dead_dfa |= UINT64_C(1) << d;
+            }
+        }
+    }
+    return 1;
+}
+
+// Cold disambiguator for 2-byte pair event hits (PAIR_START / PAIR_DECODE / PAIR_LINE).
+// Returns 1 iff byte i or i+1 genuinely requires breaking out of the 2-byte loop.
+static RAGEL_NOINLINE int ragel_plain_event_real(
+    const ragel_c_prog *p, const uint8_t *data, int32_t i,
+    const ragel_c_scan_state *st, unsigned ev0, unsigned ev1
+) {
+    unsigned ev = ev0 | ev1;
+    if (ev & PAIR_LINE) return 1;
+    if (ev & PAIR_START) {
+        if ((ev0 & PAIR_START) && ragel_starter_possible(p, data + i, st->n - i)) return 1;
+        if ((ev1 & PAIR_START) && ragel_starter_possible(p, data + i + 1, st->n - i - 1)) return 1;
+    }
+    if (ev & PAIR_DECODE) {
+        if ((ev0 & PAIR_DECODE) && !ragel_plain_can_ignore_fork(data, i, st->dec_limit, data[i])) return 1;
+        if ((ev1 & PAIR_DECODE) && !ragel_plain_can_ignore_fork(data, i + 1, st->dec_limit, data[i + 1])) return 1;
+    }
+    return 0;
+}
+
+// The product and event checks have already succeeded. Validate both
+// outputs completely before writing any side effect. A one-byte step
+// passes mid=0 and cannot use lookahead or assume a runner dies on the next byte.
 static RAGEL_NOINLINE int ragel_prefix_effects(const ragel_c_prog *p, const uint8_t *data,
-    ragel_c_scan_state *st, ragel_c_track_fixed *tf, int32_t end, uint16_t mid, uint16_t next) {
+    ragel_c_scan_state *st, ragel_c_track_fixed *tf, int32_t end, uint16_t mid, uint16_t next, int in_dfa1) {
     unsigned last = next & 0x7fffu;
     unsigned tail = 0;
+    uint64_t dead_dfa = 0;
     if (next & 0x8000u) {
         tail = p->ac_plan[last];
         if (!(tail & AC_LOCAL_MASK)) return 0;
+        if ((tail & AC_GROUP_KIND_MASK) == AC_LOCAL_GROUP && (tail & (AC_GROUP_TRIM | AC_GROUP_RDFA))) {
+            if (!ragel_check_group_extra(p, data, st, tf, last, tail, end, in_dfa1, &dead_dfa)) return 0;
+        }
+    }
+    unsigned mstate = 0;
+    unsigned mplan = 0;
+    int mid_is_range = 0;
+    if (mid & 0x8000u) {
+        mstate = mid & 0x7fffu;
+        mplan = p->ac_plan[mstate];
+        if (mplan & AC_LOCAL_MASK) {
+            if ((mplan & AC_GROUP_KIND_MASK) == AC_LOCAL_GROUP && (mplan & (AC_GROUP_TRIM | AC_GROUP_RDFA))) {
+                if (!ragel_check_group_extra(p, data, st, tf, mstate, mplan, end - 1, in_dfa1, &dead_dfa)) return 0;
+            }
+        } else {
+            if (tail || !(mplan & AC_PREFIX_RANGE)) return 0;
+            unsigned lo = (mplan & ~AC_PREFIX_RANGE) >> AC_RANGE_BITS;
+            if ((unsigned)data[end - 1] - lo <= (mplan & AC_RANGE_MASK)) return 0;
+            mid_is_range = 1;
+        }
     }
     if (mid & 0x8000u) {
-        unsigned state = mid & 0x7fffu;
-        unsigned plan = p->ac_plan[state];
-        if (plan & AC_LOCAL_MASK) {
-            ragel_commit_local(p, data, state, plan, st, tf, end - 1);
-        } else {
-            if (tail || !(plan & AC_PREFIX_RANGE)) return 0;
-            unsigned lo = (plan & ~AC_PREFIX_RANGE) >> AC_RANGE_BITS;
-            if ((unsigned)data[end - 1] - lo <= (plan & AC_RANGE_MASK)) return 0;
+        if (mid_is_range) {
             // Match a spawn followed by immediate failure. The runner
             // bank was empty on entry and remains inactive.
-            const ragel_c_ac_out *out = &p->ac_out_flat[p->ac_out_start[state]];
+            const ragel_c_ac_out *out = &p->ac_out_flat[p->ac_out_start[mstate]];
             if ((unsigned)(end - 1) >= out->lit_len) {
                 st->runners[0] = (ragel_c_runner){
                     .g_idx = out->g_idx, .nword = 1, .start = end - 1 - out->lit_len,
                     .state = {p->init_words_pool[out->init_words_off]}
                 };
             }
+        } else {
+            ragel_commit_local(p, data, mstate, mplan, st, tf, end - 1);
         }
     }
     if (tail) ragel_commit_local(p, data, last, tail, st, tf, end);
+    if (dead_dfa) {
+        st->new_dfa_mask |= dead_dfa;
+        while (dead_dfa) {
+            unsigned d = (unsigned)__builtin_ctzll(dead_dfa);
+            dead_dfa &= dead_dfa - 1u;
+            st->dfa_states[d] = p->s_dfas[d].dead_state;
+        }
+    }
     return 1;
 }
 
 static inline uint16_t ragel_product_pair(const ragel_c_prod *pr, uint16_t state, unsigned col) {
     if (pr->pair_index) col = pr->pair_index[col];
-    return pr->trans2[(size_t)col * pr->num_states + state];
+    return pr->trans2[((size_t)state << pr->trans2_shift) | col];
 }
 
-// Specialize for zero, one or two active products. The caller
+// Specialize for up to three active products (bits 0..2). The caller
 // leaves one lookahead byte after end. A pair is committed only if both
-// AC steps, both product steps and both event tests permit it.
+// AC steps, all product steps and both event tests permit it.
 static inline RAGEL_FORCEINLINE int32_t ragel_step_products(
     const ragel_c_prog *restrict p, const uint8_t *restrict data, int32_t pos, int32_t end,
     int32_t *restrict ac, unsigned active, uint8_t any_sol,
-    ragel_c_scan_state *restrict st, ragel_c_sd_state *restrict sd, int decode, ragel_c_track_fixed *tf, const uint64_t *pairs
+    ragel_c_scan_state *restrict st, ragel_c_sd_state *restrict sd, int decode, ragel_c_track_fixed *tf,
+    const uint16_t *restrict pred2
 ) {
     const uint64_t *restrict keys = p->plain_props;
     const uint16_t *restrict ac16 = p->ac_trans16;
     const unsigned stride = p->ac_ascii_stride;
-    const ragel_c_prod *pr0 = &p->prods[0], *pr1 = &p->prods[1];
+    const ragel_c_prod *pr0 = &p->prods[0], *pr1 = &p->prods[1], *pr2 = &p->prods[2];
     const uint16_t *restrict t2_0 = (active & 1u) ? pr0->trans2 : NULL;
     const uint16_t *restrict t2_1 = (active & 2u) ? pr1->trans2 : NULL;
-    const size_t ns0 = (active & 1u) ? pr0->num_states : 0;
-    const size_t ns1 = (active & 2u) ? pr1->num_states : 0;
+    const uint16_t *restrict t2_2 = (active & 4u) ? pr2->trans2 : NULL;
+    const uint8_t *restrict pi0 = (active & 1u) ? pr0->pair_index : NULL;
+    const uint8_t *restrict pi1 = (active & 2u) ? pr1->pair_index : NULL;
+    const uint8_t *restrict am2 = (active & 4u) ? pr2->alpha_map : NULL;
+    const unsigned sh2_0 = (active & 1u) ? pr0->trans2_shift : 0;
+    const unsigned sh2_1 = (active & 2u) ? pr1->trans2_shift : 0;
+    const unsigned sh2_2 = (active & 4u) ? pr2->trans2_shift : 0;
     const unsigned sh0 = pr0->alpha_shift, sh1 = pr1->alpha_shift;
+    const unsigned sh2 = (active & 4u) ? pr2->alpha_shift : 0;
     uint32_t state = (uint32_t)*ac;
     uint16_t s0 = st->prod_states[0], s1 = st->prod_states[1];
+    uint16_t s2 = (active & 4u) ? st->prod_states[2] : 0;
     uint64_t seen = 0;
     unsigned watch = PAIR_START | (any_sol ? PAIR_LINE : 0) | (decode ? PAIR_DECODE : 0);
     if (st->dec_limit >= RAGEL_SD_QUOTE_LIMIT) watch &= ~(PAIR_DQUOTE | PAIR_SQUOTE);
 
-    const unsigned events = ragel_adj_events(watch);
-    int32_t i = pos;
-    while (i < end) {
-        // Speculate from the previous two bytes, then compare the
-        // exact first transition (including its output bit). Different
-        // prefixes often converge on that edge. Only replay the second
-        // lookup if the states still differ. No action has fired yet.
+    intptr_t i = pos;
+    const intptr_t iend = end;
+    const intptr_t lim = iend - 1;
+    while (i < iend) {
+        // Speculate from the previous two bytes using L1D-resident pred2[cx*stride+cy],
+        // then compare the exact first transition (including its output bit).
         uint32_t predicted = state;
-        while (end - i >= 2) {
-            uint16_t a = 0, b = 0;
-            unsigned cx, cy, event;
-            uint64_t item;
-            if (pairs) {
-                // Check x/y and y/lookahead before committing either byte.
-                // Only x/y contributes state, product columns or seen bits.
-                item = pairs[ragel_adj_key(data + i)];
-                event = (unsigned)(item | pairs[ragel_adj_key(data + i + 1)]) & events;
-                cx = (uint8_t)(item >> ADJ_X);
-                cy = (uint8_t)(item >> ADJ_Y);
-                if (active & 1u) a = t2_0[((item >> ADJ_P0) & ADJ_COLUMN_MASK) * ns0 + s0];
-                if (active & 2u) b = t2_1[((item >> ADJ_P1) & ADJ_COLUMN_MASK) * ns1 + s1];
-            } else {
-                uint64_t x = keys[data[i]], y = keys[data[i + 1]], z = keys[data[i + 2]];
-                event = (unsigned)((x & (y >> 16)) | (y & (z >> 16))) & watch;
-                cx = (uint8_t)(x >> PAIR_AC);
-                cy = (uint8_t)(y >> PAIR_AC);
-                if (active & 1u) {
-                    unsigned col = ((unsigned)(uint8_t)(x >> PAIR_P0) << sh0) | (uint8_t)(y >> PAIR_P0);
-                    a = ragel_product_pair(pr0, s0, col);
+        if (i < lim) {
+            uint64_t x = keys[data[i]];
+            do {
+                uint64_t y = keys[data[i + 1]];
+                uint64_t z = keys[data[i + 2]];
+                unsigned event = (unsigned)((x & (y >> 16)) | (y & (z >> 16))) & watch;
+                unsigned cx = (uint8_t)(x >> PAIR_AC);
+                unsigned cy = (uint8_t)(y >> PAIR_AC);
+                if (pred2) {
+                    if (RAGEL_UNLIKELY(event | (cx >= stride) | (cy >= stride))) {
+                        if ((cx >= stride) || (cy >= stride) ||
+                            ragel_plain_event_real(p, data, (int32_t)i, st,
+                                                   (unsigned)(x & (y >> 16)) & watch,
+                                                   (unsigned)(y & (z >> 16)) & watch))
+                            break;
+                    }
+                    uint16_t a = 0, b = 0, c = 0;
+                    if (active & 1u) {
+                        unsigned col0 = ((unsigned)(uint8_t)(x >> PAIR_P0) << sh0) | (uint8_t)(y >> PAIR_P0);
+                        if (pi0) col0 = pi0[col0];
+                        a = t2_0[((size_t)s0 << sh2_0) | col0];
+                    }
+                    if (active & 2u) {
+                        unsigned col1 = ((unsigned)(uint8_t)(x >> PAIR_P1) << sh1) | (uint8_t)(y >> PAIR_P1);
+                        if (pi1) col1 = pi1[col1];
+                        b = t2_1[((size_t)s1 << sh2_1) | col1];
+                    }
+                    if (active & 4u) {
+                        unsigned col2 = ((unsigned)(uint8_t)(x >> PAIR_P2) << sh2) | (uint8_t)(y >> PAIR_P2);
+                        c = t2_2[((size_t)s2 << sh2_2) | col2];
+                    }
+                    uint16_t mid = ac16[(size_t)predicted * stride + cx];
+                    uint16_t next = ac16[(size_t)(mid & 0x7fffu) * stride + cy];
+                    if (RAGEL_UNLIKELY((a | b | c) & 0x8000u)) break;
+                    uint16_t actual = state == predicted ? mid : ac16[(size_t)state * stride + cx];
+                    if (RAGEL_UNLIKELY(actual != mid)) {
+                        mid = actual;
+                        next = ac16[(size_t)(mid & 0x7fffu) * stride + cy];
+                    }
+                    if (RAGEL_UNLIKELY((mid | next) & 0x8000u)) {
+                        if (!ragel_prefix_effects(p, data, st, tf, (int32_t)i + 2, mid, next, 0)) break;
+                        next &= 0x7fffu;
+                    }
+                    state = next;
+                    predicted = pred2[cx * stride + cy];
+                    s0 = a;
+                    s1 = b;
+                    s2 = c;
+                    seen |= x | y;
+                    x = z;
+                    i += 2;
+                } else {
+                    if (RAGEL_UNLIKELY(event)) break;
+                    uint16_t a = 0, b = 0, c = 0;
+                    if (active & 1u) {
+                        unsigned col = ((unsigned)(uint8_t)(x >> PAIR_P0) << sh0) | (uint8_t)(y >> PAIR_P0);
+                        a = ragel_product_pair(pr0, s0, col);
+                    }
+                    if (active & 2u) {
+                        unsigned col = ((unsigned)(uint8_t)(x >> PAIR_P1) << sh1) | (uint8_t)(y >> PAIR_P1);
+                        b = ragel_product_pair(pr1, s1, col);
+                    }
+                    if (active & 4u) {
+                        unsigned col2 = ((unsigned)am2[data[i]] << sh2) | am2[data[i + 1]];
+                        c = t2_2[((size_t)s2 << sh2_2) | col2];
+                    }
+                    uint16_t mid = ragel_ac16_at(p, predicted, cx);
+                    uint16_t next = ragel_ac16_at(p, mid & 0x7fffu, cy);
+                    if (RAGEL_UNLIKELY((a | b | c) & 0x8000u)) break;
+                    uint16_t actual = state == predicted ? mid : ragel_ac16_at(p, state, cx);
+                    if (RAGEL_UNLIKELY(actual != mid)) {
+                        mid = actual;
+                        next = ragel_ac16_at(p, mid & 0x7fffu, cy);
+                    }
+                    if (RAGEL_UNLIKELY((mid | next) & 0x8000u)) {
+                        if (!ragel_prefix_effects(p, data, st, tf, (int32_t)i + 2, mid, next, 0)) break;
+                        next &= 0x7fffu;
+                    }
+                    unsigned root = (unsigned)(x >> PAIR_ROOT);
+                    state = next;
+                    predicted = ragel_ac16_at(p, root, cy) & 0x7fffu;
+                    s0 = a;
+                    s1 = b;
+                    s2 = c;
+                    seen |= x | y;
+                    x = z;
+                    i += 2;
                 }
-                if (active & 2u) {
-                    unsigned col = ((unsigned)(uint8_t)(x >> PAIR_P1) << sh1) | (uint8_t)(y >> PAIR_P1);
-                    b = ragel_product_pair(pr1, s1, col);
-                }
-                unsigned root = (unsigned)(x >> PAIR_ROOT);
-                item = ((x | y) & ragel_adj_seen) | (ragel_ac16_at(p, root, cy) & 0x7fffu);
-            }
-            uint16_t mid, next;
-            if (pairs) {
-                mid = ac16[(size_t)predicted * stride + cx];
-                next = ac16[(size_t)(mid & 0x7fffu) * stride + cy];
-                if (RAGEL_UNLIKELY(event | ((a | b) & 0x8000u))) break;
-                uint16_t actual = state == predicted ? mid : ac16[(size_t)state * stride + cx];
-                if (RAGEL_UNLIKELY(actual != mid)) {
-                    mid = actual;
-                    next = ac16[(size_t)(mid & 0x7fffu) * stride + cy];
-                }
-            } else {
-                mid = ragel_ac16_at(p, predicted, cx);
-                next = ragel_ac16_at(p, mid & 0x7fffu, cy);
-                if (RAGEL_UNLIKELY(event | ((a | b) & 0x8000u))) break;
-                uint16_t actual = state == predicted ? mid : ragel_ac16_at(p, state, cx);
-                if (RAGEL_UNLIKELY(actual != mid)) {
-                    mid = actual;
-                    next = ragel_ac16_at(p, mid & 0x7fffu, cy);
-                }
-            }
-            if (RAGEL_UNLIKELY((mid | next) & 0x8000u)) {
-                if (!ragel_prefix_effects(p, data, st, tf, i + 2, mid, next)) break;
-                next &= 0x7fffu;
-            }
-            state = next;
-            predicted = item & 0x7fffu;
-            s0 = a;
-            s1 = b;
-            seen |= item;
-            i += 2;
+            } while (i < lim);
         }
-        if (i == end) break;
+        if (i == iend) break;
         uint8_t byte = data[i];
         uint32_t info = p->byte_props[byte];
         if (any_sol && (info & BYTE_LINE)) break;
         if ((info & p->starter_second[data[i + 1]]) &&
-            ragel_starter_possible(p, data + i, st->n - i)) break;
-        if (decode && (info & BYTE_SD_FORK) && !ragel_plain_can_ignore_fork(data, i, st->dec_limit, byte)) break;
+            ragel_starter_possible(p, data + i, st->n - (int32_t)i)) break;
+        if (decode && (info & BYTE_SD_FORK) && !ragel_plain_can_ignore_fork(data, (int32_t)i, st->dec_limit, byte)) break;
         uint16_t next = ragel_ac16_at(p, state, (uint8_t)(info >> BYTE_AC_SHIFT));
         uint32_t a = (active & 1u) ? pr0->trans[((uint32_t)s0 << sh0) | pr0->alpha_map[byte]] : 0;
         uint32_t b = (active & 2u) ? pr1->trans[((uint32_t)s1 << sh1) | pr1->alpha_map[byte]] : 0;
-        // Resolve both successors before committing any output. A byte
+        uint32_t c = (active & 4u) ? pr2->trans[((uint32_t)s2 << sh2) | am2[byte]] : 0;
+        // Resolve all successors before committing any output. A byte
         // that hands off to the ordered loop must have no side effects.
-        const ragel_c_dfa_trans_eff *ea = NULL, *eb = NULL;
+        const ragel_c_dfa_trans_eff *ea = NULL, *eb = NULL, *ec = NULL;
         if (a >> 31) {
             ea = &pr0->eff_table[a & 0x7fffffffu];
             a = ea->next_state;
@@ -4889,21 +5424,28 @@ static inline RAGEL_FORCEINLINE int32_t ragel_step_products(
             eb = &pr1->eff_table[b & 0x7fffffffu];
             b = eb->next_state;
         }
-        if ((active & 2u) && b == pr1->dead_state) break;
-        if ((next & 0x8000u) && !ragel_prefix_effects(p, data, st, tf, i + 1, 0, next)) break;
+        if (c >> 31) {
+            ec = &pr2->eff_table[c & 0x7fffffffu];
+            c = ec->next_state;
+        }
+        if ((next & 0x8000u) && !ragel_prefix_effects(p, data, st, tf, (int32_t)i + 1, 0, next, 0)) break;
         // AC guards see the incoming registers. Product writes then run
         // in bank order, before the next byte can observe them.
         uint8_t fenced = (st->ctx & RAGEL_CTX_CODE_FENCE_MASK) != 0;
         if (ea) ragel_dfa_effects(pr0, ea, st, fenced, tf->flags, tf->unf_flags, tf->slots, tf->regs, NULL);
         if (eb) ragel_dfa_effects(pr1, eb, st, fenced, tf->flags, tf->unf_flags, tf->slots, tf->regs, NULL);
+        if (ec) ragel_dfa_effects(pr2, ec, st, fenced, tf->flags, tf->unf_flags, tf->slots, tf->regs, NULL);
         state = next & 0x7fffu;
         s0 = (uint16_t)a;
         s1 = (uint16_t)b;
+        s2 = (uint16_t)c;
         seen |= keys[byte];
         i++;
-        // A silent first product can retire on this byte only after
-        // the other product and AC have committed their steps too.
-        if ((active & 1u) && a == pr0->dead_state) break;
+        // A silent product can retire on this byte only after
+        // the other products and AC have committed their steps too.
+        if (((active & 1u) && a == pr0->dead_state) ||
+            ((active & 2u) && b == pr1->dead_state) ||
+            ((active & 4u) && c == pr2->dead_state)) break;
     }
     if (decode) {
         if (seen & (UINT64_C(1) << PAIR_SPACE)) sd->seen_space = 1;
@@ -4911,8 +5453,9 @@ static inline RAGEL_FORCEINLINE int32_t ragel_step_products(
     }
     if (active & 1u) st->prod_states[0] = s0;
     if (active & 2u) st->prod_states[1] = s1;
+    if (active & 4u) st->prod_states[2] = s2;
     *ac = (int32_t)state;
-    return i;
+    return (int32_t)i;
 }
 
 // Share the unplanned loop across product combinations. An absent
@@ -4930,9 +5473,9 @@ static inline RAGEL_FORCEINLINE int32_t ragel_plain_products(
     int32_t *restrict ac, unsigned active, uint8_t any_sol,
     ragel_c_scan_state *restrict st, ragel_c_sd_state *restrict sd, int decode, ragel_c_track_fixed *tf
 ) {
-    if (p->plain_pairs) {
+    if (p->plain_pred2) {
         return ragel_step_products(p, data, pos, end, ac, active, any_sol, st, sd,
-                                   decode, tf, p->plain_pairs);
+                                   decode, tf, p->plain_pred2);
     }
     return ragel_fallback_products(p, data, pos, end, ac, active, any_sol, st, sd, decode, tf);
 }
@@ -4980,43 +5523,346 @@ static RAGEL_NOINLINE int32_t ragel_plain_ac_prefix(
     return i;
 }
 
+// Fast 2-byte prefix specialized for a single trailing product (prods[2])
+// using the L1D-resident plain_pred2 AC predictor and PAIR_P2 in plain_props.
+static RAGEL_NOINLINE int32_t ragel_plain_prod2(
+    const ragel_c_prog *restrict p, const uint8_t *restrict data, int32_t pos, int32_t end,
+    int32_t *restrict ac, uint8_t any_sol,
+    ragel_c_scan_state *restrict st, ragel_c_sd_state *restrict sd, int decode, ragel_c_track_fixed *tf
+) {
+    const uint16_t *restrict pred2 = p->plain_pred2;
+    if (!pred2) {
+        return ragel_fallback_products(p, data, pos, end, ac, 4u, any_sol, st, sd, decode, tf);
+    }
+    const uint64_t *restrict keys = p->plain_props;
+    const uint16_t *restrict ac16 = p->ac_trans16;
+    const unsigned stride = p->ac_ascii_stride;
+    const ragel_c_prod *pr2 = &p->prods[2];
+    const uint16_t *restrict t2 = pr2->trans2;
+    const unsigned t2_sh = pr2->trans2_shift;
+    const unsigned sh2 = pr2->alpha_shift;
+    uint32_t state = (uint32_t)*ac;
+    uint16_t s2 = st->prod_states[2];
+    uint64_t seen = 0;
+    unsigned watch = PAIR_START | (any_sol ? PAIR_LINE : 0) | (decode ? PAIR_DECODE : 0);
+    if (st->dec_limit >= RAGEL_SD_QUOTE_LIMIT) watch &= ~(PAIR_DQUOTE | PAIR_SQUOTE);
+    intptr_t i = pos;
+    const intptr_t iend = end;
+    const intptr_t lim = iend - 1;
+    while (i < iend) {
+        uint32_t predicted = state;
+        if (i < lim) {
+            uint64_t x = keys[data[i]];
+            do {
+                uint64_t y = keys[data[i + 1]];
+                uint64_t z = keys[data[i + 2]];
+                unsigned event = (unsigned)((x & (y >> 16)) | (y & (z >> 16))) & watch;
+                unsigned cx = (uint8_t)(x >> PAIR_AC);
+                unsigned cy = (uint8_t)(y >> PAIR_AC);
+                if (RAGEL_UNLIKELY(event | (cx >= stride) | (cy >= stride))) {
+                    if ((cx >= stride) || (cy >= stride) ||
+                        ragel_plain_event_real(p, data, (int32_t)i, st,
+                                               (unsigned)(x & (y >> 16)) & watch,
+                                               (unsigned)(y & (z >> 16)) & watch))
+                        break;
+                }
+                unsigned col2 = ((unsigned)(uint8_t)(x >> PAIR_P2) << sh2) | (uint8_t)(y >> PAIR_P2);
+                uint16_t c = t2[((size_t)s2 << t2_sh) | col2];
+                uint16_t mid = ac16[(size_t)predicted * stride + cx];
+                uint16_t next = ac16[(size_t)(mid & 0x7fffu) * stride + cy];
+                if (RAGEL_UNLIKELY(c & 0x8000u)) break;
+                uint16_t actual = state == predicted ? mid : ac16[(size_t)state * stride + cx];
+                if (RAGEL_UNLIKELY(actual != mid)) {
+                    mid = actual;
+                    next = ac16[(size_t)(mid & 0x7fffu) * stride + cy];
+                }
+                if (RAGEL_UNLIKELY((mid | next) & 0x8000u)) {
+                    if (!ragel_prefix_effects(p, data, st, tf, (int32_t)i + 2, mid, next, 0)) break;
+                    next &= 0x7fffu;
+                }
+                state = next;
+                predicted = pred2[cx * stride + cy];
+                s2 = c;
+                seen |= x | y;
+                x = z;
+                i += 2;
+            } while (i < lim);
+        }
+        if (i == iend) break;
+        uint8_t byte = data[i];
+        uint32_t info = p->byte_props[byte];
+        if (any_sol && (info & BYTE_LINE)) break;
+        if ((info & p->starter_second[data[i + 1]]) &&
+            ragel_starter_possible(p, data + i, st->n - (int32_t)i)) break;
+        if (decode && (info & BYTE_SD_FORK) && !ragel_plain_can_ignore_fork(data, (int32_t)i, st->dec_limit, byte)) break;
+        uint16_t next = ragel_ac16_at(p, state, (uint8_t)(info >> BYTE_AC_SHIFT));
+        uint32_t c = pr2->trans[((uint32_t)s2 << sh2) | pr2->alpha_map[byte]];
+        const ragel_c_dfa_trans_eff *ec = NULL;
+        if (c >> 31) {
+            ec = &pr2->eff_table[c & 0x7fffffffu];
+            c = ec->next_state;
+        }
+        if ((next & 0x8000u) && !ragel_prefix_effects(p, data, st, tf, (int32_t)i + 1, 0, next, 0)) break;
+        uint8_t fenced = (st->ctx & RAGEL_CTX_CODE_FENCE_MASK) != 0;
+        if (ec) ragel_dfa_effects(pr2, ec, st, fenced, tf->flags, tf->unf_flags, tf->slots, tf->regs, NULL);
+        state = next & 0x7fffu;
+        s2 = (uint16_t)c;
+        seen |= keys[byte];
+        i++;
+        if (c == pr2->dead_state) break;
+    }
+    if (decode) {
+        if (seen & (UINT64_C(1) << PAIR_SPACE)) sd->seen_space = 1;
+        if (seen & (UINT64_C(1) << PAIR_PLUS)) sd->seen_plus = 1;
+    }
+    st->prod_states[2] = s2;
+    *ac = (int32_t)state;
+    return (int32_t)i;
+}
+
+// Fast 2-byte prefix when a single standalone DFA is live alongside 0..3
+// products (e.g. track-entry standalone DFAs). Runs full 2-byte speculative
+// plain_pairs + state-major trans2 and retires the standalone DFA in-place
+// on dead/park so ragel_plain_prefix continues immediately into the 0-DFA loop.
+static RAGEL_NOINLINE int32_t ragel_plain_products_dfa1(
+    const ragel_c_prog *restrict p, const uint8_t *restrict data, int32_t pos, int32_t end,
+    int32_t *restrict ac, uint64_t *restrict live_prod, const ragel_c_prod *restrict dfa_pr,
+    uint16_t *restrict dfa_state_io, uint8_t *restrict dfa_retired, uint8_t any_sol,
+    ragel_c_scan_state *restrict st, ragel_c_sd_state *restrict sd, int decode, ragel_c_track_fixed *tf
+) {
+    const unsigned active = (unsigned)*live_prod;
+    const uint16_t *restrict pred2 = p->plain_pred2;
+    if (!pred2) return pos;
+    const uint64_t *restrict keys = p->plain_props;
+    const uint16_t *restrict ac16 = p->ac_trans16;
+    const unsigned stride = p->ac_ascii_stride;
+    const ragel_c_prod *pr0 = &p->prods[0], *pr1 = &p->prods[1], *pr2 = &p->prods[2];
+    const uint16_t *restrict t2_0 = (active & 1u) ? pr0->trans2 : NULL;
+    const uint16_t *restrict t2_1 = (active & 2u) ? pr1->trans2 : NULL;
+    const uint16_t *restrict t2_2 = (active & 4u) ? pr2->trans2 : NULL;
+    const uint8_t *restrict pi0 = (active & 1u) ? pr0->pair_index : NULL;
+    const uint8_t *restrict pi1 = (active & 2u) ? pr1->pair_index : NULL;
+    const uint8_t *restrict am2 = (active & 4u) ? pr2->alpha_map : NULL;
+    const unsigned sh2_0 = (active & 1u) ? pr0->trans2_shift : 0;
+    const unsigned sh2_1 = (active & 2u) ? pr1->trans2_shift : 0;
+    const unsigned sh2_2 = (active & 4u) ? pr2->trans2_shift : 0;
+    const unsigned sh0 = pr0->alpha_shift, sh1 = pr1->alpha_shift;
+    const unsigned sh2 = (active & 4u) ? pr2->alpha_shift : 0;
+
+    const uint16_t *restrict t2_d = dfa_pr->trans2;
+    const uint8_t *restrict pi_d = dfa_pr->pair_index;
+    const uint32_t *restrict dt = dfa_pr->trans;
+    const uint8_t *restrict am_d = dfa_pr->alpha_map;
+    const unsigned sh_d = dfa_pr->alpha_shift;
+    const unsigned sh2_d = dfa_pr->trans2_shift;
+    const uint16_t d_dead = dfa_pr->dead_state;
+
+    uint32_t state = (uint32_t)*ac;
+    uint16_t s0 = st->prod_states[0], s1 = st->prod_states[1];
+    uint16_t s2 = (active & 4u) ? st->prod_states[2] : 0;
+    uint16_t ds = *dfa_state_io;
+    uint64_t seen = 0;
+    unsigned watch = PAIR_START | (any_sol ? PAIR_LINE : 0) | (decode ? PAIR_DECODE : 0);
+    if (st->dec_limit >= RAGEL_SD_QUOTE_LIMIT) watch &= ~(PAIR_DQUOTE | PAIR_SQUOTE);
+    int32_t i = pos;
+
+    while (i < end) {
+        uint32_t predicted = state;
+        if (end - i >= 2) {
+            uint64_t x = keys[data[i]];
+            while (end - i >= 2) {
+                uint64_t y = keys[data[i + 1]];
+                uint64_t z = keys[data[i + 2]];
+                unsigned event = (unsigned)((x & (y >> 16)) | (y & (z >> 16))) & watch;
+                unsigned cx = (uint8_t)(x >> PAIR_AC);
+                unsigned cy = (uint8_t)(y >> PAIR_AC);
+                if (RAGEL_UNLIKELY(event | (cx >= stride) | (cy >= stride))) {
+                    if ((cx >= stride) || (cy >= stride) ||
+                        ragel_plain_event_real(p, data, i, st,
+                                               (unsigned)(x & (y >> 16)) & watch,
+                                               (unsigned)(y & (z >> 16)) & watch))
+                        break;
+                }
+                uint16_t a = 0, b = 0, c = 0, d = 0;
+                if (t2_d != NULL) {
+                    unsigned col_d = ((unsigned)am_d[data[i]] << sh_d) | am_d[data[i + 1]];
+                    if (pi_d) col_d = pi_d[col_d];
+                    d = t2_d[((size_t)ds << sh2_d) | col_d];
+                } else {
+                    uint32_t vd0 = dt[((size_t)ds << sh_d) | am_d[data[i]]];
+                    if (RAGEL_UNLIKELY((vd0 & 0x80000000u) || vd0 == d_dead)) break;
+                    uint32_t vd1 = dt[((size_t)vd0 << sh_d) | am_d[data[i + 1]]];
+                    if (RAGEL_UNLIKELY((vd1 & 0x80000000u) || vd1 == d_dead)) break;
+                    d = (uint16_t)vd1;
+                }
+                if (active & 1u) {
+                    unsigned col0 = ((unsigned)(uint8_t)(x >> PAIR_P0) << sh0) | (uint8_t)(y >> PAIR_P0);
+                    if (pi0) col0 = pi0[col0];
+                    a = t2_0[((size_t)s0 << sh2_0) | col0];
+                }
+                if (active & 2u) {
+                    unsigned col1 = ((unsigned)(uint8_t)(x >> PAIR_P1) << sh1) | (uint8_t)(y >> PAIR_P1);
+                    if (pi1) col1 = pi1[col1];
+                    b = t2_1[((size_t)s1 << sh2_1) | col1];
+                }
+                if (active & 4u) {
+                    unsigned col2 = ((unsigned)(uint8_t)(x >> PAIR_P2) << sh2) | (uint8_t)(y >> PAIR_P2);
+                    c = t2_2[((size_t)s2 << sh2_2) | col2];
+                }
+                uint16_t mid = ac16[(size_t)predicted * stride + cx];
+                uint16_t next = ac16[(size_t)(mid & 0x7fffu) * stride + cy];
+                if (RAGEL_UNLIKELY((a | b | c | d) & 0x8000u)) break;
+                uint16_t actual = state == predicted ? mid : ac16[(size_t)state * stride + cx];
+                if (RAGEL_UNLIKELY(actual != mid)) {
+                    mid = actual;
+                    next = ac16[(size_t)(mid & 0x7fffu) * stride + cy];
+                }
+                if (RAGEL_UNLIKELY((mid | next) & 0x8000u)) {
+                    if (!ragel_prefix_effects(p, data, st, tf, i + 2, mid, next, 1)) break;
+                    next &= 0x7fffu;
+                }
+                state = next;
+                predicted = pred2[cx * stride + cy];
+                s0 = a;
+                s1 = b;
+                s2 = c;
+                ds = d;
+                seen |= x | y;
+                x = z;
+                i += 2;
+            }
+        }
+        if (i == end) break;
+        uint8_t byte = data[i];
+        uint32_t info = p->byte_props[byte];
+        if (any_sol && (info & BYTE_LINE)) break;
+        if ((info & p->starter_second[data[i + 1]]) &&
+            ragel_starter_possible(p, data + i, st->n - i)) break;
+        if (decode && (info & BYTE_SD_FORK) && !ragel_plain_can_ignore_fork(data, i, st->dec_limit, byte)) break;
+        uint16_t next = ragel_ac16_at(p, state, (uint8_t)(info >> BYTE_AC_SHIFT));
+        uint32_t a = (active & 1u) ? pr0->trans[((uint32_t)s0 << sh0) | pr0->alpha_map[byte]] : 0;
+        uint32_t b = (active & 2u) ? pr1->trans[((uint32_t)s1 << sh1) | pr1->alpha_map[byte]] : 0;
+        uint32_t c = (active & 4u) ? pr2->trans[((uint32_t)s2 << sh2) | am2[byte]] : 0;
+        uint32_t vd = dt[((uint32_t)ds << sh_d) | am_d[byte]];
+        const ragel_c_dfa_trans_eff *ea = NULL, *eb = NULL, *ec = NULL, *ed = NULL;
+        if (a >> 31) {
+            ea = &pr0->eff_table[a & 0x7fffffffu];
+            a = ea->next_state;
+        }
+        if (b >> 31) {
+            eb = &pr1->eff_table[b & 0x7fffffffu];
+            b = eb->next_state;
+        }
+        if (c >> 31) {
+            ec = &pr2->eff_table[c & 0x7fffffffu];
+            c = ec->next_state;
+        }
+        if (vd >> 31) {
+            ed = &dfa_pr->eff_table[vd & 0x7fffffffu];
+            vd = ed->next_state;
+        }
+        if ((next & 0x8000u) && !ragel_prefix_effects(p, data, st, tf, i + 1, 0, next, 1)) break;
+        uint8_t fenced = (st->ctx & RAGEL_CTX_CODE_FENCE_MASK) != 0;
+        if (ea) ragel_dfa_effects(pr0, ea, st, fenced, tf->flags, tf->unf_flags, tf->slots, tf->regs, NULL);
+        if (eb) ragel_dfa_effects(pr1, eb, st, fenced, tf->flags, tf->unf_flags, tf->slots, tf->regs, NULL);
+        if (ec) ragel_dfa_effects(pr2, ec, st, fenced, tf->flags, tf->unf_flags, tf->slots, tf->regs, NULL);
+        uint8_t parked = 0;
+        if (ed) ragel_dfa_effects(dfa_pr, ed, st, fenced, tf->flags, tf->unf_flags, tf->slots, tf->regs, &parked);
+        state = next & 0x7fffu;
+        s0 = (uint16_t)a;
+        s1 = (uint16_t)b;
+        s2 = (uint16_t)c;
+        ds = (uint16_t)vd;
+        seen |= keys[byte];
+        i++;
+        uint64_t next_prod = active;
+        if ((active & 1u) && a == pr0->dead_state) next_prod &= ~UINT64_C(1);
+        if ((active & 2u) && b == pr1->dead_state) next_prod &= ~UINT64_C(2);
+        if ((active & 4u) && c == pr2->dead_state) next_prod &= ~UINT64_C(4);
+        int retired = (ds == d_dead) || (parked != 0u);
+        if (retired || next_prod != active) {
+            *live_prod = next_prod;
+            if (retired) *dfa_retired = 1u;
+            break;
+        }
+    }
+    if (decode) {
+        if (seen & (UINT64_C(1) << PAIR_SPACE)) sd->seen_space = 1;
+        if (seen & (UINT64_C(1) << PAIR_PLUS)) sd->seen_plus = 1;
+    }
+    if (active & 1u) st->prod_states[0] = s0;
+    if (active & 2u) st->prod_states[1] = s1;
+    if (active & 4u) st->prod_states[2] = s2;
+    *dfa_state_io = ds;
+    *ac = (int32_t)state;
+    return i;
+}
+
 // Advance the AC and active DFAs together. Leave the first event
 // unconsumed for the ordered dispatcher.
 static RAGEL_NOINLINE int32_t ragel_plain_prefix(
     const ragel_c_prog *restrict p, const uint8_t *restrict data, int32_t pos, int32_t end,
-    int32_t *restrict ac, uint64_t *live, uint64_t active_dfa, uint8_t any_sol,
+    int32_t *restrict ac, uint64_t *live, uint64_t *live_dfa, uint8_t any_sol,
     ragel_c_scan_state *restrict st, ragel_c_sd_state *restrict sd, int decode, ragel_c_track_fixed *tf
 ) {
     uint64_t active_prod = *live;
+    uint64_t active_dfa = live_dfa ? *live_dfa : 0u;
     uint32_t ac_state = (uint32_t)*ac;
     const uint32_t *restrict props = p->byte_props;
     const uint8_t *restrict st2 = p->starter_second;
     const int32_t dec_limit = st->dec_limit;
     uint32_t seen = 0;
-    int32_t i = pos;
 
-    if (RAGEL_LIKELY(p->ac_trans16 && !active_dfa && active_prod <= 3)) {
+    if (RAGEL_LIKELY(p->ac_trans16 && active_prod <= 7 && (active_dfa & (active_dfa - 1ULL)) == 0u)) {
         const ragel_c_prod *pr = p->prods;
         if ((!(active_prod & 1u) || (pr[0].trans2 && st->prod_states[0] < pr[0].num_states)) &&
-            (!(active_prod & 2u) || (pr[1].trans2 && st->prod_states[1] < pr[1].num_states))) {
-            switch (active_prod) {
-                case 3:
-                    pos = ragel_plain_products(p, data, pos, end, ac, 3, any_sol, st, sd, decode, tf);
-                    if (st->prod_states[0] != pr[0].dead_state) return pos;
-                    *live = 2;
-                    if (pos == end) return pos;
-                    /* fall through */
-                case 2: return ragel_plain_products(p, data, pos, end, ac, 2, any_sol, st, sd, decode, tf);
-                case 1:
-                    pos = ragel_plain_products(p, data, pos, end, ac, 1, any_sol, st, sd, decode, tf);
-                    if (st->prod_states[0] != pr[0].dead_state) return pos;
-                    *live = 0;
-                    if (pos == end) return pos;
-                    return ragel_plain_ac_prefix(p, data, pos, end, ac, any_sol, st, sd, decode, tf);
+            (!(active_prod & 2u) || (pr[1].trans2 && st->prod_states[1] < pr[1].num_states)) &&
+            (!(active_prod & 4u) || (pr[2].trans2 && !pr[2].pair_index && st->prod_states[2] < pr[2].num_states))) {
+            while (active_dfa != 0u && pos < end) {
+                unsigned dfa_id = (unsigned)__builtin_ctzll(active_dfa);
+                const ragel_c_prod *dfa_pr = &p->s_dfas[dfa_id];
+                uint16_t ds = st->dfa_states[dfa_id];
+                if (ds == dfa_pr->dead_state || ds >= dfa_pr->num_states) return pos;
+                uint64_t prev_prod = active_prod;
+                uint8_t retired = 0u;
+                pos = ragel_plain_products_dfa1(
+                    p, data, pos, end, ac, &active_prod, dfa_pr, &ds, &retired,
+                    any_sol, st, sd, decode, tf
+                );
+                st->dfa_states[dfa_id] = ds;
+                *live = active_prod;
+                if (retired) {
+                    active_dfa = 0u;
+                    if (live_dfa) *live_dfa = 0u;
+                    break;
+                }
+                if (active_prod == prev_prod) return pos;
             }
+            if (pos == end) return pos;
+            while (active_prod != 0 && pos < end) {
+                switch (active_prod) {
+                    case 7: pos = ragel_plain_products(p, data, pos, end, ac, 7, any_sol, st, sd, decode, tf); break;
+                    case 6: pos = ragel_plain_products(p, data, pos, end, ac, 6, any_sol, st, sd, decode, tf); break;
+                    case 5: pos = ragel_plain_products(p, data, pos, end, ac, 5, any_sol, st, sd, decode, tf); break;
+                    case 4: pos = ragel_plain_prod2(p, data, pos, end, ac, any_sol, st, sd, decode, tf); break;
+                    case 3: pos = ragel_plain_products(p, data, pos, end, ac, 3, any_sol, st, sd, decode, tf); break;
+                    case 2: pos = ragel_plain_products(p, data, pos, end, ac, 2, any_sol, st, sd, decode, tf); break;
+                    case 1: pos = ragel_plain_products(p, data, pos, end, ac, 1, any_sol, st, sd, decode, tf); break;
+                }
+                uint64_t next_live = active_prod;
+                if ((active_prod & 1u) && st->prod_states[0] == pr[0].dead_state) next_live &= ~UINT64_C(1);
+                if ((active_prod & 2u) && st->prod_states[1] == pr[1].dead_state) next_live &= ~UINT64_C(2);
+                if ((active_prod & 4u) && st->prod_states[2] == pr[2].dead_state) next_live &= ~UINT64_C(4);
+                if (next_live == active_prod) return pos;
+                active_prod = next_live;
+                *live = next_live;
+            }
+            if (pos == end) return pos;
+            return ragel_plain_ac_prefix(p, data, pos, end, ac, any_sol, st, sd, decode, tf);
         }
     }
 
+    int32_t i = pos;
     // Ordered single-byte fallback for other product and standalone combinations.
     if (p->ac_use32 || !p->ac_trans16) return pos;
     {
@@ -5029,7 +5875,13 @@ static RAGEL_NOINLINE int32_t ragel_plain_prefix(
             dfa_s = st->dfa_states[dfa_id];
             if (dfa_s == dfa_pr->dead_state || dfa_s >= dfa_pr->num_states) return pos;
         }
-        const int pr1_in_props = p->num_prods >= 2 && p->prods[1].alpha_shift <= 7;
+        const ragel_c_prod *pr0 = &p->prods[0];
+        const ragel_c_prod *pr1 = &p->prods[1];
+        const ragel_c_prod *pr2 = &p->prods[2];
+        uint16_t ps0 = (active_prod & 1u) ? st->prod_states[0] : 0;
+        uint16_t ps1 = (active_prod & 2u) ? st->prod_states[1] : 0;
+        uint16_t ps2 = (active_prod & 4u) ? st->prod_states[2] : 0;
+        const int pr1_in_props = p->num_prods >= 2 && pr1->alpha_shift <= 7;
         uint32_t stop_line = any_sol ? BYTE_LINE : 0;
         for (; i < end; ++i) {
             uint8_t b = data[i];
@@ -5048,25 +5900,25 @@ static RAGEL_NOINLINE int32_t ragel_plain_prefix(
                 next_dfa_s = (uint16_t)vd;
             }
             if (active_prod != 0) {
-                const ragel_c_prod *pr0 = &p->prods[0];
-                const ragel_c_prod *pr1 = &p->prods[1];
-                const ragel_c_prod *pr2 = &p->prods[2];
-                uint32_t v0 = (active_prod & 1u) ? pr0->trans[((uint32_t)st->prod_states[0] << pr0->alpha_shift) | pr0->alpha_map[b]] : 0;
+                uint32_t v0 = (active_prod & 1u) ? pr0->trans[((uint32_t)ps0 << pr0->alpha_shift) | pr0->alpha_map[b]] : 0;
                 uint32_t pc1 = pr1_in_props ? ((info >> BYTE_PROD_SHIFT) & 0x7fu) : pr1->alpha_map[b];
-                uint32_t v1 = (active_prod & 2u) ? pr1->trans[((uint32_t)st->prod_states[1] << pr1->alpha_shift) | pc1] : 0;
-                uint32_t v2 = (active_prod & 4u) ? pr2->trans[((uint32_t)st->prod_states[2] << pr2->alpha_shift) | pr2->alpha_map[b]] : 0;
+                uint32_t v1 = (active_prod & 2u) ? pr1->trans[((uint32_t)ps1 << pr1->alpha_shift) | pc1] : 0;
+                uint32_t v2 = (active_prod & 4u) ? pr2->trans[((uint32_t)ps2 << pr2->alpha_shift) | pr2->alpha_map[b]] : 0;
                 if (((v0 | v1 | v2) & 0x80000000u) ||
                     ((active_prod & 1u) && v0 == pr0->dead_state) ||
                     ((active_prod & 2u) && v1 == pr1->dead_state) ||
                     ((active_prod & 4u) && v2 == pr2->dead_state)) break;
-                if (active_prod & 1u) st->prod_states[0] = (uint16_t)v0;
-                if (active_prod & 2u) st->prod_states[1] = (uint16_t)v1;
-                if (active_prod & 4u) st->prod_states[2] = (uint16_t)v2;
+                ps0 = (uint16_t)v0;
+                ps1 = (uint16_t)v1;
+                ps2 = (uint16_t)v2;
             }
             dfa_s = next_dfa_s;
             ac_state = a;
             seen |= info;
         }
+        if (active_prod & 1u) st->prod_states[0] = ps0;
+        if (active_prod & 2u) st->prod_states[1] = ps1;
+        if (active_prod & 4u) st->prod_states[2] = ps2;
         if (dfa_pr != NULL) st->dfa_states[dfa_id] = dfa_s;
     }
 
@@ -5132,7 +5984,7 @@ static RAGEL_NOINLINE int32_t ragel_fork_prefix(
         // even when several origins share the same sequence of states.
         committed = ragel_plain_runner_prefix(p, data, pos, last, ac, *live, any_sol, st, sd, 0, 1);
     } else if (*live) {
-        committed = ragel_plain_prefix(p, data, pos, last, ac, live, 0, any_sol, st, sd, 0, tf);
+        committed = ragel_plain_prefix(p, data, pos, last, ac, live, NULL, any_sol, st, sd, 0, tf);
     } else {
         committed = ragel_plain_ac_prefix(p, data, pos, last, ac, any_sol, st, sd, 0, tf);
     }
@@ -5329,7 +6181,7 @@ static RAGEL_NOINLINE int32_t ragel_fork_prefix(
 // transition logic or exposing a different C ABI to Go.
 enum ragel_stream_mode {
     STREAM_GENERAL, STREAM_FULL, STREAM_PAYLOAD, STREAM_TRACK, STREAM_CONTENT,
-    STREAM_LAYOUT, STREAM_STRUCTURAL, STREAM_CLEAN, STREAM_TRIAGE
+    STREAM_LAYOUT, STREAM_STRUCTURAL, STREAM_CLEAN, STREAM_CLEAN_B64, STREAM_TRIAGE
 };
 
 static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
@@ -5363,13 +6215,14 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
     const uint8_t track_only = mode == STREAM_TRACK || (general && st->track_only);
     const uint8_t full = mode == STREAM_FULL || mode == STREAM_PAYLOAD || mode == STREAM_CONTENT || mode == STREAM_LAYOUT;
     const uint8_t content = mode == STREAM_CONTENT || (general && !track_only && sf->content.enabled);
-    const uint8_t clean = mode == STREAM_CLEAN;  // roles + sketch, no decoding
+    const uint8_t clean = mode == STREAM_CLEAN || mode == STREAM_CLEAN_B64;  // roles + sketch, no decoding
     const uint8_t triage = mode == STREAM_TRIAGE; // decoding without a role LUT or syntax window, optional sketch and base64
     const uint8_t collect_morph = full || clean || triage || st->collect_morph;
     const uint8_t has_role_lut = full || clean || (general && st->has_role_lut && role_lut);
     const uint8_t need_qb = st->need_quote_bracket;
     const uint8_t enable_sk = st->enable_sketch12 != 0;
-    const uint8_t enable_b64 = full || ((general || triage) && st->enable_b64);
+    const uint8_t enable_b64 = (mode == STREAM_FULL || mode == STREAM_CONTENT || mode == STREAM_LAYOUT || mode == STREAM_CLEAN_B64) ||
+        ((mode == STREAM_PAYLOAD || general || triage) && st->enable_b64);
     const uint8_t enable_dec = full || triage || (general && st->enable_inline_decode && norm_buf);
     const uint8_t syntax = mode == STREAM_FULL ||
         ((general || mode == STREAM_CONTENT || mode == STREAM_LAYOUT) && st->enable_syntax);
@@ -5464,7 +6317,7 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
             if (decode && dec_limit < end) end = dec_limit;
             if (decode && sd->forked) {
                 if ((st->num_runners <= 1 || runners[0].g_idx == runners[1].g_idx) &&
-                    !active_dfa && active_prod <= 3 && end - i >= 2 &&
+                    !active_dfa && active_prod <= 7 && end - i >= 2 &&
                     i <= sd->s0_next_idx) {
                     i = ragel_fork_prefix(prog, data, i, end, &ac_state, &active_prod, any_sol,
                                           st, sd, norm_buf, norm_raw_from, norm_raw_to, tf);
@@ -5486,7 +6339,7 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
                         i = ragel_plain_ac_prefix(prog, data, i, end, &ac_state, any_sol, st, sd, decode,
                                                   tf);
                     } else {
-                        i = ragel_plain_prefix(prog, data, i, end, &ac_state, &active_prod, active_dfa, any_sol,
+                        i = ragel_plain_prefix(prog, data, i, end, &ac_state, &active_prod, &active_dfa, any_sol,
                                                st, sd, decode, tf);
                     }
                     if (i == scan_limit) break;
@@ -5638,7 +6491,7 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
         if (RAGEL_UNLIKELY(b64_deferred && post_fence != b64_fence)) {
             if (b64_cursor < i && b64_cursor < dec_limit) {
                 int32_t b64_end = i < dec_limit ? i : dec_limit;
-                ragel_b64_range(prog, st, data, b64_cursor, b64_end, dec_limit, n, b64_fence, &b64_class);
+                ragel_b64_range(prog, st, data, b64_cursor, b64_end, dec_limit, n, b64_fence, &b64_class, 0);
             }
             b64_cursor = i;
             b64_fence = post_fence;
@@ -5783,7 +6636,7 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
                     // complete windows fit before this commit boundary.
                     if (n <= 512 && i - wi > 48) {
                         int32_t windows = 1 + (i - 1 - wi) / 12;
-                        ragel_win24_run(data + (wi - 23), st, (unsigned)windows, ca);
+                        ragel_win24_run(data + (wi - 23), win24_freq256, st, (unsigned)windows, ca);
                         st->next_win_end = wi + 12 * windows;
                         break;
                     }
@@ -5794,9 +6647,7 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
                     st->next_win_end = wi <= INT32_MAX - advance ? wi + advance : -1;
                     continue;
                 }
-                int32_t next = wi + st->win_step;
-                ragel_win24_pair(data + (wi - 23), data + (next - 23), win24_freq256, st, ca);
-                st->next_win_end = st->win_step <= INT32_MAX - next ? next + st->win_step : -1;
+                st->next_win_end = ragel_win24_strided(data, wi, i, st->win_step, win24_freq256, st, ca);
                 continue;
             }
             double h = ragel_win24_entropy(data + (wi - 23), win24_freq256);
@@ -5813,7 +6664,7 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
         unsigned bytes = (unsigned)(i - commit_start);
         fused_sketch = enable_sk && has_role_lut && !st->defer_raw_sketch &&
             !(st->prefer_norm_sketch && sd && sd->s0_changed && sd->norm_out > 0) &&
-            bytes >= 32 && bytes <= sketch_limit &&
+            bytes >= 16 && bytes <= sketch_limit &&
             (unsigned)st->sketch.cnt <= sketch_limit - bytes;
 #endif
         ragel_morph_chunk(prog, st, freq256, roles48, has_role_lut ? role_lut : NULL,
@@ -5821,7 +6672,7 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
         if (b64_deferred && b64_cursor < i && b64_cursor < dec_limit &&
             !(b64_cursor == 0 && i >= dec_limit && ragel_b64_whole(prog, st, dec_limit, b64_fence))) {
             int32_t b64_end = i < dec_limit ? i : dec_limit;
-            ragel_b64_range(prog, st, data, b64_cursor, b64_end, dec_limit, n, b64_fence, &b64_class);
+            ragel_b64_range(prog, st, data, b64_cursor, b64_end, dec_limit, n, b64_fence, &b64_class, i >= dec_limit);
         }
         if (enable_sk && !fused_sketch) {
             ragel_commit_raw(st, sd, cgo->events.raw_keys, data + commit_start, (unsigned)(i - commit_start));
@@ -5889,6 +6740,7 @@ DEFINE_SCAN(STREAM_LAYOUT)
 DEFINE_SCAN(STREAM_CONTENT)
 DEFINE_SCAN(STREAM_STRUCTURAL)
 DEFINE_SCAN(STREAM_CLEAN)
+DEFINE_SCAN(STREAM_CLEAN_B64)
 DEFINE_SCAN(STREAM_TRIAGE)
 #undef DEFINE_SCAN
 
@@ -5944,9 +6796,17 @@ int32_t ragel_scan_raw_fast(
     uint8_t *restrict norm_buf,
     int32_t *restrict norm_span,
     ragel_c_track_fixed *restrict dec_tf,
-    int32_t *restrict dec_ca
+    int32_t *restrict dec_ca,
+    uint32_t *restrict ext_keys,
+    uint32_t ext_keys_cap
 ) {
     ragel_c_scan_state *restrict st = &cgo->st;
+    uint8_t ext_arg = (uint8_t)(ext_keys != NULL && ext_keys_cap > 0u);
+    if (ext_arg) {
+        st->ext_raw_keys = (uintptr_t)ext_keys;
+        st->ext_raw_keys_cap = ext_keys_cap;
+    }
+    st->ext_raw_keys_used = (uint8_t)(st->ext_raw_keys != 0u);
     int32_t end_i;
 #define SCAN(mode) scan_##mode(SCAN_ARGS)
     for (;;) {
@@ -5957,28 +6817,38 @@ int32_t ragel_scan_raw_fast(
             end_i = SCAN(STREAM_STRUCTURAL);
         } else if (!prog->ac_use32) {
             if (st->track_only) {
-                if (tf->layout.limit) return SCAN(STREAM_GENERAL);
-                return SCAN(STREAM_TRACK);
+                if (tf->layout.limit) end_i = SCAN(STREAM_GENERAL);
+                else end_i = SCAN(STREAM_TRACK);
+                if (st->track_only == 1u) {
+                    if (ext_arg) { st->ext_raw_keys = 0u; st->ext_raw_keys_cap = 0u; }
+                    return end_i;
+                }
+                goto maybe_fuse_dec;
             }
 #ifdef RAGEL_RAW_AVX2
             if (prog->vector_stats) {
 #endif
-            if (st->collect_morph && st->has_role_lut && role_lut && st->enable_inline_decode && norm_buf &&
-                st->enable_b64) {
-                if (sf->content.enabled) end_i = SCAN(STREAM_CONTENT);
-                else if (tf->layout.limit) end_i = SCAN(STREAM_LAYOUT);
-                else if (st->enable_syntax) end_i = SCAN(STREAM_FULL);
-                else end_i = SCAN(STREAM_PAYLOAD);
-                goto maybe_fuse_dec;
+            if (st->collect_morph && st->has_role_lut && role_lut && st->enable_inline_decode && norm_buf) {
+                if (st->enable_b64) {
+                    if (sf->content.enabled) end_i = SCAN(STREAM_CONTENT);
+                    else if (tf->layout.limit) end_i = SCAN(STREAM_LAYOUT);
+                    else if (st->enable_syntax) end_i = SCAN(STREAM_FULL);
+                    else end_i = SCAN(STREAM_PAYLOAD);
+                    goto maybe_fuse_dec;
+                }
+                if (!sf->content.enabled && !tf->layout.limit && !st->enable_syntax) {
+                    end_i = SCAN(STREAM_PAYLOAD);
+                    goto maybe_fuse_dec;
+                }
             }
             if (st->collect_morph && !tf->layout.limit && !sf->content.enabled && !st->enable_syntax) {
                 if (!role_lut && st->enable_inline_decode && norm_buf) {
                     end_i = SCAN(STREAM_TRIAGE);
                     goto maybe_fuse_dec;
                 }
-                if (role_lut && st->enable_sketch12 &&
-                    !st->enable_b64 && !st->enable_inline_decode) {
-                    end_i = SCAN(STREAM_CLEAN);
+                if (role_lut && st->enable_sketch12 && !st->enable_inline_decode) {
+                    if (!st->enable_b64) end_i = SCAN(STREAM_CLEAN);
+                    else end_i = SCAN(STREAM_CLEAN_B64);
                     goto maybe_fuse_dec;
                 }
             }
@@ -6011,6 +6881,7 @@ maybe_fuse_dec:
                 if (dec_end == target) {
                     continue;
                 }
+                if (ext_arg) { st->ext_raw_keys = 0u; st->ext_raw_keys_cap = 0u; }
                 return end_i;
             }
             if (end_i == st->n && cgo->sd.has_decoded &&
@@ -6042,7 +6913,14 @@ maybe_fuse_dec:
                 }
             } else if (prog->eof_all_pure &&
                        (((st->dfa_entered_mask | st->new_dfa_mask) & prog->impure_eof_dfa_mask) == 0)) {
-                const uint64_t *m4 = (st->track_kind == 1 && cgo->sd.has_decoded) ? cgo->sd.norm_byte_mask : NULL;
+                const uint64_t *m4 = NULL;
+                if (st->track_kind == 1 && cgo->sd.has_decoded) {
+                    m4 = cgo->sd.norm_byte_mask;
+                } else if (st->track_kind == 0 &&
+                           (st->raw_byte_mask[0] | st->raw_byte_mask[1] |
+                            st->raw_byte_mask[2] | st->raw_byte_mask[3]) != 0u) {
+                    m4 = st->raw_byte_mask;
+                }
                 ragel_apply_track_eof(prog, st, tf, data, st->n, m4);
             }
         }
@@ -6060,7 +6938,7 @@ maybe_fuse_dec:
                     may_narrow = (m[3] & ~UINT64_C(0xf)) != 0 ||
                         cgo->sd.norm_high_bytes != 0 ||
                         cgo->sd.hex_uni_esc != 0 ||
-                        cgo->sd.html_ent_count != 0 ||
+                        (cgo->sd.html_ent_count != 0 && (m[0] & (UINT64_C(1) << '#')) != 0) ||
                         cgo->sd.html_numeric_ascii != 0 ||
                         cgo->sd.confusable_seq_hits != 0 ||
                         cgo->sd.bidi_mark_hits != 0 ||
@@ -6078,6 +6956,7 @@ maybe_fuse_dec:
                 }
             }
         }
+        if (ext_arg) { st->ext_raw_keys = 0u; st->ext_raw_keys_cap = 0u; }
         return end_i;
     }
 #undef SCAN
@@ -6114,30 +6993,30 @@ void ragel_scan_raw_arena24_fast(
     const uint8_t *d22, ragel_c_cgo_scratch *cgo22, ragel_c_track_fixed *tf22, ragel_c_scratch_fixed *sf22, int64_t *r22, int32_t *ca22, uint8_t *nb22, int32_t *ns22, ragel_c_track_fixed *dtf22, int32_t *dca22,
     const uint8_t *d23, ragel_c_cgo_scratch *cgo23, ragel_c_track_fixed *tf23, ragel_c_scratch_fixed *sf23, int64_t *r23, int32_t *ca23, uint8_t *nb23, int32_t *ns23, ragel_c_track_fixed *dtf23, int32_t *dca23
 ) {
-    if (count > 0)  (void)ragel_scan_raw_fast(prog, role_lut, d0,  cgo0,  tf0,  sf0,  r0,  ca0,  nb0,  ns0,  dtf0,  dca0);
-    if (count > 1)  (void)ragel_scan_raw_fast(prog, role_lut, d1,  cgo1,  tf1,  sf1,  r1,  ca1,  nb1,  ns1,  dtf1,  dca1);
-    if (count > 2)  (void)ragel_scan_raw_fast(prog, role_lut, d2,  cgo2,  tf2,  sf2,  r2,  ca2,  nb2,  ns2,  dtf2,  dca2);
-    if (count > 3)  (void)ragel_scan_raw_fast(prog, role_lut, d3,  cgo3,  tf3,  sf3,  r3,  ca3,  nb3,  ns3,  dtf3,  dca3);
-    if (count > 4)  (void)ragel_scan_raw_fast(prog, role_lut, d4,  cgo4,  tf4,  sf4,  r4,  ca4,  nb4,  ns4,  dtf4,  dca4);
-    if (count > 5)  (void)ragel_scan_raw_fast(prog, role_lut, d5,  cgo5,  tf5,  sf5,  r5,  ca5,  nb5,  ns5,  dtf5,  dca5);
-    if (count > 6)  (void)ragel_scan_raw_fast(prog, role_lut, d6,  cgo6,  tf6,  sf6,  r6,  ca6,  nb6,  ns6,  dtf6,  dca6);
-    if (count > 7)  (void)ragel_scan_raw_fast(prog, role_lut, d7,  cgo7,  tf7,  sf7,  r7,  ca7,  nb7,  ns7,  dtf7,  dca7);
-    if (count > 8)  (void)ragel_scan_raw_fast(prog, role_lut, d8,  cgo8,  tf8,  sf8,  r8,  ca8,  nb8,  ns8,  dtf8,  dca8);
-    if (count > 9)  (void)ragel_scan_raw_fast(prog, role_lut, d9,  cgo9,  tf9,  sf9,  r9,  ca9,  nb9,  ns9,  dtf9,  dca9);
-    if (count > 10) (void)ragel_scan_raw_fast(prog, role_lut, d10, cgo10, tf10, sf10, r10, ca10, nb10, ns10, dtf10, dca10);
-    if (count > 11) (void)ragel_scan_raw_fast(prog, role_lut, d11, cgo11, tf11, sf11, r11, ca11, nb11, ns11, dtf11, dca11);
-    if (count > 12) (void)ragel_scan_raw_fast(prog, role_lut, d12, cgo12, tf12, sf12, r12, ca12, nb12, ns12, dtf12, dca12);
-    if (count > 13) (void)ragel_scan_raw_fast(prog, role_lut, d13, cgo13, tf13, sf13, r13, ca13, nb13, ns13, dtf13, dca13);
-    if (count > 14) (void)ragel_scan_raw_fast(prog, role_lut, d14, cgo14, tf14, sf14, r14, ca14, nb14, ns14, dtf14, dca14);
-    if (count > 15) (void)ragel_scan_raw_fast(prog, role_lut, d15, cgo15, tf15, sf15, r15, ca15, nb15, ns15, dtf15, dca15);
-    if (count > 16) (void)ragel_scan_raw_fast(prog, role_lut, d16, cgo16, tf16, sf16, r16, ca16, nb16, ns16, dtf16, dca16);
-    if (count > 17) (void)ragel_scan_raw_fast(prog, role_lut, d17, cgo17, tf17, sf17, r17, ca17, nb17, ns17, dtf17, dca17);
-    if (count > 18) (void)ragel_scan_raw_fast(prog, role_lut, d18, cgo18, tf18, sf18, r18, ca18, nb18, ns18, dtf18, dca18);
-    if (count > 19) (void)ragel_scan_raw_fast(prog, role_lut, d19, cgo19, tf19, sf19, r19, ca19, nb19, ns19, dtf19, dca19);
-    if (count > 20) (void)ragel_scan_raw_fast(prog, role_lut, d20, cgo20, tf20, sf20, r20, ca20, nb20, ns20, dtf20, dca20);
-    if (count > 21) (void)ragel_scan_raw_fast(prog, role_lut, d21, cgo21, tf21, sf21, r21, ca21, nb21, ns21, dtf21, dca21);
-    if (count > 22) (void)ragel_scan_raw_fast(prog, role_lut, d22, cgo22, tf22, sf22, r22, ca22, nb22, ns22, dtf22, dca22);
-    if (count > 23) (void)ragel_scan_raw_fast(prog, role_lut, d23, cgo23, tf23, sf23, r23, ca23, nb23, ns23, dtf23, dca23);
+    if (count > 0)  (void)ragel_scan_raw_fast(prog, role_lut, d0,  cgo0,  tf0,  sf0,  r0,  ca0,  nb0,  ns0,  dtf0,  dca0,  NULL, 0u);
+    if (count > 1)  (void)ragel_scan_raw_fast(prog, role_lut, d1,  cgo1,  tf1,  sf1,  r1,  ca1,  nb1,  ns1,  dtf1,  dca1,  NULL, 0u);
+    if (count > 2)  (void)ragel_scan_raw_fast(prog, role_lut, d2,  cgo2,  tf2,  sf2,  r2,  ca2,  nb2,  ns2,  dtf2,  dca2,  NULL, 0u);
+    if (count > 3)  (void)ragel_scan_raw_fast(prog, role_lut, d3,  cgo3,  tf3,  sf3,  r3,  ca3,  nb3,  ns3,  dtf3,  dca3,  NULL, 0u);
+    if (count > 4)  (void)ragel_scan_raw_fast(prog, role_lut, d4,  cgo4,  tf4,  sf4,  r4,  ca4,  nb4,  ns4,  dtf4,  dca4,  NULL, 0u);
+    if (count > 5)  (void)ragel_scan_raw_fast(prog, role_lut, d5,  cgo5,  tf5,  sf5,  r5,  ca5,  nb5,  ns5,  dtf5,  dca5,  NULL, 0u);
+    if (count > 6)  (void)ragel_scan_raw_fast(prog, role_lut, d6,  cgo6,  tf6,  sf6,  r6,  ca6,  nb6,  ns6,  dtf6,  dca6,  NULL, 0u);
+    if (count > 7)  (void)ragel_scan_raw_fast(prog, role_lut, d7,  cgo7,  tf7,  sf7,  r7,  ca7,  nb7,  ns7,  dtf7,  dca7,  NULL, 0u);
+    if (count > 8)  (void)ragel_scan_raw_fast(prog, role_lut, d8,  cgo8,  tf8,  sf8,  r8,  ca8,  nb8,  ns8,  dtf8,  dca8,  NULL, 0u);
+    if (count > 9)  (void)ragel_scan_raw_fast(prog, role_lut, d9,  cgo9,  tf9,  sf9,  r9,  ca9,  nb9,  ns9,  dtf9,  dca9,  NULL, 0u);
+    if (count > 10) (void)ragel_scan_raw_fast(prog, role_lut, d10, cgo10, tf10, sf10, r10, ca10, nb10, ns10, dtf10, dca10, NULL, 0u);
+    if (count > 11) (void)ragel_scan_raw_fast(prog, role_lut, d11, cgo11, tf11, sf11, r11, ca11, nb11, ns11, dtf11, dca11, NULL, 0u);
+    if (count > 12) (void)ragel_scan_raw_fast(prog, role_lut, d12, cgo12, tf12, sf12, r12, ca12, nb12, ns12, dtf12, dca12, NULL, 0u);
+    if (count > 13) (void)ragel_scan_raw_fast(prog, role_lut, d13, cgo13, tf13, sf13, r13, ca13, nb13, ns13, dtf13, dca13, NULL, 0u);
+    if (count > 14) (void)ragel_scan_raw_fast(prog, role_lut, d14, cgo14, tf14, sf14, r14, ca14, nb14, ns14, dtf14, dca14, NULL, 0u);
+    if (count > 15) (void)ragel_scan_raw_fast(prog, role_lut, d15, cgo15, tf15, sf15, r15, ca15, nb15, ns15, dtf15, dca15, NULL, 0u);
+    if (count > 16) (void)ragel_scan_raw_fast(prog, role_lut, d16, cgo16, tf16, sf16, r16, ca16, nb16, ns16, dtf16, dca16, NULL, 0u);
+    if (count > 17) (void)ragel_scan_raw_fast(prog, role_lut, d17, cgo17, tf17, sf17, r17, ca17, nb17, ns17, dtf17, dca17, NULL, 0u);
+    if (count > 18) (void)ragel_scan_raw_fast(prog, role_lut, d18, cgo18, tf18, sf18, r18, ca18, nb18, ns18, dtf18, dca18, NULL, 0u);
+    if (count > 19) (void)ragel_scan_raw_fast(prog, role_lut, d19, cgo19, tf19, sf19, r19, ca19, nb19, ns19, dtf19, dca19, NULL, 0u);
+    if (count > 20) (void)ragel_scan_raw_fast(prog, role_lut, d20, cgo20, tf20, sf20, r20, ca20, nb20, ns20, dtf20, dca20, NULL, 0u);
+    if (count > 21) (void)ragel_scan_raw_fast(prog, role_lut, d21, cgo21, tf21, sf21, r21, ca21, nb21, ns21, dtf21, dca21, NULL, 0u);
+    if (count > 22) (void)ragel_scan_raw_fast(prog, role_lut, d22, cgo22, tf22, sf22, r22, ca22, nb22, ns22, dtf22, dca22, NULL, 0u);
+    if (count > 23) (void)ragel_scan_raw_fast(prog, role_lut, d23, cgo23, tf23, sf23, r23, ca23, nb23, ns23, dtf23, dca23, NULL, 0u);
 }
 
 static inline int ragel_has_prefix4_veto(const uint8_t *data, int32_t n, const uint32_t *prefix4_veto) {
@@ -6551,7 +7430,7 @@ static inline void ragel_scan_one_arena_job(
         (void)ragel_scan_raw_fast(
             prog, role_lut, job->data, cgo, tf, job->sf,
             job->roles48, job->ca, job->norm_buf, job->norm_span,
-            job->dec_tf, job->dec_ca
+            job->dec_tf, job->dec_ca, NULL, 0u
         );
     } else {
         while (st->pos < target_limit) {
@@ -6562,7 +7441,7 @@ static inline void ragel_scan_one_arena_job(
             (void)ragel_scan_raw_fast(
                 prog, role_lut, job->data, cgo, tf, job->sf,
                 job->roles48, job->ca, job->norm_buf, job->norm_span,
-                job->dec_tf, job->dec_ca
+                job->dec_tf, job->dec_ca, NULL, 0u
             );
             if (st->pos < step || st->pos <= prev || cgo->syntax_yield != 0 ||
                 cgo->token_count != 0 || cgo->field_count != 0) {

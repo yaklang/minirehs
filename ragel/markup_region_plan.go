@@ -138,6 +138,7 @@ type MarkupRegionPlan struct {
 	maxBytes       int
 	maxScriptBytes int
 	maxTags        int
+	firstByteMask  [4]uint64
 	spec           MarkupRegionSpec
 }
 
@@ -158,6 +159,13 @@ func CompileMarkupRegionPlan(spec MarkupRegionSpec) *MarkupRegionPlan {
 	if p.maxTags <= 0 {
 		p.maxTags = 192
 	}
+	p.firstByteMask['<'>>6] |= uint64(1) << ('<' & 63)
+	for _, w := range spec.PrefixWords {
+		if len(w) > 0 {
+			c := w[0]
+			p.firstByteMask[c>>6] |= uint64(1) << (c & 63)
+		}
+	}
 	return p
 }
 
@@ -167,10 +175,24 @@ func (p *MarkupRegionPlan) EvalTrack(ctx *ActionCtx) (int, int) {
 		return 0, 0
 	}
 	b := ctx.trackBuf
-	if len(b) < 16 || len(b) > p.maxBytes || (ctx.Stats().Freq['('] == 0 && ctx.Stats().Freq['='] == 0) {
+	if len(b) < 16 || len(b) > p.maxBytes {
 		return 0, 0
 	}
-	if !p.hasRegionPrefix(b) {
+	st := ctx.Stats()
+	if st.RawByteMask[0]&((uint64(1)<<'(')|(uint64(1)<<'=')) == 0 && st.Freq['('] == 0 && st.Freq['='] == 0 {
+		return 0, 0
+	}
+	var b0 byte
+	if st.BytesTotal == len(b) && st.RawTrim.TrimLen > 0 {
+		b0 = st.RawTrim.FirstByte
+	} else {
+		tb := mrSkipWS(b)
+		if len(tb) == 0 {
+			return 0, 0
+		}
+		b0 = tb[0]
+	}
+	if p.firstByteMask[b0>>6]&(uint64(1)<<(b0&63)) == 0 {
 		return 0, 0
 	}
 	return p.EvalBytes(b)

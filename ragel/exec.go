@@ -55,34 +55,39 @@ type Scratch struct {
 	TotalFenceToggles uint16
 
 	// Streaming state-machine tracks, inline multi-layer decoder, and online statistical accumulators:
-	Stats           StreamStats
-	Morpheme        MorphemeSummary
-	rawTrack        trackRuntime
-	decTrack        derivedTrack
-	b64Track        derivedTrack
-	normBuf         []byte
-	normSpan        []int32
-	normRawFrom     []int32
-	normRawTo       []int32
-	b64Buf          [512]byte
-	curQuoteByte    byte
-	curBracketDepth int
-	sd              streamDecoder
-	rawSketch       sketchAccum
-	rawSketchKeys   []uint32
-	narrowWinBuf    [1024]byte
-	narrowHiBuf     [1024]byte
-	sketchOwnerMask uint64
-	sketchOwner     regionSketchReceiver
-	normKeyOwner    regionNormSketchReceiver
-	compactOwner    regionCompactReceiver
-	decSketch       sketchAccum
-	b64Sketch       sketchAccum
-	b64State        b64Tracker
-	actx            ActionCtx
+	Stats              StreamStats
+	Morpheme           MorphemeSummary
+	rawTrack           trackRuntime
+	decTrack           derivedTrack
+	b64Track           derivedTrack
+	normBuf            []byte
+	normSpan           []int32
+	normRawFrom        []int32
+	normRawTo          []int32
+	b64Buf             [512]byte
+	curQuoteByte       byte
+	curBracketDepth    int
+	sd                 streamDecoder
+	rawSketch          sketchAccum
+	rawSketchKeys      []uint32
+	actionSketchBuf    []uint32
+	actionSketchKeyOff uint32
+	actionSketchPacked uint16
+	actionSketchArena  bool
+	narrowWinBuf       [1024]byte
+	narrowHiBuf        [1024]byte
+	sketchOwnerMask    uint64
+	sketchOwner        regionSketchReceiver
+	normKeyOwner       regionNormSketchReceiver
+	compactOwner       regionCompactReceiver
+	decSketch          sketchAccum
+	b64Sketch          sketchAccum
+	b64State           b64Tracker
+	actx               ActionCtx
 	scratchFixed
 	cgo                  cgoScratch
 	regionLane           bool
+	filterEOF            bool
 	regionOutputsOnly    bool
 	hasRawEntropy        bool
 	actionEntropy        bool
@@ -128,6 +133,10 @@ func (p *Program) NewScratch() (*Scratch, error) {
 // Standalone Scratch reserves the documented default decoder capacity
 // up front. Region scanners own their lanes and grow each one on demand.
 func (p *Program) newScratch(regionLane bool) (*Scratch, error) {
+	return p.newScratchOpts(regionLane, regionLane)
+}
+
+func (p *Program) newScratchOpts(regionLane, filterEOF bool) (*Scratch, error) {
 	if p == nil || (p.db == nil && len(p.machines) == 0) {
 		return nil, errors.New("ragel.NewScratch: nil Program")
 	}
@@ -143,6 +152,7 @@ func (p *Program) newScratch(regionLane bool) (*Scratch, error) {
 	ns := p.totalStepSlots
 	sc := &Scratch{
 		regionLane:       regionLane,
+		filterEOF:        filterEOF,
 		rehsScratch:      rs,
 		ChainDepth:       make([]float32, nc),
 		ChainHits:        make([]uint16, nc),
@@ -156,7 +166,7 @@ func (p *Program) newScratch(regionLane bool) (*Scratch, error) {
 		sc.hitBuf = make([]minirehs.Match, 0, 128)
 		sc.initMatchHistory(nc, ns)
 	}
-	sc.rawTrack.init(nc, ns, p, p.newSubStates(regionLane))
+	sc.rawTrack.init(nc, ns, p, p.newSubStates(filterEOF))
 	if regionLane && p.reference != nil {
 		sc.references = new(trackReferences)
 		if p.viewTerms.literalReference != nil {
@@ -197,8 +207,8 @@ func (p *Program) newScratch(regionLane bool) (*Scratch, error) {
 	}
 	// Keep user factories in the same lane and call order, even if the
 	// corresponding transform is never taken.
-	sc.decTrack.dormant = p.newSubStates(regionLane)
-	sc.b64Track.dormant = p.newSubStates(regionLane)
+	sc.decTrack.dormant = p.newSubStates(filterEOF)
+	sc.b64Track.dormant = p.newSubStates(filterEOF)
 	if !regionLane {
 		sc.decTrack.ensure(p)
 		sc.b64Track.ensure(p)

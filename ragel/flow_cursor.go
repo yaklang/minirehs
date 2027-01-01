@@ -5,22 +5,15 @@ import "math/bits"
 // FlowCursor is the product of one compiled machine and a set of field
 // projections. It has no independent framing loop or second lexical cursor.
 type FlowCursor struct {
-	remainder     remainderState
 	machine       MachineCursor
 	projection    flowRuntime
+	kernelWorker  *pkWorkerNative
 	awaitingFinal bool
 }
 
 const maxFlowNames = 4096
 
 type flowRuntime struct {
-	language                *languageRuntime
-	symbols                 columnReductionSlot
-	pieces                  *pathColumnsRuntime
-	location                *resolvedReference
-	origin                  ExtentOrigin
-	typed                   seriesReader
-	layout                  *seriesLayout
 	column                  effectiveColumn
 	linkedTail              *ListProgram
 	expectedWidth, keyWidth int
@@ -58,10 +51,6 @@ func (r *FlowCursor) Reset(p *FlowPlan, kind FlowKind, base int, sink FlowSink) 
 	if err := r.machine.Reset(source.plan, base, nil); err != nil {
 		return err
 	}
-	r.machine.envelope.binding = source.envelope
-	r.machine.extent.plan = source.extent
-	r.projection.origin = PhysicalOrigin
-	r.remainder = remainderState{}
 	r.awaitingFinal = false
 	f := &r.projection
 	f.release()
@@ -132,6 +121,17 @@ func (r *FlowCursor) Feed(src []byte, final bool) (int, error) {
 		r.awaitingFinal = false
 		return 0, nil
 	}
+	if final && len(src) > 0 && r.machine.base == 0 && r.machine.pos == 0 &&
+		!r.machine.stream.active && !r.machine.done && !r.machine.running &&
+		r.machine.stream.observe == nil && r.machine.envelope.sink == nil &&
+		r.projection.expectedWidth == 0 &&
+		r.projection.plan != nil && r.projection.plan.maxFields > 1 && r.projection.source != nil {
+		if k := r.projection.source.getKernel(r.projection.plan, r.projection.kind); k != nil && k.HasNative() {
+			if n, ok := r.feedPacketKernel(k, src); ok {
+				return n, nil
+			}
+		}
+	}
 	n, err := r.machine.Feed(src, final)
 	if err == nil && r.machine.Done() {
 		r.awaitingFinal = !final && n == len(src)
@@ -141,18 +141,6 @@ func (r *FlowCursor) Feed(src []byte, final bool) (int, error) {
 }
 
 func (f *flowRuntime) release() {
-	if a := f.pieces; a != nil {
-		a.release()
-	}
-	if f.layout != nil {
-		f.layout.pieces = nil
-	}
-	f.field.series = nil
-	f.field.symbols = nil
-	f.field.language = nil
-	f.symbols.out = SymbolDelivery{}
-	f.typed = seriesReader{}
-	f.column.source.reset()
 	f.field.actions.reset(nil)
 	if f.field.selection != nil {
 		f.field.selection.reset(nil)
@@ -168,7 +156,7 @@ func (f *flowRuntime) release() {
 	f.pair.names = nil
 }
 
-func (f *flowRuntime) open(s *GrammarStream, role Role, pos int, nesting *machineStack, controls uint64) {
+func (f *flowRuntime) open(s *GrammarStream, role Role, pos int) {
 	f.port = f.source.ports[role]
 	linked := f.expect == role
 	if !linked {
@@ -189,54 +177,17 @@ func (f *flowRuntime) open(s *GrammarStream, role Role, pos int, nesting *machin
 		f.linkedTail = f.group.List
 	}
 	f.expect = 0
-	id := FlowIdentity{Scope: nesting.scope(), Input: f.kind, Origin: f.origin, Part: f.port.Part, Ordinal: f.stats.Fields, Parent: f.parent, Property: f.property.PropertyIdentity}
+	id := FlowIdentity{Input: f.kind, Part: f.port.Part, Ordinal: f.stats.Fields, Parent: f.parent, Property: f.property.PropertyIdentity}
 	if f.owner != 0 && f.port.Inherit == f.owner {
 		id.Property = f.outer
 	}
 	x := &f.field
 	route := &f.plan.fields[f.port.Part]
 	x.open(s, route, id)
-	if p := route.language; p != nil {
-		if f.language == nil {
-			f.language = new(languageRuntime)
-		}
-		f.language.start(p, id.Part)
-		x.language = f.language
-	}
-	if p := route.symbols; p != nil {
-		f.symbols.begin(p, id)
-		x.symbols = &f.symbols
-	}
-	if p := f.port.Series.selectRule(id.Property); p != nil && controls&f.port.SeriesIf == f.port.SeriesIf && nesting.accepts(f.port.ScopedBy, f.port.SelectSeries) {
-		f.typed.open(p)
-		if p.Path != nil || p.Locator != nil {
-			if f.layout == nil {
-				f.layout = new(seriesLayout)
-			}
-			f.layout.reset(p)
-			if f.port.Segments != nil && p.Path != nil && f.pieces != nil && f.pieces.sink != nil {
-				f.pieces.open(f, s, id)
-				f.layout.pieces = f.pieces
-			}
-			f.typed.layout = f.layout
-		}
-		x.series = &f.typed
-	}
 	if !route.plain {
 		if route.effective {
 			f.column.open(x, s.field.RawStart)
 			x.effective = &f.column
-			if p := f.port.Resolved; p != nil {
-				if f.location == nil {
-					f.location = new(resolvedReference)
-				}
-				*f.location = resolvedReference{reader: p.Start()}
-				f.location.reader.endpoint = &f.location.address
-				f.column.locator = f.location
-			}
-			if (route.retainSource || route.original || route.syntax != nil) && s.field.Derived.View != RawView {
-				f.column.source.arm(x, route)
-			}
 		}
 		if stride := route.stride; stride != nil {
 			n := stride.Capacity()
@@ -266,9 +217,6 @@ func (f *flowRuntime) open(s *GrammarStream, role Role, pos int, nesting *machin
 }
 
 func (f *flowRuntime) put(b byte, pos int, gap bool) {
-	if r := f.field.series; r != nil {
-		r.next(b)
-	}
 	if f.group.List != nil {
 		if !gap {
 			if g := f.linkedTail; g != nil {
@@ -315,7 +263,6 @@ func (f *flowRuntime) accept(b byte, pos int) {
 		e := &r.pair.event
 		if e.DuplicateUnknown && f.candidates != 0 {
 			e.Duplicate, e.DuplicateUnknown = true, false
-			r.pair.slot = uint8(bits.TrailingZeros64(f.candidates))
 		}
 		if !e.DuplicateUnknown {
 			f.maxName = max(f.maxName, i)
@@ -389,6 +336,7 @@ type probeKey struct {
 	hash, shape                    uint32
 	auxiliary, head, actions, side uint16
 	pending                        Class
+	invalid                        uint8
 }
 
 func (f *flowRuntime) startProbeKey(g *ListProgram, n int, separated bool) probeKey {
@@ -410,15 +358,20 @@ func (f *flowRuntime) startProbeKey(g *ListProgram, n int, separated bool) probe
 
 func (z *probeKey) step(i int, b byte) {
 	g := z.program
-	d := g.compact
 	z.store[i] = b
-	z.shape += g.fields.names.key[b].shape
+	sym := &g.fields.names.key[b]
+	z.shape += sym.shape
 	z.hash = (z.hash ^ uint32(b)) * 16777619
 	if g.sketch != nil {
 		z.sketch = spellingNext(z.sketch, b)
 	}
 	if z.auxiliary != 0 {
 		z.auxiliary = g.nameAux.stepOff(z.auxiliary, b)
+	}
+	d := g.compact
+	if d == nil {
+		z.invalid |= sym.invalid
+		return
 	}
 	h := d.step(z.head, d.symbol[b])
 	z.head = h
@@ -430,22 +383,28 @@ func (z *probeKey) step(i int, b byte) {
 }
 func (f *flowRuntime) finishProbeKey(z *probeKey) {
 	k, g, r := len(z.store), z.program, &f.pair
-	d := g.compact
 	separated := r.afterSeparator
-	last := &d.out[z.head&listHeadRow]
-	nameKnown := d.names
-	nameClasses := z.pending | last.nameEnd
-	nameForms := last.forms
-	if d.nameSide != nil {
-		nameForms = d.nameSideOut[z.side]
+	var nameKnown, nameMatch, badName bool
+	var nameClasses Class
+	var nameForms uint64
+	if d := g.compact; d != nil {
+		last := &d.out[z.head&listHeadRow]
+		nameKnown = d.names
+		nameClasses = z.pending | last.nameEnd
+		nameForms = last.forms
+		if d.nameSide != nil {
+			nameForms = d.nameSideOut[z.side]
+		}
+		nameMatch = z.actions&listHeadContains != 0 || last.exact
+		badName = z.actions&listHeadInvalid != 0
+	} else {
+		badName = z.invalid != 0
 	}
 	if z.auxiliary != 0 {
 		nameForms |= g.nameAux.outOff(z.auxiliary)
 	}
-	nameMatch := z.actions&listHeadContains != 0 || last.exact
-	badName := z.actions&listHeadInvalid != 0
 	f.high = max(f.high, f.names.used+k)
-	dup, dupUnk, slot := f.names.names.insert(z.store, z.hash)
+	dup, dupUnk := f.names.names.observe(z.store, z.hash)
 	if !dup && !dupUnk {
 		f.names.used += k
 	}
@@ -454,14 +413,14 @@ func (f *flowRuntime) finishProbeKey(z *probeKey) {
 	}
 	f.candidates = 0
 	s := &r.pair
-	s.ledger, s.slot, s.mismatch, s.literal = nil, slot, false, 0
+	s.ledger, s.slot, s.mismatch, s.literal = nil, 0, false, 0
 	initForm := uint16(1)
 	if g.fields.forms != nil {
 		initForm = g.fields.forms.initOff()
 	}
 	s.listSpelling = listSpelling{formState: initForm, marks: g.fields.windows.start()}
 	s.memberStart = 0
-	s.left, s.right, s.extra = false, false, g.extra != nil && !nameMatch
+	s.left, s.right, s.extra = false, false, false
 	if s.object {
 		s.obj = objectStream{}
 		s.object = false
@@ -653,7 +612,7 @@ func (f *flowRuntime) acceptPlainKeySliceAssign(chunk []byte, pos int, knownAssi
 func (f *flowRuntime) commit(link bool, b byte, pos int, gap bool) GrammarStatus {
 	x := &f.field
 	x.id.Discontinuous = gap
-	x.id.Bare = f.port.Next != 0 && !link && !x.id.Joined
+	x.id.Bare = f.port.Next != 0 && !link
 	if link {
 		f.expect = f.port.Next
 		if p := f.port.Properties; p != nil {
@@ -664,9 +623,7 @@ func (f *flowRuntime) commit(link bool, b byte, pos int, gap bool) GrammarStatus
 	}
 	if f.group.List != nil && !gap {
 		if link {
-			if !f.port.JoinMatched {
-				f.accept(b, pos)
-			}
+			f.accept(b, pos)
 		} else {
 			f.endItem(pos)
 		}
@@ -708,15 +665,6 @@ func (f *flowRuntime) commit(link bool, b byte, pos int, gap bool) GrammarStatus
 		x.grams.reset(nil)
 	}
 	if x.effective != nil {
-		x.effective.selectSource(&f.stats)
-		if q := x.effective.locator; q != nil {
-			q.finish(x)
-			f.stats.ResolvedFields++
-			f.stats.ResolvedBytes += q.width
-			if !q.ready {
-				f.stats.ResolvedWithheld++
-			}
-		}
 		if failure := x.actionSource().Transform; failure != 0 {
 			x.actions.status |= failure
 			x.grams.indexStatus |= failure
@@ -732,21 +680,6 @@ func (f *flowRuntime) commit(link bool, b byte, pos int, gap bool) GrammarStatus
 			x.grams.status |= Overflow
 		}
 		status |= x.grams.status
-	}
-	if pg := f.group.Properties; pg != nil && f.port.Role == f.group.Next && x.id.Property.ValueMask != 0 {
-		x.valueTags = pg.plan.matchMarks(x.id.Property, x.stream.field.Raw.Mask)
-	}
-	if t := x.series; t != nil {
-		t.finish(x.stream.field.Raw.Bytes)
-		if gap || x.id.Discontinuous {
-			t.out.Status |= Partial
-		}
-		t.out.Status |= x.stream.field.Raw.Status
-		f.stats.SeriesFields++
-		f.stats.SeriesBytes += t.out.Width
-		if t.out.Status&(Overflow|Truncated|Pending|Partial) != 0 {
-			f.stats.SeriesIncomplete++
-		}
 	}
 	x.close(dst, &f.stats)
 	status |= x.actions.status
@@ -775,11 +708,7 @@ func (f *flowRuntime) endItem(pos int) {
 		e.Equal += f.start
 	}
 	f.field.item = e
-	if f.group.ReferenceNames && !e.DuplicateUnknown && e.Equal > e.Start {
-		f.field.id.ListKey = r.pair.slot + 1
-	}
-	f.field.formKey, f.field.formSelected = r.MemberForms()
-	if !f.field.id.Joined && r.grammar.values != nil && e.Equal > e.Start {
+	if r.grammar.values != nil && e.Equal > e.Start {
 		f.field.raw.committed, f.field.raw.hasCommitted = e.ValueID, true
 		f.field.rawDirty = true
 	}

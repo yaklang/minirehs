@@ -155,7 +155,6 @@ const (
 // ReferenceReader stores at most six lookahead bytes, one label and the
 // fixed authority delimiter set. It never retains slices from a Feed.
 type ReferenceReader struct {
-	endpoint              *endpointMember // optional address subscriber shares the host events
 	capture               *[512]byte
 	component             componentCursor
 	plan                  *ReferencePlan
@@ -563,16 +562,10 @@ func (s *ReferenceReader) emit(c byte, i int) {
 				}
 				f.At = i
 				s.host = s.plan.host.Start()
-				if s.endpoint != nil {
-					*s.endpoint = endpointMember{}
-				}
 			} else if at == 0 && c == '.' && f.Count == 0 && !f.Relative {
 				f.LeadingDot = true
 			} else {
 				s.host.push(c)
-				if s.endpoint != nil {
-					s.endpoint.consume(&resolvedHost, c)
-				}
 			}
 			return
 		}

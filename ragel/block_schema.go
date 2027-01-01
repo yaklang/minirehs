@@ -641,21 +641,6 @@ func (ls *LineKVSchema) EvalTrimmed(b []byte) int32 {
 		b[0] != ls.spec.CommentByte && b[0] != ls.spec.ListLeadByte {
 		return 0
 	}
-	if ls.spec.BlockMatcher != nil && ls.spec.RequireAnyMask != 0 {
-		var st int
-		var seen uint64
-		for i := 0; i < len(b); i++ {
-			nxt, o, _ := ls.spec.BlockMatcher.step(st, b[i])
-			st = int(nxt)
-			seen |= o
-			if (seen & ls.spec.RequireAnyMask) != 0 {
-				break
-			}
-		}
-		if (seen & ls.spec.RequireAnyMask) == 0 {
-			return 0
-		}
-	}
 
 	activeLines := 0
 	validLines := 0
@@ -733,6 +718,12 @@ func (ls *LineKVSchema) EvalTrimmed(b []byte) int32 {
 	}
 	if activeLines >= 1 && activeLines <= ls.spec.MaxActiveLines &&
 		validLines == activeLines && syntaxHits >= 1 {
+		if ls.spec.BlockMatcher != nil && ls.spec.RequireAnyMask != 0 {
+			seen, _ := ls.spec.BlockMatcher.Matches(b)
+			if (seen & ls.spec.RequireAnyMask) == 0 {
+				return 0
+			}
+		}
 		return ls.spec.Score
 	}
 	return 0
@@ -1025,6 +1016,30 @@ func (m *MultiFormDocSchema) evalShadow(trimmed []byte, primary MultiFormDocFact
 	return primary
 }
 
+func (m *MultiFormDocSchema) hasShadowMark(buf []byte) bool {
+	sh := &m.spec.Shadow
+	esc := sh.TriggerByte
+	for i := 0; i < len(buf); {
+		j := bytes.IndexByte(buf[i:], esc)
+		if j < 0 {
+			return false
+		}
+		i += j + 1
+		if i >= len(buf) {
+			return false
+		}
+		c := buf[i]
+		if lineMaskHas(&sh.KillEsc, c) {
+			return false
+		}
+		if sh.MapTo[c] != 0 && lineMaskHas(&sh.MarkChanged, c) {
+			return true
+		}
+		i++
+	}
+	return false
+}
+
 func (m *MultiFormDocSchema) evalPrepared(trimmed []byte, origLen int, noTrigger bool) MultiFormDocFacts {
 	var out MultiFormDocFacts
 	if origLen > m.spec.MaxBytes+m.spec.MaxTrimOverflow && len(trimmed) > m.spec.MaxBytes {
@@ -1037,7 +1052,7 @@ func (m *MultiFormDocSchema) evalPrepared(trimmed []byte, origLen int, noTrigger
 	}
 	out = m.evalTrimmedView(trimmed)
 	sh := &m.spec.Shadow
-	if !noTrigger && sh.Enabled && out.Score < sh.EvalIfPrimaryBelow && bytes.IndexByte(trimmed, sh.TriggerByte) >= 0 {
+	if !noTrigger && sh.Enabled && out.Score < sh.EvalIfPrimaryBelow && m.hasShadowMark(trimmed) {
 		return m.evalShadow(trimmed, out)
 	}
 	return out

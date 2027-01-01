@@ -385,9 +385,7 @@ func CompileLanguages(s LanguageSpec) (*LanguagePlan, error) {
 		n.ancestors = 1<<i | p.nodes[n.Parent].ancestors
 	}
 	p.run = compileLanguageRun(p)
-	if p.run == nil {
-		p.native = buildLangPlanNative(p)
-	}
+	p.native = buildLangPlanNative(p)
 	return p, nil
 }
 
@@ -533,7 +531,7 @@ func (r *languageCursor) pushSpan(src []byte) {
 		if len(src) >= 8 && (p.run == nil && z.links == 0 || z.idle) {
 			n := 0
 			if p.run != nil {
-				n = r.passiveRoot(src, ^r.active)
+				n = r.passiveRoot(src, (^r.active)&r.allowMask)
 			} else if len(src) >= 48 && p.native != nil {
 				n = r.runViewNative(0, src)
 			}
@@ -543,7 +541,7 @@ func (r *languageCursor) pushSpan(src []byte) {
 			}
 		}
 		b := src[0]
-		m := p.nodes[0].forks[b] &^ r.active
+		m := p.nodes[0].forks[b] & r.allowMask &^ r.active
 		if m != 0 {
 			m = r.liveStarts(src, m)
 		}
@@ -631,8 +629,66 @@ func (p *LanguagePlan) literalEscapes(mask uint16, code byte) uint16 {
 }
 
 func (r *languageCursor) emit(i int, b byte) {
-	r.emitStarts(i, b, r.plan.nodes[i].forks[b]&^r.active)
+	r.emitStarts(i, b, r.plan.nodes[i].forks[b]&r.allowMask&^r.active)
 }
+
+// runRecordsOnly executes only Prefix + RadixRecords on view 0 for callers
+// that need Base64/transport record evidence without full multi-feature automata.
+func (r *languageCursor) runRecordsOnly(src []byte) {
+	p := r.plan
+	z := &r.cells[0]
+	x := p.prefix
+	rec := p.records
+	for len(src) > 0 {
+		if len(src) >= 16 && p.native != nil &&
+			(z.records.scan == nil || (!z.records.scan.active && z.records.scan.live == 0)) &&
+			(z.records.alias == nil || (!z.records.alias.active && z.records.alias.live == 0)) {
+			if n := r.runPrefixRecordsNative(src); n > 0 {
+				src = src[n:]
+				if len(src) == 0 {
+					break
+				}
+			}
+		}
+		b := src[0]
+		at := z.facts.Bytes
+		if at == 0 {
+			z.prefix = 1
+		}
+		if z.remain != 0 {
+			if x.Continue[b>>6]&(1<<(b&63)) == 0 {
+				z.remain = 0
+			} else {
+				z.remain >>= 1
+			}
+		}
+		if b < 128 {
+			z.prefix = x.Starts.next[z.prefix][b]
+		} else {
+			z.prefix = 1
+		}
+		hits := x.Starts.output[z.prefix]
+		r.observeRecords(0, &z.records, b, at, hits)
+		z.remain |= hits
+		z.facts.Prefix |= z.remain & 1
+		z.facts.Bytes = at + 1
+		src = src[1:]
+	}
+	if rec != nil {
+		w := &z.records
+		if q := w.direct; q != nil {
+			q.finish(rec)
+		}
+		if q := w.alias; q != nil {
+			q.finish(rec)
+		}
+		if q := w.scan; q != nil {
+			q.finish(rec)
+		}
+	}
+	r.closed = true
+}
+
 func (r *languageCursor) emitStarts(i int, b byte, mask uint16) {
 	p, z := r.plan, &r.cells[i]
 	// A child owns its path from the first nonidentity transition.
@@ -719,8 +775,15 @@ func (r *languageCursor) emitStarts(i int, b byte, mask uint16) {
 		z.remain |= hits
 		f.Prefix |= z.remain & 1
 	}
-	if p.radix != nil {
-		z.series.put(p.radix, &f.Radix, b, f.Bytes)
+	if p.radix != nil && z.series.phase != donePart {
+		if z.series.phase == seekPart {
+			z.series.history = z.series.history<<8 | uint64(b)
+			if z.series.history&p.radix.leadMask == p.radix.lead {
+				z.series.matchLead(p.radix, &f.Radix, f.Bytes)
+			}
+		} else {
+			z.series.put(p.radix, &f.Radix, b, f.Bytes)
+		}
 	}
 	if f.Bytes < 2 {
 		f.Head |= p.heads[f.Bytes][b]
@@ -978,7 +1041,7 @@ func (r *languageCursor) finish() {
 	// its parent's results. Preserve per-view record accounting without
 	// replaying the prefix or starting an additional codec.
 	if p := r.plan.records; p != nil {
-		for m := p.Views & r.identity &^ r.active; m != 0; m &= m - 1 {
+		for m := p.Views & r.identity & r.allowMask &^ r.active; m != 0; m &= m - 1 {
 			k := bits.TrailingZeros16(m)
 			j := r.plan.nodes[k].Parent
 			for r.active&(1<<j) == 0 {

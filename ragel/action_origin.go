@@ -50,11 +50,14 @@ func (o FlowOutput) ActionSourceOffset(offset int) (int, bool) {
 // GroupBounds selects the interval around [from,to) bounded by completed
 // delimiter pairs. A pair overlapping the anchor is not a boundary.
 func (a FlowActions) GroupBounds(from, to int) (int, int, bool) {
-	if a.Status() != 0 || a.state.index == nil || a.state.index.p == nil || a.state.index.p.GroupGap == "" {
+	if a.Status() != 0 || a.state.plan.window == nil || a.state.plan.window.windowEdges == nil || a.state.plan.window.windowEdges.GroupGap == "" {
 		return 0, 0, false
 	}
 	a.state.ensureIndex()
 	r := a.state.index
+	if r == nil || r.p == nil || r.p.GroupGap == "" {
+		return 0, 0, false
+	}
 	if from < 0 || to < from || to > r.n {
 		return 0, 0, false
 	}

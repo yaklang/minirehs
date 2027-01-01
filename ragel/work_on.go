@@ -2,17 +2,6 @@
 
 package ragel
 
-import "sync/atomic"
-
-var evalEntries atomic.Uint64
-
-func countRegionEval() { evalEntries.Add(1) }
-
-// RegionEvalEntries is an aggregate entry counter for diagnostic builds.
-// It includes an attempted use of an expired or empty borrowed result.
-// Take deltas only in an isolated process, not as per-request attribution.
-func RegionEvalEntries() uint64 { return evalEntries.Load() }
-
 const WorkEnabled = true
 
 type workLane struct {

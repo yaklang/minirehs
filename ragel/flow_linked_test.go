@@ -50,6 +50,7 @@ func TestFlowLinkedTailEquivalence(t *testing.T) {
 	}
 	scalar := *p
 	source := *p.sources[1]
+	source.kernelCache = nil
 	source.linkedTail = nil
 	scalar.sources = append([]*flowSource(nil), p.sources...)
 	scalar.sources[1] = &source

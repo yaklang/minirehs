@@ -1,6 +1,9 @@
 package ragel
 
-import "errors"
+import (
+	"bytes"
+	"errors"
+)
 
 // RadixSeries recognizes the first exact prefix of a delimited record.
 // The first part uses unpadded URL radix-64, the second is opaque and
@@ -35,6 +38,7 @@ type RadixSeriesFacts struct {
 }
 type radixSeriesPlan struct {
 	RadixSeries
+	leadBytes      []byte
 	leadMask, lead uint64
 	seed           radixSeriesState
 	facts          RadixSeriesFacts
@@ -61,7 +65,7 @@ func compileRadixSeries(s RadixSeries) (*radixSeriesPlan, error) {
 	if len(s.Lead) == 0 || len(s.Lead) > 7 || s.Min < len(s.Lead) || s.Max < s.Min || s.Classes == nil || urlDigit(s.Separator) < 64 {
 		return nil, errors.New("ragel: invalid radix series")
 	}
-	p := &radixSeriesPlan{RadixSeries: s}
+	p := &radixSeriesPlan{RadixSeries: s, leadBytes: []byte(s.Lead)}
 	if s.Forms != nil && (len(s.Forms.next) < 2 || s.Forms.output[1] != 0) {
 		return nil, errors.New("ragel: invalid radix form")
 	}
@@ -185,4 +189,51 @@ func (r *radixSeriesState) put(p *radixSeriesPlan, f *RadixSeriesFacts, c byte, 
 			}
 		}
 	}
+}
+
+func (r *radixSeriesState) matchLead(p *radixSeriesPlan, f *RadixSeriesFacts, pos int) {
+	prev := byte(r.history >> (8 * len(p.Lead)))
+	if pos >= len(p.Lead) && p.RejectBefore[prev>>6]&(1<<(prev&63)) != 0 {
+		f.Found = true
+		r.phase = donePart
+		return
+	}
+	*r = p.seed
+	*f = p.facts
+}
+
+func (p *radixSeriesPlan) eval(data []byte) RadixSeriesFacts {
+	if len(data) < len(p.leadBytes) {
+		return RadixSeriesFacts{}
+	}
+	idx := bytes.Index(data, p.leadBytes)
+	if idx < 0 {
+		return RadixSeriesFacts{}
+	}
+	var f RadixSeriesFacts
+	if idx > 0 {
+		prev := data[idx-1]
+		if p.RejectBefore[prev>>6]&(1<<(prev&63)) != 0 {
+			f.Found = true
+			return f
+		}
+	}
+	r := p.seed
+	f = p.facts
+	for i := idx + len(p.leadBytes); i < len(data) && r.phase != donePart; i++ {
+		if r.phase == opaquePart && (p.BodyClasses == nil || (p.BodyIf != 0 && f.Forms&p.BodyIf == 0) || f.BodyStatus != 0) {
+			sep := bytes.IndexByte(data[i:], p.Separator)
+			if sep < 0 {
+				f.Body += len(data) - i
+				break
+			}
+			f.Body += sep
+			i += sep
+			r.phase = tailPart
+			f.Valid = true
+			continue
+		}
+		r.put(p, &f, data[i], i)
+	}
+	return f
 }

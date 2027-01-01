@@ -8,16 +8,24 @@ package ragel
 */
 import "C"
 import (
+	"math/bits"
 	"runtime"
 	"unsafe"
 )
 
 type langPlanNative struct {
-	cp *C.ragel_c_lang_plan
+	cp     *C.ragel_c_lang_plan
+	hasRun bool
 }
 
 type langNativeState struct {
-	st C.ragel_c_lang_state
+	st      C.ragel_c_lang_state
+	passive C.ragel_c_passive_state
+	prefix  C.ragel_c_prefix_state
+}
+
+func (n *langPlanNative) canPassiveRoot() bool {
+	return n != nil && n.hasRun && n.cp != nil
 }
 
 func compressASCII128(rows int, get func(st, b int) uint16) (alpha [128]uint8, flat []uint16, stride int) {
@@ -164,7 +172,7 @@ func buildLangPlanNative(p *LanguagePlan) *langPlanNative {
 		for i := 0; i < 256; i++ {
 			cp.terms_alpha[i] = C.uint8_t(m.alpha[i])
 		}
-		if len(m.fastTrans) > 0 && m.rowShift == 0 {
+		if len(m.fastTrans) > 0 {
 			tFastPtr = (*C.uint16_t)(unsafe.Pointer(&m.fastTrans[0]))
 			tFastLen = C.size_t(len(m.fastTrans))
 		}
@@ -249,15 +257,56 @@ func buildLangPlanNative(p *LanguagePlan) *langPlanNative {
 
 	cp.triggers = C.uint64_t(p.triggers)
 	cp.span_after = C.uint64_t(p.span.After)
+	if len(p.after) > 0 && len(p.after) <= 16 {
+		for i := 0; i < 64; i++ {
+			cp.after_lanes[i] = C.uint16_t(p.openAfter[i])
+		}
+		for j, x := range p.after {
+			cp.after_limit[j] = C.int32_t(x.Limit)
+			m0, m1 := ^uint64(0), ^uint64(0)
+			if !x.First && x.Form != nil && len(x.Form.next) > 1 && len(x.Form.output) > 1 && x.Form.output[1] == 0 {
+				endOK := x.EndClass == 0 || (x.Terminal < 128 && x.Form.next[1][x.Terminal] == 0)
+				if endOK {
+					m0, m1 = 0, 0
+					row := &x.Form.next[1]
+					for b := 0; b < 64; b++ {
+						if row[b] != 0 {
+							m0 |= uint64(1) << uint(b)
+						}
+					}
+					for b := 64; b < 128; b++ {
+						if row[b] != 0 {
+							m1 |= uint64(1) << uint(b-64)
+						}
+					}
+				}
+			}
+			cp.after_first_mask[j][0] = C.uint64_t(m0)
+			cp.after_first_mask[j][1] = C.uint64_t(m1)
+		}
+		cp.has_after_meta = 1
+	}
 	cp.order_watch = C.uint64_t(p.ends | p.openers)
+	var ordOpeners, ordAlwaysFirst uint64
+	for _, o := range p.orders {
+		ordOpeners |= o.First
+		if o.FirstThrough == 0 && o.Reset == [4]uint64{} {
+			ordAlwaysFirst |= o.First
+		}
+	}
+	cp.order_openers = C.uint64_t(ordOpeners)
+	cp.order_ends = C.uint64_t(p.ends)
+	cp.order_always_first = C.uint64_t(ordAlwaysFirst)
 	cp.clip_at = C.int32_t(p.clipAt)
 	if p.octets != nil {
 		cp.octets_views = C.uint16_t(p.octets.Views)
 		cp.octet_search = C.int32_t(p.octets.Search)
 		if len(p.octets.Prefix) > 0 {
 			cp.octet_want0 = C.int8_t(p.octets.Prefix[0] >> 4)
+			cp.octet_want1 = C.int8_t(p.octets.Prefix[0] & 15)
 		} else {
 			cp.octet_want0 = -2
+			cp.octet_want1 = -2
 		}
 	}
 	if p.records != nil {
@@ -309,7 +358,49 @@ func buildLangPlanNative(p *LanguagePlan) *langPlanNative {
 		C.ragel_lang_plan_free(cp)
 		return nil
 	}
-	np := &langPlanNative{cp: cp}
+	hasRun := false
+	if q := p.run; q != nil && tFastLen > 0 && fNextLen > 0 && pNextLen > 0 {
+		var col [256]C.ragel_c_run_sym
+		var lits []uint16
+		litOK := true
+		for i := 0; i < 256; i++ {
+			c := q.col[i]
+			off := uint16(0xffff)
+			if q.literal[i] != nil {
+				if len(lits) >= 0xff00 {
+					litOK = false
+					break
+				}
+				off = uint16(len(lits))
+				lits = append(lits, q.literal[i][:]...)
+			}
+			col[i] = C.ragel_c_run_sym{
+				word:    C.uint8_t(c.word),
+				form:    C.uint8_t(c.form),
+				look:    C.uint8_t(c.look),
+				flags:   C.uint8_t(c.flags),
+				changed: C.uint16_t(c.changed),
+				lit_off: C.uint16_t(off),
+			}
+		}
+		if litOK {
+			var litPtr *C.uint16_t
+			if len(lits) > 0 {
+				litPtr = (*C.uint16_t)(unsafe.Pointer(&lits[0]))
+			}
+			if C.ragel_lang_plan_set_run(
+				cp,
+				&col[0],
+				litPtr, C.size_t(len(lits)),
+				C.uint64_t(q.leadMask), C.uint64_t(q.start),
+				C.int32_t(q.octets), C.uint16_t(q.inline),
+			) == 0 {
+				hasRun = true
+			}
+			runtime.KeepAlive(lits)
+		}
+	}
+	np := &langPlanNative{cp: cp, hasRun: hasRun}
 	runtime.SetFinalizer(np, func(x *langPlanNative) {
 		if x.cp != nil {
 			C.ragel_lang_plan_free(x.cp)
@@ -320,15 +411,23 @@ func buildLangPlanNative(p *LanguagePlan) *langPlanNative {
 }
 
 func (r *languageCursor) runViewNative(viewIdx int, src []byte) int {
+	effActive := r.active
+	if r.allowMask != 0 {
+		effActive |= ^r.allowMask
+	}
 	p := r.plan
 	if p == nil || p.native == nil || p.native.cp == nil || len(src) == 0 {
 		return 0
 	}
 	z := &r.cells[viewIdx]
-	if z.activeAfter != 0 || z.binding != nil || z.inSpan || z.values != nil ||
+	if z.activeAfter != 0 || z.binding != nil || z.inSpan ||
+		(z.values != nil && (z.values.count == 0 || z.values.rows[z.values.count-1].End == 0 || p.span.Values.Prefix >= z.facts.Bytes)) ||
 		z.octet.matched != nil || z.octet.count != 0 || z.octet.high ||
-		z.records.scan != nil || z.records.alias != nil || z.records.direct != nil ||
-		z.instructions.run != nil || z.instructions.width != 0 ||
+		(z.records.scan != nil && (z.records.scan.live != 0 || z.records.scan.active)) ||
+		(z.records.alias != nil && (z.records.alias.live != 0 || z.records.alias.active)) ||
+		z.records.direct != nil ||
+		(z.instructions.run != nil && !z.facts.Inline.Operands.End && z.facts.Inline.Status&Truncated == 0) ||
+		z.instructions.width != 0 ||
 		z.counted.body.phase != 0 || z.counted.begin != 0 ||
 		(p.prefix != nil && p.prefix.Capture != nil) ||
 		(p.radix != nil && z.series.phase != seekPart && z.series.phase != donePart) {
@@ -392,10 +491,6 @@ func (r *languageCursor) runViewNative(viewIdx int, src []byte) int {
 	if p.records != nil && p.records.Views&(1<<uint(viewIdx)) != 0 {
 		recPfxPtr = (*C.uint8_t)(unsafe.Pointer(&z.records.prefix[0]))
 	}
-	effActive := r.active
-	if r.allowMask != 0 {
-		effActive |= ^r.allowMask
-	}
 	k := int(C.ragel_lang_view_run(
 		p.native.cp,
 		C.int(viewIdx),
@@ -443,5 +538,179 @@ func (r *languageCursor) runViewNative(viewIdx int, src []byte) int {
 	z.form = DFAState(st.form_st)
 	z.inScope = st.in_scope != 0
 	z.octet.prev = st.oct_prev != 0
+
+	runeStart, runeEnd := int(st.rune_start), int(st.rune_end)
+	if k < runeEnd && k > runeStart && p.inline != nil && p.inline.Views&(1<<uint(viewIdx)) != 0 && z.instructions.run == nil {
+		for j := runeStart; j < k; j++ {
+			z.instructions.pending[j-runeStart] = src[j]
+		}
+		z.instructions.width = uint8(k - runeStart)
+	}
 	return k
+}
+
+func (r *languageCursor) runPrefixRecordsNative(src []byte) int {
+	p := r.plan
+	if p == nil || p.native == nil || p.native.cp == nil || len(src) == 0 || p.prefix == nil || p.prefix.Capture != nil || p.records == nil {
+		return 0
+	}
+	z := &r.cells[0]
+	if r.native == nil {
+		r.native = new(langNativeState)
+	}
+	st := &r.native.prefix
+	st.prefix_val = C.uint64_t(z.facts.Prefix)
+	st.remain = C.uint64_t(z.remain)
+	st.int_allowed = C.uint64_t(z.records.interior.allowed)
+	st.int_ends = C.uint64_t(z.records.interior.ends)
+	st.int_unique = C.uint64_t(z.records.interior.unique)
+	st.int_req0 = C.uint64_t(z.records.interior.required[0])
+	st.int_req1 = C.uint64_t(z.records.interior.required[1])
+	st.int_req2 = C.uint64_t(z.records.interior.required[2])
+	st.bytes = C.int32_t(z.facts.Bytes)
+	st.rec_first_before = C.int32_t(z.records.firstBefore)
+	st.rec_last_after = C.int32_t(z.records.lastAfter)
+	st.prefix_st = C.uint16_t(z.prefix)
+
+	n := len(src)
+	if n > 4096 {
+		n = 4096
+	}
+	k := int(C.ragel_lang_prefix_records(
+		p.native.cp,
+		(*C.uint8_t)(unsafe.Pointer(&src[0])),
+		C.int(n),
+		st,
+		(*C.uint8_t)(unsafe.Pointer(&z.records.prefix[0])),
+	))
+	if k == 0 {
+		return 0
+	}
+	z.facts.Prefix = uint64(st.prefix_val)
+	z.remain = uint64(st.remain)
+	z.records.interior.allowed = uint64(st.int_allowed)
+	z.records.interior.ends = uint64(st.int_ends)
+	z.records.interior.unique = uint64(st.int_unique)
+	z.records.interior.required[0] = uint64(st.int_req0)
+	z.records.interior.required[1] = uint64(st.int_req1)
+	z.records.interior.required[2] = uint64(st.int_req2)
+	z.facts.Bytes = int(st.bytes)
+	z.records.firstBefore = int(st.rec_first_before)
+	z.records.lastAfter = int(st.rec_last_after)
+	z.prefix = uint16(st.prefix_st)
+	return k
+}
+
+func (r *languageCursor) runPassiveRootNative(src []byte, shared, forks uint16, earliest int) int {
+	p, z := r.plan, &r.cells[0]
+	q := p.run
+	f := &z.facts
+	k := f.Bytes
+	if r.native == nil {
+		r.native = new(langNativeState)
+	}
+	st := &r.native.passive
+	st.word = C.uint16_t(z.word)
+	st.form = C.uint16_t(z.form)
+	st.prefix = C.uint16_t(z.prefix)
+	st.hist = C.uint64_t(z.series.history)
+	if z.series.phase == seekPart {
+		st.lead = C.uint64_t(q.lead)
+	} else {
+		st.lead = ^C.uint64_t(0)
+	}
+	st.ia = C.uint64_t(z.records.interior.allowed)
+	st.ie = C.uint64_t(z.records.interior.ends)
+	st.iu = C.uint64_t(z.records.interior.unique)
+	st.e0 = C.uint64_t(z.records.interior.required[0])
+	st.e1 = C.uint64_t(z.records.interior.required[1])
+	st.e2 = C.uint64_t(z.records.interior.required[2])
+	st.ct = C.uint64_t(z.counted.preceding)
+	st.sv = C.uint64_t(z.reject)
+	if z.octet.prev {
+		st.prev = 1
+	} else {
+		st.prev = 0
+	}
+	if z.inScope {
+		st.in_scope = 1
+	} else {
+		st.in_scope = 0
+	}
+	scopeSynced := uint8(1)
+	if shared != 0 && p.scope != nil {
+		for m := shared; m != 0; m &= m - 1 {
+			dk := bits.TrailingZeros16(m)
+			if p.nodes[dk].fold == nil && r.cells[dk].inScope != z.inScope {
+				scopeSynced = 0
+				break
+			}
+		}
+	}
+	st.scope_synced = C.uint8_t(scopeSynced)
+	n := len(src)
+	if n > 4096 {
+		n = 4096
+	}
+	i := int(C.ragel_lang_passive_root(
+		p.native.cp,
+		(*C.uint8_t)(unsafe.Pointer(&src[0])),
+		C.int(n),
+		C.uint16_t(shared),
+		C.uint16_t(forks),
+		C.int32_t(k),
+		C.int32_t(earliest),
+		st,
+		(*C.uint8_t)(unsafe.Pointer(&z.records.prefix[0])),
+	))
+	r.identity |= uint16(st.identity)
+	if st.ev_ready != 0 {
+		z.event = languageTransition{uint16(st.ev_word), uint16(st.ev_form), uint16(st.ev_prefix), true}
+	}
+	f.Bytes = k + i
+	z.word, z.form, z.prefix = uint16(st.word), DFAState(st.form), uint16(st.prefix)
+	if i == 0 {
+		return 0
+	}
+	mask := [4]uint64{uint64(st.mask0), uint64(st.mask1), uint64(st.mask2), uint64(st.mask3)}
+	forms := uint64(st.forms)
+	terms0, terms1, repeated := uint64(st.terms0), uint64(st.terms1), uint64(st.repeated)
+	scoped0, scoped1 := uint64(st.scoped0), uint64(st.scoped1)
+	fb, la := int(st.fb), int(st.la)
+	scope := byte(st.scope)
+	addRun(z, &mask, forms, fb, la, k)
+	if terms0|terms1 != 0 {
+		f.Repeated |= (f.Terms[0] & terms0) | repeated
+		f.Terms[0] |= terms0
+		f.Terms[1] |= terms1
+	}
+	if scoped0|scoped1 != 0 {
+		f.Scoped[0] |= scoped0
+		f.Scoped[1] |= scoped1
+	}
+	z.records.interior.allowed, z.records.interior.ends, z.records.interior.unique = uint64(st.ia), uint64(st.ie), uint64(st.iu)
+	z.records.interior.required[0], z.records.interior.required[1], z.records.interior.required[2] = uint64(st.e0), uint64(st.e1), uint64(st.e2)
+	z.counted.preceding, z.reject = uint64(st.ct), uint64(st.sv)
+	if scope != 0 {
+		z.inScope = scope&runOpen != 0
+	}
+	z.octet.prev = st.prev != 0
+	z.series.history = uint64(st.hist)
+	if shared != 0 {
+		r.distributeWithTerms(shared, z, i, &mask, forms, terms0, terms1, repeated, scoped0, scoped1, fb, la, scope)
+	}
+	runeStart, runeEnd := int(st.rune_start), int(st.rune_end)
+	if i < runeEnd && i > runeStart {
+		for m := (shared | 1) & q.inline; m != 0; m &= m - 1 {
+			d := &r.cells[bits.TrailingZeros16(m)]
+			if d.instructions.run == nil {
+				for j := runeStart; j < i; j++ {
+					d.instructions.pending[j-runeStart] = z.records.prefix[(k+j)&31]
+				}
+				d.instructions.width = uint8(i - runeStart)
+				d.idle = false
+			}
+		}
+	}
+	return i
 }

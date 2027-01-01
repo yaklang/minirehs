@@ -67,6 +67,7 @@ func (dst *flowActionReader) forkPending(src *flowActionReader) bool {
 	}
 	if src.plan.languages != nil {
 		dst.langDecState = src.langDecState
+		dst.langAllow = [2]uint16{}
 		if src.langRawState != langStateFull {
 			dst.langRawState = langStateDeferred
 		} else {

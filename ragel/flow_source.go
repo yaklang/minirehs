@@ -1,15 +1,14 @@
 package ragel
 
-import "errors"
+import (
+	"errors"
+	"sync"
+)
 
 // FlowKind is an application-defined entry point. A FlowSource connects a
 // compiled framer to consumers. Only the framer ever advances the cursor.
 type FlowKind uint8
 type FlowSource struct {
-	// Trailing is used only for explicitly isolated messages.
-	Trailing     *LeadingPlan
-	Extent       *ExtentPlan
-	Envelope     EnvelopeBinding
 	Kind         FlowKind
 	Plan         *MachinePlan
 	Bindings     []FlowPort
@@ -21,65 +20,40 @@ type FlowSource struct {
 // and assignment as the framer, without looking for another delimiter.
 // Properties selects an exact value dictionary from a committed key.
 type FlowPort struct {
-	// Segments selects a separate grammar scope for path elements. The
-	// compiler binds its text role from an existing non-recursive route.
-	Segments *PathColumns
-	// KeyAlias allows an alternate spelling to define the same key role only
-	// when both productions map to the same field part.
-	KeyAlias bool
+	// Inherit assigns a child the most recently committed property identity
+	// of this source role. It never changes the physical field identity.
 	// ScopedBy links a field to the latest key in the enclosing scope.
 	// A key names its own role. Children inherit that binding and can
 	// shadow it locally. Leaving a scope restores the enclosing identity.
-	ScopedBy Role
-	// Inherit assigns a child the most recently committed property identity
-	// of this source role. It never changes the physical field identity.
-	Inherit Role
-	Role    Role
-	Part    FlowPart
-	Next    Role
-	List    *ListProgram
-	// JoinMatched retains the key production across its delimiter and
-	// the linked value when the key dictionary selects a whole member.
-	// The production retains its key plan, identity and source start.
-	JoinMatched bool
-	// Suffix is an optional physical-key acceptance grammar. It applies
-	// only on a closed link explicitly deferred by the machine.
-	Suffix *ColumnSuffix
-	// ReferenceNames exposes a stable one-based identity for each exact
-	// nonempty name committed by this list, for the lifetime of the message.
-	ReferenceNames bool
-	// Resolved subscribes the existing selected spelling to a locator grammar.
-	// The subscription does not introduce a new view or resolve names remotely.
-	Resolved   *ReferencePlan
+	ScopedBy   Role
+	Inherit    Role
+	Role       Role
+	Part       FlowPart
+	Next       Role
+	List       *ListProgram
 	Properties *PropertyProgram
-	// Series attaches a compiled value projection to this physical role.
-	// Its rules can depend on the preceding property identity.
-	Series *SeriesPlan
-	// SelectSeries restricts the subscription to committed keys with at
-	// least one of the given spelling forms. Zero leaves it unconditional.
-	SelectSeries uint64
-	// SeriesIf requires all the indicated flags at the field opening.
-	SeriesIf uint64
+}
+
+type flowKernelCache struct {
+	once   sync.Once
+	kernel *PacketKernel
 }
 
 type flowSource struct {
-	trailing    *LeadingPlan
-	hasSegments bool
-	extent      *ExtentPlan
-	envelope    EnvelopeBinding
 	plainTail   bool
 	plainKey    bool
 	linkedTail  *ListProgram
 	plan        *MachinePlan
 	ports       []FlowPort
 	maxNames    int
+	kernelCache *flowKernelCache
 }
 
 // A role without a binding would silently discard facts. Reject the
 // complete machine at compile time, including its recovery transitions.
 func (p *FlowPlan) bindSources(inputs []FlowSource, seen [flowParts]bool) error {
 	for _, src := range inputs {
-		if src.Plan == nil || src.Plan.start == 0 || src.Trailing != nil && src.Trailing.token == nil || !src.Envelope.valid(src.Plan) || src.MaxNameBytes < 0 || src.MaxNameBytes > maxFlowNames {
+		if src.Plan == nil || src.Plan.start == 0 || src.MaxNameBytes < 0 || src.MaxNameBytes > maxFlowNames {
 			return errors.New("ragel: invalid projection source")
 		}
 		for len(p.sources) <= int(src.Kind) {
@@ -92,48 +66,16 @@ func (p *FlowPlan) bindSources(inputs []FlowSource, seen [flowParts]bool) error 
 		if err != nil {
 			return err
 		}
-		s := &flowSource{plan: plan, trailing: src.Trailing, extent: src.Extent, envelope: src.Envelope, maxNames: src.MaxNameBytes}
+		s := &flowSource{plan: plan, maxNames: src.MaxNameBytes, kernelCache: new(flowKernelCache)}
 		if s.maxNames == 0 {
 			s.maxNames = maxFlowNames
 		}
 		lists := 0
 		for _, port := range src.Bindings {
 			if port.Role == 0 || port.Part >= flowParts || !seen[port.Part] ||
-				port.ReferenceNames && (port.List == nil || port.JoinMatched) ||
-				port.Resolved != nil && (!p.fields[port.Part].effective || p.fields[port.Part].actions == nil || port.Resolved.host == nil) ||
-				port.JoinMatched && (port.List == nil || port.Series != nil || port.ScopedBy != 0) ||
 				port.List != nil && (port.Next == 0 || port.List.fields == nil || port.Properties != nil) ||
 				port.Properties != nil && (port.Next == 0 || port.Properties.plan == nil) {
 				return errors.New("ragel: invalid flow port")
-			}
-			if a := port.Suffix; a != nil {
-				if port.Next == 0 || port.List != nil || port.Properties != nil || port.ScopedBy != 0 || !a.valid() {
-					return errors.New("ragel: invalid column suffix")
-				}
-				spec := *a
-				spec.Require = append([][4]uint64(nil), a.Require...)
-				port.Suffix = &spec
-			}
-			if d := port.Segments; d != nil {
-				if d.Grammar == nil || d.Role == 0 || d.Part >= flowParts || !seen[d.Part] || d.Part == port.Part || port.Series == nil || d.Join && (d.Tail == 0 || d.Tail > 64) {
-					return errors.New("ragel: invalid path subscriber")
-				}
-				sub := &p.fields[d.Part]
-				if sub.effective || sub.stride != nil {
-					return errors.New("ragel: component needs a physical route of unknown length")
-				}
-				enabled := false
-				for _, rule := range port.Series.rules {
-					if rule.Path != nil {
-						enabled = true
-					}
-				}
-				if !enabled {
-					return errors.New("ragel: missing path production")
-				}
-				spec := *d
-				port.Segments = &spec
-				s.hasSegments = true
 			}
 			if port.List != nil {
 				g := port.List
@@ -181,6 +123,7 @@ func (p *FlowPlan) bindSources(inputs []FlowSource, seen [flowParts]bool) error 
 					return errors.New("ragel: conflicting terminal declarations")
 				}
 				field.forms, field.word, field.rollup = t.forms, t.word, t.rollup
+				field.retireDead = field.retireDead || t.retireDead
 				field.emptyFold = field.phrase == nil && field.forms == nil && field.word == nil && field.exact == nil && field.rollup == nil && field.distribution == nil
 				field.plain = field.emptyFold && !field.effective && field.actions == nil && field.grams == nil && field.stride == nil
 			}
@@ -190,15 +133,6 @@ func (p *FlowPlan) bindSources(inputs []FlowSource, seen [flowParts]bool) error 
 		for _, port := range src.Bindings {
 			if key := port.ScopedBy; key != 0 && (!valid(key) || s.ports[key].ScopedBy != key || port.Next != 0 || port.Inherit != 0) {
 				return errors.New("ragel: invalid scope key reference")
-			}
-			if port.SeriesIf != 0 && port.Series == nil {
-				return errors.New("ragel: missing conditional series")
-			}
-			if port.SelectSeries != 0 && (port.Series == nil || port.ScopedBy == 0 || port.Role == port.ScopedBy || port.KeyAlias || s.ports[port.ScopedBy].Series == nil) {
-				return errors.New("ragel: missing selected series or scope key")
-			}
-			if port.KeyAlias && (port.ScopedBy == 0 || port.Role == port.ScopedBy || s.ports[port.ScopedBy].Part != port.Part) {
-				return errors.New("ragel: invalid alternate scope key")
 			}
 			if port.Inherit != 0 && (!valid(port.Inherit) || s.ports[port.Inherit].Properties == nil || port.Inherit == port.Role) {
 				return errors.New("ragel: invalid property reference")
@@ -258,6 +192,12 @@ func (o FlowOutput) Item() (ListEvent, bool) {
 	var v ListEvent
 	ok := o.CopyItem(&v)
 	return v, ok
+}
+
+// HasItem reports whether the current field carries a committed list event
+// without copying it into subscriber storage.
+func (o FlowOutput) HasItem() bool {
+	return o.field != nil && o.field.item != nil
 }
 
 // CopyItem copies the current list event directly into subscriber storage.

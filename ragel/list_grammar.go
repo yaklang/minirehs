@@ -319,7 +319,7 @@ func (r *ListReader) resetFlowPair(g *ListProgram, names *ListNameStore, separat
 	if g != nil && g.compact == nil {
 		r.headStart = 1
 	}
-	r.beginPair(0, g != nil && g.extra != nil)
+	r.beginPair(0, false)
 }
 
 func (r *ListReader) beginPair(at int, extra bool) {
@@ -545,7 +545,7 @@ func (s *listScan) equal(g *ListProgram, at int, raw []byte, names *ListNames, s
 				e.DuplicateUnknown = true
 			} else {
 				v := store.space[store.used : store.used+n]
-				e.Duplicate, e.DuplicateUnknown, s.slot = store.names.insert(v, s.hash)
+				e.Duplicate, e.DuplicateUnknown = store.names.observe(v, s.hash)
 				if !e.Duplicate && !e.DuplicateUnknown {
 					store.used += n
 				}

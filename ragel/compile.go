@@ -94,23 +94,27 @@ type Program struct {
 	cPureDFAMask       uint64
 	prodDFAs           []compiledProductDFA
 	eofProds           []uint16
+	killableProds      []uint16
 	standaloneDFAs     []compiledParallelDFA
 	dfaToStandalone    [MaxParallelDFAs]int8
 	prodOfDFA          [MaxParallelDFAs]int8
 	prodSlotOfDFA      [MaxParallelDFAs]int8
 
-	numSubMachines     int
-	subAutoStartMask   uint64
-	regionEOF          func(*ActionCtx, uint64, uint64) uint64
-	subEOFOnlyMask     uint64
-	subNoEOFMask       uint64
-	subEOFGuardMask    uint64
-	subEOFGuards       []compiledSubEOFGuard
-	deferredSketchMask uint64
-	subFactories       []func() TrackState
-	enclBadLinks       []string
-	enclCellPlan       *TextPlan
-	splitPrefixes      *splitPrefixTable
+	numSubMachines       int
+	subAutoStartMask     uint64
+	regionEOF            func(*ActionCtx, uint64, uint64) uint64
+	subEOFOnlyMask       uint64
+	subNoEOFMask         uint64
+	subEOFGuardMask      uint64
+	subEOFFlagOnlyMask   uint64
+	subEOFFlagWordsUnion uint32
+	subEOFGuardIdx       [64]int8
+	subEOFGuards         []compiledSubEOFGuard
+	deferredSketchMask   uint64
+	subFactories         []func() TrackState
+	enclBadLinks         []string
+	enclCellPlan         *TextPlan
+	splitPrefixes        *splitPrefixTable
 
 	// Flat CSR layout for active per-chain step tracking in Scratch:
 	// step slot for (chain m, step k) is at chainStepBase[m] + uint32(k).

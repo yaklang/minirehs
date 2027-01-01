@@ -27,10 +27,18 @@ typedef struct {
 
 typedef struct {
     ragel_c_surface_fast fops[256];
+    uint64_t win_lut[256];
     uint32_t delta[32][32];
     uint16_t surf_flags[256];
     uint8_t  utf8_class[256];
     uint8_t  utf8_trans[108];
+    uint8_t  lean_lo[16];
+    uint8_t  lean_hi[16];
+    uint8_t  win_lo[16];
+    uint8_t  win_hi[16];
+    uint8_t  win_byte[128];
+    uint8_t  win_byte_ok;
+    uint64_t win_mask[2];
     uint64_t t_interior;
     uint8_t  do_syntax;
     uint8_t  check_utf8;
@@ -103,7 +111,8 @@ int ragel_surface_only_run(
     const uint8_t * restrict skip,
     intptr_t * restrict run_counts,
     const uint8_t * restrict classes,
-    uint64_t * restrict edges
+    uint64_t * restrict edges,
+    int lean
 );
 
 #ifdef __cplusplus

@@ -41,7 +41,9 @@ func (s *GrammarStream) foldOpenPrefix(a *spanProgram, chunk []byte, pos int, r 
 		if roll.plan != nil {
 			roll.put(b)
 		}
-		if fs != 0 && r.forms != nil {
+		if r.retireDead && (roll.plan == nil || roll.histogram) {
+			fs = 0
+		} else if fs != 0 && r.forms != nil {
 			fs = r.forms.stepOff(fs, b)
 		}
 		cell := p.steps[int(off)+int(p.alphabet[b])]
@@ -78,8 +80,8 @@ func (s *GrammarStream) foldOpenPrefix(a *spanProgram, chunk []byte, pos int, r 
 		v.Boundaries |= d.bound
 		if l.quote == 0 {
 			st.maybeLine = false
-			if !l.haveIdent && s.field.Active&(ProjectGroups|ProjectIslands) != 0 {
-				if islands {
+			if !l.haveIdent && s.field.Active&projectStruct != 0 {
+				if islands || s.field.Active&ProjectExpression != 0 {
 					l.candidate = grammarHead{valid: b-'0' > 9}
 				}
 				l.identStart, l.identRaw, l.haveIdent = i, start, true

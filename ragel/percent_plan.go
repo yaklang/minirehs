@@ -256,9 +256,6 @@ func (p *PercentPlan) ProjectBound(storage, src []byte, sc *Scratch, id FieldOri
 
 // EvalOn projects an active delivered RegionOutput using p without exposing its slice (cold <1% gated evaluator).
 func (p *PercentPlan) EvalOn(o RegionOutput, storage []byte) PercentProjection {
-	if WorkEnabled {
-		countRegionEval()
-	}
 	raw := o.activeRaw()
 	if p == nil || raw == nil {
 		return PercentProjection{}

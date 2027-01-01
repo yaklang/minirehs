@@ -21,11 +21,111 @@ func (n *normalizedDFA) flagsOnly() bool {
 	return true
 }
 
+func (n *normalizedDFA) hasDeadState() bool {
+	for _, t := range n.targets {
+		if t == DeadDFAState {
+			return true
+		}
+	}
+	return false
+}
+
+func packGreedyProducts(bucket []normalizedDFA, limit int) []compiledProductDFA {
+	var out []compiledProductDFA
+	var cur []normalizedDFA
+	var curProd compiledProductDFA
+	hasCur := false
+	for _, nd := range bucket {
+		cand := append(cur, nd)
+		if p, ok := tryBuildProductDFA(cand, limit); ok {
+			cur = cand
+			curProd = p
+			hasCur = true
+			continue
+		}
+		if hasCur {
+			out = append(out, curProd)
+			cur = cur[:0]
+			hasCur = false
+		}
+		if p, ok := tryBuildProductDFA([]normalizedDFA{nd}, limit); ok {
+			cur = append(cur[:0], nd)
+			curProd = p
+			hasCur = true
+		} else {
+			return nil
+		}
+	}
+	if hasCur {
+		out = append(out, curProd)
+	}
+	return out
+}
+
 // packTwoProducts tries to get all auto-start components onto the
-// two-symbol dispatch table. The normal greedy partition is always
-// retained if no smaller, equivalent pair can be built. This runs only
-// while compiling and never uses a traffic sample.
+// two-symbol dispatch table, and separates non-dying flags-only DFAs
+// into their own compact product so dying products can genuinely retire
+// and non-dying products can be pruned from the field byte mask.
+// The normal greedy partition is always retained if no better equivalent
+// layout can be built. This runs only while compiling and never uses a
+// traffic sample.
 func packTwoProducts(norms []normalizedDFA, old []compiledProductDFA, limit int) []compiledProductDFA {
+	if len(old) == 0 {
+		return old
+	}
+	all := make([]normalizedDFA, 0, len(norms))
+	cells := 0
+	for _, p := range old {
+		cells += len(p.trans)
+		for _, id := range p.compIDs {
+			if int(id) >= len(norms) || norms[id].spec.id != id {
+				return old
+			}
+			all = append(all, norms[id])
+		}
+	}
+
+	// Only move flags-only non-dying components that appear after the last
+	// ordering-barrier (!flagsOnly) component, preserving exact effect order.
+	lastBarrier := -1
+	for i := range all {
+		if !all[i].flagsOnly() {
+			lastBarrier = i
+		}
+	}
+	var dying, alive []normalizedDFA
+	for i, nd := range all {
+		if i > lastBarrier && !nd.hasDeadState() {
+			alive = append(alive, nd)
+		} else {
+			dying = append(dying, nd)
+		}
+	}
+	if len(dying) > 0 && len(alive) > 0 {
+		if aliveProd, ok := tryBuildProductDFA(alive, limit); ok && aliveProd.alphaShift <= 5 && aliveProd.numStates <= 1024 {
+			dyingProds := packGreedyProducts(dying, limit)
+			if len(dyingProds) == 3 {
+				dyingProds = shiftTwoProducts(norms, dyingProds, limit)
+			}
+			if len(dyingProds) >= 1 && len(dyingProds) <= 2 {
+				allDying := true
+				for _, dp := range dyingProds {
+					if dp.deadState == uint16(DeadDFAState) || dp.alphaShift > 5 {
+						allDying = false
+						break
+					}
+				}
+				if allDying {
+					return append(dyingProds, aliveProd)
+				}
+			}
+		}
+	}
+
+	return shiftTwoProducts(norms, old, limit)
+}
+
+func shiftTwoProducts(norms []normalizedDFA, old []compiledProductDFA, limit int) []compiledProductDFA {
 	if len(old) != 3 {
 		return old
 	}

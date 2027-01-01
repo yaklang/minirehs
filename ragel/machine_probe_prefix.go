@@ -74,10 +74,10 @@ func (c *MachineCursor) consumePlainIdentPrefix(pr *edgeProbe, chunk []byte, pos
 		} else {
 			l.expr.number.start(GrammarSpan{pos, pos + n, 0, n}, first, false)
 		}
-	} else if s.field.Active&(ProjectGroups|ProjectIslands) != 0 {
+	} else if s.field.Active&projectStruct != 0 {
 		l.haveIdent = true
 		l.identStart, l.identRaw = 0, pos
-		if islands {
+		if islands || s.field.Active&ProjectExpression != 0 {
 			l.candidate = grammarHead{valid: first-'0' > 9}
 		}
 	}

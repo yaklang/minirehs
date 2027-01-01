@@ -241,6 +241,8 @@ type LineSchema struct {
 	shadowEmitLUT      [256]byte
 	shadowHasEmit      [256]bool
 	shadowMinSkipRaw   int32
+	shadowRejectSafe   bool
+	shadowOuterSafe    bool
 }
 
 func lineMaskHas(m *[4]uint64, c byte) bool {
@@ -391,6 +393,39 @@ func CompileLineSchema(spec LineSchemaSpec) *LineSchema {
 			s.shadowEmitLUT[kv[0]] = kv[1]
 			s.shadowHasEmit[kv[0]] = true
 		}
+		s.shadowRejectSafe = !lineMaskHas(&s.rejectBytes, s.shadowEscChar)
+		if s.shadowRejectSafe {
+			for b := 0; b < 256; b++ {
+				if lineMaskHas(&s.rejectBytes, byte(b)) && s.shadowHasEmit[b] {
+					s.shadowRejectSafe = false
+					break
+				}
+			}
+		}
+		if s.outer.Enabled && s.minBytes >= s.outer.MinLen {
+			safe := true
+			checkOuterByte := func(c byte) {
+				if c == 0 {
+					return
+				}
+				if c == s.shadowEscChar || s.shadowHasEmit[c] {
+					safe = false
+					return
+				}
+				for k := 0; k < 256; k++ {
+					if s.shadowHasEmit[k] && s.shadowEmitLUT[k] == c {
+						safe = false
+						return
+					}
+				}
+			}
+			checkOuterByte(s.outer.ObjOpen)
+			checkOuterByte(s.outer.ObjClose)
+			checkOuterByte(s.outer.ArrOpen)
+			checkOuterByte(s.outer.ArrClose)
+			checkOuterByte(s.outer.ArrCancelByte)
+			s.shadowOuterSafe = safe
+		}
 	}
 	s.rules = make([]LineRuleSpec, len(spec.Rules))
 	for i, r := range spec.Rules {
@@ -467,6 +502,29 @@ func (ctx *ActionCtx) documentExtent() (*TrackTrimStats, *[4]uint64, int) {
 	return trim, mask, run
 }
 
+func (s *LineSchema) hasShadowMark(buf []byte) bool {
+	esc := s.shadowEscChar
+	for i := 0; i < len(buf); {
+		j := bytes.IndexByte(buf[i:], esc)
+		if j < 0 {
+			return false
+		}
+		i += j + 1
+		if i >= len(buf) {
+			return false
+		}
+		b := buf[i]
+		if lineMaskHas(&s.shadowDisableMask, b) {
+			return false
+		}
+		if lineMaskHas(&s.shadowMarkMask, b) {
+			return true
+		}
+		i++
+	}
+	return false
+}
+
 // EvalTrack classifies ctx's active track buffer without exposing raw bytes.
 func (s *LineSchema) EvalTrack(ctx *ActionCtx) LineStats {
 	if s == nil || ctx == nil {
@@ -475,18 +533,59 @@ func (s *LineSchema) EvalTrack(ctx *ActionCtx) LineStats {
 	buf := ctx.trackBuf
 	if s.trackTrim && len(buf) >= s.minBytes {
 		if trim, mask, run := ctx.documentExtent(); trim != nil {
-			// Shadow decoding precedes the ordinary rejection rules. Its
-			// trigger is defined on the bounded prefix, not the full input.
-			if s.enableShadow && lineMaskHas(mask, s.shadowEscChar) &&
-				(len(buf) <= s.shadowLimit || bytes.IndexByte(buf[:s.shadowLimit], s.shadowEscChar) >= 0) {
-				return s.evalStream(buf)
-			}
 			for i, bits := range mask {
-				if bits&(s.hardReject[i]|s.rejectBytes[i]) != 0 {
+				if bits&s.hardReject[i] != 0 {
 					return LineStats{Rejected: 1}
 				}
 			}
-			if trim.TrimLen == 0 || trim.TrimLen < s.minBytes || lineMaskHas(&s.rejectLead, trim.FirstByte) {
+			if !s.enableShadow || s.shadowRejectSafe {
+				for i, bits := range mask {
+					if bits&s.rejectBytes[i] != 0 {
+						return LineStats{Rejected: 1}
+					}
+				}
+			}
+			if trim.TrimLen == 0 || trim.TrimLen < s.minBytes ||
+				((!s.enableShadow || trim.FirstByte != s.shadowEscChar) && lineMaskHas(&s.rejectLead, trim.FirstByte)) {
+				return LineStats{Rejected: 1}
+			}
+			b := buf[trim.LeadWS : trim.LeadWS+trim.TrimLen]
+			if s.outer.Enabled && len(b) >= s.outer.MinLen && (!s.enableShadow || s.shadowOuterSafe) {
+				first, last := b[0], b[len(b)-1]
+				if first == s.outer.ObjOpen && last == s.outer.ObjClose {
+					for i := 1; i < len(b); i++ {
+						if !lineMaskHas(&s.outer.SkipWS, b[i]) {
+							if (!s.enableShadow || b[i] != s.shadowEscChar) && lineMaskHas(&s.outer.ObjFirstOK, b[i]) {
+								return LineStats{Rejected: 1}
+							}
+							break
+						}
+					}
+				} else if first == s.outer.ArrOpen && last == s.outer.ArrClose &&
+					(s.outer.ArrCancelByte == 0 || !lineMaskHas(mask, s.outer.ArrCancelByte)) {
+					for i := 1; i < len(b); i++ {
+						if !lineMaskHas(&s.outer.SkipWS, b[i]) {
+							if (!s.enableShadow || b[i] != s.shadowEscChar) && lineMaskHas(&s.outer.ArrFirstOK, b[i]) {
+								return LineStats{Rejected: 1}
+							}
+							break
+						}
+					}
+				}
+			}
+			// Shadow decoding only affects the result when len(buf) <= shadowLimit
+			// and an escape sequence can actually trigger shadowChanged before a disabling escape.
+			if s.enableShadow && len(buf) <= s.shadowLimit && lineMaskHas(mask, s.shadowEscChar) && s.hasShadowMark(buf) {
+				return s.evalStream(buf)
+			}
+			if s.enableShadow && !s.shadowRejectSafe {
+				for i, bits := range mask {
+					if bits&s.rejectBytes[i] != 0 {
+						return LineStats{Rejected: 1}
+					}
+				}
+			}
+			if lineMaskHas(&s.rejectLead, trim.FirstByte) {
 				return LineStats{Rejected: 1}
 			}
 			if s.pendingSpaceCap > 0 && run > s.pendingSpaceCap {
@@ -496,7 +595,6 @@ func (s *LineSchema) EvalTrack(ctx *ActionCtx) LineStats {
 				}
 				return s.evalFast(buf)
 			}
-			b := buf[trim.LeadWS : trim.LeadWS+trim.TrimLen]
 			return s.evalLines(b, mask[2]|mask[3] != 0)
 		}
 	}
@@ -598,7 +696,6 @@ func (s *LineSchema) evalLines(b []byte, high bool) LineStats {
 	if len(b) > s.maxBytes {
 		return LineStats{Rejected: 1}
 	}
-	badUTF8 := high && !utf8.Valid(b)
 
 	if s.outer.Enabled && len(b) >= s.outer.MinLen {
 		first := b[0]
@@ -629,23 +726,40 @@ func (s *LineSchema) evalLines(b []byte, high bool) LineStats {
 	}
 
 	var globalMask uint64
-	if s.globalAC != nil {
-		g := s.globalAC
-		var st int
+	if g := s.globalAC; g != nil {
 		rejMask := s.globalRejectMask
-		for i := 0; i < len(b); i++ {
-			nxt, o, _ := g.step(st, b[i])
-			st = int(nxt)
-			if o&rejMask != 0 {
-				return LineStats{Rejected: 1}
+		if ft := g.fastTrans; len(ft) > 0 && g.rowShift == 0 {
+			alpha := &g.alpha
+			output := g.output
+			outShift := g.outputShift & literalShiftMask
+			st := 0
+			for i := 0; i < len(b); i++ {
+				x := ft[st|int(alpha[b[i]])]
+				st = int(x & 0x7fff)
+				if x >= 0x8000 {
+					o := output[st>>outShift][0]
+					if o&rejMask != 0 {
+						return LineStats{Rejected: 1}
+					}
+					globalMask |= o
+				}
 			}
-			globalMask |= o
+		} else {
+			var st int
+			for i := 0; i < len(b); i++ {
+				nxt, o, _ := g.step(st, b[i])
+				st = int(nxt)
+				if o&rejMask != 0 {
+					return LineStats{Rejected: 1}
+				}
+				globalMask |= o
+			}
 		}
 		if s.globalMaskDead(globalMask) {
 			return LineStats{Rejected: 1}
 		}
 	}
-	if badUTF8 {
+	if high && !utf8.Valid(b) {
 		return LineStats{Rejected: 1, BadUTF8: 1}
 	}
 

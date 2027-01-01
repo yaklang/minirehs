@@ -205,18 +205,23 @@ type compiledParallelDFA struct {
 }
 
 type compiledProductDFA struct {
-	compIDs    []DFAID
-	numStates  int
-	deadState  uint16
-	alphaMap   [256]uint8
-	alphaShift uint8
-	trans      []uint32
-	effTable   []dfaTransWithEff
-	effects    []compiledDFAEffect
-	stateTuple []DFAState
-	eofStart   []uint32
-	eofEnd     []uint32
-	hasEOF     bool
+	compIDs          []DFAID
+	numStates        int
+	deadState        uint16
+	killable         bool
+	killAllMask      [4]uint64
+	noEffectPrunable bool
+	entryMask        [4]uint64
+	effectMask       [4]uint64
+	alphaMap         [256]uint8
+	alphaShift       uint8
+	trans            []uint32
+	effTable         []dfaTransWithEff
+	effects          []compiledDFAEffect
+	stateTuple       []DFAState
+	eofStart         []uint32
+	eofEnd           []uint32
+	hasEOF           bool
 }
 
 type glushkovZW struct {
@@ -2519,8 +2524,96 @@ func buildACDFA(items []acItem, contiguous bool) acDFA {
 
 	if rows > numStates {
 		dfa.compileACBoundary(items)
+		dfa.compactBFS()
 	}
 	return dfa
+}
+
+// compactBFS reorders reachable AC states by BFS depth from state 0 after
+// boundary duplication so all depth-0/1/2 hot rows stay contiguous at the
+// front of trans16 instead of straddling the tail of the transition matrix.
+func (a *acDFA) compactBFS() {
+	n := a.numStates
+	if a.use32 || n <= 1 || len(a.trans16) < n*a.stride {
+		return
+	}
+	width := a.stride
+	oldToNew := make([]int32, n)
+	for i := range oldToNew {
+		oldToNew[i] = -1
+	}
+	order := make([]int, 0, n)
+	oldToNew[0] = 0
+	order = append(order, 0)
+	for head := 0; head < len(order); head++ {
+		u := order[head]
+		row := a.trans16[u*width : (u+1)*width]
+		for c := 0; c < width; c++ {
+			v := int(row[c] & 0x7fff)
+			if oldToNew[v] < 0 {
+				oldToNew[v] = int32(len(order))
+				order = append(order, v)
+			}
+		}
+	}
+	m := len(order)
+	newTrans := make([]uint16, m*width)
+	newOutStart := make([]uint32, m)
+	newOutEnd := make([]uint32, m)
+	var newFinal []uint64
+	if len(a.final) != 0 {
+		newFinal = make([]uint64, m)
+	}
+	var newViewBits []uint64
+	if len(a.viewBits) != 0 {
+		newViewBits = make([]uint64, m)
+	}
+	var newVariants []*variantOutput
+	if len(a.variants) != 0 {
+		newVariants = make([]*variantOutput, m)
+	}
+	var newScopes []*scopeSymbols
+	if a.scopes != nil {
+		newScopes = make([]*scopeSymbols, m)
+	}
+	var newEnvelopes [][]uint16
+	if a.envelopes != nil {
+		newEnvelopes = make([][]uint16, m)
+	}
+	for newSt, oldSt := range order {
+		src := a.trans16[oldSt*width : (oldSt+1)*width]
+		dst := newTrans[newSt*width : (newSt+1)*width]
+		for c := 0; c < width; c++ {
+			raw := src[c]
+			dst[c] = (raw & 0x8000) | uint16(oldToNew[raw&0x7fff])
+		}
+		newOutStart[newSt] = a.outStart[oldSt]
+		newOutEnd[newSt] = a.outEnd[oldSt]
+		if newFinal != nil {
+			newFinal[newSt] = a.final[oldSt]
+		}
+		if newViewBits != nil {
+			newViewBits[newSt] = a.viewBits[oldSt]
+		}
+		if newVariants != nil {
+			newVariants[newSt] = a.variants[oldSt]
+		}
+		if newScopes != nil {
+			newScopes[newSt] = a.scopes[oldSt]
+		}
+		if newEnvelopes != nil {
+			newEnvelopes[newSt] = a.envelopes[oldSt]
+		}
+	}
+	a.numStates = m
+	a.trans16 = newTrans
+	a.outStart = newOutStart
+	a.outEnd = newOutEnd
+	a.final = newFinal
+	a.viewBits = newViewBits
+	a.variants = newVariants
+	a.scopes = newScopes
+	a.envelopes = newEnvelopes
 }
 
 type trieBuildItem struct {
@@ -3001,6 +3094,50 @@ func tryBuildProductDFA(bucket []normalizedDFA, maxStates int) (compiledProductD
 				}
 			}
 			prod.eofEnd[st] = uint32(len(prod.effects))
+		}
+	}
+	if len(prod.effTable) == 0 && prod.deadState != uint16(DeadDFAState) &&
+		(!prod.hasEOF || prod.eofStart[prod.deadState] == prod.eofEnd[prod.deadState]) {
+		deadU32 := uint32(prod.deadState)
+		var killMask [4]uint64
+		for b := 0; b < 256; b++ {
+			cls := int(prod.alphaMap[b])
+			killsAll := true
+			for s := 0; s < numStates; s++ {
+				if prod.trans[(s<<shift)|cls] != deadU32 {
+					killsAll = false
+					break
+				}
+			}
+			if killsAll {
+				killMask[b>>6] |= uint64(1) << (b & 63)
+			}
+		}
+		if killMask != [4]uint64{} {
+			prod.killAllMask = killMask
+			prod.killable = true
+		}
+	}
+	if !prod.hasEOF {
+		var entryMask, effectMask [4]uint64
+		for b := 0; b < 256; b++ {
+			cls := int(prod.alphaMap[b])
+			v0 := prod.trans[cls]
+			if v0&0x80000000 != 0 || (uint16(v0) != 0 && uint16(v0) != prod.deadState) {
+				entryMask[b>>6] |= uint64(1) << (b & 63)
+			}
+			for s := 0; s < numStates; s++ {
+				if prod.trans[(s<<shift)|cls]&0x80000000 != 0 {
+					effectMask[b>>6] |= uint64(1) << (b & 63)
+					break
+				}
+			}
+		}
+		all := [4]uint64{^uint64(0), ^uint64(0), ^uint64(0), ^uint64(0)}
+		if entryMask != all || effectMask != all {
+			prod.entryMask = entryMask
+			prod.effectMask = effectMask
+			prod.noEffectPrunable = true
 		}
 	}
 	return prod, true
@@ -4080,9 +4217,13 @@ func (b *Builder) compileStreaming(opts ...minirehs.Option) (*Program, error) {
 	prodDFAs, standaloneDFAs, dfaAutoStartMask, standaloneAutoMask, dfaToStandalone, prodOfDFA, prodSlotOfDFA := compileParallelAndProductDFAs(b.parallelDFAs)
 
 	var eofProds []uint16
+	var killableProds []uint16
 	for pi := range prodDFAs {
 		if prodDFAs[pi].hasEOF {
 			eofProds = append(eofProds, uint16(pi))
+		}
+		if prodDFAs[pi].killable || prodDFAs[pi].noEffectPrunable {
+			killableProds = append(killableProds, uint16(pi))
 		}
 	}
 
@@ -4097,7 +4238,12 @@ func (b *Builder) compileStreaming(opts ...minirehs.Option) (*Program, error) {
 	}
 
 	subFactories := make([]func() TrackState, len(b.trackStateSpecs))
-	var subAutoStartMask, subEOFOnlyMask, subNoEOFMask, subEOFGuardMask, deferredSketchMask uint64
+	var subAutoStartMask, subEOFOnlyMask, subNoEOFMask, subEOFGuardMask, subEOFFlagOnlyMask, deferredSketchMask uint64
+	var subEOFFlagWordsUnion uint32
+	var subEOFGuardIdx [64]int8
+	for i := range subEOFGuardIdx {
+		subEOFGuardIdx[i] = -1
+	}
 	var subEOFGuards []compiledSubEOFGuard
 	for i, spec := range b.trackStateSpecs {
 		subFactories[i] = spec.factory
@@ -4142,6 +4288,11 @@ func (b *Builder) compileStreaming(opts ...minirehs.Option) (*Program, error) {
 				}
 			}
 			subEOFGuardMask |= uint64(1) << i
+			subEOFGuardIdx[i] = int8(len(subEOFGuards))
+			if cg.hasFlags && !cg.orAccessed {
+				subEOFFlagOnlyMask |= uint64(1) << i
+				subEOFFlagWordsUnion |= cg.flagWordsMask
+			}
 			subEOFGuards = append(subEOFGuards, cg)
 		}
 	}
@@ -4184,64 +4335,68 @@ func (b *Builder) compileStreaming(opts ...minirehs.Option) (*Program, error) {
 	}
 
 	prog := &Program{
-		info:               info,
-		machines:           machines,
-		maxGlushkov:        maxGlushkov,
-		numFlags:           b.numFlags,
-		actionNames:        indexActions(b, chainNames),
-		factWord:           b.factWord,
-		factIndex:          b.factIndex,
-		observedMasks:      append([]literalBinding(nil), b.observedMasks...),
-		reference:          b.reference,
-		viewTerms:          b.viewTerms.freeze(),
-		following:          append([]followingBinding(nil), b.following...),
-		contexts:           append([]contextBinding(nil), b.contexts...),
-		anchors:            append([]anchorBinding(nil), b.anchors...),
-		classifiers:        append([]trackBinding(nil), b.classifiers...),
-		trackStarts:        b.trackStarts,
-		lexical:            append([]lexicalBinding(nil), b.lexical...),
-		lineReducers:       append([]lineReducerSlot(nil), b.lineReducers...),
-		bounds:             append([]*LiteralBoundsPlan(nil), b.bounds...),
-		octets:             b.octets,
-		numSlots:           b.numSlots,
-		numRegs:            b.numRegs,
-		passiveRegMask:     b.passiveRegMask,
-		numPatterns:        numPats,
-		numChains:          numChains,
-		chainNames:         chainNames,
-		chainGroups:        chainGroups,
-		totalSteps:         totalSteps,
-		invTotalSteps:      invTotalSteps,
-		chainStepBase:      chainStepBase,
-		totalStepSlots:     totalSlots,
-		chainOptMask:       chainOptMask,
-		modules:            append([]string(nil), b.modules...),
-		numParallelDFAs:    len(b.parallelDFAs),
-		dfaAutoStartMask:   dfaAutoStartMask,
-		standaloneAutoMask: standaloneAutoMask,
-		standaloneEOFMask:  standaloneEOFMask,
-		prodDFAs:           prodDFAs,
-		eofProds:           eofProds,
-		standaloneDFAs:     standaloneDFAs,
-		dfaToStandalone:    dfaToStandalone,
-		prodOfDFA:          prodOfDFA,
-		prodSlotOfDFA:      prodSlotOfDFA,
-		numSubMachines:     len(b.trackStateSpecs),
-		subAutoStartMask:   subAutoStartMask,
-		regionEOF:          b.regionEOF,
-		subEOFOnlyMask:     subEOFOnlyMask,
-		subNoEOFMask:       subNoEOFMask,
-		subEOFGuardMask:    subEOFGuardMask,
-		subEOFGuards:       subEOFGuards,
-		deferredSketchMask: deferredSketchMask,
-		subFactories:       subFactories,
-		enclBadLinks:       append([]string(nil), b.enclBadLinks...),
-		enclCellPlan:       b.enclCellPlan,
-		splitPrefixes:      compileSplitPrefixTable(b.decodeSplitPrefixes),
-		patMeta:            cs.metas,
-		entryTable:         entryTable,
-		advanceTable:       advanceTable,
-		morphProg:          morphProg,
+		info:                 info,
+		machines:             machines,
+		maxGlushkov:          maxGlushkov,
+		numFlags:             b.numFlags,
+		actionNames:          indexActions(b, chainNames),
+		factWord:             b.factWord,
+		factIndex:            b.factIndex,
+		observedMasks:        append([]literalBinding(nil), b.observedMasks...),
+		reference:            b.reference,
+		viewTerms:            b.viewTerms.freeze(),
+		following:            append([]followingBinding(nil), b.following...),
+		contexts:             append([]contextBinding(nil), b.contexts...),
+		anchors:              append([]anchorBinding(nil), b.anchors...),
+		classifiers:          append([]trackBinding(nil), b.classifiers...),
+		trackStarts:          b.trackStarts,
+		lexical:              append([]lexicalBinding(nil), b.lexical...),
+		lineReducers:         append([]lineReducerSlot(nil), b.lineReducers...),
+		bounds:               append([]*LiteralBoundsPlan(nil), b.bounds...),
+		octets:               b.octets,
+		numSlots:             b.numSlots,
+		numRegs:              b.numRegs,
+		passiveRegMask:       b.passiveRegMask,
+		numPatterns:          numPats,
+		numChains:            numChains,
+		chainNames:           chainNames,
+		chainGroups:          chainGroups,
+		totalSteps:           totalSteps,
+		invTotalSteps:        invTotalSteps,
+		chainStepBase:        chainStepBase,
+		totalStepSlots:       totalSlots,
+		chainOptMask:         chainOptMask,
+		modules:              append([]string(nil), b.modules...),
+		numParallelDFAs:      len(b.parallelDFAs),
+		dfaAutoStartMask:     dfaAutoStartMask,
+		standaloneAutoMask:   standaloneAutoMask,
+		standaloneEOFMask:    standaloneEOFMask,
+		prodDFAs:             prodDFAs,
+		eofProds:             eofProds,
+		killableProds:        killableProds,
+		standaloneDFAs:       standaloneDFAs,
+		dfaToStandalone:      dfaToStandalone,
+		prodOfDFA:            prodOfDFA,
+		prodSlotOfDFA:        prodSlotOfDFA,
+		numSubMachines:       len(b.trackStateSpecs),
+		subAutoStartMask:     subAutoStartMask,
+		regionEOF:            b.regionEOF,
+		subEOFOnlyMask:       subEOFOnlyMask,
+		subNoEOFMask:         subNoEOFMask,
+		subEOFGuardMask:      subEOFGuardMask,
+		subEOFFlagOnlyMask:   subEOFFlagOnlyMask,
+		subEOFFlagWordsUnion: subEOFFlagWordsUnion,
+		subEOFGuardIdx:       subEOFGuardIdx,
+		subEOFGuards:         subEOFGuards,
+		deferredSketchMask:   deferredSketchMask,
+		subFactories:         subFactories,
+		enclBadLinks:         append([]string(nil), b.enclBadLinks...),
+		enclCellPlan:         b.enclCellPlan,
+		splitPrefixes:        compileSplitPrefixTable(b.decodeSplitPrefixes),
+		patMeta:              cs.metas,
+		entryTable:           entryTable,
+		advanceTable:         advanceTable,
+		morphProg:            morphProg,
 	}
 	if prog.rawACMachine(StreamOptions{}) {
 		prog.rawPairs = newRawPairs(&prog.machines[0].ac)

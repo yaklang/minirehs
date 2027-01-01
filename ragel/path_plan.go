@@ -112,7 +112,6 @@ type PathSegment struct {
 func (e *PathSegment) Has(id FactID) bool { return e.Facts&idBit(uint64(id)) != 0 }
 
 type pathPart struct {
-	sealed     bool
 	e          PathSegment
 	names      wordState
 	boundaries uint32
@@ -286,11 +285,6 @@ func (r *PathReader) commit(out *PathSegment, more bool) {
 	e := &a.e
 	n := e.End - e.Start
 	e.More = more
-	if a.sealed {
-		*out = *e
-		return
-	}
-	a.sealed = true
 	e.Terminated = r.gap != 0
 	e.UUID = r.plan.uuid && n == 36 && a.invalidUUID == 0
 	e.Padded = a.pad != 0

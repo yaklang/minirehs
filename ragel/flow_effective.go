@@ -11,22 +11,18 @@ type actionOrigin struct{ index, start, end int }
 // boundaries. Only compiled routes with an action subscriber bind it.
 // The lexer never borrows a listener for standalone syntax or strings.
 type effectiveColumn struct {
-	locator      *resolvedReference
 	owner        *flowField
-	source       sourceCandidate
 	mapping      []actionOrigin
 	nextPhysical int
 }
 
 func (c *effectiveColumn) open(f *flowField, start int) {
 	c.owner = f
-	c.source.reset()
-	c.locator = nil
 	c.mapping = c.mapping[:0]
 	c.nextPhysical = start
 }
 func (f *flowField) actionSource() *ViewFacts {
-	if f.effective != nil && !f.effective.source.selected && f.alias == RawView && f.stream.field.Derived.View != RawView {
+	if f.effective != nil && f.alias == RawView && f.stream.field.Derived.View != RawView {
 		return &f.stream.field.Derived
 	}
 	return &f.stream.field.Raw
@@ -58,22 +54,6 @@ func (c *effectiveColumn) submit(b byte, start, end int) {
 		c.mapping = append(c.mapping, actionOrigin{f.actionSource().Bytes, start, end})
 	}
 	c.nextPhysical = end
-	if f.symbols != nil || f.language != nil {
-		unit := UnitLiteral
-		if end-start != 1 {
-			unit = UnitMapped
-		}
-		if f.symbols != nil {
-			f.symbols.put(b, unit)
-		}
-		if f.language != nil {
-			f.language.put(b, unit)
-		}
-	}
-	if t := c.locator; t != nil {
-		t.reader.advance(b)
-		t.width++
-	}
 	f.putActionByte(b)
 	if g := &f.grams; g.plan != nil {
 		g.push(b)

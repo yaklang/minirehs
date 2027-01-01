@@ -168,8 +168,10 @@ func (r *languageCursor) passiveRoot(src []byte, forks uint16) int {
 	q := p.run
 	f := &z.facts
 	k := f.Bytes
-	if n := p.clipAt - k - 1; n >= 0 && n < len(src) {
-		src = src[:n]
+	if p.clipLeaves&r.allowMask != 0 {
+		if n := p.clipAt - k - 1; n >= 0 && n < len(src) {
+			src = src[:n]
+		}
 	}
 	var shared uint16
 	earliest := k
@@ -183,6 +185,9 @@ func (r *languageCursor) passiveRoot(src []byte, forks uint16) int {
 			return 0
 		}
 		src = src[:n]
+	}
+	if len(src) >= 16 && p.native.canPassiveRoot() && (z.series.phase == seekPart || z.series.phase == donePart) {
+		return r.runPassiveRootNative(src, shared, forks, earliest)
 	}
 	prev := z.octet.prev
 	word, form, prefix := z.word, z.form, z.prefix
@@ -463,7 +468,13 @@ func addRun(z *languageFork, mask *[4]uint64, forms uint64, fb, la, at int) {
 // No subscribed event was crossed by the common transition. Shift only
 // the new predicate bits and retain each spelling's own older history.
 func (r *languageCursor) distribute(shared uint16, z *languageFork, n int, mask *[4]uint64, forms uint64, fb, la int, scope byte) {
+	r.distributeWithTerms(shared, z, n, mask, forms, 0, 0, 0, 0, 0, fb, la, scope)
+}
+
+func (r *languageCursor) distributeWithTerms(shared uint16, z *languageFork, n int, mask *[4]uint64, forms, terms0, terms1, repeated, scoped0, scoped1 uint64, fb, la int, scope byte) {
 	tail := (uint64(1) << uint(n)) - 1
+	hasTerms := terms0|terms1 != 0
+	hasScoped := scoped0|scoped1 != 0
 	for m := shared; m != 0; m &= m - 1 {
 		k := bits.TrailingZeros16(m)
 		d := &r.cells[k]
@@ -471,9 +482,22 @@ func (r *languageCursor) distribute(shared uint16, z *languageFork, n int, mask 
 			d.fold.word = z.word
 			d.fold.input += n
 			d.fold.output += n
+			if hasTerms {
+				d.fold.Terms[0] |= terms0
+				d.fold.Terms[1] |= terms1
+			}
 			continue
 		}
 		addRun(d, mask, forms, fb, la, d.facts.Bytes)
+		if hasTerms {
+			d.facts.Repeated |= (d.facts.Terms[0] & terms0) | repeated
+			d.facts.Terms[0] |= terms0
+			d.facts.Terms[1] |= terms1
+		}
+		if hasScoped {
+			d.facts.Scoped[0] |= scoped0
+			d.facts.Scoped[1] |= scoped1
+		}
 		d.facts.Bytes += n
 		d.word, d.form, d.prefix = z.word, z.form, z.prefix
 		d.series.history = z.series.history

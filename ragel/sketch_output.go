@@ -79,8 +79,19 @@ type DeferredSketch12 struct {
 	rawCounts, normCounts *sketchAccum
 	generation            *uint64
 	lease                 uint64
+	keyOff                uint32
 	packed                uint16
 	decoded               bool
+	arenaBacked           bool
+}
+
+// KeyRef returns the opaque arena word offset, word length, and packed width
+// for a kernel-backed deferred sketch (nwords == 0 if not arena-backed).
+func (d DeferredSketch12) KeyRef() (off uint32, nwords uint16, packed uint16) {
+	if !d.arenaBacked || d.packed == 0 || len(d.keys) == 0 || d.rawCounts != nil || d.decoded {
+		return 0, 0, 0
+	}
+	return d.keyOff, uint16(len(d.keys)), d.packed
 }
 
 func (s *SketchBuffer12) View() DeferredSketch12 { return s.view }
@@ -228,6 +239,12 @@ func (d DeferredSketch12) Write(dst *[12]float32, decoded bool) bool {
 // intermediate gram IDs by joining adjacent packed keys. No input is
 // needed, even when a decoded key stream replaced the raw one.
 func sketchKeyBins(keys []uint32, packed uint16) [12]float32 {
+	if packed >= 32 {
+		var out [12]float32
+		if sketchPackedBinsNative(keys, packed, &out) {
+			return out
+		}
+	}
 	var a sketchAccum
 	a.cnt = 3
 	prev := keys[0]

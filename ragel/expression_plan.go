@@ -41,6 +41,12 @@ type ExpressionSpec struct {
 	HexPrefix         string
 	Gaps              GapFlags
 	MaxDepth          int
+	// OverflowOnly omits constant arithmetic and expression event/count
+	// summaries while preserving exact depth/stack overflow status.
+	OverflowOnly bool
+	// CallGapMax bounds identifier-to-open-group gaps for argument commas
+	// when OverflowOnly runs without declared Islands.
+	CallGapMax int
 }
 
 type GapFlags uint8
@@ -70,6 +76,8 @@ type expressionPlan struct {
 	open, close, argument byte
 	gaps                  GapFlags
 	limit                 int
+	overflowOnly          bool
+	callGapMax            int
 }
 
 const (
@@ -85,7 +93,7 @@ func compileExpression(spec *ExpressionSpec, limits GrammarLimits) (*expressionP
 	if spec == nil {
 		return nil, nil
 	}
-	p := &expressionPlan{limit: spec.MaxDepth, gaps: spec.Gaps, argument: spec.Argument}
+	p := &expressionPlan{limit: spec.MaxDepth, gaps: spec.Gaps, argument: spec.Argument, overflowOnly: spec.OverflowOnly, callGapMax: spec.CallGapMax}
 	if p.limit == 0 {
 		p.limit = expressionSlots
 	}

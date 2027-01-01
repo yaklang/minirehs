@@ -69,13 +69,7 @@ func (p *PartitionLayout) Append(src []byte, target int, dst []Partition) Layout
 // Cuts affect interval output only. No symbol, including one skipped by
 // the partition rule, is skipped or delivered twice to a live subscriber.
 // A retired subscriber receives only the seal, even for empty input.
-func (p *PartitionLayout) AppendObserved(src []byte, target int, dst []Partition, rdx RegionReducer, variant uint64) LayoutFacts {
-	return p.collect(src, target, dst, rdx, variant, nil, nil)
-}
-
-// An indexed consumer subscribes before the first symbol. The directory
-// shares the boundary cursor, including bytes skipped by boundary rules.
-func (p *PartitionLayout) collect(src []byte, target int, dst []Partition, rdx RegionReducer, variant uint64, dir *rangeDirectory, anchors *partitionActionsPlan) (out LayoutFacts) {
+func (p *PartitionLayout) AppendObserved(src []byte, target int, dst []Partition, rdx RegionReducer, variant uint64) (out LayoutFacts) {
 	if p == nil {
 		out.Parts.Status = Invalid
 		return
@@ -107,7 +101,7 @@ func (p *PartitionLayout) collect(src []byte, target int, dst []Partition, rdx R
 	r := partitionCursor{plan: p.cuts, at: n}
 	c := &r.primary
 	c.plan, c.lineStart = p.cuts, true
-	c.cuts = partitionCuts{parts: dst[:0], target: target, explicit: dir == nil}
+	c.cuts = partitionCuts{parts: dst[:0], target: target, explicit: true}
 	live := rdx != nil
 	if live {
 		rdx.BeginRegion(n, variant)
@@ -117,9 +111,6 @@ func (p *PartitionLayout) collect(src []byte, target int, dst []Partition, rdx R
 			live = rdx.ConsumeSymbol(RegionSymbol{Byte: b, Offset: i})
 		}
 		envelope.put(b, i+1)
-		if dir != nil {
-			dir.put(anchors, b, i)
-		}
 		if short {
 			markers.acceptByte(b)
 		} else {

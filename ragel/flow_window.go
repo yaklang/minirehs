@@ -270,10 +270,13 @@ func (r *flowWindowIndex) hasRun(from, to int) bool {
 }
 
 func (a FlowActions) WindowWork() WindowWork {
-	if a.state == nil || a.state.plan == nil || a.state.plan.window == nil || a.state.index == nil {
+	if a.state == nil || a.state.plan == nil || a.state.plan.window == nil {
 		return WindowWork{}
 	}
 	a.state.ensureIndex()
+	if a.state.index == nil {
+		return WindowWork{}
+	}
 	w := a.state.index.work
 	w.Indexed = a.state.index.n
 	return w
@@ -283,11 +286,14 @@ func (a FlowActions) WindowWork() WindowWork {
 // anchor evidence. The only new action state belongs to a shorter spelling
 // with different start/end guards, not a second scan of the parent lane.
 func (a FlowActions) resolveWindow(q WindowRequest) (LocalWindow, bool) {
-	if a.Status() != 0 || a.state.plan.window == nil || a.state.index == nil {
+	if a.Status() != 0 || a.state.plan.window == nil {
 		return LocalWindow{}, false
 	}
 	x := a.state
 	x.ensureIndex()
+	if x.index == nil {
+		return LocalWindow{}, false
+	}
 	x.ensureDir()
 	r, p := x.index, x.plan.window
 	if r.done {

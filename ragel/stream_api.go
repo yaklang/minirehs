@@ -2078,6 +2078,14 @@ func (c *ActionCtx) UnfencedSpan(id ChainID) (int32, int32, bool) {
 	}
 	return c.tr.unfencedSpanFrom[id], c.tr.unfencedSpanTo[id], true
 }
+
+// HasAnyChain reports whether any multi-step chain has advanced on this track.
+func (c *ActionCtx) HasAnyChain() bool {
+	if c == nil || c.tr == nil {
+		return false
+	}
+	return c.tr.dirtyChainMask != [DirtyChainWords]uint64{}
+}
 func (c *ActionCtx) Machine() MachineID { return c.tr.curMachine }
 func (c *ActionCtx) CallDepth() int     { return c.tr.callTop }
 

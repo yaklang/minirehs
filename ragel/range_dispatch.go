@@ -23,12 +23,34 @@ func (a *flowActionReader) commitRange(parent *flowActionReader, plan *FlowActio
 	if plan.long != nil && width > plan.limit {
 		plan = plan.long
 	}
-	a.start(plan, ctx, parent, lo, hi)
+	decCap := plan.loop.decodeCap
+	shortLimited := false
+	if limited && local != nil && local.limits != nil && parent != nil && lo >= 0 && hi > lo && hi <= len(parent.raw) {
+		if p := local.limits; p.scale > 0 && width > p.prefix && p.prefix < decCap {
+			sub := parent.raw[lo:hi]
+			need := 1 + (p.prefix-1)/p.scale
+			esc := &p.escapes
+			for i := 0; i < p.prefix; i++ {
+				if esc[sub[i]] {
+					need--
+					if need <= 0 {
+						decCap = p.prefix
+						shortLimited = true
+						break
+					}
+				}
+			}
+		}
+	}
+	a.startRangeCap(plan, ctx, parent, lo, hi, true, decCap)
 	if a.status != 0 {
 		return
 	}
+	if shortLimited {
+		a.decode.probe, a.decode.short = decCap, true
+	}
 	a.local = local
-	if plan.options.EnableInlineDecode {
+	if plan.options.EnableInlineDecode && !a.state.closedNative && !a.state.noDecode {
 		var p *partitionActionsPlan
 		if local != nil {
 			p = local.limits
@@ -41,6 +63,56 @@ func (a *flowActionReader) commitRange(parent *flowActionReader, plan *FlowActio
 	}
 	a.advance(width)
 	a.seal()
+	if a.lane != nil && a.state.collectMorph {
+		a.parentMask = a.lane.Stats.RawByteMask
+		a.parentMaskValid = true
+	}
+}
+
+func (a *flowActionReader) startRange(plan *FlowActionPlan, ctx ContextFlag, parent *flowActionReader, lo, hi int, canClosed bool) {
+	decCap := 0
+	if plan != nil {
+		decCap = plan.loop.decodeCap
+	}
+	a.startRangeCap(plan, ctx, parent, lo, hi, canClosed, decCap)
+}
+
+func (a *flowActionReader) startRangeCap(plan *FlowActionPlan, ctx ContextFlag, parent *flowActionReader, lo, hi int, canClosed bool, decCap int) {
+	if z := a.lang[TrackRaw]; z != nil {
+		z.closed = false
+	}
+	if z := a.lang[TrackDecoded]; z != nil {
+		z.closed = false
+	}
+	a.init, a.local, a.partitioned, a.sized = ctx, nil, false, false
+	if a.borrowed {
+		a.raw = nil
+		a.directory = nil
+	}
+	a.borrowed = parent != nil
+	a.origin = 0
+	a.previous = 0
+	a.decode = flowDecodePolicy{}
+	if a.deferred {
+		a.raw = a.raw[:0]
+		a.cursor, a.dropped, a.status = 0, 0, 0
+		a.deferred = false
+	} else if a.plan != nil {
+		clear(a.raw)
+		a.raw = a.raw[:0]
+		a.roles = a.roles[:0]
+		a.cursor, a.dropped, a.status = 0, 0, 0
+	} else if len(a.raw) != 0 {
+		a.raw = a.raw[:0]
+		a.cursor, a.dropped, a.status = 0, 0, 0
+	}
+	a.indexDeferred, a.dirDeferred, a.intervalsDeferred, a.partsReady, a.plainPartReady, a.parentMaskValid, a.langRawState, a.langDecState = false, false, false, false, false, false, 0, 0
+	a.langAllow = [2]uint16{}
+	closedLen := 0
+	if canClosed {
+		closedLen = hi - lo
+	}
+	a.initEager(plan, parent, lo, hi, closedLen, nil, false, decCap)
 }
 
 // The language and boundary observers use the symbol already held by the

@@ -63,3 +63,17 @@ func (p *FlagProjection) Project(a *ActionScalars, tr TrackKind) uint64 {
 	}
 	return v
 }
+
+// ProjectFlags reads only dirty words from a borrowed raw-track flag array.
+func (p *FlagProjection) ProjectFlags(flags *[FlagWords]uint64, dirtyWords uint32) uint64 {
+	if p == nil || flags == nil || dirtyWords == 0 {
+		return 0
+	}
+	var v uint64
+	for _, g := range p.groups {
+		if dirtyWords&(uint32(1)<<g.word) != 0 {
+			v |= g.values[uint8(flags[g.word]>>g.shift)]
+		}
+	}
+	return v
+}
