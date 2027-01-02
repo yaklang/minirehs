@@ -135,8 +135,16 @@ func TestLiteralMaskRowEncoding(t *testing.T) {
 			t.Fatalf("size %d whole %x/%x", n, lo, hi)
 		}
 		var state uint16
+		var view LiteralView
 		for i, c := range raw {
 			next, lo, hi := mask.Step(state, c)
+			mask.Observe(&view, raw[i:i+1])
+			if view.state != next {
+				t.Fatalf("size %d byte %d: chunk state %d, want %d", n, i, view.state, next)
+			}
+			if a, b := mask.Terminal(raw[:i+1]); a != lo || b != hi {
+				t.Fatalf("size %d byte %d: terminal %x/%x, want %x/%x", n, i, a, b, lo, hi)
+			}
 			if i == n-1 && (lo != 1 || hi != 1<<63) || i < n-1 && lo != 0 {
 				t.Fatalf("size %d byte %d outputs %x/%x", n, i, lo, hi)
 			}
@@ -194,6 +202,107 @@ func TestLiteralMaskPackedBoundary(t *testing.T) {
 		}
 		if n := testing.AllocsPerRun(100, func() { m.Matches(raw) }); n != 0 {
 			t.Fatalf("allocated %v times", n)
+		}
+	}
+}
+
+func TestLiteralViewEveryCut(t *testing.T) {
+	p, err := CompileLiteralMask([]LiteralBit{{0, "sample"}, {2, "PLE"}, {70, "am"}, {126, "AM"}, {127, "\x00x"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range []string{"", "ample", "xSaMpLE!", "\x00X\xff", "xxampl", "aMsample"} {
+		b := []byte(s)
+		x, y := p.Matches(b)
+		var mask [4]uint64
+		for _, c := range b {
+			mask[c>>6] |= 1 << (c & 63)
+		}
+		for i := 0; i <= len(b); i++ {
+			var got LiteralView
+			p.Observe(&got, b[:i])
+			p.Observe(&got, nil)
+			p.Observe(&got, b[i:])
+			if got.Bits != [2]uint64{x, y} || got.Mask != mask {
+				t.Fatalf("%q cut=%d %+v", s, i, got)
+			}
+		}
+	}
+	b := []byte("example")
+	if n := testing.AllocsPerRun(100, func() { var v LiteralView; p.Observe(&v, b) }); n != 0 {
+		t.Fatal(n)
+	}
+}
+
+func TestLiteralTerminal(t *testing.T) {
+	m, err := CompileLiteralMask([]LiteralBit{{0, "ice"}, {2, ".ice"}, {64, ".i"}, {65, "twig"}, {66, "ce"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		text      string
+		low, high uint64
+	}{
+		{"", 0, 0}, {"ic", 0, 0}, {"ice", 1, 4}, {"br.ICE", 5, 4}, {"br.icE.", 0, 0}, {"br.I", 0, 1}, {"\xff.iCE", 5, 4}, {"twig", 0, 2}, {"twig.ice ", 0, 0},
+	} {
+		l, h := m.Terminal([]byte(c.text))
+		if l != c.low || h != c.high {
+			t.Errorf("%q: %d %d", c.text, l, h)
+		}
+	}
+}
+
+// Exercise both AC row representations. Each suffix of the folded final
+// word produces a different group of bits, including on an odd last byte.
+func TestLiteralViewACAllOutputsEveryCut(t *testing.T) {
+	for _, wide := range []bool{false, true} {
+		var spec []LiteralBit
+		for i := 0; i < 128; i++ {
+			spec = append(spec, LiteralBit{i, "Leaf"[i%4:]})
+		}
+		if wide {
+			for i := 0; i < 256; i++ {
+				spec = append(spec, LiteralBit{i % 128, string([]byte{byte(i), 0, byte(i), '.'})})
+			}
+		}
+		m, err := CompileLiteralMask(spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if m.packed != nil || (m.rowShift != 0) != wide {
+			t.Fatalf("unexpected AC representation, wide=%t", wide)
+		}
+		for _, prefix := range []string{"", " "} {
+			data := []byte(prefix + "Garden/雪\xfd\x00\xfd. café: LeAf")
+			// Read the table directly, as consumers of the encoded cursor do.
+			want := make([]LiteralView, len(data)+1)
+			for i, c := range data {
+				v := want[i]
+				v.Mask[c>>6] |= 1 << (c & 63)
+				v.state = m.trans[int(v.state)<<m.rowShift|int(m.alpha[c])]
+				out := m.output[v.state>>m.outputShift]
+				v.Bits[0] |= out[0]
+				v.Bits[1] |= out[1]
+				want[i+1] = v
+				if a, b := m.Matches(data[:i+1]); [2]uint64{a, b} != v.Bits {
+					t.Fatalf("wide=%t byte %d: union differs", wide, i)
+				}
+			}
+			if a, b := m.Terminal(data); a != ^uint64(0) || b != ^uint64(0) {
+				t.Fatalf("wide=%t: incomplete terminal outputs", wide)
+			}
+			for cut := 0; cut <= len(data); cut++ {
+				var got LiteralView
+				m.Observe(&got, data[:cut])
+				m.Observe(&got, nil)
+				if got != want[cut] {
+					t.Fatalf("wide=%t cut %d: prefix differs", wide, cut)
+				}
+				m.Observe(&got, data[cut:])
+				if got != want[len(data)] {
+					t.Fatalf("wide=%t cut %d: resumed view differs", wide, cut)
+				}
+			}
 		}
 	}
 }

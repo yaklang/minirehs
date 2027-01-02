@@ -113,7 +113,17 @@ func (sc *Scratch) TrackChainPositions(tr TrackKind) (ChainPositions, bool) {
 	if sc == nil || tr > TrackBase64 {
 		return ChainPositions{}, false
 	}
-	t := sc.trackPtr(tr)
+	return chainPositionSnapshot(sc.trackPtr(tr))
+}
+
+// ChainPositions returns the same immutable span summary as
+// Scratch.TrackChainPositions without granting access to track contents.
+// An absent track or a disabled collector is distinct from zero matches.
+func (a *ActionFacts) ChainPositions(tr TrackKind) (ChainPositions, bool) {
+	return chainPositionSnapshot(a.track(tr))
+}
+
+func chainPositionSnapshot(t *trackRuntime) (ChainPositions, bool) {
 	if t == nil || t.positions.state == positionsOff {
 		return ChainPositions{}, false
 	}

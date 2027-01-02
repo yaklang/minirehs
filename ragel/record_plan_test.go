@@ -178,3 +178,56 @@ func TestRecordRootShapeAndDialects(t *testing.T) {
 		}
 	}
 }
+
+func TestRecordProfiles(t *testing.T) {
+	base := recordExample()
+	alt := RecordProfile{KeyInitial: base.KeyInitial + "_", KeyBytes: base.KeyBytes + ".", KeyNames: []string{"visible"}, KeyParts: []string{"lock"}, RootInfix: "+"}
+	third := RecordProfile{KeyInitial: "az", KeyBytes: "az", KeyParts: []string{"zz"}}
+	p, err := CompileRecordProfiles(base, alt, third)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(src string, want uint64) {
+		t.Helper()
+		r := p.Read([]byte(src))
+		var v RecordString
+		for r.Next(&v) {
+			if r.AcceptedProfiles() != 0 {
+				t.Fatal("early profile result")
+			}
+		}
+		if got := r.AcceptedProfiles(); got != want || r.Accepted() != (want != 0) {
+			t.Fatalf("%q got %b want %b", src, got, want)
+		}
+	}
+	check("{}", 7)
+	check("{\"a\":1}", 7)
+	check("{\"zz\":1}", 3)
+	check("{\"ownER\":1}", 2)
+	check("{\"OWNER1\":1}", 3)
+	check("{\"other\":{\"visiBle\":1}}", 1)
+	check("{\"_a.z\":1}", 2)
+	check("{\"abc.LOck\":1}", 0)
+	check("{\"a.HoLD\":1}", 2)
+	check("{\"a\":{\"az\":1},\"a\":2}", 0)
+	check("{\"a\":1,}", 0)
+	check("[\"a;b\"]", 1)
+	check("[\"a+b\"]", 2)
+	check("{\"a\":1,\"owner\":\"x\",\"visible\":2}", 0)
+	if _, err := CompileRecordProfiles(base, RecordProfile{KeyInitial: "a", KeyBytes: "b"}); err == nil {
+		t.Fatal("invalid alternative accepted")
+	}
+	if _, err := CompileRecordProfiles(base, make([]RecordProfile, 64)...); err == nil {
+		t.Fatal("excessive profile count")
+	}
+	v := make([]RecordProfile, 63)
+	for i := range v {
+		v[i] = alt
+	}
+	p, err = CompileRecordProfiles(base, v...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("{\"_a\":1}", ^uint64(1))
+	check("{\"a\":1}", ^uint64(0))
+}

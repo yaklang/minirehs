@@ -33,18 +33,22 @@ type guardSpec struct {
 // Multiple bindings can attach to the same pattern (e.g. a Chain step and a Guarded Action rule)
 // so ActionCtx.Veto() suppresses only the binding that called Veto().
 type patBinding struct {
-	guards     []guardSpec
-	actions    []ActionFunc
-	flags      []FlagID
-	slots      []slotDelta
-	gOp        gateOp
-	gFlag      ContextFlag
-	primaryCat uint8 // 0 = none, else CategoryID + 1
-	captureEnd uint8 // destination register + 1, zero for an ordinary binding
-	restartDFA uint8 // target DFA + 1, zero for an ordinary binding
-	flagTest   bool  // sole action created by RuleFlagIf
-	flagTestID FlagID
-	flagTestFn func(data []byte, start, end int) bool
+	edge         bool
+	edgeAdvOnly  bool
+	guards       []guardSpec
+	actions      []ActionFunc
+	flags        []FlagID
+	slots        []slotDelta
+	gOp          gateOp
+	gFlag        ContextFlag
+	primaryCat   uint8 // 0 = none, else CategoryID + 1
+	captureEnd   uint8 // destination register + 1, zero for an ordinary binding
+	captureCount uint8 // count register + 1 for multi-slot capture, zero for single-slot
+	captureCap   uint8 // max slots (1..16) when captureCount != 0
+	restartDFA   uint8 // target DFA + 1, zero for an ordinary binding
+	flagTest     bool  // sole action created by RuleFlagIf
+	flagTestID   FlagID
+	flagTestFn   func(data []byte, start, end int) bool
 
 	entryStart   uint32
 	entryEnd     uint32
@@ -103,27 +107,36 @@ func orderCheckpointBindings(binds []patBinding, table []advanceEdge) []patBindi
 
 // acOutEntry describes a leaf match, a TrimSuffixFlag match, or a dormant Glushkov prefix wake-up stored in acDFA.outFlat.
 type acOutEntry struct {
-	isGlushkov    bool
-	isTrimSuffix  bool
-	caseExact     bool
-	hasPreClass   bool
-	instantAccept bool
-	hasCondAccept bool
-	canContinue   bool
-	leadZW        uint8
-	nword         uint8
-	suffixBit     uint8
-	litLen        uint16
-	targetIdx     uint16 // local pattern idx if !isGlushkov; glushkov idx if isGlushkov
-	rawBytes      []byte // non-nil iff caseExact
-	preClass      [4]uint64
-	initWords     [8]uint64
+	scopedOnly, lineOnly bool
+	eofOnly              bool
+	viewOnly, viewFork   bool
+	isGlushkov           bool
+	isTrimSuffix         bool
+	caseExact            bool
+	hasPreClass          bool
+	instantAccept        bool
+	hasCondAccept        bool
+	canContinue          bool
+	leadZW               uint8
+	nword                uint8
+	suffixBit            uint8
+	litLen               uint16
+	targetIdx            uint16 // local pattern idx if !isGlushkov; glushkov idx if isGlushkov
+	rawBytes             []byte // non-nil iff caseExact
+	preClass             [4]uint64
+	initWords            [8]uint64
 }
 
 // acDFA is a flat, case-folded, alphabet-compressed Aho-Corasick DFA.
 // Upper bit of each transition entry (0x8000 for 16-bit, 0x80000000 for 32-bit)
 // signals that outStart[nextState] < outEnd[nextState] has at least one match/trigger.
 type acDFA struct {
+	endings   []endingBinding
+	final     []uint64
+	viewBits  []uint64
+	variants  []*variantOutput
+	scopes    []*scopeSymbols
+	envelopes [][]uint16
 	alphaMap  [256]uint8
 	stride    int
 	numStates int
@@ -137,12 +150,14 @@ type acDFA struct {
 
 type trieOutEntry struct {
 	enterDFA   uint8
+	skipSub    uint8
 	afterBreak bool
 	exactTrim  bool
 	exactBit   uint8
 	hasFlag    bool
 	trackMask  uint8
 	flag       FlagID
+	maxLen     int32
 	fn         ActionFunc
 	litLen     uint16
 }
@@ -191,18 +206,23 @@ type compiledParallelDFA struct {
 }
 
 type compiledProductDFA struct {
-	compIDs    []DFAID
-	numStates  int
-	deadState  uint16
-	alphaMap   [256]uint8
-	alphaShift uint8
-	trans      []uint32
-	effTable   []dfaTransWithEff
-	effects    []compiledDFAEffect
-	stateTuple []DFAState
-	eofStart   []uint32
-	eofEnd     []uint32
-	hasEOF     bool
+	compIDs          []DFAID
+	numStates        int
+	deadState        uint16
+	killable         bool
+	killAllMask      [4]uint64
+	noEffectPrunable bool
+	entryMask        [4]uint64
+	effectMask       [4]uint64
+	alphaMap         [256]uint8
+	alphaShift       uint8
+	trans            []uint32
+	effTable         []dfaTransWithEff
+	effects          []compiledDFAEffect
+	stateTuple       []DFAState
+	eofStart         []uint32
+	eofEnd           []uint32
+	hasEOF           bool
 }
 
 type glushkovZW struct {
@@ -326,6 +346,208 @@ func (cm *compiledMachine) compileStarterPairs() {
 			}
 		}
 	}
+	cm.starterProbes, cm.starterRoots, cm.starterLimits = starterProbes(cm)
+	cm.starterShared, cm.starterUnion = unionStarterProbes(cm, cm.starterProbes, cm.starterRoots)
+}
+
+// Probe rows never commit a match. A dead path is the only reason
+// to suppress a starter. Any accepting path or exhausted budget sends
+// the byte through the normal dispatcher.
+const (
+	probeFallback       = 1
+	probeFirst          = 2
+	probeMaxRows        = 256 - probeFirst // one byte per transition, <64 KiB per program
+	probeRowsPerPattern = 16
+	probeExtended       = 40 // rows and bytes of lookahead for low-overlap paths
+)
+
+func (gp *glushkovProg) probeReach(b int) []uint64 {
+	if gp.single {
+		return gp.reach1[b : b+1]
+	}
+	return gp.reachFlat[b*gp.nword:][:gp.nword]
+}
+
+// Compute the union of the successors of every matching position.
+// This is valid only for expressions without zero-width assertions.
+func (gp *glushkovProg) probeNext(state *[8]uint64, b int) (next [8]uint64, accept bool) {
+	for w, reach := range gp.probeReach(b) {
+		live := state[w] & reach
+		if live&gp.lastAny[w] != 0 {
+			return next, true
+		}
+		for ; live != 0; live &= live - 1 {
+			pos := 64*w + bits.TrailingZeros64(live)
+			orBits(&next, &gp.follow[pos], gp.nword)
+		}
+	}
+	return next, false
+}
+
+func (gp *glushkovProg) boundedRestarts() bool {
+	var starts [8]uint64
+	for b := 0; b < 256; b++ {
+		reach := gp.probeReach(b)
+		for w, r := range reach {
+			if gp.first[w]&r != 0 {
+				for i, m := range reach {
+					starts[i] |= m
+				}
+				break
+			}
+		}
+	}
+	count, last := 0, -1
+	for w, m := range starts {
+		if m != 0 {
+			count += bits.OnesCount64(m)
+			last = 64*w + bits.Len64(m) - 1
+		}
+	}
+	if count > maxSameRunners {
+		return false
+	}
+	for i, row := range gp.follow {
+		for w, m := range row {
+			if 64*w > min(i, last) {
+				break
+			}
+			if m != 0 && 64*w+bits.TrailingZeros64(m) <= min(i, last) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func starterProbes(cm *compiledMachine) (rows [][256]byte, roots, limits []byte) {
+	roots = make([]byte, len(cm.glushkovs))
+	limits = make([]byte, len(cm.glushkovs))
+	for gi := range cm.glushkovs {
+		gp := &cm.glushkovs[gi]
+		if gp.acTriggered || gp.hasZW || len(rows) >= probeMaxRows {
+			continue
+		}
+		base := len(rows)
+		budget := probeRowsPerPattern
+		if gp.boundedRestarts() {
+			budget = probeExtended
+		}
+		limits[gi] = byte(budget)
+		roots[gi] = byte(base + probeFirst)
+		states := [][8]uint64{gp.first}
+		index := map[[8]uint64]byte{gp.first: roots[gi]}
+		for j := 0; j < len(states); j++ {
+			var row [256]byte
+			for b := range row {
+				next, accept := gp.probeNext(&states[j], b)
+				switch {
+				case accept:
+					row[b] = probeFallback
+				case next == [8]uint64{}:
+					continue
+				case index[next] != 0:
+					row[b] = index[next]
+				case b >= 128 && budget == probeExtended:
+					row[b] = probeFallback
+				case len(states) >= budget || base+len(states) >= probeMaxRows:
+					row[b] = probeFallback
+				default:
+					row[b] = byte(base + len(states) + probeFirst)
+					index[next] = row[b]
+					states = append(states, next)
+				}
+			}
+			rows = append(rows, row)
+		}
+	}
+	return rows, roots, limits
+}
+
+func unionStarterProbes(cm *compiledMachine, probes [][256]byte, roots []byte) ([][256]byte, [256]byte) {
+	type subset [4]uint64
+	var front [256]byte
+	var rows [][256]byte
+	var queue []subset
+	add := func(part subset) byte {
+		if len(rows) >= probeMaxRows {
+			return probeFallback
+		}
+		id := byte(len(rows) + probeFirst)
+		rows = append(rows, [256]byte{})
+		queue = append(queue, part)
+		return id
+	}
+	index := make(map[subset]byte)
+	edge := func(next subset) byte {
+		next[0] &^= 1
+		if next == (subset{}) {
+			return 0
+		}
+		if next[0]&(1<<probeFallback) != 0 {
+			return probeFallback
+		}
+		if id := index[next]; id != 0 {
+			return id
+		}
+		id := add(next)
+		if id >= probeFirst {
+			index[next] = id
+		}
+		return id
+	}
+leads:
+	for b, starters := range cm.starters {
+		front[b] = probeFallback
+		if len(starters) == 0 || cm.starterPairs.first[b] == 0 || len(probes) == 0 || len(queue) >= probeMaxRows {
+			continue
+		}
+		var byByte [256]subset
+		for i := range starters {
+			t := &starters[i]
+			if t.canAccept1 {
+				continue leads
+			}
+			id := byte(probeFallback)
+			if root := roots[t.gIdx]; root >= probeFirst {
+				id = probes[root-probeFirst][b]
+			}
+			for c := range byByte {
+				if t.nextValid[c>>6]&(uint64(1)<<(c&63)) == 0 {
+					continue
+				}
+				s := id
+				if s >= probeFirst {
+					s = probes[s-probeFirst][c]
+				}
+				byByte[c][s>>6] |= uint64(1) << (s & 63)
+			}
+		}
+		front[b] = add(subset{})
+		var row [256]byte
+		for c, next := range byByte {
+			row[c] = edge(next)
+		}
+		rows[front[b]-probeFirst] = row
+	}
+	for r := 0; r < len(queue); r++ {
+		if queue[r] == (subset{}) {
+			continue
+		}
+		var row [256]byte
+		for b := range row {
+			var next subset
+			for i, word := range queue[r] {
+				for ; word != 0; word &= word - 1 {
+					s := probes[i*64+bits.TrailingZeros64(word)-probeFirst][b]
+					next[s>>6] |= uint64(1) << (s & 63)
+				}
+			}
+			row[b] = edge(next)
+		}
+		rows[r] = row
+	}
+	return rows, front
 }
 
 type compiledMachine struct {
@@ -348,6 +570,11 @@ type compiledMachine struct {
 	starterPairs       pairFilter
 	soiStarters        [256]bool
 	starters           [256][]starterTrigger
+	starterUnion       [256]byte
+	starterProbes      [][256]byte
+	starterShared      [][256]byte
+	starterRoots       []byte
+	starterLimits      []byte
 	localPatBinds      [][]patBinding       // indexed by machine-local pattern index
 	localPatGlobal     []minirehs.PatternID // maps local pat idx -> global PatternID
 }
@@ -1980,6 +2207,21 @@ func (a *acDFA) compileACBoundary(items []acItem) {
 	for _, u := range originals {
 		tail[a.numStates] = tail[u]
 		a.numStates++
+		if len(a.final) != 0 {
+			a.final = append(a.final, a.final[u])
+		}
+		if len(a.viewBits) != 0 {
+			a.viewBits = append(a.viewBits, a.viewBits[u])
+		}
+		if len(a.variants) != 0 {
+			a.variants = append(a.variants, a.variants[u])
+		}
+		if a.scopes != nil {
+			a.scopes = append(a.scopes, a.scopes[u])
+		}
+		if a.envelopes != nil {
+			a.envelopes = append(a.envelopes, a.envelopes[u])
+		}
 		a.outStart = append(a.outStart, a.outStart[u])
 		a.outEnd = append(a.outEnd, a.outEnd[u])
 		a.trans16 = append(a.trans16, a.trans16[u*width:(u+1)*width]...)
@@ -2035,9 +2277,13 @@ func (a *acDFA) compileACBoundary(items []acItem) {
 // The trie is sparse until the final failure rows are known. Keep siblings
 // ordered by class so breadth-first row IDs do not depend on insertion order.
 type acBuildNode struct {
-	first, sibling int
-	class          byte
-	outs           []acOutEntry
+	final, viewBits uint64
+	variant         *variantOutput
+	scopes          *scopeSymbols
+	envelopes       []uint16
+	first, sibling  int
+	class           byte
+	outs            []acOutEntry
 }
 
 func acBuildTrie(items []acItem, classes *[256]byte, estimate int) []acBuildNode {
@@ -2059,7 +2305,30 @@ func acBuildTrie(items []acItem, classes *[256]byte, estimate int) []acBuildNode
 			*link = u // Assign before append can move the slice.
 			nodes = append(nodes, acBuildNode{class: c, sibling: next})
 		}
-		nodes[u].outs = append(nodes[u].outs, it.entry)
+		if it.entry.scopedOnly {
+			if nodes[u].scopes == nil {
+				nodes[u].scopes = new(scopeSymbols)
+			}
+			if it.entry.lineOnly {
+				nodes[u].scopes.lines = append(nodes[u].scopes.lines, it.entry.targetIdx)
+			} else {
+				nodes[u].scopes.add(int(it.entry.targetIdx), uint8(len(it.keyBytes)))
+			}
+		} else if it.entry.viewOnly && it.entry.targetIdx >= envelopeBase {
+			nodes[u].envelopes = append(nodes[u].envelopes, it.entry.targetIdx-envelopeBase)
+		} else if it.entry.viewOnly && it.entry.targetIdx >= 64 {
+			bit := int(it.entry.targetIdx - 64)
+			if nodes[u].variant == nil {
+				nodes[u].variant = new(variantOutput)
+			}
+			nodes[u].variant.accept(bit, len(it.keyBytes))
+		} else if it.entry.viewOnly {
+			nodes[u].viewBits |= uint64(1) << it.entry.targetIdx
+		} else if it.entry.eofOnly {
+			nodes[u].final |= uint64(1) << it.entry.targetIdx
+		} else {
+			nodes[u].outs = append(nodes[u].outs, it.entry)
+		}
 	}
 	return nodes
 }
@@ -2093,6 +2362,23 @@ func acFillRowsWithOutput[T uint16 | uint32](nodes []acBuildNode, table []T, wid
 			order[next], failure[next] = v, f
 			var hasOutput bool
 			if merge == nil {
+				nodes[v].viewBits |= nodes[order[f]].viewBits
+				if src := nodes[order[f]].scopes; src != nil {
+					if nodes[v].scopes == nil {
+						nodes[v].scopes = src
+					} else {
+						nodes[v].scopes.inherit(src)
+					}
+				}
+				nodes[v].envelopes = append(nodes[v].envelopes, nodes[order[f]].envelopes...)
+				if src := nodes[order[f]].variant; src != nil {
+					if nodes[v].variant == nil {
+						nodes[v].variant = src
+					} else {
+						nodes[v].variant.inherit(src)
+					}
+				}
+				nodes[v].final |= nodes[order[f]].final
 				nodes[v].outs = append(nodes[v].outs, nodes[order[f]].outs...)
 				hasOutput = len(nodes[v].outs) > 0
 			} else {
@@ -2186,7 +2472,38 @@ func buildACDFA(items []acItem, contiguous bool) acDFA {
 	dfa.outStart = make([]uint32, numStates, rows)
 	dfa.outEnd = make([]uint32, numStates, rows)
 	for newSt := 0; newSt < numStates; newSt++ {
-		outs := nodes[newToOld[newSt]].outs
+		node := &nodes[newToOld[newSt]]
+		if node.scopes != nil {
+			if dfa.scopes == nil {
+				dfa.scopes = make([]*scopeSymbols, numStates, rows)
+			}
+			dfa.scopes[newSt] = node.scopes
+		}
+		if len(node.envelopes) > 0 {
+			if dfa.envelopes == nil {
+				dfa.envelopes = make([][]uint16, numStates, rows)
+			}
+			dfa.envelopes[newSt] = node.envelopes
+		}
+		if node.variant != nil {
+			if dfa.variants == nil {
+				dfa.variants = make([]*variantOutput, numStates, rows)
+			}
+			dfa.variants[newSt] = node.variant
+		}
+		if node.viewBits != 0 {
+			if dfa.viewBits == nil {
+				dfa.viewBits = make([]uint64, numStates, rows)
+			}
+			dfa.viewBits[newSt] = node.viewBits
+		}
+		if node.final != 0 {
+			if dfa.final == nil {
+				dfa.final = make([]uint64, numStates, rows)
+			}
+			dfa.final[newSt] = node.final
+		}
+		outs := node.outs
 		if len(outs) > 1 {
 			sort.Slice(outs, func(i, j int) bool {
 				if outs[i].isGlushkov != outs[j].isGlushkov {
@@ -2208,8 +2525,96 @@ func buildACDFA(items []acItem, contiguous bool) acDFA {
 
 	if rows > numStates {
 		dfa.compileACBoundary(items)
+		dfa.compactBFS()
 	}
 	return dfa
+}
+
+// compactBFS reorders reachable AC states by BFS depth from state 0 after
+// boundary duplication so all depth-0/1/2 hot rows stay contiguous at the
+// front of trans16 instead of straddling the tail of the transition matrix.
+func (a *acDFA) compactBFS() {
+	n := a.numStates
+	if a.use32 || n <= 1 || len(a.trans16) < n*a.stride {
+		return
+	}
+	width := a.stride
+	oldToNew := make([]int32, n)
+	for i := range oldToNew {
+		oldToNew[i] = -1
+	}
+	order := make([]int, 0, n)
+	oldToNew[0] = 0
+	order = append(order, 0)
+	for head := 0; head < len(order); head++ {
+		u := order[head]
+		row := a.trans16[u*width : (u+1)*width]
+		for c := 0; c < width; c++ {
+			v := int(row[c] & 0x7fff)
+			if oldToNew[v] < 0 {
+				oldToNew[v] = int32(len(order))
+				order = append(order, v)
+			}
+		}
+	}
+	m := len(order)
+	newTrans := make([]uint16, m*width)
+	newOutStart := make([]uint32, m)
+	newOutEnd := make([]uint32, m)
+	var newFinal []uint64
+	if len(a.final) != 0 {
+		newFinal = make([]uint64, m)
+	}
+	var newViewBits []uint64
+	if len(a.viewBits) != 0 {
+		newViewBits = make([]uint64, m)
+	}
+	var newVariants []*variantOutput
+	if len(a.variants) != 0 {
+		newVariants = make([]*variantOutput, m)
+	}
+	var newScopes []*scopeSymbols
+	if a.scopes != nil {
+		newScopes = make([]*scopeSymbols, m)
+	}
+	var newEnvelopes [][]uint16
+	if a.envelopes != nil {
+		newEnvelopes = make([][]uint16, m)
+	}
+	for newSt, oldSt := range order {
+		src := a.trans16[oldSt*width : (oldSt+1)*width]
+		dst := newTrans[newSt*width : (newSt+1)*width]
+		for c := 0; c < width; c++ {
+			raw := src[c]
+			dst[c] = (raw & 0x8000) | uint16(oldToNew[raw&0x7fff])
+		}
+		newOutStart[newSt] = a.outStart[oldSt]
+		newOutEnd[newSt] = a.outEnd[oldSt]
+		if newFinal != nil {
+			newFinal[newSt] = a.final[oldSt]
+		}
+		if newViewBits != nil {
+			newViewBits[newSt] = a.viewBits[oldSt]
+		}
+		if newVariants != nil {
+			newVariants[newSt] = a.variants[oldSt]
+		}
+		if newScopes != nil {
+			newScopes[newSt] = a.scopes[oldSt]
+		}
+		if newEnvelopes != nil {
+			newEnvelopes[newSt] = a.envelopes[oldSt]
+		}
+	}
+	a.numStates = m
+	a.trans16 = newTrans
+	a.outStart = newOutStart
+	a.outEnd = newOutEnd
+	a.final = newFinal
+	a.viewBits = newViewBits
+	a.variants = newVariants
+	a.scopes = newScopes
+	a.envelopes = newEnvelopes
 }
 
 type trieBuildItem struct {
@@ -2692,6 +3097,50 @@ func tryBuildProductDFA(bucket []normalizedDFA, maxStates int) (compiledProductD
 			prod.eofEnd[st] = uint32(len(prod.effects))
 		}
 	}
+	if len(prod.effTable) == 0 && prod.deadState != uint16(DeadDFAState) &&
+		(!prod.hasEOF || prod.eofStart[prod.deadState] == prod.eofEnd[prod.deadState]) {
+		deadU32 := uint32(prod.deadState)
+		var killMask [4]uint64
+		for b := 0; b < 256; b++ {
+			cls := int(prod.alphaMap[b])
+			killsAll := true
+			for s := 0; s < numStates; s++ {
+				if prod.trans[(s<<shift)|cls] != deadU32 {
+					killsAll = false
+					break
+				}
+			}
+			if killsAll {
+				killMask[b>>6] |= uint64(1) << (b & 63)
+			}
+		}
+		if killMask != [4]uint64{} {
+			prod.killAllMask = killMask
+			prod.killable = true
+		}
+	}
+	if !prod.hasEOF {
+		var entryMask, effectMask [4]uint64
+		for b := 0; b < 256; b++ {
+			cls := int(prod.alphaMap[b])
+			v0 := prod.trans[cls]
+			if v0&0x80000000 != 0 || (uint16(v0) != 0 && uint16(v0) != prod.deadState) {
+				entryMask[b>>6] |= uint64(1) << (b & 63)
+			}
+			for s := 0; s < numStates; s++ {
+				if prod.trans[(s<<shift)|cls]&0x80000000 != 0 {
+					effectMask[b>>6] |= uint64(1) << (b & 63)
+					break
+				}
+			}
+		}
+		all := [4]uint64{^uint64(0), ^uint64(0), ^uint64(0), ^uint64(0)}
+		if entryMask != all || effectMask != all {
+			prod.entryMask = entryMask
+			prod.effectMask = effectMask
+			prod.noEffectPrunable = true
+		}
+	}
 	return prod, true
 }
 
@@ -2828,12 +3277,7 @@ func compileParallelAndProductDFAs(specs []parallelDFASpec) (
 		if !hasCurProd {
 			return
 		}
-		pIdx := len(prodDFAs)
 		prodDFAs = append(prodDFAs, curProd)
-		for slot, compID := range curProd.compIDs {
-			prodOfDFA[compID] = int8(pIdx)
-			prodSlotOfDFA[compID] = int8(slot)
-		}
 		curBucket = curBucket[:0]
 		hasCurProd = false
 	}
@@ -2871,6 +3315,13 @@ func compileParallelAndProductDFAs(specs []parallelDFASpec) (
 		}
 	}
 	flushProduct()
+	prodDFAs = packTwoProducts(norms, prodDFAs, maxProductStates)
+	for ix, p := range prodDFAs {
+		for slot, id := range p.compIDs {
+			prodOfDFA[id] = int8(ix)
+			prodSlotOfDFA[id] = int8(slot)
+		}
+	}
 	return
 }
 
@@ -2925,7 +3376,7 @@ func unwrapRuleModifiers(e Expr) (Expr, unwrappedRuleProps) {
 }
 
 func (b *Builder) hasMachineRules() bool {
-	if len(b.parallelDFAs) > 0 || len(b.trackStateSpecs) > 0 {
+	if len(b.parallelDFAs) > 0 || len(b.trackStateSpecs) > 0 || len(b.windows) > 0 || b.prefixTally != nil {
 		return true
 	}
 	for _, ms := range b.machines {
@@ -3200,6 +3651,8 @@ func (b *Builder) compileStreaming(opts ...minirehs.Option) (*Program, error) {
 					pb := &bindTasks[k].binding
 					if len(pb.actions) == 1 && len(pb.slots) == 0 && len(pb.flags) == 0 && pb.gOp == gateNone && pb.primaryCat == 0 {
 						pb.captureEnd = r.captureEnd
+						pb.captureCount = r.captureCount
+						pb.captureCap = r.captureCap
 						pb.restartDFA = r.restartDFA
 						pb.flagTest = r.flagTest
 						pb.flagTestID = r.flagTestID
@@ -3255,7 +3708,10 @@ func (b *Builder) compileStreaming(opts ...minirehs.Option) (*Program, error) {
 
 	// Attempt to compile ALL machines natively via pure-Go AC DFA + Glushkov NFAs!
 	numMachines := len(b.machines)
-	hasExtraStreamFeatures := numMachines > 1 || b.numFlags > 0 || b.numSlots > 0 || b.numRegs > 0 || len(bindTasks) > 0 || len(b.parallelDFAs) > 0 || len(b.trackStateSpecs) > 0
+	if numMachines > 1 && (len(b.endings) != 0 || b.viewTerms.scopes != nil || b.viewTerms.envelope != nil || len(b.viewTerms.bindings) != 0) {
+		return nil, fmt.Errorf("ragel: terminal observations require an uninterrupted track")
+	}
+	hasExtraStreamFeatures := b.viewTerms.scopes != nil || b.viewTerms.envelope != nil || len(b.endings) != 0 || numMachines > 1 || b.numFlags > 0 || b.numSlots > 0 || b.numRegs > 0 || len(bindTasks) > 0 || len(b.parallelDFAs) > 0 || len(b.trackStateSpecs) > 0
 	for _, ms := range b.machines {
 		if ms.onAnyByte != nil || ms.onEOF != nil || len(ms.prefixes) > 0 || len(ms.lineStarts) > 0 || len(ms.suffixes) > 0 {
 			hasExtraStreamFeatures = true
@@ -3588,10 +4044,12 @@ func (b *Builder) compileStreaming(opts ...minirehs.Option) (*Program, error) {
 				}
 				out := trieOutEntry{
 					enterDFA:  pr.enterDFA,
+					skipSub:   pr.skipSub,
 					exactTrim: pr.exactTrim,
 					hasFlag:   pr.hasFlag && !pr.exactTrim,
 					trackMask: uint8(tm),
 					flag:      pr.flag,
+					maxLen:    pr.maxLen,
 					fn:        pr.fn,
 				}
 				if pr.exactTrim {
@@ -3714,7 +4172,13 @@ func (b *Builder) compileStreaming(opts ...minirehs.Option) (*Program, error) {
 			}
 		}
 
+		acItems = b.addEndings(acItems)
+		acItems = b.viewTerms.augment(acItems)
 		cm.ac = buildACDFA(acItems, b.acLookbehind && numMachines == 1 && cm.onAnyByte == nil)
+		if (b.viewTerms.pctLimit != 0 || b.viewTerms.jsonLimit != 0 || b.viewTerms.envelope != nil && b.viewTerms.envelope.escaped) && cm.ac.viewBits == nil {
+			cm.ac.viewBits = make([]uint64, cm.ac.numStates)
+		}
+		cm.ac.endings = append([]endingBinding(nil), b.endings...)
 		if len(cm.glushkovs) > maxGlushkov {
 			maxGlushkov = len(cm.glushkovs)
 		}
@@ -3753,6 +4217,17 @@ func (b *Builder) compileStreaming(opts ...minirehs.Option) (*Program, error) {
 
 	prodDFAs, standaloneDFAs, dfaAutoStartMask, standaloneAutoMask, dfaToStandalone, prodOfDFA, prodSlotOfDFA := compileParallelAndProductDFAs(b.parallelDFAs)
 
+	var eofProds []uint16
+	var killableProds []uint16
+	for pi := range prodDFAs {
+		if prodDFAs[pi].hasEOF {
+			eofProds = append(eofProds, uint16(pi))
+		}
+		if prodDFAs[pi].killable || prodDFAs[pi].noEffectPrunable {
+			killableProds = append(killableProds, uint16(pi))
+		}
+	}
+
 	// Only registered DFA state tables with terminal actions need
 	// an EOF pass. Parked machines still participate after entry.
 	var standaloneEOFMask uint64
@@ -3764,19 +4239,237 @@ func (b *Builder) compileStreaming(opts ...minirehs.Option) (*Program, error) {
 	}
 
 	subFactories := make([]func() TrackState, len(b.trackStateSpecs))
-	var subAutoStartMask, subEOFOnlyMask, deferredSketchMask uint64
+	var subAutoStartMask, subEOFOnlyMask, subNoEOFMask, subEOFGuardMask, subPostDecodeEOFMask, subEOFFlagOnlyMask, deferredSketchMask uint64
+	var subEOFFlagWordsUnion uint32
+	var subEOFGuardIdx [64]int8
+	for i := range subEOFGuardIdx {
+		subEOFGuardIdx[i] = -1
+	}
+	var subEOFGuards []compiledSubEOFGuard
+	var subEOFClauses []compiledSubEOFClause
+	var subEOFClauseBPs []subClauseBPTable
 	for i, spec := range b.trackStateSpecs {
 		subFactories[i] = spec.factory
 		if spec.autoStart {
 			subAutoStartMask |= uint64(1) << i
 		}
 		if spec.factory != nil {
-			if eo, ok := spec.factory().(EOFOnlyTrackState); ok && eo.EOFOnly() {
+			inst := spec.factory()
+			if eo, ok := inst.(EOFOnlyTrackState); ok && eo.EOFOnly() {
 				subEOFOnlyMask |= uint64(1) << i
-				if _, ok := eo.(regionSketchReceiver); ok && spec.autoStart {
+				if _, ok := inst.(regionSketchReceiver); ok && spec.autoStart {
 					deferredSketchMask |= uint64(1) << i
+					if _, isBuf := inst.(*SketchBuffer12); isBuf {
+						subNoEOFMask |= uint64(1) << i
+					}
 				}
 			}
+		}
+		if g, ok := b.subEOFGuards[SubMachineID(i)]; ok && (subEOFOnlyMask&(uint64(1)<<i)) != 0 {
+			if g.NeverEOF {
+				subNoEOFMask |= uint64(1) << i
+				continue
+			}
+			cg := compiledSubEOFGuard{
+				id:                    uint8(i),
+				bpIdx:                 -1,
+				hasReg:                g.HasRequireReg,
+				regID:                 g.RequireReg,
+				hasByteMask:           g.HasByteMask,
+				hasRejectByteMask:     g.HasRejectByteMask,
+				hasRejectByteMask2:    g.HasRejectByteMask2,
+				rejectFirstByte:       g.RejectFirstByte,
+				allowOnDecodedEscape:  g.AllowOnDecodedEscape,
+				allowOnDecodedComment: g.AllowOnDecodedComment,
+				allowWrapByte:         g.AllowWrapByte,
+				allowWrapMinLen:       g.AllowWrapMinLen,
+				byteMask:              g.RequireByteMask,
+				rejectByteMask:        g.RejectByteMask,
+				rejectByteMask2:       g.RejectByteMask2,
+				minLen:                g.RequireMinLen,
+				maxLen:                g.RequireMaxLen,
+				skipTracks:            g.SkipTracks,
+				orAccessed:            g.OrAccessed,
+				orActiveChain:         g.OrActiveChain,
+				orMinNest:             g.OrMinNest,
+				orMinWSRun:            g.OrMinWSRun,
+				orMinLen:              g.OrMinLen,
+				hasOrSubset:           g.OrSubsets[0].Enabled || g.OrSubsets[1].Enabled,
+			}
+			for _, fid := range g.OrFlags {
+				if fw := fid >> 6; int(fw) < FlagWords {
+					cg.hasOrFlags = true
+					cg.orFlagMask[fw] |= uint64(1) << (fid & 63)
+					cg.orFlagWordsMask |= uint32(1) << fw
+				}
+			}
+			if len(g.Clauses) > 0 {
+				cg.clauseStart = uint16(len(subEOFClauses))
+				for ci := range g.Clauses {
+					cl := &g.Clauses[ci]
+					cc := compiledSubEOFClause{
+						minLen:      cl.MinLen,
+						maxLen:      cl.MaxLen,
+						reqNoLeadWS: cl.RequireNoLeadWS,
+						reqLeadWS:   cl.RequireLeadWS,
+						numPos:      cl.NumPosChecks,
+						tracks:      cl.Tracks,
+						allowAllWS:  cl.AllowAllWS,
+						reqAll:      cl.ReqAllASCII,
+						firstMask:   cl.FirstByteMask,
+						lastMask:    [2]uint64{cl.LastByteMask[0], cl.LastByteMask[1]},
+					}
+					if cc.numPos > 4 {
+						cc.numPos = 4
+					}
+					for pi := uint8(0); pi < cc.numPos; pi++ {
+						cc.posOff[pi] = cl.PosChecks[pi].Offset
+						cc.posByte[pi] = cl.PosChecks[pi].Byte
+					}
+					cc.hasFirst = (cl.FirstByteMask[0] | cl.FirstByteMask[1] | cl.FirstByteMask[2] | cl.FirstByteMask[3]) != 0
+					cc.hasLast = (cl.LastByteMask[0] | cl.LastByteMask[1]) != 0
+					for k := 0; k < 3; k++ {
+						rm := cl.ReqAny[k]
+						if (rm[0] | rm[1] | rm[2] | rm[3]) != 0 {
+							cc.reqAny[cc.numReqAny] = rm
+							cc.numReqAny++
+						}
+					}
+					subEOFClauses = append(subEOFClauses, cc)
+				}
+				cg.clauseCount = uint16(len(subEOFClauses)) - cg.clauseStart
+				if cg.clauseCount >= 2 && cg.clauseCount <= 64 && len(subEOFClauseBPs) < 127 {
+					var bp subClauseBPTable
+					const alnum0 = uint64(0x3ff) << '0'
+					const alnum1 = (uint64(0x3ffffff) << ('A' - 64)) | (uint64(0x3ffffff) << ('a' - 64))
+					for ci := uint16(0); ci < cg.clauseCount; ci++ {
+						cl := &subEOFClauses[cg.clauseStart+ci]
+						cbit := uint64(1) << ci
+						for tk := uint8(0); tk < 3; tk++ {
+							if cl.tracks == 0 || cl.tracks&(uint8(1)<<tk) != 0 {
+								bp.trackMask[tk] |= cbit
+							}
+						}
+						if cl.allowAllWS {
+							bp.allWSMask |= cbit
+							continue
+						}
+						if !cl.reqNoLeadWS && !cl.hasFirst && !cl.hasLast && cl.numPos == 0 {
+							bp.noFNWOK |= cbit
+						}
+						if !cl.reqLeadWS {
+							bp.leadWS0OK |= cbit
+						}
+						if !cl.reqNoLeadWS {
+							bp.leadWSGt0OK |= cbit
+						}
+						if !cl.hasFirst {
+							for b := 0; b < 256; b++ {
+								bp.firstOK[b] |= cbit
+							}
+						} else {
+							for w := 0; w < 4; w++ {
+								for fm := cl.firstMask[w]; fm != 0; fm &= fm - 1 {
+									bp.firstOK[(w<<6)+bits.TrailingZeros64(fm)] |= cbit
+								}
+							}
+						}
+						if !cl.hasLast {
+							bp.noLastMask |= cbit
+							for b := 0; b < 128; b++ {
+								bp.lastOK[b] |= cbit
+							}
+						} else {
+							for w := 0; w < 2; w++ {
+								for lm := cl.lastMask[w]; lm != 0; lm &= lm - 1 {
+									bp.lastOK[(w<<6)+bits.TrailingZeros64(lm)] |= cbit
+								}
+							}
+						}
+						r0, r1 := cl.reqAll[0], cl.reqAll[1]
+						if r0|r1 != 0 {
+							na1 := r1 &^ alnum1
+							na0 := r0 &^ alnum0
+							var bStar int
+							switch {
+							case na1 != 0:
+								bStar = 64 + 63 - bits.LeadingZeros64(na1)
+							case na0 != 0:
+								bStar = 63 - bits.LeadingZeros64(na0)
+							case r1 != 0:
+								bStar = 64 + 63 - bits.LeadingZeros64(r1)
+							default:
+								bStar = 63 - bits.LeadingZeros64(r0)
+							}
+							bp.byteEnables[bStar] |= cbit
+							bp.trigUnion[bStar>>6] |= uint64(1) << (bStar & 63)
+						} else if cl.numReqAny > 0 {
+							bestK := 0
+							bestPop := 257
+							for k := uint8(0); k < cl.numReqAny; k++ {
+								rm := &cl.reqAny[k]
+								pop := bits.OnesCount64(rm[0]) + bits.OnesCount64(rm[1]) +
+									bits.OnesCount64(rm[2]) + bits.OnesCount64(rm[3])
+								if pop < bestPop {
+									bestPop = pop
+									bestK = int(k)
+								}
+							}
+							rm := &cl.reqAny[bestK]
+							for w := 0; w < 4; w++ {
+								mw := rm[w]
+								bp.trigUnion[w] |= mw
+								for mw != 0 {
+									b := (w << 6) + bits.TrailingZeros64(mw)
+									mw &= mw - 1
+									bp.byteEnables[b] |= cbit
+								}
+							}
+						} else {
+							bp.alwaysCand |= cbit
+						}
+					}
+					cg.bpIdx = int8(len(subEOFClauseBPs))
+					subEOFClauseBPs = append(subEOFClauseBPs, bp)
+				}
+			}
+			for si := 0; si < 2; si++ {
+				ss := &g.OrSubsets[si]
+				cg.orSubsets[si] = compiledSubEOFSubset{
+					enabled:              ss.Enabled,
+					tracks:               ss.Tracks,
+					lenModMask:           ss.LenModMask,
+					stepStride:           ss.StepStride,
+					decodedKind:          ss.DecodedKind,
+					magicPrefix2Count:    ss.MagicPrefix2Count,
+					allowNulPrefix2Count: ss.AllowNulPrefix2Count,
+					minLen:               ss.MinLen,
+					maxLen:               ss.MaxLen,
+					byteMask:             ss.ByteMask,
+					reqMasks:             ss.ReqMasks,
+					stepMask:             ss.StepMask,
+					decodedMask:          ss.DecodedMask,
+					magicPrefix2:         ss.MagicPrefix2,
+					allowNulPrefix2:      ss.AllowNulPrefix2,
+				}
+			}
+			for _, fid := range g.RequireAnyFlags {
+				if fw := fid >> 6; int(fw) < FlagWords {
+					cg.hasFlags = true
+					cg.flagMask[fw] |= uint64(1) << (fid & 63)
+					cg.flagWordsMask |= uint32(1) << fw
+				}
+			}
+			subEOFGuardMask |= uint64(1) << i
+			if g.PostDecodeEOF {
+				subPostDecodeEOFMask |= uint64(1) << i
+			}
+			subEOFGuardIdx[i] = int8(len(subEOFGuards))
+			if cg.hasFlags && !cg.orAccessed && !cg.hasOrSubset && cg.orMinNest == 0 && !cg.hasOrFlags && cg.orMinWSRun == 0 && cg.orMinLen == 0 && cg.clauseCount == 0 {
+				subEOFFlagOnlyMask |= uint64(1) << i
+				subEOFFlagWordsUnion |= cg.flagWordsMask
+			}
+			subEOFGuards = append(subEOFGuards, cg)
 		}
 	}
 
@@ -3818,43 +4511,71 @@ func (b *Builder) compileStreaming(opts ...minirehs.Option) (*Program, error) {
 	}
 
 	prog := &Program{
-		info:               info,
-		machines:           machines,
-		maxGlushkov:        maxGlushkov,
-		numFlags:           b.numFlags,
-		factWord:           b.factWord,
-		factIndex:          b.factIndex,
-		numSlots:           b.numSlots,
-		numRegs:            b.numRegs,
-		numPatterns:        numPats,
-		numChains:          numChains,
-		chainNames:         chainNames,
-		chainGroups:        chainGroups,
-		totalSteps:         totalSteps,
-		invTotalSteps:      invTotalSteps,
-		chainStepBase:      chainStepBase,
-		totalStepSlots:     totalSlots,
-		chainOptMask:       chainOptMask,
-		modules:            append([]string(nil), b.modules...),
-		numParallelDFAs:    len(b.parallelDFAs),
-		dfaAutoStartMask:   dfaAutoStartMask,
-		standaloneAutoMask: standaloneAutoMask,
-		standaloneEOFMask:  standaloneEOFMask,
-		prodDFAs:           prodDFAs,
-		standaloneDFAs:     standaloneDFAs,
-		dfaToStandalone:    dfaToStandalone,
-		prodOfDFA:          prodOfDFA,
-		prodSlotOfDFA:      prodSlotOfDFA,
-		numSubMachines:     len(b.trackStateSpecs),
-		subAutoStartMask:   subAutoStartMask,
-		regionEOF:          b.regionEOF,
-		subEOFOnlyMask:     subEOFOnlyMask,
-		deferredSketchMask: deferredSketchMask,
-		subFactories:       subFactories,
-		patMeta:            cs.metas,
-		entryTable:         entryTable,
-		advanceTable:       advanceTable,
-		morphProg:          morphProg,
+		info:                 info,
+		machines:             machines,
+		maxGlushkov:          maxGlushkov,
+		numFlags:             b.numFlags,
+		actionNames:          indexActions(b, chainNames),
+		factWord:             b.factWord,
+		factIndex:            b.factIndex,
+		observedMasks:        append([]literalBinding(nil), b.observedMasks...),
+		reference:            b.reference,
+		viewTerms:            b.viewTerms.freeze(),
+		following:            append([]followingBinding(nil), b.following...),
+		contexts:             append([]contextBinding(nil), b.contexts...),
+		anchors:              append([]anchorBinding(nil), b.anchors...),
+		classifiers:          append([]trackBinding(nil), b.classifiers...),
+		trackStarts:          b.trackStarts,
+		lexical:              append([]lexicalBinding(nil), b.lexical...),
+		lineReducers:         append([]lineReducerSlot(nil), b.lineReducers...),
+		bounds:               append([]*LiteralBoundsPlan(nil), b.bounds...),
+		octets:               b.octets,
+		numSlots:             b.numSlots,
+		numRegs:              b.numRegs,
+		passiveRegMask:       b.passiveRegMask,
+		numPatterns:          numPats,
+		numChains:            numChains,
+		chainNames:           chainNames,
+		chainGroups:          chainGroups,
+		totalSteps:           totalSteps,
+		invTotalSteps:        invTotalSteps,
+		chainStepBase:        chainStepBase,
+		totalStepSlots:       totalSlots,
+		chainOptMask:         chainOptMask,
+		modules:              append([]string(nil), b.modules...),
+		numParallelDFAs:      len(b.parallelDFAs),
+		dfaAutoStartMask:     dfaAutoStartMask,
+		standaloneAutoMask:   standaloneAutoMask,
+		standaloneEOFMask:    standaloneEOFMask,
+		prodDFAs:             prodDFAs,
+		eofProds:             eofProds,
+		killableProds:        killableProds,
+		standaloneDFAs:       standaloneDFAs,
+		dfaToStandalone:      dfaToStandalone,
+		prodOfDFA:            prodOfDFA,
+		prodSlotOfDFA:        prodSlotOfDFA,
+		numSubMachines:       len(b.trackStateSpecs),
+		subAutoStartMask:     subAutoStartMask,
+		regionEOF:            b.regionEOF,
+		subEOFOnlyMask:       subEOFOnlyMask,
+		subNoEOFMask:         subNoEOFMask,
+		subEOFGuardMask:      subEOFGuardMask,
+		subPostDecodeEOFMask: subPostDecodeEOFMask,
+		subEOFFlagOnlyMask:   subEOFFlagOnlyMask,
+		subEOFFlagWordsUnion: subEOFFlagWordsUnion,
+		subEOFGuardIdx:       subEOFGuardIdx,
+		subEOFGuards:         subEOFGuards,
+		subEOFClauses:        subEOFClauses,
+		subEOFClauseBPs:      subEOFClauseBPs,
+		deferredSketchMask:   deferredSketchMask,
+		subFactories:         subFactories,
+		enclBadLinks:         append([]string(nil), b.enclBadLinks...),
+		enclCellPlan:         b.enclCellPlan,
+		splitPrefixes:        compileSplitPrefixTable(b.decodeSplitPrefixes),
+		patMeta:              cs.metas,
+		entryTable:           entryTable,
+		advanceTable:         advanceTable,
+		morphProg:            morphProg,
 	}
 	if prog.rawACMachine(StreamOptions{}) {
 		prog.rawPairs = newRawPairs(&prog.machines[0].ac)
@@ -3864,7 +4585,10 @@ func (b *Builder) compileStreaming(opts ...minirehs.Option) (*Program, error) {
 		}
 	}
 	prog.compilePlain()
+	prog.prefixTally = b.prefixTally
+	prog.bindChainEdges(b.chainEdges, b.neighborhoods)
 	prog.initC99Fast()
+	prog.bindWindows(b.windows)
 	return prog, nil
 }
 

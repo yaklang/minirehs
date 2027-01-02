@@ -36,6 +36,14 @@ func (sc *Scratch) ContentStats() *ContentStats {
 	return &sc.content.ContentStats
 }
 
+// ContentStats copies completed content statistics from a delivered region.
+func (f RegionFacts) ContentStats() (ContentStats, bool) {
+	if f.lane == nil || f.length(TrackRaw) == 0 || f.width != f.lane.Stats.BytesTotal || f.lane.content.enabled == 0 {
+		return ContentStats{}, false
+	}
+	return f.lane.content.ContentStats, true
+}
+
 // ContentHistogram borrows full-width counts without the saturation of
 // StreamStats.Freq. TrackRaw is available with CollectMorphology alone.
 // TrackDecoded requires content collection and counts the decoder's actual
@@ -53,6 +61,19 @@ func (sc *Scratch) ContentHistogram(track TrackKind) *[256]uint32 {
 		}
 	}
 	return nil
+}
+
+// ContentHistogram copies completed 256-bin byte frequencies for track into dst.
+func (f RegionFacts) ContentHistogram(track TrackKind, dst *[256]uint32) bool {
+	if dst == nil || f.lane == nil || f.length(TrackRaw) == 0 || f.width != f.lane.Stats.BytesTotal {
+		return false
+	}
+	h := f.lane.ContentHistogram(track)
+	if h == nil {
+		return false
+	}
+	*dst = *h
+	return true
 }
 
 // Pointer-free. The native loop operates directly on this state and

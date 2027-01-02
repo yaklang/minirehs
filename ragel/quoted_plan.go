@@ -20,10 +20,12 @@ type QuotedSpec struct {
 
 // QuotedPlan is immutable. Each cursor owns the state for one view.
 type QuotedPlan struct {
-	class    [256]byte
-	text     [256]uint16
-	literals *LiteralMask
-	lens     [16]int
+	words      *TextVocabulary
+	class      [256]byte
+	text       [256]uint16
+	literals   *LiteralMask
+	lens       [16]int
+	jsonSpaces bool
 }
 
 const (
@@ -36,6 +38,14 @@ const (
 	quotedEscape
 )
 
+// Low bits carry the public tags. The high bits tell a quoted run
+// whether the same byte requires a boundary or a raw count transition.
+const (
+	quoteTextMark uint16 = 1 << (8 + iota)
+	quoteTextEscape
+	quoteTextCount
+)
+
 // CompileQuotedPlan rejects ambiguous structural bytes. Literals are
 // optional and their counters are indexed in declaration order.
 func CompileQuotedPlan(spec QuotedSpec) (*QuotedPlan, error) {
@@ -46,8 +56,8 @@ func CompileQuotedPlan(spec QuotedSpec) (*QuotedPlan, error) {
 	for b, tag := range spec.Tags {
 		p.text[b] = uint16(tag)
 	}
-	p.text[spec.Quote] = 256
-	p.text[spec.Escape] = 512
+	p.text[spec.Quote] = quoteTextMark
+	p.text[spec.Escape] = quoteTextEscape
 	for j, alphabet := range []string{spec.Outside, spec.Open, spec.Close, spec.Space} {
 		for i := 0; i < len(alphabet); i++ {
 			c := alphabet[i]
@@ -71,6 +81,26 @@ func CompileQuotedPlan(spec QuotedSpec) (*QuotedPlan, error) {
 			return nil, err
 		}
 	}
+	// At the root, a byte with no outgoing edge cannot start a literal.
+	// Derive this fact from the compiled alphabet so folding and even
+	// one-byte literals have exactly the same meaning as Step.
+	for i, class := range p.class {
+		live := class == quotedOpen
+		if m := p.literals; m != nil {
+			next, _, _ := m.Step(0, byte(i))
+			live = live || next != 0
+		}
+		if live {
+			p.text[i] |= quoteTextCount
+		}
+	}
+	p.jsonSpaces = spec.Quote == '"' && spec.Escape == '\\'
+	for i, class := range p.class {
+		if (class == quotedSpace) != jsonSpace(byte(i)) {
+			p.jsonSpaces = false
+			break
+		}
+	}
 	return p, nil
 }
 
@@ -87,6 +117,7 @@ type QuotedSpan struct {
 // before an illegal outside byte or unmatched close. Bad is its offset,
 // or -1. It is a lexical summary, not a document validity decision.
 type QuotedCursor struct {
+	word              QuotedWord
 	plan              *QuotedPlan
 	data              []byte
 	pos, depth, limit int
@@ -144,9 +175,36 @@ func (c *QuotedCursor) count(q *QuoteCounts, b byte, end int) {
 // or the same QuoteCounts throughout this view. Call until false to finish
 // the shape and literal observations after the last quoted region.
 func (c *QuotedCursor) Next(counts *QuoteCounts) (QuotedSpan, bool) {
+	return c.next(counts, nil)
+}
+
+// NextRecord also reduces the same unquoted bytes and committed strings
+// into a field-local, bounded JSONRecordIndex. Reset the index before use.
+// Always drain this cursor even after a malformed record. Its lexical
+// spans and counts remain available independently of record validity.
+func (c *QuotedCursor) NextRecord(counts *QuoteCounts, record *JSONRecordIndex) (QuotedSpan, bool) {
+	if record == nil || record.done {
+		return c.next(counts, nil)
+	}
+	if c.plan == nil || !c.plan.jsonSpaces || c.limit != len(c.data) || record.size != len(c.data) {
+		record.status |= Invalid
+		return c.next(counts, nil)
+	}
+	record.units = JSONTextMarks{}
+	q, ok := c.next(counts, record)
+	if ok {
+		record.quote(q.Start-1, q.End+1, q.Escaped, q.Closed)
+	} else {
+		record.Finish()
+	}
+	return q, ok
+}
+
+func (c *QuotedCursor) next(counts *QuoteCounts, record *JSONRecordIndex) (QuotedSpan, bool) {
 	p := c.plan
 	b := c.data
 	i := c.pos
+	c.word = QuotedWord{}
 	if p == nil {
 		return QuotedSpan{}, false
 	}
@@ -156,37 +214,57 @@ func (c *QuotedCursor) Next(counts *QuoteCounts) (QuotedSpan, bool) {
 	for i < c.limit {
 		ch := b[i]
 		i++
-		if counts != nil {
+		if counts != nil && (c.state != 0 || p.text[ch]&quoteTextCount != 0) {
 			c.count(counts, ch, i)
 		}
 		what := p.class[ch]
 		if what == quotedMark {
 			q := QuotedSpan{Start: i}
+			stop := quoteTextMark | quoteTextEscape
+			if counts != nil {
+				stop |= quoteTextCount
+			}
+			var tags uint16
+			var word textTransition
+			if p.words != nil {
+				word.q = 1
+			}
 			for i < len(b) {
-				if counts == nil {
-					tags := uint16(q.Tags)
-					for i < len(b) {
-						k := p.text[b[i]]
-						if k >= 256 {
-							break
+				var op uint16
+				// An active literal consumes every raw byte. At the root
+				// merge pairs until a lane requires its own transition.
+				if word.q == 0 && (counts == nil || c.state == 0) {
+					for len(b)-i >= 2 {
+						first, second := p.text[b[i]], p.text[b[i+1]]
+						if (first|second)&stop == 0 {
+							tags |= first | second
+							i += 2
+							continue
 						}
-						tags |= k
-						i++
+						op = first
+						if first&stop == 0 {
+							tags |= first
+							i++
+							op = second
+						}
+						break
 					}
-					q.Tags = byte(tags)
 					if i == len(b) {
 						break
 					}
 				}
-				x := b[i]
-				i++
-				if counts != nil {
-					c.count(counts, x, i)
+				if op == 0 { // Active transition or last unpaired byte.
+					op = p.text[b[i]]
 				}
-				t := p.class[x]
-				if t == quotedMark {
+				if counts != nil {
+					c.count(counts, b[i], i+1)
+				}
+				i++
+				if op&quoteTextMark != 0 {
+					q.Tags = byte(tags)
 					q.End = i - 1
 					q.Closed = true
+					c.word = word.finish(p.words)
 					for i < len(b) && p.class[b[i]] == quotedSpace {
 						if counts != nil {
 							c.count(counts, b[i], i+1)
@@ -197,20 +275,55 @@ func (c *QuotedCursor) Next(counts *QuoteCounts) (QuotedSpan, bool) {
 					c.pos = i
 					return q, true
 				}
-				if t == quotedEscape {
+				if word.q != 0 {
+					word.feed(p.words, b[i-1])
+				}
+				if op&quoteTextEscape != 0 {
 					q.Escaped = true
 					if i < len(b) {
+						code := b[i]
+						if word.q != 0 {
+							word.feed(p.words, code)
+						}
 						if counts != nil {
-							c.count(counts, b[i], i+1)
+							c.count(counts, code, i+1)
 						}
 						i++
+						if record != nil && code == 'u' {
+							// Consume only the confirmed hex prefix. An invalid
+							// byte still belongs to the surrounding quote.
+							var unit uint16
+							start := i
+							for i < len(b) && i-start < 4 {
+								d := unhexByte(b[i])
+								if d < 0 {
+									break
+								}
+								unit = unit<<4 | uint16(d)
+								if word.q != 0 {
+									word.feed(p.words, b[i])
+								}
+								tags |= p.text[b[i]]
+								if counts != nil {
+									c.count(counts, b[i], i+1)
+								}
+								i++
+							}
+							if i-start == 4 {
+								record.units.unit(unit)
+							}
+						}
 					}
 				} else {
-					q.Tags |= byte(p.text[x])
+					tags |= op
 				}
 			}
+			q.Tags = byte(tags)
 			q.End, q.Next, c.pos = i, i, i
 			return q, true
+		}
+		if record != nil {
+			record.outside(ch, i-1)
 		}
 		if c.Bad < 0 {
 			switch what {

@@ -76,3 +76,44 @@ func (a *syntaxWindowAccum) finish(n int) SyntaxWindow {
 		Separators: uint8(x >> 32), Spaces: uint8(x >> 40), Controls: uint8(x >> 48), Punctuation: uint8(x >> 56),
 	}
 }
+
+// ObserveSyntax projects one complete field. A nil classifier requests no
+// forms. If mask is non-nil it is overwritten with the exact byte alphabet.
+// Rejection by the DFA never truncates the window or alphabet.
+func ObserveSyntax(data []byte, forms *ASCIIClassifier, mask *[4]uint64) (SyntaxWindow, uint64) {
+	var a syntaxWindowAccum
+	if mask != nil {
+		*mask = [4]uint64{}
+	}
+	if forms == nil || len(forms.next) < 2 {
+		for i, b := range data {
+			if mask != nil {
+				mask[b>>6] |= uint64(1) << (b & 63)
+			}
+			a.push(i, b)
+		}
+		return a.finish(len(data)), 0
+	}
+	if forms.flat != nil {
+		off := forms.startOff
+		for i, b := range data {
+			if off != 0 {
+				off = forms.flat[int(off)+int(forms.alpha[b])]
+			}
+			if mask != nil {
+				mask[b>>6] |= uint64(1) << (b & 63)
+			}
+			a.push(i, b)
+		}
+		return a.finish(len(data)), forms.outOff(off)
+	}
+	state := uint16(1)
+	for i, b := range data {
+		state = forms.next[state][b]
+		if mask != nil {
+			mask[b>>6] |= uint64(1) << (b & 63)
+		}
+		a.push(i, b)
+	}
+	return a.finish(len(data)), forms.output[state]
+}

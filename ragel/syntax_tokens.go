@@ -73,6 +73,27 @@ func (t SyntaxToken) EqualFold(word string) bool {
 	return syntaxToken(t).folded() == keywordID(word)
 }
 
+// EvenHexLiteral reports whether the token is a contiguous 0x<hex> literal of
+// even total length >= 4 consisting solely of hexadecimal digits after 0x.
+func (t SyntaxToken) EvenHexLiteral() bool {
+	return syntaxToken(t).evenHex()
+}
+
+// LexicalReducer runs once per committed token with up to 24 bytes of the
+// current token's spelling on the reduced view (empty if >24 bytes) and
+// whether the token has no overlapping decoder substitutions.
+type LexicalReducer func(reg *TokenRegisters, t SyntaxToken, raw []byte, unedited bool)
+
+// SetLexicalReducer installs an incremental single-pass reducer receiving each
+// token with its bounded spelling and unedited flag.
+func (s *SyntaxState) SetLexicalReducer(reduce LexicalReducer) {
+	s.lexReduce = reduce
+	if s.field != nil && s.field.dst != nil {
+		s.field.dst.lexReduce = nil
+	}
+	s.Reset()
+}
+
 func keywordID(word string) uint64 {
 	if len(word) == 0 || len(word) > 10 {
 		return 0
@@ -137,7 +158,7 @@ func (s *SyntaxState) SetTokenReducer(reduce TokenReducer) {
 // Reduction borrows the completed registers until Reset. Check the
 // corresponding summary for truncation before interpreting the result.
 func (s *SyntaxState) Reduction() *TokenRegisters {
-	if s == nil || s.reduce == nil || !s.done {
+	if s == nil || (s.reduce == nil && s.lexReduce == nil) || !s.done {
 		return nil
 	}
 	return &s.registers
@@ -147,7 +168,7 @@ func (s *SyntaxState) Reduction() *TokenRegisters {
 // conversion occurred these are the original track's registers.
 func (s *SyntaxState) FieldReduction() *TokenRegisters {
 	v := s.FieldSyntax()
-	if v == nil || s.reduce == nil {
+	if v == nil || (s.reduce == nil && s.lexReduce == nil) {
 		return nil
 	}
 	if v.Summary == &s.out {

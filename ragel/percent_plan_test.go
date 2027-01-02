@@ -215,3 +215,72 @@ func TestPercentFoldedFacts(t *testing.T) {
 		}
 	}
 }
+
+func TestPercentProjectionIndependentConsumers(t *testing.T) {
+	for _, form := range []bool{true, false} {
+		base := CompilePercentPlan(PercentOptions{AllowMalformed: true, PlusAsSpace: form})
+		for _, raw := range []string{"", "%00%2b", "A%0aB", "x+y%25", "x%2B%20z%", "A\x00%00", "%E6%89%8B", "%F0%80%20", "%zz%00", "a%00z+%2B", "%2b%00%2B"} {
+			b := []byte(raw)
+			var storage, expanded, reference [80]byte
+			v := base.Project(storage[:0], b, nil)
+			for _, preserve := range []bool{true, false} {
+				for _, strict := range []bool{true, false} {
+					policy := PercentOptions{AllowMalformed: !strict, PlusAsSpace: form, RequireUTF8: strict, PreserveEscapedNUL: preserve}
+					policy.Reject[0] = 1
+					q := CompilePercentPlan(policy)
+					data, m, ok, known := v.Read(q)
+					if !known {
+						a := v.ExpandNUL(expanded[:0])
+						data, m, ok, known = a.Read(q)
+					}
+					var expected [4]uint64
+					want, valid := q.Decode(reference[:0], b, &expected)
+					if !known || ok != valid || ok && (!bytes.Equal(data, want) || m != expected) || !ok && (data != nil || m != [4]uint64{}) {
+						t.Fatalf("%q %+v known %t accepted %t want %t", raw, policy, known, ok, valid)
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestPercentProjectionPlusView(t *testing.T) {
+	for _, source := range []string{"a+b%2BC%2b", "%2B+%2B", "MiX%20ed", "%00+", "a%", "%25%2B", "%2b+z", "raw+%2b%00", "a%2B\xff"} {
+		for j := 0; j < 4; j++ {
+			plan := CompilePercentPlan(PercentOptions{PlusAsSpace: j&1 != 0, EscapedPlusAsSpace: j&2 != 0, AllowMalformed: true})
+			var buf, src, cmp [128]byte
+			v := plan.ProjectField(src[:0], []byte(source), nil)
+			snapshot := src
+			for i := 0; i < 32; i++ {
+				out := PercentOptions{PlusAsSpace: true, EscapedPlusAsSpace: true, RequireUTF8: i&1 != 0, AllowMalformed: i&2 != 0}
+				if i&4 != 0 {
+					out.Reject[0] |= 1 << ' '
+				}
+				if i&8 != 0 {
+					out.Reject[0] |= 1 << '+'
+				}
+				if i&16 != 0 {
+					out.Reject[0] |= 1
+				}
+				target := CompilePercentPlan(out)
+				var wantMask [4]uint64
+				want, good := target.Decode(cmp[:0], []byte(source), &wantMask)
+				got, mask, ok, known := v.ReadInto(target, buf[:])
+				if !known || ok != good || ok && (string(want) != string(got) || mask != wantMask || cap(got) != len(got)) || snapshot != src {
+					t.Fatalf("case %q (%d,%d) known=%v ok=%v want=%v", source, i, j, known, ok, good)
+				}
+			}
+		}
+	}
+	p := CompilePercentPlan(PercentOptions{})
+	d := CompilePercentPlan(PercentOptions{PlusAsSpace: true, EscapedPlusAsSpace: true})
+	var buf [8]byte
+	v := p.Project(buf[:0], []byte("a+%2B"), nil)
+	if _, _, _, known := v.ReadInto(d, nil); known {
+		t.Fatal("short storage supplied a derived spelling")
+	}
+	u := d.Project(buf[:0], []byte("a+%2B"), nil)
+	if _, _, _, known := u.ReadInto(p, make([]byte, 10)); known {
+		t.Fatal("inverse mapping invented original spelling")
+	}
+}

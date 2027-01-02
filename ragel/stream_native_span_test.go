@@ -2,6 +2,7 @@ package ragel
 
 import (
 	"bytes"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -23,7 +24,7 @@ func checkNativeSpan(t *testing.T, got, want *Scratch, calls SlotID, n, budget i
 
 // Start or resume at each of the three look-behind offsets, including
 // a callback immediately before the first complete vector. Check the
-// packed roles and syntax window as well as the actual decoder spans.
+// role transitions and syntax window as well as the actual decoder spans.
 func TestCommittedSpanParity(t *testing.T) {
 	b := NewBuilder()
 	calls := b.Slot("callbacks")
@@ -48,6 +49,23 @@ func TestCommittedSpanParity(t *testing.T) {
 		}
 		checkNativeSpan(t, got, want, calls, len(data), opt.MaxDecodeBytes)
 	}
+	// Cross consecutive 16-bit reduction boundaries with the same role,
+	// then reuse the scratch for every role pair at each resume alignment.
+	// A change at the boundary must also preserve its preceding role.
+	const tile = 65520
+	check(bytes.Repeat([]byte{'a'}, 2*tile+33))
+	pairs := make([]byte, 0, 72)
+	for a := byte('a'); a <= 'f'; a++ {
+		for z := byte('a'); z <= 'f'; z++ {
+			pairs = append(pairs, a, z)
+		}
+	}
+	check(append(bytes.Repeat([]byte{'b'}, tile), pairs...))
+	for offset := 0; offset < 32; offset++ {
+		data := append(bytes.Repeat([]byte{'c'}, offset), '!')
+		data = append(data, pairs...)
+		check(append(data, []byte(" Café%20公园 🌳")...))
+	}
 	withCallbacks := strings.Repeat("!./Aa.中文\n\t", 100)
 	continuous := strings.Repeat("A./aBb..中文\n\t", 100)
 	for _, pre := range []string{"", "!", "a!", "Aa!"} {
@@ -69,6 +87,55 @@ func TestCommittedSpanParity(t *testing.T) {
 			for _, budget := range []int{len(prefix) + 1, len(prefix) + len(fragment), len(data)} {
 				opt.MaxDecodeBytes = budget
 				check(data)
+			}
+		}
+	}
+}
+
+// A late first substitution materializes the literal prefix. Raw callbacks
+// may split that prefix before it exists on the decoded track. Both tracks
+// must retain their original match order and byte intervals across drains.
+func TestLateDecodePrefixSpans(t *testing.T) {
+	b := NewBuilder()
+	calls := b.Slot("calls")
+	type match struct {
+		track                TrackKind
+		start, end, from, to int
+	}
+	var events []match
+	b.OnMatch(b.Lit("!"), func(c *ActionCtx) {
+		c.AddSlot(calls, 1)
+		events = append(events, match{c.Track(), c.MatchStart(), c.MatchEnd(), c.RawStart(), c.RawEnd()})
+	})
+	p, err := b.Compile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	q := p.PureGoView()
+	got, want := newContentScratch(t, p), newContentScratch(t, q)
+	opt := contentOptions()
+	opt.ContentMinBytes = 0
+	for _, n := range []int{15, 16, 17, 31, 32, 33, 511, 512, 1079, 1080,
+		decodeStageBufCap - 4, decodeStageBufCap, decodeStageBufCap + 17, 2*decodeStageBufCap + 19} {
+		for _, tail := range []string{"!+Ab+CD", "!+a b+C", "雪!É/0*", "!<a>b<c", "!<a\nB+c", "!>a<b+c"} {
+			prefix := strings.Repeat("a", n-len(tail)) + tail
+			data := []byte(prefix + "%21Note!%2521" + strings.Repeat("b", 72))
+			for _, budget := range []int{n + 2, n + 3, len(data)} {
+				opt.MaxDecodeBytes = budget
+				events = nil
+				if err := p.ScanStreamBatch([][]byte{data}, 0, opt, []*Scratch{got}); err != nil {
+					t.Fatal(err)
+				}
+				native := events
+				events = nil
+				if _, err := q.ScanStream(data, 0, opt, want); err != nil {
+					t.Fatal(err)
+				}
+				checkNativeSpan(t, got, want, calls, len(data), budget)
+				if !slices.Equal(native, events) {
+					t.Fatalf("prefix %d tail %q budget %d: callbacks %v, want %v", n, tail, budget, native, events)
+				}
 			}
 		}
 	}

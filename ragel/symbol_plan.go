@@ -3,7 +3,8 @@ package ragel
 import (
 	"errors"
 	"math/bits"
-	"regexp"
+	"sort"
+	"unicode"
 	"unicode/utf16"
 	"unicode/utf8"
 )
@@ -100,10 +101,11 @@ const (
 
 // SymbolPlan is an immutable byte dispatch table and a shared code point map.
 type SymbolPlan struct {
-	action [256]byte
-	m      *SymbolMap
-	named  *ASCIIClassifier
-	values [64]byte
+	action  [256]byte
+	m       *SymbolMap
+	named   *ASCIIClassifier
+	longest int
+	values  [64]byte
 }
 
 // CompileSymbolPlan binds up to 64 nonempty, case-insensitively distinct
@@ -133,6 +135,7 @@ func CompileSymbolPlan(m *SymbolMap, opts SymbolOptions) (*SymbolPlan, error) {
 			if len(v.Text) == 0 || len(v.Text) > 128 || v.Value >= 128 {
 				return nil, errors.New("ragel: invalid symbol spelling")
 			}
+			p.longest = max(p.longest, len(v.Text))
 			key := []byte(v.Text)
 			for j, c := range key {
 				if c >= 128 {
@@ -154,7 +157,7 @@ func CompileSymbolPlan(m *SymbolMap, opts SymbolOptions) (*SymbolPlan, error) {
 				p.action[c-32] = symName
 			}
 			p.values[i] = v.Value
-			exprs = append(exprs, "(?i:"+regexp.QuoteMeta(v.Text)+")")
+			exprs = append(exprs, "(?i:"+quoteRegexMeta(v.Text)+")")
 		}
 		var err error
 		p.named, err = CompileASCIIClassifier(exprs, 1024)
@@ -267,6 +270,9 @@ func (p *SymbolPlan) decode(data []byte, i int) Symbol {
 		r, width = utf8.DecodeRune(data[i:])
 		s.End = i + width
 	}
+	return p.scalar(s, r, width)
+}
+func (p *SymbolPlan) scalar(s Symbol, r rune, width int) Symbol {
 	if r == utf8.RuneError && width == 1 {
 		s.SymbolValue = p.m.invalid
 	} else if page := p.m.pages[r>>8]; page != nil {
@@ -314,4 +320,38 @@ func symbolEscape(b []byte) (rune, int) {
 		}
 	}
 	return 0, 0
+}
+
+// CompileScriptMap extends the supplied non-ASCII intervals with the
+// non-ASCII members of one Unicode script from the toolchain. ASCII still
+// passes through. Overlapping declarations are rejected, never reordered
+// into an implicit priority.
+func CompileScriptMap(other, invalid SymbolValue, ranges []SymbolRange, script string, symbol SymbolValue) (*SymbolMap, error) {
+	table := unicode.Scripts[script]
+	if table == nil {
+		return nil, errors.New("ragel: unknown Unicode script")
+	}
+	all := append([]SymbolRange(nil), ranges...)
+	value := string([]byte{symbol.Byte})
+	add := func(lo, hi, stride rune) {
+		for lo < 128 && lo <= hi {
+			lo += stride
+		}
+		for lo <= hi {
+			end := lo
+			if stride == 1 {
+				end = hi
+			}
+			all = append(all, SymbolRange{First: lo, Last: end, Class: symbol.Class, Tags: symbol.Tags, Bytes: value})
+			lo = end + stride
+		}
+	}
+	for _, t := range table.R16 {
+		add(rune(t.Lo), rune(t.Hi), rune(t.Stride))
+	}
+	for _, t := range table.R32 {
+		add(rune(t.Lo), rune(t.Hi), rune(t.Stride))
+	}
+	sort.Slice(all, func(i, j int) bool { return all[i].First < all[j].First })
+	return CompileSymbolMap(other, invalid, all)
 }

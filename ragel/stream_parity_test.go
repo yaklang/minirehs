@@ -3,6 +3,7 @@ package ragel
 import (
 	"bytes"
 	"math"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -94,6 +95,26 @@ func TestC99PureGoScanStreamParity(t *testing.T) {
 		{"large_mixed_triggers", []byte(strings.Repeat("normal log line without matches here (a+b)=c [x,y] {k:v}\n", 100) + "  union select 0xabcdef --\n" + strings.Repeat("trailing benign prose line 1234567890\n", 100))},
 	}
 
+	// Span boundaries include the minimum fused batch, an incomplete
+	// trailing vector, a second histogram tile, and an event at each of
+	// the first three positions of a rolling trigram.
+	for _, n := range []int{31, 32, 33, 47, 48, 49, 63, 64, 65, 65519, 65520, 65521, 65552, 65567} {
+		data := make([]byte, n)
+		for j := range data {
+			data[j] = byte(j*197 + 97)
+		}
+		cases = append(cases, struct {
+			name string
+			data []byte
+		}{"tile_" + strconv.Itoa(n), data})
+	}
+	for i := 0; i <= 3; i++ {
+		data := []byte(strings.Repeat("X", i) + "0x1234" + strings.Repeat("qAzY0387", 29))
+		cases = append(cases, struct {
+			name string
+			data []byte
+		}{"resume_" + strconv.Itoa(i), data})
+	}
 	scC, err := prog.NewScratch()
 	if err != nil {
 		t.Fatal(err)
@@ -183,7 +204,7 @@ func TestC99PureGoScanStreamParity(t *testing.T) {
 					scGo.Stats.MinWinEntropy, scGo.Stats.MaxWinEntropy)
 			}
 			for k := 0; k < 12; k++ {
-				if math.Abs(float64(scC.Stats.RawSketch12[k]-scGo.Stats.RawSketch12[k])) > 1e-6 {
+				if math.Float32bits(scC.Stats.RawSketch12[k]) != math.Float32bits(scGo.Stats.RawSketch12[k]) {
 					t.Fatalf("%s RawSketch12[%d] mismatch: C99=%v Go=%v", tc.name, k, scC.Stats.RawSketch12[k], scGo.Stats.RawSketch12[k])
 				}
 			}

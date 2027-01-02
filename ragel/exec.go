@@ -15,9 +15,23 @@ type scratchFixed struct {
 // Scratch holds reusable, zero-allocation per-goroutine buffers and scan results
 // for executing a compiled *Program.
 type Scratch struct {
-	rehsScratch minirehs.Scratch
-	onMatch     minirehs.MatchHandler
-	hitBuf      []minirehs.Match
+	reduction                 regionReduction
+	positionRequest           positionSpec
+	positions                 positionStream
+	printableStore, printable *printableViews
+	references                *trackReferences
+	variantStorage, variants  *variantViews
+	mappedStorage, mapped     *mappedPair
+	scopes                    *scopeViews
+	envelopes                 *envelopeViews
+	escaped                   jsonMaskState
+	percentTerms              percentMaskState
+	followers                 *percentFollowers
+	decodedLanguages          *languageCursor
+	work                      workLane
+	rehsScratch               minirehs.Scratch
+	onMatch                   minirehs.MatchHandler
+	hitBuf                    []minirehs.Match
 
 	// Per-(chain, step) frontier tracking the latest match.To byte offset (-1 = unreached):
 	stepLastTo      []int32
@@ -41,33 +55,48 @@ type Scratch struct {
 	TotalFenceToggles uint16
 
 	// Streaming state-machine tracks, inline multi-layer decoder, and online statistical accumulators:
-	Stats           StreamStats
-	Morpheme        MorphemeSummary
-	rawTrack        trackRuntime
-	decTrack        derivedTrack
-	b64Track        derivedTrack
-	normBuf         []byte
-	normSpan        []int32
-	normRawFrom     []int32
-	normRawTo       []int32
-	b64Buf          [512]byte
-	curQuoteByte    byte
-	curBracketDepth int
-	sd              streamDecoder
-	rawSketch       sketchAccum
-	rawSketchKeys   []uint32
-	sketchOwnerMask uint64
-	sketchOwner     regionSketchReceiver
-	normKeyOwner    regionNormSketchReceiver
-	compactOwner    regionCompactReceiver
-	decSketch       sketchAccum
-	b64Sketch       sketchAccum
-	b64State        b64Tracker
-	actx            ActionCtx
+	Stats               StreamStats
+	Morpheme            MorphemeSummary
+	rawTrack            trackRuntime
+	decTrack            derivedTrack
+	b64Track            derivedTrack
+	normBuf             []byte
+	normSpan            []int32
+	normRawFrom         []int32
+	normRawTo           []int32
+	b64Buf              [512]byte
+	curQuoteByte        byte
+	curBracketDepth     int
+	sd                  streamDecoder
+	rawSketch           sketchAccum
+	rawSketchKeys       []uint32
+	rawSketchBytes      []byte
+	actionSketchBuf     []uint32
+	actionSketchKeyOff  uint32
+	actionSketchPacked  uint16
+	actionSketchArena   bool
+	actionSketchByteRef uint8
+	narrowWinBuf        [1024]byte
+	narrowHiBuf         [1024]byte
+	sketchOwnerMask     uint64
+	sketchOwner         regionSketchReceiver
+	normKeyOwner        regionNormSketchReceiver
+	compactOwner        regionCompactReceiver
+	decSketch           sketchAccum
+	b64Sketch           sketchAccum
+	b64State            b64Tracker
+	actx                ActionCtx
 	scratchFixed
 	cgo                  cgoScratch
 	regionLane           bool
+	filterEOF            bool
+	regionOutputsOnly    bool
 	hasRawEntropy        bool
+	actionEntropy        bool
+	lazyRawEntropy       bool
+	decTrackPristine     bool
+	decTrackPosOn        bool
+	cgoNarrowDone        bool
 	packedRawKeys        bool
 	preferNormSketch     bool
 	statsDirtyMorph      bool
@@ -77,16 +106,22 @@ type Scratch struct {
 	statsDirtyNormSketch bool
 	statsDirtyB64Sketch  bool
 	morphemeDirty        bool
+	spectrumPending      uint8
+	windowMin, windowMax float64
+	spectrumRoleLUT      *[256]uint8
 	regionLaneIndex      uint8 // Physical index within the owning RegionScanner.
 	witnessReady         bool
-	cgoWitnessValid      bool
-	cgoWitnessVal        uint32
-	cgoWitnessNormLen    int32
+	zero                 *zeroSignalState // allocated only for explicit region certification
 	bitmapNorm           bool
 	legacyInitDone       bool
 	legacyChainsDirty    bool
 	legacyCatsDirty      bool
+	rawTrackClean        bool
 	decTrackClean        bool
+	fieldRole            FieldRole
+	fastPolicy           FastScalarPolicy
+	roleSkipSubs         uint64
+	lazyEOFSubs          uint64
 	decTrackProg         *Program
 	longestASCII         int
 	cachedRawEntropy     float64
@@ -100,6 +135,10 @@ func (p *Program) NewScratch() (*Scratch, error) {
 // Standalone Scratch reserves the documented default decoder capacity
 // up front. Region scanners own their lanes and grow each one on demand.
 func (p *Program) newScratch(regionLane bool) (*Scratch, error) {
+	return p.newScratchOpts(regionLane, regionLane)
+}
+
+func (p *Program) newScratchOpts(regionLane, filterEOF bool) (*Scratch, error) {
 	if p == nil || (p.db == nil && len(p.machines) == 0) {
 		return nil, errors.New("ragel.NewScratch: nil Program")
 	}
@@ -115,6 +154,7 @@ func (p *Program) newScratch(regionLane bool) (*Scratch, error) {
 	ns := p.totalStepSlots
 	sc := &Scratch{
 		regionLane:       regionLane,
+		filterEOF:        filterEOF,
 		rehsScratch:      rs,
 		ChainDepth:       make([]float32, nc),
 		ChainHits:        make([]uint16, nc),
@@ -128,11 +168,49 @@ func (p *Program) newScratch(regionLane bool) (*Scratch, error) {
 		sc.hitBuf = make([]minirehs.Match, 0, 128)
 		sc.initMatchHistory(nc, ns)
 	}
-	sc.rawTrack.init(nc, ns, p, p.newSubStates(regionLane))
+	sc.rawTrack.init(nc, ns, p, p.newSubStates(filterEOF))
+	if regionLane && p.reference != nil {
+		sc.references = new(trackReferences)
+		if p.viewTerms.literalReference != nil {
+			sc.references.literal = new(referenceLane)
+			if layout := p.viewTerms.layout; layout != nil {
+				v := sc.references
+				mem := new([5]referenceLayoutState)
+				for i, t := range []*referenceLane{&v.raw, &v.decoded, &v.percent, &v.escaped, v.literal} {
+					mem[i].plan = layout
+					mem[i].primary = i == 0
+					t.detail = &mem[i]
+				}
+			}
+		}
+	}
+	if regionLane && p.viewTerms.printable != 0 {
+		sc.printableStore = new(printableViews)
+	}
+	if regionLane && p.viewTerms.mapped != nil {
+		sc.mappedStorage = new(mappedPair)
+	}
+	if regionLane && p.viewTerms.variants != nil {
+		sc.variantStorage = new(variantViews)
+	}
+	if plan := p.viewTerms.scopes; regionLane && plan != nil {
+		sc.scopes = newScopeViews(plan, &p.machines[0].ac)
+	}
+	if def := p.viewTerms.envelope; regionLane && def != nil {
+		sc.envelopes = newEnvelopeViews(def, &p.machines[0].ac)
+	}
+	if regionLane && (len(p.viewTerms.bindings) != 0 || p.viewTerms.envelope != nil && p.viewTerms.envelope.escaped) {
+		d := make([]byte, p.viewTerms.jsonLimit+p.viewTerms.pctLimit)
+		if p.viewTerms.continuePlan != nil {
+			sc.followers = new(percentFollowers)
+		}
+		sc.escaped.data = d[:0:p.viewTerms.jsonLimit]
+		sc.percentTerms.data = d[p.viewTerms.jsonLimit:p.viewTerms.jsonLimit]
+	}
 	// Keep user factories in the same lane and call order, even if the
 	// corresponding transform is never taken.
-	sc.decTrack.dormant = p.newSubStates(regionLane)
-	sc.b64Track.dormant = p.newSubStates(regionLane)
+	sc.decTrack.dormant = p.newSubStates(filterEOF)
+	sc.b64Track.dormant = p.newSubStates(filterEOF)
 	if !regionLane {
 		sc.decTrack.ensure(p)
 		sc.b64Track.ensure(p)

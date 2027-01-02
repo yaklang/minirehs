@@ -61,7 +61,9 @@ func (r *RegionTopK) better(a, b RegionRank) bool {
 
 func (r *RegionTopK) drop(v float32) {
 	r.discarded++
-	r.peak = max(r.peak, v)
+	if v > r.peak {
+		r.peak = v
+	}
 }
 
 // Offer accepts a unique region index and a non-negative, finite score.
@@ -69,7 +71,74 @@ func (r *RegionTopK) drop(v float32) {
 // the returned slot with the candidate's features. That slot may be reused
 // on a subsequent eviction. Offer must not be called after Finish.
 func (r *RegionTopK) Offer(index int, score float32) (slot int, kept bool) {
-	return r.OfferWithPriority(index, score, 0)
+	if r.done {
+		panic("ragel: Offer after Finish")
+	}
+	if !validRegionScore(score) {
+		score = math.MaxFloat32
+	}
+	if len(r.priority) != 0 {
+		return r.offerPriority(index, score, 0)
+	}
+	n := len(r.heap)
+	c := r.config
+	full := c.MaxK > 0 && n >= c.MaxK
+	if n > 0 {
+		top := r.heap[0]
+		if full || n >= c.MinK && (score < c.ExpandAt || top.Score < c.ExpandAt) {
+			if score < top.Score || score == top.Score && index >= top.Index {
+				r.discarded++
+				if score > r.peak {
+					r.peak = score
+				}
+				return -1, false
+			}
+			r.discarded++
+			if top.Score > r.peak {
+				r.peak = top.Score
+			}
+			item := RegionRank{Index: index, Score: score, Slot: top.Slot}
+			heap := r.heap
+			i := 0
+			for child := 1; child < n; child = i*2 + 1 {
+				if child+1 < n {
+					a, b := heap[child], heap[child+1]
+					if a.Score > b.Score || a.Score == b.Score && a.Index < b.Index {
+						child++
+					}
+				}
+				ch := heap[child]
+				if !(score > ch.Score || score == ch.Score && index < ch.Index) {
+					break
+				}
+				heap[i] = ch
+				i = child
+			}
+			heap[i] = item
+			return item.Slot, true
+		}
+	} else if n >= c.MinK && score < c.ExpandAt {
+		r.discarded++
+		if score > r.peak {
+			r.peak = score
+		}
+		return -1, false
+	}
+	item := RegionRank{Index: index, Score: score, Slot: n}
+	r.heap = append(r.heap, item)
+	heap := r.heap
+	i := n
+	for i > 0 {
+		parent := (i - 1) >> 1
+		p := heap[parent]
+		if !(p.Score > score || p.Score == score && p.Index < index) {
+			break
+		}
+		heap[i] = p
+		i = parent
+	}
+	heap[i] = item
+	return n, true
 }
 
 // OfferWithPriority is like Offer, with a larger priority winning only
@@ -79,12 +148,19 @@ func (r *RegionTopK) Offer(index int, score float32) (slot int, kept bool) {
 // Storage for priorities is allocated on the first nonzero priority and
 // reused across resets. Supplying only zero priorities needs no storage.
 func (r *RegionTopK) OfferWithPriority(index int, score float32, priority uint32) (slot int, kept bool) {
+	if priority == 0 && len(r.priority) == 0 {
+		return r.Offer(index, score)
+	}
 	if r.done {
 		panic("ragel: Offer after Finish")
 	}
 	if !validRegionScore(score) {
 		score = math.MaxFloat32
 	}
+	return r.offerPriority(index, score, priority)
+}
+
+func (r *RegionTopK) offerPriority(index int, score float32, priority uint32) (slot int, kept bool) {
 	n := len(r.heap)
 	item := RegionRank{Index: index, Score: score, Slot: n}
 	if priority != 0 || len(r.priority) != 0 {
@@ -159,4 +235,13 @@ func (r *RegionTopK) Finish() []RegionRank {
 		r.done = true
 	}
 	return r.heap
+}
+
+// FinalRank returns an independent copy of the ordered entry at position i.
+// It never sorts or closes an open selection. A reset invalidates the order.
+func (r *RegionTopK) FinalRank(i int) (RegionRank, bool) {
+	if r == nil || !r.done || uint(i) >= uint(len(r.heap)) {
+		return RegionRank{}, false
+	}
+	return r.heap[i], true
 }

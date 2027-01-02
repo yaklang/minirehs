@@ -198,3 +198,71 @@ func TestSharedRegionsLifetime(t *testing.T) {
 		t.Fatal("syntax observer should require independent lanes", err)
 	}
 }
+
+func TestSharedRegionsLateCollection(t *testing.T) {
+	b := NewBuilder()
+	flag := b.Flag("blue")
+	b.RuleFlag(flag, b.Lit("blue"))
+	p, err := b.Compile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	for _, prog := range []*Program{p, p.PureGoView()} {
+		s, err := prog.NewRegionScanner()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var repeated *Scratch
+		next := 0
+		visit := func(i int, data []byte, sc *Scratch) {
+			if i != next || sc.TrackHasFlag(TrackRaw, flag) != bytes.Equal(data, []byte("blue")) {
+				t.Fatalf("stale visit %d, expected %d", i, next)
+			}
+			switch i {
+			case 32:
+				repeated = sc
+			case 33, 34:
+				if repeated == sc {
+					t.Fatal("shared a collision or different view")
+				}
+			case 35:
+				repeated = sc
+			case 37:
+				if sc != repeated {
+					t.Fatal("late equal field required a new lane")
+				}
+			}
+			next++
+		}
+		if err := s.Begin(0, StreamOptions{EnableInlineDecode: true}, RegionLimits{}, visit); err != nil {
+			t.Fatal(err)
+		}
+		if !s.ReuseUnobservedRegions() {
+			t.Fatal("sharing not enabled")
+		}
+		for i := 0; i < 32; i++ {
+			if ok, err := s.Push(i, []byte{byte(65 + i), byte(65 + i)}); !ok || err != nil {
+				t.Fatal(i, err)
+			}
+		}
+		for j, v := range []string{"blue", "brue", "blue", "blue", "navy", "blue"} {
+			mode := regionAuto
+			if j == 2 {
+				mode = regionLiteralPlus
+			}
+			if ok, err := s.push(32+j, []byte(v), mode); !ok || err != nil {
+				t.Fatal(j, err)
+			}
+		}
+		if stats, err := s.Finish(); err != nil || stats.Scanned != 38 || next != 38 {
+			t.Fatal(stats, err, next)
+		}
+		for _, d := range s.shared.data {
+			if d != nil {
+				t.Fatal("message retained after finish")
+			}
+		}
+		s.Close()
+	}
+}

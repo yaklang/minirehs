@@ -1,9 +1,6 @@
 package ragel
 
-import (
-	"bytes"
-	"errors"
-)
+import "errors"
 
 // FormSpec defines application/x-www-form-urlencoded projections. The
 // caller supplies action bits for each byte after form '+' translation.
@@ -16,17 +13,48 @@ type FormSpec struct {
 	MaxDepth, MaxPartBytes int
 }
 
+// The low lanes retain translated and wire tags. Keys and values share
+// framing, plus, fragment-start and padding actions. Key-only actions
+// sit below the folded symbol and exact-match row. They never interrupt
+// a run of value tags.
+const (
+	formActionPlus uint64 = 1 << (32 + iota)
+	formActionEnd
+	formActionWord
+	formActionPadding
+	formKeyEqual
+	formKeyQuestion
+	formKeyIndex
+
+	formKeyBoundary = formActionEnd | formKeyEqual
+	formKeyEvents   = formActionPlus | formKeyQuestion | formKeyIndex
+
+	formActionMask   = formActionPlus | formActionEnd | formActionWord | formActionPadding
+	formKeyFoldShift = 40
+	formKeyRowShift  = 48
+)
+
 // FormPlan is immutable. Only the optional index projection needs state
 // beyond a single pair. A nil FormIndex disables subscript projection.
 type FormPlan struct {
-	names             *NamePlan
-	objects           *EncodedObjectPlan
-	value             [256]uint16
-	root              byte
-	maxDepth, maxPart uint8
+	spelling            *SpellingPlan
+	valueClass          *ASCIIClassifier
+	valueWhen           uint64
+	assignment          *AssignmentPlan
+	names               *NamePlan
+	objects             *EncodedObjectPlan
+	value               [256]uint64
+	root                byte
+	literalPlus, padded bool
+	maxDepth, maxPart   uint8
+	native              *formPlanNative
 }
 
 func CompileFormPlan(s FormSpec) (*FormPlan, error) {
+	return compileFormPlan(s, false)
+}
+
+func compileFormPlan(s FormSpec, literalPlus bool) (*FormPlan, error) {
 	if s.MaxDepth < 0 || s.MaxDepth > len(FormIndex{}.Parts) || s.MaxPartBytes < 0 || s.MaxPartBytes > 255 ||
 		(s.MaxDepth > 0) != (s.MaxPartBytes > 0) || s.Root == '&' || s.Root == '+' {
 		return nil, errors.New("ragel: invalid form path bounds or root")
@@ -34,10 +62,30 @@ func CompileFormPlan(s FormSpec) (*FormPlan, error) {
 	if s.Names == nil {
 		s.Names, _ = CompileNamePlan(NameSpec{})
 	}
-	p := &FormPlan{names: s.Names, objects: s.Objects, value: s.ValueFlags, root: s.Root,
+	p := &FormPlan{names: s.Names, objects: s.Objects, root: s.Root,
 		maxDepth: uint8(s.MaxDepth), maxPart: uint8(s.MaxPartBytes)}
-	p.value['+'] = p.value[' ']
+	for c, v := range s.ValueFlags {
+		p.value[c] = uint64(v)
+	}
+	p.literalPlus = literalPlus
+	if literalPlus {
+		p.value['+'] |= formActionPlus
+	} else {
+		p.value['+'] = p.value[' '] | formActionPlus
+	}
+	p.value['&'] |= formActionEnd
+	p.value['='] |= formKeyEqual
+	p.value['?'] |= formKeyQuestion
+	p.value['-'] |= formKeyIndex
+	p.value['['] |= formKeyIndex
+	p.rebuildNative()
 	return p, nil
+}
+
+// CompileQueryPlan keeps literal pluses in the raw name, projected value
+// and Copy. Use CompileFormPlan when the query has form semantics.
+func CompileQueryPlan(spec FormSpec) (*FormPlan, error) {
+	return compileFormPlan(spec, true)
 }
 
 // FormPair holds offsets in the original input. End excludes '&'. Equal
@@ -46,6 +94,7 @@ func CompileFormPlan(s FormSpec) (*FormPlan, error) {
 // Name uses form '+' semantics. RawBase64Alphabet describes only the
 // alphabet (both letter cases and a digit must occur), not validity.
 type FormPair struct {
+	Spelling                                  SpellingFacts
 	Start, Equal, End                         int
 	Name                                      NameFacts
 	ValueFlags                                uint16
@@ -53,155 +102,122 @@ type FormPair struct {
 	Plus, Observed, Rooted, RawBase64Alphabet bool
 }
 
-// FormCursor borrows a single field collection. No reference outlives
-// the cursor. It saves the first few '+' positions while finding spans.
+// FormDetails distinguishes source spelling from the exact region being
+// projected. PaddingOnly describes one or two trailing equals signs after
+// a name, without deciding whether the whole fragment is encoded data.
+// Introduced records a leading question mark in the raw name.
+type FormDetails struct {
+	// ValueForms is the final state of the conditional raw-value classifier.
+	// ValueKnown distinguishes a committed rejection from no subscription.
+	ValueForms                                  uint64
+	ValueKnown                                  bool
+	KeyPlus, ValuePlus, PaddingOnly, Introduced bool
+}
+
+// FormCursor borrows a single collection. A compact cursor never owns a
+// lexer or an expression stack when no component grammar was requested.
 type FormCursor struct {
 	p          *FormPlan
 	data       []byte
-	pos        int
-	plus       [8]int
-	count      int
-	start, end int
-	overflow   bool
+	native     formCursorNative
+	projection *formComponents
+	formScan
 }
 
 func (p *FormPlan) Read(raw []byte) FormCursor {
 	return FormCursor{p: p, data: raw}
 }
 
-func (c *FormCursor) notePlus(i int) {
-	if c.count < len(c.plus) {
-		c.plus[c.count] = i
-		c.count++
-	} else {
-		c.overflow = true
+// ReadInto resets caller-owned cursor storage for raw while preserving
+// any attached FormBatchBuf.
+func (p *FormPlan) ReadInto(raw []byte, c *FormCursor) {
+	if c == nil {
+		return
+	}
+	ext := c.native.extBuf
+	*c = FormCursor{p: p, data: raw}
+	if ext != nil {
+		c.UseBatchBuf(ext)
 	}
 }
 
-// Copy copies [start,end) from the current pair, replacing only raw plus
-// bytes with spaces. It supports subspans (such as a value without the key).
-// dst must not overlap the input. No copy is performed on invalid bounds.
-// A long list of pluses resumes substitution at the first unsaved run.
+// Details is valid after a successful Next, until the next successful Next.
+func (c *FormCursor) Details() FormDetails { return c.details }
+
+// Copy materializes a span of the last pair. The destination must not
+// overlap the input. Invalid bounds leave dst untouched. When the inline
+// ledger fills, translate the remaining bytes while copying them, without
+// a second scan of the destination.
 func (c *FormCursor) Copy(dst []byte, start, end int) (changed, ok bool) {
+	return c.CopyWithEdits(dst, start, end, nil)
+}
+
+// CopyWithEdits records only actual substitutions during materialization.
+// The optional patch can be composed with an earlier width projection.
+// Positions are relative to this field. An invalid span does not emit edits.
+func (c *FormCursor) CopyWithEdits(dst []byte, start, end int, patch *SpellingPatch) (changed, ok bool) {
+	if patch != nil {
+		patch.reset(end - start)
+	}
 	if start < c.start || end < start || end > c.end || end-start > len(dst) {
 		return false, false
 	}
-	copy(dst, c.data[start:end])
+	if c.p == nil || c.p.literalPlus || c.count == 0 && c.extraAt == 0 {
+		copy(dst, c.data[start:end])
+		return false, true
+	}
+	split := end
+	if c.extraAt != 0 && c.extraAt < end {
+		split = max(start, c.extraAt)
+	}
+	copy(dst, c.data[start:split])
 	for _, pos := range c.plus[:c.count] {
 		if pos >= start && pos < end {
 			dst[pos-start] = ' '
+			if patch != nil {
+				patch.record(pos-start, '+')
+			}
 			changed = true
 		}
 	}
-	if c.overflow {
-		i := start
-		if c.count > 0 && c.plus[c.count-1] >= start {
-			i = c.plus[c.count-1] + 1
-		}
-		for i < end {
-			off := bytes.IndexByte(dst[i-start:end-start], '+')
-			if off < 0 {
-				break
+	for i := split; i < end; i++ {
+		ch := c.data[i]
+		if ch == '+' {
+			if patch != nil {
+				patch.record(i-start, ch)
 			}
-			i += off
-			dst[i-start] = ' '
+			ch = ' '
 			changed = true
-			i++
 		}
+		dst[i-start] = ch
 	}
 	return changed, true
 }
 
 // Next emits empty interior fragments but no extra field after a trailing
-// delimiter. A raw '=' or '&' cannot be introduced by decoding. Index
-// overflow invalidates that projection without losing any raw fields.
+// delimiter. Only raw delimiters affect framing. An invalid index cannot
+// invalidate the original field or a later projection.
 func (c *FormCursor) Next(out *FormPair, index *FormIndex) bool {
-	p, raw := c.p, c.data
-	i := c.pos
-	if i >= len(raw) {
-		return false
-	}
-	c.count, c.overflow = 0, false
-	c.start = i
-	*out = FormPair{Start: i, Equal: -1}
-	track := index != nil && p.maxDepth != 0
-	if index != nil {
-		index.reset(!track)
-	}
-	names := p.names
-	starts, state := names.starts|names.anchored, uint64(0)
-	var classes byte
-	for i < len(raw) {
-		ch := raw[i]
-		if ch == '&' || ch == '=' {
-			break
+	if x := c.projection; x != nil {
+		if c.pos == len(c.data) {
+			return false
 		}
-		classes |= names.key[ch].alphabet
-		if ch == '+' {
-			c.notePlus(i)
-			ch = ' '
+		start := c.pos
+		_ = x.start(start)
+		ok := c.read(c.p, c.data[start:], true, out, index, x, false)
+		n := c.end - start
+		if out.Equal >= 0 {
+			n--
 		}
-		sym := &names.key[ch]
-		if track && (ch == '[' || ch == '-' || index.open || index.afterJoin) {
-			index.observe(ch, p, out.Name.Shape)
-		}
-		out.Name.Shape += sym.shape
-		state = (state<<1&^names.anchored | starts) & sym.positions
-		starts = names.starts
-		if bits := state & names.hit; bits != 0 && out.Name.first == 0 {
-			out.Name.first = bits
-			out.Name.FirstShape = out.Name.Shape
-		}
-		i++
+		x.stream.stats.RawBytes += n
+		return ok
 	}
-	out.RawBase64Alphabet = classes == 7
-	out.Name.Exact = state&names.exact != 0
-	out.Name.Contains = out.Name.first != 0
-	if !out.Name.Contains {
-		out.Name.FirstShape = out.Name.Shape
-	}
-	if track && (index.open && !index.closed || index.afterJoin || i-out.Start > 255) {
-		index.Invalid = true
-	}
-	if i < len(raw) && raw[i] == '=' {
-		out.Equal = i
-		i++
-		n := -1
-		if p.objects != nil && i < len(raw) && raw[i] == '%' {
-			var extra bool
-			n, extra, out.AssignmentDepth = p.objects.fieldEnd(raw[i:], '&')
-			c.overflow = c.overflow || extra
-		}
-		if n >= 0 {
-			i += n
-		} else {
-			out.Observed = true
-			if p.root != 0 && i < len(raw) && raw[i] == p.root {
-				out.Rooted = true
-				i++
-			}
-			var flags uint16
-			for i < len(raw) {
-				ch := raw[i]
-				if ch == '&' {
-					break
-				}
-				if ch == '+' {
-					c.notePlus(i)
-				}
-				flags |= p.value[ch]
-				i++
-			}
-			out.ValueFlags = flags
+	if c.native.extBuf != nil && c.p.spelling == nil {
+		if ok, handled := c.nextNative(out, index); handled {
+			return ok
 		}
 	}
-	out.Plus = c.count > 0 || c.overflow
-	out.End, c.end = i, i
-	if i < len(raw) {
-		i++
-	}
-	c.pos = i
-	return true
+	return c.read(c.p, c.data[c.pos:], true, out, index, nil, false)
 }
 
 // FormIndex holds a bounded sequence of bracketed members, decimal
@@ -277,4 +293,16 @@ func (s *FormIndex) observe(c byte, plan *FormPlan, shape uint32) {
 		part.Slot = part.Slot*10 + uint32(c-'0')
 		part.Width++
 	}
+}
+
+// WithValueForms subscribes to a raw value DFA only when at least one of
+// the required spelling outputs was committed by the corresponding key.
+// A bare key never activates it. The original plan remains unchanged.
+func (p *FormPlan) WithValueForms(required uint64, value *ASCIIClassifier) (*FormPlan, error) {
+	if p == nil || p.spelling == nil || p.spelling.text == nil || p.spelling.text.forms == nil || required == 0 || value == nil || len(value.next) < 2 {
+		return nil, errors.New("ragel: value forms need a key classifier, output mask and value classifier")
+	}
+	n := *p
+	n.valueWhen, n.valueClass = required, value
+	return &n, nil
 }

@@ -8,8 +8,11 @@ static inline void raw_compile_pairs(ragel_c_prog *p) {
     for (int x = 0; x < 128; ++x)
         count += tr[a[x]] != 0;
     p->raw_nonascii_starts = 0;
-    for (int x = 128; x < 256; ++x)
-        p->raw_nonascii_starts |= tr[a[x]] != 0;
+    for (int x = 128; x < 256; ++x) {
+        unsigned c = a[x];
+        uint16_t v = c < p->ac_ascii_stride ? tr[c] : p->ac_trans_hi16[c - p->ac_ascii_stride];
+        p->raw_nonascii_starts |= v != 0;
+    }
     p->raw_dense = count > 8;
     if (!p->raw_dense)
         return;
@@ -19,7 +22,7 @@ static inline void raw_compile_pairs(ragel_c_prog *p) {
             continue;
         uint8_t tag = (uint8_t)(1u << (x & 7));
         for (int y = 0; y < 128; ++y) {
-            uint16_t t = tr[((uint32_t)(s & 0x7fff) * p->ac_stride) + a[y]];
+            uint16_t t = tr[((uint32_t)(s & 0x7fff) * p->ac_ascii_stride) + a[y]];
             if (s < 0x8000 && t < 0x8000 && t == tr[a[y]])
                 continue;
             p->raw_first_lo[x & 15] |= tag;
@@ -70,6 +73,27 @@ static const uint8_t raw_high[16] = {1, 2, 4, 8, 16, 32, 64, 128, 0, 0, 0, 0, 0,
 // Spaces and newlines after the last nonblank stay pending across blocks.
 static inline void raw_observe(ragel_c_scan_state *st, const uint8_t *data, int32_t i, uint32_t ws,
                                uint32_t spaces, uint32_t nl, uint32_t qb, uint32_t valid) {
+    if (valid) {
+        if ((ws & valid) == 0) {
+            st->ws_run = 0;
+            if (st->line_state == 1) st->indented_lines++;
+            st->line_state = 2;
+        } else {
+            for (uint32_t m = valid, k = 0; m; m >>= 1, k++) {
+                if (ws & (UINT32_C(1) << k)) {
+                    uint8_t b = data[k];
+                    int32_t run = ++st->ws_run;
+                    if (run > st->max_ws_run) st->max_ws_run = run;
+                    if (b == '\n') st->line_state = 0;
+                    else if ((b == ' ' || b == '\t') && st->line_state == 0) st->line_state = 1;
+                } else {
+                    st->ws_run = 0;
+                    if (st->line_state == 1) st->indented_lines++;
+                    st->line_state = 2;
+                }
+            }
+        }
+    }
     uint32_t plain = valid & ~ws;
     if (plain) {
         uint32_t last = 31u - (uint32_t)__builtin_clz(plain);
@@ -181,7 +205,10 @@ static RAGEL_NOINLINE int32_t raw_prefix_blocks(const ragel_c_prog *p, const uin
                     break;
                 j = (uint32_t)__builtin_ctz(live);
             }
-            uint16_t tr = trans[(state * p->ac_stride) + map[data[i + j]]];
+            unsigned sym = map[data[i + j]];
+            uint16_t tr = sym < p->ac_ascii_stride
+                ? trans[((size_t)state * p->ac_ascii_stride) + sym]
+                : p->ac_trans_hi16[((size_t)state * p->ac_hi_stride) + (sym - p->ac_ascii_stride)];
             if (tr >= 0x8000) {
                 raw_observe(st, data + i, i, ws, spaces, nl, qb, (UINT32_C(1) << j) - 1);
                 st->ac_state = (int32_t)state;

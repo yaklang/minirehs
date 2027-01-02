@@ -47,38 +47,70 @@ func CompileEncodedObjectPlan(s EncodedObjectSpec) (*EncodedObjectPlan, error) {
 	return p, nil
 }
 
+// objectHead commits a bounded lookahead to exactly one prefix. The
+// assignment scanner continues after that prefix, including its quote.
+func objectHead(b []byte) int {
+	if len(b) < 6 || b[0] != '%' {
+		return 0
+	}
+	switch b[1] {
+	case '7':
+		if b[2]|32 == 'b' && b[3] == '%' && b[4] == '2' && b[5] == '2' {
+			return 6
+		}
+	case '2':
+		if len(b) >= 10 && b[2] == '5' && b[3] == '7' && b[4]|32 == 'b' && b[5] == '%' && b[6] == '2' && b[7] == '5' && b[8] == '2' && b[9] == '2' {
+			return 10
+		}
+	}
+	return 0
+}
+
 func (p *EncodedObjectPlan) fieldEnd(b []byte, sep byte) (int, bool, uint8) {
-	if hasPrefixFoldBytes(b, "%7b%22") {
-		n, plus, ok := p.Scan(b, sep, false)
-		if n >= p.minSingle && ok {
+	head := objectHead(b)
+	if head == 0 {
+		return -1, false, 0
+	}
+	n, plus, ok := p.scan(b, sep, head == 10, head)
+	if ok {
+		if head == 6 && n >= p.minSingle {
 			return n, plus, 1
 		}
-		return n, plus, 0
-	}
-	if hasPrefixFoldBytes(b, "%257b%2522") {
-		n, plus, ok := p.Scan(b, sep, true)
-		if n >= p.minRepeated && ok {
+		if head == 10 && n >= p.minRepeated {
 			return n, plus, 2
 		}
-		return n, plus, 0
 	}
-	return -1, false, 0
+	return n, plus, 0
 }
 
 // Scan finds the raw end, a literal plus, and an assignment hint in
 // one field. Only '&' and ';' have object syntax. The caller can select
 // a minimum size after framing. The length limit never clips the field.
 func (p *EncodedObjectPlan) Scan(b []byte, sep byte, repeated bool) (end int, plus, hint bool) {
+	return p.scan(b, sep, repeated, 0)
+}
+
+// A validated object opener comprises %7B%22 or %257B%2522. Respect
+// vetoes for the projected prefix without feeding it a second time.
+func (p *EncodedObjectPlan) scan(b []byte, sep byte, repeated bool, head int) (end int, plus, hint bool) {
+	end = head
+	if head != 0 && (repeated && (p.repeated['{'] || p.repeated['"']) || !repeated && (p.single['%'] || p.single['7'] || p.single['"'])) {
+		goto tail
+	}
 	if p != nil && (sep == ';' || sep == '&') {
-		if repeated {
-			for end < len(b) && end < p.limit && b[end] != sep {
-				c := b[end]
-				end++
-				if c == '+' {
-					plus = true
-					hint = false
-					break
-				}
+		if head != 0 && !repeated {
+			// The last token of the committed prefix was a quote.
+			end, hint = p.assignment(b, end)
+		}
+		for end < len(b) && end < p.limit && b[end] != sep {
+			c := b[end]
+			end++
+			if c == '+' {
+				plus = true
+				hint = false
+				break
+			}
+			if repeated {
 				if c != '%' {
 					continue
 				}
@@ -93,38 +125,36 @@ func (p *EncodedObjectPlan) Scan(b []byte, sep byte, repeated bool) (end int, pl
 				}
 				hint = hint || x == '='
 				end += 4
+				continue
 			}
-		} else {
-			for end < len(b) && end < p.limit && b[end] != sep {
-				c := b[end]
-				end++
-				if c == '+' {
-					plus = true
-					hint = false
-					break
-				}
-				if c == '%' && len(b)-end >= 2 && b[end] == '2' && b[end+1]-'0' <= 9 {
-					c = ' ' + b[end+1] - '0'
-					end += 2
-				}
-				if p.single[c] {
-					hint = false
-					break
-				}
-				if c != '"' || hint || len(b)-end <= len(p.prefix) || !hasPrefixFoldBytes(b[end:], p.prefix) {
-					continue
-				}
-				end += len(p.prefix)
-				for end < len(b) && end < p.limit && isAlphaASCII(b[end]) {
-					end++
-				}
-				hint = end < len(b) && (b[end] == '=' || b[end] == '%' && hasPrefixFoldBytes(b[end:], "%3d"))
+			if c == '%' && len(b)-end >= 2 && b[end] == '2' && b[end+1]-'0' <= 9 {
+				c = ' ' + b[end+1] - '0'
+				end += 2
+			}
+			if p.single[c] {
+				hint = false
+				break
+			}
+			if c == '"' && !hint {
+				end, hint = p.assignment(b, end)
 			}
 		}
 	}
+tail:
 	for end < len(b) && b[end] != sep {
 		plus = plus || b[end] == '+'
 		end++
 	}
 	return end, plus, p != nil && hint && !plus && end <= p.limit
+}
+
+func (p *EncodedObjectPlan) assignment(b []byte, end int) (int, bool) {
+	if len(b)-end <= len(p.prefix) || !hasPrefixFoldBytes(b[end:], p.prefix) {
+		return end, false
+	}
+	end += len(p.prefix)
+	for end < len(b) && end < p.limit && isAlphaASCII(b[end]) {
+		end++
+	}
+	return end, end < len(b) && (b[end] == '=' || b[end] == '%' && hasPrefixFoldBytes(b[end:], "%3d"))
 }

@@ -124,7 +124,7 @@ func TestPercentForkProbe(t *testing.T) {
 		for _, end := range []int{at + 1, at + 2, at + 3, len(raw)} {
 			sd.decLimit = end
 			var ref StreamStats
-			step := decodeOneStep(raw[at:end], raw[:at], 0, false, false, false, false, false, false, -1, &ref)
+			step := decodeOneStep(nil, raw[at:end], raw[:at], 0, false, false, false, false, false, false, -1, &ref)
 			if sd.changesAt(raw, at, &stats) != step.changed {
 				t.Fatalf("probe mismatch at %x", raw[:end])
 			}
@@ -219,7 +219,7 @@ func TestOrdinaryDecodeStep(t *testing.T) {
 		for pass := 0; pass < 3; pass++ {
 			st := StreamStats{CommentHits: 1}
 			before := st
-			got := decodeOneStep(src, []byte("a+bc&d<e\\"), pass, true, true, true, true, true, true, 2, &st)
+			got := decodeOneStep(nil, src, []byte("a+bc&d<e\\"), pass, true, true, true, true, true, true, 2, &st)
 			want := decodeStepResult{consumed: 1, emitLen: 1, emit: [3]byte{asciiLowerLUT[i]}}
 			if got != want || !reflect.DeepEqual(st, before) {
 				t.Fatalf("ordinary byte %#x changed pass %d: %+v", i, pass, got)
@@ -247,24 +247,34 @@ func TestBase64CandidateHistogram(t *testing.T) {
 		}
 		sc.finishHistogram(len(raw))
 		for _, limit := range []int{12, 16, 24, 64, 679, 680, 681, len(raw)} {
-			var t0 b64Tracker
-			t0.reset()
-			for i, b := range raw[:min(len(raw), limit)] {
-				t0.step(b, i, i%2 == 0)
-			}
-			t1 := t0
-			var a, b [512]byte
-			s0, s1 := sc.Stats, sc.Stats
-			f0 := t0.finish(raw, limit, &a, &s0, false)
-			f1 := t1.finish(raw, limit, &b, &s1, true)
-			if f0 != f1 || t0 != t1 || s0.B64Len != s1.B64Len || a != b {
-				t.Fatalf("Base64 projection changed for length %d limit %d", len(raw), limit)
+			for _, usePfx := range []bool{false, true} {
+				var t0 b64Tracker
+				if usePfx {
+					t0.resetWithPrefix([3]byte{'e', 'y', 'J'}, 3)
+				} else {
+					t0.reset()
+				}
+				for i, b := range raw[:min(len(raw), limit)] {
+					t0.step(b, i, i%2 == 0)
+				}
+				t1 := t0
+				var a, b [512]byte
+				s0, s1 := sc.Stats, sc.Stats
+				f0 := t0.finish(raw, limit, &a, &s0, false)
+				f1 := t1.finish(raw, limit, &b, &s1, true)
+				if f0 != f1 || t0 != t1 || s0.B64Len != s1.B64Len || a != b {
+					t.Fatalf("Base64 projection changed for length %d limit %d pfx=%v", len(raw), limit, usePfx)
+				}
 			}
 		}
 	}
 }
 
 func TestBase64ResumeAfterPaddingAndJWT(t *testing.T) {
+	prevPfx, _ := Base64PriorityPrefix()
+	SetBase64PriorityPrefix([3]byte{'e', 'y', 'J'})
+	defer SetBase64PriorityPrefix(prevPfx)
+
 	b := NewBuilder()
 	b.GateToggle(CtxMarkdownFence, b.Lit("\x60\x60\x60"))
 	b.RuleFlag(b.Flag("text"), b.Lit("text"))
@@ -293,9 +303,9 @@ func TestBase64ResumeAfterPaddingAndJWT(t *testing.T) {
 					t.Fatal(err)
 				}
 				if got.Stats != want.Stats || !bytes.Equal(got.B64Bytes(), want.B64Bytes()) ||
-					got.b64State.jwtMatched != want.b64State.jwtMatched ||
-					got.b64State.jwtMatched && (got.b64State.jwtStart != want.b64State.jwtStart || got.b64State.jwtEnd != want.b64State.jwtEnd || got.b64State.jwtInFence != want.b64State.jwtInFence) {
-					t.Fatalf("padding=%d token=%d limit=%d changed Base64 or JWT evidence", pad, len(token), limit)
+					got.b64State.pfxMatched != want.b64State.pfxMatched ||
+					got.b64State.pfxMatched && (got.b64State.pfxStart != want.b64State.pfxStart || got.b64State.pfxEnd != want.b64State.pfxEnd || got.b64State.pfxInFence != want.b64State.pfxInFence) {
+					t.Fatalf("padding=%d token=%d limit=%d changed Base64 or priority-prefix evidence", pad, len(token), limit)
 				}
 			}
 		}
@@ -303,6 +313,10 @@ func TestBase64ResumeAfterPaddingAndJWT(t *testing.T) {
 }
 
 func TestWholeTokenBase64Parity(t *testing.T) {
+	prevPfx, _ := Base64PriorityPrefix()
+	SetBase64PriorityPrefix([3]byte{'e', 'y', 'J'})
+	defer SetBase64PriorityPrefix(prevPfx)
+
 	b := NewBuilder()
 	hits := b.Slot("hits")
 	b.OnMatch(b.Lit("yield"), func(c *ActionCtx) { c.AddSlot(hits, 1) })
@@ -336,7 +350,7 @@ func TestWholeTokenBase64Parity(t *testing.T) {
 				splitA, repA := got.Base64Boundary()
 				splitB, repB := want.Base64Boundary()
 				if got.Stats != want.Stats || got.Slot(hits) != want.Slot(hits) || splitA != splitB || repA != repB ||
-					!bytes.Equal(got.B64Bytes(), want.B64Bytes()) || got.b64State.jwtMatched != want.b64State.jwtMatched ||
+					!bytes.Equal(got.B64Bytes(), want.B64Bytes()) || got.b64State.pfxMatched != want.b64State.pfxMatched ||
 					got.Stats.B64Len > 0 && got.b64State.bestFrom != want.b64State.bestFrom {
 					t.Fatalf("prefix=%d bytes=%d limit=%d changed token evidence", len(prefix), len(raw), n)
 				}
@@ -431,6 +445,89 @@ func TestPercentHexAlphabet(t *testing.T) {
 		}
 		if got := unhexByte(byte(b)); got != want || isHexByte(byte(b)) != (want >= 0) {
 			t.Fatalf("hex byte %02x: digit %d valid %t, want %d", b, got, isHexByte(byte(b)), want)
+		}
+	}
+}
+
+func TestBase64WordPreview(t *testing.T) {
+	tags := Base64WordTags()
+	for _, s := range []string{
+		"", "a", "abcdefghijklmnop", "ABCDEF0123456789", "AbCdEf01234567890",
+		"bGlnaHQgYmx1ZSBza3kgYW5kIGdyZWVuIHRyZWVz",
+		strings.Repeat("QUFC", 175) + "a", "a" + strings.Repeat("QUFC", 200),
+		strings.Repeat("YWJj", 8), strings.Repeat("YWJj", 7) + "IGQ",
+		strings.Repeat("YWJj", 7) + "IGQ_", strings.Repeat("YWJj", 7) + "KG4-",
+	} {
+		b := []byte(s)
+		var bucket byte
+		for _, c := range b {
+			bucket |= tags[c]
+		}
+		var tracker b64Tracker
+		tracker.reset()
+		for i, c := range b {
+			tracker.step(c, i, false)
+		}
+		var buf [512]byte
+		var stats StreamStats
+		tracker.finish(b, len(b), &buf, &stats, false)
+		if Base64WordPreview(b, bucket|0xf8) != (stats.B64Len > 0) {
+			t.Fatalf("preview disagrees at length %d", len(s))
+		}
+	}
+}
+
+// A block may contain ordinary leads before the first substitution. The
+// suffix proving a lead literal can extend past the block, and a substitution
+// can create a new neighbor for that same byte in the following queue.
+func TestDecodeQueueLiteralPrefixParity(t *testing.T) {
+	b := NewBuilder()
+	calls := b.Slot("calls")
+	type event struct {
+		track                TrackKind
+		start, end, from, to int
+	}
+	var events []event
+	b.OnMatch(b.Lit("!"), func(c *ActionCtx) {
+		c.AddSlot(calls, 1)
+		events = append(events, event{c.Track(), c.MatchStart(), c.MatchEnd(), c.RawStart(), c.RawEnd()})
+	})
+	p, err := b.Compile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	q := p.PureGoView()
+	got, want := newContentScratch(t, p), newContentScratch(t, q)
+	opts := StreamOptions{EnableInlineDecode: true, EnableSketch12: true, CollectMorphology: true, EnableWindowEntropy: true}
+	for lane := 0; lane < 16; lane++ {
+		for _, n := range []int{0, 1072, decodeStageBufCap - 16} {
+			prefix := "%41" + strings.Repeat("b", n+lane+15)
+			for _, fragment := range []string{
+				"%26%2561mp;!%2521", " & note\tline%252520item!",
+				"<note>雪!%26amp;", "café\nnext & day!%2521",
+			} {
+				raw := []byte(prefix + fragment + strings.Repeat("page & part%20two! ", 72))
+				// End inside a lead, at a callback boundary, or after live drains.
+				for _, budget := range []int{len(prefix) + 2, len(prefix) + len(fragment), len(raw)} {
+					opts.MaxDecodeBytes = budget
+					events = nil
+					ctx, err := p.ScanStream(raw, 0, opts, got)
+					if err != nil {
+						t.Fatal(err)
+					}
+					native := events
+					events = nil
+					ref, err := q.ScanStream(raw, 0, opts, want)
+					if err != nil {
+						t.Fatal(err)
+					}
+					checkNativeSpan(t, got, want, calls, len(raw), budget)
+					if ctx != ref || !reflect.DeepEqual(native, events) {
+						t.Fatalf("context or callbacks differ at lane %d, length %d, budget %d", lane, len(raw), budget)
+					}
+				}
+			}
 		}
 	}
 }

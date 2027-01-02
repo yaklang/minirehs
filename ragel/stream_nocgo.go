@@ -16,13 +16,14 @@ func (p *Program) c99NormOut(_ *Scratch) int                            { return
 func (p *Program) stepC99DecoderByte(_ *Scratch, _ []byte, _ int, _ bool, _ *int) int {
 	return 0
 }
+func (p *Program) syncC99DecodeCounters(_ *Scratch)                     {}
 func (p *Program) finishC99Decoder(_ *Scratch, _ bool, _ *int, _ *bool) {}
 
 func (p *Program) marshalC99RawIn(_ *Scratch, _ int, _ *StreamOptions, _ *scanLoopVars, _ bool) c99AutoMasks {
 	return c99AutoMasks{}
 }
 
-func (p *Program) prepareFusedDecC99(_ *Scratch, _ ContextFlag, _ *StreamOptions) {}
+func (p *Program) prepareFusedDecC99(_ *Scratch, _ ContextFlag, _ *StreamOptions, _ bool) {}
 
 func (p *Program) unmarshalC99RawOut(_ []byte, _ *Scratch, startI int, _ *StreamOptions, _ *scanLoopVars, _ c99AutoMasks) int {
 	return startI
@@ -36,10 +37,17 @@ func (p *Program) runC99TrackFast(_ []byte, cur, _ int, _ *Scratch, _ *trackRunt
 	return cur, false
 }
 
-func (p *Program) runC99ArenaFast(_ [][]byte, _ []*Scratch, _ []scanLoopVars, _ *StreamOptions) {
+func (p *Program) setC99JobFlags(_ *Scratch, _ FastScalarPolicy, _, _ bool) {}
+
+func (p *Program) checkC99FastCertified(_ *Scratch, _ bool) (ScalarClass, bool) {
+	return ScalarNone, false
 }
 
-func (p *Program) runC99Batch8Fast(_ [][]byte, _ []*Scratch, _ []scanLoopVars, _ []c99AutoMasks, _ *StreamOptions) {
+func (p *Program) finishArenaCleanC99(_ []byte, _ *StreamOptions, _ *Scratch, _ *scanLoopVars) bool {
+	return false
+}
+
+func (p *Program) runC99ArenaFast(_ [][]byte, _ []*Scratch, _ []scanLoopVars, _ []bool, _ *StreamOptions) {
 }
 
 func (p *Program) runC99TracksBatchFast(_ []*Scratch, _ []scanLoopVars, _ []c99TrackJob) {
@@ -49,12 +57,9 @@ func (p *Program) rawPrefix(data []byte, sc *Scratch, lv *scanLoopVars) int { re
 
 func (p *Program) ensureMorphemeC99(_ *Scratch, _ []byte) {}
 
-func (p *Program) setC99ZeroSignalRejectFlags(_ *[FlagWords]uint64) {}
+type nativeRegionStart struct{}
 
-func computeWitness16C99(s []byte) uint32 { return computeWitness16(s) }
-
-func (p *Program) armC99ZeroSigLane(_ *Scratch, _ *StreamOptions, _ regionMode) {}
-
-func (p *Program) tryUnmarshalC99ZeroSig(_ *Scratch, _ ContextFlag, _ *StreamOptions) bool {
-	return false
+func (p *Program) compileNativeStart(_ *StreamOptions, _ *regionKernel) *nativeRegionStart {
+	return nil
 }
+func (*nativeRegionStart) launch(_ *Scratch, _ *scanLoopVars) c99AutoMasks { return c99AutoMasks{} }

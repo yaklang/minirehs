@@ -129,24 +129,75 @@ type Builder struct {
 	machines        []machineSpec
 	numFlags        int
 	factWord        uint32
-	factIndex       uint8
+	factIndex       uint8 // one-based word for ObserveLiterals
+	observedMasks   []literalBinding
+	reference       *ReferencePlan
+	viewTerms       viewTermPlan
+	following       []followingBinding
+	chainEdges      []chainEdgeBinding
+	neighborhoods   []neighborhoodBinding
+	contexts        []contextBinding
+	anchors         []anchorBinding
+	classifiers     []trackBinding
+	endings         []endingBinding
+	windows         []windowBinding
+	prefixTally     *prefixTable
+	trackStarts     [3]uint64
+	passiveUsed     [FlagWords]uint8
+	lexical         []lexicalBinding
+	lineReducers    []lineReducerSlot
+	bounds          []*LiteralBoundsPlan
+	octets          *OctetSelection
 	flagNames       []string
 	numSlots        int
 	slotNames       []string
 	numRegs         int
 	regNames        []string
+	passiveRegMask  [2]uint64
 	parallelDFAs    []parallelDFASpec
 	trackStateSpecs []trackStateSpec
+	subEOFGuards    map[SubMachineID]SubEOFGuard
 	regionEOF       func(*ActionCtx, uint64, uint64) uint64
 	modules         []string
 	runePrefixes    bool
 	acLookbehind    bool
 
-	morphWordByStr  map[string]MorphemeVocabID
-	morphVocab      []morphVocabSpec
-	numMorphClasses int
-	morphClassNames []string
-	morphRules      []morphRuleSpec
+	morphWordByStr      map[string]MorphemeVocabID
+	morphVocab          []morphVocabSpec
+	numMorphClasses     int
+	morphClassNames     []string
+	morphRules          []morphRuleSpec
+	enclBadLinks        []string
+	enclCellPlan        *TextPlan
+	decodeSplitPrefixes []string
+}
+
+// DecodeSplitPrefixes registers lowercase ASCII-alpha prefixes (lengths 1..15,
+// up to 32 unique entries) across which embedded tab/CR/LF control bytes before
+// a ':' delimiter are folded away during inline normalization. When empty, no
+// prefix-internal control-byte folding occurs.
+func (b *Builder) DecodeSplitPrefixes(prefixes ...string) {
+	for _, s := range prefixes {
+		if s != "" {
+			b.decodeSplitPrefixes = append(b.decodeSplitPrefixes, s)
+		}
+	}
+}
+
+// ExcludeEnclosureSchemes registers lowercase URI scheme prefixes (e.g.
+// "javascript:") that disqualify markdown link-title enclosure context.
+func (b *Builder) ExcludeEnclosureSchemes(schemes ...string) {
+	for _, s := range schemes {
+		if s != "" {
+			b.enclBadLinks = append(b.enclBadLinks, s)
+		}
+	}
+}
+
+// ObserveEnclosureCells attaches an immutable TextPlan evaluated over bounded
+// delimiter spans surrounding completed unfenced chains.
+func (b *Builder) ObserveEnclosureCells(plan *TextPlan) {
+	b.enclCellPlan = plan
 }
 
 // NewBuilder creates an empty Ragel-style operator chain compiler builder.

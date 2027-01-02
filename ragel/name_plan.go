@@ -16,6 +16,7 @@ type NamePlan struct {
 	key                          [256]nameByte
 	starts, anchored, hit, exact uint64
 	words                        []uint64
+	width                        []uint8
 }
 type nameByte struct {
 	positions         uint64
@@ -47,10 +48,6 @@ func CompileNamePlan(s NameSpec) (*NamePlan, error) {
 			p.key[i].shape = 1 << 16
 		case c >= '0' && c <= '9' || c == '_':
 			p.key[i].shape = 1 << 24
-		default:
-			if !cookieNameOctet(c) {
-				p.key[i].invalid = 1
-			}
 		}
 	}
 	n := 0
@@ -77,6 +74,7 @@ func CompileNamePlan(s NameSpec) (*NamePlan, error) {
 			}
 			if group == 0 {
 				p.words = append(p.words, 1<<(n-1))
+				p.width = append(p.width, uint8(len(w)))
 				p.hit |= 1 << (n - 1)
 			} else {
 				p.exact |= 1 << (n - 1)
@@ -118,6 +116,13 @@ type NameFacts struct {
 // Ties are allowed. A Special match also ends the search.
 func (p *NamePlan) First(f NameFacts, i int) bool {
 	return uint(i) < uint(len(p.words)) && f.first&p.words[i] != 0
+}
+
+// WholeFirst reports whether the earliest match for Contains pattern i
+// covers the entire name. Length is the original byte width used to
+// produce f (including '+' bytes when using form translation).
+func (p *NamePlan) WholeFirst(f NameFacts, i, length int) bool {
+	return p.First(f, i) && length == int(p.width[i])
 }
 
 // Inspect classifies an isolated name, with no form or URI conversion.

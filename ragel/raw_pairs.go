@@ -132,7 +132,7 @@ func (s *RegionScanner) ScanRawFlags(inputs [][]byte, dst [][FlagWords]uint64) (
 	}
 	p := s.program
 	if p == nil || p.rawPairs == nil || p.rawPairs.flagStop == nil ||
-		s.visit != nil || s.syntax.active() || len(inputs) > len(s.data) || len(inputs) != len(dst) {
+		s.active() || s.syntax.active() || len(inputs) > len(s.data) || len(inputs) != len(dst) {
 		return RegionStats{}, false
 	}
 	sc := s.lanes[0]

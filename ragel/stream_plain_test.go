@@ -2,6 +2,7 @@ package ragel
 
 import (
 	"bytes"
+	"slices"
 	"testing"
 
 	"github.com/yaklang/minirehs"
@@ -25,6 +26,11 @@ func newProductPrefixTest(t testing.TB) *productPrefixTest {
 }
 
 func productPrefixMachine(t testing.TB, large bool) *productPrefixTest {
+	t.Helper()
+	return configuredProductPrefixMachine(t, large, nil)
+}
+
+func configuredProductPrefixMachine(t testing.TB, large bool, configure func(*Builder, SlotID, FlagID, ChainID)) *productPrefixTest {
 	t.Helper()
 	b := NewBuilder()
 	count, events := b.Slot("count"), b.Slot("events")
@@ -66,6 +72,9 @@ func productPrefixMachine(t testing.TB, large bool) *productPrefixTest {
 	b.OnMatch(b.Lit("archer"), func(c *ActionCtx) { c.AddSlot(events, 7) })
 	b.OnMatch(b.Lit("orchard"), func(c *ActionCtx) { c.AddSlot(events, 11) })
 	chain := b.Chain("sequence", 0, b.Lit("begin"), b.Lit("end"))
+	if configure != nil {
+		configure(b, events, run, chain)
+	}
 	if large {
 		b.RuleCount(events, 3, b.Re("fk[0369]+nt", minirehs.FlagCaseless))
 		b.RuleCount(events, 1, b.GuardOffsetBelowReg(last, 31, b.LitI("memo")))
@@ -138,6 +147,67 @@ func (x *productPrefixTest) check(t *testing.T, data []byte, ctx ContextFlag, op
 			a.TrackChainHits(tr, x.chain) != c.TrackChainHits(tr, x.chain) ||
 			a.TrackUnfencedHits(tr, x.chain) != c.TrackUnfencedHits(tr, x.chain) {
 			t.Fatalf("n=%d cap=%d track=%d", len(data), opt.MaxDecodeBytes, tr)
+		}
+	}
+}
+
+// A suffix may share a final state with an exact literal, a guard, or
+// a callback. The next byte can also finish a separate output. Neither
+// a failed pair nor a native handoff may lose or repeat the first write.
+func TestProductPairLocalOutputs(t *testing.T) {
+	for _, large := range []bool{false, true} {
+		x := configuredProductPrefixMachine(t, large, func(b *Builder, events SlotID, run FlagID, chain ChainID) {
+			b.RuleCount(events, 1, b.LitI("lake"))
+			b.RuleCount(events, 1, b.LitI("lakes"))
+			b.RuleFlag(run, b.Lit("North"))
+			b.RuleCount(events, -3, b.GuardNotInFence(b.LitI("orth")))
+			b.RuleCount(events, 5, b.GuardFlagClear(run, b.LitI("norths")))
+			b.RuleCount(events, 7, b.GuardTrack(TrackMaskDecoded, b.LitI("bay")))
+			b.RuleCount(events, 11, b.GuardChainUnfencedHit(chain, b.LitI("park")))
+			b.RuleCount(events, 13, b.LitI("days"))
+			b.OnMatch(b.Lit("laked"), func(c *ActionCtx) {
+				c.SetSlot(events, 3*c.Slot(events)+int32(c.MatchEnd()))
+			})
+		})
+		opt := x.modes[1]
+		opt.CollectChainPositions = true
+		for pad := 48; pad < 52; pad++ {
+			data := append(bytes.Repeat([]byte("b"), pad), "lakes laked Norths norths beginend park %62ay days "...)
+			data = append(data, bytes.Repeat([]byte("lakes Norths "), 6)...)
+			for _, ctx := range []ContextFlag{0, CtxMarkdownFence} {
+				for _, budget := range []int{0, pad - 1, pad + 4, pad + 5, pad + 41, len(data)} {
+					opt.MaxDecodeBytes = budget
+					x.check(t, data, ctx, opt)
+					checkNativeSpan(t, x.fast, x.slow, x.events, len(data), opt.MaxDecodeBytes)
+					for tr := TrackRaw; tr <= TrackBase64; tr++ {
+						a, ok := x.fast.TrackChainPositions(tr)
+						b, want := x.slow.TrackChainPositions(tr)
+						if a != b || ok != want {
+							t.Fatalf("chain positions at %d, track %d", pad, tr)
+						}
+					}
+				}
+			}
+			// Stop the C track at each possible cut, including between
+			// consecutive outputs, and compare to an unsplit scalar run.
+			step := func(p *Program, sc *Scratch, cut int) *trackRuntime {
+				tr := &sc.rawTrack
+				tr.reset(p.numChains, p.totalStepSlots, 0, p, 0)
+				tr.positions.reset(true)
+				p.stepTrackSlice(sc, tr, TrackRaw, data, data, 0, cut)
+				p.stepTrackSlice(sc, tr, TrackRaw, data, data, cut, len(data))
+				return tr
+			}
+			want := step(x.scalar, x.slow, 0)
+			for cut := 0; cut <= len(data); cut++ {
+				got := step(x.stream, x.fast, cut)
+				if got.flags != want.flags || got.unfFlags != want.unfFlags || got.slots != want.slots ||
+					got.regs != want.regs || got.positions != want.positions || got.acState != want.acState ||
+					got.activeProdMask != want.activeProdMask || !slices.Equal(got.prodStates, want.prodStates) ||
+					!slices.Equal(got.chainArena, want.chainArena) {
+					t.Fatalf("local output mismatch at pad=%d cut=%d large=%t", pad, cut, large)
+				}
+			}
 		}
 	}
 }
@@ -938,5 +1008,32 @@ func TestWindowEntropyOverlap(t *testing.T) {
 		}
 		check(flat)
 		check(distinct)
+	}
+}
+
+func TestWindowEntropyHalfHistory(t *testing.T) {
+	x := newProductPrefixTest(t)
+	// The same value occurs again just outside each window. Make a
+	// single pair repeat across the boundary of two adjacent halves.
+	// A stale tag or a dropped lane changes that window's minimum.
+	text := bytes.Repeat([]byte("BCDEFGHIJKLMnopqrstuvwxy"), 22)
+	for half := 0; half < 41; half++ {
+		for lane := 0; lane < 12; lane++ {
+			at := 12*half + lane
+			raw := bytes.Clone(text[:504])
+			raw[at+12] = raw[at]
+			x.check(t, raw, 0, x.modes[1])
+		}
+	}
+	// Exercise the single-group boundary, the longest run and the
+	// change of stride. A callback ends the current committed span.
+	for _, n := range []int{71, 72, 73, 503, 504, 505, 512, 513} {
+		for _, split := range []int{0, 69, 70, 71, 72, 83, 287, 407} {
+			raw := bytes.Repeat([]byte("MMMMMMNNNOPPQQRRRTTTTUUV"), 22)[:n:n]
+			if split+2 <= n {
+				copy(raw[split:], "AS")
+			}
+			x.check(t, raw, 0, x.modes[1])
+		}
 	}
 }

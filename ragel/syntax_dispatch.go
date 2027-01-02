@@ -128,6 +128,12 @@ func (s *SyntaxState) end() {
 		s.metrics.finish(s)
 	}
 	v.disambiguate(s.opts.Languages, s.upperHead, s.terminated)
+	if s.opts.HTMLAttributes && s.htmlAttributes != nil {
+		s.htmlAttributes.finish(s)
+	}
+	if s.opts.ResourceRelations && s.resources != nil {
+		s.resources.finish(s)
+	}
 }
 
 // Cross-language evidence is local to a field. An explicit embedded

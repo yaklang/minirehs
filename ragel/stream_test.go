@@ -222,6 +222,10 @@ func TestStreamNestedSubMachinesFCallFRetFGotoFHold(t *testing.T) {
 }
 
 func TestStreamMultiLayerInlineDecodeLookaheadAndBase64(t *testing.T) {
+	prevPfx, _ := ragel.Base64PriorityPrefix()
+	ragel.SetBase64PriorityPrefix([3]byte{'e', 'y', 'J'})
+	defer ragel.SetBase64PriorityPrefix(prevPfx)
+
 	b := ragel.NewBuilder()
 	fXSS := b.Flag("xss_decoded")
 	fTraversal := b.Flag("traversal")

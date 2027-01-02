@@ -9,6 +9,7 @@ import (
 
 func TestDecodedTokenBoundaries(t *testing.T) {
 	b := ragel.NewBuilder()
+	b.DecodeSplitPrefixes("javascript", "vbscript", "http", "https", "data", "file", "ftp", "gopher", "ldap", "ldaps", "jar", "rmi", "dict", "php")
 	key := b.Chain("attribute", 0, ragel.Step(b.GuardPrevInSet(ragel.BuildByteSetMask(" \t\n\r"), b.Lit("class="))))
 	p, err := b.Compile()
 	if err != nil {

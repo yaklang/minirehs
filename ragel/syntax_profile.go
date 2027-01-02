@@ -35,8 +35,10 @@ var fieldLog2 = func() (x [4097]float64) {
 	return
 }()
 
-func fieldCountLog2(n uint32) float64 {
-	if n < uint32(len(fieldLog2)) {
+// Both wire widths and bounded profile counters share the same weights.
+// Check the bound before any narrowing, including on 64-bit platforms.
+func fieldCountLog2[T int | uint32](n T) float64 {
+	if uint(n) < uint(len(fieldLog2)) {
 		return fieldLog2[n]
 	}
 	return math.Log2(float64(n))

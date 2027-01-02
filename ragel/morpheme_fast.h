@@ -56,14 +56,14 @@ enum {
     RAGEL_MO_LTE = 9,
     RAGEL_MO_GT = 10,
     RAGEL_MO_GTE = 11,
-    RAGEL_MO_IS = 12,
-    RAGEL_MO_LIKE = 13,
-    RAGEL_MO_IN = 14,
-    RAGEL_MO_BETWEEN = 15,
-    RAGEL_MO_AND = 16,
-    RAGEL_MO_OR = 17,
-    RAGEL_MO_XOR = 18,
-    RAGEL_MO_NOT = 19,
+    RAGEL_MO_CMP_IDENTITY = 12,
+    RAGEL_MO_CMP_PATTERN = 13,
+    RAGEL_MO_CMP_SET = 14,
+    RAGEL_MO_CMP_RANGE = 15,
+    RAGEL_MO_LOGIC_AND = 16,
+    RAGEL_MO_LOGIC_OR = 17,
+    RAGEL_MO_LOGIC_XOR = 18,
+    RAGEL_MO_LOGIC_NOT = 19,
     RAGEL_MO_ASSIGN = 20,
     RAGEL_MO_COLON_KV = 21,
     RAGEL_MO_DOT = 22,
@@ -91,7 +91,7 @@ enum {
     RAGEL_MC_ELEMENT_START = 11,
     RAGEL_MC_CLOSED_ELEMENT = 12,
     RAGEL_MC_PIPELINE = 13,
-    RAGEL_MC_SUBSHELL_TMPL = 14,
+    RAGEL_MC_INTERP_BLOCK = 14,
     RAGEL_MC_PATH_SEQ = 15,
     RAGEL_MC_CLAUSE = 16
 };
@@ -126,16 +126,16 @@ enum {
 };
 
 enum {
-    RAGEL_MP_DOUBLE_DOT_SLASH  = 1u << 0,
-    RAGEL_MP_SEMI_DASH_COMMENT = 1u << 1,
-    RAGEL_MP_JWT_EYJ           = 1u << 2,
-    RAGEL_MP_PERCENT_25        = 1u << 3,
-    RAGEL_MP_PERCENT_00        = 1u << 4,
-    RAGEL_MP_DOLLAR_BRACE      = 1u << 5,
-    RAGEL_MP_DOUBLE_BRACE      = 1u << 6,
-    RAGEL_MP_TAG_OPEN          = 1u << 7,
-    RAGEL_MP_PROTO_SLASH       = 1u << 8,
-    RAGEL_MP_DUNDER            = 1u << 9,
+    RAGEL_MP_DOUBLE_DOT_SLASH   = 1u << 0,
+    RAGEL_MP_SEMI_DASH_COMMENT  = 1u << 1,
+    /* bit 2 reserved */
+    RAGEL_MP_PERCENT_25         = 1u << 3,
+    RAGEL_MP_PERCENT_00         = 1u << 4,
+    RAGEL_MP_DOLLAR_BRACE       = 1u << 5,
+    RAGEL_MP_DOUBLE_BRACE       = 1u << 6,
+    RAGEL_MP_TAG_OPEN           = 1u << 7,
+    RAGEL_MP_PROTO_SLASH        = 1u << 8,
+    RAGEL_MP_DOUBLE_UNDERSCORE  = 1u << 9,
     RAGEL_MP_COMMENT_OPEN      = 1u << 10,
     RAGEL_MP_ARROW_OR_ASSIGN   = 1u << 11,
     RAGEL_MP_QUOTE_ADJ_OP      = 1u << 12,
@@ -385,7 +385,7 @@ static inline void ragel_morph_reactive_push(
     uint32_t idx = run->atom_idx;
     uint32_t fam = evt.fam & 15u;
 
-    // Ultra-fast O(1) idle skip on non-starting tokens (99% of benign text/headers).
+    // Ultra-fast O(1) idle skip on non-starting tokens (99% of plain text/headers).
     if (run->active_words == 0 &&
         (idx != 0 || mp->start_first_words == 0) &&
         mp->fam_start_words[fam] == 0 &&
@@ -741,22 +741,22 @@ static inline void ragel_morph_reduce_above(
                 break;
             case RAGEL_MO_EQ: case RAGEL_MO_NEQ: case RAGEL_MO_LT:
             case RAGEL_MO_LTE: case RAGEL_MO_GT: case RAGEL_MO_GTE:
-            case RAGEL_MO_IS: case RAGEL_MO_LIKE: case RAGEL_MO_IN: case RAGEL_MO_BETWEEN:
+            case RAGEL_MO_CMP_IDENTITY: case RAGEL_MO_CMP_PATTERN: case RAGEL_MO_CMP_SET: case RAGEL_MO_CMP_RANGE:
                 ck = (lhs->val_kind == RAGEL_MV_NUMBER && rhs->val_kind == RAGEL_MV_NUMBER)
                      ? RAGEL_MC_NUMERIC_CMP : RAGEL_MC_BINARY_CMP;
                 truth = ragel_morph_eval_cmp(lhs, opn->op, rhs);
                 break;
-            case RAGEL_MO_AND:
+            case RAGEL_MO_LOGIC_AND:
                 ck = RAGEL_MC_LOGICAL_EXPR;
                 if (lhs->truth == RAGEL_MT_FALSE || rhs->truth == RAGEL_MT_FALSE) truth = RAGEL_MT_FALSE;
                 else if (lhs->truth == RAGEL_MT_TRUE && rhs->truth == RAGEL_MT_TRUE) truth = RAGEL_MT_TRUE;
                 break;
-            case RAGEL_MO_OR:
+            case RAGEL_MO_LOGIC_OR:
                 ck = RAGEL_MC_LOGICAL_EXPR;
                 if (lhs->truth == RAGEL_MT_TRUE || rhs->truth == RAGEL_MT_TRUE) truth = RAGEL_MT_TRUE;
                 else if (lhs->truth == RAGEL_MT_FALSE && rhs->truth == RAGEL_MT_FALSE) truth = RAGEL_MT_FALSE;
                 break;
-            case RAGEL_MO_XOR:
+            case RAGEL_MO_LOGIC_XOR:
                 ck = RAGEL_MC_LOGICAL_EXPR;
                 break;
             case RAGEL_MO_ASSIGN:
@@ -805,29 +805,58 @@ static inline void ragel_morph_push_node(
     *depth_ptr = d;
 }
 
-static inline uint8_t ragel_morph_keyword_op(uint64_t folded_hash, uint32_t len, uint8_t *clause_out) {
-    *clause_out = 0;
-    if (len < 2 || len > 7) return RAGEL_MO_NONE;
-    // folded_hash packs up to 7 lowercase ASCII letters in 5-bit slots (1..26).
-    switch (folded_hash) {
-        case (15u << 5) | 18u: return RAGEL_MO_OR;                                            // "or"
-        case (9u << 5) | 19u: return RAGEL_MO_IS;                                             // "is"
-        case (9u << 5) | 14u: return RAGEL_MO_IN;                                             // "in"
-        case (1u << 10) | (14u << 5) | 4u: return RAGEL_MO_AND;                               // "and"
-        case (24u << 10) | (15u << 5) | 18u: return RAGEL_MO_XOR;                             // "xor"
-        case (14u << 10) | (15u << 5) | 20u: return RAGEL_MO_NOT;                             // "not"
-        case (12u << 15) | (9u << 10) | (11u << 5) | 5u: return RAGEL_MO_LIKE;                // "like"
-        case (2u << 30) | (5u << 25) | (20u << 20) | (23u << 15) | (5u << 10) | (5u << 5) | 14u:
-            return RAGEL_MO_BETWEEN;                                                          // "between"
-        case (19u << 25) | (5u << 20) | (12u << 15) | (5u << 10) | (3u << 5) | 20u:           // "select"
-        case (21u << 20) | (14u << 15) | (9u << 10) | (15u << 5) | 14u:                       // "union"
-        case (23u << 20) | (8u << 15) | (5u << 10) | (18u << 5) | 5u:                         // "where"
-        case (6u << 15) | (18u << 10) | (15u << 5) | 13u:                                     // "from"
-            *clause_out = 1;
-            return RAGEL_MO_NONE;
-        default:
-            return RAGEL_MO_NONE;
+#define RAGEL_MORPH_MAX_OP_WORDS 64u
+#define RAGEL_MORPH_OP_TAB_SIZE 128u
+#define RAGEL_MORPH_OP_TAB_MASK (RAGEL_MORPH_OP_TAB_SIZE - 1u)
+#define RAGEL_MORPH_OP_MAX_LEN 16u
+
+enum {
+    RAGEL_MOF_NONE      = 0,
+    RAGEL_MOF_CLAUSE    = 1u << 0,
+    RAGEL_MOF_AFTER_VAL = 1u << 1
+};
+
+typedef struct {
+    uint64_t sym_hash;
+    uint64_t pack8;
+    uint8_t  word_len;
+    uint8_t  op_code;
+    uint8_t  flags;
+    uint8_t  pad[5];
+} ragel_morph_op_word;
+
+typedef struct {
+    uint32_t count;
+    uint32_t max_len;
+    uint32_t len_mask;
+    uint32_t first_mask;
+    ragel_morph_op_word slots[RAGEL_MORPH_OP_TAB_SIZE];
+} ragel_c_morph_op_table;
+
+extern ragel_c_morph_op_table ragel_morph_default_op_table;
+void ragel_morph_set_default_op_table(const ragel_morph_op_word *words, uint32_t count);
+
+static inline uint8_t ragel_morph_lookup_keyword_op(
+    const ragel_c_morph_op_table *tbl,
+    uint64_t sym_hash, uint64_t pack8, uint32_t wlen, uint8_t lo0, uint8_t *flags_out
+) {
+    *flags_out = 0;
+    if (tbl == NULL || wlen == 0 || wlen > RAGEL_MORPH_OP_MAX_LEN) return RAGEL_MO_NONE;
+    uint32_t lm = __atomic_load_n(&tbl->len_mask, __ATOMIC_ACQUIRE);
+    if ((lm & (1u << wlen)) == 0) return RAGEL_MO_NONE;
+    if (lo0 < 'a' || lo0 > 'z' || (tbl->first_mask & (1u << (lo0 - 'a'))) == 0) return RAGEL_MO_NONE;
+    if (sym_hash == 0) sym_hash = 1;
+    uint32_t slot = (uint32_t)((sym_hash ^ (sym_hash >> 32)) & RAGEL_MORPH_OP_TAB_MASK);
+    for (uint32_t probe = 0; probe < RAGEL_MORPH_OP_TAB_SIZE; probe++) {
+        const ragel_morph_op_word *e = &tbl->slots[slot];
+        if (e->sym_hash == 0) return RAGEL_MO_NONE;
+        if (e->sym_hash == sym_hash && e->word_len == (uint8_t)wlen && e->pack8 == pack8) {
+            *flags_out = e->flags;
+            return e->op_code;
+        }
+        slot = (slot + 1u) & RAGEL_MORPH_OP_TAB_MASK;
     }
+    return RAGEL_MO_NONE;
 }
 
 static inline uint8_t ragel_morph_peek_ascii_or_fold(
@@ -894,11 +923,6 @@ static inline void ragel_morph_observe_pair_at(
                 *pair_flags |= RAGEL_MP_SEMI_DASH_COMMENT;
             }
             break;
-        case 'e':
-            if (idx + 2 < n && data[idx + 1] == 'y' && data[idx + 2] == 'J') {
-                *pair_flags |= RAGEL_MP_JWT_EYJ;
-            }
-            break;
         case '%':
             if (idx + 2 < n) {
                 if (data[idx + 1] == '2' && data[idx + 2] == '5') *pair_flags |= RAGEL_MP_PERCENT_25;
@@ -941,7 +965,7 @@ static inline void ragel_morph_observe_pair_at(
             if (b == '/' && idx + 1 < n && data[idx + 1] == '*') *pair_flags |= RAGEL_MP_COMMENT_OPEN;
             break;
         case '_':
-            if (idx + 1 < n && data[idx + 1] == '_') *pair_flags |= RAGEL_MP_DUNDER;
+            if (idx + 1 < n && data[idx + 1] == '_') *pair_flags |= RAGEL_MP_DOUBLE_UNDERSCORE;
             break;
         case ':':
             if (idx + 1 < n && data[idx + 1] == '=') *pair_flags |= RAGEL_MP_ARROW_OR_ASSIGN;
@@ -976,14 +1000,13 @@ static inline void ragel_morpheme_scan_track(
     const int has_rules = (mp != NULL && mp->num_rules > 0);
     // 2ns O(1) Single-Token Fast Path using pre-collected byte_mask:
     // Pure decimal digits [0-9]+ or pure single-token ASCII alpha-num identifier [A-Za-z][A-Za-z0-9]{7,}
-    // without 'e'+'y'+'J' JWT signature or any delimiters/operators/quotes/whitespace/high-bytes.
+    // without any delimiters/operators/quotes/whitespace/high-bytes.
     if (byte_mask != NULL && n > 0 && n <= RAGEL_MORPH_MAX_BYTES) {
         uint64_t m0 = byte_mask[0];
         uint64_t m1 = byte_mask[1];
         uint64_t m23 = byte_mask[2] | byte_mask[3];
         const uint64_t dig0 = UINT64_C(0x3ff) << '0';
         const uint64_t alpha1 = (UINT64_C(0x3ffffff) << ('A' - 64)) | (UINT64_C(0x3ffffff) << ('a' - 64));
-        const uint64_t eyJ1 = (UINT64_C(1) << ('e' - 64)) | (UINT64_C(1) << ('y' - 64)) | (UINT64_C(1) << ('J' - 64));
         if (m23 == 0 && (m0 | m1) != 0) {
             if (m1 == 0 && (m0 & ~dig0) == 0) {
                 uint8_t b0 = data[0];
@@ -999,8 +1022,10 @@ static inline void ragel_morpheme_scan_track(
                     sum->status |= RAGEL_MS_COMPLETE;
                     return;
                 }
-            } else if ((n == 1 || n > 7) && ((data[0] | 32u) - 'a' < 26u) &&
-                       (m0 & ~dig0) == 0 && (m1 & ~alpha1) == 0 && (m1 & eyJ1) != eyJ1) {
+            } else if (((uint32_t)n > RAGEL_MORPH_OP_MAX_LEN ||
+                        (__atomic_load_n(&ragel_morph_default_op_table.len_mask, __ATOMIC_ACQUIRE) & (1u << (uint32_t)n)) == 0) &&
+                       ((data[0] | 32u) - 'a' < 26u) &&
+                       (m0 & ~dig0) == 0 && (m1 & ~alpha1) == 0) {
                 uint8_t lo0 = (uint8_t)(data[0] | 32u);
                 if (!has_rules ||
                     ((uint32_t)n > (uint32_t)mp->vocab_max_len &&
@@ -1061,15 +1086,13 @@ static inline void ragel_morpheme_scan_track(
                              (UINT64_C(1)<<'%') | (UINT64_C(1)<<'$') | (UINT64_C(1)<<'(') |
                              (UINT64_C(1)<<')') | (UINT64_C(1)<<'<') | (UINT64_C(1)<<'/') |
                              (UINT64_C(1)<<':') | (UINT64_C(1)<<'-');
-    const uint64_t pair_m1 = (UINT64_C(1)<<('e'-64)) | (UINT64_C(1)<<('{'-64)) | (UINT64_C(1)<<('}'-64)) |
+    const uint64_t pair_m1 = (UINT64_C(1)<<('{'-64)) | (UINT64_C(1)<<('}'-64)) |
                              (UINT64_C(1)<<('['-64)) | (UINT64_C(1)<<(']'-64)) | (UINT64_C(1)<<('\\'-64)) |
                              (UINT64_C(1)<<('_'-64));
-    const uint64_t eyJ_m1 = (UINT64_C(1)<<('e'-64)) | (UINT64_C(1)<<('y'-64)) | (UINT64_C(1)<<('J'-64));
     const int has_mask = (byte_mask != NULL && ((byte_mask[0] | byte_mask[1] | byte_mask[2] | byte_mask[3]) != 0));
     const int has_high = !has_mask || ((byte_mask[2] | byte_mask[3]) != 0);
     const int has_pair_lead = !has_mask || (((byte_mask[0] & pair_m0) | (byte_mask[1] & pair_m1)) != 0);
-    const int may_have_eyJ = !has_mask || ((byte_mask[1] & eyJ_m1) == eyJ_m1);
-    const int may_have_dunder = !has_mask || ((byte_mask[1] & (UINT64_C(1)<<('_'-64))) != 0);
+    const int may_have_double_us = !has_mask || ((byte_mask[1] & (UINT64_C(1)<<('_'-64))) != 0);
 
     int32_t i = 0;
     while (i < n) {
@@ -1297,18 +1320,17 @@ static inline void ragel_morpheme_scan_track(
             case RAGEL_MK_ALPHA:
             case RAGEL_MK_IDENT_JOINER: {
                 uint8_t lo0 = (b >= 'A' && b <= 'Z') ? (uint8_t)(b | 32u) : b;
-                uint64_t kw_hash = (lo0 >= 'a' && lo0 <= 'z') ? (uint64_t)(lo0 - 'a' + 1u) : 0;
                 uint64_t sym_hash = (UINT64_C(14695981039346656037) ^ lo0) * UINT64_C(1099511628211);
                 uint64_t pack8 = (uint64_t)lo0;
                 uint32_t wlen = 1;
                 int pure_alpha = (lo0 >= 'a' && lo0 <= 'z');
                 i = next_i;
-                if (!has_high && !may_have_eyJ && !may_have_dunder) {
+                if (!has_high && !may_have_double_us) {
                     while (i < n) {
                         uint8_t c = data[i];
                         uint8_t lo = (c >= 'A' && c <= 'Z') ? (uint8_t)(c | 32u) : c;
                         if (lo >= 'a' && lo <= 'z') {
-                            if (wlen < 7u) kw_hash = (kw_hash << 5) | (uint64_t)(lo - 'a' + 1u);
+                            // pure ASCII letter
                         } else if (c >= '0' && c <= '9') {
                             pure_alpha = 0;
                         } else {
@@ -1325,13 +1347,10 @@ static inline void ragel_morpheme_scan_track(
                             uint8_t c = data[i];
                             uint8_t lo = (c >= 'A' && c <= 'Z') ? (uint8_t)(c | 32u) : c;
                             if (lo >= 'a' && lo <= 'z') {
-                                if (wlen < 7u) kw_hash = (kw_hash << 5) | (uint64_t)(lo - 'a' + 1u);
-                                if (may_have_eyJ && c == 'e' && i + 2 < n && data[i + 1] == 'y' && data[i + 2] == 'J') {
-                                    pair_flags |= RAGEL_MP_JWT_EYJ;
-                                }
+                                // pure ASCII letter
                             } else if ((c >= '0' && c <= '9') || c == '_') {
                                 pure_alpha = 0;
-                                if (may_have_dunder && c == '_' && i + 1 < n && data[i + 1] == '_') pair_flags |= RAGEL_MP_DUNDER;
+                                if (may_have_double_us && c == '_' && i + 1 < n && data[i + 1] == '_') pair_flags |= RAGEL_MP_DOUBLE_UNDERSCORE;
                             } else {
                                 break;
                             }
@@ -1369,9 +1388,7 @@ static inline void ragel_morpheme_scan_track(
                     sum->script_mask |= ragel_morph_script(fcp);
                     sum->bound_mask |= fb; sum->transform_mask |= fxf;
                     uint8_t lo = (fd >= 'A' && fd <= 'Z') ? (uint8_t)(fd | 32u) : fd;
-                    if (lo >= 'a' && lo <= 'z') {
-                        if (wlen < 7u) kw_hash = (kw_hash << 5) | (uint64_t)(lo - 'a' + 1u);
-                    } else {
+                    if (!(lo >= 'a' && lo <= 'z')) {
                         pure_alpha = 0;
                     }
                     if (wlen < 8u) pack8 |= (uint64_t)lo << (wlen * 8u);
@@ -1389,8 +1406,11 @@ static inline void ragel_morpheme_scan_track(
                 sum->total_bounds++;
                 sum->atom_fam_mask |= (uint16_t)(1u << RAGEL_MF_IDENTIFIER);
 
-                uint8_t is_clause = 0;
-                uint8_t kw_op = pure_alpha ? ragel_morph_keyword_op(kw_hash, wlen, &is_clause) : RAGEL_MO_NONE;
+                uint8_t kw_flags = 0;
+                uint8_t kw_op = pure_alpha
+                    ? ragel_morph_lookup_keyword_op(&ragel_morph_default_op_table, sym_hash, pack8, wlen, lo0, &kw_flags)
+                    : RAGEL_MO_NONE;
+                uint8_t is_clause = (kw_flags & RAGEL_MOF_CLAUSE) != 0;
                 int is_callee = (i < n && (data[i] == '(' ||
                                  (i + 2 < n && data[i] == 0xEF &&
                                   ((data[i + 1] == 0xBC && data[i + 2] == 0x88) ||
@@ -1420,12 +1440,12 @@ static inline void ragel_morpheme_scan_track(
                 if (kw_op != RAGEL_MO_NONE) {
                     uint8_t prec = ragel_morph_op_prec[kw_op];
                     ragel_morph_reduce_above(sum, view, stack, &depth, prec);
-                    if (kw_op != RAGEL_MO_NOT) {
+                    if (kw_op != RAGEL_MO_LOGIC_NOT) {
                         ragel_c_morph_node opn = {0, 0, tok_start, (uint32_t)i,
                                                   RAGEL_MN_OPERATOR, 0, 0, kw_op, prec, 0, 0, 0};
                         ragel_morph_push_node(sum, stack, &depth, opn);
                     }
-                    after_val_op = (kw_op == RAGEL_MO_LIKE || kw_op == RAGEL_MO_IN) ? 1 : 0;
+                    after_val_op = (kw_flags & RAGEL_MOF_AFTER_VAL) != 0 ? 1 : 0;
                     pend_bound = 0;
                     continue;
                 }
@@ -1812,8 +1832,8 @@ static inline void ragel_morpheme_scan_track(
                         else if (b == '>' && nx == '=') { op = RAGEL_MO_GTE; adv = step_w + nx_w; }
                         else if (b == '<' && nx == '<') { op = RAGEL_MO_BIT_SHIFT; adv = step_w + nx_w; }
                         else if (b == '>' && nx == '>') { op = RAGEL_MO_BIT_SHIFT; adv = step_w + nx_w; }
-                        else if (b == '&' && nx == '&') { op = RAGEL_MO_AND; adv = step_w + nx_w; }
-                        else if (b == '|' && nx == '|') { op = RAGEL_MO_OR; adv = step_w + nx_w; }
+                        else if (b == '&' && nx == '&') { op = RAGEL_MO_LOGIC_AND; adv = step_w + nx_w; }
+                        else if (b == '|' && nx == '|') { op = RAGEL_MO_LOGIC_OR; adv = step_w + nx_w; }
                         else if (b == ':' && nx == '=') { op = RAGEL_MO_ASSIGN; adv = step_w + nx_w; }
                         else if (b == ':' && nx == ':') { op = RAGEL_MO_NAMESPACE; adv = step_w + nx_w; }
                         else if (b == '-' && nx == '>') { op = RAGEL_MO_ARROW; adv = step_w + nx_w; }
@@ -1847,7 +1867,7 @@ static inline void ragel_morpheme_scan_track(
                     uint8_t prec = ragel_morph_op_prec[op];
                     if (prec > 0) {
                         ragel_morph_reduce_above(sum, view, stack, &depth, prec);
-                        if (op != RAGEL_MO_NOT) {
+                        if (op != RAGEL_MO_LOGIC_NOT) {
                             ragel_c_morph_node opn = {0, 0, tok_start, (uint32_t)(i + adv),
                                                       RAGEL_MN_OPERATOR, 0, 0, op, prec, 0, 0, 0};
                             ragel_morph_push_node(sum, stack, &depth, opn);

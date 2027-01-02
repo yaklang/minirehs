@@ -68,6 +68,10 @@ func verifyBase64Ranges(t testing.TB, sc *Scratch, input []byte) {
 }
 
 func TestTrackRawRange(t *testing.T) {
+	prevPfx, _ := Base64PriorityPrefix()
+	SetBase64PriorityPrefix([3]byte{'e', 'y', 'J'})
+	defer SetBase64PriorityPrefix(prevPfx)
+
 	p := syntaxProgram(t)
 	defer p.Close()
 	first := `{"name":"book"}`
