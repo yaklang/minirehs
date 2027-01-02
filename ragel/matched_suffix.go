@@ -122,7 +122,14 @@ func (b *Builder) ObserveFirstSuffix(name string, trigger Expr, p *MatchedSuffix
 		o.wide = true
 	}
 	id := b.RegisterTrackState(name, false, func() TrackState { return &suffixMachine{p: p, out: o} })
-	b.OnMatch(trigger, func(c *ActionCtx) {
+	guarded := trigger
+	if p.tracks != TrackMaskAll {
+		guarded = b.GuardTrack(p.tracks, guarded)
+	}
+	if p.start {
+		guarded = b.GuardOffsetBelow(1, guarded)
+	}
+	b.OnMatch(guarded, func(c *ActionCtx) {
 		if p.tracks&(1<<c.trackKind) == 0 || p.start && c.mFrom != 0 || c.mTo <= c.mFrom || c.mTo > 0x7fffffff || c.Reg(o.end) != 0 {
 			return
 		}

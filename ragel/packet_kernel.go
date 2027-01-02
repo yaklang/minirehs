@@ -38,6 +38,17 @@ type PacketKernelOptions struct {
 	// ZeroCheckRegs lists opaque RegID registers required to be zero on a
 	// zero-effects action column.
 	ZeroCheckRegs []RegID
+	// ZeroAllowSlots lists opaque SlotID counters permissible on a fast-sink
+	// zero-effects action column.
+	ZeroAllowSlots []SlotID
+	// ZeroCaptureSlots lists up to 4 opaque SlotID counters whose counts are
+	// copied into CompactZeroStats / CompactDecZeroStats when any allowed slot
+	// was touched on a zero-effects column.
+	ZeroCaptureSlots []SlotID
+	// ZeroB64ObserveMask is an optional opaque 256-bit byte mask checked
+	// against the decoded Base64 preview track byte mask; CompactZeroStats.B64MaskHit
+	// reports whether any bit intersected.
+	ZeroB64ObserveMask *[4]uint64
 	// RegionEOFRegs lists up to 4 opaque RegID registers copied into compact
 	// zero-effects output records for caller regionEOF filter inspection.
 	RegionEOFRegs []RegID

@@ -54,7 +54,17 @@ type CompactZeroStats struct {
 	FreqDash       uint16
 	FreqGt         uint16
 	FreqPct        uint16
+	FreqSemi       uint16
+	FreqComma      uint16
+	FreqLBrace     uint16
+	CaptureSlots   [4]uint16
+	HasAllowSlots  bool
 	CaptureReg     int32
+	B64Len         int
+	B64ArenaOff    uint32
+	B64Buf         []byte
+	B64PfxDecoded  bool
+	B64MaskHit     bool
 	ValidUTF8      bool
 	HasEntropy     bool
 	HasWinEntropy  bool

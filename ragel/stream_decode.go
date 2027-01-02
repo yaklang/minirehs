@@ -1875,6 +1875,18 @@ func eligibleB64Classes(seg []byte, stats *StreamStats, haveHistogram bool) byte
 	return classes
 }
 
+// ComputeSketch12Into computes the normalized 12-bin character 3-gram sketch
+// of data directly into dst, matching StreamStats.B64Sketch12 bit-for-bit.
+func ComputeSketch12Into(data []byte, dst *[12]float32) {
+	if len(data) >= 32 && sketchBytesBinsNative(data, dst) {
+		normalizeSketch(dst, *dst)
+		return
+	}
+	var sk sketchAccum
+	sk.pushSlice(data)
+	sk.finish(dst)
+}
+
 // HasEligibleBase64 reports whether raw contains any Base64 candidate run
 // (>= 12 bytes) that can pass the stream decoder's printable Base64 peek
 // eligibility proof. A false result guarantees Base64 peek emits no bytes.

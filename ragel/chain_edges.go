@@ -70,6 +70,16 @@ func (b *Builder) ObserveChainEdges(id ChainID, p *ChainEdgePlan) error {
 	return nil
 }
 
+func (p *Program) stepCompletesChain(cid ChainID, step uint8) bool {
+	L := int(p.totalSteps[cid])
+	opt := p.chainOptMask[cid]
+	reach := int(step)
+	for reach+1 < L && (opt&(1<<uint(reach+1))) != 0 {
+		reach++
+	}
+	return reach+1 == L
+}
+
 func (p *Program) bindChainEdges(bindings []chainEdgeBinding, neighbors []neighborhoodBinding) {
 	if len(bindings) == 0 && len(neighbors) == 0 {
 		return
@@ -85,20 +95,30 @@ func (p *Program) bindChainEdges(bindings []chainEdgeBinding, neighbors []neighb
 		v := b
 		p.nearByChain[b.chain] = &v
 	}
-	// A native interval ends only at bindings that can update a subscription.
-	// Other matching and rejected guards keep the regular native fast path.
+	// A native interval ends only at bindings that can complete a subscribed
+	// chain. Non-completing entries/advances stay on the regular native fast path.
 	for i := range p.machines {
 		for _, group := range p.machines[i].localPatBinds {
 			for j := range group {
 				b := &group[j]
+				entryEdge := false
+				advEdge := false
 				for _, x := range p.entryTable[b.entryStart:b.entryEnd] {
-					if p.edgeByChain[x.chainID] != nil || p.nearByChain[x.chainID] != nil {
-						b.edge = true
+					if (p.edgeByChain[x.chainID] != nil || p.nearByChain[x.chainID] != nil) &&
+						p.stepCompletesChain(x.chainID, 0) {
+						entryEdge = true
 					}
 				}
 				for _, x := range p.advanceTable[b.advanceStart:b.advanceEnd] {
-					if p.edgeByChain[x.chainID] != nil || p.nearByChain[x.chainID] != nil {
-						b.edge = true
+					if (p.edgeByChain[x.chainID] != nil || p.nearByChain[x.chainID] != nil) &&
+						p.stepCompletesChain(x.chainID, x.stepIdx) {
+						advEdge = true
+					}
+				}
+				if entryEdge || advEdge {
+					b.edge = true
+					if !entryEdge && len(b.actions) == 0 {
+						b.edgeAdvOnly = true
 					}
 				}
 			}

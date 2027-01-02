@@ -416,6 +416,7 @@ func (p *Program) initC99Fast() {
 				compChain = compChain || cc
 				var cb C.ragel_c_pure_bind
 				cb.has_action = boolToU8(len(b.actions) > 0 || b.edge)
+				cb.edge_adv_only = boolToU8(b.edgeAdvOnly)
 				cb.capture_end = C.uint8_t(b.captureEnd)
 				cb.capture_count = C.uint8_t(b.captureCount)
 				cb.capture_cap = C.uint8_t(b.captureCap)

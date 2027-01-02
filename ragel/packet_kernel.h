@@ -93,7 +93,8 @@ enum {
     PK_OUT_ACTION_ZERO  = 7u, /* in-place native scan proved zero-effects in out_zero_acts */
     PK_OUT_ACTION_LIVE  = 8u, /* in-place native scan completed in live lane (yielded) */
     PK_OUT_ACTION_SAMPLED = 9u, /* >sample_limit plain/effective action field ready for native window sampling */
-    PK_OUT_ACTION_DEC_ZERO = 10u /* in-place native scan proved zero-effects on raw + fused decoded tracks */
+    PK_OUT_ACTION_DEC_ZERO = 10u, /* in-place native scan proved zero-effects on raw + fused decoded tracks */
+    PK_OUT_ACTION_B64_ZERO = 11u /* in-place native scan proved zero-effects on raw + base64 preview tracks */
 };
 
 /* Auxiliary field flags in pk_field_rec.aux_flags. */
@@ -609,7 +610,11 @@ typedef struct {
     uint8_t              in_line_indent_init;
     uint8_t              zero_ignore_cats;
     uint8_t              has_zero_capture_reg;
+    uint8_t              num_zero_capture_slots;
     uint16_t             zero_capture_reg;
+    uint16_t             zero_capture_slots[4];
+    uint64_t             zero_allow_slot_mask[2];
+    uint64_t             zero_b64_observe_mask[4];
 
     uint16_t             raw_soi_init;
     uint16_t             trim_soi_init;
@@ -674,6 +679,11 @@ typedef struct {
     uint64_t raw_byte_mask[4];
     uint64_t flags[RAGEL_FLAG_WORDS];
     uint64_t pending_eof_subs;
+    uint64_t b64_pending_eof_subs;
+    uint32_t b64_arena_off;
+    uint16_t b64_len;
+    uint8_t  b64_pfx_ok;
+    uint8_t  b64_mask_hit;
     uint16_t head_roles[6];
     uint16_t tail_roles[6];
     uint16_t trans[36];
@@ -686,7 +696,12 @@ typedef struct {
     uint16_t freq_gt;
     uint16_t freq_under;
     uint16_t freq_pct;
-    uint16_t pad_fp;
+    uint16_t freq_semi;
+    uint16_t freq_comma;
+    uint16_t freq_lbrace;
+    uint16_t capture_slots[4];
+    uint8_t  has_allow_slots;
+    uint8_t  pad_as[3];
     int32_t  dec_zero_idx;
     uint32_t dirty_flag_words;
     uint32_t raw_decode_flags;

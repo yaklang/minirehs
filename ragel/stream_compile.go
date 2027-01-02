@@ -34,6 +34,7 @@ type guardSpec struct {
 // so ActionCtx.Veto() suppresses only the binding that called Veto().
 type patBinding struct {
 	edge         bool
+	edgeAdvOnly  bool
 	guards       []guardSpec
 	actions      []ActionFunc
 	flags        []FlagID

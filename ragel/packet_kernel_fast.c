@@ -6751,6 +6751,229 @@ static int pk_b64_may_emit(const uint8_t * restrict buf, int32_t dec_lim, const 
     return 0;
 }
 
+/* Exact single-token Base64 decoder matching appendDecodedB64TokenInto + decodeB64Preview in stream_decode.go.
+ * Writes lowercased decoded bytes into dec_buf[512] and returns decoded length (0 if rejected). */
+static int32_t pk_b64_decode_one_token(
+    const uint8_t * restrict seg,
+    int32_t seg_len,
+    int require_space_or_op,
+    uint8_t cls_hint,
+    uint8_t dec_buf[512]
+) {
+    static const uint8_t b64_cls[256] = {
+        0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,
+        0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,
+        0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x16,0x80,0x1a,0x80,0x16,
+        0x02,0x02,0x02,0x02,0x02,0x02,0x02,0x02,0x02,0x02,0x80,0x80,0x80,0x12,0x80,0x80,
+        0x80,0x01,0x01,0x01,0x01,0x01,0x01,0x01,0x01,0x01,0x01,0x01,0x01,0x01,0x01,0x01,
+        0x01,0x01,0x01,0x01,0x01,0x01,0x01,0x01,0x01,0x01,0x01,0x80,0x80,0x80,0x80,0x1a,
+        0x80,0x02,0x02,0x02,0x02,0x02,0x02,0x02,0x02,0x02,0x02,0x02,0x02,0x02,0x02,0x02,
+        0x02,0x02,0x02,0x02,0x02,0x02,0x02,0x02,0x02,0x02,0x02,0x80,0x80,0x80,0x80,0x80,
+        0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,
+        0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,
+        0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,
+        0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,
+        0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,
+        0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,
+        0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,
+        0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80
+    };
+    static const uint8_t b64_dec1[256] = {
+        ['A']=1,['B']=2,['C']=3,['D']=4,['E']=5,['F']=6,['G']=7,['H']=8,
+        ['I']=9,['J']=10,['K']=11,['L']=12,['M']=13,['N']=14,['O']=15,['P']=16,
+        ['Q']=17,['R']=18,['S']=19,['T']=20,['U']=21,['V']=22,['W']=23,['X']=24,
+        ['Y']=25,['Z']=26,['a']=27,['b']=28,['c']=29,['d']=30,['e']=31,['f']=32,
+        ['g']=33,['h']=34,['i']=35,['j']=36,['k']=37,['l']=38,['m']=39,['n']=40,
+        ['o']=41,['p']=42,['q']=43,['r']=44,['s']=45,['t']=46,['u']=47,['v']=48,
+        ['w']=49,['x']=50,['y']=51,['z']=52,['0']=53,['1']=54,['2']=55,['3']=56,
+        ['4']=57,['5']=58,['6']=59,['7']=60,['8']=61,['9']=62,['+']=63,['/']=64,
+        ['-']=63,['_']=64
+    };
+    static const uint8_t b64_out[256] = {
+        0,0,0,0,0,0,0,0,0,1,1,0,0,1,0,0,
+        0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+        3,1,3,1,3,1,1,3,3,3,1,1,1,1,1,3,
+        1,1,1,1,1,1,1,1,1,1,3,3,3,3,3,1,
+        1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,
+        1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,
+        1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,
+        1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,0
+    };
+    int32_t tlen = (seg_len > 680) ? 680 : seg_len;
+    uint8_t cls = cls_hint;
+    if (cls == 0u) {
+        for (int32_t i = 0; i < seg_len; i++) cls |= b64_cls[seg[i]];
+    }
+    if ((cls & 0x80u) != 0u || (cls & 12u) == 12u) return 0;
+
+    if ((tlen & 3) != 0) {
+        while (tlen > 0 && seg[tlen - 1] == '=') tlen--;
+        if ((tlen & 3) == 1) return 0;
+    } else {
+        if (tlen >= 1 && seg[tlen - 1] == '=') {
+            tlen--;
+            if (tlen >= 1 && seg[tlen - 1] == '=') tlen--;
+        }
+    }
+    int32_t rem = tlen & 3;
+    int32_t total_dlen = (tlen >> 2) * 3 + (rem == 2 ? 1 : (rem == 3 ? 2 : 0));
+    if (total_dlen < 4 || total_dlen > 512) return 0;
+
+    int32_t printable = 0;
+    uint8_t op_seen = 0u;
+    int32_t out_n = 0;
+    int32_t pos = 0;
+    int32_t full_end = tlen & ~3;
+    for (; pos < full_end; pos += 4) {
+        int v0 = (int)b64_dec1[seg[pos]] - 1, v1 = (int)b64_dec1[seg[pos + 1]] - 1;
+        int v2 = (int)b64_dec1[seg[pos + 2]] - 1, v3 = (int)b64_dec1[seg[pos + 3]] - 1;
+        if ((v0 | v1 | v2 | v3) < 0) return 0;
+        uint8_t b0 = (uint8_t)((v0 << 2) | (v1 >> 4));
+        uint8_t b1 = (uint8_t)(((v1 & 15) << 4) | (v2 >> 2));
+        uint8_t b2 = (uint8_t)(((v2 & 3) << 6) | v3);
+        uint8_t f0 = b64_out[b0], f1 = b64_out[b1], f2 = b64_out[b2];
+        printable += (int32_t)(f0 & 1u) + (int32_t)(f1 & 1u) + (int32_t)(f2 & 1u);
+        op_seen |= (uint8_t)((f0 | f1 | f2) >> 1);
+        dec_buf[out_n++] = (b0 >= 'A' && b0 <= 'Z') ? (uint8_t)(b0 | 32u) : b0;
+        dec_buf[out_n++] = (b1 >= 'A' && b1 <= 'Z') ? (uint8_t)(b1 | 32u) : b1;
+        dec_buf[out_n++] = (b2 >= 'A' && b2 <= 'Z') ? (uint8_t)(b2 | 32u) : b2;
+    }
+    if (rem >= 2) {
+        int v0 = (int)b64_dec1[seg[pos]] - 1, v1 = (int)b64_dec1[seg[pos + 1]] - 1;
+        if ((v0 | v1) < 0) return 0;
+        uint8_t b0 = (uint8_t)((v0 << 2) | (v1 >> 4));
+        uint8_t f0 = b64_out[b0];
+        printable += (int32_t)(f0 & 1u);
+        op_seen |= (uint8_t)(f0 >> 1);
+        dec_buf[out_n++] = (b0 >= 'A' && b0 <= 'Z') ? (uint8_t)(b0 | 32u) : b0;
+        if (rem == 3) {
+            int v2 = (int)b64_dec1[seg[pos + 2]] - 1;
+            if (v2 < 0) return 0;
+            uint8_t b1 = (uint8_t)(((v1 & 15) << 4) | (v2 >> 2));
+            uint8_t f1 = b64_out[b1];
+            printable += (int32_t)(f1 & 1u);
+            op_seen |= (uint8_t)(f1 >> 1);
+            dec_buf[out_n++] = (b1 >= 'A' && b1 <= 'Z') ? (uint8_t)(b1 | 32u) : b1;
+        }
+    }
+    int is_java_magic = (out_n >= 4 && dec_buf[0] == 0xacu && dec_buf[1] == 0xedu);
+    double min_p = require_space_or_op ? 0.88 : 0.72;
+    if (is_java_magic || ((double)printable / (double)out_n >= min_p && (!require_space_or_op || op_seen != 0u))) {
+        return out_n;
+    }
+    return 0;
+}
+
+/* Exact Base64 preview extractor matching b64Tracker.finish in stream_decode.go.
+ * Writes preview bytes into out_buf[512], computes out_mask[4] and trim edges, returns length (0 if empty). */
+static int32_t pk_b64_extract_preview(
+    const uint8_t * restrict buf,
+    int32_t dec_lim,
+    const ragel_c_scan_state * restrict st,
+    uint8_t out_buf[512],
+    uint64_t out_mask[4],
+    uint8_t * restrict out_fb,
+    uint8_t * restrict out_lb,
+    uint8_t * restrict out_pfx_ok
+) {
+    static const uint8_t b64_cls[256] = {
+        0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,
+        0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,
+        0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x16,0x80,0x1a,0x80,0x16,
+        0x02,0x02,0x02,0x02,0x02,0x02,0x02,0x02,0x02,0x02,0x80,0x80,0x80,0x12,0x80,0x80,
+        0x80,0x01,0x01,0x01,0x01,0x01,0x01,0x01,0x01,0x01,0x01,0x01,0x01,0x01,0x01,0x01,
+        0x01,0x01,0x01,0x01,0x01,0x01,0x01,0x01,0x01,0x01,0x01,0x80,0x80,0x80,0x80,0x1a,
+        0x80,0x02,0x02,0x02,0x02,0x02,0x02,0x02,0x02,0x02,0x02,0x02,0x02,0x02,0x02,0x02,
+        0x02,0x02,0x02,0x02,0x02,0x02,0x02,0x02,0x02,0x02,0x02,0x80,0x80,0x80,0x80,0x80,
+        0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,
+        0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,
+        0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,
+        0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,
+        0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,
+        0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,
+        0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,
+        0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80
+    };
+    int32_t write_pos = 0;
+    uint8_t dec_tmp[512];
+    uint8_t pfx_ok = 0u;
+
+    int pfx_matched = (st->b64_pfx_matched != 0u);
+    if (!pfx_matched && st->b64_pfx_active != 0u) {
+        int32_t pl = st->b64_pfx_end - st->b64_pfx_start;
+        if (pl >= 12 && pl <= 320) pfx_matched = 1;
+    }
+    if (pfx_matched && st->b64_pfx_start >= 0 && st->b64_pfx_end > st->b64_pfx_start) {
+        int32_t pl = st->b64_pfx_end - st->b64_pfx_start;
+        int32_t dn = pk_b64_decode_one_token(buf + st->b64_pfx_start, pl, 0, 0u, dec_tmp);
+        if (dn > 0) {
+            int32_t avail = 512 - write_pos;
+            if (dn <= avail) pfx_ok = 1u;
+            if (dn > avail) dn = avail;
+            memcpy(out_buf + write_pos, dec_tmp, (size_t)dn);
+            write_pos += dn;
+        }
+    }
+
+    int32_t best_from = st->b64_best_from;
+    int32_t best_to = st->b64_best_to;
+    if (st->b64_cur_start >= 0) {
+        int32_t l = dec_lim - st->b64_cur_start;
+        if (st->b64_cur_pad > 0) {
+            if (l >= 12 && l > best_to - best_from) {
+                best_from = st->b64_cur_start;
+                best_to = dec_lim;
+            }
+        } else if (l > best_to - best_from) {
+            best_from = st->b64_cur_start;
+            best_to = dec_lim;
+        }
+    }
+    int32_t best_len = best_to - best_from;
+    if (best_len >= 16 && write_pos + 8 < 512) {
+        if (best_len > 680) best_len = 680;
+        const uint8_t *seg = buf + best_from;
+        if (!((best_len & 3) == 1 && seg[best_len - 1] != '=')) {
+            uint8_t cls = 0u;
+            int32_t i = 0;
+            for (; i + 4 <= best_len; i += 4) {
+                cls |= b64_cls[seg[i]] | b64_cls[seg[i + 1]] | b64_cls[seg[i + 2]] | b64_cls[seg[i + 3]];
+            }
+            for (; i < best_len; i++) cls |= b64_cls[seg[i]];
+            int plain = (cls & 0x10u) == 0u;
+            if ((cls & 0x80u) == 0u && (cls & 3u) == 3u && (!plain || best_len >= 24) && (cls & 12u) != 12u) {
+                int32_t dn = pk_b64_decode_one_token(seg, best_len, plain, cls, dec_tmp);
+                if (dn > 0) {
+                    if (write_pos > 0 && write_pos < 512) {
+                        out_buf[write_pos++] = ' ';
+                    }
+                    int32_t avail = 512 - write_pos;
+                    if (dn > avail) dn = avail;
+                    memcpy(out_buf + write_pos, dec_tmp, (size_t)dn);
+                    write_pos += dn;
+                }
+            }
+        }
+    }
+
+    if (write_pos <= 0) return 0;
+    out_mask[0] = out_mask[1] = out_mask[2] = out_mask[3] = 0u;
+    uint8_t fb = 0u, lb = 0u;
+    int seen_nws = 0;
+    for (int32_t i = 0; i < write_pos; i++) {
+        uint8_t c = out_buf[i];
+        out_mask[c >> 6] |= UINT64_C(1) << (c & 63);
+        if (c != ' ' && c != '\t' && c != '\n' && c != '\r' && c != '\v' && c != '\f') {
+            if (!seen_nws) { fb = c; seen_nws = 1; }
+            lb = c;
+        }
+    }
+    *out_fb = fb;
+    *out_lb = lb;
+    *out_pfx_ok = pfx_ok;
+    return write_pos;
+}
+
 static inline void pk_dirty_reset_lane(
     const ragel_c_scan_state * restrict st,
     ragel_c_track_fixed * restrict tf,
@@ -6772,6 +6995,19 @@ static inline void pk_dirty_reset_lane(
                 int bit = __builtin_ctzll(rm);
                 rm &= rm - 1u;
                 tf->regs[base + bit] = 0;
+            }
+        }
+    }
+    if (st->dirty_slot_mask[0] | st->dirty_slot_mask[1]) {
+        for (int sw = 0; sw < 2; sw++) {
+            uint64_t sm = st->dirty_slot_mask[sw];
+            if (sm != 0u) {
+                int base = sw * 64;
+                while (sm != 0u) {
+                    int bit = __builtin_ctzll(sm);
+                    sm &= sm - 1u;
+                    tf->slots[base + bit] = 0;
+                }
             }
         }
     }
@@ -6897,6 +7133,24 @@ static void pk_finish_zero_out(
     z->freq_gt = (uint16_t)freq['>'];
     z->freq_under = (uint16_t)f_under;
     z->freq_pct = (uint16_t)freq['%'];
+    z->b64_len = 0u;
+    z->b64_pfx_ok = 0u;
+    z->b64_mask_hit = 0u;
+    if (RAGEL_UNLIKELY((st->dirty_slot_mask[0] | st->dirty_slot_mask[1]) != 0u)) {
+        z->has_allow_slots = 1u;
+        z->freq_semi = (uint16_t)freq[';'];
+        z->freq_comma = (uint16_t)freq[','];
+        z->freq_lbrace = (uint16_t)freq['{'];
+        for (uint8_t si = 0; si < ap->num_zero_capture_slots; si++) {
+            int32_t sv = tf->slots[ap->zero_capture_slots[si]];
+            z->capture_slots[si] = (sv <= 0) ? 0u : (sv > 65535 ? 65535u : (uint16_t)sv);
+        }
+        for (uint8_t si = ap->num_zero_capture_slots; si < 4u; si++) {
+            z->capture_slots[si] = 0u;
+        }
+    } else {
+        z->has_allow_slots = 0u;
+    }
 
     uint32_t digits = 0u, uppers = 0u, lowers = 0u, hex_chars = 0u;
     uint32_t vowels = 0u, weird_spaces = 0u, ctrls = freq[127], high_bytes = 0u;
@@ -7272,7 +7526,10 @@ void ragel_pk_exec_actions(
                     int drop_ok = (end_i == eval_len) && (st->eof_done != 0u) &&
                                   (st->ctx == 0u) && (st->total_fence_toggles == 0u) &&
                                   (ap->zero_ignore_cats != 0u || ((st->dirty_cat_mask == 0u) && (st->dirty_bigram_row == 0u))) &&
-                                  ((st->dirty_slot_mask[0] | st->dirty_slot_mask[1]) == 0u) &&
+                                  (w->last_fast_sink != 0u
+                                      ? (((st->dirty_slot_mask[0] & ~ap->zero_allow_slot_mask[0]) |
+                                          (st->dirty_slot_mask[1] & ~ap->zero_allow_slot_mask[1])) == 0u)
+                                      : ((st->dirty_slot_mask[0] | st->dirty_slot_mask[1]) == 0u)) &&
                                   ((st->dirty_chain_mask[0] | st->dirty_chain_mask[1] |
                                     st->dirty_chain_mask[2] | st->dirty_chain_mask[3]) == 0u);
                     if (drop_ok) {
@@ -7347,6 +7604,8 @@ void ragel_pk_exec_actions(
                         z->freq_dash = 0u;
                         z->freq_gt = (uint16_t)((m[0] & (UINT64_C(1) << '>')) != 0u);
                         z->freq_under = 0u;
+                        z->b64_len = 0u;
+                        z->has_allow_slots = ((st->dirty_slot_mask[0] | st->dirty_slot_mask[1]) != 0u) ? 1u : 0u;
                         rec->scalar_idx = zidx;
                         rec->outcome = PK_OUT_DROPPED;
                         pk_dirty_reset_lane(st, tf, NULL, 0);
@@ -7355,15 +7614,6 @@ void ragel_pk_exec_actions(
                     /* Track-only found a non-zero signal (<= 0.01% of dropped headers):
                      * reset tf and fall through to full scan below! */
                     pk_dirty_reset_lane(st, tf, NULL, 0);
-                    if (st->dirty_slot_mask[0] | st->dirty_slot_mask[1]) {
-                        for (int sw = 0; sw < 2; sw++) {
-                            uint64_t sm = st->dirty_slot_mask[sw];
-                            while (sm) {
-                                tf->slots[sw * 64 + __builtin_ctzll(sm)] = 0;
-                                sm &= sm - 1u;
-                            }
-                        }
-                    }
                     if ((st->dirty_chain_mask[0] | st->dirty_chain_mask[1] |
                          st->dirty_chain_mask[2] | st->dirty_chain_mask[3]) != 0u) {
                         /* Rare chain hit on dropped header: defer cleanly to Go full path. */
@@ -7544,12 +7794,40 @@ void ragel_pk_exec_actions(
                       (cgo->narrow.done != 0u && cgo->narrow.count == 0) &&
                       (st->ctx == 0u) && (st->total_fence_toggles == 0u) &&
                       (ap->zero_ignore_cats != 0u || ((st->dirty_cat_mask == 0u) && (st->dirty_bigram_row == 0u))) &&
-                      ((st->dirty_slot_mask[0] | st->dirty_slot_mask[1]) == 0u) &&
+                      (w->last_fast_sink != 0u
+                          ? ((((st->dirty_slot_mask[0] & ~ap->zero_allow_slot_mask[0]) |
+                               (st->dirty_slot_mask[1] & ~ap->zero_allow_slot_mask[1])) == 0u) &&
+                             (((st->dirty_slot_mask[0] | st->dirty_slot_mask[1]) == 0u) ||
+                              ((st->raw_byte_mask[2] | st->raw_byte_mask[3]) == 0u &&
+                               (st->last_non_ws < 0 || st->last_byte != '#'))))
+                          : ((st->dirty_slot_mask[0] | st->dirty_slot_mask[1]) == 0u)) &&
                       ((st->dirty_chain_mask[0] | st->dirty_chain_mask[1] |
                         st->dirty_chain_mask[2] | st->dirty_chain_mask[3]) == 0u);
+        uint8_t b64_buf[512];
+        uint64_t b64_mask[4];
+        uint8_t b64_fb = 0u, b64_lb = 0u, b64_pfx_ok = 0u;
+        int32_t b64_len = 0;
         if (zero_ok && st->enable_b64) {
-            if (pk_b64_may_emit(eval_buf, dec_lim, st)) {
+            if (w->last_fast_sink != 0u && dec_tf != NULL && dec_ca != NULL) {
+                b64_len = pk_b64_extract_preview(eval_buf, dec_lim, st, b64_buf, b64_mask, &b64_fb, &b64_lb, &b64_pfx_ok);
+            } else if (pk_b64_may_emit(eval_buf, dec_lim, st)) {
                 zero_ok = 0;
+            }
+        }
+        if (zero_ok && b64_len > 0) {
+            if (st->last_non_ws >= 0 && st->last_byte == '#') {
+                zero_ok = 0;
+            } else if ((st->raw_byte_mask[2] | st->raw_byte_mask[3]) != 0u) {
+                uint32_t rh = 0u;
+                for (int wi = 2; wi < 4; wi++) {
+                    uint64_t mh = st->raw_byte_mask[wi];
+                    int base = wi << 6;
+                    while (mh != 0u) {
+                        rh += sf->freq256[base | __builtin_ctzll(mh)];
+                        mh &= mh - 1u;
+                    }
+                }
+                if (rh >= 12u) zero_ok = 0;
             }
         }
         if (zero_ok) {
@@ -7579,6 +7857,120 @@ void ragel_pk_exec_actions(
             if (zero_rem_subs != 0u && (!ap->has_region_eof || (zero_rem_subs & ~ap->sub_eof_only_mask) != 0u)) {
                 zero_ok = 0;
             }
+        }
+
+        if (zero_ok && b64_len > 0) {
+            ragel_c_scan_state *bst = &cgo->dec_st;
+            memset(bst, 0, offsetof(ragel_c_scan_state, prod_states));
+            bst->next_win_end = -1;
+            bst->track_only = 1u;
+            bst->track_kind = 2u;
+            bst->ctx = 0u;
+            bst->prev_cat_from = -1;
+            bst->raw_soi_state = ap->raw_soi_init;
+            bst->trim_soi_state = ap->trim_soi_init;
+            bst->in_lead_trim = ap->in_lead_trim_init;
+            bst->sol_strict_state = ap->sol_strict_init;
+            bst->sol_indent_state = ap->sol_indent_init;
+            bst->in_line_indent = ap->in_line_indent_init;
+            bst->skip_sub_mask = skip_subs;
+            uint64_t bpm = 0u, bdm = 0u;
+            uint8_t d1 = 0u, d2 = 0u;
+            pk_apply_source_mask_prune(ap, b64_mask, b64_buf, b64_len, &bpm, bst->prod_states, &bdm, bst->dfa_states, &d1, &d2);
+            bst->active_prod_mask = bpm;
+            bst->active_dfa_mask = bdm;
+            bst->dfa_entered_mask = bdm;
+            bst->new_dfa_mask = 0u;
+            int32_t b64_end = ragel_scan_b64_track_fast(ap->cprog, b64_buf, b64_len, cgo, bst, dec_tf, dec_ca, b64_mask);
+            int b64_zero_ok = (b64_end == b64_len) && (bst->eof_done != 0u) &&
+                              (bst->ctx == 0u) && (bst->total_fence_toggles == 0u) &&
+                              (ap->zero_ignore_cats != 0u || ((bst->dirty_cat_mask == 0u) && (bst->dirty_bigram_row == 0u))) &&
+                              (((bst->dirty_slot_mask[0] & ~ap->zero_allow_slot_mask[0]) |
+                                (bst->dirty_slot_mask[1] & ~ap->zero_allow_slot_mask[1])) == 0u) &&
+                              ((bst->dirty_chain_mask[0] | bst->dirty_chain_mask[1] |
+                                bst->dirty_chain_mask[2] | bst->dirty_chain_mask[3]) == 0u);
+            if (b64_zero_ok) {
+                uint32_t fw = bst->dirty_flag_words & ~ap->fact_word;
+                while (fw != 0u) {
+                    int wi = __builtin_ctz(fw);
+                    fw &= fw - 1u;
+                    if ((dec_tf->flags[wi] & ~ap->zero_allow_flags[wi]) != 0u) {
+                        b64_zero_ok = 0;
+                        break;
+                    }
+                }
+            }
+            if (b64_zero_ok) {
+                for (uint8_t ri = 0; ri < ap->num_zero_regs; ri++) {
+                    if (dec_tf->regs[ap->zero_check_regs[ri]] != 0) {
+                        b64_zero_ok = 0;
+                        break;
+                    }
+                }
+            }
+            uint64_t b64_rem_subs = 0u;
+            if (b64_zero_ok) {
+                b64_rem_subs = pk_filter_guarded_subs(ap, bst, dec_tf, b64_mask, b64_buf, b64_len, b64_fb, b64_lb, all_subs, 2u, 0);
+                if (b64_rem_subs != 0u && (!ap->has_region_eof || (b64_rem_subs & ~ap->sub_eof_only_mask) != 0u)) {
+                    b64_zero_ok = 0;
+                }
+            }
+            if (b64_zero_ok && pk_ensure_dec_zero_buf_cap(w, (uint32_t)b64_len) && pk_ensure_zero_cap(w)) {
+                int32_t zidx = (int32_t)w->zero_len++;
+                pk_action_zero_out *z = &w->out_zero_acts[zidx];
+                uint32_t rdf = st->enable_inline_decode ? (uint32_t)cgo->sd.raw_decode_flags : 0u;
+                pk_finish_zero_out(ap, w, st, tf, sf, roles48, rdf, eval_buf, eval_len, 0, z);
+                uint32_t boff = w->dec_zero_buf_len;
+                memcpy(w->dec_zero_buf + boff, b64_buf, (size_t)b64_len);
+                w->dec_zero_buf_len = boff + (uint32_t)b64_len;
+                z->b64_arena_off = boff;
+                z->b64_len = (uint16_t)b64_len;
+                z->b64_pfx_ok = b64_pfx_ok;
+                z->b64_mask_hit = (uint8_t)(((b64_mask[0] & ap->zero_b64_observe_mask[0]) |
+                                             (b64_mask[1] & ap->zero_b64_observe_mask[1]) |
+                                             (b64_mask[2] & ap->zero_b64_observe_mask[2]) |
+                                             (b64_mask[3] & ap->zero_b64_observe_mask[3])) != 0u);
+                z->b64_pending_eof_subs = b64_rem_subs;
+                z->pending_eof_subs = zero_rem_subs;
+                z->num_dirty_regs = 0u;
+                z->dirty_regs_overflow = 0u;
+                if (zero_rem_subs != 0u) {
+                    for (uint8_t ri = 0; ri < ap->num_region_eof_regs; ri++) {
+                        z->region_eof_reg_vals[ri] = tf->regs[ap->region_eof_regs[ri]];
+                    }
+                    for (int rw = 0; rw < 2; rw++) {
+                        uint64_t rm = st->dirty_reg_mask[rw];
+                        int base = rw * 64;
+                        while (rm != 0u) {
+                            int bit = __builtin_ctzll(rm);
+                            rm &= rm - 1u;
+                            int rid = base + bit;
+                            int32_t val = tf->regs[rid];
+                            if (val != 0) {
+                                if (z->num_dirty_regs < 8u) {
+                                    z->dirty_reg_ids[z->num_dirty_regs] = (uint8_t)rid;
+                                    z->dirty_reg_vals[z->num_dirty_regs] = val;
+                                    z->num_dirty_regs++;
+                                } else {
+                                    z->dirty_regs_overflow = 1u;
+                                }
+                            }
+                        }
+                    }
+                }
+                rec->scalar_idx = zidx;
+                rec->outcome = PK_OUT_ACTION_B64_ZERO;
+                pk_dirty_reset_lane(st, tf, NULL, 0);
+                pk_dirty_reset_lane(bst, dec_tf, NULL, 0);
+                continue;
+            }
+            pk_dirty_reset_lane(bst, dec_tf, NULL, 0);
+            if ((bst->dirty_chain_mask[0] | bst->dirty_chain_mask[1] |
+                 bst->dirty_chain_mask[2] | bst->dirty_chain_mask[3]) != 0u ||
+                dec_tf->positions.count != 0u) {
+                ragel_reset_dirty_chains_fast(ap->cprog, bst, dec_tf, dec_ca);
+            }
+            zero_ok = 0;
         }
 
         if (zero_ok && pk_ensure_zero_cap(w)) {

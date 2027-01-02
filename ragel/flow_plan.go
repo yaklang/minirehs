@@ -108,6 +108,20 @@ func CompileFlow(spec FlowSchema) (*FlowPlan, error) {
 			copy(cp, kopts.ZeroCheckRegs)
 			kopts.ZeroCheckRegs = cp
 		}
+		if len(kopts.ZeroAllowSlots) > 0 {
+			cp := make([]SlotID, len(kopts.ZeroAllowSlots))
+			copy(cp, kopts.ZeroAllowSlots)
+			kopts.ZeroAllowSlots = cp
+		}
+		if len(kopts.ZeroCaptureSlots) > 0 {
+			cp := make([]SlotID, len(kopts.ZeroCaptureSlots))
+			copy(cp, kopts.ZeroCaptureSlots)
+			kopts.ZeroCaptureSlots = cp
+		}
+		if kopts.ZeroB64ObserveMask != nil {
+			cp := *kopts.ZeroB64ObserveMask
+			kopts.ZeroB64ObserveMask = &cp
+		}
 		if len(kopts.RegionEOFRegs) > 0 {
 			cp := make([]RegID, len(kopts.RegionEOFRegs))
 			copy(cp, kopts.RegionEOFRegs)

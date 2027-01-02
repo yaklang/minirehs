@@ -1264,7 +1264,7 @@ func (b *Builder) CaptureEndsOrCall(first, count RegID, cap int, e Expr, fn Acti
 	if e == nil || fn == nil {
 		return
 	}
-	if cap < 1 || cap > 16 || int(first)+cap > MaxRegs || count >= MaxRegs ||
+	if cap < 1 || cap > 32 || int(first)+cap > MaxRegs || count >= MaxRegs ||
 		(count >= first && count < first+RegID(cap)) {
 		panic("ragel: invalid capture register window")
 	}
@@ -2063,6 +2063,13 @@ func (c *ActionCtx) NextByte() byte {
 	}
 	return c.trackBuf[c.mTo]
 }
+func (c *ActionCtx) TrackByteAt(pos int) (byte, bool) {
+	if pos < 0 || pos >= len(c.trackBuf) {
+		return 0, false
+	}
+	return c.trackBuf[pos], true
+}
+
 func (c *ActionCtx) Lookbehind(maxBytes int) []byte {
 	if maxBytes <= 0 || c.mFrom <= 0 {
 		return nil

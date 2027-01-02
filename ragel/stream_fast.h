@@ -163,7 +163,8 @@ typedef struct {
     uint8_t  capture_end;   // one-based destination, zero if not a capture
     uint8_t  restart_dfa;   // one-based pure DFA id, zero if not a restart
     uint8_t  capture_count; // one-based count register for multi-slot capture, zero for single-slot
-    uint8_t  capture_cap;   // max captured slots (1..16) when capture_count != 0
+    uint8_t  capture_cap;   // max captured slots (1..32) when capture_count != 0
+    uint8_t  edge_adv_only; // 1 iff has_action is solely due to completing advance chain edges
 } ragel_c_pure_bind;
 
 typedef struct {
@@ -1129,6 +1130,22 @@ int32_t ragel_scan_raw_fast(
     int32_t *dec_ca,
     uint32_t *ext_keys,
     uint32_t ext_keys_cap
+);
+int32_t ragel_scan_b64_track_fast(
+    const ragel_c_prog *prog,
+    const uint8_t *data,
+    int32_t n,
+    ragel_c_cgo_scratch *cgo,
+    ragel_c_scan_state *dst,
+    ragel_c_track_fixed *tf,
+    int32_t *ca,
+    const uint64_t b64_mask[4]
+);
+void ragel_reset_dirty_chains_fast(
+    const ragel_c_prog *prog,
+    ragel_c_scan_state *st,
+    ragel_c_track_fixed *tf,
+    int32_t *chain_arena
 );
 
 void ragel_scan_raw_arena24_fast(

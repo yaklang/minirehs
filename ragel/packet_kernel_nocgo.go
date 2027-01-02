@@ -36,3 +36,7 @@ func (r *FlowCursor) ResolveDeferredSketch(off uint32, nwords uint16, packed uin
 func (r *FlowCursor) ResolveZeroTrans(zeroIdx int32) *[36]uint16 {
 	return nil
 }
+
+func (r *FlowCursor) ResolveZeroAuxBytes(off uint32, length uint16) []byte {
+	return nil
+}
