@@ -2346,60 +2346,57 @@ func (p *Program) filterGuardedSubs(sc *Scratch, tr *trackRuntime, trackKind Tra
 			hit := false
 			tl := int32(trackLen)
 			hasBuf := len(buf) == trackLen
-			end := int(g.clauseStart) + int(g.clauseCount)
-			for ci := int(g.clauseStart); ci < end; ci++ {
-				cl := &p.subEOFClauses[ci]
-				if cl.tracks != 0 && cl.tracks&trackBit == 0 {
-					continue
-				}
-				if cl.allowAllWS {
-					if firstNonWS < 0 {
+			if g.bpIdx >= 0 && trackKind < 3 {
+				bp := &p.subEOFClauseBPs[g.bpIdx]
+				baseMask := bp.trackMask[trackKind]
+				if firstNonWS < 0 {
+					if bp.allWSMask&baseMask != 0 {
 						hit = true
-						break
+					} else {
+						baseMask &= bp.noFNWOK
 					}
-					continue
-				}
-				if (cl.minLen != 0 && tl < cl.minLen) || (cl.maxLen != 0 && tl > cl.maxLen) {
-					continue
-				}
-				if (bm[0]&cl.reqAll[0]) != cl.reqAll[0] || (bm[1]&cl.reqAll[1]) != cl.reqAll[1] {
-					continue
-				}
-				if cl.reqNoLeadWS && firstNonWS != 0 {
-					continue
-				}
-				if cl.reqLeadWS && firstNonWS == 0 {
-					continue
-				}
-				if cl.hasFirst {
-					if firstNonWS < 0 || (cl.firstMask[firstByte>>6]&(uint64(1)<<(firstByte&63))) == 0 {
-						continue
+				} else {
+					if firstNonWS == 0 {
+						baseMask &= bp.leadWS0OK
+					} else {
+						baseMask &= bp.leadWSGt0OK
+					}
+					baseMask &= bp.firstOK[firstByte]
+					if lastByte < 128 {
+						baseMask &= bp.lastOK[lastByte]
+					} else {
+						baseMask &= bp.noLastMask
 					}
 				}
-				if cl.hasLast {
-					if firstNonWS < 0 || lastByte >= 128 || (cl.lastMask[lastByte>>6]&(uint64(1)<<(lastByte&63))) == 0 {
-						continue
+				if !hit && baseMask != 0 {
+					cand := bp.alwaysCand
+					for t0 := bm[0] & bp.trigUnion[0]; t0 != 0; t0 &= t0 - 1 {
+						cand |= bp.byteEnables[bits.TrailingZeros64(t0)]
 					}
-				}
-				ok := true
-				for k := uint8(0); k < cl.numReqAny; k++ {
-					rm := &cl.reqAny[k]
-					if ((bm[0] & rm[0]) | (bm[1] & rm[1]) | (bm[2] & rm[2]) | (bm[3] & rm[3])) == 0 {
-						ok = false
-						break
+					for t1 := bm[1] & bp.trigUnion[1]; t1 != 0; t1 &= t1 - 1 {
+						cand |= bp.byteEnables[64+bits.TrailingZeros64(t1)]
 					}
-				}
-				if !ok {
-					continue
-				}
-				if cl.numPos > 0 {
-					if firstNonWS < 0 {
-						continue
+					for t2 := bm[2] & bp.trigUnion[2]; t2 != 0; t2 &= t2 - 1 {
+						cand |= bp.byteEnables[128+bits.TrailingZeros64(t2)]
 					}
-					if hasBuf {
-						for pi := uint8(0); pi < cl.numPos; pi++ {
-							idx := firstNonWS + int32(cl.posOff[pi])
-							if idx >= tl || buf[idx] != cl.posByte[pi] {
+					for t3 := bm[3] & bp.trigUnion[3]; t3 != 0; t3 &= t3 - 1 {
+						cand |= bp.byteEnables[192+bits.TrailingZeros64(t3)]
+					}
+					cand &= baseMask
+					for cand != 0 {
+						c := bits.TrailingZeros64(cand)
+						cand &= cand - 1
+						cl := &p.subEOFClauses[int(g.clauseStart)+c]
+						if (cl.minLen != 0 && tl < cl.minLen) || (cl.maxLen != 0 && tl > cl.maxLen) {
+							continue
+						}
+						if (bm[0]&cl.reqAll[0]) != cl.reqAll[0] || (bm[1]&cl.reqAll[1]) != cl.reqAll[1] {
+							continue
+						}
+						ok := true
+						for k := uint8(0); k < cl.numReqAny; k++ {
+							rm := &cl.reqAny[k]
+							if ((bm[0] & rm[0]) | (bm[1] & rm[1]) | (bm[2] & rm[2]) | (bm[3] & rm[3])) == 0 {
 								ok = false
 								break
 							}
@@ -2407,10 +2404,89 @@ func (p *Program) filterGuardedSubs(sc *Scratch, tr *trackRuntime, trackKind Tra
 						if !ok {
 							continue
 						}
+						if cl.numPos > 0 && hasBuf {
+							for pi := uint8(0); pi < cl.numPos; pi++ {
+								idx := firstNonWS + int32(cl.posOff[pi])
+								if idx >= tl || buf[idx] != cl.posByte[pi] {
+									ok = false
+									break
+								}
+							}
+							if !ok {
+								continue
+							}
+						}
+						hit = true
+						break
 					}
 				}
-				hit = true
-				break
+			} else {
+				end := int(g.clauseStart) + int(g.clauseCount)
+				for ci := int(g.clauseStart); ci < end; ci++ {
+					cl := &p.subEOFClauses[ci]
+					if cl.tracks != 0 && cl.tracks&trackBit == 0 {
+						continue
+					}
+					if cl.allowAllWS {
+						if firstNonWS < 0 {
+							hit = true
+							break
+						}
+						continue
+					}
+					if (cl.minLen != 0 && tl < cl.minLen) || (cl.maxLen != 0 && tl > cl.maxLen) {
+						continue
+					}
+					if (bm[0]&cl.reqAll[0]) != cl.reqAll[0] || (bm[1]&cl.reqAll[1]) != cl.reqAll[1] {
+						continue
+					}
+					if cl.reqNoLeadWS && firstNonWS != 0 {
+						continue
+					}
+					if cl.reqLeadWS && firstNonWS == 0 {
+						continue
+					}
+					if cl.hasFirst {
+						if firstNonWS < 0 || (cl.firstMask[firstByte>>6]&(uint64(1)<<(firstByte&63))) == 0 {
+							continue
+						}
+					}
+					if cl.hasLast {
+						if firstNonWS < 0 || lastByte >= 128 || (cl.lastMask[lastByte>>6]&(uint64(1)<<(lastByte&63))) == 0 {
+							continue
+						}
+					}
+					ok := true
+					for k := uint8(0); k < cl.numReqAny; k++ {
+						rm := &cl.reqAny[k]
+						if ((bm[0] & rm[0]) | (bm[1] & rm[1]) | (bm[2] & rm[2]) | (bm[3] & rm[3])) == 0 {
+							ok = false
+							break
+						}
+					}
+					if !ok {
+						continue
+					}
+					if cl.numPos > 0 {
+						if firstNonWS < 0 {
+							continue
+						}
+						if hasBuf {
+							for pi := uint8(0); pi < cl.numPos; pi++ {
+								idx := firstNonWS + int32(cl.posOff[pi])
+								if idx >= tl || buf[idx] != cl.posByte[pi] {
+									ok = false
+									break
+								}
+							}
+							if !ok {
+								continue
+							}
+						}
+					}
+					hit = true
+					break
+				}
 			}
 			if !hit {
 				liveSubs &^= bit

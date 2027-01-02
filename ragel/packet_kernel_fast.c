@@ -491,6 +491,25 @@ int ragel_pk_plan_add_surface(pk_plan *p, const ragel_c_surface_plan *sp, uint64
             p->surf_win_hi[idx][b >> 4] = hi_bit;
         }
     }
+    {
+        int8_t p_round = sp->fops['('].paren;
+        int8_t p_sq = sp->fops['['].paren;
+        int8_t p_curly = sp->fops['{'].paren;
+        int ok = (p_round > 0 && sp->fops[')'].paren == -p_round &&
+                  p_sq > 0 && sp->fops[']'].paren == -p_sq &&
+                  p_curly > 0 && sp->fops['}'].paren == -p_curly &&
+                  p_round != p_sq && p_round != p_curly && p_sq != p_curly);
+        if (ok) {
+            for (uint32_t b = 0u; b < 256u; b++) {
+                if (b == '(' || b == ')' || b == '[' || b == ']' || b == '{' || b == '}') continue;
+                if (sp->fops[b].paren != 0) {
+                    ok = 0;
+                    break;
+                }
+            }
+        }
+        p->surf_paren_matches_morph[idx] = (uint8_t)ok;
+    }
     for (uint32_t hi = 8u; hi < 16u; hi++) {
         p->surf_slow_hi[idx][hi] = 0xffu;
     }
@@ -658,6 +677,7 @@ int ragel_pk_plan_add_rollup(pk_plan *p, const pk_rollup_plan *rp) {
     pk_rollup_plan *dst = &p->rollups[idx];
     memcpy(dst, rp, sizeof(pk_rollup_plan));
     uint8_t ascii_lo = 1u;
+    memset(dst->invalid_bm, 0, sizeof(dst->invalid_bm));
     for (uint32_t b = 0u; b < 256u; b++) {
         dst->syms[b].counts = dst->sym_counts[b];
         dst->syms[b].cls = dst->sym_class[b];
@@ -670,6 +690,8 @@ int ragel_pk_plan_add_rollup(pk_plan *p, const pk_rollup_plan *rp) {
         if (dst->sym_class[b] != 0u) {
             uint8_t expected = (b >= 'A' && b <= 'Z') ? (uint8_t)(b | 32u) : (uint8_t)b;
             if (dst->sym_folded[b] != expected) ascii_lo = 0u;
+        } else {
+            dst->invalid_bm[b >> 3] |= (uint8_t)(1u << (b & 7u));
         }
     }
     dst->folded_is_ascii_lower = ascii_lo;
@@ -759,6 +781,7 @@ int ragel_pk_plan_set_action(pk_plan *p, const pk_action_plan *ap) {
     p->act.sub_skip_track_mask[0] = 0u;
     p->act.sub_skip_track_mask[1] = 0u;
     p->act.sub_skip_track_mask[2] = 0u;
+    p->act.num_bp_tables = 0u;
     memset(p->act.sub_guards_hot, 0, sizeof(p->act.sub_guards_hot));
     for (int id = 0; id < 64; id++) {
         int8_t gi = p->act.sub_guard_idx[id];
@@ -771,6 +794,7 @@ int ragel_pk_plan_set_action(pk_plan *p, const pk_action_plan *ap) {
     for (int gi = 0; gi < 64; gi++) {
         const pk_sub_eof_guard *g = &p->act.sub_guards[gi];
         pk_sub_guard_hot *h = &p->act.sub_guards_hot[gi];
+        h->bp_idx = 0xffu;
         h->flag_words_mask = g->flag_words_mask;
         h->or_flag_words_mask = g->or_flag_words_mask;
         h->min_len = g->min_len;
@@ -855,6 +879,97 @@ int ragel_pk_plan_set_action(pk_plan *p, const pk_action_plan *ap) {
                 h->byte_mask[2] = u2;
                 h->byte_mask[3] = u3;
             }
+            if (g->clause_count >= 2u && g->clause_count <= 64u && p->act.num_bp_tables < PK_MAX_SUB_BP_TABLES) {
+                uint8_t bpi = p->act.num_bp_tables++;
+                pk_sub_bp_table *bp = &p->act.bp_tables[bpi];
+                memset(bp, 0, sizeof(*bp));
+                const uint64_t alnum0 = UINT64_C(0x3ff) << '0';
+                const uint64_t alnum1 = (UINT64_C(0x3ffffff) << ('A' - 64)) | (UINT64_C(0x3ffffff) << ('a' - 64));
+                for (uint16_t ci = 0u; ci < g->clause_count; ci++) {
+                    const pk_sub_eof_clause *cl = &p->act.sub_clauses[g->clause_start + ci];
+                    uint64_t cbit = UINT64_C(1) << ci;
+                    for (uint8_t tk = 0u; tk < 3u; tk++) {
+                        if (cl->tracks == 0u || (cl->tracks & (uint8_t)(1u << tk)) != 0u) {
+                            bp->track_mask[tk] |= cbit;
+                        }
+                    }
+                    if (cl->allow_all_ws) {
+                        bp->all_ws_mask |= cbit;
+                        continue;
+                    }
+                    if (!cl->req_no_lead_ws && !cl->has_first && !cl->has_last && cl->num_pos == 0u) {
+                        bp->no_fnw_ok |= cbit;
+                    }
+                    if (!cl->req_lead_ws) {
+                        bp->lead_ws_0_ok |= cbit;
+                    }
+                    if (!cl->req_no_lead_ws) {
+                        bp->lead_ws_gt0_ok |= cbit;
+                    }
+                    if (!cl->has_first) {
+                        for (int b = 0; b < 256; b++) bp->first_ok[b] |= cbit;
+                    } else {
+                        for (int w = 0; w < 4; w++) {
+                            uint64_t fm = cl->first_mask[w];
+                            while (fm != 0u) {
+                                int b = (w << 6) + __builtin_ctzll(fm);
+                                fm &= fm - 1u;
+                                bp->first_ok[b] |= cbit;
+                            }
+                        }
+                    }
+                    if (!cl->has_last) {
+                        bp->no_last_mask |= cbit;
+                        for (int b = 0; b < 128; b++) bp->last_ok[b] |= cbit;
+                    } else {
+                        for (int w = 0; w < 2; w++) {
+                            uint64_t lm = cl->last_mask[w];
+                            while (lm != 0u) {
+                                int b = (w << 6) + __builtin_ctzll(lm);
+                                lm &= lm - 1u;
+                                bp->last_ok[b] |= cbit;
+                            }
+                        }
+                    }
+                    uint64_t r0 = cl->req_all[0], r1 = cl->req_all[1];
+                    if ((r0 | r1) != 0u) {
+                        uint64_t na1 = r1 & ~alnum1;
+                        uint64_t na0 = r0 & ~alnum0;
+                        int b_star;
+                        if (na1 != 0u) b_star = 64 + (63 - __builtin_clzll(na1));
+                        else if (na0 != 0u) b_star = 63 - __builtin_clzll(na0);
+                        else if (r1 != 0u) b_star = 64 + (63 - __builtin_clzll(r1));
+                        else b_star = 63 - __builtin_clzll(r0);
+                        bp->byte_enables[b_star] |= cbit;
+                        bp->trig_union[b_star >> 6] |= UINT64_C(1) << (b_star & 63);
+                    } else if (cl->num_req_any > 0u) {
+                        int best_k = 0;
+                        int best_pop = 257;
+                        for (uint8_t k = 0u; k < cl->num_req_any; k++) {
+                            const uint64_t *rm = cl->req_any[k];
+                            int pop = __builtin_popcountll(rm[0]) + __builtin_popcountll(rm[1]) +
+                                      __builtin_popcountll(rm[2]) + __builtin_popcountll(rm[3]);
+                            if (pop < best_pop) {
+                                best_pop = pop;
+                                best_k = (int)k;
+                            }
+                        }
+                        const uint64_t *rm = cl->req_any[best_k];
+                        for (int w = 0; w < 4; w++) {
+                            uint64_t mw = rm[w];
+                            bp->trig_union[w] |= mw;
+                            while (mw != 0u) {
+                                int b = (w << 6) + __builtin_ctzll(mw);
+                                mw &= mw - 1u;
+                                bp->byte_enables[b] |= cbit;
+                            }
+                        }
+                    } else {
+                        bp->always_cand |= cbit;
+                    }
+                }
+                h->bp_idx = bpi;
+            }
         }
         h->flags = fl;
         h->clause_or_flags = cof;
@@ -874,17 +989,19 @@ pk_worker *ragel_pk_worker_new(uint32_t initial_fields) {
     w->out_zero_acts = (pk_action_zero_out *)malloc((size_t)initial_fields * sizeof(pk_action_zero_out));
     w->out_dec_zero = (pk_action_dec_zero_out *)malloc(64u * sizeof(pk_action_dec_zero_out));
     w->out_compact_hits = (pk_action_compact_hit *)malloc(64u * sizeof(pk_action_compact_hit));
+    w->out_compact_chains = (pk_compact_chain *)malloc(64u * sizeof(pk_compact_chain));
     w->dec_zero_buf = (uint8_t *)malloc(16384u);
     w->action_idxs = (int32_t *)malloc((size_t)initial_fields * sizeof(int32_t));
     w->dec_arena = (uint8_t *)malloc(65536u);
     w->sketch_keys = (uint32_t *)malloc(4096u * sizeof(uint32_t));
-    if (!w->out_fields || !w->out_surfs || !w->out_scalars || !w->out_zero_acts || !w->out_dec_zero || !w->out_compact_hits || !w->dec_zero_buf || !w->action_idxs || !w->dec_arena || !w->sketch_keys) {
+    if (!w->out_fields || !w->out_surfs || !w->out_scalars || !w->out_zero_acts || !w->out_dec_zero || !w->out_compact_hits || !w->out_compact_chains || !w->dec_zero_buf || !w->action_idxs || !w->dec_arena || !w->sketch_keys) {
         free(w->out_fields);
         free(w->out_surfs);
         free(w->out_scalars);
         free(w->out_zero_acts);
         free(w->out_dec_zero);
         free(w->out_compact_hits);
+        free(w->out_compact_chains);
         free(w->dec_zero_buf);
         free(w->action_idxs);
         free(w->dec_arena);
@@ -898,6 +1015,7 @@ pk_worker *ragel_pk_worker_new(uint32_t initial_fields) {
     w->zero_cap = initial_fields;
     w->dec_zero_cap = 64u;
     w->compact_cap = 64u;
+    w->compact_chain_cap = 64u;
     w->dec_zero_buf_cap = 16384u;
     w->action_cap = initial_fields;
     w->dec_cap = 65536u;
@@ -1125,6 +1243,7 @@ void ragel_pk_worker_free(pk_worker *w) {
     free(w->out_zero_acts);
     free(w->out_dec_zero);
     free(w->out_compact_hits);
+    free(w->out_compact_chains);
     free(w->dec_zero_buf);
     free(w->action_idxs);
     free(w->dec_arena);
@@ -1177,6 +1296,23 @@ static int pk_ensure_compact_cap(pk_worker *w) {
     if (!nc) return 0;
     w->out_compact_hits = nc;
     w->compact_cap = ncap;
+    return 1;
+}
+
+static int pk_ensure_compact_chain_cap(pk_worker *w, uint32_t need) {
+    uint32_t want = w->compact_chain_len + need;
+    if (want > 65535u) return 0;
+    if (want <= w->compact_chain_cap) return 1;
+    uint32_t ncap = w->compact_chain_cap;
+    while (ncap < want) {
+        if (ncap >= 65535u) return 0;
+        ncap *= 2u;
+        if (ncap > 65535u) ncap = 65535u;
+    }
+    pk_compact_chain *nc = (pk_compact_chain *)realloc(w->out_compact_chains, (size_t)ncap * sizeof(pk_compact_chain));
+    if (!nc) return 0;
+    w->out_compact_chains = nc;
+    w->compact_chain_cap = ncap;
     return 1;
 }
 
@@ -1780,6 +1916,520 @@ static inline int pk_has_line_open(const uint8_t * restrict buf, uint32_t n, uin
         if (buf[i] == c0 && buf[i + 1u] == c1 && (i == 0u || buf[i - 1u] != except_before)) return 1;
     }
     return 0;
+}
+
+static inline void pk_compute_mask4(
+    const uint8_t * restrict buf,
+    uint32_t n,
+    uint64_t * restrict mask4
+) {
+    uint64_t m0 = 0u, m1 = 0u, m2 = 0u, m3 = 0u;
+    uint32_t i = 0u;
+#ifdef PK_HAS_NEON
+    uint64x2_t m_vec = vdupq_n_u64(0u);
+    uint64x2_t m_hi_vec = vdupq_n_u64(0u);
+    for (; i + 16u <= n; i += 16u) {
+        const uint8_t *sp_b = buf + i;
+        uint8x16_t v = vld1q_u8(sp_b);
+        if (vmaxvq_u8(v) < 128u) {
+            m_vec = vorrq_u64(m_vec, pk_ascii_mask16(sp_b));
+        } else {
+            uint64x2_t lo_acc = m_vec;
+            uint64x2_t hi_acc = m_hi_vec;
+            for (uint32_t j = 0u; j < 16u; j++) {
+                uint8_t b = sp_b[j];
+                uint64x2_t mv = vld1q_u64(pk_ascii_mask128[b & 127u]);
+                uint64x2_t hm = vdupq_n_u64((uint64_t)(-(int64_t)(b >> 7)));
+                lo_acc = vorrq_u64(lo_acc, vbicq_u64(mv, hm));
+                hi_acc = vorrq_u64(hi_acc, vandq_u64(mv, hm));
+            }
+            m_vec = lo_acc;
+            m_hi_vec = hi_acc;
+        }
+    }
+    if (n >= 16u && i < n) {
+        const uint8_t *sp_b = buf + (n - 16u);
+        uint8x16_t v = vld1q_u8(sp_b);
+        if (vmaxvq_u8(v) < 128u) {
+            m_vec = vorrq_u64(m_vec, pk_ascii_mask16(sp_b));
+            i = n;
+        }
+    }
+    for (; i < n; i++) {
+        uint8_t b = buf[i];
+        if (RAGEL_LIKELY(b < 128u)) {
+            m_vec = vorrq_u64(m_vec, vld1q_u64(pk_ascii_mask128[b]));
+        } else {
+            uint64_t bit = UINT64_C(1) << (b & 63u);
+            if (b < 192u) m2 |= bit; else m3 |= bit;
+        }
+    }
+    m0 = vgetq_lane_u64(m_vec, 0);
+    m1 = vgetq_lane_u64(m_vec, 1);
+    m2 |= vgetq_lane_u64(m_hi_vec, 0);
+    m3 |= vgetq_lane_u64(m_hi_vec, 1);
+#else
+    for (; i < n; i++) {
+        uint8_t b = buf[i];
+        uint64_t bit = UINT64_C(1) << (b & 63u);
+        if (b < 128u) {
+            if (b < 64u) m0 |= bit; else m1 |= bit;
+        } else {
+            if (b < 192u) m2 |= bit; else m3 |= bit;
+        }
+    }
+#endif
+    mask4[0] = m0;
+    mask4[1] = m1;
+    mask4[2] = m2;
+    mask4[3] = m3;
+}
+
+static uint32_t pk_count_expr_triggers(
+    const pk_role_spec * restrict expr_rs,
+    const pk_role_cold * restrict expr_rc,
+    const uint8_t * restrict buf,
+    uint32_t n,
+    const uint64_t * restrict mask4
+) {
+    if (((mask4[0] & expr_rc->expr_trigger_mask[0]) | (mask4[1] & expr_rc->expr_trigger_mask[1]) |
+         (mask4[2] & expr_rc->expr_trigger_mask[2]) | (mask4[3] & expr_rc->expr_trigger_mask[3])) == 0u) {
+        return 0u;
+    }
+    const uint32_t expr_budget = (expr_rs->expr_limit > expr_rs->expr_max_prec)
+        ? (uint32_t)(expr_rs->expr_limit - expr_rs->expr_max_prec) : 1u;
+    if (expr_rs->expr_open != 0u &&
+        ((mask4[expr_rs->expr_open >> 6] >> (expr_rs->expr_open & 63u)) & 1u) != 0u) {
+        return expr_budget;
+    }
+    uint32_t expr_cnt = 0u;
+    uint32_t j = 0u;
+#ifdef PK_HAS_NEON
+    if (expr_rs->expr_ascii_only && n >= 16u) {
+        const uint8x16_t elo = vld1q_u8(expr_rc->expr_lo);
+        const uint8x16_t ehi = vld1q_u8(expr_rc->expr_hi);
+        const uint8x16_t emask0f = vdupq_n_u8(0x0fu);
+        const uint8x16_t ezero = vdupq_n_u8(0u);
+        while (j + 16u <= n && expr_cnt < expr_budget) {
+            uint32_t lim = n;
+            if (lim > j + 3840u) lim = j + 3840u;
+            uint8x16_t acc = ezero;
+            for (; j + 16u <= lim; j += 16u) {
+                uint8x16_t v = vld1q_u8(buf + j);
+                uint8x16_t eh = vandq_u8(
+                    vqtbl1q_u8(elo, vandq_u8(v, emask0f)),
+                    vqtbl1q_u8(ehi, vshrq_n_u8(v, 4))
+                );
+                acc = vsubq_u8(acc, vcgtq_u8(eh, ezero));
+            }
+            expr_cnt += (uint32_t)vaddlvq_u8(acc);
+        }
+    }
+#endif
+    if (expr_cnt < expr_budget) {
+        for (; j < n; j++) {
+            uint8_t b = buf[j];
+            expr_cnt += (uint32_t)((expr_rc->expr_trigger_mask[b >> 6] >> (b & 63u)) & 1u);
+            if (expr_cnt >= expr_budget) break;
+        }
+    }
+    return expr_cnt;
+}
+
+static RAGEL_NOINLINE void pk_eval_win_only_neon(
+    const pk_plan * restrict p,
+    int16_t surf_idx,
+    const uint8_t * restrict buf,
+    uint32_t n,
+    uint64_t * restrict out_best,
+    int32_t * restrict out_end
+) {
+    const ragel_c_surface_plan * restrict sp = p->surfaces[surf_idx];
+    const uint64_t * restrict win_lut = p->surf_win_lut[surf_idx];
+    uint64_t win_prev = 0u, win_cur = 0u, win_best = 0u;
+    int32_t win_end = 0;
+    uint32_t i = 0u;
+#if defined(PK_HAS_NEON) && defined(__aarch64__) && defined(__AARCH64EL__)
+    if (sp->win_byte_ok != 0u && n >= 16u) {
+        uint8x16x4_t wt0, wt1;
+        wt0.val[0] = vld1q_u8(sp->win_byte);
+        wt0.val[1] = vld1q_u8(sp->win_byte + 16);
+        wt0.val[2] = vld1q_u8(sp->win_byte + 32);
+        wt0.val[3] = vld1q_u8(sp->win_byte + 48);
+        wt1.val[0] = vld1q_u8(sp->win_byte + 64);
+        wt1.val[1] = vld1q_u8(sp->win_byte + 80);
+        wt1.val[2] = vld1q_u8(sp->win_byte + 96);
+        wt1.val[3] = vld1q_u8(sp->win_byte + 112);
+        for (; i + 32u <= n; i += 32u) {
+            uint8x16_t c0 = pk_win16_cats(vld1q_u8(buf + i), wt0, wt1);
+            uint8x16_t c1 = pk_win16_cats(vld1q_u8(buf + i + 16u), wt0, wt1);
+            uint64_t wc = (vmaxvq_u8(vorrq_u8(c0, c1)) != 0u) ? pk_win32_from_cats(c0, c1) : 0u;
+            if (i >= 32u) {
+                pk_surf_win_consider(win_prev, wc, &win_best, &win_end, i + 32u);
+            }
+            win_prev = wc;
+        }
+        if (i + 16u <= n) {
+            uint8x16_t c0 = pk_win16_cats(vld1q_u8(buf + i), wt0, wt1);
+            if (vmaxvq_u8(c0) != 0u) win_cur = pk_win16_from_cats(c0);
+            i += 16u;
+        }
+        for (; i < n; i++) {
+            win_cur += win_lut[buf[i]];
+        }
+    } else
+#endif
+    {
+        for (; i < n; i++) {
+            win_cur += win_lut[buf[i]];
+            if ((i & 31u) == 31u) {
+                if (i >= 63u) {
+                    pk_surf_win_consider(win_prev, win_cur, &win_best, &win_end, i + 1u);
+                }
+                win_prev = win_cur;
+                win_cur = 0u;
+            }
+        }
+    }
+    if (n < 64u || (n & 31u) != 0u) {
+        pk_surf_win_consider(win_prev, win_cur, &win_best, &win_end, n);
+    }
+    *out_best = win_best;
+    *out_end = win_end;
+}
+
+static RAGEL_NOINLINE uint32_t pk_eval_surface_paren_only(
+    const pk_plan * restrict p,
+    int16_t surf_idx,
+    const uint8_t * restrict buf,
+    uint32_t n
+) {
+    const ragel_c_surface_fast * restrict fops = p->surfaces[surf_idx]->fops;
+    uint32_t counts[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    uint32_t v_imbalance = 0u;
+    uint32_t i = 0u;
+#ifdef PK_HAS_NEON
+    if (n >= 16u) {
+        const uint8x16_t plo = vld1q_u8(p->surf_paren_lo[surf_idx]);
+        const uint8x16_t phi = vld1q_u8(p->surf_paren_hi[surf_idx]);
+        const uint8x16_t mask0f = vdupq_n_u8(0x0fu);
+        const uint8x16_t vzero = vdupq_n_u8(0u);
+        for (; i + 16u <= n; i += 16u) {
+            uint8x16_t v = vld1q_u8(buf + i);
+            uint8x16_t ph = vandq_u8(
+                vqtbl1q_u8(plo, vandq_u8(v, mask0f)),
+                vqtbl1q_u8(phi, vshrq_n_u8(v, 4))
+            );
+            if (vmaxvq_u8(ph) != 0u) {
+                uint64_t pm = vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(vcgtq_u8(ph, vzero)), 4)), 0);
+                while (pm) {
+                    uint32_t k = (uint32_t)(__builtin_ctzll(pm) >> 2);
+                    int8_t q = fops[buf[i + k]].paren;
+                    if (q > 0) {
+                        counts[q - 1]++;
+                        v_imbalance++;
+                    } else if (q < 0) {
+                        if (counts[-q - 1] > 0u) {
+                            counts[-q - 1]--;
+                            v_imbalance--;
+                        } else {
+                            v_imbalance++;
+                        }
+                    }
+                    pm &= ~(UINT64_C(0xf) << (k * 4u));
+                }
+            }
+        }
+    }
+#endif
+    for (; i < n; i++) {
+        int8_t q = fops[buf[i]].paren;
+        if (q != 0) {
+            if (q > 0) {
+                counts[q - 1]++;
+                v_imbalance++;
+            } else if (counts[-q - 1] > 0u) {
+                counts[-q - 1]--;
+                v_imbalance--;
+            } else {
+                v_imbalance++;
+            }
+        }
+    }
+    return v_imbalance;
+}
+
+static RAGEL_NOINLINE void pk_eval_surface_qb_only(
+    const pk_plan * restrict p,
+    int16_t surf_idx,
+    const uint8_t * restrict buf,
+    uint32_t n,
+    const uint64_t * restrict mask4,
+    int has_quote,
+    int has_cmt,
+    uint32_t * restrict out_imbalance,
+    uint8_t * restrict out_quote
+) {
+    const ragel_c_surface_plan * restrict sp = p->surfaces[surf_idx];
+    const ragel_c_surface_fast * restrict fops = sp->fops;
+    const uint64_t m0 = mask4[0], m1 = mask4[1];
+    uint32_t counts[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    uint32_t v_imbalance = 0u;
+    uint8_t quote = 0u;
+    int has_infix = 0;
+    if (has_quote && sp->infix_char != 0u) {
+        if (sp->infix_char < 128u) {
+            has_infix = (int)(((sp->infix_char < 64u ? (m0 >> sp->infix_char) : (m1 >> (sp->infix_char - 64u))) & 1u) != 0u);
+        } else {
+            has_infix = 1;
+        }
+    }
+    if (!has_quote && !has_cmt) {
+        v_imbalance = pk_eval_surface_paren_only(p, surf_idx, buf, n);
+    } else if (!has_cmt && !has_infix && sp->esc_char < 128u) {
+        const uint8_t esc_c = sp->esc_char;
+        uint32_t esc_next = UINT32_MAX;
+        uint32_t i = 0u;
+#ifdef PK_HAS_NEON
+        if (n >= 16u) {
+            const uint8x16_t qlo = vld1q_u8(p->surf_qbe_lo[surf_idx]);
+            const uint8x16_t qhi = vld1q_u8(p->surf_qbe_hi[surf_idx]);
+            const uint8x16_t mask0f = vdupq_n_u8(0x0fu);
+            const uint8x16_t vzero = vdupq_n_u8(0u);
+            for (; i + 16u <= n; i += 16u) {
+                uint8x16_t v = vld1q_u8(buf + i);
+                uint8x16_t qh = vandq_u8(
+                    vqtbl1q_u8(qlo, vandq_u8(v, mask0f)),
+                    vqtbl1q_u8(qhi, vshrq_n_u8(v, 4))
+                );
+                if (vmaxvq_u8(qh) != 0u) {
+                    uint64_t qm = vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(vcgtq_u8(qh, vzero)), 4)), 0);
+                    while (qm != 0u) {
+                        uint32_t k = (uint32_t)(__builtin_ctzll(qm) >> 2);
+                        qm &= ~(UINT64_C(0xf) << (k * 4u));
+                        uint32_t pos = i + k;
+                        uint8_t b = buf[pos];
+                        if (quote != 0u) {
+                            if (pos == esc_next) {
+                                esc_next = UINT32_MAX;
+                            } else if (esc_c != 0u && b == esc_c) {
+                                esc_next = pos + 1u;
+                            } else if (b == quote) {
+                                quote = 0u;
+                            }
+                        } else {
+                            ragel_c_surface_fast fop = fops[b];
+                            if (fop.flags & RAGEL_SOP_QUOTE) {
+                                quote = b;
+                            } else {
+                                int8_t q = fop.paren;
+                                if (q > 0) {
+                                    counts[q - 1]++;
+                                    v_imbalance++;
+                                } else if (q < 0) {
+                                    if (counts[-q - 1] > 0u) {
+                                        counts[-q - 1]--;
+                                        v_imbalance--;
+                                    } else {
+                                        v_imbalance++;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+#endif
+        for (; i < n; i++) {
+            uint8_t b = buf[i];
+            if (quote != 0u) {
+                if (i == esc_next) {
+                    esc_next = UINT32_MAX;
+                } else if (esc_c != 0u && b == esc_c) {
+                    esc_next = i + 1u;
+                } else if (b == quote) {
+                    quote = 0u;
+                }
+            } else {
+                ragel_c_surface_fast fop = fops[b];
+                if (fop.flags & RAGEL_SOP_QUOTE) {
+                    quote = b;
+                } else {
+                    int8_t q = fop.paren;
+                    if (q > 0) {
+                        counts[q - 1]++;
+                        v_imbalance++;
+                    } else if (q < 0) {
+                        if (counts[-q - 1] > 0u) {
+                            counts[-q - 1]--;
+                            v_imbalance--;
+                        } else {
+                            v_imbalance++;
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        uint8_t last = 0, prev = 0;
+        uint8_t escape = 0, line = 0, block = 0, pending = 0, maybe_line = 0, tail = 0, infix = 0;
+#ifdef PK_HAS_NEON
+        const uint8x16_t lean_lo = vld1q_u8(p->surf_lean_lo[surf_idx]);
+        const uint8x16_t lean_hi = vld1q_u8(p->surf_lean_hi[surf_idx]);
+        const uint8x16_t mask0f = vdupq_n_u8(0x0fu);
+        const uint8x16_t vzero = vdupq_n_u8(0u);
+#endif
+        uint32_t i = 0u;
+        while (i < n) {
+#ifdef PK_HAS_NEON
+            if (i + 16u <= n) {
+                if (!(pending | line | block | infix | escape)) {
+                    uint8x16_t v = vld1q_u8(buf + i);
+                    uint8x16_t bad;
+                    if (quote == 0u) {
+                        bad = vandq_u8(vqtbl1q_u8(lean_lo, vandq_u8(v, mask0f)), vqtbl1q_u8(lean_hi, vshrq_n_u8(v, 4)));
+                    } else {
+                        bad = vceqq_u8(v, vdupq_n_u8(quote));
+                        if (sp->esc_char != 0u) bad = vorrq_u8(bad, vceqq_u8(v, vdupq_n_u8(sp->esc_char)));
+                    }
+                    uint64_t bm = vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(vcgtq_u8(bad, vzero)), 4)), 0);
+                    uint32_t clean = (bm == 0u) ? 16u : (uint32_t)(__builtin_ctzll(bm) >> 2);
+                    if (clean == 16u) {
+                        if (quote == 0u) maybe_line = 0;
+                        prev = buf[i + 14u];
+                        last = buf[i + 15u];
+                        i += 16u;
+                        continue;
+                    }
+                    if (clean > 0u) {
+                        if (quote == 0u) maybe_line = 0;
+                        if (clean >= 2u) {
+                            prev = buf[i + clean - 2u];
+                            last = buf[i + clean - 1u];
+                        } else {
+                            prev = last;
+                            last = buf[i + clean - 1u];
+                        }
+                        i += clean;
+                    }
+                } else if (line) {
+                    uint8x16_t v = vld1q_u8(buf + i);
+                    uint8x16_t bad = vceqq_u8(v, vdupq_n_u8(sp->line_end));
+                    if (vmaxvq_u8(bad) == 0u) {
+                        prev = buf[i + 14u];
+                        last = buf[i + 15u];
+                        i += 16u;
+                        continue;
+                    }
+                } else if (block && !tail) {
+                    uint8x16_t v = vld1q_u8(buf + i);
+                    uint8x16_t bad = vceqq_u8(v, vdupq_n_u8(sp->block_close[0]));
+                    if (vmaxvq_u8(bad) == 0u) {
+                        prev = buf[i + 14u];
+                        last = buf[i + 15u];
+                        i += 16u;
+                        continue;
+                    }
+                }
+            }
+#endif
+            uint8_t b = buf[i];
+            ragel_c_surface_fast fop = fops[b];
+            if ((fop.flags & RAGEL_SOP_FAST_LANE) &&
+                !(pending | line | block | infix | escape)) {
+                if (quote == 0u) maybe_line = 0;
+            } else {
+                int8_t q = fop.paren;
+                if (line) {
+                    if (b == sp->line_end) line = 0;
+                } else if (block) {
+                    if (tail && b == sp->block_close[1]) {
+                        block = 0;
+                        tail = 0;
+                    } else {
+                        tail = (uint8_t)(b == sp->block_close[0]);
+                    }
+                } else {
+                    if (infix) {
+                        infix = 0;
+                        if (fop.flags & RAGEL_SOP_ALPHA) quote = 0;
+                    }
+                    if (quote != 0u) {
+                        if (escape) {
+                            escape = 0;
+                        } else if (sp->esc_char != 0u && b == sp->esc_char) {
+                            escape = 1;
+                        } else if (b == quote) {
+                            quote = 0;
+                        }
+                    } else {
+                        int entered_comment = 0;
+                        if (pending) {
+                            pending = 0;
+                            if (maybe_line && b == sp->line_open[1]) {
+                                line = 1;
+                                entered_comment = 1;
+                            } else if (sp->has_block_open && last == sp->block_open[0] && b == sp->block_open[1]) {
+                                block = 1;
+                                entered_comment = 1;
+                            }
+                        }
+                        if (!entered_comment) {
+                            maybe_line = (uint8_t)(sp->has_line_open && b == sp->line_open[0] &&
+                                                   (sp->except_before_line == 0u || last != sp->except_before_line));
+                            pending = (uint8_t)(maybe_line || (sp->has_block_open && b == sp->block_open[0]));
+                            if (fop.flags & RAGEL_SOP_QUOTE) {
+                                quote = b;
+                                infix = (uint8_t)(b == sp->infix_char &&
+                                                  (fops[last].flags & RAGEL_SOP_ALPHA) != 0u &&
+                                                  ((fops[last].flags & RAGEL_SOP_PREFIX) == 0u ||
+                                                   (fops[prev].flags & RAGEL_SOP_ALPHA) != 0u));
+                            } else if (q > 0) {
+                                counts[q - 1]++;
+                                v_imbalance++;
+                            } else if (q < 0) {
+                                if (counts[-q - 1] > 0u) {
+                                    counts[-q - 1]--;
+                                    v_imbalance--;
+                                } else {
+                                    v_imbalance++;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            prev = last;
+            last = b;
+            i++;
+        }
+    }
+    *out_imbalance = v_imbalance;
+    *out_quote = quote;
+}
+
+static inline void pk_materialize_deferred_surf(
+    const pk_plan * restrict p,
+    int16_t surf_idx,
+    const uint8_t * restrict buf,
+    uint32_t n,
+    pk_field_rec * restrict rec,
+    pk_surface_out * restrict sout
+) {
+    if (rec->aux_flags & PK_AF_DEFER_UTF8) {
+        sout->valid_utf8 = pk_validate_utf8_fast(p->surfaces[surf_idx], buf, n);
+        rec->aux_flags &= (uint8_t)~PK_AF_DEFER_UTF8;
+    }
+    if (rec->aux_flags & PK_AF_DEFER_IMB) {
+        sout->imbalance = (int32_t)pk_eval_surface_paren_only(p, surf_idx, buf, n);
+        rec->aux_flags &= (uint8_t)~PK_AF_DEFER_IMB;
+    }
+    if (rec->aux_flags & PK_AF_DEFER_WIN) {
+        pk_eval_win_only_neon(p, surf_idx, buf, n, &sout->win_best, &sout->win_end);
+        sout->win_known = 1u;
+        rec->aux_flags &= (uint8_t)~PK_AF_DEFER_WIN;
+    }
 }
 
 static void pk_eval_surface_action_lean(
@@ -2857,10 +3507,10 @@ static void pk_eval_surface_nolex_short(
     out->committed = 1u;
 }
 
-/* Zero-spill 2-pass terminal evaluator for freq_only && !rp->partitioned && pure-ASCII rollup.
- * Pass 1 evaluates forms + word + sym_class validity (11 regs, 0 spills) and rejects non-scalars
- * via scalar_admit BEFORE touching ridx, rollup, entropy, or sketch.
- * Pass 2 runs rollup + ridx + m0/m1 on admitted <=64B scalars (15 regs, 0 spills, 1 cache line). */
+/* Single-pass terminal evaluator for freq_only && !rp->partitioned && pure-ASCII rollup.
+ * For n >= 16, a 16-byte NEON invalid_bm pre-check rejects non-scalars before touching
+ * forms, word, or rollup state; valid inputs fuse forms + word + rollup + mask + histogram
+ * into one single pass over buf[0..n). */
 static RAGEL_NOINLINE int pk_eval_terminal_fast(
     const pk_plan * restrict p,
     pk_worker * restrict w,
@@ -2874,22 +3524,68 @@ static RAGEL_NOINLINE int pk_eval_terminal_fast(
     uint64_t * restrict out_m0,
     uint64_t * restrict out_m1
 ) {
+#ifdef PK_HAS_NEON
+    if (n >= 16u) {
+        static const uint8_t bit_lut_arr[16] = {1,2,4,8,16,32,64,128, 0,0,0,0,0,0,0,0};
+        const uint8x16_t bit_lut = vld1q_u8(bit_lut_arr);
+        const uint8x16_t mask7 = vdupq_n_u8(7u);
+        uint8x16x2_t bm2;
+        bm2.val[0] = vld1q_u8(rp->invalid_bm);
+        bm2.val[1] = vld1q_u8(rp->invalid_bm + 16);
+        uint32_t vi = 0u;
+        for (; vi + 16u <= n; vi += 16u) {
+            uint8x16_t v = vld1q_u8(buf + vi);
+            uint8x16_t hit = vtstq_u8(vqtbl2q_u8(bm2, vshrq_n_u8(v, 3)), vqtbl1q_u8(bit_lut, vandq_u8(v, mask7)));
+            if (vmaxvq_u8(hit) != 0u) return 0;
+        }
+        if (vi < n) {
+            uint8x16_t v = vld1q_u8(buf + (n - 16u));
+            uint8x16_t hit = vtstq_u8(vqtbl2q_u8(bm2, vshrq_n_u8(v, 3)), vqtbl1q_u8(bit_lut, vandq_u8(v, mask7)));
+            if (vmaxvq_u8(hit) != 0u) return 0;
+        }
+    } else
+#endif
+    {
+        const uint8_t * restrict inv = rp->invalid_bm;
+        for (uint32_t vi = 1u; vi + 1u < n; vi++) {
+            uint8_t b = buf[vi];
+            if (inv[b >> 3] & (uint8_t)(1u << (b & 7u))) return 0;
+        }
+    }
+
+    uint8_t gen = (uint8_t)(w->roll_gen + 1u);
+    if (RAGEL_UNLIKELY(gen == 0u)) {
+        memset(w->roll_idx, 0, sizeof(w->roll_idx));
+        gen = 1u;
+    }
+    w->roll_gen = gen;
+    const uint16_t tag1 = (uint16_t)(((uint16_t)gen << 8) | 1u);
+
     const pk_word_sym * restrict wsyms = wp->sym;
     const uint8_t * restrict wout = wp->out;
     const uint16_t * restrict fflat = fp->flat;
     const uint8_t * restrict falpha = fp->alpha;
-    const uint8_t * restrict scls = rp->sym_class;
+    const pk_rollup_sym * restrict syms = rp->syms;
+    const pk_rollup_edge (* restrict edges)[16] = rp->edges;
+    uint16_t * restrict ridx = w->roll_idx;
 
     uint16_t f_off = fp->start_off;
     uint32_t w_base = 0u, w_prev = 0u;
     uint8_t w_hits = 0u, w_tags = 0u, w_whole = 1u;
     uint8_t w_followed = 0u, w_initial = 0u, w_at = 0u;
 
+    uint64_t m0 = 0u, m1 = 0u;
+    uint64_t rep0 = 0u, rep1 = 0u;
+    uint64_t r_counts = 0u, r_channels = 0u;
+    uint64_t halves0 = 0u, halves1 = 0u;
+    uint32_t history = 0u;
+    uint32_t rep_packed = 0u; /* bits 0..7=adj, 8..15=lag3, 16..23=lag2 */
+    uint8_t prev_cls = 0u, r_tags = 0u;
+
     for (uint32_t i = 0u; i < n; i++) {
         uint8_t b = buf[i];
-        if (scls[b] == 0u) {
-            return 0;
-        }
+        const pk_rollup_sym sym = syms[b];
+        uint8_t cls = sym.cls;
         const pk_word_sym ws = wsyms[b];
         if (ws.code != 0u) {
             uint8_t hit = wout[w_base + (uint32_t)ws.code];
@@ -2912,6 +3608,35 @@ static RAGEL_NOINLINE int pk_eval_terminal_fast(
         if (f_off != 0u) {
             f_off = fflat[(uint32_t)f_off + (uint32_t)falpha[b]];
         }
+        uint8_t fl = sym.flags;
+        uint64_t bit = UINT64_C(1) << (b & 63u);
+        uint64_t mhi = (uint64_t)(0u - (uint64_t)(b >> 6));
+        m0 |= bit & ~mhi;
+        m1 |= bit & mhi;
+        const pk_rollup_edge ed = edges[prev_cls & 15u][cls & 15u];
+        r_counts += sym.counts + ed.counts;
+        r_channels += ed.channels;
+        prev_cls = cls;
+        r_tags |= sym.tags;
+        halves0 |= (uint64_t)(fl & 1u) << i;
+        halves1 |= (uint64_t)((fl >> 1) & 1u) << i;
+        if (i > 0u) {
+            if ((uint8_t)history == b) rep_packed += 1u;
+            if (i >= 3u && (uint8_t)(history >> 16) == b) {
+                rep_packed += (1u << 8);
+            } else if (i >= 2u && (fl & 4u) != 0u && (uint8_t)(history >> 8) == b) {
+                rep_packed += (1u << 16);
+            }
+        }
+        history = (history << 8) | (uint32_t)b;
+        uint16_t v = ridx[b];
+        if (v < tag1) {
+            ridx[b] = tag1;
+        } else {
+            ridx[b] = (uint16_t)(v + 1u);
+            rep0 |= bit & ~mhi;
+            rep1 |= bit & mhi;
+        }
     }
 
     uint32_t fid = (uint32_t)(((uint64_t)f_off * fp->magic) >> 32);
@@ -2931,16 +3656,6 @@ static RAGEL_NOINLINE int pk_eval_terminal_fast(
         }
     }
 
-    uint8_t gen = (uint8_t)(w->roll_gen + 1u);
-    if (gen == 0u) {
-        memset(w->roll_idx, 0, sizeof(w->roll_idx));
-        gen = 1u;
-    }
-    w->roll_gen = gen;
-    const uint16_t tag = (uint16_t)((uint16_t)gen << 8);
-    uint16_t * restrict ridx = w->roll_idx;
-    const pk_rollup_sym * restrict syms = rp->syms;
-
     uint32_t * restrict sk_dst = NULL;
     uint32_t sk_nwords = 0u;
     const uint8_t sk_zero_copy = (uint8_t)(rp->sketch && defer_sketch && n >= 5u && rp->folded_is_ascii_lower);
@@ -2950,16 +3665,6 @@ static RAGEL_NOINLINE int pk_eval_terminal_fast(
             sk_dst = w->sketch_keys + w->sketch_keys_len;
         }
     }
-
-    uint64_t m0 = 0u, m1 = 0u;
-    uint64_t rep0 = 0u, rep1 = 0u;
-    uint64_t r_counts = 0u, r_channels = 0u;
-    uint64_t halves0 = 0u, halves1 = 0u;
-    uint32_t history = 0u;
-    uint32_t rep_packed = 0u; /* bits 0..7=adj, 8..15=lag3, 16..23=lag2 */
-    uint8_t prev_cls = 0u, r_tags = 0u;
-
-    /* Pack folded sketch keys outside Pass 2 so Pass 2 keeps zero stack spills. */
     if (sk_dst != NULL) {
         if (rp->folded_is_ascii_lower) {
             uint32_t j = 0u;
@@ -3000,43 +3705,6 @@ static RAGEL_NOINLINE int pk_eval_terminal_fast(
                 if ((j & 3u) == 3u) sk_dst[j >> 2] = kw;
             }
             if ((n & 3u) != 0u) sk_dst[n >> 2] = kw;
-        }
-    }
-
-    const pk_rollup_edge (* restrict edges)[16] = rp->edges;
-    const uint16_t tag1 = (uint16_t)(tag | 1u);
-    for (uint32_t i = 0u; i < n; i++) {
-        uint8_t b = buf[i];
-        const pk_rollup_sym sym = syms[b];
-        uint8_t cls = sym.cls;
-        uint8_t fl = sym.flags;
-        uint64_t bit = UINT64_C(1) << (b & 63u);
-        uint64_t mhi = (uint64_t)(0u - (uint64_t)(b >> 6));
-        m0 |= bit & ~mhi;
-        m1 |= bit & mhi;
-        const pk_rollup_edge ed = edges[prev_cls & 15u][cls & 15u];
-        r_counts += sym.counts + ed.counts;
-        r_channels += ed.channels;
-        prev_cls = cls;
-        r_tags |= sym.tags;
-        halves0 |= (uint64_t)(fl & 1u) << i;
-        halves1 |= (uint64_t)((fl >> 1) & 1u) << i;
-        if (i > 0u) {
-            if ((uint8_t)history == b) rep_packed += 1u;
-            if (i >= 3u && (uint8_t)(history >> 16) == b) {
-                rep_packed += (1u << 8);
-            } else if (i >= 2u && (fl & 4u) != 0u && (uint8_t)(history >> 8) == b) {
-                rep_packed += (1u << 16);
-            }
-        }
-        history = (history << 8) | (uint32_t)b;
-        uint16_t v = ridx[b];
-        if (v < tag1) {
-            ridx[b] = tag1;
-        } else {
-            ridx[b] = (uint16_t)(v + 1u);
-            rep0 |= bit & ~mhi;
-            rep1 |= bit & mhi;
         }
     }
 
@@ -5240,12 +5908,98 @@ scalar_first_abort:
                 int wire_fast = (c->fast_sink != 0u) && ((rs->flags & PK_RF_ACTION) == 0u);
                 int const_fast = (c->fast_sink != 0u) && (rec->exact_tok != 0u) && (raw_st == 0u) && (c->cur_status == 0u) &&
                                  ((rs->flags & (PK_RF_EFFECTIVE_ONLY | PK_RF_ACTION)) == (PK_RF_EFFECTIVE_ONLY | PK_RF_ACTION));
+                int use_defer_lean = !wire_fast && !const_fast && !sampled_c99 &&
+                                     p->act.enabled && (c->fast_sink != 0u) &&
+                                     ((rs->flags & (PK_RF_EFFECTIVE_ONLY | PK_RF_ACTION)) == (PK_RF_EFFECTIVE_ONLY | PK_RF_ACTION)) &&
+                                     ((rs->flags & PK_RF_NEED_LEX_CLASS) == 0u) &&
+                                     !need_last && (raw_st == 0u) && (c->cur_status == 0u) &&
+                                     (rec->exact_tok == 0u) &&
+                                     (eval_len >= (uint32_t)p->act.min_c99_bytes) &&
+                                     (eval_len <= 65535u) &&
+                                     (eval_len <= (uint32_t)p->act.max_bytes) &&
+                                     (eval_len <= rs->action_max) &&
+                                     (scalar_tried || rs->rollup_idx < 0 || eval_len > rs->rollup_limit);
                 int use_lean = wire_fast || const_fast || sampled_c99 ||
                                (((rs->flags & (PK_RF_EFFECTIVE_ONLY | PK_RF_ACTION)) == (PK_RF_EFFECTIVE_ONLY | PK_RF_ACTION)) &&
                                 (raw_st == 0u) &&
                                 (eval_len <= rs->action_max) &&
                                 (c->fast_sink != 0u || (eval_len >= 16u && (rs->rollup_idx < 0 || eval_len > rs->rollup_limit))));
-                if (use_lean) {
+                if (use_defer_lean) {
+                    const int16_t sp_i = rs->surf_idx;
+                    const ragel_c_surface_plan *sp = p->surfaces[sp_i];
+                    pk_compute_mask4(eval_buf, eval_len, rec->mask);
+                    const uint64_t m0 = rec->mask[0], m1 = rec->mask[1], m2 = rec->mask[2], m3 = rec->mask[3];
+                    if ((rs->flags & PK_RF_EXPR_OVERFLOW_ONLY) && eval_len >= rs->expr_limit) {
+                        expr_trig_cnt = pk_count_expr_triggers(rs, &p->role_cold[frole], eval_buf, eval_len, rec->mask);
+                    } else {
+                        expr_trig_cnt = 0u;
+                    }
+                    memset(sout, 0, sizeof(*sout));
+                    sout->utf8_checked = sp->check_utf8;
+                    sout->valid_utf8 = sp->check_utf8;
+                    sout->committed = 1u;
+                    if (sp->check_utf8 && (m2 | m3) != 0u) {
+                        rec->aux_flags |= PK_AF_DEFER_UTF8;
+                    }
+                    if (sp->do_syntax) {
+                        if (((m0 & p->surf_win_mask[sp_i][0]) | (m1 & p->surf_win_mask[sp_i][1])) == 0u) {
+                            sout->win_best = 0u;
+                            sout->win_end = (eval_len >= 64u) ? 64 : (int32_t)eval_len;
+                            sout->win_known = 1u;
+                        } else {
+                            rec->aux_flags |= PK_AF_DEFER_WIN;
+                        }
+                    }
+                    if (((m0 & p->surf_qb_mask[sp_i][0]) | (m1 & p->surf_qb_mask[sp_i][1])) != 0u) {
+                        int has_quote = (((m0 & p->surf_qc_mask[sp_i][0]) | (m1 & p->surf_qc_mask[sp_i][1])) != 0u);
+                        int has_cmt = 0;
+                        if (!has_quote) {
+                            if (sp->has_line_open &&
+                                (((sp->line_open[0] < 64u ? (m0 >> sp->line_open[0]) : (m1 >> (sp->line_open[0] - 64u))) & 1u) != 0u) &&
+                                (((sp->line_open[1] < 64u ? (m0 >> sp->line_open[1]) : (m1 >> (sp->line_open[1] - 64u))) & 1u) != 0u)) {
+                                has_cmt = pk_has_line_open(eval_buf, eval_len, sp->line_open[0], sp->line_open[1], sp->except_before_line);
+                            }
+                            if (!has_cmt && sp->has_block_open &&
+                                (((sp->block_open[0] < 64u ? (m0 >> sp->block_open[0]) : (m1 >> (sp->block_open[0] - 64u))) & 1u) != 0u) &&
+                                (((sp->block_open[1] < 64u ? (m0 >> sp->block_open[1]) : (m1 >> (sp->block_open[1] - 64u))) & 1u) != 0u)) {
+                                has_cmt = pk_has_2byte_seq(eval_buf, eval_len, sp->block_open[0], sp->block_open[1]);
+                            }
+                        }
+                        if (!has_quote && !has_cmt && p->surf_paren_matches_morph[sp_i] && p->act.collect_morph) {
+                            rec->aux_flags |= PK_AF_DEFER_IMB;
+                        } else {
+                            if (has_quote) {
+                                int has_infix = 0;
+                                if (sp->infix_char != 0u) {
+                                    has_infix = (sp->infix_char < 128u)
+                                        ? (int)(((sp->infix_char < 64u ? (m0 >> sp->infix_char) : (m1 >> (sp->infix_char - 64u))) & 1u) != 0u)
+                                        : 1;
+                                }
+                                if (!has_infix) {
+                                    if (sp->has_line_open &&
+                                        (((sp->line_open[0] < 64u ? (m0 >> sp->line_open[0]) : (m1 >> (sp->line_open[0] - 64u))) & 1u) != 0u) &&
+                                        (((sp->line_open[1] < 64u ? (m0 >> sp->line_open[1]) : (m1 >> (sp->line_open[1] - 64u))) & 1u) != 0u)) {
+                                        has_cmt = pk_has_line_open(eval_buf, eval_len, sp->line_open[0], sp->line_open[1], sp->except_before_line);
+                                    }
+                                    if (!has_cmt && sp->has_block_open &&
+                                        (((sp->block_open[0] < 64u ? (m0 >> sp->block_open[0]) : (m1 >> (sp->block_open[0] - 64u))) & 1u) != 0u) &&
+                                        (((sp->block_open[1] < 64u ? (m0 >> sp->block_open[1]) : (m1 >> (sp->block_open[1] - 64u))) & 1u) != 0u)) {
+                                        has_cmt = pk_has_2byte_seq(eval_buf, eval_len, sp->block_open[0], sp->block_open[1]);
+                                    }
+                                }
+                            }
+                            uint32_t v_imb = 0u;
+                            uint8_t q_open = 0u;
+                            pk_eval_surface_qb_only(p, sp_i, eval_buf, eval_len, rec->mask, has_quote, has_cmt, &v_imb, &q_open);
+                            if (q_open != 0u) {
+                                raw_st |= (PK_ST_INVALID | PK_ST_RECOVERED);
+                                c->recoveries++;
+                            }
+                            sout->imbalance = (int32_t)v_imb;
+                            sout->unclosed = (uint8_t)(q_open != 0u);
+                        }
+                    }
+                } else if (use_lean) {
                     const pk_role_spec *expr_rs = ((rs->flags & PK_RF_EXPR_OVERFLOW_ONLY) && eval_len >= rs->expr_limit) ? rs : NULL;
                     const pk_role_cold *expr_rc = expr_rs ? &p->role_cold[frole] : NULL;
                     int defer_mode = 0;
@@ -5324,13 +6078,17 @@ scalar_first_abort:
                 }
             }
             if ((rec->aux_flags & PK_AF_DEFER_WIN) && (raw_st != 0u || sout->marked != 0u)) {
-                const ragel_c_surface_plan *sp = p->surfaces[rs->surf_idx];
-                uint64_t wb = 0u;
-                for (uint32_t wi = 0u; wi < eval_len; wi++) {
-                    wb += sp->fops[eval_buf[wi]].win;
+                if (eval_len <= 64u) {
+                    const ragel_c_surface_plan *sp = p->surfaces[rs->surf_idx];
+                    uint64_t wb = 0u;
+                    for (uint32_t wi = 0u; wi < eval_len; wi++) {
+                        wb += sp->fops[eval_buf[wi]].win;
+                    }
+                    sout->win_best = wb;
+                    sout->win_end = (int32_t)eval_len;
+                } else {
+                    pk_eval_win_only_neon(p, rs->surf_idx, eval_buf, eval_len, &sout->win_best, &sout->win_end);
                 }
-                sout->win_best = wb;
-                sout->win_end = (int32_t)eval_len;
                 sout->win_known = 1u;
                 rec->aux_flags &= (uint8_t)~PK_AF_DEFER_WIN;
             }
@@ -5518,6 +6276,10 @@ wire_surface_done:
             int msurf = (rs->surf_idx >= 0 && rs->surf_idx < (int16_t)PK_MAX_SURF &&
                          ((p->act.part_matches_surf_mask & (uint16_t)(1u << rs->surf_idx)) != 0u));
             int pr = pk_check_single_plain_part(&p->act, rec->mask, eval_buf, (int32_t)eval_len, msurf, &pu, &pi);
+            if (pr == 1 && (rec->aux_flags & PK_AF_DEFER_IMB) != 0u) {
+                w->out_surfs[rec->surf_idx].imbalance = (int32_t)pk_eval_surface_paren_only(p, rs->surf_idx, eval_buf, eval_len);
+                rec->aux_flags &= (uint8_t)~PK_AF_DEFER_IMB;
+            }
             if (pr == 2 || (pr == 1 && pu == so_chk->unclosed && pi == so_chk->imbalance)) {
                 can_exec = 1;
             }
@@ -5527,9 +6289,8 @@ wire_surface_done:
             return;
         }
     }
-    if ((rec->aux_flags & PK_AF_DEFER_UTF8) != 0u && rec->surf_idx >= 0 && rs->surf_idx >= 0) {
-        w->out_surfs[rec->surf_idx].valid_utf8 = pk_validate_utf8_fast(p->surfaces[rs->surf_idx], eval_buf, eval_len);
-        rec->aux_flags &= (uint8_t)~PK_AF_DEFER_UTF8;
+    if ((rec->aux_flags & (PK_AF_DEFER_UTF8 | PK_AF_DEFER_IMB | PK_AF_DEFER_WIN)) != 0u && rec->surf_idx >= 0 && rs->surf_idx >= 0) {
+        pk_materialize_deferred_surf(p, rs->surf_idx, eval_buf, eval_len, rec, &w->out_surfs[rec->surf_idx]);
     }
 }
 
@@ -5998,12 +6759,16 @@ void ragel_pk_fill_surface(
 ) {
     if (!p || !w || field_idx < 0 || (uint32_t)field_idx >= w->out_len) return;
     pk_field_rec *rec = &w->out_fields[field_idx];
-    if ((rec->aux_flags & PK_AF_SKIP_SURF) == 0u || rec->surf_idx < 0) return;
+    if ((rec->aux_flags & (PK_AF_SKIP_SURF | PK_AF_DEFER_UTF8 | PK_AF_DEFER_IMB | PK_AF_DEFER_WIN)) == 0u || rec->surf_idx < 0) return;
     const pk_role_spec *rs = &p->roles[rec->role];
     if (rs->surf_idx < 0) return;
     const uint8_t *eval_buf = (rec->dec_off >= 0) ? (w->dec_arena + rec->dec_off) : (src + rec->raw_start);
     uint32_t eval_len = (rec->dec_off >= 0) ? (uint32_t)rec->dec_len : (rec->raw_end - rec->raw_start);
     pk_surface_out *sout = &w->out_surfs[rec->surf_idx];
+    if ((rec->aux_flags & PK_AF_SKIP_SURF) == 0u) {
+        pk_materialize_deferred_surf(p, rs->surf_idx, eval_buf, eval_len, rec, sout);
+        return;
+    }
     uint64_t saved_words = sout->words;
     uint64_t saved_classes = sout->classes;
     uint8_t dummy_st = 0u;
@@ -6015,7 +6780,7 @@ void ragel_pk_fill_surface(
     }
     sout->words = saved_words;
     sout->classes = saved_classes;
-    rec->aux_flags &= (uint8_t)~(PK_AF_SKIP_SURF | PK_AF_DEFER_UTF8);
+    rec->aux_flags &= (uint8_t)~(PK_AF_SKIP_SURF | PK_AF_DEFER_UTF8 | PK_AF_DEFER_IMB | PK_AF_DEFER_WIN);
 }
 
 #ifdef PK_HAS_NEON
@@ -6089,6 +6854,7 @@ void ragel_pk_run_packet(
     w->zero_len = 0u;
     w->dec_zero_len = 0u;
     w->compact_len = 0u;
+    w->compact_chain_len = 0u;
     w->dec_zero_buf_len = 0u;
     w->action_len = 0u;
     w->action_pos = 0u;
@@ -6387,24 +7153,121 @@ do_fallback:
 
 /* ==================== In-Place Native Action Execution ==================== */
 
-static inline int pk_source_mask_no_decode(const uint64_t * restrict m, int32_t n) {
-    if ((m[2] | m[3]) != 0u) return 0;
+/* Exact conservative verifier proving ragel_sd_step_raw_byte cannot fork,
+ * set raw_decode_flags, or emit any decode counter on buf[0..dlim), and no
+ * numeric character reference prefix exists in buf[0..n). */
+static inline int pk_bytes_no_decode(
+    const uint64_t * restrict m,
+    const uint8_t * restrict buf,
+    int32_t n,
+    int32_t dlim
+) {
+    /* 1. Core unconditional leads: NUL, '%', '\\'. */
     const uint64_t core0 = (UINT64_C(1) << 0) | (UINT64_C(1) << '%');
     const uint64_t core1 = UINT64_C(1) << ('\\' - 64);
     if ((m[0] & core0) != 0u || (m[1] & core1) != 0u) return 0;
-    if ((m[0] & (UINT64_C(1) << '&')) != 0u &&
-        (m[0] & ((UINT64_C(1) << ';') | (UINT64_C(1) << '#'))) != 0u) return 0;
-    if (n < 512 && (m[0] & ((UINT64_C(1) << '\'') | (UINT64_C(1) << '"'))) != 0u) return 0;
-    if ((m[0] & (UINT64_C(1) << '/')) != 0u && (m[0] & (UINT64_C(1) << '*')) != 0u) return 0;
-    if (n >= 5 && (m[0] & (UINT64_C(1) << '$')) != 0u &&
-        (m[1] & (UINT64_C(1) << ('{' - 64))) != 0u &&
-        (m[1] & (UINT64_C(1) << ('}' - 64))) != 0u) return 0;
-    if (n >= 4 && (m[0] & (UINT64_C(1) << '<')) != 0u && (m[0] & (UINT64_C(1) << '>')) != 0u &&
-        (m[1] & ((UINT64_C(1) << ('x' - 64)) | (UINT64_C(1) << ('y' - 64)) |
-                 (UINT64_C(1) << ('z' - 64)) | (UINT64_C(1) << ('X' - 64)))) != 0u) return 0;
-    if (n >= 8 && (m[0] & (UINT64_C(1) << '0')) != 0u && (m[0] & (UINT64_C(1) << '2')) != 0u &&
+
+    /* 2. Exact 8 UTF-8 fork lead bytes in ragel_sd_lead[192..255].
+     * All bytes in 0x80..0xbf (m[2]) and all other bytes in 0xc0..0xff have lead == 0. */
+    const uint64_t sd_high3 =
+        (UINT64_C(1) << (0xc0 - 192)) | (UINT64_C(1) << (0xc1 - 192)) |
+        (UINT64_C(1) << (0xc4 - 192)) | (UINT64_C(1) << (0xe0 - 192)) |
+        (UINT64_C(1) << (0xe2 - 192)) | (UINT64_C(1) << (0xe5 - 192)) |
+        (UINT64_C(1) << (0xef - 192)) | (UINT64_C(1) << (0xf0 - 192));
+    if ((m[3] & sd_high3) != 0u) return 0;
+
+    /* 3. Short empty quotes (dlim < RAGEL_SD_QUOTE_LIMIT): only triggers on adjacent
+     * '' or "" preceded by ASCII alpha, '/', or '*'. */
+    if (dlim >= 2 && dlim < RAGEL_SD_QUOTE_LIMIT) {
+        if ((m[0] & (UINT64_C(1) << '"')) != 0u) {
+            const uint8_t *p = buf + 1;
+            const uint8_t *end = buf + dlim - 1;
+            while (p < end && (p = (const uint8_t *)memchr(p, '"', (size_t)(end - p))) != NULL) {
+                if (p[1] == '"') {
+                    uint8_t prev = p[-1];
+                    if ((unsigned)((prev | 32u) - 'a') < 26u || prev == '/' || prev == '*') return 0;
+                }
+                p++;
+            }
+        }
+        if ((m[0] & (UINT64_C(1) << '\'')) != 0u) {
+            const uint8_t *p = buf + 1;
+            const uint8_t *end = buf + dlim - 1;
+            while (p < end && (p = (const uint8_t *)memchr(p, '\'', (size_t)(end - p))) != NULL) {
+                if (p[1] == '\'') {
+                    uint8_t prev = p[-1];
+                    if ((unsigned)((prev | 32u) - 'a') < 26u || prev == '/' || prev == '*') return 0;
+                }
+                p++;
+            }
+        }
+    }
+
+    /* 4. Inline block comment: '/' followed by '*' with i+3 < dlim and trigger context. */
+    if (dlim >= 4 && (m[0] & (UINT64_C(1) << '/')) != 0u && (m[0] & (UINT64_C(1) << '*')) != 0u) {
+        const uint8_t *p = buf + 1;
+        const uint8_t *end = buf + dlim - 2;
+        while (p < end && (p = (const uint8_t *)memchr(p, '*', (size_t)(end - p))) != NULL) {
+            if (p[-1] == '/') {
+                if (p[1] == '!' || (p[1] == '*' && p[2] == '/')) return 0;
+                if (p > buf + 1) {
+                    uint8_t prev = p[-2];
+                    if ((unsigned)((prev | 32u) - 'a') < 26u || (unsigned)(prev - '0') < 10u || prev == '_') return 0;
+                }
+            }
+            p++;
+        }
+    }
+
+    /* 5. Hex-encoded dot pair: requires '0' followed by 'x'/'X' within dlim-7. */
+    if (dlim >= 8 && (m[0] & (UINT64_C(1) << '0')) != 0u && (m[0] & (UINT64_C(1) << '2')) != 0u &&
         (m[1] & ((UINT64_C(1) << ('x' - 64)) | (UINT64_C(1) << ('X' - 64)))) != 0u &&
-        (m[1] & ((UINT64_C(1) << ('e' - 64)) | (UINT64_C(1) << ('E' - 64)))) != 0u) return 0;
+        (m[1] & ((UINT64_C(1) << ('e' - 64)) | (UINT64_C(1) << ('E' - 64)))) != 0u) {
+        const uint8_t *p = buf;
+        const uint8_t *end = buf + dlim - 7;
+        while (p < end && (p = (const uint8_t *)memchr(p, '0', (size_t)(end - p))) != NULL) {
+            if ((p[1] | 32u) == 'x') return 0;
+            p++;
+        }
+    }
+
+    /* 6. Named/numeric entity: '&' followed by '#' (full n for narrowing) or named entity. */
+    if ((m[0] & (UINT64_C(1) << '&')) != 0u &&
+        (m[0] & ((UINT64_C(1) << ';') | (UINT64_C(1) << '#'))) != 0u) {
+        const uint8_t *p = buf;
+        const uint8_t *end = buf + n;
+        while (p < end && (p = (const uint8_t *)memchr(p, '&', (size_t)(end - p))) != NULL) {
+            int32_t off = (int32_t)(p - buf);
+            if (off + 2 < n && p[1] == '#') return 0;
+            if (off + 3 < dlim && ragel_sd_has_amp_entity(buf, off, dlim)) return 0;
+            p++;
+        }
+    }
+
+    /* 7. Brace interpolation: '$' followed by '{' with '}' present and dlim >= 5. */
+    if (dlim >= 5 && (m[0] & (UINT64_C(1) << '$')) != 0u &&
+        (m[1] & (UINT64_C(1) << ('{' - 64))) != 0u &&
+        (m[1] & (UINT64_C(1) << ('}' - 64))) != 0u) {
+        const uint8_t *p = buf;
+        const uint8_t *end = buf + dlim - 4;
+        while (p < end && (p = (const uint8_t *)memchr(p, '$', (size_t)(end - p))) != NULL) {
+            if (p[1] == '{') return 0;
+            p++;
+        }
+    }
+
+    /* 8. Split tag marker: alpha + '<' + [xyzX] + '>' within dlim >= 4. */
+    if (dlim >= 4 && (m[0] & (UINT64_C(1) << '<')) != 0u && (m[0] & (UINT64_C(1) << '>')) != 0u &&
+        (m[1] & ((UINT64_C(1) << ('x' - 64)) | (UINT64_C(1) << ('y' - 64)) |
+                 (UINT64_C(1) << ('z' - 64)) | (UINT64_C(1) << ('X' - 64)))) != 0u) {
+        const uint8_t *p = buf + 1;
+        const uint8_t *end = buf + dlim - 2;
+        while (p < end && (p = (const uint8_t *)memchr(p, '<', (size_t)(end - p))) != NULL) {
+            if (p[2] == '>' && (p[1] == 'x' || p[1] == 'y' || p[1] == 'z' || p[1] == 'X')) return 0;
+            p++;
+        }
+    }
+
     return 1;
 }
 
@@ -6427,7 +7290,13 @@ static inline int pk_source_mask_no_b64(const uint64_t * restrict m, int32_t n, 
 
 /* Exact conservative verifier proving b64Tracker cannot emit B64Len > 0 on buf[0..dec_lim).
  * Returns 1 only when no priority prefix, >=12B padded run, or >=16B eligible unpadded run exists. */
-static inline int pk_bytes_no_b64(const uint8_t * restrict buf, int32_t dec_lim, const uint8_t *pfx, uint8_t pfx_len) {
+static inline int pk_bytes_no_b64(
+    const uint64_t * restrict m,
+    const uint8_t * restrict buf,
+    int32_t dec_lim,
+    const uint8_t *pfx,
+    uint8_t pfx_len
+) {
     static const uint8_t cls_tab[256] = {
         0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,
         0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,
@@ -6446,11 +7315,91 @@ static inline int pk_bytes_no_b64(const uint8_t * restrict buf, int32_t dec_lim,
         0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,
         0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80
     };
-    const int check_pfx = (pfx_len == 3u);
+    const int check_pfx = (pfx_len == 3u) &&
+        (m == NULL ||
+         ((m[pfx[0] >> 6] & (UINT64_C(1) << (pfx[0] & 63u))) != 0u &&
+          (m[pfx[1] >> 6] & (UINT64_C(1) << (pfx[1] & 63u))) != 0u &&
+          (m[pfx[2] >> 6] & (UINT64_C(1) << (pfx[2] & 63u))) != 0u));
     const uint8_t p0 = check_pfx ? pfx[0] : 0u;
+    int32_t j = 0;
     int32_t run = 0;
     uint8_t cls = 0u;
-    for (int32_t j = 0; j < dec_lim; j++) {
+#ifdef PK_HAS_NEON
+    if (dec_lim >= 32) {
+        static const uint8_t lo_lut_arr[16] = {
+            0x2a,0x3e,0x3e,0x3e,0x3e,0x3e,0x3e,0x3e,
+            0x3e,0x3e,0x3c,0x15,0x14,0x17,0x14,0x1d
+        };
+        static const uint8_t hi_lut_arr[16] = {
+            0x00,0x00,0x01,0x02,0x04,0x08,0x10,0x20,
+            0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00
+        };
+        static const uint8_t bit_pos_arr[16] = {1,2,4,8,16,32,64,128, 1,2,4,8,16,32,64,128};
+        const uint8x16_t lo_lut = vld1q_u8(lo_lut_arr);
+        const uint8x16_t hi_lut = vld1q_u8(hi_lut_arr);
+        const uint8x16_t bit_pos = vld1q_u8(bit_pos_arr);
+        const uint8x16_t m15 = vdupq_n_u8(15u);
+        const uint8x16_t vp0 = vdupq_n_u8(p0);
+        int32_t run_start = 0;
+        while (j + 16 <= dec_lim) {
+            uint8x16_t v = vld1q_u8(buf + j);
+            uint8x16_t is_b64 = vtstq_u8(vqtbl1q_u8(lo_lut, vandq_u8(v, m15)),
+                                         vqtbl1q_u8(hi_lut, vshrq_n_u8(v, 4)));
+            uint8x16_t bm = vandq_u8(is_b64, bit_pos);
+            uint32_t b64_16 = (uint32_t)vaddv_u8(vget_low_u8(bm)) |
+                              ((uint32_t)vaddv_u8(vget_high_u8(bm)) << 8);
+            uint32_t sep_16 = (~b64_16) & 0xffffu;
+            int pfx_hit = check_pfx && (vmaxvq_u8(vceqq_u8(v, vp0)) != 0u);
+            if (!pfx_hit && sep_16 != 0u) {
+                int32_t lead = (int32_t)__builtin_ctz(sep_16);
+                uint32_t z = b64_16;
+                z &= z >> 1;
+                z &= z >> 2;
+                z &= z >> 4;
+                z &= z >> 4;
+                if ((j + lead) - run_start < 12 && z == 0u) {
+                    run_start = j + 32 - (int32_t)__builtin_clz(sep_16);
+                    j += 16;
+                    continue;
+                }
+            }
+            /* Verify candidate run or prefix hit in scalar until the run terminates past j+16. */
+            int32_t block_end = j + 16;
+            int32_t k = run_start;
+            run = 0;
+            cls = 0u;
+            for (; k < dec_lim; k++) {
+                uint8_t b = buf[k];
+                uint8_t c = cls_tab[b];
+                if (c & 0x80u) {
+                    run = 0;
+                    cls = 0u;
+                    if (k + 1 >= block_end) {
+                        k++;
+                        break;
+                    }
+                    continue;
+                }
+                if (check_pfx && b == p0 && k + 2 < dec_lim && buf[k + 1] == pfx[1] && buf[k + 2] == pfx[2]) {
+                    return 0;
+                }
+                run++;
+                cls |= c;
+                if (run >= 12) {
+                    if ((cls & 0x20u) != 0u) return 0;
+                    if (run >= 16 && (cls & 3u) == 3u && (run >= 24 || (cls & 0x10u) != 0u)) return 0;
+                }
+            }
+            j = k;
+            run_start = k;
+        }
+        /* Reconstruct run/cls for the trailing <16 bytes from run_start. */
+        j = run_start;
+        run = 0;
+        cls = 0u;
+    }
+#endif
+    for (; j < dec_lim; j++) {
         uint8_t b = buf[j];
         uint8_t c = cls_tab[b];
         if (c & 0x80u) {
@@ -6523,8 +7472,17 @@ static inline void pk_apply_source_mask_prune(
     }
     *active_prod = apm;
     *active_dfa = adm;
-    *no_dec = (uint8_t)(ap->enable_inline_decode && pk_source_mask_no_decode(m, n));
-    *no_b64 = (uint8_t)(ap->enable_b64 && pk_source_mask_no_b64(m, n, ap->b64_pfx, ap->b64_pfx_len));
+    int32_t dlim = (ap->decode_cap > 0 && n > ap->decode_cap) ? ap->decode_cap : n;
+    if (no_dec != NULL) {
+        *no_dec = (uint8_t)(ap->enable_inline_decode && pk_bytes_no_decode(m, buf, n, dlim));
+    }
+    if (no_b64 != NULL) {
+        uint8_t nb = (uint8_t)(ap->enable_b64 && pk_source_mask_no_b64(m, n, ap->b64_pfx, ap->b64_pfx_len));
+        if (ap->enable_b64 && !nb && n <= 1024) {
+            nb = (uint8_t)pk_bytes_no_b64(m, buf, dlim, ap->b64_pfx, ap->b64_pfx_len);
+        }
+        *no_b64 = nb;
+    }
 }
 
 static inline void pk_reset_c99_decoder_dirty(ragel_c_sd_state * restrict sd) {
@@ -6911,75 +7869,137 @@ static inline uint64_t pk_filter_guarded_subs(
                 continue;
             }
             int hit = 0;
-            uint16_t cend = (uint16_t)(h->clause_start + h->clause_count);
-            for (uint16_t ci = h->clause_start; ci < cend; ci++) {
-                const pk_sub_eof_clause *cl = &ap->sub_clauses[ci];
-                if (cl->tracks != 0u && (cl->tracks & track_bit) == 0u) {
-                    continue;
-                }
-                if (cl->allow_all_ws) {
-                    if (first_non_ws < 0) {
+            if (h->bp_idx != 0xffu && track_kind < 3u) {
+                const pk_sub_bp_table *bp = &ap->bp_tables[h->bp_idx];
+                uint64_t base_mask = bp->track_mask[track_kind];
+                if (first_non_ws < 0) {
+                    if ((bp->all_ws_mask & base_mask) != 0u) {
                         hit = 1;
-                        break;
+                    } else {
+                        base_mask &= bp->no_fnw_ok;
                     }
-                    continue;
+                } else {
+                    base_mask &= (first_non_ws == 0) ? bp->lead_ws_0_ok : bp->lead_ws_gt0_ok;
+                    base_mask &= bp->first_ok[first_byte];
+                    base_mask &= (last_byte < 128u) ? bp->last_ok[last_byte] : bp->no_last_mask;
                 }
-                if ((cl->min_len != 0 && track_len < cl->min_len) ||
-                    (cl->max_len != 0 && track_len > cl->max_len)) {
-                    continue;
-                }
-                if ((bm0 & cl->req_all[0]) != cl->req_all[0] ||
-                    (bm1 & cl->req_all[1]) != cl->req_all[1]) {
-                    continue;
-                }
-                if (cl->req_no_lead_ws && first_non_ws != 0) {
-                    continue;
-                }
-                if (cl->req_lead_ws && first_non_ws == 0) {
-                    continue;
-                }
-                if (cl->has_first) {
-                    if (first_non_ws < 0 ||
-                        (cl->first_mask[first_byte >> 6] & (UINT64_C(1) << (first_byte & 63u))) == 0u) {
-                        continue;
-                    }
-                }
-                if (cl->has_last) {
-                    if (first_non_ws < 0 || last_byte >= 128u ||
-                        (cl->last_mask[last_byte >> 6] & (UINT64_C(1) << (last_byte & 63u))) == 0u) {
-                        continue;
-                    }
-                }
-                int ok = 1;
-                for (uint8_t k = 0; k < cl->num_req_any; k++) {
-                    const uint64_t *rm = cl->req_any[k];
-                    if (((bm0 & rm[0]) | (bm1 & rm[1]) | (bm2 & rm[2]) | (bm3 & rm[3])) == 0u) {
-                        ok = 0;
-                        break;
-                    }
-                }
-                if (!ok) {
-                    continue;
-                }
-                if (cl->num_pos > 0u) {
-                    if (first_non_ws < 0) {
-                        continue;
-                    }
-                    if (buf != NULL) {
-                        for (uint8_t pi = 0; pi < cl->num_pos; pi++) {
-                            int32_t idx = first_non_ws + (int32_t)cl->pos_off[pi];
-                            if (idx >= track_len || buf[idx] != cl->pos_byte[pi]) {
+                if (!hit && base_mask != 0u) {
+                    uint64_t cand = bp->always_cand;
+                    uint64_t t0 = bm0 & bp->trig_union[0];
+                    while (t0 != 0u) { int b = __builtin_ctzll(t0); t0 &= t0 - 1u; cand |= bp->byte_enables[b]; }
+                    uint64_t t1 = bm1 & bp->trig_union[1];
+                    while (t1 != 0u) { int b = __builtin_ctzll(t1); t1 &= t1 - 1u; cand |= bp->byte_enables[64 + b]; }
+                    uint64_t t2 = bm2 & bp->trig_union[2];
+                    while (t2 != 0u) { int b = __builtin_ctzll(t2); t2 &= t2 - 1u; cand |= bp->byte_enables[128 + b]; }
+                    uint64_t t3 = bm3 & bp->trig_union[3];
+                    while (t3 != 0u) { int b = __builtin_ctzll(t3); t3 &= t3 - 1u; cand |= bp->byte_enables[192 + b]; }
+                    cand &= base_mask;
+                    while (cand != 0u) {
+                        int c = __builtin_ctzll(cand);
+                        cand &= cand - 1u;
+                        const pk_sub_eof_clause *cl = &ap->sub_clauses[h->clause_start + (uint16_t)c];
+                        if ((cl->min_len != 0 && track_len < cl->min_len) ||
+                            (cl->max_len != 0 && track_len > cl->max_len)) {
+                            continue;
+                        }
+                        if ((bm0 & cl->req_all[0]) != cl->req_all[0] ||
+                            (bm1 & cl->req_all[1]) != cl->req_all[1]) {
+                            continue;
+                        }
+                        int ok = 1;
+                        for (uint8_t k = 0; k < cl->num_req_any; k++) {
+                            const uint64_t *rm = cl->req_any[k];
+                            if (((bm0 & rm[0]) | (bm1 & rm[1]) | (bm2 & rm[2]) | (bm3 & rm[3])) == 0u) {
                                 ok = 0;
                                 break;
                             }
                         }
-                        if (!ok) {
+                        if (!ok) continue;
+                        if (cl->num_pos > 0u && buf != NULL) {
+                            for (uint8_t pi = 0; pi < cl->num_pos; pi++) {
+                                int32_t idx = first_non_ws + (int32_t)cl->pos_off[pi];
+                                if (idx >= track_len || buf[idx] != cl->pos_byte[pi]) {
+                                    ok = 0;
+                                    break;
+                                }
+                            }
+                            if (!ok) continue;
+                        }
+                        hit = 1;
+                        break;
+                    }
+                }
+            } else {
+                uint16_t cend = (uint16_t)(h->clause_start + h->clause_count);
+                for (uint16_t ci = h->clause_start; ci < cend; ci++) {
+                    const pk_sub_eof_clause *cl = &ap->sub_clauses[ci];
+                    if (cl->tracks != 0u && (cl->tracks & track_bit) == 0u) {
+                        continue;
+                    }
+                    if (cl->allow_all_ws) {
+                        if (first_non_ws < 0) {
+                            hit = 1;
+                            break;
+                        }
+                        continue;
+                    }
+                    if ((cl->min_len != 0 && track_len < cl->min_len) ||
+                        (cl->max_len != 0 && track_len > cl->max_len)) {
+                        continue;
+                    }
+                    if ((bm0 & cl->req_all[0]) != cl->req_all[0] ||
+                        (bm1 & cl->req_all[1]) != cl->req_all[1]) {
+                        continue;
+                    }
+                    if (cl->req_no_lead_ws && first_non_ws != 0) {
+                        continue;
+                    }
+                    if (cl->req_lead_ws && first_non_ws == 0) {
+                        continue;
+                    }
+                    if (cl->has_first) {
+                        if (first_non_ws < 0 ||
+                            (cl->first_mask[first_byte >> 6] & (UINT64_C(1) << (first_byte & 63u))) == 0u) {
                             continue;
                         }
                     }
+                    if (cl->has_last) {
+                        if (first_non_ws < 0 || last_byte >= 128u ||
+                            (cl->last_mask[last_byte >> 6] & (UINT64_C(1) << (last_byte & 63u))) == 0u) {
+                            continue;
+                        }
+                    }
+                    int ok = 1;
+                    for (uint8_t k = 0; k < cl->num_req_any; k++) {
+                        const uint64_t *rm = cl->req_any[k];
+                        if (((bm0 & rm[0]) | (bm1 & rm[1]) | (bm2 & rm[2]) | (bm3 & rm[3])) == 0u) {
+                            ok = 0;
+                            break;
+                        }
+                    }
+                    if (!ok) {
+                        continue;
+                    }
+                    if (cl->num_pos > 0u) {
+                        if (first_non_ws < 0) {
+                            continue;
+                        }
+                        if (buf != NULL) {
+                            for (uint8_t pi = 0; pi < cl->num_pos; pi++) {
+                                int32_t idx = first_non_ws + (int32_t)cl->pos_off[pi];
+                                if (idx >= track_len || buf[idx] != cl->pos_byte[pi]) {
+                                    ok = 0;
+                                    break;
+                                }
+                            }
+                            if (!ok) {
+                                continue;
+                            }
+                        }
+                    }
+                    hit = 1;
+                    break;
                 }
-                hit = 1;
-                break;
             }
             if (!hit) {
                 live_subs &= ~bit;
@@ -7867,6 +8887,86 @@ static int pk_pack_compact_track(
     return 1;
 }
 
+static inline uint32_t pk_count_dirty_chains(const ragel_c_scan_state * restrict st) {
+    uint64_t m0 = st->dirty_chain_mask[0];
+    uint64_t m1 = st->dirty_chain_mask[1];
+    uint64_t m2 = st->dirty_chain_mask[2];
+    uint64_t m3 = st->dirty_chain_mask[3];
+    if ((m0 | m1 | m2 | m3) == 0u) return 0u;
+    return (uint32_t)(__builtin_popcountll(m0) + __builtin_popcountll(m1) +
+                      __builtin_popcountll(m2) + __builtin_popcountll(m3));
+}
+
+static int pk_pack_compact_chains(
+    const ragel_c_prog * restrict prog,
+    const ragel_c_scan_state * restrict st,
+    const int32_t * restrict chain_arena,
+    int reject_unfenced_span,
+    uint8_t * restrict out_nchains,
+    pk_compact_chain out_chains[PK_COMPACT_MAX_CHAINS]
+) {
+    uint64_t any = st->dirty_chain_mask[0] | st->dirty_chain_mask[1] |
+                   st->dirty_chain_mask[2] | st->dirty_chain_mask[3];
+    if (any == 0u) {
+        *out_nchains = 0u;
+        return 1;
+    }
+    if (chain_arena == NULL || prog == NULL || prog->num_chains == 0u ||
+        prog->num_chains > (uint32_t)(RAGEL_DIRTY_CHAIN_WORDS * 64u)) {
+        return 0;
+    }
+    size_t n_hist = (size_t)prog->total_step_slots * RAGEL_STEP_HIST_SLOTS;
+    size_t nc = (size_t)prog->num_chains;
+    size_t i32_words = 3u * n_hist + 6u * nc;
+    size_t u16_words = (3u * nc + 1u) >> 1;
+    const int32_t *last_hit_end = chain_arena + 3u * n_hist;
+    const int32_t *last_unfenced_end = last_hit_end + nc;
+    const int32_t *unfenced_span_from = last_hit_end + 2u * nc;
+    const int32_t *unfenced_span_to = last_hit_end + 3u * nc;
+    const int32_t *first_span_from = last_hit_end + 4u * nc;
+    const int32_t *first_span_to = last_hit_end + 5u * nc;
+    const uint16_t *chain_u16 = (const uint16_t *)(chain_arena + i32_words);
+    const uint16_t *chain_hits = chain_u16;
+    const uint16_t *unfenced_hits = chain_u16 + nc;
+    const uint16_t *fenced_hits = chain_u16 + 2u * nc;
+    const uint8_t *chain_u8 = (const uint8_t *)(chain_arena + i32_words + u16_words);
+    const uint8_t *max_step_reached = chain_u8;
+    const uint8_t *max_unfenced_step = chain_u8 + nc;
+
+    uint8_t nch = 0u;
+    for (int cw = 0; cw < RAGEL_DIRTY_CHAIN_WORDS; cw++) {
+        uint64_t cm = st->dirty_chain_mask[cw];
+        if (cm == 0u) continue;
+        uint32_t wbase = (uint32_t)(cw << 6);
+        while (cm != 0u) {
+            uint32_t cid = wbase + (uint32_t)__builtin_ctzll(cm);
+            cm &= cm - 1u;
+            if (cid >= prog->num_chains) break;
+            if (nch >= PK_COMPACT_MAX_CHAINS) return 0;
+            if (reject_unfenced_span && unfenced_span_from[cid] >= 0 && unfenced_span_to[cid] > unfenced_span_from[cid]) {
+                return 0;
+            }
+            pk_compact_chain *dst = &out_chains[nch++];
+            dst->last_hit_end = last_hit_end[cid];
+            dst->last_unfenced_end = last_unfenced_end[cid];
+            dst->unfenced_span_from = unfenced_span_from[cid];
+            dst->unfenced_span_to = unfenced_span_to[cid];
+            dst->first_span_from = first_span_from[cid];
+            dst->first_span_to = first_span_to[cid];
+            dst->cid = (uint16_t)cid;
+            dst->chain_hits = chain_hits[cid];
+            dst->unfenced_hits = unfenced_hits[cid];
+            dst->fenced_hits = fenced_hits[cid];
+            dst->max_step_reached = max_step_reached[cid];
+            dst->max_unfenced_step = max_unfenced_step[cid];
+            dst->pad[0] = 0u;
+            dst->pad[1] = 0u;
+        }
+    }
+    *out_nchains = nch;
+    return 1;
+}
+
 void ragel_pk_exec_actions(
     const pk_plan * restrict p,
     pk_worker * restrict w,
@@ -7934,15 +9034,15 @@ void ragel_pk_exec_actions(
                       ((p->drop_prop_roles[rec->prop_role >> 6] & (UINT64_C(1) << (rec->prop_role & 63u))) != 0u);
         if (is_drop) {
             const uint64_t *m = rec->mask;
-            int no_dec = pk_source_mask_no_decode(m, eval_len);
+            int32_t drop_dlim = (ap->decode_cap > 0 && eval_len > ap->decode_cap) ? ap->decode_cap : eval_len;
+            int no_dec = pk_bytes_no_decode(m, eval_buf, eval_len, drop_dlim);
             if (no_dec &&
                 (m[2] | m[3]) == 0u &&
                 (m[0] & bin_ctrl0) == 0u &&
                 (m[1] >> 63) == 0u) {
                 int no_b64 = pk_source_mask_no_b64(m, eval_len, ap->b64_pfx, ap->b64_pfx_len);
                 if (!no_b64 && eval_len <= 1024) {
-                    int32_t dlim = (eval_len < ap->decode_cap) ? eval_len : ap->decode_cap;
-                    no_b64 = pk_bytes_no_b64(eval_buf, dlim, ap->b64_pfx, ap->b64_pfx_len);
+                    no_b64 = pk_bytes_no_b64(m, eval_buf, drop_dlim, ap->b64_pfx, ap->b64_pfx_len);
                 }
                 if (no_b64) {
                 /* Compute exact first/last non-ws bytes, spaces, and max_ws_run for trim & regionEOF.
@@ -7994,8 +9094,7 @@ void ragel_pk_exec_actions(
                     st->in_line_indent = ap->in_line_indent_init;
                     st->skip_sub_mask = skip_subs;
                     uint64_t apm = 0u, adm = 0u;
-                    uint8_t d1 = 0u, d2 = 0u;
-                    pk_apply_source_mask_prune(ap, m, eval_buf, eval_len, &apm, st->prod_states, &adm, st->dfa_states, &d1, &d2);
+                    pk_apply_source_mask_prune(ap, m, eval_buf, eval_len, &apm, st->prod_states, &adm, st->dfa_states, NULL, NULL);
                     st->active_prod_mask = apm;
                     st->active_dfa_mask = adm;
                     st->dfa_entered_mask = adm;
@@ -8098,21 +9197,14 @@ void ragel_pk_exec_actions(
                     pk_dirty_reset_lane(st, tf, NULL, 0);
                     if ((st->dirty_chain_mask[0] | st->dirty_chain_mask[1] |
                          st->dirty_chain_mask[2] | st->dirty_chain_mask[3]) != 0u) {
-                        /* Rare chain hit on dropped header: defer cleanly to Go full path. */
+                        /* Rare chain hit on dropped field: defer cleanly to Go full path. */
                         if (rec->aux_flags & PK_AF_SKIP_SURF) {
                             uint8_t dummy_st = 0;
                             int32_t dummy_rec = 0;
                             pk_eval_surface_action_lean(p, rs->surf_idx, NULL, NULL, eval_buf, (uint32_t)eval_len, rec->mask, sout, &dummy_st, &dummy_rec, NULL, 0, NULL, 0, NULL);
-                            rec->aux_flags &= (uint8_t)~(PK_AF_SKIP_SURF | PK_AF_DEFER_UTF8);
-                        }
-                        if (rec->aux_flags & PK_AF_DEFER_WIN) {
-                            const ragel_c_surface_plan *sp = p->surfaces[rs->surf_idx];
-                            uint64_t wb = 0u;
-                            for (int32_t wi = 0; wi < eval_len; wi++) wb += sp->fops[eval_buf[wi]].win;
-                            sout->win_best = wb;
-                            sout->win_end = eval_len;
-                            sout->win_known = 1u;
-                            rec->aux_flags &= (uint8_t)~PK_AF_DEFER_WIN;
+                            rec->aux_flags &= (uint8_t)~(PK_AF_SKIP_SURF | PK_AF_DEFER_UTF8 | PK_AF_DEFER_IMB | PK_AF_DEFER_WIN);
+                        } else if (rec->aux_flags & (PK_AF_DEFER_UTF8 | PK_AF_DEFER_IMB | PK_AF_DEFER_WIN)) {
+                            pk_materialize_deferred_surf(p, rs->surf_idx, eval_buf, (uint32_t)eval_len, rec, sout);
                         }
                         /* Yield with has_live = 0? No, tf->chainArena was dirtied; leave Go to reset via PK_OUT_ACTION_NEED! */
                         w->action_pos = ap_pos + 1u;
@@ -8201,7 +9293,7 @@ void ragel_pk_exec_actions(
             if (dec_tf != NULL) {
                 cgo->can_fuse_dec = 1u;
             }
-        } else {
+        } else if ((rec->mask[3] & ~UINT64_C(0xf)) == 0u) {
             cgo->narrow.done = 1u;
             cgo->narrow.count = 0;
         }
@@ -8233,32 +9325,46 @@ void ragel_pk_exec_actions(
             rec->aux_flags &= (uint8_t)~PK_AF_DEFER_UTF8;
         }
 
-        /* Materialize deferred <=64B SyntaxWindow in O(popcount(mask & win_mask)) directly from sf->freq256! */
-        if (rec->aux_flags & PK_AF_DEFER_WIN) {
-            const uint64_t *wl = p->surf_win_lut[rs->surf_idx];
-            uint64_t wb = 0u;
-            if (end_i == eval_len) {
-                uint64_t w0 = rec->mask[0] & p->surf_win_mask[rs->surf_idx][0];
-                uint64_t w1 = rec->mask[1] & p->surf_win_mask[rs->surf_idx][1];
-                if ((w0 | w1) != 0u) {
-                    while (w0) {
-                        int k = __builtin_ctzll(w0);
-                        wb += (uint64_t)sf->freq256[k] * wl[k];
-                        w0 &= w0 - 1u;
-                    }
-                    while (w1) {
-                        int k = 64 | __builtin_ctzll(w1);
-                        wb += (uint64_t)sf->freq256[k] * wl[k];
-                        w1 &= w1 - 1u;
-                    }
-                }
+        /* Materialize deferred paren-only imbalance in O(1) from morphology state when full scan completed! */
+        if (rec->aux_flags & PK_AF_DEFER_IMB) {
+            if (end_i == eval_len && st->collect_morph != 0u) {
+                sout->imbalance = st->bracket_imb + st->round_depth + st->sq_depth + st->curly_depth;
             } else {
-                for (int32_t wi = 0; wi < eval_len; wi++) {
-                    wb += wl[eval_buf[wi]];
-                }
+                sout->imbalance = (int32_t)pk_eval_surface_paren_only(p, rs->surf_idx, eval_buf, (uint32_t)eval_len);
             }
-            sout->win_best = wb;
-            sout->win_end = eval_len;
+            rec->aux_flags &= (uint8_t)~PK_AF_DEFER_IMB;
+        }
+
+        /* Materialize deferred SyntaxWindow: O(popcount) from sf->freq256 for <=64B, NEON window for >64B. */
+        if (rec->aux_flags & PK_AF_DEFER_WIN) {
+            if (eval_len <= 64) {
+                const uint64_t *wl = p->surf_win_lut[rs->surf_idx];
+                uint64_t wb = 0u;
+                if (end_i == eval_len) {
+                    uint64_t w0 = rec->mask[0] & p->surf_win_mask[rs->surf_idx][0];
+                    uint64_t w1 = rec->mask[1] & p->surf_win_mask[rs->surf_idx][1];
+                    if ((w0 | w1) != 0u) {
+                        while (w0) {
+                            int k = __builtin_ctzll(w0);
+                            wb += (uint64_t)sf->freq256[k] * wl[k];
+                            w0 &= w0 - 1u;
+                        }
+                        while (w1) {
+                            int k = 64 | __builtin_ctzll(w1);
+                            wb += (uint64_t)sf->freq256[k] * wl[k];
+                            w1 &= w1 - 1u;
+                        }
+                    }
+                } else {
+                    for (int32_t wi = 0; wi < eval_len; wi++) {
+                        wb += wl[eval_buf[wi]];
+                    }
+                }
+                sout->win_best = wb;
+                sout->win_end = eval_len;
+            } else {
+                pk_eval_win_only_neon(p, rs->surf_idx, eval_buf, (uint32_t)eval_len, &sout->win_best, &sout->win_end);
+            }
             sout->win_known = 1u;
             rec->aux_flags &= (uint8_t)~PK_AF_DEFER_WIN;
         }
@@ -8354,8 +9460,7 @@ void ragel_pk_exec_actions(
             bst->in_line_indent = ap->in_line_indent_init;
             bst->skip_sub_mask = skip_subs;
             uint64_t bpm = 0u, bdm = 0u;
-            uint8_t d1 = 0u, d2 = 0u;
-            pk_apply_source_mask_prune(ap, b64_mask, b64_buf, b64_len, &bpm, bst->prod_states, &bdm, bst->dfa_states, &d1, &d2);
+            pk_apply_source_mask_prune(ap, b64_mask, b64_buf, b64_len, &bpm, bst->prod_states, &bdm, bst->dfa_states, NULL, NULL);
             bst->active_prod_mask = bpm;
             bst->active_dfa_mask = bdm;
             bst->dfa_entered_mask = bdm;
@@ -8752,14 +9857,14 @@ void ragel_pk_exec_actions(
             }
         }
 
-        /* Fast-path C: Compact non-zero hit (chain-free, fence-free, non-narrowed, non-b64).
-         * Serializes completed C99 track state (flags, <=16 slots/regs/bigrams, cat_hits)
+        /* Fast-path C: Compact non-zero hit (<=4 dirty chains, fence-free, non-narrowed, non-b64).
+         * Serializes completed C99 track state (flags, <=16 slots/regs/bigrams, <=4 chains, cat_hits)
          * without yielding via PK_CONT or resetting w.execLane in Go! */
         if (end_i == eval_len && eval_len > 0 && eval_len <= 65535 &&
             st->eof_done != 0u &&
             st->ctx == 0u && st->total_fence_toggles == 0u &&
-            (st->dirty_chain_mask[0] | st->dirty_chain_mask[1] |
-             st->dirty_chain_mask[2] | st->dirty_chain_mask[3]) == 0u &&
+            ap->cprog != NULL && ap->cprog->num_chains <= (uint32_t)(RAGEL_DIRTY_CHAIN_WORDS * 64u) &&
+            pk_count_dirty_chains(st) <= PK_COMPACT_MAX_CHAINS &&
             tf->positions.count == 0u &&
             cgo->narrow.done != 0u && cgo->narrow.count == 0 &&
             (!st->enable_b64 || !pk_b64_may_emit(eval_buf, dec_lim, st))) {
@@ -8777,15 +9882,21 @@ void ragel_pk_exec_actions(
                 if (raw_only_ok) {
                     uint64_t raw_rem = pk_filter_guarded_subs(ap, st, tf, st->raw_byte_mask, eval_buf, eval_len, raw_fb, raw_lb, st->first_non_ws, st->max_ws_run, all_subs, 0u, 0);
                     if ((raw_rem & ~ap->sub_eof_only_mask) == 0u &&
-                        pk_ensure_zero_cap(w) && pk_ensure_compact_cap(w)) {
+                        pk_ensure_zero_cap(w) && pk_ensure_compact_cap(w) &&
+                        pk_ensure_compact_chain_cap(w, PK_COMPACT_MAX_CHAINS)) {
                         pk_action_compact_hit *ch = &w->out_compact_hits[w->compact_len];
+                        uint32_t raw_off = w->compact_chain_len;
                         if (pk_pack_compact_track(st, tf,
                                 &ch->raw_dirty_cat_mask, &ch->raw_dirty_bigram_row, ch->raw_cat_hits,
                                 &ch->raw_num_slots, ch->raw_slot_ids, ch->raw_slot_vals,
                                 &ch->raw_num_regs, ch->raw_reg_ids, ch->raw_reg_vals,
-                                &ch->raw_num_bigrams, ch->raw_bigram_key, ch->raw_bigram_val)) {
+                                &ch->raw_num_bigrams, ch->raw_bigram_key, ch->raw_bigram_val) &&
+                            pk_pack_compact_chains(ap->cprog, st, chain_arena, 0, &ch->raw_num_chains, w->out_compact_chains + raw_off)) {
                             int32_t zidx = (int32_t)w->zero_len++;
                             int32_t cidx = (int32_t)w->compact_len++;
+                            ch->raw_chain_off = (uint16_t)raw_off;
+                            ch->dec_chain_off = 0u;
+                            w->compact_chain_len = raw_off + (uint32_t)ch->raw_num_chains;
                             pk_action_zero_out *z = &w->out_zero_acts[zidx];
                             uint32_t rdf = st->enable_inline_decode ? (uint32_t)cgo->sd.raw_decode_flags : 0u;
                             pk_finish_zero_out(ap, w, st, tf, sf, roles48, rdf, eval_buf, eval_len, 0, z);
@@ -8795,9 +9906,13 @@ void ragel_pk_exec_actions(
                             z->dirty_regs_overflow = 0u;
                             ch->zero_idx = zidx;
                             ch->dec_zero_idx = -1;
+                            ch->dec_num_chains = 0u;
                             rec->scalar_idx = cidx;
                             rec->outcome = PK_OUT_ACTION_COMPACT_HIT;
                             pk_dirty_reset_lane(st, tf, NULL, 0);
+                            if (ch->raw_num_chains != 0u) {
+                                ragel_reset_dirty_chains_fast(ap->cprog, st, tf, chain_arena);
+                            }
                             if (st->enable_inline_decode && cgo->sd.forked) {
                                 pk_reset_c99_decoder_dirty(&cgo->sd);
                             }
@@ -8812,8 +9927,7 @@ void ragel_pk_exec_actions(
                 const int32_t norm_out = cgo->sd.norm_out;
                 if (dst->pos == norm_out && dst->eof_done != 0u &&
                     dst->ctx == 0u && dst->total_fence_toggles == 0u &&
-                    (dst->dirty_chain_mask[0] | dst->dirty_chain_mask[1] |
-                     dst->dirty_chain_mask[2] | dst->dirty_chain_mask[3]) == 0u &&
+                    pk_count_dirty_chains(dst) <= PK_COMPACT_MAX_CHAINS &&
                     dec_tf->positions.count == 0u) {
                     uint8_t dec_fb = (cgo->sd.nt_first_non_ws >= 0) ? cgo->sd.nt_first_byte : 0u;
                     uint8_t dec_lb = (cgo->sd.nt_last_non_ws >= 0) ? cgo->sd.nt_last_byte : 0u;
@@ -8824,21 +9938,29 @@ void ragel_pk_exec_actions(
                         uint64_t dec_rem = pk_filter_guarded_subs(ap, dst, dec_tf, cgo->sd.norm_byte_mask, norm_buf, norm_out, dec_fb, dec_lb, cgo->sd.nt_first_non_ws, cgo->sd.nt_max_ws_run, all_subs, 1u, dec_esc_bits);
                         if ((dec_rem & ~ap->sub_eof_only_mask) == 0u &&
                             pk_ensure_dec_zero_buf_cap(w, (uint32_t)norm_out) &&
-                            pk_ensure_zero_cap(w) && pk_ensure_dec_zero_cap(w) && pk_ensure_compact_cap(w)) {
+                            pk_ensure_zero_cap(w) && pk_ensure_dec_zero_cap(w) && pk_ensure_compact_cap(w) &&
+                            pk_ensure_compact_chain_cap(w, 2u * PK_COMPACT_MAX_CHAINS)) {
                             pk_action_compact_hit *ch = &w->out_compact_hits[w->compact_len];
+                            uint32_t raw_off = w->compact_chain_len;
                             if (pk_pack_compact_track(st, tf,
                                     &ch->raw_dirty_cat_mask, &ch->raw_dirty_bigram_row, ch->raw_cat_hits,
                                     &ch->raw_num_slots, ch->raw_slot_ids, ch->raw_slot_vals,
                                     &ch->raw_num_regs, ch->raw_reg_ids, ch->raw_reg_vals,
                                     &ch->raw_num_bigrams, ch->raw_bigram_key, ch->raw_bigram_val) &&
+                                pk_pack_compact_chains(ap->cprog, st, chain_arena, 0, &ch->raw_num_chains, w->out_compact_chains + raw_off) &&
                                 pk_pack_compact_track(dst, dec_tf,
                                     &ch->dec_dirty_cat_mask, &ch->dec_dirty_bigram_row, ch->dec_cat_hits,
                                     &ch->dec_num_slots, ch->dec_slot_ids, ch->dec_slot_vals,
                                     &ch->dec_num_regs, ch->dec_reg_ids, ch->dec_reg_vals,
-                                    &ch->dec_num_bigrams, ch->dec_bigram_key, ch->dec_bigram_val)) {
+                                    &ch->dec_num_bigrams, ch->dec_bigram_key, ch->dec_bigram_val) &&
+                                pk_pack_compact_chains(ap->cprog, dst, dec_ca, 1, &ch->dec_num_chains, w->out_compact_chains + raw_off + (uint32_t)ch->raw_num_chains)) {
                                 int32_t zidx = (int32_t)w->zero_len++;
                                 int32_t dzidx = (int32_t)w->dec_zero_len++;
                                 int32_t cidx = (int32_t)w->compact_len++;
+                                uint32_t dec_off = raw_off + (uint32_t)ch->raw_num_chains;
+                                ch->raw_chain_off = (uint16_t)raw_off;
+                                ch->dec_chain_off = (uint16_t)dec_off;
+                                w->compact_chain_len = dec_off + (uint32_t)ch->dec_num_chains;
                                 pk_action_zero_out *z = &w->out_zero_acts[zidx];
                                 pk_action_dec_zero_out *dz = &w->out_dec_zero[dzidx];
                                 ragel_c_sd_state *sd = &cgo->sd;
@@ -8940,7 +10062,13 @@ void ragel_pk_exec_actions(
                                 rec->scalar_idx = cidx;
                                 rec->outcome = PK_OUT_ACTION_DEC_COMPACT_HIT;
                                 pk_dirty_reset_lane(st, tf, NULL, 0);
+                                if (ch->raw_num_chains != 0u) {
+                                    ragel_reset_dirty_chains_fast(ap->cprog, st, tf, chain_arena);
+                                }
                                 pk_dirty_reset_lane(dst, dec_tf, NULL, 0);
+                                if (ch->dec_num_chains != 0u) {
+                                    ragel_reset_dirty_chains_fast(ap->cprog, dst, dec_tf, dec_ca);
+                                }
                                 pk_reset_c99_decoder_dirty(sd);
                                 cgo->dec_fused = 0u;
                                 continue;

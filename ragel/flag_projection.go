@@ -14,7 +14,10 @@ type FlagOutput struct {
 
 // FlagProjection is a read-only gather over the flag cells of a single
 // track. No program or workspace is retained. Empty groups take no space.
-type FlagProjection struct{ groups []flagByte }
+type FlagProjection struct {
+	groups   []flagByte
+	wordMask uint32
+}
 
 type flagByte struct {
 	word   uint8
@@ -42,7 +45,9 @@ func CompileFlagProjection(bindings []FlagOutput) (*FlagProjection, error) {
 		for i := 1; i < len(tab); i++ {
 			tab[i] = tab[i&(i-1)] | block[bits.TrailingZeros8(uint8(i))]
 		}
-		out.groups = append(out.groups, flagByte{uint8(base / 64), uint8(base & 63), tab})
+		w := uint8(base / 64)
+		out.wordMask |= uint32(1) << w
+		out.groups = append(out.groups, flagByte{w, uint8(base & 63), tab})
 	}
 	return &out, nil
 }
@@ -66,7 +71,7 @@ func (p *FlagProjection) Project(a *ActionScalars, tr TrackKind) uint64 {
 
 // ProjectFlags reads only dirty words from a borrowed raw-track flag array.
 func (p *FlagProjection) ProjectFlags(flags *[FlagWords]uint64, dirtyWords uint32) uint64 {
-	if p == nil || flags == nil || dirtyWords == 0 {
+	if p == nil || flags == nil || dirtyWords&p.wordMask == 0 {
 		return 0
 	}
 	var v uint64

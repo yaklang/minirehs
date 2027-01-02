@@ -112,6 +112,7 @@ type Program struct {
 	subEOFGuardIdx       [64]int8
 	subEOFGuards         []compiledSubEOFGuard
 	subEOFClauses        []compiledSubEOFClause
+	subEOFClauseBPs      []subClauseBPTable
 	deferredSketchMask   uint64
 	subFactories         []func() TrackState
 	enclBadLinks         []string

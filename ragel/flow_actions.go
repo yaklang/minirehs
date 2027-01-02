@@ -661,6 +661,9 @@ func (a FlowActions) Radix(t TrackKind) (RadixSeriesFacts, bool) {
 		}
 		data = x.lane.normBuf[:min(x.lane.Stats.NormLen, len(x.lane.normBuf))]
 	}
+	if mask, ok := x.trackByteMask(t, len(data)); ok && !x.plan.languages.radixCanHit(mask, len(data)) {
+		return RadixSeriesFacts{}, true
+	}
 	return x.plan.languages.radix.eval(data), true
 }
 
@@ -698,7 +701,13 @@ func (a FlowActions) PrefixRecords(t TrackKind) (bool, bool) {
 		}
 		r.reset(p)
 		r.allowMask = 1
-		r.runRecordsOnly(data)
+		r.forkAllow = 1
+		if mask, ok := x.trackByteMask(t, len(data)); ok && !p.prefixCanHit(mask) && !p.directCanHit(p.evalHead(data), len(data)) {
+			r.cells[0].facts.Bytes = len(data)
+			r.closed = true
+		} else {
+			r.runRecordsOnly(data)
+		}
 		r.available, r.active = 1, 1
 		*state = langStateRecordsOnly
 	}
@@ -708,6 +717,31 @@ func (a FlowActions) PrefixRecords(t TrackKind) (bool, bool) {
 	}
 	f := &r.cells[0].facts
 	return f.Bytes >= 12 && f.Prefix != 0, true
+}
+
+func (a *flowActionReader) trackByteMask(t TrackKind, n int) ([4]uint64, bool) {
+	if n == 0 {
+		return [4]uint64{}, true
+	}
+	if a.lane == nil {
+		return [4]uint64{}, false
+	}
+	var m [4]uint64
+	if t == TrackRaw {
+		if a.lane.Stats.BytesTotal != n {
+			return [4]uint64{}, false
+		}
+		m = a.lane.Stats.RawByteMask
+	} else {
+		if !a.lane.Stats.HasDecoded || a.lane.Stats.NormLen != n {
+			return [4]uint64{}, false
+		}
+		m = a.lane.Stats.NormByteMask
+	}
+	if m[0]|m[1]|m[2]|m[3] == 0 {
+		return [4]uint64{}, false
+	}
+	return m, true
 }
 
 func (a *flowActionReader) ensureLanguage(t TrackKind, view int) {
@@ -756,6 +790,26 @@ func (a *flowActionReader) ensureLanguage(t TrackKind, view int) {
 		// that diverge. Later requests only select committed results.
 		r.reset(p)
 		r.allowMask = allow
+		if mask, ok := a.trackByteMask(t, len(data)); ok {
+			liveAllow := p.liveAllowMask(allow, mask, len(data))
+			r.forkAllow = liveAllow
+			head := p.evalHead(data)
+			if liveAllow == 1 && p.canSkipRoot(mask, data, head) {
+				z := &r.cells[0]
+				z.facts.Bytes = len(data)
+				z.facts.Mask = mask
+				z.facts.Head = head
+				r.closed = true
+				r.available, r.active = 1, 1
+				*state = langStateRootOnly
+				if r.allowMask == ^uint16(0) {
+					*state = langStateFull
+				}
+				return
+			}
+		} else {
+			r.forkAllow = allow
+		}
 		r.pushSpan(data)
 		r.finish()
 		r.available, r.active = r.active, 1

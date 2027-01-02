@@ -1066,8 +1066,23 @@ type compiledSubEOFClause struct {
 	posByte     [4]uint8
 }
 
+type subClauseBPTable struct {
+	byteEnables [256]uint64
+	firstOK     [256]uint64
+	lastOK      [128]uint64
+	trigUnion   [4]uint64
+	trackMask   [3]uint64
+	alwaysCand  uint64
+	noLastMask  uint64
+	allWSMask   uint64
+	noFNWOK     uint64
+	leadWS0OK   uint64
+	leadWSGt0OK uint64
+}
+
 type compiledSubEOFGuard struct {
 	id                    uint8
+	bpIdx                 int8
 	hasFlags              bool
 	flagWordsMask         uint32
 	flagMask              [FlagWords]uint64

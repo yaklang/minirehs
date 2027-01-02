@@ -168,7 +168,7 @@ func (r *languageCursor) passiveRoot(src []byte, forks uint16) int {
 	q := p.run
 	f := &z.facts
 	k := f.Bytes
-	if p.clipLeaves&r.allowMask != 0 {
+	if p.clipLeaves&r.forkAllow != 0 {
 		if n := p.clipAt - k - 1; n >= 0 && n < len(src) {
 			src = src[:n]
 		}

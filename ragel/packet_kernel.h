@@ -103,7 +103,8 @@ enum {
 enum {
     PK_AF_SKIP_SURF     = 1u << 0,
     PK_AF_DEFER_WIN     = 1u << 1,
-    PK_AF_DEFER_UTF8    = 1u << 2
+    PK_AF_DEFER_UTF8    = 1u << 2,
+    PK_AF_DEFER_IMB     = 1u << 3
 };
 
 /* Field record misc flags in pk_field_rec.rec_flags. */
@@ -428,6 +429,7 @@ typedef struct {
     uint8_t  wide_entropy;
     uint8_t  retire_to_hist;
     uint8_t  folded_is_ascii_lower;
+    uint8_t  invalid_bm[32];
 } pk_rollup_plan;
 
 typedef struct {
@@ -627,6 +629,22 @@ typedef struct {
     uint8_t           pad[2];
 } pk_sub_eof_guard;
 
+#define PK_MAX_SUB_BP_TABLES 16u
+
+typedef struct {
+    uint64_t byte_enables[256];
+    uint64_t first_ok[256];
+    uint64_t last_ok[128];
+    uint64_t trig_union[4];
+    uint64_t track_mask[3];
+    uint64_t always_cand;
+    uint64_t no_last_mask;
+    uint64_t all_ws_mask;
+    uint64_t no_fnw_ok;
+    uint64_t lead_ws_0_ok;
+    uint64_t lead_ws_gt0_ok;
+} pk_sub_bp_table;
+
 typedef struct {
     uint64_t byte_mask[4];      /* g->byte_mask OR clause trigger union when has_clause_union */
     uint32_t flag_words_mask;
@@ -644,11 +662,30 @@ typedef struct {
     uint8_t  allow_wrap_byte;
     uint8_t  clause_or_flags;   /* bit0=has_or_flags, bit1=or_min_ws_run, bit2=or_min_len, bit3=clause_all_ws */
     uint32_t or_flag_words_mask;
+    uint8_t  bp_idx;            /* 0..PK_MAX_SUB_BP_TABLES-1 when bit-parallel table is active, else 0xff */
+    uint8_t  pad[3];
 } pk_sub_guard_hot;
 
 #define PK_COMPACT_MAX_SLOTS   16u
 #define PK_COMPACT_MAX_REGS    16u
 #define PK_COMPACT_MAX_BIGRAMS 16u
+#define PK_COMPACT_MAX_CHAINS  4u
+
+typedef struct {
+    int32_t  last_hit_end;
+    int32_t  last_unfenced_end;
+    int32_t  unfenced_span_from;
+    int32_t  unfenced_span_to;
+    int32_t  first_span_from;
+    int32_t  first_span_to;
+    uint16_t cid;
+    uint16_t chain_hits;
+    uint16_t unfenced_hits;
+    uint16_t fenced_hits;
+    uint8_t  max_step_reached;
+    uint8_t  max_unfenced_step;
+    uint8_t  pad[2];
+} pk_compact_chain;
 
 typedef struct {
     int32_t  zero_idx;
@@ -656,10 +693,12 @@ typedef struct {
     uint16_t raw_dirty_cat_mask;
     uint16_t raw_dirty_bigram_row;
     uint16_t raw_cat_hits[16];
+    uint16_t raw_chain_off;
+    uint16_t dec_chain_off;
     uint8_t  raw_num_slots;
     uint8_t  raw_num_regs;
     uint8_t  raw_num_bigrams;
-    uint8_t  pad0;
+    uint8_t  raw_num_chains;
     uint8_t  raw_slot_ids[PK_COMPACT_MAX_SLOTS];
     int32_t  raw_slot_vals[PK_COMPACT_MAX_SLOTS];
     uint8_t  raw_reg_ids[PK_COMPACT_MAX_REGS];
@@ -672,7 +711,7 @@ typedef struct {
     uint8_t  dec_num_slots;
     uint8_t  dec_num_regs;
     uint8_t  dec_num_bigrams;
-    uint8_t  pad1;
+    uint8_t  dec_num_chains;
     uint8_t  dec_slot_ids[PK_COMPACT_MAX_SLOTS];
     int32_t  dec_slot_vals[PK_COMPACT_MAX_SLOTS];
     uint8_t  dec_reg_ids[PK_COMPACT_MAX_REGS];
@@ -770,7 +809,9 @@ typedef struct {
     uint64_t             sub_skip_track_mask[3];
     pk_sub_eof_guard     sub_guards[64];
     pk_sub_eof_clause    sub_clauses[PK_MAX_SUB_EOF_CLAUSES];
+    pk_sub_bp_table      bp_tables[PK_MAX_SUB_BP_TABLES];
     uint16_t             num_sub_clauses;
+    uint8_t              num_bp_tables;
     int8_t               sub_guard_idx[64];
 
     uint64_t             zero_allow_flags[RAGEL_FLAG_WORDS];
@@ -1018,6 +1059,7 @@ typedef struct {
     uint8_t              surf_qbe_hi[PK_MAX_SURF][16];
     uint8_t              surf_quote_bytes[PK_MAX_SURF][4];
     uint8_t              surf_quote_cnt[PK_MAX_SURF];
+    uint8_t              surf_paren_matches_morph[PK_MAX_SURF];
     uint64_t             surf_win_lut[PK_MAX_SURF][256];
     uint32_t             num_surfaces;
     pk_exact_dict        exacts[PK_MAX_EXACT];
@@ -1076,6 +1118,10 @@ typedef struct {
     pk_action_compact_hit *out_compact_hits;
     uint32_t        compact_cap;
     uint32_t        compact_len;
+
+    pk_compact_chain *out_compact_chains;
+    uint32_t        compact_chain_cap;
+    uint32_t        compact_chain_len;
 
     uint8_t        *dec_zero_buf;
     uint32_t        dec_zero_buf_cap;

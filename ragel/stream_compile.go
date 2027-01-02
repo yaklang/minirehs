@@ -4247,6 +4247,7 @@ func (b *Builder) compileStreaming(opts ...minirehs.Option) (*Program, error) {
 	}
 	var subEOFGuards []compiledSubEOFGuard
 	var subEOFClauses []compiledSubEOFClause
+	var subEOFClauseBPs []subClauseBPTable
 	for i, spec := range b.trackStateSpecs {
 		subFactories[i] = spec.factory
 		if spec.autoStart {
@@ -4271,6 +4272,7 @@ func (b *Builder) compileStreaming(opts ...minirehs.Option) (*Program, error) {
 			}
 			cg := compiledSubEOFGuard{
 				id:                    uint8(i),
+				bpIdx:                 -1,
 				hasReg:                g.HasRequireReg,
 				regID:                 g.RequireReg,
 				hasByteMask:           g.HasByteMask,
@@ -4336,6 +4338,100 @@ func (b *Builder) compileStreaming(opts ...minirehs.Option) (*Program, error) {
 					subEOFClauses = append(subEOFClauses, cc)
 				}
 				cg.clauseCount = uint16(len(subEOFClauses)) - cg.clauseStart
+				if cg.clauseCount >= 2 && cg.clauseCount <= 64 && len(subEOFClauseBPs) < 127 {
+					var bp subClauseBPTable
+					const alnum0 = uint64(0x3ff) << '0'
+					const alnum1 = (uint64(0x3ffffff) << ('A' - 64)) | (uint64(0x3ffffff) << ('a' - 64))
+					for ci := uint16(0); ci < cg.clauseCount; ci++ {
+						cl := &subEOFClauses[cg.clauseStart+ci]
+						cbit := uint64(1) << ci
+						for tk := uint8(0); tk < 3; tk++ {
+							if cl.tracks == 0 || cl.tracks&(uint8(1)<<tk) != 0 {
+								bp.trackMask[tk] |= cbit
+							}
+						}
+						if cl.allowAllWS {
+							bp.allWSMask |= cbit
+							continue
+						}
+						if !cl.reqNoLeadWS && !cl.hasFirst && !cl.hasLast && cl.numPos == 0 {
+							bp.noFNWOK |= cbit
+						}
+						if !cl.reqLeadWS {
+							bp.leadWS0OK |= cbit
+						}
+						if !cl.reqNoLeadWS {
+							bp.leadWSGt0OK |= cbit
+						}
+						if !cl.hasFirst {
+							for b := 0; b < 256; b++ {
+								bp.firstOK[b] |= cbit
+							}
+						} else {
+							for w := 0; w < 4; w++ {
+								for fm := cl.firstMask[w]; fm != 0; fm &= fm - 1 {
+									bp.firstOK[(w<<6)+bits.TrailingZeros64(fm)] |= cbit
+								}
+							}
+						}
+						if !cl.hasLast {
+							bp.noLastMask |= cbit
+							for b := 0; b < 128; b++ {
+								bp.lastOK[b] |= cbit
+							}
+						} else {
+							for w := 0; w < 2; w++ {
+								for lm := cl.lastMask[w]; lm != 0; lm &= lm - 1 {
+									bp.lastOK[(w<<6)+bits.TrailingZeros64(lm)] |= cbit
+								}
+							}
+						}
+						r0, r1 := cl.reqAll[0], cl.reqAll[1]
+						if r0|r1 != 0 {
+							na1 := r1 &^ alnum1
+							na0 := r0 &^ alnum0
+							var bStar int
+							switch {
+							case na1 != 0:
+								bStar = 64 + 63 - bits.LeadingZeros64(na1)
+							case na0 != 0:
+								bStar = 63 - bits.LeadingZeros64(na0)
+							case r1 != 0:
+								bStar = 64 + 63 - bits.LeadingZeros64(r1)
+							default:
+								bStar = 63 - bits.LeadingZeros64(r0)
+							}
+							bp.byteEnables[bStar] |= cbit
+							bp.trigUnion[bStar>>6] |= uint64(1) << (bStar & 63)
+						} else if cl.numReqAny > 0 {
+							bestK := 0
+							bestPop := 257
+							for k := uint8(0); k < cl.numReqAny; k++ {
+								rm := &cl.reqAny[k]
+								pop := bits.OnesCount64(rm[0]) + bits.OnesCount64(rm[1]) +
+									bits.OnesCount64(rm[2]) + bits.OnesCount64(rm[3])
+								if pop < bestPop {
+									bestPop = pop
+									bestK = int(k)
+								}
+							}
+							rm := &cl.reqAny[bestK]
+							for w := 0; w < 4; w++ {
+								mw := rm[w]
+								bp.trigUnion[w] |= mw
+								for mw != 0 {
+									b := (w << 6) + bits.TrailingZeros64(mw)
+									mw &= mw - 1
+									bp.byteEnables[b] |= cbit
+								}
+							}
+						} else {
+							bp.alwaysCand |= cbit
+						}
+					}
+					cg.bpIdx = int8(len(subEOFClauseBPs))
+					subEOFClauseBPs = append(subEOFClauseBPs, bp)
+				}
 			}
 			for si := 0; si < 2; si++ {
 				ss := &g.OrSubsets[si]
@@ -4470,6 +4566,7 @@ func (b *Builder) compileStreaming(opts ...minirehs.Option) (*Program, error) {
 		subEOFGuardIdx:       subEOFGuardIdx,
 		subEOFGuards:         subEOFGuards,
 		subEOFClauses:        subEOFClauses,
+		subEOFClauseBPs:      subEOFClauseBPs,
 		deferredSketchMask:   deferredSketchMask,
 		subFactories:         subFactories,
 		enclBadLinks:         append([]string(nil), b.enclBadLinks...),

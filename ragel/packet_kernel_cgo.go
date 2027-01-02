@@ -1154,6 +1154,7 @@ func (w *pkWorkerNative) clearDecZeroStats() {
 func (w *pkWorkerNative) loadAndRunCompactHit(
 	ap *FlowActionPlan,
 	ch *C.pk_action_compact_hit,
+	compactChains []C.pk_compact_chain,
 	z *C.pk_action_zero_out,
 	dz *C.pk_action_dec_zero_out,
 	evalSlice []byte,
@@ -1211,6 +1212,27 @@ func (w *pkWorkerNative) loadAndRunCompactHit(
 	for bi := 0; bi < int(ch.raw_num_bigrams); bi++ {
 		k := ch.raw_bigram_key[bi]
 		tr.bigram[k>>4][k&15] = uint16(ch.raw_bigram_val[bi])
+	}
+	var packedRawChains [DirtyChainWords]uint64
+	rawNumChains := int(ch.raw_num_chains)
+	rawChainOff := int(ch.raw_chain_off)
+	for ci := 0; ci < rawNumChains; ci++ {
+		cc := &compactChains[rawChainOff+ci]
+		cid := int(cc.cid)
+		bit := uint64(1) << (cid & 63)
+		tr.dirtyChainMask[cid>>6] |= bit
+		packedRawChains[cid>>6] |= bit
+		tr.lastHitEnd[cid] = int32(cc.last_hit_end)
+		tr.lastUnfencedEnd[cid] = int32(cc.last_unfenced_end)
+		tr.unfencedSpanFrom[cid] = int32(cc.unfenced_span_from)
+		tr.unfencedSpanTo[cid] = int32(cc.unfenced_span_to)
+		tr.firstUnfSpanFrom[cid] = int32(cc.first_span_from)
+		tr.firstUnfSpanTo[cid] = int32(cc.first_span_to)
+		tr.chainHits[cid] = uint16(cc.chain_hits)
+		tr.unfencedHits[cid] = uint16(cc.unfenced_hits)
+		tr.fencedHits[cid] = uint16(cc.fenced_hits)
+		tr.maxStepReached[cid] = uint8(cc.max_step_reached)
+		tr.maxUnfencedStep[cid] = uint8(cc.max_unfenced_step)
 	}
 
 	// Populate complete raw StreamStats + full st.Freq BEFORE regionEOF/OnEOF.
@@ -1328,6 +1350,30 @@ func (w *pkWorkerNative) loadAndRunCompactHit(
 			dtr.bigram[k>>4][k&15] = uint16(ch.dec_bigram_val[bi])
 		}
 	}
+	var packedDecChains [DirtyChainWords]uint64
+	decNumChains := 0
+	decChainOff := int(ch.dec_chain_off)
+	if isDec {
+		decNumChains = int(ch.dec_num_chains)
+		for ci := 0; ci < decNumChains; ci++ {
+			cc := &compactChains[decChainOff+ci]
+			cid := int(cc.cid)
+			bit := uint64(1) << (cid & 63)
+			dtr.dirtyChainMask[cid>>6] |= bit
+			packedDecChains[cid>>6] |= bit
+			dtr.lastHitEnd[cid] = int32(cc.last_hit_end)
+			dtr.lastUnfencedEnd[cid] = int32(cc.last_unfenced_end)
+			dtr.unfencedSpanFrom[cid] = int32(cc.unfenced_span_from)
+			dtr.unfencedSpanTo[cid] = int32(cc.unfenced_span_to)
+			dtr.firstUnfSpanFrom[cid] = int32(cc.first_span_from)
+			dtr.firstUnfSpanTo[cid] = int32(cc.first_span_to)
+			dtr.chainHits[cid] = uint16(cc.chain_hits)
+			dtr.unfencedHits[cid] = uint16(cc.unfenced_hits)
+			dtr.fencedHits[cid] = uint16(cc.fenced_hits)
+			dtr.maxStepReached[cid] = uint8(cc.max_step_reached)
+			dtr.maxUnfencedStep[cid] = uint8(cc.max_unfenced_step)
+		}
+	}
 
 	// Execute pending EOFOnly submachines in exact rawPre -> dec -> rawPost order.
 	evalLen := len(evalSlice)
@@ -1354,6 +1400,19 @@ func (w *pkWorkerNative) loadAndRunCompactHit(
 		}
 		rawTouched |= rem | tr.subAccessMask
 	}
+	if rawNumChains > 0 {
+		for ci := 0; ci < rawNumChains; ci++ {
+			cid := int(compactChains[rawChainOff+ci].cid)
+			inv := ap.prog.invTotalSteps[cid]
+			if ms := tr.maxStepReached[cid]; ms > 0 {
+				tr.chainDepth[cid] = float32(ms) * inv
+			}
+			if mu := tr.maxUnfencedStep[cid]; mu > 0 {
+				tr.unfencedDepth[cid] = float32(mu) * inv
+			}
+		}
+		ap.prog.finishTrackEnclosures(tr, evalSlice, &st.RawByteMask)
+	}
 	var decTouched uint64
 	if isDec {
 		if decPending := uint64(dz.dec_pending_eof_subs); decPending != 0 {
@@ -1375,6 +1434,19 @@ func (w *pkWorkerNative) loadAndRunCompactHit(
 				}
 			}
 			decTouched |= rem | dtr.subAccessMask
+		}
+		if decNumChains > 0 {
+			for ci := 0; ci < decNumChains; ci++ {
+				cid := int(compactChains[decChainOff+ci].cid)
+				inv := ap.prog.invTotalSteps[cid]
+				if ms := dtr.maxStepReached[cid]; ms > 0 {
+					dtr.chainDepth[cid] = float32(ms) * inv
+				}
+				if mu := dtr.maxUnfencedStep[cid]; mu > 0 {
+					dtr.unfencedDepth[cid] = float32(mu) * inv
+				}
+			}
+			ap.prog.finishTrackEnclosures(dtr, normSlice, &st.NormByteMask)
 		}
 	}
 	if rawPost != 0 {
@@ -1402,7 +1474,17 @@ func (w *pkWorkerNative) loadAndRunCompactHit(
 	if isDec {
 		w.zeroDecPrevDirty |= dtr.dirtyFlagWords
 	}
-	if tr.dirtyChainMask != [DirtyChainWords]uint64{} || (isDec && dtr.dirtyChainMask != [DirtyChainWords]uint64{}) {
+	if tr.dirtyChainMask != packedRawChains || (isDec && dtr.dirtyChainMask != packedDecChains) {
+		if ap != nil {
+			if tr.dirtyChainMask != [DirtyChainWords]uint64{} {
+				tr.resetCore(ap.prog.numChains, ap.prog.totalStepSlots, 0, ap.prog)
+				w.zeroPrevDirty = 0
+			}
+			if isDec && dtr.dirtyChainMask != [DirtyChainWords]uint64{} {
+				dtr.resetCore(ap.prog.numChains, ap.prog.totalStepSlots, 0, ap.prog)
+				w.zeroDecPrevDirty = 0
+			}
+		}
 		w.cleanupCompactHit(ap, z, isDec)
 		return false
 	}
@@ -1444,9 +1526,36 @@ func (w *pkWorkerNative) cleanupCompactHit(ap *FlowActionPlan, z *C.pk_action_ze
 		}
 		tr.dirtyRegMask[rw] = 0
 	}
-	if tr.dirtyChainMask != [DirtyChainWords]uint64{} && ap != nil {
-		tr.resetCore(ap.prog.numChains, ap.prog.totalStepSlots, 0, ap.prog)
-		w.zeroPrevDirty = 0
+	if tr.dirtyChainMask != [DirtyChainWords]uint64{} {
+		nc := len(tr.chainHits)
+		for cw := 0; cw < DirtyChainWords; cw++ {
+			for cm := tr.dirtyChainMask[cw]; cm != 0; {
+				cid := (cw << 6) + bits.TrailingZeros64(cm)
+				cm &= cm - 1
+				if cid >= nc {
+					break
+				}
+				tr.lastHitEnd[cid] = -1
+				tr.lastUnfencedEnd[cid] = -1
+				tr.unfencedSpanFrom[cid] = -1
+				tr.unfencedSpanTo[cid] = -1
+				tr.firstUnfSpanFrom[cid] = -1
+				tr.firstUnfSpanTo[cid] = -1
+				tr.chainHits[cid] = 0
+				tr.unfencedHits[cid] = 0
+				tr.fencedHits[cid] = 0
+				tr.maxStepReached[cid] = 0
+				tr.maxUnfencedStep[cid] = 0
+				tr.chainDepth[cid] = 0
+				tr.unfencedDepth[cid] = 0
+				tr.firstEncl[cid] = 0
+				tr.lastEncl[cid] = 0
+				tr.rawEncl[cid] = 0
+				tr.cellClasses[cid] = 0
+				tr.rawCellClasses[cid] = 0
+			}
+			tr.dirtyChainMask[cw] = 0
+		}
 	}
 	for sm := w.zeroEOFSubs; sm != 0; {
 		id := bits.TrailingZeros64(sm)
@@ -1491,9 +1600,36 @@ func (w *pkWorkerNative) cleanupCompactHit(ap *FlowActionPlan, z *C.pk_action_ze
 				}
 				dtr.dirtyRegMask[rw] = 0
 			}
-			if dtr.dirtyChainMask != [DirtyChainWords]uint64{} && ap != nil {
-				dtr.resetCore(ap.prog.numChains, ap.prog.totalStepSlots, 0, ap.prog)
-				w.zeroDecPrevDirty = 0
+			if dtr.dirtyChainMask != [DirtyChainWords]uint64{} {
+				nc := len(dtr.chainHits)
+				for cw := 0; cw < DirtyChainWords; cw++ {
+					for cm := dtr.dirtyChainMask[cw]; cm != 0; {
+						cid := (cw << 6) + bits.TrailingZeros64(cm)
+						cm &= cm - 1
+						if cid >= nc {
+							break
+						}
+						dtr.lastHitEnd[cid] = -1
+						dtr.lastUnfencedEnd[cid] = -1
+						dtr.unfencedSpanFrom[cid] = -1
+						dtr.unfencedSpanTo[cid] = -1
+						dtr.firstUnfSpanFrom[cid] = -1
+						dtr.firstUnfSpanTo[cid] = -1
+						dtr.chainHits[cid] = 0
+						dtr.unfencedHits[cid] = 0
+						dtr.fencedHits[cid] = 0
+						dtr.maxStepReached[cid] = 0
+						dtr.maxUnfencedStep[cid] = 0
+						dtr.chainDepth[cid] = 0
+						dtr.unfencedDepth[cid] = 0
+						dtr.firstEncl[cid] = 0
+						dtr.lastEncl[cid] = 0
+						dtr.rawEncl[cid] = 0
+						dtr.cellClasses[cid] = 0
+						dtr.rawCellClasses[cid] = 0
+					}
+					dtr.dirtyChainMask[cw] = 0
+				}
 			}
 			for sm := w.zeroDecEOFSubs; sm != 0; {
 				id := bits.TrailingZeros64(sm)
@@ -3665,6 +3801,10 @@ func (r *FlowCursor) feedPacketKernel(k *PacketKernel, src []byte) (int, bool) {
 		if eres.num_compact_hits > 0 {
 			compactHits = unsafe.Slice(cw.out_compact_hits, int(eres.num_compact_hits))
 		}
+		var compactChains []C.pk_compact_chain
+		if cw.compact_chain_len > 0 && cw.out_compact_chains != nil {
+			compactChains = unsafe.Slice(cw.out_compact_chains, int(cw.compact_chain_len))
+		}
 		var decZeroBuf []byte
 		if cw.dec_zero_buf_len > 0 {
 			decZeroBuf = unsafe.Slice((*byte)(unsafe.Pointer(cw.dec_zero_buf)), int(cw.dec_zero_buf_len))
@@ -3960,6 +4100,9 @@ func (r *FlowCursor) feedPacketKernel(k *PacketKernel, src []byte) (int, bool) {
 							f.stats.FieldBytes += flen
 							continue
 						}
+						if rec.aux_flags&(C.PK_AF_SKIP_SURF|C.PK_AF_DEFER_WIN|C.PK_AF_DEFER_IMB|C.PK_AF_DEFER_UTF8) != 0 {
+							C.ragel_pk_fill_surface(k.native.cp, w.cw, C.int32_t(i), srcPtr)
+						}
 						skipZeroFast = true
 					}
 				case C.PK_OUT_ACTION_ZERO:
@@ -4201,7 +4344,7 @@ func (r *FlowCursor) feedPacketKernel(k *PacketKernel, src []byte) (int, bool) {
 			}
 
 			st, dUsed := r.feedPacketKernelSlowField(
-				k, w, src, srcPtr, rec, i, surfs, scalars, decArena, zeroActs, decZeroActs, compactHits, decZeroBuf,
+				k, w, src, srcPtr, rec, i, surfs, scalars, decArena, zeroActs, decZeroActs, compactHits, compactChains, decZeroBuf,
 				ap, dst, useFast, needGoField, skipZeroFast, zeroEOFReady, decEOFReady, derivedUsed,
 			)
 			curStatus |= st
@@ -4259,6 +4402,7 @@ func (r *FlowCursor) feedPacketKernelSlowField(
 	zeroActs []C.pk_action_zero_out,
 	decZeroActs []C.pk_action_dec_zero_out,
 	compactHits []C.pk_action_compact_hit,
+	compactChains []C.pk_compact_chain,
 	decZeroBuf []byte,
 	ap *FlowActionPlan,
 	dst FlowSink,
@@ -4484,6 +4628,9 @@ func (r *FlowCursor) feedPacketKernelSlowField(
 	tv.Delivery = 0
 
 	if rec.rec_flags&C.PK_F_HAS_SURFACE != 0 {
+		if rec.aux_flags&(C.PK_AF_DEFER_IMB|C.PK_AF_DEFER_UTF8) != 0 {
+			C.ragel_pk_fill_surface(k.native.cp, w.cw, C.int32_t(i), srcPtr)
+		}
 		so := &surfs[rec.surf_idx]
 		tv.Words = uint64(so.words)
 		tv.Classes = Class(so.classes)
@@ -4876,7 +5023,7 @@ func (r *FlowCursor) feedPacketKernelSlowField(
 			keyOff = uint32(rawStart)
 			byteRef = 1
 		}
-		if w.loadAndRunCompactHit(ap, ch, z, dz, evalSlice, normSlice, keyOff, byteRef) {
+		if w.loadAndRunCompactHit(ap, ch, compactChains, z, dz, evalSlice, normSlice, keyOff, byteRef) {
 			a := &x.actions
 			savedLane, savedOwner := a.lane, a.owner
 			effPlan := ap
@@ -5154,7 +5301,7 @@ func (r *FlowCursor) feedPacketKernelSlowField(
 		}
 		lv.rawTrimAcc.firstNonWS = -1
 		lv.rawTrimAcc.lastNonWS = -1
-		if lv.noDecode {
+		if lv.noDecode && uint64(rec.mask[3])&^uint64(0xf) == 0 {
 			el.cgoNarrowDone = true
 		}
 		preMasks := c99AutoMasks{prod: uint64(k.native.cp.act.active_prod_init), dfa: uint64(k.native.cp.act.active_dfa_init)}

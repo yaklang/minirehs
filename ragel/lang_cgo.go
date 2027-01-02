@@ -412,8 +412,8 @@ func buildLangPlanNative(p *LanguagePlan) *langPlanNative {
 
 func (r *languageCursor) runViewNative(viewIdx int, src []byte) int {
 	effActive := r.active
-	if r.allowMask != 0 {
-		effActive |= ^r.allowMask
+	if r.forkAllow != 0 {
+		effActive |= ^r.forkAllow
 	}
 	p := r.plan
 	if p == nil || p.native == nil || p.native.cp == nil || len(src) == 0 {

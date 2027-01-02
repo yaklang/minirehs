@@ -93,6 +93,39 @@ type LanguagePlan struct {
 	nodes       []languageNode
 	heads       [2][256]uint64
 	native      *langPlanNative
+	cand        langCandPrune
+}
+
+type langCandPrune struct {
+	viewAncForkMask [16][4]uint64
+
+	termsStartMask [4]uint64
+	termsRareMask  [4]uint64
+	termsRareList  []uint16
+	termsRareOff   [257]uint16
+
+	formsStartMask  [2]uint64
+	formsAcceptMask [2]uint64
+	formsAllHaveReq bool
+	formsReqs       [][2]uint64
+	formsRareMask   [2]uint64
+	formsRareList   []uint16
+	formsRareOff    [129]uint16
+
+	anchorAcceptMask   [4]uint64
+	anchorAlwaysCanHit bool
+
+	prefixStartMask  [2]uint64
+	prefixAcceptMask [2]uint64
+	prefixAllHaveReq bool
+	prefixReqs       [][2]uint64
+	prefixRareMask   [2]uint64
+	prefixRareList   []uint16
+	prefixRareOff    [129]uint16
+
+	radixReqMask [4]uint64
+	octetNeed0   [2]uint64
+	octetNeed1   [2]uint64
 }
 type languageNode struct {
 	ancestors uint16
@@ -385,8 +418,499 @@ func CompileLanguages(s LanguageSpec) (*LanguagePlan, error) {
 		n.ancestors = 1<<i | p.nodes[n.Parent].ancestors
 	}
 	p.run = compileLanguageRun(p)
+	p.initCandPrune()
 	p.native = buildLangPlanNative(p)
 	return p, nil
+}
+
+func pickRareByte4(m [4]uint64) int {
+	const alnum0 = uint64(0x3ff) << '0'
+	const alnum1 = (uint64(0x3ffffff) << ('A' - 64)) | (uint64(0x3ffffff) << ('a' - 64))
+	if m[3] != 0 {
+		return 192 + 63 - bits.LeadingZeros64(m[3])
+	}
+	if m[2] != 0 {
+		return 128 + 63 - bits.LeadingZeros64(m[2])
+	}
+	if na1 := m[1] &^ alnum1; na1 != 0 {
+		return 64 + 63 - bits.LeadingZeros64(na1)
+	}
+	if na0 := m[0] &^ alnum0; na0 != 0 {
+		return 63 - bits.LeadingZeros64(na0)
+	}
+	if m[1] != 0 {
+		return 64 + 63 - bits.LeadingZeros64(m[1])
+	}
+	if m[0] != 0 {
+		return 63 - bits.LeadingZeros64(m[0])
+	}
+	return -1
+}
+
+func pickRareByte2(m [2]uint64) int {
+	return pickRareByte4([4]uint64{m[0], m[1], 0, 0})
+}
+
+func foldASCIIMask(m [4]uint64) [4]uint64 {
+	const upperMask = uint64(0x3ffffff) << ('A' - 64)
+	up := (m[1] >> ('A' - 64)) & 0x3ffffff
+	return [4]uint64{
+		m[0],
+		(m[1] &^ upperMask) | (up << ('a' - 64)),
+		m[2],
+		m[3],
+	}
+}
+
+func buildASCII128ReqDataflow(
+	numStates int,
+	startState int,
+	foldCase bool,
+	nextFn func(s, b int) int,
+	outFn func(s int) uint64,
+) (startMask, acceptMask [2]uint64, allHaveReq bool, reqs [][2]uint64, rareMask [2]uint64, rareList []uint16, rareOff [129]uint16) {
+	if numStates <= startState {
+		return
+	}
+	for b := 0; b < 128; b++ {
+		t := nextFn(startState, b)
+		if t != startState || outFn(t) != 0 {
+			startMask[b>>6] |= uint64(1) << (b & 63)
+		}
+	}
+	reachable := make([]bool, numStates)
+	req := make([][2]uint64, numStates)
+	reachable[startState] = true
+	work := make([]int, 1, numStates)
+	inWork := make([]bool, numStates)
+	work[0] = startState
+	inWork[startState] = true
+	budget := numStates * 16
+	if budget < 256 {
+		budget = 256
+	}
+	steps := 0
+	converged := true
+	for len(work) > 0 {
+		if steps >= budget {
+			converged = false
+			break
+		}
+		steps++
+		s := work[0]
+		work = work[1:]
+		inWork[s] = false
+		rs := req[s]
+		for b := 0; b < 128; b++ {
+			t := nextFn(s, b)
+			if t == startState {
+				continue
+			}
+			fb := b
+			if foldCase {
+				fb = int(asciiLowerLUT[b])
+			}
+			er := rs
+			er[fb>>6] |= uint64(1) << (fb & 63)
+			if !reachable[t] {
+				reachable[t] = true
+				req[t] = er
+				if !inWork[t] {
+					work = append(work, t)
+					inWork[t] = true
+				}
+			} else {
+				nr := [2]uint64{req[t][0] & er[0], req[t][1] & er[1]}
+				if nr != req[t] {
+					req[t] = nr
+					if !inWork[t] {
+						work = append(work, t)
+						inWork[t] = true
+					}
+				}
+			}
+		}
+	}
+	for s := 0; s < numStates; s++ {
+		if !reachable[s] && converged {
+			continue
+		}
+		for b := 0; b < 128; b++ {
+			t := nextFn(s, b)
+			if outFn(t) != 0 {
+				acceptMask[b>>6] |= uint64(1) << (b & 63)
+			}
+		}
+	}
+	if !converged {
+		return
+	}
+	allHaveReq = true
+	seen := make(map[[2]uint64]struct{})
+	for s := 0; s < numStates; s++ {
+		if !reachable[s] || outFn(s) == 0 {
+			continue
+		}
+		r := req[s]
+		if r[0]|r[1] == 0 {
+			allHaveReq = false
+			return
+		}
+		if _, dup := seen[r]; !dup {
+			seen[r] = struct{}{}
+			reqs = append(reqs, r)
+		}
+	}
+	if len(reqs) == 0 {
+		allHaveReq = true
+		return
+	}
+	var buckets [128][]uint16
+	for i, r := range reqs {
+		b := pickRareByte2(r)
+		if b < 0 || b >= 128 {
+			allHaveReq = false
+			return
+		}
+		rareMask[b>>6] |= uint64(1) << (b & 63)
+		buckets[b] = append(buckets[b], uint16(i))
+	}
+	rareList = make([]uint16, 0, len(reqs))
+	for b := 0; b < 128; b++ {
+		rareOff[b] = uint16(len(rareList))
+		rareList = append(rareList, buckets[b]...)
+	}
+	rareOff[128] = uint16(len(rareList))
+	return
+}
+
+func (p *LanguagePlan) initCandPrune() {
+	c := &p.cand
+	// 1. Per-view ancestor transform byte masks.
+	for k := 1; k < len(p.nodes); k++ {
+		var fm [4]uint64
+		for m := p.nodes[k].ancestors &^ 1; m != 0; m &= m - 1 {
+			a := bits.TrailingZeros16(m)
+			na := &p.nodes[a]
+			for b := 0; b < 256; b++ {
+				if na.transforms(b) {
+					fm[b>>6] |= uint64(1) << (b & 63)
+				}
+			}
+		}
+		c.viewAncForkMask[k] = fm
+	}
+	// 2. LiteralMask terms starter & rarest-byte bucket filter.
+	if m := p.terms; m != nil {
+		for b := 0; b < 256; b++ {
+			st, a, d := m.Step(0, byte(b))
+			if st != 0 || a != 0 || d != 0 {
+				c.termsStartMask[b>>6] |= uint64(1) << (b & 63)
+			}
+		}
+		if len(m.needs) > 0 && len(m.needs) <= 65535 {
+			var buckets [256][]uint16
+			ok := true
+			for i, nd := range m.needs {
+				b := pickRareByte4(nd)
+				if b < 0 {
+					ok = false
+					break
+				}
+				c.termsRareMask[b>>6] |= uint64(1) << (b & 63)
+				buckets[b] = append(buckets[b], uint16(i))
+			}
+			if ok {
+				c.termsRareList = make([]uint16, 0, len(m.needs))
+				for b := 0; b < 256; b++ {
+					c.termsRareOff[b] = uint16(len(c.termsRareList))
+					c.termsRareList = append(c.termsRareList, buckets[b]...)
+				}
+				c.termsRareOff[256] = uint16(len(c.termsRareList))
+			}
+		}
+	}
+	// 3. Forms DFA folded-ASCII start/accept/dominator filter.
+	if len(p.forms) > 0 {
+		c.formsStartMask, c.formsAcceptMask, c.formsAllHaveReq, c.formsReqs, c.formsRareMask, c.formsRareList, c.formsRareOff =
+			buildASCII128ReqDataflow(
+				len(p.forms), 0, true,
+				func(s, b int) int { return int(p.forms[s].next[b]) },
+				func(s int) uint64 { return p.forms[s].output },
+			)
+	}
+	// 4. Anchor classifier accept-byte filter.
+	if q := p.anchor; q != nil {
+		if len(q.output) < 2 || q.output[0] != 0 || q.output[1] != 0 {
+			c.anchorAlwaysCanHit = true
+		} else {
+			for s := 1; s < len(q.next); s++ {
+				for b := 0; b < 256; b++ {
+					t := int(q.next[s][b])
+					if t < len(q.output) && q.output[t] != 0 {
+						c.anchorAcceptMask[b>>6] |= uint64(1) << (b & 63)
+					}
+				}
+			}
+		}
+	}
+	// 5. Prefix classifier exact-ASCII start/accept/dominator filter.
+	if p.prefix != nil && p.prefix.Starts != nil {
+		st := p.prefix.Starts
+		c.prefixStartMask, c.prefixAcceptMask, c.prefixAllHaveReq, c.prefixReqs, c.prefixRareMask, c.prefixRareList, c.prefixRareOff =
+			buildASCII128ReqDataflow(
+				len(st.next), 1, false,
+				func(s, b int) int { return int(st.next[s][b]) },
+				func(s int) uint64 { return st.output[s] },
+			)
+	}
+	// 6. RadixSeries exact lead bytes.
+	if p.radix != nil {
+		for _, b := range p.radix.leadBytes {
+			c.radixReqMask[b>>6] |= uint64(1) << (b & 63)
+		}
+	}
+	// 7. OctetSeries hex starter nibbles.
+	if p.octets != nil && len(p.octets.Prefix) > 0 {
+		setHexNib := func(dst *[2]uint64, nib byte) {
+			if nib < 10 {
+				b := '0' + nib
+				dst[b>>6] |= uint64(1) << (b & 63)
+			} else {
+				lo := 'a' + (nib - 10)
+				hi := 'A' + (nib - 10)
+				dst[lo>>6] |= uint64(1) << (lo & 63)
+				dst[hi>>6] |= uint64(1) << (hi & 63)
+			}
+		}
+		setHexNib(&c.octetNeed0, p.octets.Prefix[0]>>4)
+		setHexNib(&c.octetNeed1, p.octets.Prefix[0]&15)
+	}
+}
+
+func (p *LanguagePlan) termsCanHit(mask, foldMask [4]uint64, n int) bool {
+	m := p.terms
+	if m == nil || n < m.minLen {
+		return false
+	}
+	c := &p.cand
+	if (mask[0]&c.termsStartMask[0])|(mask[1]&c.termsStartMask[1])|
+		(mask[2]&c.termsStartMask[2])|(mask[3]&c.termsStartMask[3]) == 0 {
+		return false
+	}
+	if (foldMask[0]&m.required[0]) != m.required[0] ||
+		(foldMask[1]&m.required[1]) != m.required[1] ||
+		(foldMask[2]&m.required[2]) != m.required[2] ||
+		(foldMask[3]&m.required[3]) != m.required[3] {
+		return false
+	}
+	if len(c.termsRareList) == 0 {
+		return true
+	}
+	h0 := foldMask[0] & c.termsRareMask[0]
+	h1 := foldMask[1] & c.termsRareMask[1]
+	h2 := foldMask[2] & c.termsRareMask[2]
+	h3 := foldMask[3] & c.termsRareMask[3]
+	if h0|h1|h2|h3 == 0 {
+		return false
+	}
+	checkWord := func(w uint64, base int) bool {
+		for w != 0 {
+			b := base + bits.TrailingZeros64(w)
+			w &= w - 1
+			for _, ni := range c.termsRareList[c.termsRareOff[b]:c.termsRareOff[b+1]] {
+				nd := &m.needs[ni]
+				if (foldMask[0]&nd[0]) == nd[0] && (foldMask[1]&nd[1]) == nd[1] &&
+					(foldMask[2]&nd[2]) == nd[2] && (foldMask[3]&nd[3]) == nd[3] {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	return checkWord(h0, 0) || checkWord(h1, 64) || checkWord(h2, 128) || checkWord(h3, 192)
+}
+
+func (p *LanguagePlan) formsCanHit(mask, foldMask [4]uint64) bool {
+	if len(p.forms) == 0 {
+		return false
+	}
+	c := &p.cand
+	if (mask[0]&c.formsStartMask[0])|(mask[1]&c.formsStartMask[1]) == 0 {
+		return false
+	}
+	if (mask[0]&c.formsAcceptMask[0])|(mask[1]&c.formsAcceptMask[1]) == 0 {
+		return false
+	}
+	if !c.formsAllHaveReq {
+		return true
+	}
+	if len(c.formsReqs) == 0 {
+		return false
+	}
+	h0 := foldMask[0] & c.formsRareMask[0]
+	h1 := foldMask[1] & c.formsRareMask[1]
+	if h0|h1 == 0 {
+		return false
+	}
+	for h0 != 0 {
+		b := bits.TrailingZeros64(h0)
+		h0 &= h0 - 1
+		for _, ri := range c.formsRareList[c.formsRareOff[b]:c.formsRareOff[b+1]] {
+			r := &c.formsReqs[ri]
+			if (foldMask[0]&r[0]) == r[0] && (foldMask[1]&r[1]) == r[1] {
+				return true
+			}
+		}
+	}
+	for h1 != 0 {
+		b := 64 + bits.TrailingZeros64(h1)
+		h1 &= h1 - 1
+		for _, ri := range c.formsRareList[c.formsRareOff[b]:c.formsRareOff[b+1]] {
+			r := &c.formsReqs[ri]
+			if (foldMask[0]&r[0]) == r[0] && (foldMask[1]&r[1]) == r[1] {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (p *LanguagePlan) anchorCanHit(mask [4]uint64, data []byte) bool {
+	if p.anchor == nil {
+		return false
+	}
+	c := &p.cand
+	if c.anchorAlwaysCanHit {
+		return true
+	}
+	if len(data) == 0 || p.anchor.next[1][data[0]] == 0 {
+		return false
+	}
+	return (mask[0]&c.anchorAcceptMask[0])|(mask[1]&c.anchorAcceptMask[1])|
+		(mask[2]&c.anchorAcceptMask[2])|(mask[3]&c.anchorAcceptMask[3]) != 0
+}
+
+func (p *LanguagePlan) prefixCanHit(mask [4]uint64) bool {
+	if p.prefix == nil {
+		return false
+	}
+	c := &p.cand
+	if (mask[0]&c.prefixStartMask[0])|(mask[1]&c.prefixStartMask[1]) == 0 {
+		return false
+	}
+	if (mask[0]&c.prefixAcceptMask[0])|(mask[1]&c.prefixAcceptMask[1]) == 0 {
+		return false
+	}
+	if !c.prefixAllHaveReq {
+		return true
+	}
+	if len(c.prefixReqs) == 0 {
+		return false
+	}
+	h0 := mask[0] & c.prefixRareMask[0]
+	h1 := mask[1] & c.prefixRareMask[1]
+	if h0|h1 == 0 {
+		return false
+	}
+	for h0 != 0 {
+		b := bits.TrailingZeros64(h0)
+		h0 &= h0 - 1
+		for _, ri := range c.prefixRareList[c.prefixRareOff[b]:c.prefixRareOff[b+1]] {
+			r := &c.prefixReqs[ri]
+			if (mask[0]&r[0]) == r[0] && (mask[1]&r[1]) == r[1] {
+				return true
+			}
+		}
+	}
+	for h1 != 0 {
+		b := 64 + bits.TrailingZeros64(h1)
+		h1 &= h1 - 1
+		for _, ri := range c.prefixRareList[c.prefixRareOff[b]:c.prefixRareOff[b+1]] {
+			r := &c.prefixReqs[ri]
+			if (mask[0]&r[0]) == r[0] && (mask[1]&r[1]) == r[1] {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (p *LanguagePlan) radixCanHit(mask [4]uint64, n int) bool {
+	if p.radix == nil || n < len(p.radix.leadBytes) {
+		return false
+	}
+	rm := &p.cand.radixReqMask
+	return (mask[0]&rm[0]) == rm[0] && (mask[1]&rm[1]) == rm[1] &&
+		(mask[2]&rm[2]) == rm[2] && (mask[3]&rm[3]) == rm[3]
+}
+
+func (p *LanguagePlan) octetCanHit(mask [4]uint64, n int) bool {
+	if p.octets == nil || n < 2*len(p.octets.Prefix) {
+		return false
+	}
+	c := &p.cand
+	return (mask[0]&c.octetNeed0[0])|(mask[1]&c.octetNeed0[1]) != 0 &&
+		(mask[0]&c.octetNeed1[0])|(mask[1]&c.octetNeed1[1]) != 0
+}
+
+func (p *LanguagePlan) inlineCanHit(mask [4]uint64) bool {
+	if p.inline == nil {
+		return false
+	}
+	st := &p.inline.Start
+	return (mask[0]&st[0])|(mask[1]&st[1])|(mask[2]&st[2])|(mask[3]&st[3]) != 0
+}
+
+func (p *LanguagePlan) directCanHit(head uint64, n int) bool {
+	return p.records != nil && p.records.Direct != 0 && n >= 2 &&
+		uint32(head&(head>>32))&p.records.Direct != 0
+}
+
+func (p *LanguagePlan) evalHead(data []byte) uint64 {
+	var head uint64
+	if len(data) >= 1 {
+		head |= p.heads[0][data[0]]
+	}
+	if len(data) >= 2 {
+		head |= p.heads[1][data[1]]
+	}
+	return head
+}
+
+func (p *LanguagePlan) liveAllowMask(allow uint16, mask [4]uint64, n int) uint16 {
+	live := uint16(1)
+	validNodes := uint16((uint32(1) << uint(len(p.nodes))) - 1)
+	for m := (allow & validNodes) &^ 1; m != 0; m &= m - 1 {
+		k := bits.TrailingZeros16(m)
+		fm := &p.cand.viewAncForkMask[k]
+		if (mask[0]&fm[0])|(mask[1]&fm[1])|(mask[2]&fm[2])|(mask[3]&fm[3]) != 0 ||
+			(p.clipLeaves&(1<<k) != 0 && n > p.clipAt) {
+			live |= p.nodes[k].ancestors
+		}
+	}
+	return live
+}
+
+// canSkipRoot proves that view 0 produces zero automaton hits on data with
+// exact byte-presence mask (apart from Bytes, Mask, and O(1) Head).
+func (p *LanguagePlan) canSkipRoot(mask [4]uint64, data []byte, head uint64) bool {
+	n := len(data)
+	if n == 0 {
+		return !p.cand.anchorAlwaysCanHit
+	}
+	foldMask := foldASCIIMask(mask)
+	if p.termsCanHit(mask, foldMask, n) ||
+		p.formsCanHit(mask, foldMask) ||
+		p.anchorCanHit(mask, data) ||
+		p.prefixCanHit(mask) ||
+		p.directCanHit(head, n) ||
+		p.radixCanHit(mask, n) ||
+		p.octetCanHit(mask, n) ||
+		p.inlineCanHit(mask) {
+		return false
+	}
+	return true
 }
 
 // LanguageFacts contains only declared classes. Bytes is the number of
@@ -500,6 +1024,7 @@ type languageCursor struct {
 	native              *langNativeState
 	active              uint16
 	allowMask           uint16
+	forkAllow           uint16
 	closed              bool
 }
 
@@ -511,7 +1036,7 @@ func (r *languageCursor) reset(p *LanguagePlan) {
 		cells = cells[:len(p.nodes)]
 		clear(cells[:1])
 	}
-	*r = languageCursor{refBank: r.refBank, operandBank: r.operandBank, octets: r.octets, spans: r.spans, bank: r.bank, plan: p, cells: cells, native: r.native, active: 1, allowMask: ^uint16(0)}
+	*r = languageCursor{refBank: r.refBank, operandBank: r.operandBank, octets: r.octets, spans: r.spans, bank: r.bank, plan: p, cells: cells, native: r.native, active: 1, allowMask: ^uint16(0), forkAllow: ^uint16(0)}
 }
 func (r *languageCursor) push(b byte) {
 	if r != nil && !r.closed {
@@ -531,7 +1056,7 @@ func (r *languageCursor) pushSpan(src []byte) {
 		if len(src) >= 8 && (p.run == nil && z.links == 0 || z.idle) {
 			n := 0
 			if p.run != nil {
-				n = r.passiveRoot(src, (^r.active)&r.allowMask)
+				n = r.passiveRoot(src, (^r.active)&r.forkAllow)
 			} else if len(src) >= 48 && p.native != nil {
 				n = r.runViewNative(0, src)
 			}
@@ -541,7 +1066,7 @@ func (r *languageCursor) pushSpan(src []byte) {
 			}
 		}
 		b := src[0]
-		m := p.nodes[0].forks[b] & r.allowMask &^ r.active
+		m := p.nodes[0].forks[b] & r.forkAllow &^ r.active
 		if m != 0 {
 			m = r.liveStarts(src, m)
 		}
@@ -629,7 +1154,7 @@ func (p *LanguagePlan) literalEscapes(mask uint16, code byte) uint16 {
 }
 
 func (r *languageCursor) emit(i int, b byte) {
-	r.emitStarts(i, b, r.plan.nodes[i].forks[b]&r.allowMask&^r.active)
+	r.emitStarts(i, b, r.plan.nodes[i].forks[b]&r.forkAllow&^r.active)
 }
 
 // runRecordsOnly executes only Prefix + RadixRecords on view 0 for callers
@@ -892,7 +1417,7 @@ func (r *languageCursor) emitStarts(i int, b byte, mask uint16) {
 // unfinished escapes, until finish drains its own pending events.
 // No later event (even a new opener) reaches this leaf.
 func (r *languageCursor) sealPrefixes(z *languageFork) {
-	m := r.plan.clipLeaves & r.allowMask
+	m := r.plan.clipLeaves & r.forkAllow
 	z.links &^= m
 	for v := m &^ r.active; v != 0; v &= v - 1 {
 		k := bits.TrailingZeros16(v)
@@ -1041,7 +1566,7 @@ func (r *languageCursor) finish() {
 	// its parent's results. Preserve per-view record accounting without
 	// replaying the prefix or starting an additional codec.
 	if p := r.plan.records; p != nil {
-		for m := p.Views & r.identity & r.allowMask &^ r.active; m != 0; m &= m - 1 {
+		for m := p.Views & r.identity & r.forkAllow &^ r.active; m != 0; m &= m - 1 {
 			k := bits.TrailingZeros16(m)
 			j := r.plan.nodes[k].Parent
 			for r.active&(1<<j) == 0 {
