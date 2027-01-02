@@ -111,6 +111,7 @@ type Program struct {
 	subEOFFlagWordsUnion uint32
 	subEOFGuardIdx       [64]int8
 	subEOFGuards         []compiledSubEOFGuard
+	subEOFClauses        []compiledSubEOFClause
 	deferredSketchMask   uint64
 	subFactories         []func() TrackState
 	enclBadLinks         []string

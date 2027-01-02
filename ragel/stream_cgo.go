@@ -2011,7 +2011,7 @@ func (p *Program) finishArenaCleanC99(data []byte, opts *StreamOptions, sc *Scra
 	mode := cgo.arena_clean_eof
 	if mode == 0 || !lv.collectMorph || opts.EnableZeroSignalFast ||
 		!opts.SkipLegacyMaterialize || len(p.windows[TrackRaw]) != 0 ||
-		sc.rawSketchKeys != nil || sc.preferNormSketch || lv.enableMorpheme ||
+		sc.rawSketchKeys != nil || sc.actionSketchByteRef != 0 || sc.preferNormSketch || lv.enableMorpheme ||
 		p.numChains > DirtyChainWords*64 {
 		return false
 	}

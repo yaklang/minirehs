@@ -111,7 +111,10 @@ type CompactDecZeroStats struct {
 	NormIndentedLines  int
 	RawCatMask         uint16
 	DecCatMask         uint16
+	NormPrefix         [4]uint16
+	CaptureSlots       [4]uint16
 	CaptureReg         int32
+	HasAllowSlots      bool
 	NormValidUTF8      bool
 	QueryPlusDecoded   bool
 	SingleLayerURL     bool
@@ -283,4 +286,51 @@ type FlowFastSink interface {
 	CommitDropped(id FastFieldID, rawStart, rawEnd int, stats *CompactZeroStats) bool
 	CommitScalar(id FastFieldID, role Role, rawStart, rawEnd int, view GrammarView, alias bool, hasItem bool, keyStart, keyEnd int, v *ViewFacts, sketch DeferredSketch12) bool
 	CommitZeroAction(id FastFieldID, role Role, rawStart, rawEnd int, view GrammarView, alias bool, hasItem bool, keyStart, keyEnd int, unclosed bool, imbalance int, win SyntaxWindow, stats *CompactZeroStats) bool
+}
+
+// CompactScalar mirrors C pk_scalar_out byte-for-byte (104B, verified at init)
+// for zero-copy read-only consumption during FlowCompactScalarSink.
+type CompactScalar struct {
+	Forms          uint64
+	Counts         uint64
+	Channels       uint64
+	Entropy        float64
+	Spread         float64
+	Sketch         [12]int16
+	SplitHead      [2]uint8
+	SplitTotal     [2]uint8
+	GroupHead      [6]uint8
+	GroupTotal     [6]uint8
+	Width          int32
+	RunHits        uint8
+	FollowedHits   uint8
+	WordTags       uint8
+	WordHits       uint8
+	WordWhole      uint8
+	Adjacent       uint8
+	Lag3           uint8
+	Lag2Only       uint8
+	Tags           uint8
+	Partitioned    uint8
+	Complete       uint8
+	EntropyKnown   uint8
+	SketchDeferred uint8
+	AdmitKind      uint8 // 0=unknown, 1=Hex, 2=Identifier, 3=Number
+	SketchKeyLen   uint16
+	SketchKeyOff   uint32
+}
+
+// FlowCompactScalarSink is an optional extension to FlowFastSink that avoids
+// copying admitted <=64B scalar fields into ViewFacts / Rollup.
+type FlowCompactScalarSink interface {
+	CommitCompactScalar(
+		id FastFieldID, role Role,
+		rawStart, rawEnd int,
+		view GrammarView, alias bool, hasItem bool,
+		keyStart, keyEnd int,
+		sc *CompactScalar, mask *[4]uint64,
+		winBest uint64, winEnd int32, winKnown bool,
+		words uint64, classes Class,
+		sketch DeferredSketch12,
+	) bool
 }

@@ -2,6 +2,7 @@ package ragel
 
 import (
 	"errors"
+	"math/bits"
 	"slices"
 	"strings"
 )
@@ -107,6 +108,25 @@ func (b *Builder) ObserveAnchors(p *AnchorPlan) error {
 		})
 	}
 	b.anchors = append(b.anchors, anchorBinding{p, base, shift})
+	return nil
+}
+
+// AnchorFlagIDs resolves the compiled passive FlagIDs for bits set in bitMask
+// of an AnchorPlan previously registered via ObserveAnchors.
+func (b *Builder) AnchorFlagIDs(p *AnchorPlan, bitMask uint64) []FlagID {
+	if p == nil || bitMask == 0 {
+		return nil
+	}
+	for _, v := range b.anchors {
+		if v.plan == p {
+			var out []FlagID
+			for m := bitMask & ((uint64(1) << p.width) - 1); m != 0; m &= m - 1 {
+				bit := bits.TrailingZeros64(m)
+				out = append(out, FlagID(int(v.base)*64+int(v.shift)+bit))
+			}
+			return out
+		}
+	}
 	return nil
 }
 

@@ -1228,10 +1228,12 @@ func (a *flowActionReader) setupDeferredSketch(n int) {
 		sc.actionSketchBuf = make([]uint32, nwords)
 	}
 	sc.rawSketchKeys = sc.actionSketchBuf[:nwords]
+	sc.rawSketchBytes = nil
 	sc.packedRawKeys = true
 	sc.actionSketchKeyOff = 0
 	sc.actionSketchPacked = uint16(n)
 	sc.actionSketchArena = false
+	sc.actionSketchByteRef = 0
 }
 
 // DeferredSketch returns the compact deferred raw gram sketch handle when
@@ -1241,8 +1243,21 @@ func (a FlowActions) DeferredSketch() DeferredSketch12 {
 		return DeferredSketch12{}
 	}
 	sc := a.state.lane
-	if sc.actionSketchPacked != 0 && len(sc.rawSketchKeys) == (int(sc.actionSketchPacked)+3)/4 && sc.rawSketch.cnt == int(sc.actionSketchPacked) {
-		return DeferredSketch12{keys: sc.rawSketchKeys, keyOff: sc.actionSketchKeyOff, packed: sc.actionSketchPacked, arenaBacked: sc.actionSketchArena}
+	if sc.actionSketchPacked != 0 {
+		if sc.actionSketchByteRef != 0 && len(sc.rawSketchBytes) == int(sc.actionSketchPacked) {
+			ak := skKindRawBytes
+			if sc.actionSketchArena {
+				if sc.actionSketchByteRef == 1 {
+					ak = skKindSrcBytes
+				} else {
+					ak = skKindDecArena
+				}
+			}
+			return makeByteDeferredSketch(sc.rawSketchBytes, sc.actionSketchKeyOff, ak)
+		}
+		if len(sc.rawSketchKeys) == (int(sc.actionSketchPacked)+3)/4 && sc.rawSketch.cnt == int(sc.actionSketchPacked) {
+			return makeKeyDeferredSketch(sc.rawSketchKeys, sc.actionSketchKeyOff, sc.actionSketchPacked, sc.actionSketchArena)
+		}
 	}
 	return DeferredSketch12{}
 }

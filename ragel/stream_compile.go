@@ -4246,6 +4246,7 @@ func (b *Builder) compileStreaming(opts ...minirehs.Option) (*Program, error) {
 		subEOFGuardIdx[i] = -1
 	}
 	var subEOFGuards []compiledSubEOFGuard
+	var subEOFClauses []compiledSubEOFClause
 	for i, spec := range b.trackStateSpecs {
 		subFactories[i] = spec.factory
 		if spec.autoStart {
@@ -4269,20 +4270,71 @@ func (b *Builder) compileStreaming(opts ...minirehs.Option) (*Program, error) {
 				continue
 			}
 			cg := compiledSubEOFGuard{
-				id:                   uint8(i),
-				hasReg:               g.HasRequireReg,
-				regID:                g.RequireReg,
-				hasByteMask:          g.HasByteMask,
-				allowOnDecodedEscape: g.AllowOnDecodedEscape,
-				allowWrapByte:        g.AllowWrapByte,
-				allowWrapMinLen:      g.AllowWrapMinLen,
-				byteMask:             g.RequireByteMask,
-				minLen:               g.RequireMinLen,
-				skipTracks:           g.SkipTracks,
-				orAccessed:           g.OrAccessed,
-				orActiveChain:        g.OrActiveChain,
-				orMinNest:            g.OrMinNest,
-				hasOrSubset:          g.OrSubsets[0].Enabled || g.OrSubsets[1].Enabled,
+				id:                    uint8(i),
+				hasReg:                g.HasRequireReg,
+				regID:                 g.RequireReg,
+				hasByteMask:           g.HasByteMask,
+				hasRejectByteMask:     g.HasRejectByteMask,
+				hasRejectByteMask2:    g.HasRejectByteMask2,
+				rejectFirstByte:       g.RejectFirstByte,
+				allowOnDecodedEscape:  g.AllowOnDecodedEscape,
+				allowOnDecodedComment: g.AllowOnDecodedComment,
+				allowWrapByte:         g.AllowWrapByte,
+				allowWrapMinLen:       g.AllowWrapMinLen,
+				byteMask:              g.RequireByteMask,
+				rejectByteMask:        g.RejectByteMask,
+				rejectByteMask2:       g.RejectByteMask2,
+				minLen:                g.RequireMinLen,
+				skipTracks:            g.SkipTracks,
+				orAccessed:            g.OrAccessed,
+				orActiveChain:         g.OrActiveChain,
+				orMinNest:             g.OrMinNest,
+				orMinWSRun:            g.OrMinWSRun,
+				orMinLen:              g.OrMinLen,
+				hasOrSubset:           g.OrSubsets[0].Enabled || g.OrSubsets[1].Enabled,
+			}
+			for _, fid := range g.OrFlags {
+				if fw := fid >> 6; int(fw) < FlagWords {
+					cg.hasOrFlags = true
+					cg.orFlagMask[fw] |= uint64(1) << (fid & 63)
+					cg.orFlagWordsMask |= uint32(1) << fw
+				}
+			}
+			if len(g.Clauses) > 0 {
+				cg.clauseStart = uint16(len(subEOFClauses))
+				for ci := range g.Clauses {
+					cl := &g.Clauses[ci]
+					cc := compiledSubEOFClause{
+						minLen:      cl.MinLen,
+						maxLen:      cl.MaxLen,
+						reqNoLeadWS: cl.RequireNoLeadWS,
+						reqLeadWS:   cl.RequireLeadWS,
+						numPos:      cl.NumPosChecks,
+						tracks:      cl.Tracks,
+						allowAllWS:  cl.AllowAllWS,
+						reqAll:      cl.ReqAllASCII,
+						firstMask:   cl.FirstByteMask,
+						lastMask:    [2]uint64{cl.LastByteMask[0], cl.LastByteMask[1]},
+					}
+					if cc.numPos > 4 {
+						cc.numPos = 4
+					}
+					for pi := uint8(0); pi < cc.numPos; pi++ {
+						cc.posOff[pi] = cl.PosChecks[pi].Offset
+						cc.posByte[pi] = cl.PosChecks[pi].Byte
+					}
+					cc.hasFirst = (cl.FirstByteMask[0] | cl.FirstByteMask[1] | cl.FirstByteMask[2] | cl.FirstByteMask[3]) != 0
+					cc.hasLast = (cl.LastByteMask[0] | cl.LastByteMask[1]) != 0
+					for k := 0; k < 3; k++ {
+						rm := cl.ReqAny[k]
+						if (rm[0] | rm[1] | rm[2] | rm[3]) != 0 {
+							cc.reqAny[cc.numReqAny] = rm
+							cc.numReqAny++
+						}
+					}
+					subEOFClauses = append(subEOFClauses, cc)
+				}
+				cg.clauseCount = uint16(len(subEOFClauses)) - cg.clauseStart
 			}
 			for si := 0; si < 2; si++ {
 				ss := &g.OrSubsets[si]
@@ -4310,7 +4362,7 @@ func (b *Builder) compileStreaming(opts ...minirehs.Option) (*Program, error) {
 				subPostDecodeEOFMask |= uint64(1) << i
 			}
 			subEOFGuardIdx[i] = int8(len(subEOFGuards))
-			if cg.hasFlags && !cg.orAccessed && !cg.hasOrSubset && cg.orMinNest == 0 {
+			if cg.hasFlags && !cg.orAccessed && !cg.hasOrSubset && cg.orMinNest == 0 && !cg.hasOrFlags && cg.orMinWSRun == 0 && cg.orMinLen == 0 && cg.clauseCount == 0 {
 				subEOFFlagOnlyMask |= uint64(1) << i
 				subEOFFlagWordsUnion |= cg.flagWordsMask
 			}
@@ -4410,6 +4462,7 @@ func (b *Builder) compileStreaming(opts ...minirehs.Option) (*Program, error) {
 		subEOFFlagWordsUnion: subEOFFlagWordsUnion,
 		subEOFGuardIdx:       subEOFGuardIdx,
 		subEOFGuards:         subEOFGuards,
+		subEOFClauses:        subEOFClauses,
 		deferredSketchMask:   deferredSketchMask,
 		subFactories:         subFactories,
 		enclBadLinks:         append([]string(nil), b.enclBadLinks...),

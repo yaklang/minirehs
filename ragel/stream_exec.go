@@ -2168,14 +2168,45 @@ func (p *Program) filterGuardedSubs(sc *Scratch, tr *trackRuntime, trackKind Tra
 		return liveSubs
 	}
 	var bm *[4]uint64
+	var b64BM [4]uint64
 	var haveBM bool
+	var firstNonWS int32 = -1
+	var maxWSRun int32
+	var firstByte, lastByte byte
+	var decEscBits int
 	switch trackKind {
 	case TrackRaw:
 		bm = &sc.Stats.RawByteMask
 		haveBM = (bm[0] | bm[1] | bm[2] | bm[3]) != 0
+		if sc.Stats.BytesTotal == trackLen {
+			firstNonWS = int32(sc.Stats.RawTrim.FirstNonWS)
+			firstByte = sc.Stats.RawTrim.FirstByte
+			lastByte = sc.Stats.RawTrim.LastByte
+			maxWSRun = int32(sc.Stats.RawMaxWSRun)
+		}
 	case TrackDecoded:
 		bm = &sc.Stats.NormByteMask
 		haveBM = (bm[0] | bm[1] | bm[2] | bm[3]) != 0
+		if sc.Stats.HasDecoded && sc.Stats.NormLen == trackLen {
+			firstNonWS = int32(sc.Stats.NormTrim.FirstNonWS)
+			firstByte = sc.Stats.NormTrim.FirstByte
+			lastByte = sc.Stats.NormTrim.LastByte
+			maxWSRun = int32(sc.Stats.NormMaxWSRun)
+		}
+		if sc.Stats.HexUniEsc != 0 || sc.Stats.EvasionUnicodeHits != 0 {
+			decEscBits |= 1
+		}
+		if sc.Stats.CommentHits != 0 {
+			decEscBits |= 2
+		}
+	case TrackBase64:
+		if len(buf) > 0 {
+			for _, b := range buf {
+				b64BM[b>>6] |= uint64(1) << (b & 63)
+			}
+			bm = &b64BM
+			haveBM = true
+		}
 	}
 	trackBit := uint8(1) << uint(trackKind)
 	for rem != 0 {
@@ -2191,6 +2222,17 @@ func (p *Program) filterGuardedSubs(sc *Scratch, tr *trackRuntime, trackKind Tra
 			continue
 		}
 		if g.skipTracks&trackBit != 0 || trackLen < g.minLen {
+			liveSubs &^= bit
+			continue
+		}
+		if g.hasRejectByteMask && haveBM &&
+			((bm[0]&g.rejectByteMask[0])|(bm[1]&g.rejectByteMask[1])|(bm[2]&g.rejectByteMask[2])|(bm[3]&g.rejectByteMask[3])) != 0 &&
+			(!g.hasRejectByteMask2 ||
+				((bm[0]&g.rejectByteMask2[0])|(bm[1]&g.rejectByteMask2[1])|(bm[2]&g.rejectByteMask2[2])|(bm[3]&g.rejectByteMask2[3])) != 0) {
+			liveSubs &^= bit
+			continue
+		}
+		if g.rejectFirstByte != 0 && firstNonWS >= 0 && firstByte == g.rejectFirstByte {
 			liveSubs &^= bit
 			continue
 		}
@@ -2260,20 +2302,114 @@ func (p *Program) filterGuardedSubs(sc *Scratch, tr *trackRuntime, trackKind Tra
 			liveSubs &^= bit
 			continue
 		}
+		if g.allowOnDecodedEscape && trackKind == TrackDecoded && (decEscBits&1) != 0 {
+			continue
+		}
+		if g.allowOnDecodedComment && trackKind == TrackDecoded && (decEscBits&2) != 0 {
+			continue
+		}
 		if g.hasByteMask && haveBM {
-			if g.allowOnDecodedEscape && trackKind == TrackDecoded && (sc.Stats.HexUniEsc != 0 || sc.Stats.EvasionUnicodeHits != 0) {
+			if (bm[0]&g.byteMask[0])|(bm[1]&g.byteMask[1])|(bm[2]&g.byteMask[2])|(bm[3]&g.byteMask[3]) == 0 {
+				if !(g.allowWrapByte != 0 && trackLen >= g.allowWrapMinLen &&
+					firstNonWS >= 0 && firstByte == g.allowWrapByte && lastByte == g.allowWrapByte) {
+					liveSubs &^= bit
+					continue
+				}
+			}
+		}
+		if g.clauseCount > 0 && haveBM {
+			if g.orMinWSRun > 0 && maxWSRun >= g.orMinWSRun {
 				continue
 			}
-			if (bm[0]&g.byteMask[0])|(bm[1]&g.byteMask[1])|(bm[2]&g.byteMask[2])|(bm[3]&g.byteMask[3]) == 0 {
-				if g.allowWrapByte != 0 && trackLen >= g.allowWrapMinLen {
-					trim := &sc.Stats.RawTrim
-					if trackKind == TrackDecoded {
-						trim = &sc.Stats.NormTrim
+			if g.orMinLen > 0 && int32(trackLen) >= g.orMinLen {
+				continue
+			}
+			if g.hasOrFlags {
+				hit := false
+				if mw := tr.dirtyFlagWords & g.orFlagWordsMask; mw != 0 {
+					for mw != 0 {
+						w := bits.TrailingZeros32(mw)
+						mw &= mw - 1
+						if tr.flags[w]&g.orFlagMask[w] != 0 {
+							hit = true
+							break
+						}
 					}
-					if trim.FirstByte == g.allowWrapByte && trim.LastByte == g.allowWrapByte {
+				}
+				if hit {
+					continue
+				}
+			}
+			hit := false
+			tl := int32(trackLen)
+			hasBuf := len(buf) == trackLen
+			end := int(g.clauseStart) + int(g.clauseCount)
+			for ci := int(g.clauseStart); ci < end; ci++ {
+				cl := &p.subEOFClauses[ci]
+				if cl.tracks != 0 && cl.tracks&trackBit == 0 {
+					continue
+				}
+				if cl.allowAllWS {
+					if firstNonWS < 0 {
+						hit = true
+						break
+					}
+					continue
+				}
+				if (cl.minLen != 0 && tl < cl.minLen) || (cl.maxLen != 0 && tl > cl.maxLen) {
+					continue
+				}
+				if (bm[0]&cl.reqAll[0]) != cl.reqAll[0] || (bm[1]&cl.reqAll[1]) != cl.reqAll[1] {
+					continue
+				}
+				if cl.reqNoLeadWS && firstNonWS != 0 {
+					continue
+				}
+				if cl.reqLeadWS && firstNonWS == 0 {
+					continue
+				}
+				if cl.hasFirst {
+					if firstNonWS < 0 || (cl.firstMask[firstByte>>6]&(uint64(1)<<(firstByte&63))) == 0 {
 						continue
 					}
 				}
+				if cl.hasLast {
+					if firstNonWS < 0 || lastByte >= 128 || (cl.lastMask[lastByte>>6]&(uint64(1)<<(lastByte&63))) == 0 {
+						continue
+					}
+				}
+				ok := true
+				for k := uint8(0); k < cl.numReqAny; k++ {
+					rm := &cl.reqAny[k]
+					if ((bm[0] & rm[0]) | (bm[1] & rm[1]) | (bm[2] & rm[2]) | (bm[3] & rm[3])) == 0 {
+						ok = false
+						break
+					}
+				}
+				if !ok {
+					continue
+				}
+				if cl.numPos > 0 {
+					if firstNonWS < 0 {
+						continue
+					}
+					if hasBuf {
+						for pi := uint8(0); pi < cl.numPos; pi++ {
+							idx := firstNonWS + int32(cl.posOff[pi])
+							if idx >= tl || buf[idx] != cl.posByte[pi] {
+								ok = false
+								break
+							}
+						}
+						if !ok {
+							continue
+						}
+					}
+				}
+				hit = true
+				break
+			}
+			if !hit {
 				liveSubs &^= bit
 				continue
 			}
@@ -3386,6 +3522,8 @@ func (p *Program) prepareLane(data []byte, initCtx ContextFlag, opts *StreamOpti
 	lazySpec := lazyWin && !opts.EnableZeroSignalFast
 	sc.spectrumPending = 0
 	sc.rawSketchKeys = nil
+	sc.rawSketchBytes = nil
+	sc.actionSketchByteRef = 0
 	sc.packedRawKeys = false
 	sc.preferNormSketch = false
 	// A derived spelling inherits its source prefix mask and UTF-8 DFA.
@@ -4137,7 +4275,7 @@ func (p *Program) sealRaw(data []byte, initCtx ContextFlag, opts *StreamOptions,
 		sc.Stats.LexBracketImb = sc.Stats.RawBracketImb
 	}
 	sc.parkWindow()
-	if collectSketch && sc.rawSketchKeys == nil && !sc.preferNormSketch && sc.spectrumPending&specWantSketch == 0 {
+	if collectSketch && sc.rawSketchKeys == nil && sc.actionSketchByteRef == 0 && !sc.preferNormSketch && sc.spectrumPending&specWantSketch == 0 {
 		if z := sc.activeZero(); z != nil {
 			z.rawSketch = true
 		} else {
@@ -5400,7 +5538,9 @@ func (sc *Scratch) resetStats(bytesTotal int, opts *StreamOptions) {
 	sc.actionSketchKeyOff = 0
 	sc.actionSketchPacked = 0
 	sc.actionSketchArena = false
+	sc.actionSketchByteRef = 0
 	sc.rawSketchKeys = nil
+	sc.rawSketchBytes = nil
 	sc.packedRawKeys = false
 	if sc.rawTrack.narrowDirty {
 		st.Narrowing = NarrowingFacts{}

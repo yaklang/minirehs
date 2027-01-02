@@ -64,21 +64,26 @@ func (spec *FilterExprSpec) evalBytes(data []byte, mask [4]uint64, fold *FoldPla
 	if mask[0]&(1<<'('|1<<')'|1<<'=') == (1<<'(' | 1<<')' | 1<<'=') {
 		out.HasUnbalancedParen, out.ClosedRFC4515 = scanRFC4515Parens(tb)
 	}
-	var stackFold [2048]byte
 	if !out.HasUnbalancedParen && checkFolded && fold != nil && len(tb) <= 2048 &&
 		(mask[2]|mask[3] != 0 || mask[0]&(1<<'('|1<<')') == (1<<'('|1<<')')) {
-		foldDst := stackFold[:]
-		if delivery != nil {
-			if delivery.views == nil {
-				delivery.views = new(regionViewCache)
+		if mask[2]|mask[3] == 0 && mask[0]&(1<<'\r') == 0 {
+			unbal, _ := scanRFC4515Parens(tb)
+			out.HasFoldedParen = unbal || hasAdjacentCloseOpenParen(tb)
+		} else {
+			var stackFold [2048]byte
+			foldDst := stackFold[:]
+			if delivery != nil {
+				if delivery.views == nil {
+					delivery.views = new(regionViewCache)
+				}
+				foldDst = delivery.views.foldBuf[:]
 			}
-			foldDst = delivery.views.foldBuf[:]
-		}
-		fr := fold.Apply(foldDst, tb, nil)
-		if fr.Status == 0 && fr.Bytes > 0 {
-			fb := trimASCIISpace(foldDst[:fr.Bytes])
-			unbal, _ := scanRFC4515Parens(fb)
-			out.HasFoldedParen = unbal || hasAdjacentCloseOpenParen(fb)
+			fr := fold.Apply(foldDst, tb, nil)
+			if fr.Status == 0 && fr.Bytes > 0 {
+				fb := trimASCIISpace(foldDst[:fr.Bytes])
+				unbal, _ := scanRFC4515Parens(fb)
+				out.HasFoldedParen = unbal || hasAdjacentCloseOpenParen(fb)
+			}
 		}
 	}
 	return out, true

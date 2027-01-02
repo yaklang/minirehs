@@ -53,6 +53,7 @@ func (r *FlowCursor) Reset(p *FlowPlan, kind FlowKind, base int, sink FlowSink) 
 		return err
 	}
 	r.awaitingFinal = false
+	r.kernelWorker.clearLastSrc()
 	f := &r.projection
 	f.release()
 	f.plan, f.source, f.kind, f.sink = p, source, kind, sink

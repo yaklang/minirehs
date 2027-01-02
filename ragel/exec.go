@@ -55,35 +55,37 @@ type Scratch struct {
 	TotalFenceToggles uint16
 
 	// Streaming state-machine tracks, inline multi-layer decoder, and online statistical accumulators:
-	Stats              StreamStats
-	Morpheme           MorphemeSummary
-	rawTrack           trackRuntime
-	decTrack           derivedTrack
-	b64Track           derivedTrack
-	normBuf            []byte
-	normSpan           []int32
-	normRawFrom        []int32
-	normRawTo          []int32
-	b64Buf             [512]byte
-	curQuoteByte       byte
-	curBracketDepth    int
-	sd                 streamDecoder
-	rawSketch          sketchAccum
-	rawSketchKeys      []uint32
-	actionSketchBuf    []uint32
-	actionSketchKeyOff uint32
-	actionSketchPacked uint16
-	actionSketchArena  bool
-	narrowWinBuf       [1024]byte
-	narrowHiBuf        [1024]byte
-	sketchOwnerMask    uint64
-	sketchOwner        regionSketchReceiver
-	normKeyOwner       regionNormSketchReceiver
-	compactOwner       regionCompactReceiver
-	decSketch          sketchAccum
-	b64Sketch          sketchAccum
-	b64State           b64Tracker
-	actx               ActionCtx
+	Stats               StreamStats
+	Morpheme            MorphemeSummary
+	rawTrack            trackRuntime
+	decTrack            derivedTrack
+	b64Track            derivedTrack
+	normBuf             []byte
+	normSpan            []int32
+	normRawFrom         []int32
+	normRawTo           []int32
+	b64Buf              [512]byte
+	curQuoteByte        byte
+	curBracketDepth     int
+	sd                  streamDecoder
+	rawSketch           sketchAccum
+	rawSketchKeys       []uint32
+	rawSketchBytes      []byte
+	actionSketchBuf     []uint32
+	actionSketchKeyOff  uint32
+	actionSketchPacked  uint16
+	actionSketchArena   bool
+	actionSketchByteRef uint8
+	narrowWinBuf        [1024]byte
+	narrowHiBuf         [1024]byte
+	sketchOwnerMask     uint64
+	sketchOwner         regionSketchReceiver
+	normKeyOwner        regionNormSketchReceiver
+	compactOwner        regionCompactReceiver
+	decSketch           sketchAccum
+	b64Sketch           sketchAccum
+	b64State            b64Tracker
+	actx                ActionCtx
 	scratchFixed
 	cgo                  cgoScratch
 	regionLane           bool

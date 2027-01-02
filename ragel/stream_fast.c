@@ -4072,6 +4072,7 @@ static inline void ragel_commit_raw(
     ragel_c_scan_state *st, const ragel_c_sd_state *sd, uint32_t *keys,
     const uint8_t *src, unsigned len
 ) {
+    if (st->defer_raw_sketch == 3) return;
     if (!st->defer_raw_sketch) {
         // s0_changed is sticky. Once the decoder emits a byte, EOF
         // cannot change this edit back into an empty or raw view.
@@ -6702,13 +6703,13 @@ static inline RAGEL_FORCEINLINE int32_t ragel_scan_core(
             int32_t b64_end = i < dec_limit ? i : dec_limit;
             ragel_b64_range(prog, st, data, b64_cursor, b64_end, dec_limit, n, b64_fence, &b64_class, i >= dec_limit);
         }
-        if (enable_sk && !fused_sketch) {
+        if (enable_sk && !fused_sketch && st->defer_raw_sketch != 3) {
             ragel_commit_raw(st, sd, cgo->events.raw_keys, data + commit_start, (unsigned)(i - commit_start));
         }
     } else
 #endif
     if (buffered) {
-        if (enable_sk) ragel_commit_raw(st, sd, cgo->events.raw_keys, sketch_bytes, buffered);
+        if (enable_sk && st->defer_raw_sketch != 3) ragel_commit_raw(st, sd, cgo->events.raw_keys, sketch_bytes, buffered);
     }
     if (!track_only && enable_dec && i == n) {
         // On an opted-in initial normalized span the receiver gets keys

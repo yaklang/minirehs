@@ -1,11 +1,14 @@
 package ragel
 
+import "unsafe"
+
 // SketchBuffer12 accepts the selected folded gram stream from a region
 // scanner. The plan owns the storage bound. All deliveries for a lane
 // reuse the same storage. A normalized stream replaces raw only after EOF.
 // A consumer receives a reduction handle, never the folded source keys.
 type SketchBuffer12 struct {
 	maxRaw int
+	buf    []uint32
 	view   DeferredSketch12
 }
 
@@ -19,7 +22,8 @@ func NewSketchBuffer12(maxRaw int) *SketchBuffer12 {
 }
 
 func (s *SketchBuffer12) Reset() {
-	s.view = DeferredSketch12{keys: s.view.keys[:0]}
+	s.buf = s.buf[:0]
+	s.view = DeferredSketch12{}
 }
 
 func (*SketchBuffer12) Step(*ActionCtx, byte) bool                  { return false }
@@ -28,25 +32,32 @@ func (*SketchBuffer12) EOFOnly() bool                               { return tru
 func (s *SketchBuffer12) RegionRawSketchLimit() int                 { return s.maxRaw }
 func (s *SketchBuffer12) PreferRegionNormalizedSketch12(n int) bool { return n > 4*(s.maxRaw-2) }
 func (s *SketchBuffer12) allocate(size int) []uint32 {
-	if s.view.keys == nil {
-		s.view.keys = make([]uint32, s.maxRaw-2)
+	if s.buf == nil {
+		s.buf = make([]uint32, s.maxRaw-2)
 	}
-	s.view.keys = s.view.keys[:size]
-	return s.view.keys
+	s.buf = s.buf[:size]
+	if size > 0 {
+		s.view.dataPtr = unsafe.Pointer(&s.buf[0])
+		s.view.keyLen = uint16(size)
+	} else {
+		s.view.dataPtr = nil
+		s.view.keyLen = 0
+	}
+	return s.buf
 }
 
 func (s *SketchBuffer12) DeferRegionRawSketch12(n int) []uint32 {
 	if n < 5 || n > s.maxRaw {
 		return nil
 	}
-	s.view.packed, s.view.decoded = 0, false
+	s.view.packed, s.view.decoded, s.view.arenaKind = 0, false, skKindKeys
 	return s.allocate(n - 2)
 }
 func (s *SketchBuffer12) DeferRegionNormSketch12(n int) []uint32 {
-	if n < 3 || s.view.decoded || n > min(s.view.Width(), cap(s.view.keys)+2) {
+	if n < 3 || s.view.decoded || n > min(s.view.Width(), cap(s.buf)+2) {
 		return nil
 	}
-	s.view.packed, s.view.decoded = 0, true
+	s.view.packed, s.view.decoded, s.view.arenaKind = 0, true, skKindKeys
 	return s.allocate(n - 2)
 }
 func (s *SketchBuffer12) DeferRegionPackedSketch12(n int) []uint32 {
@@ -68,30 +79,105 @@ func (s *SketchBuffer12) DeferRegionCompactSketch12(t TrackKind, n int) []uint32
 	default:
 		return nil
 	}
-	s.view.packed, s.view.decoded = uint16(n), t == TrackDecoded
+	s.view.packed, s.view.decoded, s.view.arenaKind = uint16(n), t == TrackDecoded, skKindKeys
 	return s.allocate((n + 3) / 4)
 }
+
+const (
+	skRefSrcBytes uint16 = 0x8001
+	skRefDecArena uint16 = 0x8002
+
+	skKindKeys      uint8 = 0
+	skKindKeysArena uint8 = 1
+	skKindSrcBytes  uint8 = 2
+	skKindDecArena  uint8 = 3
+	skKindRawBytes  uint8 = 4
+)
 
 // DeferredSketch12 borrows a single committed view up to the end of
 // delivery. Use KeepView to detach a ranking candidate before lane reuse.
 type DeferredSketch12 struct {
-	keys                  []uint32
+	dataPtr               unsafe.Pointer
 	rawCounts, normCounts *sketchAccum
 	generation            *uint64
 	lease                 uint64
 	keyOff                uint32
+	keyLen                uint16
 	packed                uint16
 	decoded               bool
-	arenaBacked           bool
+	arenaKind             uint8
 }
 
-// KeyRef returns the opaque arena word offset, word length, and packed width
+func makeKeyDeferredSketch(keys []uint32, keyOff uint32, packed uint16, arenaBacked bool) DeferredSketch12 {
+	if len(keys) == 0 {
+		return DeferredSketch12{}
+	}
+	ak := skKindKeys
+	if arenaBacked {
+		ak = skKindKeysArena
+	}
+	return DeferredSketch12{
+		dataPtr:   unsafe.Pointer(&keys[0]),
+		keyOff:    keyOff,
+		keyLen:    uint16(len(keys)),
+		packed:    packed,
+		arenaKind: ak,
+	}
+}
+
+func makeByteDeferredSketch(src []byte, keyOff uint32, arenaKind uint8) DeferredSketch12 {
+	if len(src) < 3 {
+		return DeferredSketch12{}
+	}
+	return DeferredSketch12{
+		dataPtr:   unsafe.Pointer(&src[0]),
+		keyOff:    keyOff,
+		keyLen:    uint16(len(src)),
+		packed:    uint16(len(src)),
+		arenaKind: arenaKind,
+	}
+}
+
+func (d DeferredSketch12) isByteBacked() bool {
+	return d.arenaKind >= skKindSrcBytes
+}
+
+func (d DeferredSketch12) keySlice() []uint32 {
+	if d.dataPtr == nil || d.keyLen == 0 || d.isByteBacked() {
+		return nil
+	}
+	return unsafe.Slice((*uint32)(d.dataPtr), int(d.keyLen))
+}
+
+func (d DeferredSketch12) byteSlice() []byte {
+	if d.dataPtr == nil || d.keyLen == 0 || !d.isByteBacked() {
+		return nil
+	}
+	return unsafe.Slice((*byte)(d.dataPtr), int(d.keyLen))
+}
+
+// KeyRef returns the opaque arena reference, word/kind tag, and packed width
 // for a kernel-backed deferred sketch (nwords == 0 if not arena-backed).
 func (d DeferredSketch12) KeyRef() (off uint32, nwords uint16, packed uint16) {
-	if !d.arenaBacked || d.packed == 0 || len(d.keys) == 0 || d.rawCounts != nil || d.decoded {
+	if d.arenaKind == skKindKeys || d.arenaKind == skKindRawBytes || d.packed == 0 || d.rawCounts != nil || d.decoded || d.dataPtr == nil {
 		return 0, 0, 0
 	}
-	return d.keyOff, uint16(len(d.keys)), d.packed
+	if d.arenaKind == skKindSrcBytes {
+		if d.keyLen < 3 {
+			return 0, 0, 0
+		}
+		return d.keyOff, skRefSrcBytes, d.packed
+	}
+	if d.arenaKind == skKindDecArena {
+		if d.keyLen < 3 {
+			return 0, 0, 0
+		}
+		return d.keyOff, skRefDecArena, d.packed
+	}
+	if d.keyLen == 0 {
+		return 0, 0, 0
+	}
+	return d.keyOff, d.keyLen, d.packed
 }
 
 func (s *SketchBuffer12) View() DeferredSketch12 { return s.view }
@@ -105,13 +191,16 @@ func (d DeferredSketch12) Width() int {
 	if d.rawCounts != nil {
 		return d.rawCounts.cnt
 	}
+	if d.isByteBacked() {
+		return int(d.keyLen)
+	}
 	if d.packed != 0 {
 		return int(d.packed)
 	}
-	if len(d.keys) == 0 {
+	if d.keyLen == 0 {
 		return 0
 	}
-	return len(d.keys) + 2
+	return int(d.keyLen) + 2
 }
 func (d DeferredSketch12) Packed() bool  { return d.packed != 0 }
 func (d DeferredSketch12) Decoded() bool { return d.decoded }
@@ -122,7 +211,13 @@ func (d DeferredSketch12) Matches(decoded bool) bool {
 	if d.rawCounts != nil {
 		return d.accumulator(decoded) != nil
 	}
-	return d.decoded == decoded && len(d.keys) != 0
+	if d.dataPtr == nil {
+		return false
+	}
+	if d.isByteBacked() {
+		return d.decoded == decoded && d.keyLen >= 3
+	}
+	return d.decoded == decoded && d.keyLen != 0
 }
 
 // DeferredSketch returns an empty handle when this delivery uses eager
@@ -151,7 +246,7 @@ func (f RegionFacts) DeferredSketch() DeferredSketch12 {
 		return d
 	}
 	d := f.lane.DeferredSketch()
-	if len(d.keys) > 0 && f.delivery != nil {
+	if d.keyLen > 0 && f.delivery != nil {
 		d.lease, d.generation = f.lease, &f.delivery.lease
 	}
 	return d
@@ -180,10 +275,21 @@ type KeptSketch12 struct {
 const maxKeptSketchKeys = 126
 
 func (d DeferredSketch12) Keep(dst *KeptSketch12) bool {
-	if dst == nil || d.rawCounts != nil || len(d.keys) == 0 || len(d.keys) > maxKeptSketchKeys || !d.valid() {
+	if dst == nil || d.rawCounts != nil || !d.valid() || d.dataPtr == nil {
 		return false
 	}
-	sketchKeyBinsInto(d.keys, d.packed, &dst.bins)
+	if d.isByteBacked() {
+		if d.keyLen < 3 || (int(d.keyLen)+3)/4 > maxKeptSketchKeys {
+			return false
+		}
+		sketchBytesBinsInto(d.byteSlice(), &dst.bins)
+		dst.ready = true
+		return true
+	}
+	if d.keyLen == 0 || int(d.keyLen) > maxKeptSketchKeys {
+		return false
+	}
+	sketchKeyBinsInto(d.keySlice(), d.packed, &dst.bins)
 	dst.ready = true
 	return true
 }
@@ -231,9 +337,25 @@ func (d DeferredSketch12) Write(dst *[12]float32, decoded bool) bool {
 		a.finish(dst)
 		return true
 	}
-	sketchKeyBinsInto(d.keys, d.packed, dst)
+	if d.isByteBacked() {
+		sketchBytesBinsInto(d.byteSlice(), dst)
+		normalizeSketch(dst, *dst)
+		return true
+	}
+	sketchKeyBinsInto(d.keySlice(), d.packed, dst)
 	normalizeSketch(dst, *dst)
 	return true
+}
+
+func sketchBytesBinsInto(src []byte, dst *[12]float32) {
+	if len(src) >= 32 {
+		if sketchBytesBinsNative(src, dst) {
+			return
+		}
+	}
+	var a sketchAccum
+	a.pushSlice(src)
+	*dst = a.bins()
 }
 
 // The native window commits folded trigrams and four-grams. Derive

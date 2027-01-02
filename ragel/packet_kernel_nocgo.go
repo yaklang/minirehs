@@ -5,6 +5,8 @@ package ragel
 type pkPlanNative struct{}
 type pkWorkerNative struct{}
 
+func (w *pkWorkerNative) clearLastSrc() {}
+
 func newPKWorkerNative(initialFields uint32) *pkWorkerNative {
 	return nil
 }

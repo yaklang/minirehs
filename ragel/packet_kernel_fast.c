@@ -991,7 +991,7 @@ static inline int pk_scalar_admitted(
     const pk_scalar_admit *sa = &p->scalar_admit;
     if (n == 0u || !sc->complete || (uint32_t)sc->width != n) return 0;
     uint64_t f = sc->forms;
-    if (n <= sa->decimal_limit && (f & sa->integer_mask) != 0u) return 1;
+    if (n <= sa->decimal_limit && (f & sa->integer_mask) != 0u) return 3;
     if (n == 36u && (f & sa->uuid_mask) != 0u) return 1;
     if ((n == 32u || n == 40u || n == 64u) && (f & sa->digest_mask) != 0u && (f & sa->letters_af_mask) == 0u) return 1;
     if (n <= sa->ident_limit &&
@@ -1006,7 +1006,7 @@ static inline int pk_scalar_admitted(
                 hits &= sa->alpha_mask[n];
             }
         }
-        if (hits == 0u) return 1;
+        if (hits == 0u) return 2;
     }
     return 0;
 }
@@ -2824,7 +2824,8 @@ static RAGEL_NOINLINE int pk_eval_terminal_fast(
 
     uint32_t * restrict sk_dst = NULL;
     uint32_t sk_nwords = 0u;
-    if (rp->sketch && defer_sketch && n >= 5u) {
+    const uint8_t sk_zero_copy = (uint8_t)(rp->sketch && defer_sketch && n >= 5u && rp->folded_is_ascii_lower);
+    if (rp->sketch && defer_sketch && n >= 5u && !sk_zero_copy) {
         sk_nwords = (n + 3u) >> 2;
         if (pk_ensure_sketch_keys_cap(w, sk_nwords)) {
             sk_dst = w->sketch_keys + w->sketch_keys_len;
@@ -2967,7 +2968,11 @@ static RAGEL_NOINLINE int pk_eval_terminal_fast(
     double ent = p->log2_tab[n] - sum / (double)n;
     out->entropy = (ent > 0.0) ? ent : 0.0;
 
-    if (sk_dst != NULL) {
+    if (sk_zero_copy) {
+        out->sketch_deferred = 2u;
+        out->sketch_key_off = 0u;
+        out->sketch_key_len = 0u;
+    } else if (sk_dst != NULL) {
         out->sketch_deferred = 1u;
         out->sketch_key_off = w->sketch_keys_len;
         out->sketch_key_len = (uint16_t)sk_nwords;
@@ -4882,7 +4887,9 @@ static void pk_commit_field(pk_ctx *c, uint16_t role, int link, uint8_t link_byt
             pk_surface_out tmp_so;
             tmp_so.words = tw;
             tmp_so.classes = tc;
-            if (pk_scalar_admitted(p, scout, &tmp_so, eval_len)) {
+            int admit = pk_scalar_admitted(p, scout, &tmp_so, eval_len);
+            if (admit) {
+                scout->admit_kind = p->scalar_admit.enabled ? (uint8_t)admit : 0u;
                 int expr_ok = 1;
                 if ((rs->flags & PK_RF_EXPR_OVERFLOW_ONLY) && eval_len >= rs->expr_limit) {
                     const pk_role_cold *rc_sf = &p->role_cold[frole];
@@ -5329,7 +5336,7 @@ wire_surface_done:
         rec->outcome = PK_OUT_CONSTANT;
         return;
     }
-    if (!scalar_tried && rs->rollup_idx >= 0 && rs->forms_idx >= 0 && rs->word_idx >= 0 && eval_len <= rs->rollup_limit) {
+    if (!scalar_tried && (c->fast_sink == 0u || (field_st == 0u && raw_st == 0u)) && rs->rollup_idx >= 0 && rs->forms_idx >= 0 && rs->word_idx >= 0 && eval_len <= rs->rollup_limit) {
         const pk_rollup_plan *rp = &p->rollups[rs->rollup_idx];
         if (((rec->mask[0] & ~rp->valid_mask[0]) |
              (rec->mask[1] & ~rp->valid_mask[1]) |
@@ -5359,7 +5366,9 @@ wire_surface_done:
                     sout_ptr->words = tw;
                     sout_ptr->classes = tc;
                 }
-                if (pk_scalar_admitted(p, scout, sout_ptr, eval_len)) {
+                int admit = pk_scalar_admitted(p, scout, sout_ptr, eval_len);
+                if (admit) {
+                    scout->admit_kind = p->scalar_admit.enabled ? (uint8_t)admit : 0u;
                     w->scalar_len++;
                     if (scout->sketch_deferred) {
                         w->sketch_keys_len += scout->sketch_key_len;
@@ -5373,7 +5382,7 @@ wire_surface_done:
         }
     }
     rec->outcome = PK_OUT_ACTION_NEED;
-    if (p->act.enabled && field_st == 0u &&
+    if (p->act.enabled &&
         (rs->flags & PK_RF_EFFECTIVE_ONLY) != 0u &&
         (rec->rec_flags & PK_F_HAS_SURFACE) != 0u && rec->surf_idx >= 0 &&
         eval_len >= (uint32_t)p->act.min_c99_bytes &&
@@ -6485,9 +6494,11 @@ static inline uint64_t pk_filter_guarded_subs(
     int32_t track_len,
     uint8_t first_byte,
     uint8_t last_byte,
+    int32_t first_non_ws,
+    int32_t max_ws_run,
     uint64_t live_subs,
     uint8_t track_kind,
-    int has_dec_esc
+    int dec_esc_bits
 ) {
     int has_chain = ((st->dirty_chain_mask[0] | st->dirty_chain_mask[1] |
                       st->dirty_chain_mask[2] | st->dirty_chain_mask[3]) != 0u);
@@ -6508,6 +6519,19 @@ static inline uint64_t pk_filter_guarded_subs(
         if (gi < 0) continue;
         const pk_sub_eof_guard *g = &ap->sub_guards[gi];
         if ((g->skip_tracks & track_bit) != 0u || track_len < g->min_len) {
+            live_subs &= ~bit;
+            continue;
+        }
+        if (g->has_reject_byte_mask && have_bm &&
+            ((bm[0] & g->reject_byte_mask[0]) | (bm[1] & g->reject_byte_mask[1]) |
+             (bm[2] & g->reject_byte_mask[2]) | (bm[3] & g->reject_byte_mask[3])) != 0u &&
+            (!g->has_reject_byte_mask2 ||
+             ((bm[0] & g->reject_byte_mask2[0]) | (bm[1] & g->reject_byte_mask2[1]) |
+              (bm[2] & g->reject_byte_mask2[2]) | (bm[3] & g->reject_byte_mask2[3])) != 0u)) {
+            live_subs &= ~bit;
+            continue;
+        }
+        if (g->reject_first_byte != 0u && first_non_ws >= 0 && first_byte == g->reject_first_byte) {
             live_subs &= ~bit;
             continue;
         }
@@ -6576,16 +6600,116 @@ static inline uint64_t pk_filter_guarded_subs(
             live_subs &= ~bit;
             continue;
         }
+        if (g->allow_on_dec_esc && track_kind == 1u && (dec_esc_bits & 1) != 0) {
+            continue;
+        }
+        if (g->allow_on_dec_comment && track_kind == 1u && (dec_esc_bits & 2) != 0) {
+            continue;
+        }
         if (g->has_byte_mask && have_bm) {
-            if (g->allow_on_dec_esc && track_kind == 1u && has_dec_esc) {
-                continue;
-            }
             if (((bm[0] & g->byte_mask[0]) | (bm[1] & g->byte_mask[1]) |
                  (bm[2] & g->byte_mask[2]) | (bm[3] & g->byte_mask[3])) == 0u) {
-                if (g->allow_wrap_byte != 0u && track_len >= g->allow_wrap_min_len &&
-                    first_byte == g->allow_wrap_byte && last_byte == g->allow_wrap_byte) {
+                if (!(g->allow_wrap_byte != 0u && track_len >= g->allow_wrap_min_len &&
+                      first_non_ws >= 0 && first_byte == g->allow_wrap_byte && last_byte == g->allow_wrap_byte)) {
+                    live_subs &= ~bit;
                     continue;
                 }
+            }
+        }
+        if (g->clause_count > 0u && have_bm) {
+            if (g->or_min_ws_run > 0 && max_ws_run >= g->or_min_ws_run) {
+                continue;
+            }
+            if (g->or_min_len > 0 && track_len >= g->or_min_len) {
+                continue;
+            }
+            if (g->has_or_flags) {
+                int or_hit = 0;
+                uint32_t mw = st->dirty_flag_words & g->or_flag_words_mask;
+                while (mw != 0u) {
+                    int wi = __builtin_ctz(mw);
+                    mw &= mw - 1u;
+                    if ((tf->flags[wi] & g->or_flag_mask[wi]) != 0u) {
+                        or_hit = 1;
+                        break;
+                    }
+                }
+                if (or_hit) {
+                    continue;
+                }
+            }
+            int hit = 0;
+            uint16_t cend = (uint16_t)(g->clause_start + g->clause_count);
+            for (uint16_t ci = g->clause_start; ci < cend; ci++) {
+                const pk_sub_eof_clause *cl = &ap->sub_clauses[ci];
+                if (cl->tracks != 0u && (cl->tracks & track_bit) == 0u) {
+                    continue;
+                }
+                if (cl->allow_all_ws) {
+                    if (first_non_ws < 0) {
+                        hit = 1;
+                        break;
+                    }
+                    continue;
+                }
+                if ((cl->min_len != 0 && track_len < cl->min_len) ||
+                    (cl->max_len != 0 && track_len > cl->max_len)) {
+                    continue;
+                }
+                if ((bm[0] & cl->req_all[0]) != cl->req_all[0] ||
+                    (bm[1] & cl->req_all[1]) != cl->req_all[1]) {
+                    continue;
+                }
+                if (cl->req_no_lead_ws && first_non_ws != 0) {
+                    continue;
+                }
+                if (cl->req_lead_ws && first_non_ws == 0) {
+                    continue;
+                }
+                if (cl->has_first) {
+                    if (first_non_ws < 0 ||
+                        (cl->first_mask[first_byte >> 6] & (UINT64_C(1) << (first_byte & 63u))) == 0u) {
+                        continue;
+                    }
+                }
+                if (cl->has_last) {
+                    if (first_non_ws < 0 || last_byte >= 128u ||
+                        (cl->last_mask[last_byte >> 6] & (UINT64_C(1) << (last_byte & 63u))) == 0u) {
+                        continue;
+                    }
+                }
+                int ok = 1;
+                for (uint8_t k = 0; k < cl->num_req_any; k++) {
+                    const uint64_t *rm = cl->req_any[k];
+                    if (((bm[0] & rm[0]) | (bm[1] & rm[1]) | (bm[2] & rm[2]) | (bm[3] & rm[3])) == 0u) {
+                        ok = 0;
+                        break;
+                    }
+                }
+                if (!ok) {
+                    continue;
+                }
+                if (cl->num_pos > 0u) {
+                    if (first_non_ws < 0) {
+                        continue;
+                    }
+                    if (buf != NULL) {
+                        for (uint8_t pi = 0; pi < cl->num_pos; pi++) {
+                            int32_t idx = first_non_ws + (int32_t)cl->pos_off[pi];
+                            if (idx >= track_len || buf[idx] != cl->pos_byte[pi]) {
+                                ok = 0;
+                                break;
+                            }
+                        }
+                        if (!ok) {
+                            continue;
+                        }
+                    }
+                }
+                hit = 1;
+                break;
+            }
+            if (!hit) {
                 live_subs &= ~bit;
                 continue;
             }
@@ -7342,9 +7466,11 @@ static void pk_finish_zero_out(
     z->max_win_entropy = st->max_win_entropy;
 
     if (roles48 != NULL) {
-        /* Narrow 48 x int64_t role/transition counts to uint16_t and clear roles48 in one pass. */
+        /* Narrow 48 x int64_t role/transition counts to uint16_t and clear roles48 in one pass.
+         * Write into a local tmp48[48] buffer before copying to each subobject separately so
+         * GCC -O3 strict subobject bounds analysis never treats k>=6 as out-of-bounds on head_roles[6]. */
 #ifdef PK_HAS_NEON
-        uint16_t *dst48 = z->head_roles; /* head_roles[6], tail_roles[6], trans[36] are contiguous */
+        uint16_t tmp48[48];
         const int64x2_t vz = vdupq_n_s64(0);
         for (int k = 0; k < 48; k += 4) {
             uint64x2_t a0 = vreinterpretq_u64_s64(vld1q_s64(roles48 + k));
@@ -7352,8 +7478,11 @@ static void pk_finish_zero_out(
             vst1q_s64(roles48 + k, vz);
             vst1q_s64(roles48 + k + 2, vz);
             uint32x4_t u32 = vcombine_u32(vmovn_u64(a0), vmovn_u64(a1));
-            vst1_u16(dst48 + k, vmovn_u32(u32));
+            vst1_u16(tmp48 + k, vmovn_u32(u32));
         }
+        memcpy(z->head_roles, tmp48, sizeof(z->head_roles));
+        memcpy(z->tail_roles, tmp48 + 6, sizeof(z->tail_roles));
+        memcpy(z->trans, tmp48 + 12, sizeof(z->trans));
 #else
         for (int k = 0; k < 6; k++) { z->head_roles[k] = (uint16_t)roles48[k]; roles48[k] = 0; }
         for (int k = 0; k < 6; k++) { z->tail_roles[k] = (uint16_t)roles48[6 + k]; roles48[6 + k] = 0; }
@@ -7365,7 +7494,9 @@ static void pk_finish_zero_out(
     z->sketch_key_off = 0u;
     z->sketch_key_len = 0u;
     if (ap->enable_sketch12 && !skip_sketch) {
-        if (st->defer_raw_sketch == 2u && st->sketch.cnt == n && n >= 5 && n <= 65535 && st->ext_raw_keys != 0u) {
+        if (st->defer_raw_sketch == 3u && n >= 5 && n <= 65535) {
+            z->sketch_deferred = 2u;
+        } else if (st->defer_raw_sketch == 2u && st->sketch.cnt == n && n >= 5 && n <= 65535 && st->ext_raw_keys != 0u) {
             uint32_t nwords = (uint32_t)((n + 3) >> 2);
             z->sketch_deferred = 1u;
             z->sketch_key_off = w->sketch_keys_len;
@@ -7452,7 +7583,7 @@ void ragel_pk_exec_actions(
         const uint64_t all_subs = ((is_long ? ap->long_auto_subs : ap->short_auto_subs) & ~ap->sub_no_eof_mask) & ~skip_subs;
 
         /* Fast-path A: DropPropertyRoles track-only screening (no morph/sketch/win24/histogram!). */
-        int is_drop = (rec->prop_role < 256u) &&
+        int is_drop = (rec->field_status == 0u) && (rec->prop_role < 256u) &&
                       ((p->drop_prop_roles[rec->prop_role >> 6] & (UINT64_C(1) << (rec->prop_role & 63u))) != 0u);
         if (is_drop) {
             const uint64_t *m = rec->mask;
@@ -7555,7 +7686,7 @@ void ragel_pk_exec_actions(
                     }
                     uint64_t drop_rem_subs = 0u;
                     if (drop_ok) {
-                        drop_rem_subs = pk_filter_guarded_subs(ap, st, tf, m, eval_buf, eval_len, fb, lb, all_subs, 0u, 0);
+                        drop_rem_subs = pk_filter_guarded_subs(ap, st, tf, m, eval_buf, eval_len, fb, lb, fnw, max_ws, all_subs, 0u, 0);
                         if (drop_rem_subs != 0u && (!ap->has_region_eof || (drop_rem_subs & ~ap->sub_eof_only_mask) != 0u)) {
                             drop_ok = 0;
                         }
@@ -7604,7 +7735,11 @@ void ragel_pk_exec_actions(
                         z->freq_dash = 0u;
                         z->freq_gt = (uint16_t)((m[0] & (UINT64_C(1) << '>')) != 0u);
                         z->freq_under = 0u;
+                        z->b64_pending_eof_subs = 0u;
+                        z->b64_arena_off = 0u;
                         z->b64_len = 0u;
+                        z->b64_pfx_ok = 0u;
+                        z->b64_mask_hit = 0u;
                         z->has_allow_slots = ((st->dirty_slot_mask[0] | st->dirty_slot_mask[1]) != 0u) ? 1u : 0u;
                         rec->scalar_idx = zidx;
                         rec->outcome = PK_OUT_DROPPED;
@@ -7680,14 +7815,10 @@ void ragel_pk_exec_actions(
         st->collect_morph = ap->collect_morph;
         st->has_role_lut = ap->has_role_lut;
         st->need_quote_bracket = 1u;
+        const uint8_t zero_copy_sketch = (uint8_t)((w->last_fast_sink != 0u || ap->defer_raw_sketch != 0u) && ap->enable_sketch12 != 0u && eval_len >= 5 && eval_len <= 65535);
         st->enable_sketch12 = ap->enable_sketch12;
-        if ((w->last_fast_sink != 0u || ap->defer_raw_sketch != 0u) && ap->enable_sketch12 != 0u && eval_len >= 5 && eval_len <= 65535) {
-            uint32_t need_words = (uint32_t)((eval_len + 3) >> 2);
-            if (pk_ensure_sketch_keys_cap(w, need_words)) {
-                st->defer_raw_sketch = 2u;
-                st->ext_raw_keys = (uintptr_t)(w->sketch_keys + w->sketch_keys_len);
-                st->ext_raw_keys_cap = need_words;
-            }
+        if (zero_copy_sketch) {
+            st->defer_raw_sketch = 3u;
         }
         st->enable_b64 = (uint8_t)(ap->enable_b64 && !no_b64);
         st->enable_inline_decode = (uint8_t)(ap->enable_inline_decode && !no_dec);
@@ -7853,7 +7984,7 @@ void ragel_pk_exec_actions(
         if (zero_ok) {
             uint8_t fb = (st->first_non_ws >= 0) ? st->first_byte : 0u;
             uint8_t lb = (st->last_non_ws >= 0) ? st->last_byte : 0u;
-            zero_rem_subs = pk_filter_guarded_subs(ap, st, tf, st->raw_byte_mask, eval_buf, eval_len, fb, lb, all_subs, 0u, 0);
+            zero_rem_subs = pk_filter_guarded_subs(ap, st, tf, st->raw_byte_mask, eval_buf, eval_len, fb, lb, st->first_non_ws, st->max_ws_run, all_subs, 0u, 0);
             if (zero_rem_subs != 0u && (!ap->has_region_eof || (zero_rem_subs & ~ap->sub_eof_only_mask) != 0u)) {
                 zero_ok = 0;
             }
@@ -7882,7 +8013,7 @@ void ragel_pk_exec_actions(
             bst->dfa_entered_mask = bdm;
             bst->new_dfa_mask = 0u;
             int32_t b64_end = ragel_scan_b64_track_fast(ap->cprog, b64_buf, b64_len, cgo, bst, dec_tf, dec_ca, b64_mask);
-            int b64_zero_ok = (b64_end == b64_len) && (bst->eof_done != 0u) &&
+            int b64_zero_ok = (rec->field_status == 0u) && (b64_end == b64_len) && (bst->eof_done != 0u) &&
                               (bst->ctx == 0u) && (bst->total_fence_toggles == 0u) &&
                               (ap->zero_ignore_cats != 0u || ((bst->dirty_cat_mask == 0u) && (bst->dirty_bigram_row == 0u))) &&
                               (((bst->dirty_slot_mask[0] & ~ap->zero_allow_slot_mask[0]) |
@@ -7910,7 +8041,7 @@ void ragel_pk_exec_actions(
             }
             uint64_t b64_rem_subs = 0u;
             if (b64_zero_ok) {
-                b64_rem_subs = pk_filter_guarded_subs(ap, bst, dec_tf, b64_mask, b64_buf, b64_len, b64_fb, b64_lb, all_subs, 2u, 0);
+                b64_rem_subs = pk_filter_guarded_subs(ap, bst, dec_tf, b64_mask, b64_buf, b64_len, b64_fb, b64_lb, -1, 0, all_subs, 2u, 0);
                 if (b64_rem_subs != 0u && (!ap->has_region_eof || (b64_rem_subs & ~ap->sub_eof_only_mask) != 0u)) {
                     b64_zero_ok = 0;
                 }
@@ -7981,7 +8112,7 @@ void ragel_pk_exec_actions(
             z->pending_eof_subs = zero_rem_subs;
             z->num_dirty_regs = 0u;
             z->dirty_regs_overflow = 0u;
-            if (zero_rem_subs != 0u) {
+            if (zero_rem_subs != 0u || rec->field_status != 0u) {
                 for (uint8_t ri = 0; ri < ap->num_region_eof_regs; ri++) {
                     z->region_eof_reg_vals[ri] = tf->regs[ap->region_eof_regs[ri]];
                 }
@@ -8013,7 +8144,7 @@ void ragel_pk_exec_actions(
         }
 
         /* Fast-path B2: Fused decoded-track ZeroEff (TrackRaw + TrackDecoded both zero-effects). */
-        if (w->last_fast_sink != 0u && cgo->dec_fused != 0u && end_i == eval_len && eval_len <= 65535 &&
+        if (w->last_fast_sink != 0u && rec->field_status == 0u && cgo->dec_fused != 0u && end_i == eval_len && eval_len <= 65535 &&
             st->eof_done != 0u && st->utf8_state == 0u && dec_tf != NULL && norm_buf != NULL &&
             cgo->sd.finished != 0u && cgo->sd.has_decoded != 0u &&
             cgo->sd.norm_out > 0 && cgo->sd.norm_out <= 65535 &&
@@ -8034,8 +8165,14 @@ void ragel_pk_exec_actions(
                               (ap->zero_ignore_cats != 0u ||
                                ((st->dirty_cat_mask == 0u) && (st->dirty_bigram_row == 0u) &&
                                 (dst->dirty_cat_mask == 0u) && (dst->dirty_bigram_row == 0u))) &&
-                              ((st->dirty_slot_mask[0] | st->dirty_slot_mask[1]) == 0u) &&
-                              ((dst->dirty_slot_mask[0] | dst->dirty_slot_mask[1]) == 0u) &&
+                              ((((st->dirty_slot_mask[0] & ~ap->zero_allow_slot_mask[0]) |
+                                 (st->dirty_slot_mask[1] & ~ap->zero_allow_slot_mask[1])) == 0u) &&
+                               (((st->dirty_slot_mask[0] | st->dirty_slot_mask[1]) == 0u) ||
+                                ((st->raw_byte_mask[2] | st->raw_byte_mask[3]) == 0u))) &&
+                              ((((dst->dirty_slot_mask[0] & ~ap->zero_allow_slot_mask[0]) |
+                                 (dst->dirty_slot_mask[1] & ~ap->zero_allow_slot_mask[1])) == 0u) &&
+                               (((dst->dirty_slot_mask[0] | dst->dirty_slot_mask[1]) == 0u) ||
+                                ((cgo->sd.norm_byte_mask[2] | cgo->sd.norm_byte_mask[3]) == 0u))) &&
                               ((st->dirty_chain_mask[0] | st->dirty_chain_mask[1] |
                                 st->dirty_chain_mask[2] | st->dirty_chain_mask[3]) == 0u) &&
                               ((dst->dirty_chain_mask[0] | dst->dirty_chain_mask[1] |
@@ -8090,31 +8227,33 @@ void ragel_pk_exec_actions(
             }
             uint64_t raw_rem_subs = 0u, dec_rem_subs = 0u;
             if (dec_zero_ok) {
-                raw_rem_subs = pk_filter_guarded_subs(ap, st, tf, st->raw_byte_mask, eval_buf, eval_len, raw_fb, raw_lb, all_subs, 0u, 0);
+                raw_rem_subs = pk_filter_guarded_subs(ap, st, tf, st->raw_byte_mask, eval_buf, eval_len, raw_fb, raw_lb, st->first_non_ws, st->max_ws_run, all_subs, 0u, 0);
                 if (raw_rem_subs != 0u && (!ap->has_region_eof || (raw_rem_subs & ~ap->sub_eof_only_mask) != 0u)) {
                     dec_zero_ok = 0;
                 }
             }
             if (dec_zero_ok) {
-                int has_dec_esc = (cgo->sd.hex_uni_esc != 0 || cgo->sd.confusable_seq_hits != 0);
-                dec_rem_subs = pk_filter_guarded_subs(ap, dst, dec_tf, cgo->sd.norm_byte_mask, norm_buf, norm_out, dec_fb, dec_lb, all_subs, 1u, has_dec_esc);
+                int dec_esc_bits = ((cgo->sd.hex_uni_esc != 0 || cgo->sd.confusable_seq_hits != 0) ? 1 : 0) |
+                                   ((cgo->sd.comment_hits != 0) ? 2 : 0);
+                dec_rem_subs = pk_filter_guarded_subs(ap, dst, dec_tf, cgo->sd.norm_byte_mask, norm_buf, norm_out, dec_fb, dec_lb, cgo->sd.nt_first_non_ws, cgo->sd.nt_max_ws_run, all_subs, 1u, dec_esc_bits);
                 if (dec_rem_subs != 0u && (!ap->has_region_eof || (dec_rem_subs & ~ap->sub_eof_only_mask) != 0u)) {
                     dec_zero_ok = 0;
                 }
             }
-            if (dec_zero_ok && (dec_rem_subs == 0u || pk_ensure_dec_zero_buf_cap(w, (uint32_t)norm_out)) &&
+            const int has_any_eof = (raw_rem_subs != 0u || dec_rem_subs != 0u);
+            if (dec_zero_ok && (!has_any_eof || pk_ensure_dec_zero_buf_cap(w, (uint32_t)norm_out)) &&
                 pk_ensure_zero_cap(w) && pk_ensure_dec_zero_cap(w)) {
                 int32_t zidx = (int32_t)w->zero_len++;
                 int32_t dzidx = (int32_t)w->dec_zero_len++;
                 pk_action_zero_out *z = &w->out_zero_acts[zidx];
                 pk_action_dec_zero_out *dz = &w->out_dec_zero[dzidx];
                 uint32_t rdf = (uint32_t)cgo->sd.raw_decode_flags;
-                pk_finish_zero_out(ap, w, st, tf, sf, roles48, rdf, eval_buf, eval_len, 1, z);
+                pk_finish_zero_out(ap, w, st, tf, sf, roles48, rdf, eval_buf, eval_len, has_any_eof ? 0 : 1, z);
                 z->dec_zero_idx = dzidx;
                 z->pending_eof_subs = raw_rem_subs;
                 z->num_dirty_regs = 0u;
                 z->dirty_regs_overflow = 0u;
-                if (raw_rem_subs != 0u) {
+                if (has_any_eof) {
                     for (uint8_t ri = 0; ri < ap->num_region_eof_regs; ri++) {
                         z->region_eof_reg_vals[ri] = tf->regs[ap->region_eof_regs[ri]];
                     }
@@ -8206,6 +8345,18 @@ void ragel_pk_exec_actions(
                 dz->url_decoded_upper = sd->url_has_upper;
                 dz->raw_cat_mask = st->dirty_cat_mask;
                 dz->dec_cat_mask = dst->dirty_cat_mask;
+                if (RAGEL_UNLIKELY((dst->dirty_slot_mask[0] | dst->dirty_slot_mask[1]) != 0u)) {
+                    dz->dec_has_allow_slots = 1u;
+                    for (uint8_t si = 0; si < ap->num_zero_capture_slots; si++) {
+                        int32_t sv = dec_tf->slots[ap->zero_capture_slots[si]];
+                        dz->dec_capture_slots[si] = (sv <= 0) ? 0u : (sv > 65535 ? 65535u : (uint16_t)sv);
+                    }
+                    for (uint8_t si = ap->num_zero_capture_slots; si < 4u; si++) {
+                        dz->dec_capture_slots[si] = 0u;
+                    }
+                } else {
+                    dz->dec_has_allow_slots = 0u;
+                }
                 if (ap->enable_sketch12) {
                     pk_finish_sketch_eager(&sd->sketch, dz->norm_sketch12);
                 }
@@ -8214,7 +8365,7 @@ void ragel_pk_exec_actions(
                 dz->dec_capture_reg_val = 0;
                 dz->has_norm_buf = 0u;
                 dz->norm_arena_off = 0u;
-                if (dec_rem_subs != 0u) {
+                if (has_any_eof) {
                     uint32_t doff = w->dec_zero_buf_len;
                     memcpy(w->dec_zero_buf + doff, norm_buf, (size_t)norm_out);
                     w->dec_zero_buf_len = doff + (uint32_t)norm_out;
@@ -8253,11 +8404,24 @@ void ragel_pk_exec_actions(
             }
         }
 
-        /* Non-zero / decoded / b64 / sub-EOF field: keep packed keys when plan defers raw sketch, else materialize via NEON. */
+        /* Non-zero / decoded / b64 / sub-EOF field: zero-copy byte-backed sketch when plan defers raw sketch and full raw scan completed, else materialize via NEON. */
         uint8_t live_sk_def = 0u;
         uint32_t live_sk_off = 0u;
         uint16_t live_sk_len = 0u;
-        if (st->defer_raw_sketch != 0u) {
+        if (zero_copy_sketch) {
+            if (ap->defer_raw_sketch != 0u && end_i == eval_len) {
+                live_sk_def = 2u;
+            } else {
+                st->enable_sketch12 = ap->enable_sketch12;
+                st->defer_raw_sketch = 0u;
+                st->ext_raw_keys = 0u;
+                st->ext_raw_keys_cap = 0u;
+                memset(&st->sketch, 0, sizeof(st->sketch));
+                if (end_i > 0) {
+                    ragel_sketch_block_c(&st->sketch, eval_buf, (unsigned)end_i);
+                }
+            }
+        } else if (st->defer_raw_sketch != 0u) {
             if (ap->defer_raw_sketch != 0u && st->defer_raw_sketch == 2u && st->ext_raw_keys != 0u && eval_len >= 5 && eval_len <= 65535) {
                 uint32_t nwords = (uint32_t)((eval_len + 3) >> 2);
                 live_sk_def = 1u;

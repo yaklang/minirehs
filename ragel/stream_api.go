@@ -826,20 +826,30 @@ func (b *Builder) SetRegionEOFFilter(fn func(ctx *ActionCtx, entered, accessed u
 // track), finalizeTrackEOF skips the sub-machine without constructing
 // ActionCtx or invoking RegionEOFFilter.
 type SubEOFGuard struct {
-	RequireAnyFlags      []FlagID
-	RequireReg           RegID
-	HasRequireReg        bool
-	RequireByteMask      [4]uint64
-	HasByteMask          bool
-	AllowOnDecodedEscape bool
-	AllowWrapByte        byte // if non-zero, allow when FirstByte==LastByte==AllowWrapByte && len>=AllowWrapMinLen
-	AllowWrapMinLen      int
-	RequireMinLen        int
-	SkipTracks           uint8 // bitmask of 1<<TrackKind
-	OrAccessed           bool
-	OrActiveChain        bool
-	OrMinNest            uint16 // when non-zero, wakes on TrackRaw if RawMaxBracketNest >= OrMinNest
-	NeverEOF             bool
+	RequireAnyFlags       []FlagID
+	RequireReg            RegID
+	HasRequireReg         bool
+	RequireByteMask       [4]uint64
+	HasByteMask           bool
+	RejectByteMask        [4]uint64
+	RejectByteMask2       [4]uint64
+	HasRejectByteMask     bool
+	HasRejectByteMask2    bool
+	RejectFirstByte       byte // if non-zero, kill sub when firstNonWS>=0 && firstByte==RejectFirstByte
+	AllowOnDecodedEscape  bool
+	AllowOnDecodedComment bool // wake on TrackDecoded when CommentHits != 0
+	AllowWrapByte         byte // if non-zero, allow when FirstByte==LastByte==AllowWrapByte && len>=AllowWrapMinLen
+	AllowWrapMinLen       int
+	RequireMinLen         int
+	SkipTracks            uint8 // bitmask of 1<<TrackKind
+	OrAccessed            bool
+	OrActiveChain         bool
+	OrMinNest             uint16 // when non-zero, wakes on TrackRaw if RawMaxBracketNest >= OrMinNest
+	OrFlags               []FlagID
+	OrMinWSRun            int32
+	OrMinLen              int32
+	Clauses               []SubEOFClause
+	NeverEOF              bool
 	// OrSubsets, when any slot has Enabled == true, wakes the sub-machine on any
 	// track matching slot.Tracks whose length is within [slot.MinLen, slot.MaxLen],
 	// satisfies (trackLen & int(slot.LenModMask)) == 0 when slot.LenModMask != 0,
@@ -878,25 +888,79 @@ type compiledSubEOFSubset struct {
 	stepMask   [4]uint64
 }
 
+// SubEOFPosCheck matches a single literal byte at Offset relative to FirstNonWS.
+type SubEOFPosCheck struct {
+	Offset uint8
+	Byte   byte
+}
+
+// SubEOFClause is one conjunctive O(1) trigger clause; guard.Clauses is a disjunction.
+type SubEOFClause struct {
+	MinLen          int32
+	MaxLen          int32
+	ReqAllASCII     [2]uint64
+	ReqAny          [3][4]uint64
+	FirstByteMask   [4]uint64
+	LastByteMask    [4]uint64
+	PosChecks       [4]SubEOFPosCheck
+	NumPosChecks    uint8
+	RequireNoLeadWS bool
+	RequireLeadWS   bool
+	AllowAllWS      bool
+	Tracks          uint8 // 0 = all non-skipped tracks; else bitmask of 1<<TrackKind
+}
+
+type compiledSubEOFClause struct {
+	minLen      int32
+	maxLen      int32
+	numReqAny   uint8
+	hasFirst    bool
+	hasLast     bool
+	reqNoLeadWS bool
+	reqLeadWS   bool
+	numPos      uint8
+	tracks      uint8
+	allowAllWS  bool
+	reqAll      [2]uint64
+	firstMask   [4]uint64
+	lastMask    [2]uint64
+	reqAny      [3][4]uint64
+	posOff      [4]uint8
+	posByte     [4]uint8
+}
+
 type compiledSubEOFGuard struct {
-	id                   uint8
-	hasFlags             bool
-	flagWordsMask        uint32
-	flagMask             [FlagWords]uint64
-	hasReg               bool
-	regID                RegID
-	hasByteMask          bool
-	allowOnDecodedEscape bool
-	allowWrapByte        byte
-	allowWrapMinLen      int
-	byteMask             [4]uint64
-	minLen               int
-	skipTracks           uint8
-	orAccessed           bool
-	orActiveChain        bool
-	orMinNest            uint16
-	hasOrSubset          bool
-	orSubsets            [2]compiledSubEOFSubset
+	id                    uint8
+	hasFlags              bool
+	flagWordsMask         uint32
+	flagMask              [FlagWords]uint64
+	hasReg                bool
+	regID                 RegID
+	hasByteMask           bool
+	hasRejectByteMask     bool
+	hasRejectByteMask2    bool
+	rejectFirstByte       byte
+	allowOnDecodedEscape  bool
+	allowOnDecodedComment bool
+	allowWrapByte         byte
+	allowWrapMinLen       int
+	byteMask              [4]uint64
+	rejectByteMask        [4]uint64
+	rejectByteMask2       [4]uint64
+	minLen                int
+	skipTracks            uint8
+	orAccessed            bool
+	orActiveChain         bool
+	orMinNest             uint16
+	hasOrFlags            bool
+	orFlagWordsMask       uint32
+	orFlagMask            [FlagWords]uint64
+	orMinWSRun            int32
+	orMinLen              int32
+	clauseStart           uint16
+	clauseCount           uint16
+	hasOrSubset           bool
+	orSubsets             [2]compiledSubEOFSubset
 }
 
 // SetSubMachineEOFGuard attaches a static O(1) EOF precondition to an

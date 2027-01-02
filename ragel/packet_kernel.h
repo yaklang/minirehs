@@ -476,10 +476,11 @@ typedef struct {
     uint8_t  complete;
     uint8_t  entropy_known;
     uint8_t  sketch_deferred;
+    uint8_t  admit_kind; /* 0=unknown, 1=Hex, 2=Identifier, 3=Number */
     uint16_t sketch_key_len;
-    uint16_t pad_sk;
     uint32_t sketch_key_off;
 } pk_scalar_out;
+typedef char pk_scalar_out_size_check[(sizeof(pk_scalar_out) == 104) ? 1 : -1];
 
 typedef struct {
     /* Cache line 0 (bytes 0..63): hot fields read on every record in feedPacketKernel. */
@@ -561,25 +562,59 @@ typedef struct {
     uint8_t  pad[4];
 } pk_sub_eof_subset;
 
+#define PK_MAX_SUB_EOF_CLAUSES 64u
+
+typedef struct {
+    int32_t  min_len;
+    int32_t  max_len;
+    uint8_t  num_req_any;
+    uint8_t  has_first;
+    uint8_t  has_last;
+    uint8_t  req_no_lead_ws;
+    uint8_t  req_lead_ws;
+    uint8_t  num_pos;
+    uint8_t  tracks;
+    uint8_t  allow_all_ws;
+    uint64_t req_all[2];
+    uint64_t first_mask[4];
+    uint64_t last_mask[2];
+    uint64_t req_any[3][4];
+    uint8_t  pos_off[4];
+    uint8_t  pos_byte[4];
+} pk_sub_eof_clause;
+
 typedef struct {
     uint64_t          flag_mask[RAGEL_FLAG_WORDS];
+    uint64_t          or_flag_mask[RAGEL_FLAG_WORDS];
     uint64_t          byte_mask[4];
+    uint64_t          reject_byte_mask[4];
+    uint64_t          reject_byte_mask2[4];
     pk_sub_eof_subset subsets[2];
     uint32_t          flag_words_mask;
+    uint32_t          or_flag_words_mask;
     int32_t           min_len;
     int32_t           allow_wrap_min_len;
+    int32_t           or_min_ws_run;
+    int32_t           or_min_len;
     uint16_t          reg_id;
     uint16_t          or_min_nest;
+    uint16_t          clause_start;
+    uint16_t          clause_count;
     uint8_t           skip_tracks;
     uint8_t           or_accessed;
     uint8_t           or_active_chain;
     uint8_t           has_flags;
+    uint8_t           has_or_flags;
     uint8_t           has_reg;
     uint8_t           has_byte_mask;
+    uint8_t           has_reject_byte_mask;
+    uint8_t           has_reject_byte_mask2;
+    uint8_t           reject_first_byte;
     uint8_t           allow_on_dec_esc;
+    uint8_t           allow_on_dec_comment;
     uint8_t           allow_wrap_byte;
     uint8_t           has_or_subset;
-    uint8_t           pad[3];
+    uint8_t           pad[2];
 } pk_sub_eof_guard;
 
 #define PK_HIST_LOG_LIMIT 2048u
@@ -665,6 +700,8 @@ typedef struct {
     uint32_t             num_kill_prods;
 
     pk_sub_eof_guard     sub_guards[64];
+    pk_sub_eof_clause    sub_clauses[PK_MAX_SUB_EOF_CLAUSES];
+    uint16_t             num_sub_clauses;
     int8_t               sub_guard_idx[64];
 
     uint64_t             zero_allow_flags[RAGEL_FLAG_WORDS];
@@ -783,6 +820,7 @@ typedef struct {
     uint8_t  dec_dirty_reg_ids[8];
     uint16_t raw_cat_mask;
     uint16_t dec_cat_mask;
+    uint16_t dec_capture_slots[4];
     uint8_t  dec_num_dirty_regs;
     uint8_t  dec_dirty_regs_overflow;
     uint8_t  nt_first_byte;
@@ -793,7 +831,8 @@ typedef struct {
     uint8_t  single_layer_url;
     uint8_t  url_decoded_upper;
     uint8_t  has_norm_buf;
-    uint8_t  pad_dz[2];
+    uint8_t  dec_has_allow_slots;
+    uint8_t  pad_dz[1];
     uint32_t norm_arena_off;
 } pk_action_dec_zero_out;
 
