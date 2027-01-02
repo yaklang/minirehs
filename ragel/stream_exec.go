@@ -2221,7 +2221,7 @@ func (p *Program) filterGuardedSubs(sc *Scratch, tr *trackRuntime, trackKind Tra
 		if g.orAccessed && tr.subAccessMask&bit != 0 {
 			continue
 		}
-		if g.skipTracks&trackBit != 0 || trackLen < g.minLen {
+		if g.skipTracks&trackBit != 0 || trackLen < g.minLen || (g.maxLen > 0 && trackLen > g.maxLen) {
 			liveSubs &^= bit
 			continue
 		}
@@ -2271,6 +2271,9 @@ func (p *Program) filterGuardedSubs(sc *Scratch, tr *trackRuntime, trackKind Tra
 							break
 						}
 					}
+				}
+				if reqOK && ss.decodedKind != 0 && len(buf) == trackLen {
+					reqOK = evalSubEOFSubsetDecoded(ss, buf)
 				}
 				if reqOK {
 					subHit = true
@@ -3268,6 +3271,9 @@ func (sa *sketchAccum) saveKey(keys []uint32, b byte, packed bool) {
 }
 
 func (sc *Scratch) pushRawSketchBatch(data []byte) {
+	if sc.actionSketchByteRef != 0 {
+		return
+	}
 	if sc.rawSketchKeys == nil {
 		// Only Go decoding uses this batch. An edit and a committed
 		// byte in the append-only output guarantee a normalized view.

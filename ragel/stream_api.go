@@ -841,6 +841,7 @@ type SubEOFGuard struct {
 	AllowWrapByte         byte // if non-zero, allow when FirstByte==LastByte==AllowWrapByte && len>=AllowWrapMinLen
 	AllowWrapMinLen       int
 	RequireMinLen         int
+	RequireMaxLen         int
 	SkipTracks            uint8 // bitmask of 1<<TrackKind
 	OrAccessed            bool
 	OrActiveChain         bool
@@ -862,30 +863,166 @@ type SubEOFGuard struct {
 	PostDecodeEOF bool
 }
 
+// Generic radix decoded printability filter kinds for SubEOFSubsetGuard.
+const (
+	SubEOFDecodedNone    uint8 = 0
+	SubEOFDecodedRadix64 uint8 = 1
+	SubEOFDecodedRadix16 uint8 = 2
+)
+
 // SubEOFSubsetGuard describes a domain-neutral byte-alphabet and length
 // precondition for waking an EOF-only TrackState.
 type SubEOFSubsetGuard struct {
-	Enabled    bool
-	ByteMask   [4]uint64
-	ReqMasks   [3][4]uint64
-	StepMask   [4]uint64 // when StepStride > 0, every byte at offset 0, StepStride, 2*StepStride, ... must be in StepMask
-	MinLen     int
-	MaxLen     int
-	Tracks     uint8
-	LenModMask uint8
-	StepStride uint8
+	Enabled              bool
+	ByteMask             [4]uint64
+	ReqMasks             [3][4]uint64
+	StepMask             [4]uint64 // when StepStride > 0, every byte at offset 0, StepStride, 2*StepStride, ... must be in StepMask
+	DecodedMask          [4]uint64 // when DecodedKind != 0, every decoded byte must be in DecodedMask unless MagicPrefix2 matched
+	MagicPrefix2         [16]uint16
+	AllowNulPrefix2      [8]uint16
+	MinLen               int
+	MaxLen               int
+	Tracks               uint8
+	LenModMask           uint8
+	StepStride           uint8
+	DecodedKind          uint8
+	MagicPrefix2Count    uint8
+	AllowNulPrefix2Count uint8
 }
 
 type compiledSubEOFSubset struct {
-	enabled    bool
-	tracks     uint8
-	lenModMask uint8
-	stepStride uint8
-	minLen     int
-	maxLen     int
-	byteMask   [4]uint64
-	reqMasks   [3][4]uint64
-	stepMask   [4]uint64
+	enabled              bool
+	tracks               uint8
+	lenModMask           uint8
+	stepStride           uint8
+	decodedKind          uint8
+	magicPrefix2Count    uint8
+	allowNulPrefix2Count uint8
+	minLen               int
+	maxLen               int
+	byteMask             [4]uint64
+	reqMasks             [3][4]uint64
+	stepMask             [4]uint64
+	decodedMask          [4]uint64
+	magicPrefix2         [16]uint16
+	allowNulPrefix2      [8]uint16
+}
+
+func evalSubEOFSubsetDecoded(ss *compiledSubEOFSubset, buf []byte) bool {
+	if ss.decodedKind == SubEOFDecodedRadix64 {
+		n := len(buf)
+		for n > 0 && buf[n-1] == '=' {
+			n--
+		}
+		if n < 4 || (n&3) == 1 {
+			return false
+		}
+		var acc uint32
+		bits := 0
+		out := 0
+		var b0 byte
+		allowNul := false
+		for i := 0; i < n; i++ {
+			c := buf[i]
+			var v uint32
+			switch {
+			case c >= 'A' && c <= 'Z':
+				v = uint32(c - 'A')
+			case c >= 'a' && c <= 'z':
+				v = uint32(c-'a') + 26
+			case c >= '0' && c <= '9':
+				v = uint32(c-'0') + 52
+			case c == '+' || c == '-':
+				v = 62
+			case c == '/' || c == '_':
+				v = 63
+			default:
+				return false
+			}
+			acc = (acc << 6) | v
+			bits += 6
+			if bits >= 8 {
+				bits -= 8
+				b := byte(acc >> uint(bits))
+				if out == 0 {
+					b0 = b
+				} else if out == 1 {
+					p2 := (uint16(b0) << 8) | uint16(b)
+					for mi := uint8(0); mi < ss.magicPrefix2Count; mi++ {
+						if ss.magicPrefix2[mi] == p2 {
+							return true
+						}
+					}
+					if ss.decodedMask[b0>>6]&(uint64(1)<<(b0&63)) == 0 ||
+						ss.decodedMask[b>>6]&(uint64(1)<<(b&63)) == 0 {
+						return false
+					}
+					for ni := uint8(0); ni < ss.allowNulPrefix2Count; ni++ {
+						if ss.allowNulPrefix2[ni] == p2 {
+							allowNul = true
+							break
+						}
+					}
+				} else {
+					if ss.decodedMask[b>>6]&(uint64(1)<<(b&63)) == 0 && !(b == 0 && allowNul) {
+						return false
+					}
+				}
+				out++
+			}
+		}
+		return out >= 4
+	}
+	if ss.decodedKind == SubEOFDecodedRadix16 {
+		n := len(buf)
+		if n < 4 || (n&1) != 0 {
+			return false
+		}
+		hexVal := func(c byte) (byte, bool) {
+			switch {
+			case c >= '0' && c <= '9':
+				return c - '0', true
+			case c >= 'a' && c <= 'f':
+				return c - 'a' + 10, true
+			case c >= 'A' && c <= 'F':
+				return c - 'A' + 10, true
+			default:
+				return 0, false
+			}
+		}
+		h0, ok0 := hexVal(buf[0])
+		l0, ok1 := hexVal(buf[1])
+		h1, ok2 := hexVal(buf[2])
+		l1, ok3 := hexVal(buf[3])
+		if !ok0 || !ok1 || !ok2 || !ok3 {
+			return false
+		}
+		b0 := (h0 << 4) | l0
+		b1 := (h1 << 4) | l1
+		p2 := (uint16(b0) << 8) | uint16(b1)
+		for mi := uint8(0); mi < ss.magicPrefix2Count; mi++ {
+			if ss.magicPrefix2[mi] == p2 {
+				return true
+			}
+		}
+		if ss.decodedMask[b0>>6]&(uint64(1)<<(b0&63)) == 0 ||
+			ss.decodedMask[b1>>6]&(uint64(1)<<(b1&63)) == 0 {
+			return false
+		}
+		for i := 4; i < n; i += 2 {
+			hi, oka := hexVal(buf[i])
+			lo, okb := hexVal(buf[i+1])
+			if !oka || !okb {
+				return false
+			}
+			b := (hi << 4) | lo
+			if ss.decodedMask[b>>6]&(uint64(1)<<(b&63)) == 0 {
+				return false
+			}
+		}
+		return true
+	}
+	return true
 }
 
 // SubEOFPosCheck matches a single literal byte at Offset relative to FirstNonWS.
@@ -948,6 +1085,7 @@ type compiledSubEOFGuard struct {
 	rejectByteMask        [4]uint64
 	rejectByteMask2       [4]uint64
 	minLen                int
+	maxLen                int
 	skipTracks            uint8
 	orAccessed            bool
 	orActiveChain         bool

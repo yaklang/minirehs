@@ -152,7 +152,7 @@ func (spec *PathNameSpec) EvalBytes(raw []byte, mask [4]uint64) (PathNameFacts, 
 		(hasDot && (hasSlash || out.HasSpace)) ||
 		out.HasPercent || mask[1]&(1<<('\\'-64)) != 0 ||
 		mask[0]&(1<<'\''|1<<'"') != 0 || mask[3]&(1<<(0xe2-192)) != 0 ||
-		spec.SyntaxMask != nil
+		(spec.SyntaxMask != nil && spec.SyntaxMask.Possible(&mask))
 	if mayPathSyntax {
 		synLo, _ = synMask.MatchesMasked(raw, &mask)
 	}

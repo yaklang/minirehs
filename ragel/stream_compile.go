@@ -4285,6 +4285,7 @@ func (b *Builder) compileStreaming(opts ...minirehs.Option) (*Program, error) {
 				rejectByteMask:        g.RejectByteMask,
 				rejectByteMask2:       g.RejectByteMask2,
 				minLen:                g.RequireMinLen,
+				maxLen:                g.RequireMaxLen,
 				skipTracks:            g.SkipTracks,
 				orAccessed:            g.OrAccessed,
 				orActiveChain:         g.OrActiveChain,
@@ -4339,15 +4340,21 @@ func (b *Builder) compileStreaming(opts ...minirehs.Option) (*Program, error) {
 			for si := 0; si < 2; si++ {
 				ss := &g.OrSubsets[si]
 				cg.orSubsets[si] = compiledSubEOFSubset{
-					enabled:    ss.Enabled,
-					tracks:     ss.Tracks,
-					lenModMask: ss.LenModMask,
-					stepStride: ss.StepStride,
-					minLen:     ss.MinLen,
-					maxLen:     ss.MaxLen,
-					byteMask:   ss.ByteMask,
-					reqMasks:   ss.ReqMasks,
-					stepMask:   ss.StepMask,
+					enabled:              ss.Enabled,
+					tracks:               ss.Tracks,
+					lenModMask:           ss.LenModMask,
+					stepStride:           ss.StepStride,
+					decodedKind:          ss.DecodedKind,
+					magicPrefix2Count:    ss.MagicPrefix2Count,
+					allowNulPrefix2Count: ss.AllowNulPrefix2Count,
+					minLen:               ss.MinLen,
+					maxLen:               ss.MaxLen,
+					byteMask:             ss.ByteMask,
+					reqMasks:             ss.ReqMasks,
+					stepMask:             ss.StepMask,
+					decodedMask:          ss.DecodedMask,
+					magicPrefix2:         ss.MagicPrefix2,
+					allowNulPrefix2:      ss.AllowNulPrefix2,
 				}
 			}
 			for _, fid := range g.RequireAnyFlags {

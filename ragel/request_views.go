@@ -241,7 +241,8 @@ func (spec RequestRecordEvalSpec) evalBytes(data []byte, mask [4]uint64, escaped
 				var jf JSONStructureFacts
 				var okJ bool
 				if delivery != nil {
-					jf, okJ = evalJSONStructureBytes(bt, spec.BodyJSONSpec, delivery, nil, nil)
+					var sc JSONStructureScratch
+					jf, okJ = evalJSONStructureBytes(bt, spec.BodyJSONSpec, delivery, nil, &sc)
 				} else {
 					jf, okJ = EvalJSONStructureBytes(bt, spec.BodyJSONSpec)
 				}

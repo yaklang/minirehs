@@ -1707,6 +1707,9 @@ func setRawSketchMode(st *C.ragel_c_scan_state, sc *Scratch) {
 	if sc.packedRawKeys {
 		st.defer_raw_sketch = 2
 	}
+	if sc.actionSketchByteRef != 0 {
+		st.defer_raw_sketch = 3
+	}
 	st.defer_norm_sketch = boolToU8(sc.rawSketchKeys != nil && sc.normKeyOwner != nil)
 	st.ext_raw_keys = 0
 	st.ext_raw_keys_cap = 0
@@ -2325,7 +2328,10 @@ func callScanRawFastChunked(
 	st := &cgoP.st
 	targetLimit := int(st.scan_limit)
 	chunkCap := maxC99SingleCallBytes
-	if tfP != nil && tfP.lexer.limit != 0 && st.lexer_mode != C.RAGEL_LEXER_LOCAL && tfP.field_lex.profile != C.RAGEL_FIELD_ALTERNATIVES {
+	nonStructural := tfP == nil || tfP.lexer.limit == 0
+	if nonStructural {
+		chunkCap = 65536
+	} else if st.lexer_mode != C.RAGEL_LEXER_LOCAL && tfP.field_lex.profile != C.RAGEL_FIELD_ALTERNATIVES {
 		chunkCap = maxC99StructuralCallBytes
 	}
 	if targetLimit-int(st.pos) <= chunkCap {
@@ -2335,7 +2341,7 @@ func callScanRawFastChunked(
 	for int(st.pos) < targetLimit {
 		prev := st.pos
 		curCap := chunkCap
-		if cgoP.sd.forked != 0 && curCap > maxC99DecodedChunkBytes {
+		if !nonStructural && cgoP.sd.forked != 0 && curCap > maxC99DecodedChunkBytes {
 			curCap = maxC99DecodedChunkBytes
 		}
 		step := min(targetLimit, int(prev)+curCap)

@@ -373,7 +373,11 @@ func (a *flowActionReader) initEager(plan *FlowActionPlan, parent *flowActionRea
 				width >= 5 && width >= plan.options.MinC99Bytes && plan.prog.hasC99Fast()
 			if useClosed {
 				a.sized = true
-				a.beginClosedNativeMask(width, parent.parentMask, parent.parentMaskValid, false, decCap)
+				var pm [4]uint64
+				for _, b := range a.raw {
+					pm[b>>6] |= uint64(1) << (b & 63)
+				}
+				a.beginClosedNativeMask(width, pm, true, true, decCap)
 				a.state.initialColumn = true
 				if (plan.windows != nil || plan.options.EnableWindowEntropy) && width >= 48 {
 					a.state.nextWinEnd = 23
@@ -1223,6 +1227,16 @@ func (a *flowActionReader) setupDeferredSketch(n int) {
 		return
 	}
 	sc := a.lane
+	if len(a.raw) == n {
+		sc.rawSketchKeys = nil
+		sc.rawSketchBytes = a.raw
+		sc.packedRawKeys = false
+		sc.actionSketchKeyOff = 0
+		sc.actionSketchPacked = uint16(n)
+		sc.actionSketchArena = false
+		sc.actionSketchByteRef = 1
+		return
+	}
 	nwords := (n + 3) / 4
 	if cap(sc.actionSketchBuf) < nwords {
 		sc.actionSketchBuf = make([]uint32, nwords)

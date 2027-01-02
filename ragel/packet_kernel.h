@@ -94,7 +94,9 @@ enum {
     PK_OUT_ACTION_LIVE  = 8u, /* in-place native scan completed in live lane (yielded) */
     PK_OUT_ACTION_SAMPLED = 9u, /* >sample_limit plain/effective action field ready for native window sampling */
     PK_OUT_ACTION_DEC_ZERO = 10u, /* in-place native scan proved zero-effects on raw + fused decoded tracks */
-    PK_OUT_ACTION_B64_ZERO = 11u /* in-place native scan proved zero-effects on raw + base64 preview tracks */
+    PK_OUT_ACTION_B64_ZERO = 11u, /* in-place native scan proved zero-effects on raw + base64 preview tracks */
+    PK_OUT_ACTION_COMPACT_HIT = 12u,     /* completed chain-free raw hit in out_compact_hits */
+    PK_OUT_ACTION_DEC_COMPACT_HIT = 13u  /* completed chain-free raw + fused decoded hit in out_compact_hits + out_dec_zero */
 };
 
 /* Auxiliary field flags in pk_field_rec.aux_flags. */
@@ -537,6 +539,7 @@ typedef struct {
     uint16_t live_sketch_len;
     uint32_t live_sketch_off;
     int32_t  num_dec_zero_acts;
+    int32_t  num_compact_hits;
 } pk_exec_result;
 
 typedef struct {
@@ -553,16 +556,22 @@ typedef struct {
     uint64_t mask[4];
     uint64_t req[3][4];
     uint64_t step_mask[4];
+    uint64_t decoded_mask[4];
+    uint16_t magic_prefix2[16];
+    uint16_t allow_nul_prefix2[8];
     int32_t  min_len;
     int32_t  max_len;
     uint8_t  enabled;
     uint8_t  tracks;
     uint8_t  len_mod_mask;
     uint8_t  step_stride;
-    uint8_t  pad[4];
+    uint8_t  decoded_kind;
+    uint8_t  magic_prefix2_count;
+    uint8_t  allow_nul_prefix2_count;
+    uint8_t  pad;
 } pk_sub_eof_subset;
 
-#define PK_MAX_SUB_EOF_CLAUSES 64u
+#define PK_MAX_SUB_EOF_CLAUSES 128u
 
 typedef struct {
     int32_t  min_len;
@@ -593,6 +602,7 @@ typedef struct {
     uint32_t          flag_words_mask;
     uint32_t          or_flag_words_mask;
     int32_t           min_len;
+    int32_t           max_len;
     int32_t           allow_wrap_min_len;
     int32_t           or_min_ws_run;
     int32_t           or_min_len;
@@ -616,6 +626,63 @@ typedef struct {
     uint8_t           has_or_subset;
     uint8_t           pad[2];
 } pk_sub_eof_guard;
+
+typedef struct {
+    uint64_t byte_mask[4];      /* g->byte_mask OR clause trigger union when has_clause_union */
+    uint32_t flag_words_mask;
+    int32_t  min_len;
+    int32_t  max_len;
+    int32_t  clause_min_len;
+    int32_t  clause_max_len;
+    uint16_t reg_id;
+    uint16_t or_min_nest;
+    uint16_t clause_start;
+    uint16_t clause_count;
+    uint8_t  flags;             /* bit0=has_flags, bit1=has_reg, bit2=has_byte_mask, bit3=has_or_subset,
+                                   bit4=or_active_chain, bit5=has_reject_bm, bit6=allow_dec_esc_or_cmt, bit7=has_clause_union */
+    uint8_t  reject_first_byte;
+    uint8_t  allow_wrap_byte;
+    uint8_t  clause_or_flags;   /* bit0=has_or_flags, bit1=or_min_ws_run, bit2=or_min_len, bit3=clause_all_ws */
+    uint32_t or_flag_words_mask;
+} pk_sub_guard_hot;
+
+#define PK_COMPACT_MAX_SLOTS   16u
+#define PK_COMPACT_MAX_REGS    16u
+#define PK_COMPACT_MAX_BIGRAMS 16u
+
+typedef struct {
+    int32_t  zero_idx;
+    int32_t  dec_zero_idx;
+    uint16_t raw_dirty_cat_mask;
+    uint16_t raw_dirty_bigram_row;
+    uint16_t raw_cat_hits[16];
+    uint8_t  raw_num_slots;
+    uint8_t  raw_num_regs;
+    uint8_t  raw_num_bigrams;
+    uint8_t  pad0;
+    uint8_t  raw_slot_ids[PK_COMPACT_MAX_SLOTS];
+    int32_t  raw_slot_vals[PK_COMPACT_MAX_SLOTS];
+    uint8_t  raw_reg_ids[PK_COMPACT_MAX_REGS];
+    int32_t  raw_reg_vals[PK_COMPACT_MAX_REGS];
+    uint8_t  raw_bigram_key[PK_COMPACT_MAX_BIGRAMS];
+    uint16_t raw_bigram_val[PK_COMPACT_MAX_BIGRAMS];
+    uint16_t dec_dirty_cat_mask;
+    uint16_t dec_dirty_bigram_row;
+    uint16_t dec_cat_hits[16];
+    uint8_t  dec_num_slots;
+    uint8_t  dec_num_regs;
+    uint8_t  dec_num_bigrams;
+    uint8_t  pad1;
+    uint8_t  dec_slot_ids[PK_COMPACT_MAX_SLOTS];
+    int32_t  dec_slot_vals[PK_COMPACT_MAX_SLOTS];
+    uint8_t  dec_reg_ids[PK_COMPACT_MAX_REGS];
+    int32_t  dec_reg_vals[PK_COMPACT_MAX_REGS];
+    uint8_t  dec_bigram_key[PK_COMPACT_MAX_BIGRAMS];
+    uint16_t dec_bigram_val[PK_COMPACT_MAX_BIGRAMS];
+    uint64_t q1_byte_mask[4];
+    int32_t  q1_len;
+    int32_t  q1_nul_count;
+} pk_action_compact_hit;
 
 #define PK_HIST_LOG_LIMIT 2048u
 
@@ -699,6 +766,8 @@ typedef struct {
     pk_kill_prod         kill_prods[RAGEL_MAX_PRODS];
     uint32_t             num_kill_prods;
 
+    pk_sub_guard_hot     sub_guards_hot[64];
+    uint64_t             sub_skip_track_mask[3];
     pk_sub_eof_guard     sub_guards[64];
     pk_sub_eof_clause    sub_clauses[PK_MAX_SUB_EOF_CLAUSES];
     uint16_t             num_sub_clauses;
@@ -1003,6 +1072,10 @@ typedef struct {
     pk_action_dec_zero_out *out_dec_zero;
     uint32_t        dec_zero_cap;
     uint32_t        dec_zero_len;
+
+    pk_action_compact_hit *out_compact_hits;
+    uint32_t        compact_cap;
+    uint32_t        compact_len;
 
     uint8_t        *dec_zero_buf;
     uint32_t        dec_zero_buf_cap;

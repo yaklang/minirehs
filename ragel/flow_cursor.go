@@ -5,10 +5,12 @@ import "math/bits"
 // FlowCursor is the product of one compiled machine and a set of field
 // projections. It has no independent framing loop or second lexical cursor.
 type FlowCursor struct {
-	machine       MachineCursor
-	projection    flowRuntime
-	kernelWorker  *pkWorkerNative
-	awaitingFinal bool
+	machine         MachineCursor
+	projection      flowRuntime
+	kernelWorker    *pkWorkerNative
+	awaitingFinal   bool
+	kernelFastClean bool
+	projDirty       bool
 }
 
 const maxFlowNames = 4096
@@ -49,13 +51,37 @@ func (r *FlowCursor) Reset(p *FlowPlan, kind FlowKind, base int, sink FlowSink) 
 		return errGrammarLifecycle
 	}
 	source := p.sources[kind]
-	if err := r.machine.Reset(source.plan, base, nil); err != nil {
-		return err
-	}
 	r.awaitingFinal = false
 	r.kernelWorker.clearLastSrc()
 	f := &r.projection
+	if r.kernelFastClean && base == 0 && r.machine.plan == source.plan && !r.machine.running &&
+		r.machine.stream.observe == nil && r.machine.envelope.sink == nil {
+		r.machine.base, r.machine.pos = 0, 0
+		r.machine.done = false
+		r.machine.flags = 0
+		r.machine.status = 0
+		r.machine.ledgerOverflow = false
+		r.machine.dropped = 0
+		r.machine.stream.stats = GrammarStats{}
+		if r.projDirty {
+			f.release()
+			r.projDirty = false
+		}
+		f.plan, f.source, f.kind, f.sink = p, source, kind, sink
+		f.stats = FlowStats{}
+		f.expectedWidth, f.keyWidth = 0, 0
+		f.owner, f.outer = 0, PropertyIdentity{}
+		f.expect, f.separated, f.ledgerOverflow = 0, false, false
+		r.machine.flow = f
+		r.machine.stream.listeners = &f.field
+		return nil
+	}
+	r.kernelFastClean = false
+	if err := r.machine.Reset(source.plan, base, nil); err != nil {
+		return err
+	}
 	f.release()
+	r.projDirty = false
 	f.plan, f.source, f.kind, f.sink = p, source, kind, sink
 	f.stats = FlowStats{}
 	f.expectedWidth, f.keyWidth = 0, 0
@@ -65,6 +91,18 @@ func (r *FlowCursor) Reset(p *FlowPlan, kind FlowKind, base int, sink FlowSink) 
 	r.machine.flow = f
 	r.machine.stream.listeners = &f.field
 	return nil
+}
+
+func (r *FlowCursor) ensureMachineReset() {
+	if !r.kernelFastClean {
+		return
+	}
+	r.kernelFastClean = false
+	f := &r.projection
+	_ = r.machine.Reset(f.source.plan, r.machine.base, nil)
+	f.names.Reset(f.storage[:f.source.maxNames])
+	r.machine.flow = f
+	r.machine.stream.listeners = &f.field
 }
 
 // ExpectSingleField gives the compiler's window consumers a final source
@@ -105,7 +143,10 @@ func (r *FlowCursor) ExpectOrderedPrefix(width, prefix int) error {
 	return nil
 }
 
-func (r *FlowCursor) ObserveGrammar(fn func(GrammarEvent)) error { return r.machine.Observe(fn) }
+func (r *FlowCursor) ObserveGrammar(fn func(GrammarEvent)) error {
+	r.ensureMachineReset()
+	return r.machine.Observe(fn)
+}
 
 // Work returns transport and lexical counters without a cursor handle.
 func (r *FlowCursor) Work() MachineStats { return r.machine.Stats() }
@@ -136,10 +177,12 @@ func (r *FlowCursor) Feed(src []byte, final bool) (int, error) {
 			}
 		}
 	}
+	r.ensureMachineReset()
 	n, err := r.machine.Feed(src, final)
 	if err == nil && r.machine.Done() {
 		r.awaitingFinal = !final && n == len(src)
 		r.projection.release()
+		r.projDirty = false
 	}
 	return n, err
 }

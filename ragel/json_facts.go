@@ -66,7 +66,41 @@ func (o RegionOutput) EvalJSONStructure(v ViewSpec, spec *JSONStructureSpec) (JS
 	if !ok || len(raw) < 2 || len(raw) > maxB {
 		return JSONStructureFacts{}, false
 	}
-	return evalJSONStructureBytes(raw, spec, o.delivery, nil, nil)
+	var sc JSONStructureScratch
+	return evalJSONStructureBytes(raw, spec, o.delivery, nil, &sc)
+}
+
+type jsonScopeState struct {
+	kind          byte
+	ownerRole     uint64
+	curKeyRole    uint64
+	curKeyEscaped bool
+	curKeyLo      int
+	curKeyHi      int
+	seenHash      [16]uint64
+	seenRole      [16]uint64
+	seenValClass  [16]uint64
+	seenInt       [16]int64
+	seenHasInt    [16]bool
+	seenCount     int
+	arrValOr      uint64
+	arrValFirst   uint64
+	arrHasFirst   bool
+	tupleIdx      int
+	tupleKeyHash  uint64
+	tupleHasInt   bool
+	tupleIntVal   int64
+	childTupleKH  uint64
+	childTupleInt int64
+	childTupleOK  bool
+}
+
+// JSONStructureScratch holds reusable workspace buffers for EvalJSONStructureBytesScratch
+// so callers avoid ~22 KB of per-call stack zeroing on repeated JSON evaluations.
+type JSONStructureScratch struct {
+	foldBuf [2048]byte
+	valBuf  [8192]byte
+	stack   [24]jsonScopeState
 }
 
 // EvalJSONStructureBytes walks a JSON object/array byte slice in one zero-alloc
@@ -82,16 +116,36 @@ func EvalJSONStructureBytes(raw []byte, spec *JSONStructureSpec) (JSONStructureF
 	if len(raw) < 2 || len(raw) > maxB {
 		return JSONStructureFacts{}, false
 	}
-	var foldBuf [2048]byte
-	var valBuf [8192]byte
-	return evalJSONStructureBytes(raw, spec, nil, &foldBuf, &valBuf)
+	var sc JSONStructureScratch
+	return evalJSONStructureBytes(raw, spec, nil, nil, &sc)
 }
 
-func evalJSONStructureBytes(raw []byte, spec *JSONStructureSpec, d *regionDelivery, foldBuf *[2048]byte, valBuf *[8192]byte) (JSONStructureFacts, bool) {
+// EvalJSONStructureBytesScratch is the zero-stack-zeroing variant of EvalJSONStructureBytes
+// using caller-owned scratch and an optional precomputed byte-presence mask for O(1) ValMask skipping.
+func EvalJSONStructureBytesScratch(raw []byte, spec *JSONStructureSpec, mask *[4]uint64, sc *JSONStructureScratch) (JSONStructureFacts, bool) {
+	if spec == nil {
+		return JSONStructureFacts{}, false
+	}
+	maxB := spec.MaxBytes
+	if maxB <= 0 {
+		maxB = 8192
+	}
+	if len(raw) < 2 || len(raw) > maxB {
+		return JSONStructureFacts{}, false
+	}
+	if sc == nil {
+		var tmp JSONStructureScratch
+		sc = &tmp
+	}
+	return evalJSONStructureBytes(raw, spec, nil, mask, sc)
+}
+
+func evalJSONStructureBytes(raw []byte, spec *JSONStructureSpec, d *regionDelivery, mask *[4]uint64, scratch *JSONStructureScratch) (JSONStructureFacts, bool) {
 	b := trimASCIISpace(raw)
 	if len(b) < 2 {
 		return JSONStructureFacts{}, false
 	}
+	foldedFullwidth := false
 	if b[0] == 0xef && len(b) >= 6 && b[1] == 0xbd && b[2] == 0x9b && spec.Fold != nil && len(b) <= 2048 {
 		var foldDst []byte
 		if d != nil {
@@ -99,13 +153,14 @@ func evalJSONStructureBytes(raw []byte, spec *JSONStructureSpec, d *regionDelive
 				d.views = new(regionViewCache)
 			}
 			foldDst = d.views.foldBuf[:]
-		} else if foldBuf != nil {
-			foldDst = foldBuf[:]
+		} else {
+			foldDst = scratch.foldBuf[:]
 		}
 		if foldDst != nil {
 			fr := spec.Fold.Apply(foldDst, b, nil)
 			if fr.Status == 0 && fr.Bytes >= 2 {
 				b = trimASCIISpace(foldDst[:fr.Bytes])
+				foldedFullwidth = true
 			}
 		}
 	}
@@ -114,32 +169,18 @@ func evalJSONStructureBytes(raw []byte, spec *JSONStructureSpec, d *regionDelive
 	}
 
 	var out JSONStructureFacts
-	type scopeState struct {
-		kind          byte
-		ownerRole     uint64
-		curKeyRole    uint64
-		curKeyEscaped bool
-		curKeyLo      int
-		curKeyHi      int
-		seenHash      [16]uint64
-		seenRole      [16]uint64
-		seenValClass  [16]uint64
-		seenInt       [16]int64
-		seenHasInt    [16]bool
-		seenCount     int
-		arrValOr      uint64
-		arrValFirst   uint64
-		arrHasFirst   bool
-		tupleIdx      int
-		tupleKeyHash  uint64
-		tupleHasInt   bool
-		tupleIntVal   int64
-		childTupleKH  uint64
-		childTupleInt int64
-		childTupleOK  bool
-	}
-	var stack [24]scopeState
+	stack := &scratch.stack
 	depth := 0
+	valMaskPossible := ^uint32(0)
+	if mask != nil && !foldedFullwidth && len(spec.ValMasks) <= 32 {
+		var pm uint32
+		for j, vm := range spec.ValMasks {
+			if vm != nil && vm.Possible(mask) {
+				pm |= 1 << uint(j)
+			}
+		}
+		valMaskPossible = pm
+	}
 
 	keyRole := func(k []byte, escaped bool) uint64 {
 		if spec.KeyVocab == nil || len(k) < 2 || len(k) > 128 {
@@ -162,8 +203,11 @@ func evalJSONStructureBytes(raw []byte, spec *JSONStructureSpec, d *regionDelive
 		}
 		return spec.ValClassifier.Classify(val)
 	}
-	matchMask := func(val []byte, idx int8) bool {
+	matchMask := func(val []byte, idx int8, valEsc bool) bool {
 		if idx < 0 || int(idx) >= len(spec.ValMasks) || spec.ValMasks[idx] == nil || len(val) == 0 {
+			return false
+		}
+		if !valEsc && valMaskPossible&(1<<uint(idx)) == 0 {
 			return false
 		}
 		lo, hi := spec.ValMasks[idx].Matches(val)
@@ -189,7 +233,7 @@ func evalJSONStructureBytes(raw []byte, spec *JSONStructureSpec, d *regionDelive
 			if r.ValClassBits != 0 && vc&r.ValClassBits == 0 {
 				continue
 			}
-			if r.ValMaskIdx >= 0 && (!isStr || !matchMask(valView, r.ValMaskIdx)) {
+			if r.ValMaskIdx >= 0 && (!isStr || !matchMask(valView, r.ValMaskIdx, valEsc)) {
 				continue
 			}
 			if r.RequireNonPublicRef {
@@ -258,7 +302,24 @@ func evalJSONStructureBytes(raw []byte, spec *JSONStructureSpec, d *regionDelive
 				}
 			}
 			depth++
-			stack[depth] = scopeState{kind: c, ownerRole: owner}
+			st := &stack[depth]
+			st.kind = c
+			st.ownerRole = owner
+			st.curKeyRole = 0
+			st.curKeyEscaped = false
+			st.curKeyLo = 0
+			st.curKeyHi = 0
+			st.seenCount = 0
+			st.arrValOr = 0
+			st.arrValFirst = 0
+			st.arrHasFirst = false
+			st.tupleIdx = 0
+			st.tupleKeyHash = 0
+			st.tupleHasInt = false
+			st.tupleIntVal = 0
+			st.childTupleKH = 0
+			st.childTupleInt = 0
+			st.childTupleOK = false
 			expectKey = (c == '{')
 			i++
 			continue
@@ -358,8 +419,8 @@ func evalJSONStructureBytes(raw []byte, spec *JSONStructureSpec, d *regionDelive
 					d.views = new(regionViewCache)
 				}
 				dst = d.views.scalarBuf1[:0]
-			} else if valBuf != nil {
-				dst = valBuf[:0]
+			} else {
+				dst = scratch.valBuf[:0]
 			}
 			if dst != nil {
 				if dec, _, okD := decodeJSONStringBody(valInner, dst, false); okD {
